@@ -24,7 +24,7 @@ namespace VerifiedXCore.Tests
     /// already signed are kept for the next run of the same transaction.
     /// </summary>
     [Collection("DbContextSequential")]
-    public class FrostSigningRunTests : IDisposable
+    public partial class FrostSigningRunTests : IDisposable
     {
         private readonly string _root = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"signrun_{Guid.NewGuid():N}") + System.IO.Path.DirectorySeparatorChar;
         private readonly string? _priorPath = Globals.CustomPath;
@@ -60,9 +60,19 @@ namespace VerifiedXCore.Tests
         private static List<VBTCValidator> Holders(params string[] addresses) =>
             addresses.Select((a, i) => new VBTCValidator { ValidatorAddress = a, IPAddress = $"10.0.0.{i + 1}", IsActive = true }).ToList();
 
+        /// <summary>The key the test coins are paid to, so a signature made here signs their inputs (a kept one is checked before use).</summary>
+        private static readonly Key VaultKey = new Key();
+        private static readonly Script VaultScript = VaultKey.PubKey.GetTaprootFullPubKey().ScriptPubKey;
+
+        /// <summary>The signature of an input with sighash <paramref name="sighashHex"/> over a coin paid to <see cref="VaultScript"/>.</summary>
+        // One per sighash: a Schnorr signature draws fresh randomness, so two of the same input differ.
+        private static string RealSignature(string sighashHex) => Signatures.GetOrAdd(sighashHex, h =>
+            Convert.ToHexString(VaultKey.SignTaprootKeySpend(new uint256(Convert.FromHexString(h)), TaprootSigHash.Default).ToBytes()).ToLowerInvariant());
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> Signatures = new(StringComparer.Ordinal);
+
         private static (Transaction Tx, List<Coin> Coins) TwoInputs()
         {
-            var script = Script.FromHex("5120" + new string('1', 64));
+            var script = VaultScript;
             var coins = Enumerable.Range(0, 2).Select(i => new Coin(new OutPoint(new uint256(RandomUtils.GetBytes(32)), 0), new TxOut(Money.Satoshis(50_000), script))).ToList();
             var tx = Network.Main.CreateTransaction();
             foreach (var c in coins) tx.Inputs.Add(new TxIn(c.Outpoint));
@@ -71,7 +81,7 @@ namespace VerifiedXCore.Tests
         }
 
         private static FrostCeremonyOutcome Signed(string sighash, int input) =>
-            FrostCeremonyOutcome.Ok(new FrostSigningResult { SchnorrSignature = new string((char)('a' + input), 128), MessageHash = sighash, SignatureValid = true }, "s", input);
+            FrostCeremonyOutcome.Ok(new FrostSigningResult { SchnorrSignature = RealSignature(sighash), MessageHash = sighash, SignatureValid = true }, "s", input);
 
         [Fact]
         public async Task AHolderThatWithholds_IsLeftOutOfANewSessionAtOnce_AndTheRunGoesOn()
@@ -103,9 +113,11 @@ namespace VerifiedXCore.Tests
             var (tx, coins) = TwoInputs();
             var calls = new List<int>();
             var failSecond = true;
+            string? signedFirst = null;
             BitcoinTransactionService.CeremonyForTests = (sighash, asked, input) =>
             {
                 calls.Add(input);
+                if (input == 0) signedFirst = RealSignature(sighash);
                 return Task.FromResult(input == 1 && failSecond
                     ? FrostCeremonyOutcome.Fail(FrostCeremonyFailureCode.Round1InsufficientNonces, "s", "too few", inputIndex: input)
                     : Signed(sighash, input));
@@ -120,7 +132,7 @@ namespace VerifiedXCore.Tests
             Assert.True(second.Success, second.ErrorMessage);
             Assert.Equal(new[] { 1 }, calls);                                                // input 0 is not signed again
             var signed = Transaction.Parse(second.SignedTxHex, Network.Main);
-            Assert.Equal(new string('a', 128), Convert.ToHexString(signed.Inputs[0].WitScript.Pushes.First()).ToLowerInvariant());
+            Assert.Equal(signedFirst, Convert.ToHexString(signed.Inputs[0].WitScript.Pushes.First()).ToLowerInvariant());
         }
 
         /// <summary>Four holders answer Round 1 for a key that signs with two: Round 2 goes to two of them, with only their commitments.</summary>

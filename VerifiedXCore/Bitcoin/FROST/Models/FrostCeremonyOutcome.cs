@@ -79,6 +79,12 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// </summary>
         public List<string> SlowHolders { get; set; } = new();
         /// <summary>
+        /// Holders that answered a phase in time but late (PeerAsk's measure, and the same for Round 2's own wait). A run
+        /// leaves out one late on two of its inputs (<see cref="SlowHolders"/>'s way, never below the key's threshold), and
+        /// its leader the next time too.
+        /// </summary>
+        public List<string> LateHolders { get; set; } = new();
+        /// <summary>
         /// Holders that answered Round 1 with something that is not a commitment in the library's form (RFC 9591 section
         /// 5.2: no signer could use it). Left out of the set and named; the leader leaves them out of what it signs next.
         /// </summary>
