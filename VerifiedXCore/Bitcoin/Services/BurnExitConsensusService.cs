@@ -71,6 +71,15 @@ namespace VerifiedXCore.Bitcoin.Services
             /// for stuck as soon as they did.
             /// </summary>
             public long StateSinceBlock { get; set; }
+            /// <summary>Unix seconds at which this node's round on the burn reached consensus; 0 before.</summary>
+            public long ConsensusReachedAt { get; set; }
+            /// <summary>
+            /// The handler whose later rounds this node rejoined (<see cref="RejoinsItsHandlersRound"/>), how often, and the
+            /// stuck-exit clock as it stood at the first rejoin: a rejoined round does not set that handler's clock back.
+            /// </summary>
+            public string RejoinedHandler { get; set; } = "";
+            public int Rejoins { get; set; }
+            public long RejoinClockFrom { get; set; }
             public DateTime DetectedAt { get; set; } = DateTime.UtcNow;
             public string HandlerCasterAddress { get; set; } = "";
             public List<CasterConsensusVote> ConsensusVotes { get; set; } = new();
@@ -558,7 +567,7 @@ namespace VerifiedXCore.Bitcoin.Services
         {
             var handler = r.HandlerCasterAddress;
             if (r.Status != BurnExitStatus.ConsensusReached || handler.Length == 0 || handler == Globals.ValidatorAddress) return false;
-            if (tip - Math.Max(r.DetectedAtBlock, r.StateSinceBlock) > STUCK_EXIT_BLOCK_THRESHOLD + QueuedHandlerMostExtraBlocks) return false;
+            if (tip - StuckClockFrom(r) > STUCK_EXIT_BLOCK_THRESHOLD + QueuedHandlerMostExtraBlocks) return false;
             return _confirmations.TryGetValue(r.BaseBurnTxHash, out var held) && held.TryGetValue(handler, out var own)
                 && own.AgreedHandlerAddress == handler && Math.Abs(now - own.Timestamp) <= QueuedHandlerNoticeFreshSeconds;
         }
@@ -1246,6 +1255,7 @@ namespace VerifiedXCore.Bitcoin.Services
 
             record.Status = BurnExitStatus.ConsensusReached;
             record.StateSinceBlock = Globals.LastBlock?.Height ?? 0;
+            record.ConsensusReachedAt = TimeUtil.GetTime();
             record.ConsensusAction = RoundAction(record, VBTCService.NextBlockHeight);
             record.ConsensusVotes = VotesOf(confirmations, record.ExitType, RoundBurnType(record, VBTCService.NextBlockHeight));
 
@@ -1423,6 +1433,61 @@ namespace VerifiedXCore.Bitcoin.Services
             // Passed on to the other casters: one shown to only some casters reaches the rest from them.
             if (Globals.IsBlockCaster && IsRelayed(proposal, before))
                 _ = BroadcastToAllCasters("BurnExitProposal", proposal, except: proposal.ProposerCasterAddress);
+
+            // The handler holds a round again (its transaction was not sent): this node takes part in it now, while the
+            // round runs, within the sweep's limit on rounds at once; else the sweep takes it up at its next pass.
+            if (_processedBurns.TryGetValue(proposal.BaseBurnTxHash, out var held) && RejoinsItsHandlersRound(held, proposal)
+                && _activeRounds.Count < MaxConcurrentRounds)
+                _ = Task.Run(() => RunConsensusRound(proposal.BaseBurnTxHash));
+        }
+
+        /// <summary>How many of its handler's later rounds a caster rejoins for one burn.</summary>
+        internal const int MostRejoinsOfAHandler = 3;
+
+        /// <summary>
+        /// Whether the burn goes back to a round because the handler this node agreed on holds one again. A handler whose
+        /// transaction was not sent (its nonce fell behind, its mempool held a conflicting one, Base gave no final answer,
+        /// or the votes aged while it waited) returns to its rounds, and the casters that had agreed took part only once the
+        /// stuck-exit check found the burn stuck, about 50 blocks later. Rejoined only for a proposal of the agreed handler
+        /// made after this node's consensus, while this node holds the burn as agreed, has sent nothing for it, and the chain
+        /// does not hold it redeemed; at most <see cref="MostRejoinsOfAHandler"/> times for one handler. The stuck-exit
+        /// clock is kept from the first rejoin (<see cref="StuckClockFrom"/>), so a handler that keeps holding rounds and
+        /// sends nothing is passed over when it would have been.
+        /// </summary>
+        internal static bool RejoinsItsHandlersRound(ProcessedBurnRecord r, BurnExitProposal p)
+        {
+            if (!Globals.IsBlockCaster || r.Status != BurnExitStatus.ConsensusReached) return false;
+            try { if (VBTCBridgeConsumedBurn.IsBurnUsedAnywhere(r.BaseBurnTxHash)) return false; }
+            catch { return false; } // a store that cannot be read concludes nothing
+            lock (r.Sync)
+            {
+                var handler = r.HandlerCasterAddress;
+                if (r.Status != BurnExitStatus.ConsensusReached || handler.Length == 0 || handler == Globals.ValidatorAddress
+                    || p.ProposerCasterAddress != handler || r.ConsensusReachedAt <= 0 || p.Timestamp <= r.ConsensusReachedAt
+                    || r.CompletionVfxTxHash.Length > 0 || r.BtcTxHash.Length > 0)
+                    return false;
+                var clockFrom = Math.Max(r.DetectedAtBlock, r.StateSinceBlock);
+                if (r.RejoinedHandler != handler || r.RejoinClockFrom < r.DetectedAtBlock)
+                    (r.RejoinedHandler, r.Rejoins, r.RejoinClockFrom) = (handler, 0, clockFrom);
+                if (r.Rejoins >= MostRejoinsOfAHandler) return false;
+                r.Rejoins++;
+                StartAFreshRound(r);
+            }
+            LogUtility.Log($"[BurnExitConsensus] {r.BaseBurnTxHash}: its handler {p.ProposerCasterAddress} holds a round again; this caster takes part ({r.Rejoins} of {MostRejoinsOfAHandler}).", "BurnExitConsensusService");
+            return true;
+        }
+
+        /// <summary>
+        /// The block the stuck-exit check counts from: the later of when the burn was seen and when it entered its state,
+        /// but no later than the clock at the first rejoin of the same handler's round (<see cref="RejoinsItsHandlersRound"/>)
+        /// while that handler is still the burn's. A rejoin made before the burn was last taken up again does not count.
+        /// </summary>
+        internal static long StuckClockFrom(ProcessedBurnRecord r)
+        {
+            var from = Math.Max(r.DetectedAtBlock, r.StateSinceBlock);
+            return r.RejoinedHandler.Length > 0 && r.RejoinedHandler == r.HandlerCasterAddress && r.RejoinClockFrom >= r.DetectedAtBlock
+                ? Math.Min(from, r.RejoinClockFrom)
+                : from;
         }
 
         /// <summary>
@@ -2623,7 +2688,7 @@ namespace VerifiedXCore.Bitcoin.Services
                              r.Status == BurnExitStatus.ConsensusReached ||
                              r.Status == BurnExitStatus.VfxTxCreated ||
                              r.Status == BurnExitStatus.FrostInProgress) &&
-                            currentBlock - Math.Max(r.DetectedAtBlock, r.StateSinceBlock) > STUCK_EXIT_BLOCK_THRESHOLD
+                            currentBlock - StuckClockFrom(r) > STUCK_EXIT_BLOCK_THRESHOLD
                             // A round still running here (waiting for its turn to execute) is not stuck: it is left to finish.
                             && !RoundRunning(r.BaseBurnTxHash)
                             // Nor is one whose handler elsewhere says it is still waiting for its turn.

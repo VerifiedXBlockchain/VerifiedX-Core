@@ -722,5 +722,71 @@ namespace VerifiedXCore.Tests
             Assert.Equal(BurnExitStatus.Pending, record.Status);
             Assert.Equal(new[] { handler.Address }, record.PassedOverHandlers.Keys);
         }
+
+        // ── A handler that holds a round again ───────────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// A handler whose transaction was not sent holds a round again; the casters that had agreed on it took part only once
+        /// the stuck-exit check found the burn stuck, about 50 blocks later. Now a caster holding the burn as agreed takes part
+        /// in the handler's new round as soon as its proposal arrives, and agrees again. Not for a proposal of another caster,
+        /// nor one older than its consensus, nor more than three times for one handler; and the stuck-exit clock is the one
+        /// from before, so a handler that keeps holding rounds and sends nothing is passed over when it would have been.
+        /// </summary>
+        [Fact]
+        public async Task AHandlerHoldingARoundAgain_IsJoinedAtOnce_AndKeepsItsStuckClock()
+        {
+            BaseHoldsTheBurns();
+            var record = Track(0x0559);
+            var burn = record.BaseBurnTxHash;
+            await AwayFromAWindowEdge(left: 120);
+            var lower = MeAndLower(burn, 2);
+            var (handler, other) = (Join(lower[0]), Join(lower[1]));
+            var voters = new List<Caster>();
+            while (2 + voters.Count < RequiredCasterSignatures) voters.Add(Join(new Caster()));
+            HandleBurnExitProposal(Proposal(handler, burn));
+            foreach (var c in voters.Append(handler))
+                HandleBurnExitConfirmation(Confirmation(c, burn, handler.Address));
+            await Round(burn);
+            Assert.Equal(BurnExitStatus.ConsensusReached, record.Status);
+            Assert.Equal(handler.Address, record.HandlerCasterAddress);
+            var agreedAt = record.StateSinceBlock;
+
+            // Another caster's proposal, or the handler's from before the consensus, is no new round of the handler's.
+            HandleBurnExitProposal(Proposal(other, burn, record.ConsensusReachedAt + 1));
+            HandleBurnExitProposal(Proposal(handler, burn, record.ConsensusReachedAt - 1));
+            Assert.Equal(BurnExitStatus.ConsensusReached, record.Status);
+
+            // Blocks later the handler holds a round again: this caster takes part at once and agrees on it again.
+            Globals.LastBlock = new Block { Height = agreedAt + 10 };
+            await Task.Delay(1_100);                                                     // its new proposal is stamped after the consensus
+            foreach (var c in voters.Append(handler))
+                HandleBurnExitConfirmation(Confirmation(c, burn, handler.Address));
+            HandleBurnExitProposal(Proposal(handler, burn));
+            Assert.NotEqual(BurnExitStatus.ConsensusReached, record.Status);
+            Assert.Equal(1, record.Rejoins);
+            for (var i = 0; i < 300 && record.Status != BurnExitStatus.ConsensusReached; i++)
+                await Task.Delay(100);
+            Assert.Equal(BurnExitStatus.ConsensusReached, record.Status);
+            Assert.Equal(handler.Address, record.HandlerCasterAddress);
+            Assert.Equal(agreedAt, StuckClockFrom(record));                              // the clock from before the rejoin
+
+            // Two more rejoins at most for this handler.
+            for (var i = 2; i <= MostRejoinsOfAHandler + 1; i++)
+            {
+                var again = Proposal(handler, burn, record.ConsensusReachedAt + i);
+                var rejoined = RejoinsItsHandlersRound(record, again);
+                Assert.Equal(i <= MostRejoinsOfAHandler, rejoined);
+                (record.Status, record.HandlerCasterAddress, record.ConsensusReachedAt) = (BurnExitStatus.ConsensusReached, handler.Address, record.ConsensusReachedAt + i);
+            }
+
+            // Fifty blocks from the first consensus, with no exit on chain and no word from the handler that it waits for its
+            // turn, the handler is passed over as it would have been.
+            if (Confirmations.TryGetValue(burn, out var held)) held.TryRemove(handler.Address, out _);
+            BaseBridgeService.BurnEventsForTests = (hash, vfxExit) => (false, null, "Could not read the receipt"); // the new round waits on Base
+            Globals.LastBlock = new Block { Height = agreedAt + 51 };
+            await StuckCheck();
+            Assert.Equal(BurnExitStatus.Pending, record.Status);
+            Assert.Equal(new[] { handler.Address }, record.PassedOverHandlers.Keys);
+        }
     }
 }
