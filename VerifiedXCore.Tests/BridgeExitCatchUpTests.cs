@@ -661,5 +661,51 @@ namespace VerifiedXCore.Tests
             Assert.Null(Cursor.CatchUpFromBlock);
             Assert.Null(Cursor.CatchUpRecentFromBlock);
         }
+
+        /// <summary>
+        /// A catch-up that reads many ranges, here the start's two-hour stretch with a burn in it, logs one line as it
+        /// starts (its blocks and how far behind the head) and one as it finishes (its blocks, how long, the burns found).
+        /// </summary>
+        [Fact]
+        public async Task ACatchUp_LogsOneLineAsItStarts_AndOneAsItFinishes()
+        {
+            const long c = 18_000_000;
+            var lines = new List<string>();
+            BaseBridgeExitWatchService.CatchUpLoggedForTests = line => { lock (lines) lines.Add(line); };
+            try
+            {
+                var all = Providers(2);
+                all.At(c);
+                var state = Cursor;
+                state.LastScannedBlock = c;
+                BridgeExitSyncState.Save(state);
+                var burn = Burn();
+                all.AddBurn(burn, Contract, vfxExit: false, 30_000, BtcDestination, blockNumber: c - 20_000);
+                var reads = 0;
+                foreach (var p in all)
+                    p.On = (method, args) =>
+                    {
+                        if (method == "eth_getLogs" && Convert.ToInt64(args[0]!["fromBlock"]!.ToString(), 16) <= c) Interlocked.Increment(ref reads);
+                        return null;
+                    };
+
+                await CatchUp();
+
+                Assert.True(Taken(burn));
+                Assert.True(Volatile.Read(ref reads) > 2 * 2 * 2); // several ranges, two kinds, two providers
+                var from = c - BaseBridgeExitWatchService.RestartRewindBlocks + 1;
+                lock (lines)
+                {
+                    var started = Assert.Single(lines, l => l.Contains("Catch-up started"));
+                    Assert.Contains($"blocks {from} to {c} again", started);
+                    Assert.Contains($"{BaseBridgeExitWatchService.RestartRewindBlocks - 1:N0} blocks behind the head", started);
+                    var finished = Assert.Single(lines, l => l.Contains("Catch-up finished"));
+                    Assert.Contains($"blocks {from} to {c} read again in", finished);
+                    Assert.Contains("1 burn(s) found", finished);
+                    Assert.Equal(2, lines.Count);
+                }
+            }
+            finally { BaseBridgeExitWatchService.CatchUpLoggedForTests = null; }
+        }
     }
 }

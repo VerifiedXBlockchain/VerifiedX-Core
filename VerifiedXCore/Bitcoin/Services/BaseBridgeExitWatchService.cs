@@ -452,6 +452,7 @@ namespace VerifiedXCore.Bitcoin.Services
             if (providers.Count < BaseRpc.RequiredAgreement) return false;
             var latest = providers.Select(p => p.Final.Number).OrderByDescending(n => n).ElementAt(BaseRpc.RequiredAgreement - 1);
             if (to > latest) return false; // not yet final for enough providers: read once it is
+            NoteCatchUpRead(snapshot, latest);
             var span = Math.Max(1, Math.Min(SpanFor(providers.Where(p => p.Final.Number >= latest).Select(p => p.Provider)), _catchUpSpan.Span));
             var from = Math.Max(lowest, to - span + 1);
             var notHandedOn = !Globals.IsBlockCaster;
@@ -527,7 +528,11 @@ namespace VerifiedXCore.Bitcoin.Services
                     SaveCursorFromPoll(state); // what was kept stays kept; the range is read again
                     return handlingFailed ? CatchUpStep.HandlingFailed : CatchUpStep.Held;
                 }
-                else state.UnreadBlocks.RemoveAll(b => b >= from && b <= to);
+                else
+                {
+                    state.UnreadBlocks.RemoveAll(b => b >= from && b <= to);
+                    _catchUpBurns += read.Vfx.Count + read.Btc.Count;
+                }
 
                 if (from > lowest)
                 {
@@ -546,12 +551,50 @@ namespace VerifiedXCore.Bitcoin.Services
                     state.CatchUpFromBlock = state.CatchUpToBlock = null;
                     if (!_leftOutPartReading) _leftOutRereadAt = LeftOutClock(); // the next read of the whole left-out range waits from here (ConsumeLeftOut)
                     _leftOutPartReading = false;
-                    LogUtility.Log($"[BaseBridgeExit] Caught up: Base has been read again down to block {lowest}.", "BaseBridgeExitWatchService.CatchUpAsync");
+                    LogCatchUp(_catchUpLogged
+                        ? $"[BaseBridgeExit] Catch-up finished: Base blocks {_catchUpLowest} to {_catchUpHighest} read again in {_catchUpWatch.Elapsed.TotalSeconds:N0} s, {_catchUpBurns} burn(s) found."
+                        : $"[BaseBridgeExit] Catch-up finished: Base has been read again down to block {lowest}.");
+                    _catchUpLogged = false;
                 }
                 SaveCursorFromPoll(state);
                 return state.CatchUpFromBlock != null ? CatchUpStep.Moved : CatchUpStep.Done;
             }
             finally { PollGate.Release(); }
+        }
+
+        // One line when a catch-up starts and one when it finishes, however many ranges it reads and however often the
+        // reader stops and starts again in between: a long catch-up from far back reads as one event, not a stream.
+        private static bool _catchUpLogged;
+        private static long _catchUpLowest;
+        private static long _catchUpHighest;
+        private static int _catchUpBurns;
+        private static System.Diagnostics.Stopwatch _catchUpWatch = new();
+
+        /// <summary>Tests only: each catch-up line as it is logged.</summary>
+        internal static Action<string>? CatchUpLoggedForTests;
+
+        private static void LogCatchUp(string message)
+        {
+            LogUtility.Log(message, "BaseBridgeExitWatchService.CatchUpAsync");
+            CatchUpLoggedForTests?.Invoke(message);
+        }
+
+        /// <summary>Before a catch-up read: logs the start of the catch-up the first time, and keeps the widest range it reads.</summary>
+        private static void NoteCatchUpRead(BridgeExitSyncState snapshot, long head)
+        {
+            var lowest = Math.Min(snapshot.CatchUpFromBlock ?? long.MaxValue, snapshot.CatchUpRecentFromBlock ?? long.MaxValue);
+            var highest = Math.Max(snapshot.CatchUpToBlock ?? long.MinValue, snapshot.CatchUpRecentToBlock ?? long.MinValue);
+            if (_catchUpLogged)
+            {
+                _catchUpLowest = Math.Min(_catchUpLowest, lowest);
+                _catchUpHighest = Math.Max(_catchUpHighest, highest);
+                return;
+            }
+            _catchUpLogged = true;
+            (_catchUpLowest, _catchUpHighest, _catchUpBurns) = (lowest, highest, 0);
+            _catchUpWatch = System.Diagnostics.Stopwatch.StartNew();
+            var back = Math.Max(0, head - lowest);
+            LogCatchUp($"[BaseBridgeExit] Catch-up started: reading Base blocks {lowest} to {highest} again in the background, {back:N0} blocks behind the head (about {back / 18_000.0:N1} h of Base at 200 ms blocks).");
         }
 
         /// <summary>Tests only: leaves the catch-up reader nothing to read, and waits for it to stop.</summary>
@@ -567,6 +610,7 @@ namespace VerifiedXCore.Bitcoin.Services
             catch (Exception) { /* no database open: no reader can be reading one */ }
             finally { PollGate.Release(); }
             _catchUp.Wait(TimeSpan.FromSeconds(60));
+            _catchUpLogged = false;
         }
 
         /// <summary>The hash of <paramref name="block"/> as BaseRpc.RequiredAgreement of <paramref name="providers"/> give it alike; null when fewer do.</summary>
