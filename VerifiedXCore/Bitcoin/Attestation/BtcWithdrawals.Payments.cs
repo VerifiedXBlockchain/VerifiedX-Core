@@ -280,7 +280,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             HoldItsPaymentsCoins(row, txid, inputs, db);
             SCLogUtility.Log($"{(row.IsBridgeExit ? $"Bridge exit {row.ExitBurnHash}'s part" : $"vBTC withdrawal {row.RequestHash}")} on {row.SmartContractUID} is paid by Bitcoin transaction {txid}, which the chain had not fixed for it{(wasWaiting ? "" : " (its fixed transaction is given up)")}: {paid.Sats} sats to its destination.",
                 "BtcWithdrawals.SettleByPayment()");
-            Settle(row, txid, report!, vfxHeight, db);
+            Settle(row, txid, report!, vfxHeight, db, byUnfixedPayment: true);
         }
     }
 }
