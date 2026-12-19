@@ -823,7 +823,11 @@ namespace VerifiedXCore.Bitcoin.Services
             try
             {
                 var credited = nextHeight >= Globals.PoolUnlockCreditsAddressHeight ? BridgeTxRules.ResolveVfxDestination(destination) : destination;
-                cannotPay = !string.IsNullOrEmpty(credited) && (small
+                // From Globals.BridgeBurnOutcomeHeight a destination that names no VFX address cannot be credited by any unlock:
+                // refunded once its attestation is old enough (the validators' rule, BridgeBurnRefundRules.NoUnlockPlanRefusal).
+                cannotPay = string.IsNullOrEmpty(credited)
+                    ? nextHeight >= Globals.BridgeBurnOutcomeHeight && BridgeBurnRefundRules.AttestationWaitRefusal(r.BaseBurnTxHash, vfxExit: true, nextHeight) == null
+                    : (small
                     ? BridgePoolUnlockService.ComputeUnlockAllocationPlan(amount, nextHeight, credited, r.BaseBurnTxHash) is not { Count: > 0 }
                     : BridgePoolUnlockService.UnlockBlockedByMinimums((long)(amount * 100_000_000M) / 100_000_000M, nextHeight, credited)
                       // From Globals.BridgeBurnOutcomeHeight also one no plan pays for any reason, once old enough (the validators' rule).
@@ -980,6 +984,7 @@ namespace VerifiedXCore.Bitcoin.Services
             string vfxLockId, string btcDestination, decimal amount, string burnerAddress,
             string vfxDestinationAddress = "")
         {
+            btcDestination ??= ""; vfxDestinationAddress ??= ""; // a burn kept for a restart with none stored reads back null
             if (_processedBurns.ContainsKey(baseBurnTxHash))
             {
                 LogUtility.Log($"[BurnExitConsensus] Skipping already-tracked burn: {baseBurnTxHash}", "BurnExitConsensusService");
@@ -1007,6 +1012,11 @@ namespace VerifiedXCore.Bitcoin.Services
 
             LogUtility.Log($"[BurnExitConsensus] Detected burn: {baseBurnTxHash}, type={exitType}, amount={amount}", "BurnExitConsensusService");
 
+            // A destination longer than an alert carries (no address is) goes as none: a caster taking the alert reads the
+            // burn's own from Base in its round (ApplyEvidenceCorrection), and the burn is refunded as one no exit pays.
+            // Sent as it was, every caster refused the alert, and the burn reached only casters that read it themselves.
+            if (btcDestination.Length > MaxAlertFieldLength) btcDestination = "";
+            if (vfxDestinationAddress.Length > MaxAlertFieldLength) vfxDestinationAddress = "";
             var alertTimestamp = TimeUtil.GetTime();
             var alertDestination = exitType == BurnExitType.VfxPoolUnlock ? vfxDestinationAddress : btcDestination;
             var alertSignature = SignMessageWithValidatorKey(

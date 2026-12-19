@@ -446,6 +446,9 @@ namespace VerifiedXCore.Bitcoin.Services
         internal static void NoteOpenBurn(BridgeExitSyncState state, string burnId, long baseBlock,
             BurnExitConsensusService.BurnExitType? exitType = null, decimal amount = 0M, string burner = "", string destination = "")
         {
+            // A destination longer than an alert carries (no address is) is kept as none: handed back, its round reads the
+            // burn's own from Base and refunds it. Dropped, a caster restarted past its block never took the burn up again.
+            if ((destination?.Length ?? 0) > BurnExitConsensusService.MaxAlertFieldLength) destination = "";
             if (string.IsNullOrEmpty(burnId) || !FitsAnAlert(burnId, burner, destination)) return;
             var kept = state.OpenBurns.FirstOrDefault(b => string.Equals(b.BurnId, burnId, StringComparison.Ordinal));
             if (kept != null)
