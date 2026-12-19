@@ -264,6 +264,14 @@ namespace VerifiedXCore.Tests
                 var removalOnly = await Proposed();
                 Assert.Empty(removalOnly.Add);
                 Assert.Equal(new[] { outsider }, removalOnly.Remove);
+
+                // Once they answer, a member asking for the removal alone is refused: an added seat signs its own seat when this
+                // node asks it, so leaving it out would only keep it off the list a delay longer.
+                network.Down.Clear();
+                BaseValidatorSyncService.ForgetLeftOutAnswers();
+                var (alone, why) = await BaseValidatorSyncService.AuthorizeAsync(BaseValidatorSyncService.SignedRequest("CHANGE", Array.Empty<string>(), new[] { outsider }, 1, "5"));
+                Assert.Null(alone);
+                Assert.StartsWith(BaseValidatorSyncService.LeftOutSignsReason, why);
             }
             finally
             {

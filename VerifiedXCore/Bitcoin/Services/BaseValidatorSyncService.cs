@@ -258,13 +258,13 @@ namespace VerifiedXCore.Bitcoin.Services
             if (view.SeatSignatures && myBase.Length > 0 && add.Contains(myBase) && !view.Validators.Contains(myBase, StringComparer.OrdinalIgnoreCase))
                 return (new Authorized(SeatDigest(myBase), "CHANGE", null, changePoint, view.AdminNonce.ToString(), add, remove), "");
             // An addition that does not sign its own seat must not hold the change back. A member collecting signatures may
-            // leave it out: then this node first asks each one left out itself, and refuses if any signs (as for V5 ADD). A
-            // change of the removals alone it signs without that: removals never wait on additions, and the additions are
-            // proposed again once it is carried out.
+            // leave it out: then this node first asks each one left out itself, and refuses if any signs (as for V5 ADD). So for
+            // a change of the removals alone: signed without the newcomers only when none of them answers, so removals never
+            // wait on a newcomer that is down, and a member cannot keep the ones that answer off the list a delay longer.
             if (add.Length < change.Add.Count)
             {
                 if (!RequestedByMember(req, view)) return (null, PartOfTheAdditionsReason);
-                if (add.Length > 0 && await LeftOutRefusalAsync("CHANGE", change.Add, add, remove, changePoint, view,
+                if (await LeftOutRefusalAsync("CHANGE", change.Add, add, remove, changePoint, view,
                         VbtcbTypedData.ProposeValidatorChangeDigest(change.Add, remove, changePoint, view.AdminNonce, BaseBridgeService.BaseChainId, BaseBridgeService.ContractAddress), leftOutSigned,
                         view.SeatSignatures ? SeatDigest : null) is { } leftOutSigns)
                     return (null, leftOutSigns);
