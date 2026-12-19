@@ -418,6 +418,8 @@ namespace VerifiedXCore.Bitcoin.Services
             public string Burner { get; set; } = "";
             /// <summary>The least payout the holder named (BTCExitMinPayout right after this BTCExitBurned); 0 when none.</summary>
             public long MinPayoutSats { get; set; }
+            /// <summary>The Base block the burn is in, from the final receipt the providers agree on.</summary>
+            public long BlockNumber { get; set; }
         }
 
         private static string NormalizeTxHash(string txHash)
@@ -656,10 +658,11 @@ namespace VerifiedXCore.Bitcoin.Services
                         .Where(ev => string.Equals(ev.Log.Address, ContractAddress, StringComparison.OrdinalIgnoreCase))
                         .Select(ev => (ev.Log.LogIndex?.Value ?? BigInteger.Zero, ev.Event.Burner ?? "", ev.Event.MinPayoutSats)));
                 var (ok, info, reason) = BurnAt(burns.OrderBy(b => b.LogIndex).Select(b => (b.Vfx, b.Info)).ToList(), SplitBurnId(txHash).Position, vfxExit);
+                if (info != null) info.BlockNumber = (long)(r.BlockNumber?.Value ?? 0);
                 // A positioned id met before its rules is asked again once they are reached: not a verdict on the burn.
                 var notYet = !ok && string.Equals(reason, PositionBeforeRules, StringComparison.Ordinal);
                 return BaseAnswer<BurnRead>.Yes(new BurnRead(ok ? BurnVerdict.Burned : notYet ? BurnVerdict.NotYet : BurnVerdict.NotABurn, info, reason));
-            }, b => b.Verdict + "|" + b.Info?.AmountSats + "|" + b.Info?.Destination + "|" + b.Info?.Burner?.ToLowerInvariant() + "|" + b.Info?.MinPayoutSats + "|" + b.Reason);
+            }, b => b.Verdict + "|" + b.Info?.AmountSats + "|" + b.Info?.Destination + "|" + b.Info?.Burner?.ToLowerInvariant() + "|" + b.Info?.MinPayoutSats + "|" + b.Info?.BlockNumber + "|" + b.Reason);
             return verdict.Answered ? verdict.Value : new BurnRead(BurnVerdict.NotYet, null, $"{NotYetOnBase}: {verdict.Reason}");
         }
 

@@ -4744,7 +4744,8 @@ namespace VerifiedXCore.Services
 
                     // From Globals.ExitPartRefundHeight the Base address that burned, when carried, is written as a refund names it.
                     var exitBurner = "";
-                    if ((exitGateHeight >= Globals.ExitPartRefundHeight || exitGateHeight >= Globals.ExitBurnerRequiredHeight) && jobj["BaseBurner"] is { } exitBurnerToken)
+                    if ((exitGateHeight >= Globals.ExitPartRefundHeight || exitGateHeight >= Globals.ExitBurnerRequiredHeight || exitGateHeight >= Globals.BridgeBurnOutcomeHeight)
+                        && jobj["BaseBurner"] is { } exitBurnerToken)
                     {
                         if (exitBurnerToken.Type != JTokenType.String || !BridgeBurnRefundRules.IsBurnerAddress(exitBurnerToken.ToObject<string>()))
                             return (txResult, "A bridge exit's BaseBurner is a Base address (\"0x\" and 40 lower-case hex digits).");
@@ -4760,7 +4761,7 @@ namespace VerifiedXCore.Services
                     // destination, and the least payout and burner where the exit names them.
                     if (VerifiedXCore.Bitcoin.Services.BurnAttestations.ExitRefusal(VerifiedXCore.Bitcoin.Services.BurnAttestations.BtcExit,
                             exitBurnHash, jobj["TotalAmountSats"]?.ToObject<long?>() ?? amountSats.Value, btcDestination,
-                            exitGateHeight >= Globals.ExitMinPayoutHeight && jobj["MinPayoutSats"] != null ? exitMinPayout : null,
+                            exitGateHeight >= Globals.ExitMinPayoutHeight && (jobj["MinPayoutSats"] != null || exitGateHeight >= Globals.BridgeBurnOutcomeHeight) ? exitMinPayout : null,
                             string.IsNullOrEmpty(exitBurner) ? null : exitBurner, exitGateHeight) is { } exitNotAttested)
                         return (txResult, exitNotAttested);
 
@@ -5505,7 +5506,10 @@ namespace VerifiedXCore.Services
             var colon = id.IndexOf(':');
             if (colon < 0 || !IsValidEvmTxHash32(id[..colon])) return false;
             var position = id[(colon + 1)..];
-            return position.Length is > 0 and <= 3 && position.All(c => c >= '0' && c <= '9') && (position == "0" || position[0] != '0');
+            // From BridgeBurnOutcomeHeight up to 9 digits, as BaseBridgeService.CanonicalBurnId writes a burn's position: at 3
+            // a burn at position 1000 or later in one Base transaction could be neither exited nor refunded.
+            var mostDigits = height >= Globals.BridgeBurnOutcomeHeight ? 9 : 3;
+            return position.Length > 0 && position.Length <= mostDigits && position.All(c => c >= '0' && c <= '9') && (position == "0" || position[0] != '0');
         }
 
         private static bool IsValidEvmTxHash32(string? h)

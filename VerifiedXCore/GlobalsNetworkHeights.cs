@@ -178,6 +178,10 @@ namespace VerifiedXCore
             Globals.BaseListReferenceRuleHeight = Globals.IsTestNet ? Globals.BaseListReferenceRuleTestnetHeight : Globals.BaseListReferenceRuleHeight;
             Globals.CeremonyLivenessHeight = Globals.IsTestNet ? Globals.CeremonyLivenessTestnetHeight : Globals.CeremonyLivenessHeight;
             Globals.ContractBlockReadBudgetHeight = Globals.IsTestNet ? Globals.ContractBlockReadBudgetTestnetHeight : Globals.ContractBlockReadBudgetHeight;
+            Globals.VaultAccountingV3Height = Globals.IsTestNet ? Globals.VaultAccountingV3TestnetHeight : Globals.VaultAccountingV3Height;
+            Globals.BridgeBurnOutcomeHeight = Globals.IsTestNet ? Globals.BridgeBurnOutcomeTestnetHeight : Globals.BridgeBurnOutcomeHeight;
+            Globals.BaseBurnFloorHeight = Globals.IsTestNet ? Globals.BaseBurnFloorTestnetHeight : Globals.BaseBurnFloorHeight;
+            Globals.BaseBurnFloorBlock = Globals.IsTestNet ? Globals.BaseBurnFloorTestnetBlock : Globals.BaseBurnFloorBlock;
             Globals.BridgeGiveBackMinimumHeight = Globals.IsTestNet ? Globals.BridgeGiveBackMinimumTestnetHeight : Globals.BridgeGiveBackMinimumHeight;
             Globals.SweepAndStepAgreeHeight = Globals.IsTestNet ? Globals.SweepAndStepAgreeTestnetHeight : Globals.SweepAndStepAgreeHeight;
             Globals.BtcOwnNodeRequiredHeight = Globals.IsTestNet ? Globals.BtcOwnNodeRequiredTestnetHeight : Globals.BtcOwnNodeRequiredHeight;
@@ -272,6 +276,8 @@ namespace VerifiedXCore
             Globals.FinalitySlashBurnHeight = Math.Max(Globals.FinalitySlashBurnHeight, Globals.SlashEjectionCapHeight);
             Globals.BaseBridgeV6Height = Math.Max(Globals.BaseBridgeV6Height, Globals.SeatRolesHeight);
             Globals.BaseListReferenceRuleHeight = Math.Max(Globals.BaseListReferenceRuleHeight, Globals.BaseBridgeV6Height);
+            // The floor rides on the seats' attestation, which a payout needs only from the roles height.
+            Globals.BaseBurnFloorHeight = Math.Max(Globals.BaseBurnFloorHeight, Globals.SeatRolesHeight);
             // A correction or resume list this node cannot apply as every node does (a malformed entry, one at or below the
             // burn height) stops it here, as unreadable chain epochs do.
             Services.SlashCorrections.Validate(Globals.SlashCorrections, Globals.SlashBurnHeight);
@@ -677,6 +683,11 @@ namespace VerifiedXCore
             Globals.BaseListReferenceRuleHeight = CustomTestNetReportV3RulesHeight;
             Globals.CeremonyLivenessHeight = CustomTestNetReportV3RulesHeight;
             Globals.ContractBlockReadBudgetHeight = CustomTestNetReportV3RulesHeight;
+            Globals.VaultAccountingV3Height = CustomTestNetReportV3RulesHeight;
+            Globals.BridgeBurnOutcomeHeight = CustomTestNetReportV3RulesHeight;
+            Globals.BaseBurnFloorHeight = CustomTestNetReportV3RulesHeight;
+            Globals.BaseBurnFloorBlock = 0;                                        // the rule live, no burn below it on the custom testnet
+            Globals.NoPlanRefundWaitBlocks = 600;                                // a shorter wait on the custom testnet
             Globals.BridgeGiveBackMinimumHeight = CustomTestNetReportV3RulesHeight;
             Globals.SweepAndStepAgreeHeight = CustomTestNetSecondCheckRulesHeight;
             Globals.SaleEntriesPaymentsOnlyHeight = CustomTestNetSecondCheckRulesHeight;
