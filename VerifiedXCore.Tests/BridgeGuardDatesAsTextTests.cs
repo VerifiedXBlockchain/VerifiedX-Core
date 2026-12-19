@@ -50,6 +50,29 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        /// <summary>
+        /// Whether the TZ variable sets this process's time zone. It does on Linux and macOS; .NET on Windows reads the
+        /// zone from the system and ignores it, so there the zones below cannot be switched.
+        /// </summary>
+        private static bool ZoneFollowsTz()
+        {
+            var prior = Environment.GetEnvironmentVariable("TZ");
+            try
+            {
+                Environment.SetEnvironmentVariable("TZ", "Asia/Tokyo");
+                TimeZoneInfo.ClearCachedData();
+                var tokyo = TimeZoneInfo.Local.BaseUtcOffset;
+                Environment.SetEnvironmentVariable("TZ", "America/New_York");
+                TimeZoneInfo.ClearCachedData();
+                return tokyo != TimeZoneInfo.Local.BaseUtcOffset;
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable("TZ", prior);
+                TimeZoneInfo.ClearCachedData();
+            }
+        }
+
         [Fact]
         public void FromTheHeight_TheGuardReadsALockIdAsWritten_SoItsVerdictIsTheSameInEveryTimeZone()
         {
@@ -60,12 +83,16 @@ namespace VerifiedXCore.Tests
                 (Globals.BridgeAllocationsArrayHeight, Globals.BridgeAllocationsDrawnHeight, Globals.PathAuditRulesHeight) = (1, 1, 1);
 
                 // Below the height: the verdict depended on the zone. In UTC both ids read as one date and the second
-                // transaction (so its block) was refused; in Berlin they read as two and it was taken.
-                Globals.CanonicalReadsHeight = Height + 1;
-                var utc = SecondOfTwo("UTC");
-                Assert.False(utc.Ok);
-                Assert.Contains("is already drawn on by an earlier bridge transaction within this block", utc.Reason);
-                Assert.True(SecondOfTwo("Europe/Berlin").Ok);
+                // transaction (so its block) was refused; in Berlin they read as two and it was taken. Shown only where
+                // the zone can be switched (ZoneFollowsTz); the rule from the height is checked everywhere.
+                if (ZoneFollowsTz())
+                {
+                    Globals.CanonicalReadsHeight = Height + 1;
+                    var utc = SecondOfTwo("UTC");
+                    Assert.False(utc.Ok);
+                    Assert.Contains("is already drawn on by an earlier bridge transaction within this block", utc.Reason);
+                    Assert.True(SecondOfTwo("Europe/Berlin").Ok);
+                }
 
                 // From it: two different ids are two locks in every zone, and the same id twice is still one lock.
                 Globals.CanonicalReadsHeight = Height;
