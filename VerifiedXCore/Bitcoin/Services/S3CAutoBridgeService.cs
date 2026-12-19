@@ -179,6 +179,11 @@ namespace VerifiedXCore.Bitcoin.Services
                 var comp = await WaitUntilMined(s.S3CContractUID, reqTxHash, requestDeadline, RequestPoll);
                 // On a vault the chain watches nothing is completed from here: the vault's signers pay the request and
                 // the answer says it is in the chain's hands. That is not a failure; the next step waits for the BTC.
+                // Not mined by the time no block of an ordinary producer can carry it. A holder of a share of the vault's key may
+                // still put it in a block for up to four days (LedgerIntegrityRules.AgedWithdrawalRequestRefusal), so the run
+                // does not say the funds stayed: a retry before then could withdraw twice.
+                if (!comp.Success && Attestation.BtcVaultView.IsNotMinedYet(comp.ErrorMessage))
+                { Set(s, S3CAutoBridgeStatus.Failed, $"Withdrawal request {reqTxHash} was not mined in time ({comp.ErrorMessage}). A holder of the vault's key may still mine it for up to four days: check the S3C contract's withdrawal requests before trying again."); return; }
                 if (!comp.Success && !Attestation.BtcVaultView.IsInTheChainsHands(comp.ErrorMessage))
                 { Set(s, S3CAutoBridgeStatus.Failed, $"Withdrawal completion failed: {comp.ErrorMessage}. Funds still in the S3C contract."); return; }
 

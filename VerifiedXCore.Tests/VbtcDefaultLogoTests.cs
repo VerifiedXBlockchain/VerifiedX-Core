@@ -4,6 +4,8 @@ using System.Linq;
 using System.Threading.Tasks;
 using VerifiedXCore.Bitcoin.Models;
 using VerifiedXCore.Data;
+using VerifiedXCore.Models;
+using VerifiedXCore.Models.SmartContracts;
 using VerifiedXCore.Utilities;
 using Xunit;
 
@@ -28,13 +30,13 @@ namespace VerifiedXCore.Tests
             Directory.CreateDirectory(_tempRoot);
             _priorCustomPath = Globals.CustomPath;
             Globals.CustomPath = _tempRoot;
+            NFTAssetFileUtility.AssetRootForTests = _tempRoot;   // the contracts' asset folders too, not the node's own
             DbContext.Initialize();
         }
 
         public void Dispose()
         {
-            foreach (var folder in Folders())
-                try { Directory.Delete(folder, recursive: true); } catch { }
+            NFTAssetFileUtility.AssetRootForTests = null;
             try { DbContext.CloseDB(); } catch { }
             Globals.CustomPath = _priorCustomPath;
             try { Directory.Delete(_tempRoot, recursive: true); } catch { }
@@ -78,6 +80,31 @@ namespace VerifiedXCore.Tests
                 Assert.Equal("defaultvBTC.png::150b90aa9d06f7e4fc5703ca6d7f01db", MD5Utility.MD5ListCreator(new() { NFTAssetFileUtility.DefaultVBTCLogoName }, uid));
             }
             Assert.DoesNotContain(Folders(), f => Directory.EnumerateFileSystemEntries(f).Any());
+        }
+
+        /// <summary>A vBTC token's thumbnail is made from the shared logo, as it was from the copy in its folder.</summary>
+        [Fact]
+        public async Task AVaultsThumbnail_IsMadeFromTheSharedLogo()
+        {
+            var priorValidator = Globals.ValidatorAddress;
+            Globals.ValidatorAddress = "";   // a wallet node: validators make no thumbnails
+            try
+            {
+                var uid = Uid(5);
+                SmartContractMain.SmartContractData.SaveSmartContract(new SmartContractMain
+                {
+                    SmartContractUID = uid, Name = "vBTC", MinterAddress = "xOwner", MinterName = "xOwner",
+                    SmartContractAsset = new SmartContractAsset { Name = NFTAssetFileUtility.DefaultVBTCLogoName, Extension = ".png", FileSize = 46056 },
+                    Features = new() { new SmartContractFeatures { FeatureName = FeatureName.TokenizationV2 } },
+                }, null);
+                Assert.True(await NFTAssetFileUtility.AssociateDefaultVBTCLogo(uid));
+
+                await NFTAssetFileUtility.GenerateThumbnails(uid);
+                var thumbs = Path.Combine(FolderOf(uid), "thumbs");
+                Assert.NotEmpty(Directory.EnumerateFiles(thumbs));
+                Assert.DoesNotContain(Directory.EnumerateFiles(FolderOf(uid)), f => true);   // the logo itself is not copied in
+            }
+            finally { Globals.ValidatorAddress = priorValidator; }
         }
 
         [Fact]

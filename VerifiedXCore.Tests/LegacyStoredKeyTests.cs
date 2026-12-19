@@ -193,7 +193,7 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// The other way round: a node still on the mis-imported record and an install that imported its export each keep a
-        /// row for the other's shielded identity, so a note paid to either is found on both. The record gains no row for a
+        /// row for the other's shielded identities, so a note paid to any of them is found on both. The record gains no row for a
         /// spelling of its stored bytes that no wallet stored.
         /// </summary>
         [Fact]
@@ -205,8 +205,12 @@ namespace VerifiedXCore.Tests
             string Current(string key) => VerifiedXCore.Privacy.ShieldedHdDerivation.DeriveFromPrivateKey(key).ZfxAddress;
 
             Assert.NotEqual(Current(legacy.PrivateKey), Current(imported.PrivateKey));
-            Assert.Contains(Current(imported.PrivateKey), Legacy(legacy.PrivateKey));
             Assert.Contains(Current(legacy.PrivateKey), Legacy(imported.PrivateKey));
+            // Every identity the re-imported install has, the one this build derives and the ones earlier builds derived
+            // from its stored spelling (the value with its sign byte), is also kept on the mis-imported record.
+            var onTheRecord = Legacy(legacy.PrivateKey).Append(Current(legacy.PrivateKey)).ToHashSet();
+            foreach (var identity in Legacy(imported.PrivateKey).Append(Current(imported.PrivateKey)))
+                Assert.Contains(identity, onTheRecord);
 
             var hex = legacy.PrivateKey.Length % 2 == 0 ? legacy.PrivateKey : "0" + legacy.PrivateKey;
             var storedBytes = new BigInteger(Convert.FromHexString(hex), isUnsigned: true, isBigEndian: true);

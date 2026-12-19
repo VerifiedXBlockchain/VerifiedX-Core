@@ -741,56 +741,121 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// A rung may replace as many members as its election leaves candidates for, and the replaced members are in the text
-        /// the signature covers: election evidence naming more than 256 of them, which a block takes, is admitted to the
-        /// mempool too, and the watcher sends such a pair instead of dropping it as refused for good. A replaced entry that is
-        /// no address is still refused there, and the evidence's size bound is the block's.
+        /// Elections stall at <paramref name="stall"/> with <paramref name="extra"/> more electors than the chain's own
+        /// validators, so a rung may replace more than 256 members. Restores the scheme-2 height with the returned action.
+        /// </summary>
+        private Action ManyElectors(long stall, int extra)
+        {
+            ElectionsFrom(stall);
+            var own = VrfSeed.ActiveAt;
+            var others = Enumerable.Range(0, extra).Select(i => new VerifiedXCore.Bitcoin.Models.VBTCValidator { ValidatorAddress = "x" + i.ToString("d33"), IPAddress = "10.0.0.2", RegistrationBlockHeight = 1, IsActive = true }).ToList();
+            VrfSeed.ActiveAt = h => own(h).Concat(others).ToList();
+            var priorReplace = Globals.VreeRungReplaceHeight;
+            Globals.VreeRungReplaceHeight = 1;
+            VreeElection.ClearCachesForTests();
+            return () => Globals.VreeRungReplaceHeight = priorReplace;
+        }
+
+        /// <summary>
+        /// A rung of an election with 300 more electors replacing 270 of them: two texts an elector signed for it, each a
+        /// record the election rules give. The replaced members are in the text the signature covers, and evidence naming
+        /// more than 256 of them is taken by a block.
+        /// </summary>
+        private (VreeElection.ElectionEpoch Epoch, CasterMembershipRecord Prev, CasterMembershipRecord A, CasterMembershipRecord B) ManyReplaced(long effective, V elector)
+        {
+            var (epoch, prev) = Electorate(effective);
+            Assert.True(epoch.Ranked.Count > 300);
+            var replaced = epoch.Ranked.Where(a => a != elector.Address).Take(270).ToList();
+            var a = epoch.Build(prev, 60, effective, replaced);
+            var b = epoch.Build(prev, 60, effective + 1, replaced);
+            Assert.Equal(VreeElection.SchemeVersionV2, a.SchemeVersion);
+            Assert.Equal(270, a.Replaced.Count);
+            Assert.Null(VreeElection.ReplacedRefusal(epoch.Ranked, 60, a.Replaced));
+            return (epoch, prev, SignedBy(a, elector), SignedBy(b, elector));
+        }
+
+        /// <summary>
+        /// Two records an elector signed for one rung that replaces 270 members, seen by the watcher as it sees any record
+        /// (the election's judgement of it): it pairs them, a block and the mempool take the evidence, and the next tick
+        /// sends it. Before, the watcher could not read the first record back, and admission refused the evidence for good.
         /// </summary>
         [Fact]
-        public async Task ElectionEvidenceNamingManyReplacedMembers_IsAdmittedAsABlockTakesIt_AndTheWatcherSendsIt()
+        public async Task TheWatcher_PairsAndSendsTwoTextsOfARungReplacingMoreThan256Members()
         {
             await StartTheChain(3);
             await Advance(12);
             EvidenceWatcher.ForgetForTests();
             UseWatcherAccount(Signers[0]);
             var stall = Tip - 2;
-            ElectionsFrom(stall);
-            var culprit = Signers[1];
-            var replaced = Enumerable.Range(0, 300).Select(i => "x" + i.ToString("d33")).ToList();
-            CasterMembershipRecord Many(params string[] casters)
+            var restore = ManyElectors(stall, 300);
+            try
             {
-                var r = Election(stall + 1, Epoch1, 61, casters);
-                r.SchemeVersion = VreeElection.SchemeVersionV2;
-                r.Replaced = replaced.ToList();
-                return r;
+                var culprit = Signers[1];
+                var (epoch, prev, a, b) = ManyReplaced(stall + 1, culprit);
+                VreeElection.ContentRefusal(epoch, prev, a);
+                VreeElection.ContentRefusal(epoch, prev, b);
+                var pair = Assert.Single(EvidenceWatcher.HeldPairs());
+                Assert.Equal(SlashingEvidence.OffenceKey(culprit.Address, SlashingEvidence.ElectionKind, Epoch1, 60), pair.Key);
+                var evidence = JObject.Parse(pair.Evidence);
+                Assert.Equal(270, ((JArray)evidence["A"]!["Record"]!["Replaced"]!).Count);
+
+                var tx = Sent(Signers[2], evidence);
+                Assert.True((await Verify(tx, Tip + 1)).Ok);                                   // a block takes it
+                var admitted = await Admission(tx);
+                Assert.True(admitted.Ok, admitted.Why);                                        // and so does the mempool
+
+                var sent = await EvidenceWatcher.TickAsync(DateTime.UtcNow);
+                Assert.NotNull(sent);
+                Assert.Equal(sent, Assert.Single(EvidenceWatcher.HeldPairs()).LastTransactionHash);
+                Assert.NotNull(TransactionData.GetPool().FindOne(x => x.Hash == sent));
             }
-            var evidence = TwoRecords(culprit, Many("xC1", "xC2", "xC3"), Many("xC1", "xC2", "xC4"));
-            Assert.True(SlashingEvidence.InCanonicalOrder(evidence).ToString(Formatting.None).Length <= SlashingEvidence.MaxDataChars);
-            var tx = Sent(Signers[2], evidence);
-            Assert.True((await Verify(tx, Tip + 1)).Ok);                                       // a block takes it
-            var admitted = await Admission(tx);
-            Assert.True(admitted.Ok, admitted.Why);
+            finally { restore(); }
+        }
 
-            // The watcher holds the pair: it is sent, not dropped.
-            var key = SlashingEvidence.OffenceKey(culprit.Address, SlashingEvidence.ElectionKind, Epoch1, 61);
-            DbContext.DB_Config.GetCollection<EvidenceWatcher.WatchedPair>(EvidenceWatcher.Collection).Insert(new EvidenceWatcher.WatchedPair
+        /// <summary>
+        /// The operator's SubmitEvidence route, through the validator API's host and its body check: evidence naming 270
+        /// replaced members is sent, as admission takes it. A replaced entry longer than an address is still refused, at
+        /// admission and by blocks.
+        /// </summary>
+        [Fact]
+        public async Task SubmitEvidence_TakesEvidenceOfARungReplacingMoreThan256Members_AsAdmissionDoes()
+        {
+            await StartTheChain(3);
+            await Advance(12);
+            var stall = Tip - 2;
+            var restore = ManyElectors(stall, 300);
+            try
             {
-                Key = key, Signer = culprit.Address, Kind = SlashingEvidence.ElectionKind, MessageHeight = stall + 1, DueFromHeight = stall + 1,
-                Evidence = SlashingEvidence.InCanonicalOrder(evidence).ToString(Formatting.None), FoundUtc = DateTime.UtcNow,
-            });
-            var sent = await EvidenceWatcher.TickAsync(DateTime.UtcNow);
-            Assert.NotNull(sent);
-            Assert.Equal(sent, Assert.Single(EvidenceWatcher.HeldPairs(), p => p.Key == key).LastTransactionHash);
+                var culprit = Signers[3];
+                var (_, _, a, b) = ManyReplaced(stall + 1, culprit);
+                var evidence = TwoRecords(culprit, Without(a), Without(b));
+                evidence["A"]!["Signature"] = a.Signatures[0].Signature;
+                evidence["B"]!["Signature"] = b.Signatures[0].Signature;
+                Assert.True((await Verify(Sent(Signers[0], evidence), Tip + 1)).Ok);
 
-            // An entry longer than an address is still refused at admission; no block takes it either (it is outside the
-            // grammar of the text the signature covers).
-            var junk = TwoRecords(culprit, Many("xC1", "xC2", "xC3"), Many("xC1", "xC2", "xC4"));
-            junk["B"]!["Record"]!["Replaced"]![0] = new string('x', 65);
-            var junkTx = Sent(Signers[2], junk);
-            var refused = await Admission(junkTx);
-            Assert.Contains("only the fields", refused.Why);
-            Assert.True(refused.ForGood);
-            Assert.False((await Verify(junkTx, Tip + 1)).Ok);
+                AccountData.GetAccounts().InsertSafe(new Account { Address = Signers[2].Address, PublicKey = Signers[2].Pub, PrivateKey = Signers[2].Key.secret.ToString("x") });
+                var (code, answer) = await ValidatorApiHost.PostAsync("/valapi/Validator/SubmitEvidence", new JObject { ["FromAddress"] = Signers[2].Address, ["Evidence"] = evidence }, asOperator: true);
+                Assert.Equal(System.Net.HttpStatusCode.OK, code);
+                Assert.True(answer["Success"]!.Value<bool>(), answer.ToString());
+                Assert.NotNull(TransactionData.GetPool().FindOne(x => x.Hash == answer["Hash"]!.Value<string>()));
+
+                var junk = (JObject)evidence.DeepClone();
+                junk["B"]!["Record"]!["Replaced"]![0] = new string('x', 65);
+                var junkTx = Sent(Signers[0], junk);
+                var refused = await Admission(junkTx);
+                Assert.Contains("only the fields", refused.Why);
+                Assert.True(refused.ForGood);
+                Assert.False((await Verify(junkTx, Tip + 1)).Ok);
+            }
+            finally { restore(); }
+        }
+
+        /// <summary>The record with no signatures, as evidence carries it.</summary>
+        private static CasterMembershipRecord Without(CasterMembershipRecord r)
+        {
+            var copy = JsonConvert.DeserializeObject<CasterMembershipRecord>(JsonConvert.SerializeObject(r))!;
+            copy.Signatures = new List<RecordSignature>();
+            return copy;
         }
 
         /// <summary>

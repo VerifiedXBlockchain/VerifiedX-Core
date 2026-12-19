@@ -459,9 +459,14 @@ namespace VerifiedXCore.Utilities
             
         }
         /// <summary>The per-contract asset folder (with trailing separator). scUID must already be stripped of ':'.</summary>
+        /// <summary>Test seam: the folder the contracts' asset folders are made in (null: the node's own).</summary>
+        internal static string? AssetRootForTests;
+
         private static string AssetFolder(string scUidFolder)
         {
             var assetLocation = Globals.IsTestNet != true ? "Assets" : "AssetsTestNet";
+            if (AssetRootForTests != null)
+                return AssetRootForTests + assetLocation + Path.DirectorySeparatorChar + scUidFolder + Path.DirectorySeparatorChar;
             if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
             {
                 string homeDirectory = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);

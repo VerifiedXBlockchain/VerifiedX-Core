@@ -277,7 +277,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public async Task TheRun_WaitsForTheRequestAsLongAsABlockMayCarryIt_ThenFails_WithTheFundsInTheS3CVault()
+        public async Task TheRun_WaitsForTheRequestAsLongAsABlockMayCarryIt_ThenEnds_SayingAKeyHolderMayStillMineIt()
         {
             var at = TimeUtil.GetTime();
             var clock = at;
@@ -294,12 +294,14 @@ namespace VerifiedXCore.Tests
                 Assert.False(run.IsCompleted);
                 Assert.Equal(S3CAutoBridgeStatus.WithdrawingFromS3C, state.Status);
 
-                // Past the last moment a block can carry it: the run fails, and says the funds did not move.
+                // Past the last moment an ordinary producer's block can carry it: the run ends, and does not say the funds
+                // stayed, since a holder of the vault's key may still mine the request for up to four days.
                 System.Threading.Interlocked.Exchange(ref clock, at + S3CAutoBridgeService.MinedWithinSeconds + 1);
                 Assert.Same(run, await Task.WhenAny(run, Task.Delay(10_000)));
                 Assert.Equal(S3CAutoBridgeStatus.Failed, state.Status);
-                Assert.Contains("Withdrawal completion failed", state.Error);
-                Assert.Contains("Funds still in the S3C contract", state.Error);
+                Assert.Contains("was not mined in time", state.Error);
+                Assert.Contains("may still mine it for up to four days", state.Error);
+                Assert.DoesNotContain("Funds still in the S3C contract", state.Error);
                 Assert.Equal(0.0015M, await Balance(s3c));
             }
             finally { RestoreRunSeams(); }
