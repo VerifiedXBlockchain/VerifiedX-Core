@@ -119,6 +119,47 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        /// <summary>
+        /// A user's own mint is sent from the Base address checked for its gas (derived from the public key), whether its
+        /// account is stored as an older wallet's import stored it or correctly.
+        /// </summary>
+        [Fact]
+        public async Task A_users_own_mint_is_sent_from_the_address_checked_for_gas_whatever_the_key_spelling()
+        {
+            var priorEncrypted = Globals.IsWalletEncrypted;
+            Globals.IsWalletEncrypted = false;
+            try
+            {
+                var legacy = await AccountData.RestoreAccountLegacy(HighDigitKey(), skipSave: true);
+                var correct = AccountData.CreateNewAccount(skipSave: true);
+                foreach (var account in new[] { legacy!, correct })
+                {
+                    AccountData.GetAccounts().InsertSafe(account);
+                    Assert.True(UserBridgeMintService.MintKeyReady(account.Address));
+                    var payer = ValidatorEthKeyService.DeriveBaseAddressFromAccount(account.Address);
+                    Assert.Equal(payer, UserBridgeMintService.OwnerBaseKey(AccountData.GetSingleAccount(account.Address)!)!.GetPublicAddress(), StringComparer.OrdinalIgnoreCase);
+                }
+            }
+            finally { Globals.IsWalletEncrypted = priorEncrypted; }
+        }
+
+        /// <summary>
+        /// A refund to a user's Base address (derived from its public key) is sent from the local account it belongs to,
+        /// whether that account is stored as an older wallet's import stored it or correctly.
+        /// </summary>
+        [Fact]
+        public async Task A_refund_to_a_users_Base_address_finds_its_account_whatever_the_key_spelling()
+        {
+            var legacy = await AccountData.RestoreAccountLegacy(HighDigitKey(), skipSave: true);
+            var correct = AccountData.CreateNewAccount(skipSave: true);
+            foreach (var account in new[] { legacy!, correct })
+            {
+                AccountData.GetAccounts().InsertSafe(account);
+                var baseAddress = ValidatorEthKeyService.DeriveBaseAddressFromVfxPublicKey(account.PublicKey);
+                Assert.Equal(account.Address, UserBridgeRefundService.AccountForBaseAddress(baseAddress)?.Address);
+            }
+        }
+
         [Fact]
         public void Text_that_is_not_a_stored_key_gives_no_key()
         {

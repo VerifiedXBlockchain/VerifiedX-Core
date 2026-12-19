@@ -91,7 +91,6 @@ namespace VerifiedXCore.Tests
             ["Bitcoin/Services/TokenizationService.cs|json-parse"] = 3,
             ["Bitcoin/Services/TransactionService.cs|json-parse"] = 2,
             ["Bitcoin/Services/TransactionService.cs|peer-client"] = 2,
-            ["Bitcoin/Services/UserBridgeMintService.cs|hex"] = 1,
             ["Bitcoin/Services/UserBridgeMintService.cs|json-parse"] = 1,
             ["Bitcoin/Services/VBTCCancellationVoteService.cs|json-parse"] = 1,
             ["Bitcoin/Services/VBTCCancellationVoting.cs|json-parse"] = 3,

@@ -577,9 +577,16 @@ namespace VerifiedXCore.Bitcoin.Services
         internal static bool MintKeyReady(string ownerAddress)
         {
             if (Globals.IsWalletEncrypted && Globals.EncryptPassword.Length == 0) return false;
-            var key = AccountData.GetSingleAccount(ownerAddress)?.GetKey;
-            return !string.IsNullOrEmpty(key) && key.All(Uri.IsHexDigit);
+            return KeyParsing.SigningKeyBytesFromStored(AccountData.GetSingleAccount(ownerAddress)?.GetKey) != null;
         }
+
+        /// <summary>
+        /// The owner's key on Base: the key its VFX public key is made from (<see cref="KeyParsing.SigningKeyBytesFromStored"/>),
+        /// so the mint is sent from the address <see cref="ValidatorEthKeyService.DeriveBaseAddressFromAccount"/> gives, the one
+        /// checked for gas. Null when the stored key cannot be read.
+        /// </summary>
+        internal static EthECKey? OwnerBaseKey(VerifiedXCore.Models.Account account) =>
+            KeyParsing.SigningKeyBytesFromStored(account.GetKey) is { } bytes ? new EthECKey(bytes, true) : null;
 
         /// <summary>Why a mint was not sent when the sending account's nonce could not be read or kept.</summary>
         internal const string NonceUnread = "Base could not be asked for the sending account's nonce; nothing was sent.";
@@ -701,11 +708,12 @@ namespace VerifiedXCore.Bitcoin.Services
                         return (MintSend.NotPossible, WalletLocked);
                     }
 
-                    if (privHex.Length % 2 != 0)
-                        privHex = "0" + privHex;
-
-                    var privBytes = HexByteUtility.HexToByte(privHex);
-                    var ethKey = new EthECKey(privBytes, true);
+                    var ethKey = OwnerBaseKey(account);
+                    if (ethKey == null)
+                    {
+                        BridgeLockRecord.UpdateStatus(lockId, BridgeLockStatus.Failed, errorMessage: "Private key not available.");
+                        return (MintSend.NotPossible, "Private key not available.");
+                    }
 
                     var rpcUrl = BaseBridgeService.BaseRpcUrl;
                     var contractAddress = BaseBridgeService.ContractAddress;
