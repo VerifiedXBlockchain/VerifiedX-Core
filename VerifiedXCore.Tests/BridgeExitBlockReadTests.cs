@@ -290,7 +290,7 @@ namespace VerifiedXCore.Tests
             var all = Providers(2);
             all.At(b + 20);
             var state = Cursor;
-            state.LastScannedBlock = b - 1;
+            state.LastScannedBlock = b - 1 - BaseBridgeExitWatchService.RestartRewindBlocks; // a stretch behind Base, read first
             BridgeExitSyncState.Save(state);
             var stuck = Burn();
             var later = Burn();
@@ -299,7 +299,7 @@ namespace VerifiedXCore.Tests
             var refusing = true;
             RefuseLogsOf(all, b + 5, () => refusing);
 
-            // The caster that has just started reads the restart's stretch first, then narrows down to the block.
+            // The caster reads the stretch behind Base first, then narrows down to the block.
             await PollUntil(b + 20, maxPolls: 120);
             Assert.True(Taken(later));
             Assert.False(Taken(stuck));
@@ -340,7 +340,7 @@ namespace VerifiedXCore.Tests
             var all = Providers(2);
             all.At(b + 20);
             var state = Cursor;
-            state.LastScannedBlock = b - 1;
+            state.LastScannedBlock = b - 1 - BaseBridgeExitWatchService.RestartRewindBlocks; // a stretch behind Base, read first
             BridgeExitSyncState.Save(state);
             var stuck = Burn();
             all.AddBurn(stuck, Contract, vfxExit: false, 400_000, BtcDestination, blockNumber: b + 5);
@@ -395,7 +395,7 @@ namespace VerifiedXCore.Tests
             var all = Providers(2);
             all.At(b + 20);
             var state = Cursor;
-            state.LastScannedBlock = b - 1;
+            state.LastScannedBlock = b - 1 - BaseBridgeExitWatchService.RestartRewindBlocks; // a stretch behind Base, read first
             BridgeExitSyncState.Save(state);
             var stuck = Burn();
             all.AddBurn(stuck, Contract, vfxExit: false, 400_000, BtcDestination, blockNumber: b + 5);
@@ -451,7 +451,9 @@ namespace VerifiedXCore.Tests
 
             Globals.IsBlockCaster = true;
             await PollUntil(far, maxPolls: 60);
+            await CatchUp(); // read back beside the polls, the cursor at the head
             Assert.True(Taken(burn));
+            Assert.Equal(far, Cursor.LastScannedBlock);
         }
 
         /// <summary>
@@ -466,12 +468,12 @@ namespace VerifiedXCore.Tests
             var all = Providers(2);
             all.At(b - 1);
             var state = Cursor;
-            state.LastScannedBlock = b - 1;
+            state.LastScannedBlock = b - 1 - BaseBridgeExitWatchService.RestartRewindBlocks; // a stretch behind Base, read first
             BridgeExitSyncState.Save(state);
             var burn = Burn();
             all.AddBurn(burn, Contract, vfxExit: false, 400_000, BtcDestination, blockNumber: b);
 
-            // The caster reads the restart's stretch up to the block first; then Base moves on.
+            // The caster reads the stretch up to the block first; then Base moves on.
             await PollUntil(b - 1, maxPolls: 20);
             all.At(b + 20);
             var outage = true;
@@ -697,7 +699,8 @@ namespace VerifiedXCore.Tests
 
             var kept = Assert.Single(Cursor.OpenBurns);
             Assert.Equal((open, RestartCursor - 100_000), (kept.BurnId, kept.BaseBlock));
-            Assert.Equal(RestartCursor - 100_001, Cursor.LastScannedBlock);
+            Assert.Equal(RestartCursor - 100_000, Cursor.CatchUpFromBlock); // read again by the catch-up reader
+            Assert.Equal(RestartCursor, Cursor.LastScannedBlock);
         }
 
         /// <summary>
