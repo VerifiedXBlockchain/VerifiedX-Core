@@ -49,6 +49,38 @@ namespace VerifiedXCore.Tests
             finally { (Globals.BridgeUnpayableBurnRefundHeight, Globals.BridgeBurnOutcomeHeight) = prior; }
         }
 
+        /// <summary>
+        /// A burn the seats attested with its full destination before every read of Base gave the digest: its refund, which
+        /// names the digest the casters now read, matches the row (compared by the bounded form from BridgeBurnOutcomeHeight).
+        /// </summary>
+        [Fact]
+        public async Task ABurnAttestedWithItsFullLongDestination_IsRefundedByItsDigest()
+        {
+            var prior = (Globals.BridgeUnpayableBurnRefundHeight, Globals.BridgeBurnOutcomeHeight);
+            try
+            {
+                await Start();
+                SeatTheCommittee();
+                Globals.BridgeBurnRefundHeight = Tip + 1;
+                Globals.BridgeUnpayableBurnRefundHeight = Tip + 1;
+                Globals.BridgeBurnOutcomeHeight = Tip + 1;
+                using var seats = new SeatsInForce(Signers, rolesHeight: Tip + 1);
+                const long sats = 400_000;
+                var full = "bc1q" + new string('p', 300);
+                var burn = NewBurn();
+                await Mine(Attested(new BurnAttestations.Claim
+                {
+                    BurnHash = burn, BurnType = BurnAttestations.BtcExit, AmountSats = sats, Destination = full, Burner = SeatBurner,
+                }, Signers.Take(3)));
+                Assert.Equal(full, BurnAttestations.Row(burn, BurnAttestations.BtcExit)!.Destination);
+                var digest = BaseBridgeService.BoundedDestination(full);
+                var (ok, why) = await Verify(RefundNaming(burn, sats, VBTCBridgeRefundState.UnpayableBtcDestinationReason, digest), Tip + 1);
+                Assert.True(ok, why);
+                await RefusedInBlock(RefundNaming(burn, sats, VBTCBridgeRefundState.UnpayableBtcDestinationReason, BaseBridgeService.BoundedDestination(full + "x")), "attested burn");
+            }
+            finally { (Globals.BridgeUnpayableBurnRefundHeight, Globals.BridgeBurnOutcomeHeight) = prior; }
+        }
+
         [Theory]
         [InlineData(false)]   // longer than any address
         [InlineData(true)]    // short, and no address and no registered name
