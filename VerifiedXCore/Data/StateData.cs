@@ -1487,7 +1487,7 @@ namespace VerifiedXCore.Data
                         }
 
                         if (!string.IsNullOrEmpty(vbtcScUID) && vbtcAmount.HasValue && vbtcAmount.Value > 0
-                            && PathAuditRulesAtTime(rtx.ConfirmTimestamp) && !DeferredVbtcTransferStillCovered(vbtcScUID, rtx.FromAddress, vbtcAmount.Value, asOf != null ? asOf.Height + 1 : StateWriteContext.StampHeight))
+                            && PathAuditRulesAtTime(rtx.ConfirmTimestamp) && !DeferredVbtcTransferStillCovered(vbtcScUID, rtx.FromAddress, vbtcAmount.Value, SettlementFeesHeight(asOf)))
                         {
                             // Judged again now that it falls due: nothing was taken from the sender when it was sent.
                             ErrorLogUtility.LogError($"UpdateTreiFromReserve: vBTC transfer {rtx.Hash} of {vbtcAmount.Value} on {vbtcScUID} from {rtx.FromAddress} is no longer covered by its sender's balance; not applied.", "StateData.UpdateTreiFromReserve()");
@@ -4034,6 +4034,15 @@ namespace VerifiedXCore.Data
         /// <param name="ruleHeight">The height the owner's rules are judged at: the block after the one whose time made the
         /// transfer fall due, or the block a recovery is applied in. Passed in, so a live node, a replay, a rebuild and a
         /// snapshot restore all judge one settlement alike, whatever this node's tip is when it runs.</param>
+        /// <summary>
+        /// The block a reserve settlement's sender figure is judged at: the block after the settling one, as it always was,
+        /// except where that block is Globals.VaultAccountingV3Height. There the settling block itself, below the height: the
+        /// rows settle in it, and the sweep-fee ceiling from that height would otherwise apply to it a block early.
+        /// </summary>
+        internal static long SettlementFeesHeight(Block? asOf) =>
+            asOf == null ? StateWriteContext.StampHeight
+            : asOf.Height + 1 == Globals.VaultAccountingV3Height ? asOf.Height : asOf.Height + 1;
+
         internal static bool DeferredVbtcTransferStillCovered(string scUID, string fromAddress, decimal amount, long ruleHeight)
         {
             var contract = SmartContractStateTrei.GetSmartContractState(scUID);
