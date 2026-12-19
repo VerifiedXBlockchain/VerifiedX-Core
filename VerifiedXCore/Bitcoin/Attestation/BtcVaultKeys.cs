@@ -923,7 +923,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // move height its owner moves it (a move request makes the key due, BtcVaultKeys.S3CMove): the re-key is judged
             // as any other, as an S3C ceremony its owner led. A key made on another branch is not taken for an S3C vault.
             var s3c = vault.Feature.IsS3C;
-            if (s3c && (!MoveActive(vfxHeight) || siblingOf != null)) return "an S3C vault's key is not replaced by the chain";
+            // A move's key made on another branch is taken like any re-key's (recorded retired, its coins swept to the current
+            // key), under the same rule: the set its owner named for that move.
+            if (s3c && !MoveActive(vfxHeight)) return "an S3C vault's key is not replaced by the chain";
 
             var proof = FrostDkgAttestation.ParseProof(rekey.DKGProof);
             if (proof == null) return "the re-key carries no key ceremony proof";
@@ -1130,6 +1132,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (key.RekeyDueSinceVfxHeight <= 0) return $"vault {vaultUid}'s key is not due for replacement";
             var vault = VBTCChainView.GetVault(vaultUid);
             if (vault == null || (vault.Feature.IsS3C && !MoveActive((Globals.LastBlock?.Height ?? -1) + 1))) return "an S3C vault's key is not replaced by the chain";
+            // An S3C key signs at the re-key share whatever the public pair rule says (FrostDkgAttestation.Validate).
+            if (vault.Feature.IsS3C) rekeyPercent = FrostDkgAttestation.RekeyThresholdPercent;
             if (requiredThresholdPercent != rekeyPercent)
                 return $"a re-key's ceremony uses a threshold of {rekeyPercent}%";
             return null;

@@ -3334,8 +3334,10 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (keyUid != null && !keyUid.StartsWith(Attestation.BtcVaultKeys.NextKeyHex(key) + ":", StringComparison.Ordinal))
                     return (false, "The ceremony's UID is not the one the chain fixed for this vault's next key.");
                 var run = await FrostMPCService.CoordinateDKGCeremony(keyUid ?? Attestation.BtcVaultKeys.NewKeyUid(key, ownerAddress), ownerAddress, validators,
-                    VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.RekeyThresholdPercentAt(tip + 1),
+                    VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.RekeyThresholdPercent, // an S3C key signs at the re-key share, pair rule or not
                     preSignedAuths: preSigned == null ? null : new List<VerifiedXCore.Bitcoin.FROST.Models.PreSignedLeaderAuth> { preSigned },
+                    // Exactly the named set or nothing: a remembered failure or a rerun must not leave one out.
+                    participantShortfall: n => n == named.Count ? null : $"A move is made by exactly the {named.Count} S3C validators its request names.",
                     rekeyOf: scUID, newContractUid: () => Attestation.BtcVaultKeys.NewKeyUid(key, ownerAddress));
                 var result = run.Result;
                 if (result == null || string.IsNullOrEmpty(run.ContractUID)) return (false, run.Error ?? "the key ceremony did not complete");

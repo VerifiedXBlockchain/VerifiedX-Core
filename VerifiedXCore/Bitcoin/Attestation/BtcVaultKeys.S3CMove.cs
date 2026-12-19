@@ -78,7 +78,6 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (!string.Equals(tx.ToAddress, tx.FromAddress, StringComparison.Ordinal) || tx.Amount != 0M) return "A move request sends nothing: to its owner, for 0.";
             var key = BtcAttestStore.ScriptRowForVault(uid, db);
             if (key == null || !string.Equals(key.SmartContractUID, uid, StringComparison.Ordinal)) return $"no vault {uid} is watched (a move names the vault's UID exactly)";
-            if (key.MoveRequestedAtVfxHeight > 0) return "A move of this vault is open already: its key is due until replaced.";
             if (BtcAttestStore.WithdrawalsOf(uid, VaultWithdrawalState.Pinned, db).Count > 0)
                 return "A vault with a pinned withdrawal is not moved: its Bitcoin transaction is fixed under the current key. Move it once that settles.";
             // The new pool: enough S3C validators, each one that could take part in a key ceremony now.
@@ -97,6 +96,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static void ApplyMoveRequest(Transaction tx, long vfxHeight, long blockTimestamp, LiteDatabase? db = null)
         {
             if (MoveRequestRefusal(tx, vfxHeight, db) != null) return;
+            // A move still open is given its new set (a validator it named may have gone): the key stays due from when it
+            // first fell due, so the next key's UID stays the one fixed for it, and only the set named last is taken.
             var (uid, to) = MoveRequestOf(tx)!.Value;
             var key = BtcAttestStore.ScriptRowForVault(uid, db)!;
             key.MoveRequestedAtVfxHeight = vfxHeight;
