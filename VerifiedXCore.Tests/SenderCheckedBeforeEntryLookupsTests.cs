@@ -642,6 +642,59 @@ namespace VerifiedXCore.Tests
             await RefusedAfterHeaderReads(Shield(Minter, Naming(misspelt, 0)), InexactUid);
         }
 
+        /// <summary>A shield as a wallet makes it: a VFX shield of <paramref name="amount"/>, or a vBTC shield of it from <paramref name="vault"/>.</summary>
+        private static VfxTx ValidShield(V from, decimal amount, string? vault = null)
+        {
+            var units = (ulong)(amount * 100_000_000M);
+            var blinding = VerifiedXCore.Privacy.PrivacyField.RandomCanonical();
+            var commitment = new byte[VerifiedXCore.Privacy.PlonkNative.G1CompressedSize];
+            VerifiedXCore.Privacy.PlonkNative.pedersen_commit(units, blinding, commitment);
+            var payload = new VerifiedXCore.Models.Privacy.PrivateTxPayload
+            {
+                Version = 1, Kind = "shield", Asset = vault == null ? "VFX" : "VBTC:" + vault, TransparentInput = from.Address,
+                Outs = { new VerifiedXCore.Models.Privacy.PrivateShieldedOutput { Index = 0, CommitmentB64 = Convert.ToBase64String(commitment), NoteHashB64 = Convert.ToBase64String(VerifiedXCore.Privacy.PoseidonV1.NoteHash(units, blinding)) } },
+            };
+            if (vault == null) payload.TransparentAmount = amount;
+            else { payload.VbtcContractUid = vault; payload.VbtcTransparentAmount = amount; }
+            var tx = new VfxTx
+            {
+                Timestamp = TimeUtil.GetTime(), FromAddress = from.Address, ToAddress = VerifiedXCore.Privacy.PrivacyConstants.ShieldedPoolAddress,
+                Amount = LedgerIntegrityRules.AsWrittenInABlock(vault == null ? amount : 0M), Fee = LedgerIntegrityRules.AsWrittenInABlock(0.00001M), Nonce = 0,
+                TransactionType = vault == null ? TransactionType.VFX_SHIELD : TransactionType.VBTC_V2_SHIELD,
+                Data = VerifiedXCore.Privacy.PrivateTxPayloadCodec.SerializeToJson(payload),
+            };
+            tx.BuildPrivate(Tip + 1);
+            tx.Signature = SignatureService.CreateSignature(tx.Hash, from.Key, from.Pub);
+            return tx;
+        }
+
+        /// <summary>
+        /// The controls: a VFX shield and a vBTC shield as a wallet makes them are accepted in a block and at admission, with
+        /// the shield's account check, its input cap and its contract cap in force and with them not yet in force.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task AShieldAsAWalletMakesIt_IsAccepted_OnBothSidesOfTheShieldRules(bool rulesInForce)
+        {
+            var prior = (Globals.ShieldContractsNamedHeight, Globals.TransferInputsCapHeight);
+            try
+            {
+                await Start();
+                var vault = await CreateVault(H1 + 1);
+                await Deposit(vault.Script, 500_000);
+                (Globals.ShieldContractsNamedHeight, Globals.TransferInputsCapHeight) = rulesInForce ? (Tip + 1, Tip + 1) : (Tip + 2, Tip + 2);
+                foreach (var shield in new[] { ValidShield(Minter, 1M), ValidShield(Minter, 0.002M, vault.Uid) })
+                {
+                    var (inBlock, blockWhy) = await Verify(shield, Tip + 1);
+                    Assert.True(inBlock, $"{shield.TransactionType} in a block: {blockWhy}");
+                    var (admitted, admittedWhy) = await TransactionValidatorService.VerifyTX(shield);
+                    Assert.True(admitted, $"{shield.TransactionType} at admission: {admittedWhy}");
+                }
+            }
+            finally { (Globals.ShieldContractsNamedHeight, Globals.TransferInputsCapHeight) = prior; }
+        }
+
         [Fact]
         public async Task AShieldFromAKeyWithNoAccount_IsRefusedForTheAccount_BeforeAnyContractItNamesIsLookedUp()
         {

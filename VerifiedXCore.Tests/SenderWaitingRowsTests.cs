@@ -144,12 +144,61 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public void AtAdmission_TheOverspendCheck_DoesNotReadRowsItDoesNotJudgeATransactionWith()
+        public void AtAdmission_TheOverspendCheck_DoesNotGrowWithTheDataOfTheSendersOtherWaitingRows()
         {
-            // A VFX transfer shares no debit with fee-free requests, cancels and contract creations: none is read whole.
-            void Fill(int chars) => FillWithUnlimitedKinds(25, chars, withShields: false);
-            DoesNotGrowWithTheData("the admission overspend check", Fill, () => TransactionData.DoubleSpendReplayCheck(Transfer(1M)).GetAwaiter().GetResult());
-            DoesNotGrowWithTheData("the submit route's overspend check", Fill, () => TransactionData.PendingOverspendReason(Transfer(1M)));
+            // A VFX transfer shares no debit with fee-free requests, cancels and contract creations, and shares the VFX debit
+            // with the waiting shields, which are judged with it without their data: none is read whole.
+            void Fill(int chars) => FillWithUnlimitedKinds(25, chars);
+            DoesNotGrowWithTheData("the peer admission overspend check", Fill, () => Assert.False(TransactionData.DoubleSpendReplayCheck(Transfer(1M)).GetAwaiter().GetResult()));
+            DoesNotGrowWithTheData("the submit route's overspend check", Fill, () => Assert.Null(TransactionData.PendingOverspendReason(Transfer(1M))));
+        }
+
+        /// <summary>
+        /// The waiting shields a VFX transfer is judged with, unread, still count: a transfer that together with them takes more
+        /// than the sender holds is refused through both entry points, and one that fits is not.
+        /// </summary>
+        [Fact]
+        public void AtAdmission_WaitingShieldsJudgedWithoutTheirData_StillCountAgainstTheBalance()
+        {
+            for (var i = 0; i < 4; i++)
+                Pool.InsertSafe(Row(TransactionType.VFX_SHIELD, i, Padded(DataChars), amount: 2M)); // 8 of the sender's 10 VFX
+            Assert.False(TransactionData.DoubleSpendReplayCheck(Transfer(1.5M)).GetAwaiter().GetResult());
+            Assert.Null(TransactionData.PendingOverspendReason(Transfer(1.5M)));
+            Assert.True(TransactionData.DoubleSpendReplayCheck(Transfer(2.5M)).GetAwaiter().GetResult());
+            Assert.StartsWith(SameBlockDebitGuard.ReasonPrefix, TransactionData.PendingOverspendReason(Transfer(2.5M)));
+        }
+
+        /// <summary>
+        /// For every kind, the guard over a pending row passed without its Data gives the verdict it gives over the row read
+        /// whole, and reads it whole only for a kind whose judging reads its data (<see cref="SameBlockDebitGuard.JudgingReadsData"/>).
+        /// </summary>
+        [Fact]
+        public void ForEveryKind_TheGuardOverARowWithoutItsData_GivesTheVerdictOfTheRowReadWhole()
+        {
+            var samples = new[]
+            {
+                Padded(100),
+                JsonConvert.SerializeObject(new { Function = "Recover()" }),
+                JsonConvert.SerializeObject(new { Function = "Register()", RecoveryAddress = "xRecovery" }),
+                JsonConvert.SerializeObject(new { Function = "TransferVBTCV2()", ContractUID = "vault:1", Amount = 0.5M, ToAddress = "xTo" }),
+                JsonConvert.SerializeObject(new { Function = "VBTCBridgePoolUnlock()", Allocations = new[] { new { LockId = "l", SmartContractUID = "vault:1", UnlockAmount = 0.1M } } }),
+            };
+            foreach (var type in Enum.GetValues<TransactionType>())
+                foreach (var data in samples)
+                    foreach (var amount in new[] { 1M, 4M })
+                    {
+                        var pending = Row(type, 1, data, amount: 6M, fee: 0.1M);
+                        var tx = Transfer(amount);
+                        var readWhole = 0;
+                        var lazy = SameBlockDebitGuard.CheckAgainstPending(tx, new[] { new Transaction
+                        {
+                            Hash = pending.Hash, FromAddress = pending.FromAddress, ToAddress = pending.ToAddress, Amount = pending.Amount, Fee = pending.Fee,
+                            Nonce = pending.Nonce, TransactionType = pending.TransactionType, Signature = pending.Signature, Timestamp = pending.Timestamp,
+                        } }, _ => { readWhole++; return pending; });
+                        Assert.Equal(SameBlockDebitGuard.CheckAgainstPending(tx, new[] { pending }), lazy);
+                        if (!SameBlockDebitGuard.JudgingReadsData(type))
+                            Assert.Equal(0, readWhole);
+                    }
         }
 
         /// <summary>
@@ -178,8 +227,9 @@ namespace VerifiedXCore.Tests
                 var whole = SameBlockDebitGuard.CheckAgainstPending(tx, Pool.Find(x => x.FromAddress == Sender).ToList());
                 Assert.Equal(whole, lazy);
                 Assert.Equal(fits, lazy.Ok);
-                // The shield and the creation share the VFX debit and are judged with it; the cancel and the request are not read.
-                Assert.Equal(new[] { shield.Hash, create.Hash }.OrderBy(h => h), readWhole.OrderBy(h => h));
+                // The shield and the creation share the VFX debit and are judged with it. Only the creation is read whole: its
+                // judging reads its data, the shield's does not. The cancel and the request share nothing and are not read.
+                Assert.Equal(new[] { create.Hash }, readWhole);
                 Assert.Equal(fits, TransactionData.PendingOverspendReason(tx) == null);
             }
 

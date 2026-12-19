@@ -665,11 +665,12 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// The same verdict as <see cref="CheckAgainstPending(Transaction, IEnumerable{Transaction})"/> over the sender's
         /// pending transactions passed without their Data: <paramref name="whole"/> reads one whole (null when it is gone).
-        /// A pending transaction is read whole when it shares a debit with <paramref name="tx"/> and is judged with it, or to
-        /// learn whether it does: when its debits are read from its data (<see cref="DebitsReadData"/>), unless
-        /// <paramref name="tx"/> debits VFX alone and the pending one's VFX debit is not read from its data (only a sale's
-        /// is). The rest are passed over unread, as they are passed over when read whole. Node-local: the pool's check, so
-        /// its cost does not grow with what the sender's other waiting transactions carry.
+        /// A pending transaction is read whole only when its Data is read: to learn its debits when they are read from it
+        /// (<see cref="DebitsReadData"/>), unless <paramref name="tx"/> debits VFX alone and the pending one's VFX debit is not
+        /// read from its data (only a sale's is); and when it shares a debit with <paramref name="tx"/> and the check that
+        /// judges it with <paramref name="tx"/> reads its data (<see cref="JudgingReadsData"/>). The rest are judged, or
+        /// passed over, without it, as they are when read whole. Node-local: the pool's check, so its cost does not grow
+        /// with what the sender's other waiting transactions carry.
         /// </summary>
         public static (bool Ok, string Reason) CheckAgainstPending(Transaction tx, IEnumerable<Transaction> pendingWithoutData, Func<Transaction, Transaction?> whole)
         {
@@ -686,6 +687,14 @@ namespace VerifiedXCore.Services
                 or TransactionType.VBTC_V2_BRIDGE_LOCK or TransactionType.VBTC_V2_SHIELD or TransactionType.NFT_SALE
             || Privacy.PrivateTransactionTypes.IsZkAuthorizedPrivate(type)
             || IsFunctionDispatchType(type);
+
+        /// <summary>
+        /// Whether judging a pending transaction of <paramref name="type"/> with another of its sender's (TryRegister, at
+        /// admission) reads its Data: its debits (<see cref="DebitsReadData"/>), a reserve's Recover() or Register(), a pool
+        /// unlock's credits. For any other type it reads the sender, hash, amount, fee and type alone.
+        /// </summary>
+        internal static bool JudgingReadsData(TransactionType type) =>
+            DebitsReadData(type) || type is TransactionType.RESERVE or TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK;
 
         private static (bool Ok, string Reason) AgainstPending(Transaction tx, IEnumerable<Transaction> pendingFromSameSender, Func<Transaction, Transaction?>? whole)
         {
@@ -710,9 +719,9 @@ namespace VerifiedXCore.Services
                 }
                 if (!GetDebits(p, state.BlockHeight).Any(d => keys.Contains(Canonical(d.Key, state.CanonicalUids))))
                     continue;
-                if (!read)
+                if (!read && JudgingReadsData(p.TransactionType))
                 {
-                    // Judged with this one: read whole, as the rest of the check reads more of it than its debits.
+                    // Judged with this one by a check that reads its data: read whole.
                     if (whole!(p) is not { } wholeRow)
                         continue;
                     p = wholeRow;
