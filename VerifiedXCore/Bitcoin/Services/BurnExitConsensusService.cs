@@ -512,6 +512,57 @@ namespace VerifiedXCore.Bitcoin.Services
         /// </summary>
         internal static readonly TimeSpan MostAnExitHoldsTheTurn = TimeSpan.FromSeconds(60);
 
+        /// <summary>How often a handler waiting for its turn to execute sends the casters its confirmation again (<see cref="NoteStillQueued"/>).</summary>
+        internal static TimeSpan QueuedHandlerNoticeInterval { get; set; } = TimeSpan.FromSeconds(60);
+
+        /// <summary>How recent a handler's own confirmation of itself is, at most, for the casters to take it as still holding its turn.</summary>
+        internal const long QueuedHandlerNoticeFreshSeconds = 150;
+
+        /// <summary>
+        /// The most blocks past the stuck threshold a handler that says it still holds its turn is left to it: about the
+        /// longest its turn waits behind the exits a sweep can hand it (<see cref="MaxRoundsPerSweep"/> of them, each holding
+        /// the turn up to <see cref="MostAnExitHoldsTheTurn"/> after it is sent). Past it the handler is passed over as before.
+        /// </summary>
+        internal const long QueuedHandlerMostExtraBlocks = 200;
+
+        /// <summary>
+        /// The handler of a burn whose round has reached consensus, waiting for its turn to execute: its confirmation of
+        /// itself, signed anew, goes to the other casters, who hold it as its newest (<see cref="HandlerHoldsItsTurn"/>).
+        /// The round's votes are kept as they were.
+        /// </summary>
+        private static async Task NoteStillQueued(ProcessedBurnRecord record, ConcurrentDictionary<string, BurnExitConfirmation> held)
+        {
+            var timestamp = TimeUtil.GetTime();
+            var notice = new BurnExitConfirmation
+            {
+                BaseBurnTxHash = record.BaseBurnTxHash,
+                ConfirmingCasterAddress = Globals.ValidatorAddress,
+                AgreedHandlerAddress = Globals.ValidatorAddress,
+                Signature = SignMessageWithValidatorKey(RoundVoteMessage(record, timestamp, VBTCService.NextBlockHeight)),
+                Timestamp = timestamp,
+                HandlerSignature = SignMessageWithValidatorKey(BridgeCasterConsensus.BuildConfirmationHandlerMessage(record.BaseBurnTxHash, Globals.ValidatorAddress, Globals.ValidatorAddress, timestamp)),
+            };
+            held[Globals.ValidatorAddress] = notice;
+            LogUtility.Log($"[BurnExitConsensus] {record.BaseBurnTxHash}: waiting for its turn to execute; told the casters this handler still holds it.", "BurnExitConsensusService");
+            await BroadcastToAllCasters("BurnExitConfirmation", notice);
+        }
+
+        /// <summary>
+        /// Whether another caster elected as a burn's handler is still waiting for its turn to execute, as it says: within
+        /// <see cref="QueuedHandlerMostExtraBlocks"/> blocks past the stuck threshold, this node holds the handler's own
+        /// confirmation of itself stamped within <see cref="QueuedHandlerNoticeFreshSeconds"/> of now. The stuck-exit check
+        /// leaves such a burn to its handler: counted from consensus, a handler queued behind other exits was passed over
+        /// and a new round held while it was about to pay the burn.
+        /// </summary>
+        internal static bool HandlerHoldsItsTurn(ProcessedBurnRecord r, long tip, long now)
+        {
+            var handler = r.HandlerCasterAddress;
+            if (r.Status != BurnExitStatus.ConsensusReached || handler.Length == 0 || handler == Globals.ValidatorAddress) return false;
+            if (tip - Math.Max(r.DetectedAtBlock, r.StateSinceBlock) > STUCK_EXIT_BLOCK_THRESHOLD + QueuedHandlerMostExtraBlocks) return false;
+            return _confirmations.TryGetValue(r.BaseBurnTxHash, out var held) && held.TryGetValue(handler, out var own)
+                && own.AgreedHandlerAddress == handler && Math.Abs(now - own.Timestamp) <= QueuedHandlerNoticeFreshSeconds;
+        }
+
         /// <summary>
         /// Whether the transaction this caster sent for the exit is in a committed block whose state is applied, so the locks
         /// it drew read as drawn: one lookup in the recent blocks' transaction hashes (Globals.MemBlocks, filled as a block is
@@ -1196,7 +1247,10 @@ namespace VerifiedXCore.Bitcoin.Services
             // Step 7: If this caster is the handler, execute
             if (winner.ProposerCasterAddress == Globals.ValidatorAddress && Globals.IsBlockCaster)
             {
-                await ExecutionGate.WaitAsync();
+                // Queued behind other exits, the handler tells the casters it still holds the burn's turn
+                // (HandlerHoldsItsTurn): they leave it to the handler instead of passing it over as stuck.
+                while (!await ExecutionGate.WaitAsync(QueuedHandlerNoticeInterval))
+                    await NoteStillQueued(record, confirmDict);
                 try
                 {
                     // Waiting its turn, the round's votes may no longer carry the committee that judges the exit: then the
@@ -1450,11 +1504,14 @@ namespace VerifiedXCore.Bitcoin.Services
         /// time a round counts confirmations over. To every other caster when this node held none from that caster for the
         /// burn, or one at least <see cref="RetryBackoffBaseSeconds"/> older (a later round's): at most that often for
         /// each caster. A newer one naming another committee caster as handler, sooner than that, only to the handler it
-        /// names, whose round counts it: one message from each caster for each, however often a caster changes its vote.
+        /// names, whose round counts it: one message from each caster for each, however often a caster changes its vote. A
+        /// handler's confirmation of itself is not passed on: the handler sends it to every caster itself.
         /// </summary>
         internal static ConfirmationRelay RelayOf(BurnExitConfirmation taken, BurnExitConfirmation? before, HashSet<string> committee, long now)
         {
             if (Math.Abs(now - taken.Timestamp) > BridgeCasterConsensus.PROPOSAL_MAX_SKEW_SECONDS) return ConfirmationRelay.None;
+            // A handler's confirmation of itself it sends to every caster itself (its own vote, or that it still holds its turn).
+            if (string.Equals(taken.ConfirmingCasterAddress, taken.AgreedHandlerAddress, StringComparison.Ordinal)) return ConfirmationRelay.None;
             if (before == null || taken.Timestamp - before.Timestamp >= RetryBackoffBaseSeconds) return ConfirmationRelay.ToAll;
             return !string.Equals(taken.AgreedHandlerAddress, before.AgreedHandlerAddress, StringComparison.Ordinal)
                 && committee.Contains(taken.AgreedHandlerAddress ?? "")
@@ -2551,7 +2608,9 @@ namespace VerifiedXCore.Bitcoin.Services
                              r.Status == BurnExitStatus.FrostInProgress) &&
                             currentBlock - Math.Max(r.DetectedAtBlock, r.StateSinceBlock) > STUCK_EXIT_BLOCK_THRESHOLD
                             // A round still running here (waiting for its turn to execute) is not stuck: it is left to finish.
-                            && !RoundRunning(r.BaseBurnTxHash))
+                            && !RoundRunning(r.BaseBurnTxHash)
+                            // Nor is one whose handler elsewhere says it is still waiting for its turn.
+                            && !HandlerHoldsItsTurn(r, currentBlock, TimeUtil.GetTime()))
                 .ToList();
 
             foreach (var stuck in stuckExits)

@@ -624,5 +624,103 @@ namespace VerifiedXCore.Tests
             HandleBurnExitConfirmation(Confirmation(voter, burn, handler.Address, now + 300));
             await UntilSent(5);
         }
+
+        // ── A handler waiting for its turn ───────────────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// A handler with consensus waits for its turn to execute behind its other exits. It now sends the casters its
+        /// confirmation of itself again while it waits, signed anew; the round's votes are kept as they were.
+        /// </summary>
+        [Fact]
+        public async Task AHandlerWaitingForItsTurn_TellsTheCastersItStillHoldsIt()
+        {
+            BaseHoldsTheBurns();
+            var record = Track(0x0646);
+            var burn = record.BaseBurnTxHash;
+            await AwayFromAWindowEdge();
+            var ranked = Enumerable.Range(0, 2).Select(_ => new Caster()).OrderBy(c => HashOf(c, burn), StringComparer.OrdinalIgnoreCase).ToList();
+            BecomeMe(ranked[0]);                                                       // this node has the lowest hash: the handler
+            var voters = new List<Caster> { Join(ranked[1]) };
+            while (1 + voters.Count < RequiredCasterSignatures) voters.Add(Join(new Caster()));
+            var requests = new PeerRequests();
+            VerifiedXCore.Utilities.NodeHttp.PeerHandlerForTests = requests;
+            Globals.BlockCasters = new ConcurrentBag<Peers>(new[] { new Peers { ValidatorAddress = voters[0].Address, PeerIP = "10.85.6.2" } });
+            foreach (var c in voters) HandleBurnExitConfirmation(Confirmation(c, burn, _me.Address));
+            int OwnConfirmationsSent() => requests.Sent.Count(r => r.Url.EndsWith("/BurnExitConfirmation")
+                && Newtonsoft.Json.Linq.JObject.Parse(r.Body)["ConfirmingCasterAddress"]?.ToString() == _me.Address
+                && Newtonsoft.Json.Linq.JObject.Parse(r.Body)["AgreedHandlerAddress"]?.ToString() == _me.Address);
+
+            var gate = StaticOf<SemaphoreSlim>("ExecutionGate");
+            var priorInterval = QueuedHandlerNoticeInterval;
+            await gate.WaitAsync();                                                    // another exit holds the turn
+            var released = false;
+            try
+            {
+                QueuedHandlerNoticeInterval = TimeSpan.FromSeconds(1);
+                var round = Round(burn);
+                for (var i = 0; i < 400 && record.Status != BurnExitStatus.ConsensusReached; i++) await Task.Delay(100);
+                Assert.Equal(BurnExitStatus.ConsensusReached, record.Status);
+                var votes = record.ConsensusVotes.Select(v => v.Signature).ToList();
+                for (var i = 0; i < 100 && OwnConfirmationsSent() < 3; i++) await Task.Delay(100);
+                Assert.True(OwnConfirmationsSent() >= 3, $"{OwnConfirmationsSent()} of its own confirmations sent");   // its vote, then notices
+                Assert.Equal(votes, record.ConsensusVotes.Select(v => v.Signature).ToList());
+                gate.Release();
+                released = true;
+                await round;
+            }
+            finally
+            {
+                if (!released) gate.Release();
+                QueuedHandlerNoticeInterval = priorInterval;
+            }
+        }
+
+        /// <summary>
+        /// Another caster elected with consensus is waiting for its turn and says so: past the stuck threshold the check
+        /// leaves the burn to it, where it passed the handler over and held a new round. Not without a recent notice from
+        /// the handler, and not past <see cref="QueuedHandlerMostExtraBlocks"/> blocks beyond the threshold: then the
+        /// handler is passed over as before.
+        /// </summary>
+        [Fact]
+        public async Task AQueuedHandlerThatSaysSo_IsNotPassedOver_UntilItsNoticeIsOld_OrItHasWaitedTooLong()
+        {
+            BaseHoldsTheBurns();
+            var record = Track(0x0647);
+            var burn = record.BaseBurnTxHash;
+            await AwayFromAWindowEdge();
+            var handler = Join(MeAndLower(burn, 1)[0]);
+            var voters = new List<Caster>();
+            while (2 + voters.Count < RequiredCasterSignatures) voters.Add(Join(new Caster()));
+            HandleBurnExitProposal(Proposal(handler, burn));
+            foreach (var c in voters.Append(handler))
+                HandleBurnExitConfirmation(Confirmation(c, burn, handler.Address));
+            await Round(burn);
+            Assert.Equal(BurnExitStatus.ConsensusReached, record.Status);
+            Assert.Equal(handler.Address, record.HandlerCasterAddress);
+            var agreedAt = record.StateSinceBlock;
+
+            // Past the threshold, with no word from the handler since the round: it would be passed over.
+            var now = TimeUtil.GetTime();
+            Assert.False(HandlerHoldsItsTurn(record, agreedAt + 51, now));
+            // The handler says it is still waiting for its turn.
+            HandleBurnExitConfirmation(Confirmation(handler, burn, handler.Address));
+            Assert.True(HandlerHoldsItsTurn(record, agreedAt + 51, now));
+            Globals.LastBlock = new Block { Height = agreedAt + 51 };
+            await StuckCheck();
+            Assert.Equal(BurnExitStatus.ConsensusReached, record.Status);
+            Assert.Equal(handler.Address, record.HandlerCasterAddress);
+            Assert.Empty(record.PassedOverHandlers);
+
+            // A notice older than it may be is no word from the handler.
+            Assert.False(HandlerHoldsItsTurn(record, agreedAt + 51, now + QueuedHandlerNoticeFreshSeconds + 1));
+
+            // Waited past the most a queue can last: passed over though it still says it waits.
+            HandleBurnExitConfirmation(Confirmation(handler, burn, handler.Address, TimeUtil.GetTime() + 1));
+            BaseBridgeService.BurnEventsForTests = (hash, vfxExit) => (false, null, "Could not read the receipt"); // the new round waits on Base
+            Globals.LastBlock = new Block { Height = agreedAt + 50 + QueuedHandlerMostExtraBlocks + 1 };
+            await StuckCheck();
+            Assert.Equal(BurnExitStatus.Pending, record.Status);
+            Assert.Equal(new[] { handler.Address }, record.PassedOverHandlers.Keys);
+        }
     }
 }
