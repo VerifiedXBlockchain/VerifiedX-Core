@@ -1228,7 +1228,7 @@ namespace VerifiedXCore.Services
         /// time opens a rung for a block the chain moved through. A stall also reads as opening the epochs of the blocks next to
         /// it whose next two blocks reach past it (at most two on each side), with the rungs its length opened. The stand is
         /// also read as this node saw it: from when it took E - 1 as its tip to when it took E (<see cref="NoteArrival"/>,
-        /// synced, within the window, kept across restarts); the longer reading counts, so producers that stamp the blocks
+        /// while following the chain, within the window, since this process started); the longer reading counts, so producers that stamp the blocks
         /// after a stall at its start hide it only from a node that was not following the chain through it.</para>
         /// <para>Not refused: a record this node holds or its own block at E carries, and rung 0 of a rotation, which opens
         /// at the lapse with no stall. Refused: a record above the next block (this node does not hold the block its stall is
@@ -1283,7 +1283,8 @@ namespace VerifiedXCore.Services
                     ? Math.Max(next, effective + 1 < tip.Height ? BlockAt(effective + 2)?.Timestamp ?? next : next) : null)
                 : Globals.LastBlockAddedHeight == tip.Height && Globals.IsChainSynced ? Math.Max(carrier.Timestamp, Globals.LastBlockAddedTimestamp) : carrier.Timestamp;
             // What this node saw itself, whatever the blocks are stamped: how long it held E - 1 as its tip before E came.
-            long? seen = ArrivalAt(effective - 1) is { } tookStall && ArrivalAt(effective) is { } tookNext ? tookNext - tookStall : null;
+            long? seen = ArrivalAt(effective - 1) is { } tookStall && ArrivalAt(effective) is { } tookNext
+                ? Math.Min(tookNext - tookStall, SlashingEvidence.WindowBlocks * Globals.BlockTime / 1_000) : null;   // a clock jump is believed no further than the window
             if ((stalled == null || arrived == null) && seen == null) return $"this node does not hold the blocks at {effective - 1} to {effective + 1}";
             stood = Math.Max(stalled != null && arrived != null ? arrived.Value - stalled.Timestamp : 0, seen ?? 0);
             if (stood < ElectSeconds) return $"the chain did not stall at {effective - 1}: it stood {stood}s there, and an election opens at {ElectSeconds}s";
@@ -1294,7 +1295,7 @@ namespace VerifiedXCore.Services
 
         // ── When this node took each block ──────────────────────────────────────────────────────
 
-        /// <summary>When this node took each block it holds as its tip, synced, inside the evidence window: node-local, kept across restarts.</summary>
+        /// <summary>When this node took each block as its tip while following the chain, inside the evidence window, since it started: node-local.</summary>
         public const string ArrivalCollection = "vree_block_arrivals";
 
         public sealed class BlockArrival
@@ -1308,12 +1309,13 @@ namespace VerifiedXCore.Services
         private static LiteDB.ILiteCollection<BlockArrival>? Arrivals() => DbContext.DB_Config?.GetCollection<BlockArrival>(ArrivalCollection);
 
         /// <summary>
-        /// A block was stored as the tip (BlockchainData.AddBlock). Only on a synced node: one downloading takes blocks as they
-        /// come, and a pause in its download is no stall. At most the evidence window is kept.
+        /// A block was stored as the tip (BlockchainData.AddBlock). Only on a node following the chain: synced, not resyncing,
+        /// and with no peer known to be past the next block. One catching up takes blocks as they come, and a pause in its
+        /// download is no stall. At most the evidence window is kept.
         /// </summary>
         internal static void NoteArrival(long height, long at)
         {
-            if (!Globals.IsChainSynced || height < 0) return;
+            if (!Globals.IsChainSynced || Globals.IsResyncing || height < 0 || PeersKnownPast(height + 1)) return;
             try
             {
                 var arrivals = Arrivals();
@@ -1324,11 +1326,20 @@ namespace VerifiedXCore.Services
             catch (Exception ex) { ErrorLogUtility.LogError($"Noting when block {height} came: {ex.Message}", "VreeElection.NoteArrival()"); }
         }
 
-        /// <summary>The tip moved down (a rollback or restore): the times of the blocks above it are of blocks no longer held.</summary>
-        internal static void ForgetArrivalsAbove(long height)
+        /// <summary>Whether a peer this node knows reports a height past <paramref name="height"/>: this node is behind.</summary>
+        private static bool PeersKnownPast(long height) =>
+            Globals.Nodes.Values.Any(n => n.NodeHeight > height) || Globals.ValidatorNodes.Values.Any(n => n.NodeHeight > height)
+            || Globals.BlockCasterNodes.Values.Any(n => n.NodeHeight > height);
+
+        /// <summary>
+        /// The tip moved down to <paramref name="height"/> (a rollback or restore), or the node started (0): the times of the
+        /// blocks from it up are gone. The tip's own is of when it was first taken, before the branch now left; a restart's
+        /// are of a chain this process did not follow.
+        /// </summary>
+        internal static void ForgetArrivalsFrom(long height)
         {
-            try { Arrivals()?.DeleteMany(x => x.Id > height); }
-            catch (Exception ex) { ErrorLogUtility.LogError($"Forgetting when blocks above {height} came: {ex.Message}", "VreeElection.ForgetArrivalsAbove()"); }
+            try { Arrivals()?.DeleteMany(x => x.Id >= height); }
+            catch (Exception ex) { ErrorLogUtility.LogError($"Forgetting when blocks from {height} came: {ex.Message}", "VreeElection.ForgetArrivalsFrom()"); }
         }
 
         /// <summary>When this node took the block at <paramref name="height"/> as its tip, if it noted it.</summary>

@@ -294,6 +294,58 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// This node took a block two hours ago, followed a branch above it, and rolled back to it (fork recovery). The block it
+        /// then takes on top of it reads no stall: the time it spent on the branch it left is no stand of the chain at that block.
+        /// </summary>
+        [Fact]
+        public async Task ABlockTakenAgainAfterARollback_ReadsNoStall()
+        {
+            await StartTheChain(3);
+            var start = Tip;
+            await Craft(Ordinary(16));
+            ElectionsFrom(start + 10);
+            var kept = Tip - 1;
+            VreeElection.NoteArrival(kept, TimeUtil.GetTime() - StoodSeconds);   // as this node first took it, two hours ago
+            Assert.True(await BlockRollbackUtility.RollbackBlocksFast(1));
+            Assert.Equal(kept, Tip);
+            Assert.Null(VreeElection.ArrivalAt(kept));
+            Assert.True(await Take(Next()));
+            await AsValidator(Signers[0], async () =>
+            {
+                await Task.CompletedTask;
+                Assert.Contains($"did not stall at {kept}", VreeElection.NeverOpenedRefusal(RungOf(kept + 1, 0)));
+            });
+        }
+
+        /// <summary>
+        /// A synced node that fell behind (its peers are five blocks past it) catches up: the blocks it takes then are not
+        /// noted as taken while following the chain, so the time it was behind reads as no stall.
+        /// </summary>
+        [Fact]
+        public async Task CatchingUpAfterFallingBehind_ReadsNoStall()
+        {
+            var peer = "10.9.9.9";
+            try
+            {
+                await StartTheChain(3);
+                var start = Tip;
+                await Craft(Ordinary(16));
+                ElectionsFrom(start + 10);
+                var behind = Tip;
+                VreeElection.NoteArrival(behind, TimeUtil.GetTime() - StoodSeconds);   // as this node took it, before it fell behind
+                Globals.Nodes[peer] = new NodeInfo { NodeIP = peer, NodeHeight = behind + 5 };
+                for (var i = 0; i < 3; i++) Assert.True(await Take(Next()));
+                Assert.Null(VreeElection.ArrivalAt(behind + 1));
+                await AsValidator(Signers[0], async () =>
+                {
+                    await Task.CompletedTask;
+                    Assert.Contains($"did not stall at {behind}", VreeElection.NeverOpenedRefusal(RungOf(behind + 1, 0)));
+                });
+            }
+            finally { Globals.Nodes.TryRemove(peer, out _); }
+        }
+
+        /// <summary>
         /// A record whose signature list is missing (JSON null) is refused on the announce route like any lone text for a block
         /// the chain moved through, and in a membership pull it is left out without the rest of the peer's answer.
         /// </summary>
