@@ -64,5 +64,35 @@ namespace VerifiedXCore.Tests
                 BurnAttestations.ResetReadsForTests();
             }
         }
+
+        /// <summary>A refund of an exit to VFX is read first as one to Bitcoin: that read is no miss, and an honest asker's refunds are all signed.</summary>
+        [Fact]
+        public async Task ValidRefundsOfExitsToVfx_AreNoMisses()
+        {
+            await Start();
+            using var seats = new SeatsInForce(Signers, rolesHeight: Tip);
+            var me = Signers[0];
+            AccountData.GetAccounts().InsertSafe(new Account { Address = me.Address, PublicKey = me.Pub, PrivateKey = me.Key.secret.ToString("x"), IsValidating = true });
+            var (priorAddress, priorSeam) = (Globals.ValidatorAddress, BaseBridgeService.BurnEventsForTests);
+            Globals.ValidatorAddress = me.Address;
+            var burns = Enumerable.Range(0, 4).Select(_ => NewBurn()).ToList();
+            BaseBridgeService.BurnEventsForTests = (hash, vfxExit) => burns.Contains(hash) && vfxExit
+                ? (true, new BaseBridgeService.BurnEventInfo { AmountSats = 5_000, Destination = Minter.Address, Burner = SeatBurner }, "")
+                : (false, null, "not a burn of this kind");
+            BurnAttestations.ResetReadsForTests();
+            try
+            {
+                foreach (var burn in burns)
+                {
+                    var answer = await BurnAttestations.SignAsync(new BurnAttestations.Claim { BurnHash = burn, BurnType = BurnAttestations.Refund, AmountSats = 5_000, Burner = SeatBurner }, 1, Signers[1].Address);
+                    Assert.True(answer.Signature != null, answer.Refusal);
+                }
+            }
+            finally
+            {
+                (Globals.ValidatorAddress, BaseBridgeService.BurnEventsForTests) = (priorAddress, priorSeam);
+                BurnAttestations.ResetReadsForTests();
+            }
+        }
     }
 }

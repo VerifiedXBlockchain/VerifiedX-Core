@@ -45,6 +45,20 @@ namespace VerifiedXCore.Tests
                 Assert.True((await BaseBridgeService.ReadBurnAsync(third, vfxExit: false)).NotYet);
                 Assert.True((await BaseBridgeService.ReadBurnAsync(third, vfxExit: false)).NotYet);
                 Assert.Equal(5, reads);                                                         // "not yet" is not kept
+
+                // The rules a read is judged by change (the path-audit height is reached): what was kept is read again.
+                final = true;
+                var priorRules = (Globals.PathAuditRulesHeight, Globals.LastBlock);
+                try
+                {
+                    Globals.LastBlock = new VerifiedXCore.Models.Block { Height = 100 };
+                    Globals.PathAuditRulesHeight = 50;
+                    await BaseBridgeService.ReadBurnAsync(Burn, vfxExit: false);
+                    Assert.Equal(6, reads);                                                     // from the rules: read again
+                    await BaseBridgeService.ReadBurnAsync(Burn, vfxExit: false);
+                    Assert.Equal(6, reads);                                                     // and kept under them
+                }
+                finally { (Globals.PathAuditRulesHeight, Globals.LastBlock) = priorRules; }
             }
             finally { BaseBridgeService.BurnEventsForTests = prior; }
         }

@@ -773,6 +773,11 @@ namespace VerifiedXCore.Bitcoin.Services
         {
             var url = BaseBridgeService.BaseRpcUrl;
             var (check, reason) = await CheckChainAsync(url);
+            // With the fan-out, the first provider on Base that can be reached leads when the configured first cannot: one
+            // provider down no longer stops every send.
+            if (check != BaseProviderCheck.OnBase && SendFanOut)
+                foreach (var other in DistinctProviders().Where(u => !string.Equals(u, url, StringComparison.OrdinalIgnoreCase)))
+                    if ((await CheckChainAsync(other)).Item1 == BaseProviderCheck.OnBase) { (url, check) = (other, BaseProviderCheck.OnBase); break; }
             if (check != BaseProviderCheck.OnBase) throw new BaseProviderException($"Base cannot be sent to: {reason}");
             var rpc = Rpc(url);
             // Every provider on Base, not the first alone, takes what is sent and answers what it is built on (BaseSendFanOut).

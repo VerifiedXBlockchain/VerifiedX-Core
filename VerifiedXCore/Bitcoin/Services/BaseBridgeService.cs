@@ -593,7 +593,9 @@ namespace VerifiedXCore.Bitcoin.Services
         /// </summary>
         public static async Task<BurnRead> ReadBurnAsync(string txHash, bool vfxExit)
         {
-            var key = (CanonicalBurnId(txHash) ?? (txHash ?? "").Trim().ToLowerInvariant()) + (vfxExit ? "|vfx" : "|btc");
+            // Kept under the rules a read is judged by (which burns of a transaction an id names changes at the path-audit rules).
+            var rules = (Globals.LastBlock?.Height ?? -1) + 1 >= Globals.PathAuditRulesHeight ? "|audit" : "|before";
+            var key = (CanonicalBurnId(txHash) ?? (txHash ?? "").Trim().ToLowerInvariant()) + (vfxExit ? "|vfx" : "|btc") + rules;
             if (_keptBurnReads.TryGetValue(key, out var kept)) return kept.Read;
             var mine = new TaskCompletionSource<BurnRead>(TaskCreationOptions.RunContinuationsAsynchronously);
             var running = _burnReadsInFlight.GetOrAdd(key, mine.Task);

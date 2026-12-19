@@ -256,13 +256,6 @@ namespace VerifiedXCore.Bitcoin.Services
         /// </summary>
         private static async Task<BaseBridgeService.BurnRead> ReadAsync(string burnHash, bool vfxExit, string asker)
         {
-            var read = await ReadOrShareAsync(burnHash, vfxExit, asker);
-            NoteIfMiss(asker, $"{Hash(burnHash)}|{vfxExit}", read);
-            return read;
-        }
-
-        private static async Task<BaseBridgeService.BurnRead> ReadOrShareAsync(string burnHash, bool vfxExit, string asker)
-        {
             var key = $"{Hash(burnHash)}|{vfxExit}";
             while (true)
             {
@@ -474,6 +467,8 @@ namespace VerifiedXCore.Bitcoin.Services
             // small to pay: a burn Base shows is not one to Bitcoin is read as one to VFX.
             if (c.BurnType == Refund && !read.Ok && !read.NotYet)
                 read = await ReadAsync(c.BurnHash, vfxExit: true, asker);
+            // A miss counts once the read the ask ends on shows no burn: a refund's first read, of the other kind, does not.
+            NoteIfMiss(asker, Hash(c.BurnHash), read);
             if (!read.Ok || read.Info == null) return (null, $"this seat's read of Base does not show the burn: {read.Reason}");
             var info = read.Info;
             if (info.AmountSats != c.AmountSats) return (null, $"Base shows {info.AmountSats} sats burned, not {c.AmountSats}");
