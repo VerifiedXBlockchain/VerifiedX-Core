@@ -391,6 +391,44 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The cleanup keeps every share whose group key the chain knows a vault by in any spelling, though no recorded vault
+        /// key has it: a vault made before keys were recorded (only its contract row carries the key), and a key two
+        /// contracts on chain carry (the share left filed under its session id for an operator to bind). A share whose key
+        /// nothing carries is deleted once its month is past.
+        /// </summary>
+        [Fact]
+        public void The_cleanup_keeps_a_share_of_a_vault_made_before_keys_were_recorded_and_one_left_for_an_operator()
+        {
+            var now = TimeUtil.GetTime();
+            var old = now - FrostKeyBackupService.AbandonedShareDays * 24L * 3600 - 3600;
+            var records = DbContext.DB_vBTC.GetCollection<FrostValidatorKeyStore>("rsrv_frost_validator_keys");
+            void File(string uid, string groupKey) =>
+                records.Insert(new FrostValidatorKeyStore { SmartContractUID = uid, ValidatorAddress = _me, KeyPackage = "share-of-" + uid, GroupPublicKey = groupKey, CreatedTimestamp = old });
+            var legacyKey = new string('5', 64);
+            var sharedKey = new string('6', 64);
+            File("session-of-a-legacy-vault", "02" + legacyKey);        // the contract row spells it x-only
+            File("session-two-contracts-carry", "0x" + sharedKey.ToUpperInvariant());
+            File("abandoned:3", "02" + new string('7', 64));
+            DbContext.DB_vBTC.GetCollection<VerifiedXCore.Bitcoin.Models.VBTCContractV2>(DbContext.RSRV_VBTC_V2_CONTRACTS)
+                .Insert(new VerifiedXCore.Bitcoin.Models.VBTCContractV2 { SmartContractUID = "legacy-vault:1", OwnerAddress = _me, DepositAddress = "bc1qlegacy", FrostGroupPublicKey = legacyKey, ValidatorAddressesSnapshot = new List<string>(), DKGProof = "" });
+            var prior = FrostKeyShareBinding.OnChainVaultKeys;
+            FrostKeyShareBinding.OnChainVaultKeys = () => new List<(string, string)> { ("vault-a", sharedKey), ("vault-b", "02" + sharedKey) };
+            try
+            {
+                Assert.Equal(1, FrostKeyBackupService.DeleteAbandonedKeyPackages(now));
+                var left = records.FindAll().Select(r => r.SmartContractUID).OrderBy(u => u, StringComparer.Ordinal).ToArray();
+                Assert.Equal(new[] { "session-of-a-legacy-vault", "session-two-contracts-carry" }, left);
+
+                // Chain state that cannot be read deletes nothing.
+                File("abandoned:4", "02" + new string('8', 64));
+                FrostKeyShareBinding.OnChainVaultKeys = () => throw new InvalidOperationException("chain state unreadable");
+                Assert.Equal(0, FrostKeyBackupService.DeleteAbandonedKeyPackages(now));
+                Assert.Equal(3, records.Count());
+            }
+            finally { FrostKeyShareBinding.OnChainVaultKeys = prior; }
+        }
+
+        /// <summary>
         /// A key holder that has stopped validating is found from its shares' filings without reading all of them on every
         /// use (they are read again once a share is added; BtcAttest21_VaultRekeyTests' exited-holder cases keep what it finds).
         /// </summary>

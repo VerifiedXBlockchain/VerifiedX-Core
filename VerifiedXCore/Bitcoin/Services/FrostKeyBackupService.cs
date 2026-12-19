@@ -1342,8 +1342,9 @@ namespace VerifiedXCore.Bitcoin.Services
 
         /// <summary>
         /// Deletes this node's shares of ceremonies made over <see cref="AbandonedShareDays"/> days before
-        /// <paramref name="nowSeconds"/> whose key the chain does not record: no contract or vault key under the share's id,
-        /// and its group key is no recorded vault key's, current or retired. A ceremony's vault is minted soon after it or
+        /// <paramref name="nowSeconds"/> whose key the chain does not know: no contract or vault key under the share's id,
+        /// and its group key (in any spelling) is no recorded vault key's, current or retired, no vault contract's on chain,
+        /// and no kept vault contract row's. When in doubt the share is kept: a deleted share cannot be had back. A ceremony's vault is minted soon after it or
         /// never, so these are the shares of ceremonies led and abandoned; a share of any key the chain records is never
         /// deleted. Only on a node synced with the chain, whose vault keys can be read. Returns the ids deleted.
         /// </summary>
@@ -1354,15 +1355,32 @@ namespace VerifiedXCore.Bitcoin.Services
             var candidates = FrostValidatorKeyStore.FiledBefore(nowSeconds - AbandonedShareDays * 24L * 3600)
                 .Where(r => !string.IsNullOrEmpty(r.Uid)).ToList();
             if (candidates.Count == 0) return 0;
-            var recordedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var key in attest.GetCollection<VerifiedXCore.Bitcoin.Attestation.VaultDepositScriptRow>(VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Scripts).FindAll())
-                if (VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.GroupKey(key) is { Length: > 0 } groupKey) recordedKeys.Add(groupKey.Trim());
+            // Every group key the chain knows a vault by: the recorded vault keys (current or retired), every vault contract
+            // on chain, and the vault contract rows kept before keys were recorded. A key in any of them is kept, also one
+            // several contracts carry (left for an operator to bind). Any of them that cannot be read: nothing is deleted.
+            var recordedKeys = new HashSet<string>(StringComparer.Ordinal);
+            try
+            {
+                foreach (var key in attest.GetCollection<VerifiedXCore.Bitcoin.Attestation.VaultDepositScriptRow>(VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Scripts).FindAll())
+                    recordedKeys.Add(VerifiedXCore.Bitcoin.FROST.FrostKeyShareBinding.NormalizeKey(VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.GroupKey(key)));
+                foreach (var (_, groupKey) in VerifiedXCore.Bitcoin.FROST.FrostKeyShareBinding.OnChainVaultKeys())
+                    recordedKeys.Add(VerifiedXCore.Bitcoin.FROST.FrostKeyShareBinding.NormalizeKey(groupKey));
+                foreach (var contract in DbContext.DB_vBTC.GetCollection<VBTCContractV2>(DbContext.RSRV_VBTC_V2_CONTRACTS).FindAll())
+                    recordedKeys.Add(VerifiedXCore.Bitcoin.FROST.FrostKeyShareBinding.NormalizeKey(contract.FrostGroupPublicKey));
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"[FROST Backup] The vault keys on chain could not all be read; no share is deleted: {ex.Message}", "FrostKeyBackupService.DeleteAbandonedKeyPackages");
+                return 0;
+            }
+            recordedKeys.Remove("");
+            bool Recorded(string groupKey) => recordedKeys.Contains(VerifiedXCore.Bitcoin.FROST.FrostKeyShareBinding.NormalizeKey(groupKey));
             var deleted = 0;
             foreach (var records in candidates.GroupBy(r => r.Uid, StringComparer.Ordinal))
             {
                 var uid = records.Key;
                 // Every record under the id old enough, each with a group key no recorded vault key has.
-                if (records.Any(r => string.IsNullOrWhiteSpace(r.GroupKey) || recordedKeys.Contains(r.GroupKey.Trim()))) continue;
+                if (records.Any(r => string.IsNullOrWhiteSpace(r.GroupKey) || Recorded(r.GroupKey))) continue;
                 if (FrostValidatorKeyStore.FiledUnder(uid).Count() != records.Count()) continue;
                 if (!NotOnChainYet(uid) || VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeyRow(uid) != null) continue;
                 FrostValidatorKeyStore.DeleteKeyPackages(uid);
