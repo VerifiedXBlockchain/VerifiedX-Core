@@ -174,10 +174,11 @@ namespace VerifiedXCore.Bitcoin.Services
                 return "A bridge burn refund names its burn by its id in its one spelling (\"0x\", 64 lower-case hex digits, \":n\" for one of several).";
             if (refund.AmountSats <= 0) return "A bridge burn refund refunds a positive amount.";
             if (!IsBurnerAddress(refund.Burner)) return "A bridge burn refund's BaseBurner is a Base address (\"0x\" and 40 lower-case hex digits).";
-            if (ReasonRefusal(refund, height) is { } reasonRefusal) return reasonRefusal;
-
+            // The submitter before the reason: judging a reason can read the name table and plan over the bridge's locks.
+            // Both refuse, so only the order of refusals changes.
             var (subOk, subReason) = BridgeTxRules.CheckSubmitter(tx.FromAddress, BridgeCasterConsensus.CountingCommitteeForHeight(height));
             if (!subOk) return subReason;
+            if (ReasonRefusal(refund, height) is { } reasonRefusal) return reasonRefusal;
 
             if (VBTCBridgeConsumedBurn.IsBurnUsedAnywhere(refund.BurnId) || VBTCBridgeRefundState.IsBurnRefunded(refund.BurnId))
                 return "This Base burn is already redeemed, held by an exit or refunded.";
