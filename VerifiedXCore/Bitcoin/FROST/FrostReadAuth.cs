@@ -54,26 +54,47 @@ namespace VerifiedXCore.Bitcoin.FROST
             return VerifiedXCore.Services.SignatureService.VerifySignature(caller, ReceiverMessage(op, sessionId, caller, timestamp, receiver, nonce), signature);
         }
 
-        /// <summary>Reads counted by their nonce (<see cref="FirstUse"/>), with the time each was signed at.</summary>
-        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> _used = new(StringComparer.Ordinal);
-        /// <summary>Most reads remembered at once; a read past them while none has expired is not counted as the first of its kind.</summary>
-        public const int MaxRemembered = 16_384;
+        /// <summary>Reads counted by their nonce (<see cref="FirstUse"/>), by the caller that signed them, with the time each was signed at.</summary>
+        private static readonly Dictionary<string, Dictionary<string, long>> _used = new(StringComparer.Ordinal);
+        private static readonly object _usedGate = new();
+        /// <summary>
+        /// Most reads of one caller remembered at once. A leader reads each participant once per attempt, and again only
+        /// when asked to; one that signs more reads than this in the skew window has only its own further reads counted with
+        /// their network, never another caller's.
+        /// </summary>
+        public const int MaxRememberedPerCaller = 256;
+        /// <summary>Most callers remembered at once (each signs for a session this node holds); a new caller past them, while none has expired, is not counted as a first read.</summary>
+        public const int MaxRememberedCallers = 4096;
 
         /// <summary>
         /// Whether this is the first time this node sees the read (one that passed <see cref="SignedFor"/>) by its nonce, and
         /// remembers it: a copy sent again is not the first, wherever it comes from. A read is remembered until its time is
         /// past the skew window, after which <see cref="Refusal"/> refuses it anyway. Only reads signed for this node are
-        /// remembered, so only their signers can fill the memory; when it is full, a read is not counted as a first one.
+        /// remembered, so only their signers can add to the memory, and each one only to its own part of it
+        /// (<see cref="MaxRememberedPerCaller"/>): one leader signing many reads cannot take another leader's first reads.
         /// </summary>
         public static bool FirstUse(IHeaderDictionary headers, string op, string sessionId, long now)
         {
             var nonce = headers[NonceHeader].ToString();
-            if (string.IsNullOrEmpty(nonce) || !long.TryParse(headers[TimestampHeader].ToString(), out var timestamp)) return false;
-            if (_used.Count >= MaxRemembered)
-                foreach (var old in _used.Where(e => e.Value < now - MaxSkewSeconds || e.Value > now + MaxSkewSeconds).Select(e => e.Key).ToList())
-                    _used.TryRemove(old, out _);
-            if (_used.Count >= MaxRemembered) return false;
-            return _used.TryAdd($"{op}|{sessionId}|{headers[CallerHeader]}|{nonce}", timestamp);
+            var caller = headers[CallerHeader].ToString();
+            if (string.IsNullOrEmpty(nonce) || string.IsNullOrEmpty(caller) || !long.TryParse(headers[TimestampHeader].ToString(), out var timestamp)) return false;
+            bool Expired(long signedAt) => signedAt < now - MaxSkewSeconds || signedAt > now + MaxSkewSeconds;
+            lock (_usedGate)
+            {
+                if (!_used.TryGetValue(caller, out var reads))
+                {
+                    if (_used.Count >= MaxRememberedCallers)
+                        foreach (var gone in _used.Where(c => c.Value.Values.All(Expired)).Select(c => c.Key).ToList())
+                            _used.Remove(gone);
+                    if (_used.Count >= MaxRememberedCallers) return false;
+                    _used[caller] = reads = new Dictionary<string, long>(StringComparer.Ordinal);
+                }
+                if (reads.Count >= MaxRememberedPerCaller)
+                    foreach (var gone in reads.Where(r => Expired(r.Value)).Select(r => r.Key).ToList())
+                        reads.Remove(gone);
+                if (reads.Count >= MaxRememberedPerCaller) return false; // this caller's own reads only
+                return reads.TryAdd($"{op}|{sessionId}|{nonce}", timestamp);
+            }
         }
 
         /// <summary>

@@ -223,6 +223,52 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The reads remembered by their nonce are kept apart for each caller: one leader signing more reads than its part
+        /// holds has only its own further reads counted with their network, and another leader's fresh read still gets the
+        /// leader's places.
+        /// </summary>
+        [Fact]
+        public void OneLeaderSigningManyReads_DoesNotTakeAnotherLeadersPlaces()
+        {
+            var prior = Globals.CeremonyStartSignedHeight;
+            var priorValidator = Globals.ValidatorAddress;
+            try
+            {
+                Globals.CeremonyStartSignedHeight = 0;
+                Globals.ValidatorAddress = "xThisValidator";
+                var neighbour = IPAddress.Parse("198.51.100.77");
+                (DKGSession Session, string Leader, Func<IHeaderDictionary> Read) Led()
+                {
+                    var key = new EllipticCurve.PrivateKey("secp256k1");
+                    var pub = "04" + Convert.ToHexString(key.publicKey().toString()).ToLowerInvariant();
+                    var leader = VerifiedXCore.Data.AccountData.GetHumanAddress(pub);
+                    var session = Held();
+                    session.LeaderAddress = leader;
+                    return (session, leader, () =>
+                    {
+                        using var request = new System.Net.Http.HttpRequestMessage(System.Net.Http.HttpMethod.Get, "http://x/");
+                        FrostReadAuth.Sign(request, FrostReadAuth.DkgResult, session.SessionId, leader, m => VerifiedXCore.Services.SignatureService.CreateSignature(m, key, pub), "xThisValidator");
+                        var headers = new HeaderDictionary();
+                        foreach (var h in request.Headers) headers[h.Key] = h.Value.First();
+                        return headers;
+                    });
+                }
+                var flooder = Led();
+                var other = Led();
+
+                // The flooding leader's distinct reads are counted as its own up to its part, and past it with their network.
+                for (var i = 0; i < FrostReadAuth.MaxRememberedPerCaller; i++)
+                    Assert.Equal("leader:" + flooder.Leader, FrostStartup.ResultAskSource(flooder.Session, neighbour, flooder.Read(), flooder.Session.SessionId));
+                var network = FrostStartup.ResultAskSource(flooder.Session, neighbour, new HeaderDictionary(), flooder.Session.SessionId);
+                Assert.Equal(network, FrostStartup.ResultAskSource(flooder.Session, neighbour, flooder.Read(), flooder.Session.SessionId));
+
+                // Another leader's fresh read has the leader's places.
+                Assert.Equal("leader:" + other.Leader, FrostStartup.ResultAskSource(other.Session, neighbour, other.Read(), other.Session.SessionId));
+            }
+            finally { Globals.CeremonyStartSignedHeight = prior; Globals.ValidatorAddress = priorValidator; }
+        }
+
+        /// <summary>
         /// A copy of the leader's own read of this validator, sent again (by a host on the path, say) while the read is in
         /// its time window, is counted with the network it comes from: two such copies whose answers are not read do not
         /// hold the places of the leader's next read, which is answered.
