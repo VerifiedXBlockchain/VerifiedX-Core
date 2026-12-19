@@ -409,7 +409,7 @@ namespace VerifiedXCore.Bitcoin.Services
             Moved,
             /// <summary>Moved past the range, and nothing is left to read.</summary>
             Done,
-            /// <summary>The range was changed since it was read (a restart's stretch added below it): read on from where it starts now.</summary>
+            /// <summary>The range was changed since it was read (a restart's stretch added above it): read on from its newest block now.</summary>
             Changed,
             /// <summary>Not moved: the range was not read, or a burn in it was neither kept nor handed on.</summary>
             Held,
@@ -418,24 +418,26 @@ namespace VerifiedXCore.Bitcoin.Services
         }
 
         /// <summary>
-        /// One range of the catch-up: read from the providers outside the poll gate, as the cursor reads a range
+        /// One range of the catch-up, its newest blocks first: read from the providers outside the poll gate, as the cursor reads a range
         /// (<see cref="ReadRangeAsync"/>), then under the gate kept and handed on as the cursor's burns are
         /// (<see cref="HandOnBurns"/>; a burn any provider served is handed on, as the cursor's are, even when the range is
-        /// not passed), and the range's first block moved past it once enough providers read it. A failed range is read
+        /// not passed), and the range's last block moved below it once enough providers read it. A failed range is read
         /// narrower, and a block that fails on its own as often as the cursor passes one over
         /// (<see cref="SingleBlockFailuresBeforeSkip"/>) goes to the blocks read again on their own
         /// (<see cref="BridgeExitSyncState.UnreadBlocks"/>). Returns whether to read on now.
         /// </summary>
         private static async Task<bool> CatchUpOnceAsync()
         {
+            // Newest first: the last stretch a restart reads again is read before an older range kept with it (a burn left
+            // out long ago, an old open burn), so a block of that range the providers cannot serve does not hold it up.
             var snapshot = BridgeExitSyncState.GetOrCreate();
-            if (snapshot.CatchUpFromBlock is not { } from || snapshot.CatchUpToBlock is not { } until) return false;
+            if (snapshot.CatchUpFromBlock is not { } lowest || snapshot.CatchUpToBlock is not { } to) return false;
             var providers = await BaseRpc.AuthorizingWatchProvidersAsync();
             if (providers.Count < BaseRpc.RequiredAgreement) return false;
             var latest = providers.Select(p => p.Final.Number).OrderByDescending(n => n).ElementAt(BaseRpc.RequiredAgreement - 1);
-            if (from > latest) return false;
+            if (to > latest) return false; // not yet final for enough providers: read once it is
             var span = Math.Max(1, Math.Min(SpanFor(providers.Where(p => p.Final.Number >= latest).Select(p => p.Provider)), _catchUpSpan.Span));
-            var to = Math.Max(from, Math.Min(Math.Min(from + span - 1, until), latest));
+            var from = Math.Max(lowest, to - span + 1);
             var notHandedOn = !Globals.IsBlockCaster;
             var read = await ReadRangeAsync(providers, from, to, span, retrying: false, _ => new SpanState());
             var step = await ApplyCatchUpAsync(from, to, read, notHandedOn);
@@ -452,9 +454,10 @@ namespace VerifiedXCore.Bitcoin.Services
             // the providers read the next block.
             _catchUpSpan.Span = _catchUpSpan.AfterFailure(span);
             if (span > 1) return false;
-            if (_catchUpFailingBlock != from) { _catchUpFailingBlock = from; _catchUpBlockFailures = 0; }
+            if (_catchUpFailingBlock != to) { _catchUpFailingBlock = to; _catchUpBlockFailures = 0; }
             if (++_catchUpBlockFailures < SingleBlockFailuresBeforeSkip) return false;
-            if (!await CanReadLogs(providers.Where(p => p.Final.Number >= from + 1).Select(p => p.Provider).ToList(), BaseBridgeService.VBTCbContractAddress, from + 1, latest))
+            var other = to > 1 ? to - 1 : to + 1; // the next block it reads
+            if (!await CanReadLogs(providers.Where(p => p.Final.Number >= other).Select(p => p.Provider).ToList(), BaseBridgeService.VBTCbContractAddress, other, latest))
             {
                 _catchUpBlockFailures = SingleBlockFailuresBeforeSkip - 1;
                 return false;
@@ -464,9 +467,9 @@ namespace VerifiedXCore.Bitcoin.Services
 
         /// <summary>
         /// Under the poll gate: keeps and hands on the burns of catch-up blocks <paramref name="from"/> to <paramref name="to"/>
-        /// that <paramref name="read"/> gave, and moves the catch-up past them when the range was read and every burn in it
-        /// kept and handed on; with no <paramref name="read"/>, passes block <paramref name="from"/> to the blocks read
-        /// again on their own and moves past it. Nothing moves when the range was changed since it was read.
+        /// that <paramref name="read"/> gave, and moves the catch-up below them when the range was read and every burn in it
+        /// kept and handed on; with no <paramref name="read"/>, passes block <paramref name="to"/> to the blocks read
+        /// again on their own and moves below it. Nothing moves when the range was changed since it was read.
         /// </summary>
         private static async Task<CatchUpStep> ApplyCatchUpAsync(long from, long to, RangeRead? read, bool notHandedOn)
         {
@@ -481,25 +484,25 @@ namespace VerifiedXCore.Bitcoin.Services
                     (_, handlingFailed, readNotHandedOn) = HandOnBurns(state, read);
                     notHandedOn |= readNotHandedOn;
                 }
-                if (state.CatchUpFromBlock != from || state.CatchUpToBlock is not { } until)
+                if (state.CatchUpToBlock != to || state.CatchUpFromBlock is not { } lowest)
                 {
                     SaveCursorFromPoll(state);
                     return state.CatchUpFromBlock != null ? CatchUpStep.Changed : CatchUpStep.Done;
                 }
                 if (read == null)
                 {
-                    if (!state.UnreadBlocks.Contains(from))
+                    if (!state.UnreadBlocks.Contains(to))
                     {
                         if (state.UnreadBlocks.Count >= BridgeExitSyncState.MaxUnreadBlocks)
                         {
                             _catchUpBlockFailures = SingleBlockFailuresBeforeSkip - 1;
-                            ErrorLogUtility.LogError($"[BaseBridgeExit] Base block {from} could not be read again {SingleBlockFailuresBeforeSkip} times and {BridgeExitSyncState.MaxUnreadBlocks} other blocks are waiting to be read again; the catch-up waits at this block.",
+                            ErrorLogUtility.LogError($"[BaseBridgeExit] Base block {to} could not be read again {SingleBlockFailuresBeforeSkip} times and {BridgeExitSyncState.MaxUnreadBlocks} other blocks are waiting to be read again; the catch-up waits at this block.",
                                 "BaseBridgeExitWatchService.CatchUpAsync");
                             return CatchUpStep.Held;
                         }
-                        state.UnreadBlocks.Add(from);
+                        state.UnreadBlocks.Add(to);
                     }
-                    ErrorLogUtility.LogError($"[BaseBridgeExit] Base block {from} could not be read again {SingleBlockFailuresBeforeSkip} times; the catch-up reads on past it, and it is read again on its own until the providers serve it.",
+                    ErrorLogUtility.LogError($"[BaseBridgeExit] Base block {to} could not be read again {SingleBlockFailuresBeforeSkip} times; the catch-up reads on past it, and it is read again on its own until the providers serve it.",
                         "BaseBridgeExitWatchService.CatchUpAsync");
                 }
                 else if (handlingFailed || read.Failed || notHandedOn)
@@ -509,13 +512,13 @@ namespace VerifiedXCore.Bitcoin.Services
                 }
                 else state.UnreadBlocks.RemoveAll(b => b >= from && b <= to);
 
-                if (to >= until)
+                if (from <= lowest)
                 {
                     state.CatchUpFromBlock = state.CatchUpToBlock = null;
                     _leftOutRereadAt = TimeUtil.GetTime(); // the next look at the left-out range waits from here (ConsumeLeftOut)
-                    LogUtility.Log($"[BaseBridgeExit] Caught up: Base has been read again up to block {until}.", "BaseBridgeExitWatchService.CatchUpAsync");
+                    LogUtility.Log($"[BaseBridgeExit] Caught up: Base has been read again down to block {lowest}.", "BaseBridgeExitWatchService.CatchUpAsync");
                 }
-                else state.CatchUpFromBlock = to + 1;
+                else state.CatchUpToBlock = from - 1;
                 SaveCursorFromPoll(state);
                 return state.CatchUpFromBlock != null ? CatchUpStep.Moved : CatchUpStep.Done;
             }
@@ -676,7 +679,13 @@ namespace VerifiedXCore.Bitcoin.Services
         /// </summary>
         internal static void ConsumeLeftOut(BridgeExitSyncState state, bool handling, long now)
         {
-            if (state.LeftOutFromBlock is not { } from) { _leftOutRereads = 0; return; }
+            // The wait starts over only once the range is clear and no read of it is under way: a range handed to the
+            // catch-up is cleared before it is read, and set again by the read while a burn in it is still open.
+            if (state.LeftOutFromBlock is not { } from)
+            {
+                if (state.CatchUpFromBlock == null) _leftOutRereads = 0;
+                return;
+            }
             if (!handling || state.CatchUpFromBlock != null) return;
             var wait = Math.Min(RetakeMaxWaitSeconds, LeftOutRereadSeconds << Math.Clamp(_leftOutRereads, 0, 10));
             if (from > state.LastScannedBlock || now - _leftOutRereadAt < wait) return; // above the cursor: the cursor reads it

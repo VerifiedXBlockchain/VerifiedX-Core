@@ -295,5 +295,143 @@ namespace VerifiedXCore.Tests
             Assert.Equal(c + 10, Cursor.LastScannedBlock);
             Assert.Null(Cursor.CatchUpFromBlock);
         }
+
+        /// <summary>
+        /// A burn left out of the full list stays open. Each read of its range sets the range again, and the wait before the
+        /// next read doubles (one second, two, four here), however often the watch polls in between: the range is not read
+        /// again at the first wait every time.
+        /// </summary>
+        [Fact]
+        public async Task TheWaitBeforeALeftOutRangeIsReadAgain_DoublesWhileABurnInItStaysOpen()
+        {
+            const long c = 14_000_000;
+            var all = Providers(2);
+            all.At(c + 10);
+            BridgeExitSyncState.Save(FullList(c));
+            await CatchUp(); // the start's stretch
+            BaseBridgeExitWatchService.LeftOutRereadSeconds = 1;
+            var left = Burn();
+            all.AddBurn(left, Contract, vfxExit: false, 30_000, BtcDestination, blockNumber: c + 15);
+            all.At(c + 20);
+            await BaseBridgeExitWatchService.ReadUntilCaughtUpAsync();
+            Assert.Equal((c + 15, c + 15), (Cursor.LeftOutFromBlock, Cursor.LeftOutToBlock));
+
+            // From here every read of block c + 15 is a read of the range again: the cursor is past it. Each takes a while,
+            // so the watch polls while one is under way.
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            var reads = new List<double>();
+            foreach (var p in all)
+                p.On = (method, args) =>
+                {
+                    if (method == "eth_getLogs" && Convert.ToInt64(args[0]!["fromBlock"]!.ToString(), 16) <= c + 15
+                        && c + 15 <= Convert.ToInt64(args[0]!["toBlock"]!.ToString(), 16))
+                    {
+                        lock (reads) if (reads.Count == 0 || clock.Elapsed.TotalSeconds - reads[^1] > 0.5) reads.Add(clock.Elapsed.TotalSeconds);
+                        Thread.Sleep(400);
+                    }
+                    return null;
+                };
+            while (clock.Elapsed < TimeSpan.FromSeconds(10))
+            {
+                await BaseBridgeExitWatchService.ReadUntilCaughtUpAsync();
+                await Task.Delay(100);
+            }
+            await BaseBridgeExitWatchService.CatchUpTask;
+
+            lock (reads)
+            {
+                Assert.Equal(3, reads.Count); // after waits of 1, 2 and 4 s; the next waits 8 s
+                Assert.InRange(reads[1] - reads[0], 1.2, 3.5);
+                Assert.InRange(reads[2] - reads[1], 3.2, 5.5);
+            }
+            Assert.Equal((c + 15, c + 15), (Cursor.LeftOutFromBlock, Cursor.LeftOutToBlock));
+            Assert.Equal(c + 20, Cursor.LastScannedBlock);
+        }
+
+        /// <summary>
+        /// A restart keeps an old left-out burn whose block the providers never serve. The restart's own stretch, newer, is
+        /// read first: a burn in it is handed on within a few polls, while the old block still fails. The catch-up reads the
+        /// old block narrower and narrower, and once it fails on its own as often as the cursor passes one over, passes it to
+        /// the blocks read again on their own and finishes.
+        /// </summary>
+        [Fact]
+        public async Task AnOldBlockTheProvidersCannotServe_DoesNotHoldUpTheRestartStretch_AndIsPassedToTheBlocksReadAgain()
+        {
+            const long c = 12_000_000;
+            const long x = c - 100_000;
+            var all = Providers(2);
+            var state = FullList(c);
+            var stuck = Burn();
+            all.AddBurn(stuck, Contract, vfxExit: false, 30_000, BtcDestination, blockNumber: x);
+            BaseBridgeExitWatchService.NoteOpenBurn(state, stuck, x, BurnExitType.BtcExit, 0.0003M, Burner, BtcDestination);
+            BridgeExitSyncState.Save(state);
+            var recent = Burn();
+            all.AddBurn(recent, Contract, vfxExit: false, 30_000, BtcDestination, blockNumber: c - 1_000);
+            all.At(c);
+            var narrowest = long.MaxValue;
+            foreach (var p in all)
+                p.On = (method, args) =>
+                {
+                    if (method != "eth_getLogs") return null;
+                    var from = Convert.ToInt64(args[0]!["fromBlock"]!.ToString(), 16);
+                    var to = Convert.ToInt64(args[0]!["toBlock"]!.ToString(), 16);
+                    if (from > x || x > to) return null;
+                    lock (all) narrowest = Math.Min(narrowest, to - from + 1);
+                    throw new InvalidOperationException("the provider cannot answer this query");
+                };
+            Restart(stuck, recent);
+
+            for (var i = 0; i < 3 && !Taken(recent); i++)
+            {
+                await BaseBridgeExitWatchService.ReadUntilCaughtUpAsync();
+                await BaseBridgeExitWatchService.CatchUpTask;
+            }
+            Assert.True(Taken(recent));
+            Assert.Equal(x, Cursor.CatchUpFromBlock);
+
+            await CatchUp(maxPolls: 120);
+            lock (all) Assert.Equal(1, narrowest);
+            Assert.Contains(x, Cursor.UnreadBlocks);
+            Assert.False(Taken(stuck));
+            Assert.Equal(c, Cursor.LastScannedBlock);
+        }
+
+        /// <summary>
+        /// While the cursor is behind Base, the catch-up reader does not read: the cursor reads first. Once the cursor is at
+        /// the head, the reader reads its range.
+        /// </summary>
+        [Fact]
+        public async Task TheCatchUpReader_StandsAsideWhileTheCursorIsBehindBase()
+        {
+            const long c = 13_000_000;
+            var all = Providers(2);
+            all.At(c + 20_000);
+            var state = Cursor;
+            state.LastScannedBlock = c;
+            state.CatchUpFromBlock = c - 20_000;
+            state.CatchUpToBlock = c;
+            BridgeExitSyncState.Save(state);
+            var catchUpReads = 0;
+            foreach (var p in all)
+                p.On = (method, args) =>
+                {
+                    if (method == "eth_getLogs" && Convert.ToInt64(args[0]!["fromBlock"]!.ToString(), 16) <= c)
+                        Interlocked.Increment(ref catchUpReads);
+                    return null;
+                };
+
+            for (var i = 0; i < 3; i++)
+            {
+                await BaseBridgeExitWatchService.PollOnce(); // one range a poll: still behind
+                await BaseBridgeExitWatchService.CatchUpTask;
+            }
+            Assert.True(Cursor.LastScannedBlock < c + 20_000);
+            Assert.Equal(0, Volatile.Read(ref catchUpReads));
+            Assert.NotNull(Cursor.CatchUpFromBlock);
+
+            await CatchUp();
+            Assert.Equal(c + 20_000, Cursor.LastScannedBlock);
+            Assert.True(Volatile.Read(ref catchUpReads) > 0);
+        }
     }
 }

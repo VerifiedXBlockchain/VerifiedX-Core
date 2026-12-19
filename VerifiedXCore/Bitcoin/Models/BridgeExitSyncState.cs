@@ -71,10 +71,11 @@ namespace VerifiedXCore.Bitcoin.Models
         public long? LeftOutToBlock { get; set; }
 
         /// <summary>
-        /// The Base blocks the catch-up reader has still to read again, below the cursor: the next one it reads and the last;
-        /// null when there are none. A restart, or the node beginning to handle burns, adds the stretch it reads again here
-        /// instead of moving the cursor back, so new burns are read at the head meanwhile; the reader moves the first block
-        /// on as it reads (BaseBridgeExitWatchService.CatchUpAsync), and a restart goes on from where it got to.
+        /// The Base blocks the catch-up reader has still to read again, below the cursor: the oldest and the newest; null
+        /// when there are none. A restart, or the node beginning to handle burns, adds the stretch it reads again here
+        /// instead of moving the cursor back, so new burns are read at the head meanwhile. The reader reads the newest
+        /// first and moves the newest down as it reads (BaseBridgeExitWatchService.CatchUpAsync), so the last stretch is
+        /// read before an older range kept with it; a restart goes on from where it got to.
         /// </summary>
         public long? CatchUpFromBlock { get; set; }
         public long? CatchUpToBlock { get; set; }
