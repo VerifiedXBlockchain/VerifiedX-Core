@@ -7,7 +7,7 @@ group runs in its own `dotnet test` process against one shared build.
 
 Usage: python scripts/test-sharded.py [out-dir] [shards] [timings-log] [--changed [BASE]] [--classes A,B,...]
   out-dir      a folder for the logs (default: TestResults/sharded under the repository)
-  shards       how many processes (default: 8)
+  shards       how many processes (default: 6; 8 measured slower on a 20-core box, the disk is shared)
   timings-log  a previous run's log at normal verbosity, to balance the groups (optional)
   --changed    run only the test classes a change can affect: the classes in test files changed since BASE
                (default origin/devnet, plus uncommitted changes), the classes whose files name a top-level type
@@ -72,7 +72,7 @@ def main():
     positional, changed, only = parse_args(sys.argv[1:])
     home = os.path.join(repo, "TestResults", "sharded")
     out = os.path.abspath(positional[0]) if len(positional) > 0 else home
-    shards = int(positional[1]) if len(positional) > 1 else 8
+    shards = int(positional[1]) if len(positional) > 1 else 6
     timing_logs = [positional[2]] if len(positional) > 2 else sorted(glob.glob(os.path.join(out, "shard-*.log")))
     os.makedirs(out, exist_ok=True)
     os.makedirs(home, exist_ok=True)
