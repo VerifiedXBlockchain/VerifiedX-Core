@@ -125,6 +125,43 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A block's burns read from its receipts are read within one time limit, the block's answer and every receipt's
+        /// together: a provider slow to give the last receipt fails the read once the limit is passed, not a call's own
+        /// limit after it.
+        /// </summary>
+        [Fact]
+        public async Task ReadingABlocksReceipts_EndsAtOneTimeLimit_ThoughTheLastReceiptIsSlow()
+        {
+            const long b = 3_600_000;
+            var all = Providers(1);
+            all.At(b + 20);
+            var burns = Enumerable.Range(0, 4).Select(_ => Burn()).ToList();
+            foreach (var burn in burns) all.AddBurn(burn, Contract, vfxExit: false, 400_000, BtcDestination, blockNumber: b);
+            all[0].On = (method, args) =>
+            {
+                if (method == "eth_getTransactionReceipt" && string.Equals(args[0]!.ToString(), burns[^1], StringComparison.OrdinalIgnoreCase))
+                    System.Threading.Thread.Sleep(TimeSpan.FromSeconds(8));
+                return null;
+            };
+            var prior = BaseBridgeExitWatchService.ReceiptsReadLimit;
+            BaseBridgeExitWatchService.ReceiptsReadLimit = TimeSpan.FromSeconds(2);
+            try
+            {
+                var web3 = new Nethereum.Web3.Web3(all[0].Url);
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                    BaseBridgeExitWatchService.BurnsFromReceiptsAsync(all[0].Url, web3, b, BaseBridgeService.ContractAddress, BaseBridgeService.ContractAddress));
+                Assert.True(clock.Elapsed < TimeSpan.FromSeconds(5), $"the read took {clock.Elapsed}");
+
+                // Within the limit, the same receipts are read whole.
+                all[0].On = null;
+                var (_, btc) = await BaseBridgeExitWatchService.BurnsFromReceiptsAsync(all[0].Url, web3, b, BaseBridgeService.ContractAddress, BaseBridgeService.ContractAddress);
+                Assert.Equal(4, btc.Count);
+            }
+            finally { BaseBridgeExitWatchService.ReceiptsReadLimit = prior; }
+        }
+
+        /// <summary>
         /// Every provider refuses the logs of a block holding a burn, as one with more logs than a provider answers at once
         /// is refused, while they serve its transactions' receipts. The cursor reads on past the block and keeps it; read
         /// again, its burn is read from the receipts, taken and kept, and the block is cleared, though no provider ever

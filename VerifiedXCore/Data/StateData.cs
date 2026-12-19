@@ -4718,7 +4718,7 @@ namespace VerifiedXCore.Data
                     long allocSats = (long)(alloc.UnlockAmount * 100_000_000M);
                     if (blockHeight >= Globals.BridgeFailKeepsLocksHeight)
                     {
-                        if (!VBTCBridgeLockState.RestoreUnlock(alloc.LockId, alloc.UnlockAmount, allocSats))
+                        if (!VBTCBridgeLockState.RestoreUnlock(alloc.LockId, alloc.UnlockAmount, allocSats, blockHeight))
                             ErrorLogUtility.LogError($"ApplyVBTCBridgeExitToBTCFail: failed to restore lock {alloc.LockId}", "StateData.ApplyVBTCBridgeExitToBTCFail()");
                         continue;
                     }

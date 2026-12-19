@@ -1337,6 +1337,40 @@ namespace VerifiedXCore.Bitcoin.Services
 
         internal static void ResetAwaitingVaultForTests() { _awaitingVault.Clear(); _lastOnChainLook = 0; _lastKeyRecordSeen = 0; }
 
+        /// <summary>How long after a ceremony made its share the share is kept when nothing on chain records its key.</summary>
+        internal const int AbandonedShareDays = 30;
+
+        /// <summary>
+        /// Deletes this node's shares of ceremonies made over <see cref="AbandonedShareDays"/> days before
+        /// <paramref name="nowSeconds"/> whose key the chain does not record: no contract or vault key under the share's id,
+        /// and its group key is no recorded vault key's, current or retired. A ceremony's vault is minted soon after it or
+        /// never, so these are the shares of ceremonies led and abandoned; a share of any key the chain records is never
+        /// deleted. Only on a node synced with the chain, whose vault keys can be read. Returns the ids deleted.
+        /// </summary>
+        internal static int DeleteAbandonedKeyPackages(long nowSeconds)
+        {
+            var attest = VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Db;
+            if (!Globals.IsChainSynced || Globals.IsResyncing || attest == null) return 0;
+            var candidates = FrostValidatorKeyStore.FiledBefore(nowSeconds - AbandonedShareDays * 24L * 3600)
+                .Where(r => !string.IsNullOrEmpty(r.Uid)).ToList();
+            if (candidates.Count == 0) return 0;
+            var recordedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var key in attest.GetCollection<VerifiedXCore.Bitcoin.Attestation.VaultDepositScriptRow>(VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Scripts).FindAll())
+                if (VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.GroupKey(key) is { Length: > 0 } groupKey) recordedKeys.Add(groupKey.Trim());
+            var deleted = 0;
+            foreach (var records in candidates.GroupBy(r => r.Uid, StringComparer.Ordinal))
+            {
+                var uid = records.Key;
+                // Every record under the id old enough, each with a group key no recorded vault key has.
+                if (records.Any(r => string.IsNullOrWhiteSpace(r.GroupKey) || recordedKeys.Contains(r.GroupKey.Trim()))) continue;
+                if (FrostValidatorKeyStore.FiledUnder(uid).Count() != records.Count()) continue;
+                if (!NotOnChainYet(uid) || VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeyRow(uid) != null) continue;
+                FrostValidatorKeyStore.DeleteKeyPackages(uid);
+                deleted++;
+            }
+            return deleted;
+        }
+
         /// <summary>
         /// Periodic cleanup loop. Runs every 24 hours to remove backups for validators
         /// no longer in the active set, preventing unbounded storage growth.
@@ -1352,6 +1386,10 @@ namespace VerifiedXCore.Bitcoin.Services
                 {
                     if (Globals.IsFrostValidator)
                     {
+                        var deleted = DeleteAbandonedKeyPackages(TimeUtil.GetTime());
+                        if (deleted > 0)
+                            LogUtility.Log($"[FROST Backup] Deleted the shares of {deleted} ceremonies never recorded on chain (made over {AbandonedShareDays} days ago)",
+                                "FrostKeyBackupService.StaleBackupCleanupLoop");
                         var validators = VBTCValidatorRegistry.GetActiveValidators();
                         if (validators != null && validators.Count > 0)
                         {

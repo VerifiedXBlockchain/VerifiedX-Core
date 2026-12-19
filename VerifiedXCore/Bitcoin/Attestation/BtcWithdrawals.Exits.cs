@@ -491,7 +491,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // A part closed as never payable gave its locks back when it was voided; only the open parts' locks come back here.
             var openVaults = parts.Select(p => p.SmartContractUID).ToHashSet(StringComparer.Ordinal);
             foreach (var allocation in LessSharesGivenBack(GivenBackAllocationsOf(exit, vfxHeight).Where(a => vfxHeight < Globals.ExitPartTakeoverHeight || openVaults.Contains(VaultOfLock(a) ?? "")), allParts))
-                VBTCBridgeLockState.RestoreUnlock(allocation.LockId, allocation.UnlockAmount, SatsOf(allocation.UnlockAmount));
+                VBTCBridgeLockState.RestoreUnlock(allocation.LockId, allocation.UnlockAmount, SatsOf(allocation.UnlockAmount), vfxHeight);
             exit.IsComplete = true;
             exit.BtcTxHash = $"{VBTCBridgeBtcExitState.FailedMarkerPrefix}expired@{vfxHeight}";
             VBTCBridgeBtcExitState.Update(exit);
@@ -658,7 +658,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 VBTCBridgeLockState.BlacklistLock(allocation.LockId, allocation.UnlockAmount, SatsOf(allocation.UnlockAmount), $"exit voided: {why}");
                 return;
             }
-            VBTCBridgeLockState.RestoreUnlock(allocation.LockId, allocation.UnlockAmount, SatsOf(allocation.UnlockAmount));
+            VBTCBridgeLockState.RestoreUnlock(allocation.LockId, allocation.UnlockAmount, SatsOf(allocation.UnlockAmount), vfxHeight);
         }
 
         /// <summary>

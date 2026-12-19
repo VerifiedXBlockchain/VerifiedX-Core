@@ -205,5 +205,38 @@ namespace VerifiedXCore.Tests
             using (var provider = new FixedAnswer(new JObject { ["jsonrpc"] = "2.0", ["id"] = 1, ["error"] = new JObject { ["code"] = -32005, ["message"] = "query returned more than 10000 results" } }.ToString()))
                 await Assert.ThrowsAsync<Nethereum.JsonRpc.Client.RpcResponseException>(() => BaseRpc.StreamedLogsAsync(provider.Url, OneBlock(), 1024 * 1024));
         }
+
+        /// <summary>
+        /// A receipt read for its logs is a whole answer with its list of logs: an empty object, a receipt without the list,
+        /// an answer cut off in its logs or after them, or one that goes on past its end, are refused, not read as a receipt
+        /// with no logs. A whole receipt with no logs is read as one.
+        /// </summary>
+        [Fact]
+        public async Task AReceiptWithoutItsLogs_OrAnAnswerNotWhole_IsRefused_NotReadAsEmpty()
+        {
+            var receipt = FakeBaseRpc.Receipt("0x" + new string('c', 64), true, FakeBaseRpc.BurnLog("0x" + new string('c', 64), Contract, vfxExit: false, 30_000, "bc1qdest", VerifiedXCore.Globals.BaseEvmChainId));
+            var whole = Answer(receipt);
+            async Task<int> Read(string body)
+            {
+                using var provider = new FixedAnswer(body);
+                return (await BaseRpc.StreamedReceiptLogsAsync<FilterLog>(provider.Url, "0x" + new string('c', 64), 1024 * 1024, log => log)).Logs.Count;
+            }
+
+            Assert.Equal(1, await Read(whole));
+            var noLogs = (JObject)receipt.DeepClone();
+            noLogs["logs"] = new JArray();
+            Assert.Equal(0, await Read(Answer(noLogs)));
+
+            await Assert.ThrowsAsync<FormatException>(() => Read(Answer(new JObject())));
+            var withoutList = (JObject)receipt.DeepClone();
+            withoutList.Remove("logs");
+            await Assert.ThrowsAsync<FormatException>(() => Read(Answer(withoutList)));
+            var cutInLogs = whole[..(whole.IndexOf("\"logs\"", StringComparison.Ordinal) + 40)];
+            await Assert.ThrowsAnyAsync<Exception>(() => Read(cutInLogs));
+            var cutAfterLogs = whole[..(whole.Length - 2)];
+            await Assert.ThrowsAnyAsync<Exception>(() => Read(cutAfterLogs));
+            await Assert.ThrowsAnyAsync<Exception>(() => Read(whole + "{\"more\":1}"));
+            await Assert.ThrowsAsync<BaseProviderException>(() => Read(Answer(JValue.CreateNull())));
+        }
     }
 }

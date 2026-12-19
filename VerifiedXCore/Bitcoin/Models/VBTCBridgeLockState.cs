@@ -228,13 +228,24 @@ namespace VerifiedXCore.Bitcoin.Models
 
         /// <summary>
         /// Gives back what an exit reserved on a lock when that exit is failed by rule before anything was signed for
-        /// it. The lock stays in use: nothing is wrong with it.
+        /// it, in the block at <paramref name="height"/>. The lock stays in use: nothing is wrong with it. From
+        /// Globals.BridgeGiveBackMinimumHeight, a give-back that would leave a lock on a watched vault with at least a
+        /// satoshi and less than the vault's smallest position (BtcVaultLedger.MinPositionBtc), which no draw may leave,
+        /// goes to another open lock of the vault that has at least as much drawn (the first by lock id), and the lock
+        /// stays as it is; only when there is none is the lock itself given it back.
         /// </summary>
-        public static bool RestoreUnlock(string lockId, decimal restoreAmount, long restoreSats)
+        public static bool RestoreUnlock(string lockId, decimal restoreAmount, long restoreSats, long height)
         {
             var col = GetCollection();
             var rec = col.FindOne(x => x.LockId == lockId);
             if (rec == null || restoreAmount <= 0) return false;
+            if (height >= Globals.BridgeGiveBackMinimumHeight && !rec.IsBlacklisted
+                && rec.RemainingAmount + restoreAmount is var left && left >= 0.00000001M && left < Attestation.BtcVaultLedger.MinPositionBtc
+                && Attestation.BtcAttestBalance.IsAttestedVault(rec.SmartContractUID)
+                && OpenLocksOf(rec.SmartContractUID)
+                    .Where(x => !string.Equals(x.LockId, lockId, StringComparison.Ordinal) && x.UnlockedAmount >= restoreAmount && x.UnlockedAmountSats >= restoreSats)
+                    .OrderBy(x => x.LockId, StringComparer.Ordinal).FirstOrDefault() is { } instead)
+                rec = instead;
             rec.UnlockedAmount = Math.Max(0, rec.UnlockedAmount - restoreAmount);
             rec.UnlockedAmountSats = Math.Max(0, rec.UnlockedAmountSats - restoreSats);
             rec.IsUnlocked = false;

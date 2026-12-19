@@ -474,6 +474,25 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             }
         }
 
+        /// <summary>
+        /// The records whose share was made before <paramref name="createdBefore"/> (unix seconds): the id each is filed
+        /// under and its group key, read without opening any share.
+        /// </summary>
+        internal static List<(string Uid, string GroupKey)> FiledBefore(long createdBefore)
+        {
+            try
+            {
+                return GetDb().Query().Where(x => x.CreatedTimestamp < createdBefore)
+                    .Select(x => new { x.SmartContractUID, x.GroupPublicKey }).ToList()
+                    .Select(r => (r.SmartContractUID ?? "", r.GroupPublicKey ?? "")).ToList();
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"Failed to list old FROST key records: {ex.Message}", "FrostValidatorKeyStore.FiledBefore");
+                return new List<(string, string)>();
+            }
+        }
+
         /// <summary>How many records the store holds (-1 when it cannot be read): read from the collection's count, not its records.</summary>
         internal static int RecordCount()
         {

@@ -571,17 +571,18 @@ namespace VerifiedXCore.Bitcoin.Services
         /// be read again whose logs a provider will not serve in one answer: more logs than it answers at once, or an answer
         /// longer than it sends. The receipts are read one after another, each made into logs field by field
         /// (BaseRpc.StreamedReceiptLogsAsync), all of them together no longer than a one-block read's answer
-        /// (BaseRpc.MaxOneBlockAnswerBytes), and within <see cref="ReceiptsReadLimit"/>; only the bridge contract's logs
-        /// are kept. Throws when the provider does not hold the block or one of its receipts, or a limit is passed.
+        /// (BaseRpc.MaxOneBlockAnswerBytes), and the block's answer and all of them within <see cref="ReceiptsReadLimit"/>;
+        /// only the bridge contract's logs are kept. Throws when the provider does not hold the block or one of its
+        /// receipts, when an answer is not whole, or when a limit is passed.
         /// </summary>
         internal static async Task<(List<Nethereum.Contracts.EventLog<VfxExitBurnedEventDTO>> Vfx, List<Nethereum.Contracts.EventLog<BTCExitBurnedEventDTO>> Btc)> BurnsFromReceiptsAsync(
             string url, Web3 web3, long block, string? v3Contract, string btcExitContract)
         {
-            var header = await web3.Eth.Blocks.GetBlockWithTransactionsHashesByNumber.SendRequestAsync(new BlockParameter(new HexBigInteger(block)))
-                ?? throw new BaseProviderException($"the provider does not hold Base block {block}");
-            var hashes = header.TransactionHashes ?? Array.Empty<string>();
-            if (hashes.Length > MaxReceiptsRead) throw new BaseProviderException($"the provider names {hashes.Length} transactions in Base block {block}");
-            var clock = System.Diagnostics.Stopwatch.StartNew();
+            // One time limit for the whole read, the block's own answer and every receipt's: each call's own limit is the
+            // part of it still left.
+            using var deadline = new CancellationTokenSource(ReceiptsReadLimit);
+            var (hashes, _) = await BaseRpc.StreamedBlockTransactionsAsync(url, block, BaseRpc.MaxAnswerBytes, deadline.Token);
+            if (hashes.Count > MaxReceiptsRead) throw new BaseProviderException($"the provider names {hashes.Count} transactions in Base block {block}");
             var budget = BaseRpc.MaxOneBlockAnswerBytes;
             var vfxHandler = string.IsNullOrEmpty(v3Contract) ? null : web3.Eth.GetEvent<VfxExitBurnedEventDTO>(v3Contract);
             var btcHandler = web3.Eth.GetEvent<BTCExitBurnedEventDTO>(btcExitContract);
@@ -589,12 +590,11 @@ namespace VerifiedXCore.Bitcoin.Services
             var btc = new List<Nethereum.Contracts.EventLog<BTCExitBurnedEventDTO>>();
             foreach (var hash in hashes)
             {
-                if (clock.Elapsed > ReceiptsReadLimit) throw new TimeoutException($"the receipts of Base block {block} were not read within {ReceiptsReadLimit.TotalSeconds:0} s");
                 if (budget <= 0) throw new HttpRequestException($"the receipts of Base block {block} are longer than a one-block read takes");
                 // Both kinds may be one contract's: a log is read as whichever kind its signature names.
                 var (burns, bytes) = await BaseRpc.StreamedReceiptLogsAsync<object>(url, hash, budget, log =>
                     (vfxHandler != null && string.Equals(log.Address, v3Contract, StringComparison.OrdinalIgnoreCase) ? BurnOf(vfxHandler, log) : null)
-                    ?? (object?)(string.Equals(log.Address, btcExitContract, StringComparison.OrdinalIgnoreCase) ? BurnOf(btcHandler, log) : null));
+                    ?? (object?)(string.Equals(log.Address, btcExitContract, StringComparison.OrdinalIgnoreCase) ? BurnOf(btcHandler, log) : null), deadline.Token);
                 budget -= bytes;
                 vfx.AddRange(burns.OfType<Nethereum.Contracts.EventLog<VfxExitBurnedEventDTO>>());
                 btc.AddRange(burns.OfType<Nethereum.Contracts.EventLog<BTCExitBurnedEventDTO>>());

@@ -356,6 +356,41 @@ namespace VerifiedXCore.Tests
         });
 
         /// <summary>
+        /// The daily cleanup deletes the shares of ceremonies made over a month ago that nothing on chain records: no vault
+        /// or key under the share's id, its group key no recorded vault key's. A share under a minted vault, or of a key
+        /// recorded under another id (a retired key, a vault re-keyed), and every share of the last month, are kept.
+        /// </summary>
+        [Fact]
+        public void The_shares_of_ceremonies_long_abandoned_are_deleted_and_no_share_of_a_recorded_key_is()
+        {
+            var now = TimeUtil.GetTime();
+            var old = now - FrostKeyBackupService.AbandonedShareDays * 24L * 3600 - 3600;
+            var records = DbContext.DB_vBTC.GetCollection<FrostValidatorKeyStore>("rsrv_frost_validator_keys");
+            void File(string uid, string groupKey, long created) =>
+                records.Insert(new FrostValidatorKeyStore { SmartContractUID = uid, ValidatorAddress = _me, KeyPackage = "share-of-" + uid, GroupPublicKey = groupKey, CreatedTimestamp = created });
+            string Key(char c) => "02" + new string(c, 64);
+
+            File("abandoned:1", Key('1'), old);
+            File("abandoned:2", Key('2'), old);
+            File("recent:1", Key('3'), now - 3600);
+            File("minted-vault:1", GroupKey, old);
+            Mint("minted-vault:1", _me, HolderA, HolderB);
+            File("retired-key-ceremony:1", Key('4'), old);
+            VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Db!.GetCollection<VerifiedXCore.Bitcoin.Attestation.VaultDepositScriptRow>(VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Scripts)
+                .Insert(new VerifiedXCore.Bitcoin.Attestation.VaultDepositScriptRow { ScriptHex = "5120" + new string('e', 64), SmartContractUID = "another-vault", GroupKeyHex = Key('4'), Generation = 0, RetiredAtVfxHeight = 50 });
+
+            // Not while the node is behind the chain: a vault it has not read yet would look unrecorded.
+            Globals.IsChainSynced = false;
+            Assert.Equal(0, FrostKeyBackupService.DeleteAbandonedKeyPackages(now));
+            Globals.IsChainSynced = true;
+
+            Assert.Equal(2, FrostKeyBackupService.DeleteAbandonedKeyPackages(now));
+            var left = records.FindAll().Select(r => r.SmartContractUID).OrderBy(u => u, StringComparer.Ordinal).ToArray();
+            Assert.Equal(new[] { "minted-vault:1", "recent:1", "retired-key-ceremony:1" }, left);
+            Assert.Equal(0, FrostKeyBackupService.DeleteAbandonedKeyPackages(now));
+        }
+
+        /// <summary>
         /// A key holder that has stopped validating is found from its shares' filings without reading all of them on every
         /// use (they are read again once a share is added; BtcAttest21_VaultRekeyTests' exited-holder cases keep what it finds).
         /// </summary>
