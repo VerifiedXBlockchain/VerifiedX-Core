@@ -644,7 +644,13 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// Verifies a round message carries the session leader's replayed start signature.
         /// Reads X-Frost-Leader / X-Frost-Timestamp / X-Frost-Signature headers.
         /// </summary>
-        public static bool VerifyLeaderHeaders(Microsoft.AspNetCore.Http.HttpContext context, SigningSession session, out string reason, string? round2Body = null)
+        /// <remarks>
+        /// What costs no signature check is judged first: a legacy vault's session takes its rounds from the endpoint that
+        /// started it only, and the start signature itself, checked when the session was opened, is matched as it was
+        /// sent. Only another spelling of it, and a watched vault's Round 2 body signature, are checked, and those that do
+        /// not verify are counted by their source (<see cref="FrostSignatureChecks"/>).
+        /// </remarks>
+        public static bool VerifyLeaderHeaders(Microsoft.AspNetCore.Http.HttpContext context, SigningSession session, out string reason, string? round2Body = null, bool round2Manifest = false)
         {
             reason = "";
             var leader = context.Request.Headers["X-Frost-Leader"].ToString();
@@ -656,23 +662,31 @@ namespace VerifiedXCore.Bitcoin.FROST
             if (!long.TryParse(tsRaw, out var ts)) { reason = "Invalid X-Frost-Timestamp"; return false; }
             if (!string.Equals(leader, session.LeaderAddress, StringComparison.Ordinal)) { reason = "Leader mismatch for session"; return false; }
             if (ts != session.LeaderStartTimestamp) { reason = "Timestamp does not match session start"; return false; }
+            var watched = !string.IsNullOrEmpty(session.StartContentSignature);
+            if (!watched && !SameLeaderEndpoint(session.LeaderRemoteIp, NormalizeRemoteIp(context.Connection.RemoteIpAddress)))
+            { reason = "Round message did not come from the endpoint that started the session"; return false; }
 
+            var source = FrostSignatureChecks.Of(context, session.LeaderRemoteIp);
             var msg = $"{session.SessionId}.{leader}.{ts}";
-            if (!VerifiedXCore.Services.SignatureService.VerifySignature(leader, msg, sig)) { reason = "Invalid leader signature"; return false; }
-            if (!string.IsNullOrEmpty(session.StartContentSignature))
+            if (!string.Equals(sig, session.LeaderStartSignature, StringComparison.Ordinal) && !Checked(source, leader, msg, sig, out reason, "Invalid leader signature"))
+                return false;
+            if (watched)
             {
                 // A watched vault's session: from any address, but Round 2 carries the leader's signature over its own body
                 // (the nonce set it commits this signer's share to). Reading shares changes nothing.
                 if (round2Body == null) return true;
                 var bodySig = context.Request.Headers[FrostDkgLeaderAuth.SigningContentHeader].ToString();
-                if (string.IsNullOrEmpty(bodySig) || !VerifiedXCore.Services.SignatureService.VerifySignature(leader, FrostDkgLeaderAuth.SigningRound2Message(session.SessionId, round2Body), bodySig))
-                { reason = "This session's Round 2 is signed by its leader"; return false; }
-                return true;
+                if (string.IsNullOrEmpty(bodySig)) { reason = "This session's Round 2 is signed by its leader"; return false; }
+                // A manifest is signed under its own text, so neither form's signature passes for the other.
+                var signedText = round2Manifest ? FrostDkgLeaderAuth.SigningRound2ManifestMessage(session.SessionId, round2Body) : FrostDkgLeaderAuth.SigningRound2Message(session.SessionId, round2Body);
+                return Checked(source, leader, signedText, bodySig, out reason, "This session's Round 2 is signed by its leader");
             }
-            if (!SameLeaderEndpoint(session.LeaderRemoteIp, NormalizeRemoteIp(context.Connection.RemoteIpAddress)))
-            { reason = "Round message did not come from the endpoint that started the session"; return false; }
             return true;
         }
+
+        /// <summary>Whether <paramref name="signature"/> is <paramref name="signer"/>'s over <paramref name="message"/>, within <paramref name="source"/>'s counts (<see cref="FrostSignatureChecks.Checked"/>).</summary>
+        internal static bool Checked(FrostSignatureChecks.Source source, string signer, string message, string signature, out string reason, string refusal) =>
+            FrostSignatureChecks.Checked(source, signer, message, signature, out reason, refusal);
 
         /// <summary>Canonical string form of a remote address (IPv4-mapped IPv6 collapsed); "" when unknown.</summary>
         public static string NormalizeRemoteIp(System.Net.IPAddress? ip)

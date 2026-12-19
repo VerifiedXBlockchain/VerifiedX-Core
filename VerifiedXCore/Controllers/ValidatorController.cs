@@ -212,6 +212,9 @@ namespace VerifiedXCore.Controllers
             }
         }
 
+        /// <summary>Why a burn exit round message is refused unchecked: too many from callers that are not casters for now.</summary>
+        internal const string BurnExitBudgetRefusal = "Too many burn exit messages to check from this caller; send it again later.";
+
         /// <summary>
         /// Receives a BurnExitProposal from another caster.
         /// </summary>
@@ -223,6 +226,9 @@ namespace VerifiedXCore.Controllers
             {
                 if (proposal == null || string.IsNullOrEmpty(proposal.BaseBurnTxHash))
                     return BadRequest(JsonConvert.SerializeObject(new { Success = false, Message = "Invalid proposal" }));
+                // Its signature is checked only within the caller's budget: anyone could send copies and junk naming a caster.
+                if (!Bitcoin.Attestation.BtcReportSignatureBudget.TryTakeForBurnExit(HttpContext?.Connection.RemoteIpAddress))
+                    return StatusCode(StatusCodes.Status429TooManyRequests, JsonConvert.SerializeObject(new { Success = false, Message = BurnExitBudgetRefusal }));
 
                 Bitcoin.Services.BurnExitConsensusService.HandleBurnExitProposal(proposal);
                 return Ok(JsonConvert.SerializeObject(new { Success = true }));
@@ -244,6 +250,8 @@ namespace VerifiedXCore.Controllers
             {
                 if (confirmation == null || string.IsNullOrEmpty(confirmation.BaseBurnTxHash))
                     return BadRequest(JsonConvert.SerializeObject(new { Success = false, Message = "Invalid confirmation" }));
+                if (!Bitcoin.Attestation.BtcReportSignatureBudget.TryTakeForBurnExit(HttpContext?.Connection.RemoteIpAddress))
+                    return StatusCode(StatusCodes.Status429TooManyRequests, JsonConvert.SerializeObject(new { Success = false, Message = BurnExitBudgetRefusal }));
 
                 Bitcoin.Services.BurnExitConsensusService.HandleBurnExitConfirmation(confirmation);
                 return Ok(JsonConvert.SerializeObject(new { Success = true }));
@@ -1430,6 +1438,7 @@ namespace VerifiedXCore.Controllers
         [HttpPost]
         [OperatorRoute]
         [Route("SubmitEvidence")]
+        [BoundedBody(typeof(SlashingEvidence.SubmitEvidenceShape))]
         public async Task<ActionResult<string>> SubmitEvidence([FromBody] System.Text.Json.JsonElement request)
         {
             try
@@ -1478,7 +1487,11 @@ namespace VerifiedXCore.Controllers
                 var asker = body?["Asker"]?.Type == Newtonsoft.Json.Linq.JTokenType.String ? (string?)body["Asker"] : null;
                 var time = body?["Time"]?.Type == Newtonsoft.Json.Linq.JTokenType.Integer ? (long)body["Time"]! : 0;
                 var askSignature = body?["Signature"]?.Type == Newtonsoft.Json.Linq.JTokenType.String ? (string?)body["Signature"] : null;
-                var (signature, refusal) = await VerifiedXCore.Bitcoin.Services.BurnAttestations.SignAskedAsync(claim, epoch, asker, time, askSignature);
+                // The asker's signature is checked within its caller's budget. Kestrel names every caller's address; a call
+                // made in this process (no request behind it) is not budgeted.
+                var caller = HttpContext?.Connection.RemoteIpAddress;
+                var (signature, refusal) = await VerifiedXCore.Bitcoin.Services.BurnAttestations.SignAskedAsync(claim, epoch, asker, time, askSignature,
+                    mayCheck: caller == null ? null : () => VerifiedXCore.Bitcoin.Attestation.BtcReportSignatureBudget.TryTakeForBurnAsk(asker!, caller, Globals.LastBlock?.Height ?? 0));
                 return Ok(signature != null
                     ? JsonConvert.SerializeObject(new { Success = true, signature.Signer, signature.Signature })
                     : JsonConvert.SerializeObject(new { Success = false, Message = refusal }));

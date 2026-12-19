@@ -26,6 +26,8 @@ namespace VerifiedXCore.Bitcoin.Services
         public string TransactionHash { get; set; } = "";
         public long RecordedAtHeight { get; set; }
         public long LastModifiedHeight { get; set; }
+        /// <summary>From Globals.BaseBurnFloorHeight: the Base block of the burn, as the seats attested it. Null before it.</summary>
+        public long? BaseBlockNumber { get; set; }
     }
 
     /// <summary>
@@ -61,6 +63,11 @@ namespace VerifiedXCore.Bitcoin.Services
             /// <summary>The Base address that burned; empty when the exit does not name it.</summary>
             public string Burner { get; set; } = "";
             public long MinPayoutSats { get; set; }
+            /// <summary>
+            /// From Globals.BaseBurnFloorHeight: the Base block the burn is in, which each seat checks on its own read and the
+            /// chain holds to the floor (Globals.BaseBurnFloorBlock). Null before the height, and the message is V1's then.
+            /// </summary>
+            public long? BaseBlockNumber { get; set; }
         }
 
         public sealed class SeatSignature
@@ -77,8 +84,9 @@ namespace VerifiedXCore.Bitcoin.Services
         private static string Hash(string? h) => ConsensusMessageFormatter.NormalizeHash((h ?? "").Trim());
 
         /// <summary>The text a seat signs for <paramref name="c"/> as P at change point <paramref name="epoch"/>.</summary>
-        public static string Message(Claim c, long epoch) =>
-            $"VFX_BURN_ATTEST_V1|{ConsensusMessageFormatter.ChainId}|{epoch}|{Hash(c.BurnHash)}|{c.BurnType}|{c.AmountSats}|{c.Destination}|{(c.Burner ?? "").ToLowerInvariant()}|{c.MinPayoutSats}";
+        public static string Message(Claim c, long epoch) => c.BaseBlockNumber is long block
+            ? $"VFX_BURN_ATTEST_V2|{ConsensusMessageFormatter.ChainId}|{epoch}|{Hash(c.BurnHash)}|{c.BurnType}|{c.AmountSats}|{c.Destination}|{(c.Burner ?? "").ToLowerInvariant()}|{c.MinPayoutSats}|{block}"
+            : $"VFX_BURN_ATTEST_V1|{ConsensusMessageFormatter.ChainId}|{epoch}|{Hash(c.BurnHash)}|{c.BurnType}|{c.AmountSats}|{c.Destination}|{(c.Burner ?? "").ToLowerInvariant()}|{c.MinPayoutSats}";
 
         private static LiteDatabase Db => DbContext.DB_BtcAttest;
         private static ILiteCollection<BurnAttestationRow> Rows(LiteDatabase? db) => (db ?? Db).GetCollection<BurnAttestationRow>(Collection);
@@ -111,6 +119,7 @@ namespace VerifiedXCore.Bitcoin.Services
             {
                 BurnHash = S(o, "BurnHash") ?? "", BurnType = S(o, "BurnType") ?? "", AmountSats = L(o, "AmountSats") ?? 0,
                 Destination = S(o, "Destination") ?? "", Burner = S(o, "Burner") ?? "", MinPayoutSats = L(o, "MinPayoutSats") ?? 0,
+                BaseBlockNumber = o.ContainsKey("BaseBlockNumber") ? L(o, "BaseBlockNumber") ?? -1 : null,  // present and not an integer: no block
             };
             if (!o.TryGetValue("Signatures", StringComparison.Ordinal, out var sigTok) || sigTok is not JArray sigs) return null;
             var list = new List<SeatSignature>();
@@ -124,13 +133,22 @@ namespace VerifiedXCore.Bitcoin.Services
         }
 
         /// <summary>The canonical data of an attestation: the fields in one order, the signatures by signer.</summary>
-        public static string ToData(Claim c, long epoch, IEnumerable<SeatSignature> signatures) =>
-            JsonConvert.SerializeObject(new
-            {
-                BurnHash = Hash(c.BurnHash), c.BurnType, c.AmountSats, c.Destination, Burner = (c.Burner ?? "").ToLowerInvariant(), c.MinPayoutSats,
-                Epoch = epoch,
-                Signatures = signatures.OrderBy(s => s.Signer, StringComparer.Ordinal).Select(s => new { s.Signer, s.Signature }).ToList(),
-            });
+        public static string ToData(Claim c, long epoch, IEnumerable<SeatSignature> signatures)
+        {
+            var sigs = signatures.OrderBy(s => s.Signer, StringComparer.Ordinal).Select(s => new { s.Signer, s.Signature }).ToList();
+            // The Base block only when the claim names one (from Globals.BaseBurnFloorHeight): before it the data is V1's, byte for byte.
+            return c.BaseBlockNumber is long block
+                ? JsonConvert.SerializeObject(new
+                {
+                    BurnHash = Hash(c.BurnHash), c.BurnType, c.AmountSats, c.Destination, Burner = (c.Burner ?? "").ToLowerInvariant(), c.MinPayoutSats,
+                    BaseBlockNumber = block, Epoch = epoch, Signatures = sigs,
+                })
+                : JsonConvert.SerializeObject(new
+                {
+                    BurnHash = Hash(c.BurnHash), c.BurnType, c.AmountSats, c.Destination, Burner = (c.Burner ?? "").ToLowerInvariant(), c.MinPayoutSats,
+                    Epoch = epoch, Signatures = sigs,
+                });
+        }
 
         /// <summary>
         /// Why an attestation transaction mined at <paramref name="height"/> is refused, or null: from the roles height, a burn
@@ -146,11 +164,23 @@ namespace VerifiedXCore.Bitcoin.Services
             if (string.IsNullOrWhiteSpace(c.BurnHash)) return "The burn attestation names no burn.";
             if (c.BurnType != PoolExit && c.BurnType != BtcExit && c.BurnType != Refund) return $"A burn attestation's kind is {PoolExit}, {BtcExit} or {Refund}.";
             if (c.AmountSats <= 0) return "A burn attestation names an amount.";
-            if ((c.BurnType != Refund) == string.IsNullOrWhiteSpace(c.Destination)) return "A burn attestation names a destination for an exit, and none for a refund.";
+            // From BridgeBurnOutcomeHeight an exit to Bitcoin may be attested to a blank destination, as Base allows one: its row is
+            // what a refund of it is judged on, and an exit to "" is refused by the exit's own fields.
+            var blankBtcExit = c.BurnType == BtcExit && height >= Globals.BridgeBurnOutcomeHeight;
+            if (c.BurnType == Refund ? !string.IsNullOrWhiteSpace(c.Destination) : string.IsNullOrWhiteSpace(c.Destination) && !blankBtcExit)
+                return "A burn attestation names a destination for an exit, and none for a refund.";
             // Every field is the one Base shows (a seat signs nothing else), so a burn has one attestation per kind and nobody
             // can record another first: the burner always, a least payout only on an exit to Bitcoin.
             if (!BridgeBurnRefundRules.IsBurnerAddress(c.Burner)) return "A burn attestation names the burner as a Base address (\"0x\" and 40 lower-case hex digits).";
             if (c.BurnType != BtcExit && c.MinPayoutSats != 0) return "Only an exit to Bitcoin names a least payout.";
+            // From BaseBurnFloorHeight the seats attest the burn's Base block, and none below the floor: a chain restarted with no
+            // record of the burns paid before it would otherwise pay each again. Before it no block is named (V1).
+            if (height >= Globals.BaseBurnFloorHeight)
+            {
+                if (c.BaseBlockNumber is not long block || block < 0) return "From the burn floor's height an attestation names the burn's Base block.";
+                if (block < Globals.BaseBurnFloorBlock) return $"The burn is in Base block {block}, below the floor {Globals.BaseBurnFloorBlock}: it is not paid.";
+            }
+            else if (c.BaseBlockNumber != null) return "An attestation names a Base block only from the burn floor's height.";
             if (Row(c.BurnHash, c.BurnType, db) != null) return "This burn is already attested.";
             var set = ValidatorSeats.SetInForceAt(height, db);
             if (set == null || set.Members.Count == 0) return "No seats are in force to attest a burn.";
@@ -187,6 +217,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 Destination = a.Claim.Destination, Burner = (a.Claim.Burner ?? "").ToLowerInvariant(), MinPayoutSats = a.Claim.MinPayoutSats,
                 Epoch = a.Epoch, Signers = a.Signatures.Select(s => s.Signer).OrderBy(s => s, StringComparer.Ordinal).ToList(),
                 TransactionHash = tx.Hash ?? "", RecordedAtHeight = height, LastModifiedHeight = StateWriteContext.StampHeight,
+                BaseBlockNumber = height >= Globals.BaseBurnFloorHeight ? a.Claim.BaseBlockNumber : null,
             });
         }
 
@@ -201,7 +232,20 @@ namespace VerifiedXCore.Bitcoin.Services
             var row = Row(burnHash ?? "", burnType, db);
             if (row == null) return $"From the seats' roles height an exit needs two thirds of the seats to attest its burn first; burn {burnHash} ({burnType}) is not attested.";
             if (row.AmountSats != amountSats) return $"The seats attested {row.AmountSats} sats for burn {burnHash}, not {amountSats}.";
-            if (destination != null && !string.Equals(row.Destination, destination.Trim(), StringComparison.Ordinal)) return $"The seats attested burn {burnHash} to {row.Destination}, not {destination}.";
+            // From BridgeBurnOutcomeHeight a Bitcoin exit is held to every fact the seats attested: no least payout named is
+            // 0 (what its votes and apply use) and no burner names nobody. Optional, a committee could leave the least
+            // payout out and pay a holder below it.
+            if (burnType == BtcExit && height >= Globals.BridgeBurnOutcomeHeight)
+            {
+                minPayoutSats ??= 0;
+                burner ??= "";
+            }
+            // From BridgeBurnOutcomeHeight compared as every read of Base now gives a destination (BaseBridgeService.BoundedDestination):
+            // a row attested with a destination longer than any address matches the digest that stands for it.
+            var sameDestination = height >= Globals.BridgeBurnOutcomeHeight
+                ? destination == null || string.Equals(BaseBridgeService.BoundedDestination(row.Destination), BaseBridgeService.BoundedDestination(destination), StringComparison.Ordinal)
+                : destination == null || string.Equals(row.Destination ?? "", destination.Trim(), StringComparison.Ordinal);
+            if (!sameDestination) return $"The seats attested burn {burnHash} to {row.Destination}, not {destination}."; // a blank one is stored as none
             if (minPayoutSats != null && row.MinPayoutSats != minPayoutSats.Value) return $"The seats attested a least payout of {row.MinPayoutSats} sats for burn {burnHash}, not {minPayoutSats}.";
             if (burner != null && !string.Equals(row.Burner, burner.Trim().ToLowerInvariant(), StringComparison.Ordinal)) return $"The seats attested burn {burnHash} by {row.Burner}, not {burner}.";
             return null;
@@ -212,6 +256,21 @@ namespace VerifiedXCore.Bitcoin.Services
         private sealed record ReadVerdict(DateTime At, BaseBridgeService.BurnRead Read);
         private static readonly ConcurrentDictionary<string, ReadVerdict> _reads = new(StringComparer.Ordinal);
         private static readonly SemaphoreSlim _reading = new(4, 4);
+        /// <summary>A reading slot for this node's own asks alone: slow reads others caused never keep its own signature waiting.</summary>
+        private static readonly SemaphoreSlim _readingOwn = new(1, 1);
+        /// <summary>This node's own reads per minute, counted apart: never refused for what others asked.</summary>
+        public const int OwnReadsPerMinute = 30;
+        /// <summary>Misses (a burn id Base shows no burn for) in <see cref="MissWindow"/> from which an asker is held to <see cref="ReadsPerMinuteAfterMisses"/>.</summary>
+        public const int MissesBeforeLimit = 3;
+        public static readonly TimeSpan MissWindow = TimeSpan.FromMinutes(10);
+        public const int ReadsPerMinuteAfterMisses = 1;
+        /// <summary>Reads an asker with no misses gets each minute even when the seat's whole budget for the minute is spent.</summary>
+        public const int ReadsFloorInGoodStanding = 2;
+        /// <summary>Stands in for the clock in tests.</summary>
+        internal static Func<DateTime> Clock = () => DateTime.UtcNow;
+        private static readonly Queue<DateTime> _ownReads = new();
+        /// <summary>By asker: when each of its misses was, once per burn asked.</summary>
+        private static readonly Dictionary<string, Dictionary<string, DateTime>> _missesByAsker = new(StringComparer.Ordinal);
         private static readonly TimeSpan ReadKept = TimeSpan.FromMinutes(5);
         /// <summary>A "not yet" answer is kept this long: a burn Base does not show yet is not asked for again at each request.</summary>
         private static readonly TimeSpan NotYetKept = TimeSpan.FromSeconds(30);
@@ -257,7 +316,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     // Kept by a read that ended between the look above and this ask's turn: no read is made, none is counted.
                     if (Kept(key) is { } justKept) { reading.SetResult(justKept); return justKept; }
                     if (Spend(asker) is { } refused) { reading.SetResult(null); return refused; }
-                    var read = await ReadOnceAsync(burnHash, vfxExit, key);
+                    var read = await ReadOnceAsync(burnHash, vfxExit, key, IsOwn(asker));
                     reading.SetResult(read);
                     return read;
                 }
@@ -275,16 +334,34 @@ namespace VerifiedXCore.Bitcoin.Services
         {
             lock (_readsByAsker)
             {
-                var now = DateTime.UtcNow;
+                var now = Clock();
+                // This node's own asks (its own signature for a burn it holds) are counted apart and never refused for what
+                // others asked: eight askers spending the shared budget no longer stopped this seat's own attestations.
+                if (IsOwn(asker))
+                {
+                    while (_ownReads.Count > 0 && now - _ownReads.Peek() > TimeSpan.FromMinutes(1)) _ownReads.Dequeue();
+                    if (_ownReads.Count >= OwnReadsPerMinute)
+                        return new BaseBridgeService.BurnRead(BaseBridgeService.BurnVerdict.NotYet, null, "this seat has made its own Base reads for this minute");
+                    _ownReads.Enqueue(now);
+                    return null;
+                }
                 while (_recentReads.TryPeek(out var oldest) && now - oldest > TimeSpan.FromMinutes(1)) _recentReads.TryDequeue(out _);
                 foreach (var (who, times) in _readsByAsker.ToList())
                 {
                     while (times.Count > 0 && now - times.Peek() > TimeSpan.FromMinutes(1)) times.Dequeue();
                     if (times.Count == 0) _readsByAsker.Remove(who);
                 }
-                if (_recentReads.Count >= ReadsPerMinute)
+                _readsByAsker.TryGetValue(asker, out var mine);
+                var used = mine?.Count ?? 0;
+                // An asker whose recent ids were no burns (a read of Base each) is held to one read a minute until those age
+                // out; one with none keeps a floor of reads even when the whole budget is spent by others.
+                var misses = MissesOf(asker, now);
+                if (misses >= MissesBeforeLimit && used >= ReadsPerMinuteAfterMisses)
+                    return new BaseBridgeService.BurnRead(BaseBridgeService.BurnVerdict.NotYet, null, "this asker's recent requests named no burn; it is held to one Base read a minute for now");
+                var floor = misses == 0 && used < ReadsFloorInGoodStanding;
+                if (_recentReads.Count >= ReadsPerMinute && !floor)
                     return new BaseBridgeService.BurnRead(BaseBridgeService.BurnVerdict.NotYet, null, "this seat has made its Base reads for this minute");
-                if (_readsByAsker.TryGetValue(asker, out var mine) && mine.Count >= ReadsPerAskerPerMinute)
+                if (used >= ReadsPerAskerPerMinute)
                     return new BaseBridgeService.BurnRead(BaseBridgeService.BurnVerdict.NotYet, null, "this seat has made the Base reads for this asker's requests this minute");
                 _recentReads.Enqueue(now);
                 if (mine == null) _readsByAsker[asker] = mine = new Queue<DateTime>();
@@ -293,9 +370,45 @@ namespace VerifiedXCore.Bitcoin.Services
             }
         }
 
-        private static async Task<BaseBridgeService.BurnRead> ReadOnceAsync(string burnHash, bool vfxExit, string key)
+        private static bool IsOwn(string asker) =>
+            !string.IsNullOrEmpty(Globals.ValidatorAddress) && string.Equals(asker, Globals.ValidatorAddress, StringComparison.Ordinal);
+
+        /// <summary>The asker's misses in the last <see cref="MissWindow"/>; older ones are let go.</summary>
+        private static int MissesOf(string asker, DateTime now)
         {
-            if (!await _reading.WaitAsync(TimeSpan.FromSeconds(10))) return new BaseBridgeService.BurnRead(BaseBridgeService.BurnVerdict.NotYet, null, "this seat is busy reading Base");
+            if (!_missesByAsker.TryGetValue(asker, out var misses)) return 0;
+            foreach (var old in misses.Where(m => now - m.Value > MissWindow).Select(m => m.Key).ToList()) misses.Remove(old);
+            if (misses.Count == 0) _missesByAsker.Remove(asker);
+            return misses.Count;
+        }
+
+        /// <summary>
+        /// Notes a miss for <paramref name="asker"/> when Base shows no burn for what it asked (not a burn, or no receipt the
+        /// providers agree on), once per burn: honest askers ask only for burns their own watcher saw final on Base.
+        /// </summary>
+        private static void NoteIfMiss(string asker, string key, BaseBridgeService.BurnRead read)
+        {
+            if (IsOwn(asker)) return;
+            var miss = read.Verdict == BaseBridgeService.BurnVerdict.NotABurn
+                || read.NotYet && (read.Reason ?? "").IndexOf(BaseRpc.ReceiptNotFound, StringComparison.OrdinalIgnoreCase) >= 0;
+            if (!miss) return;
+            lock (_readsByAsker)
+            {
+                if (!_missesByAsker.TryGetValue(asker, out var misses)) _missesByAsker[asker] = misses = new Dictionary<string, DateTime>(StringComparer.Ordinal);
+                misses.TryAdd(key, Clock());
+            }
+        }
+
+        private static async Task<BaseBridgeService.BurnRead> ReadOnceAsync(string burnHash, bool vfxExit, string key, bool own = false)
+        {
+            // This node's own read takes its reserved slot when the shared ones are held.
+            var slot = _reading;
+            if (!await _reading.WaitAsync(own ? TimeSpan.Zero : TimeSpan.FromSeconds(10)))
+            {
+                if (!own || !await _readingOwn.WaitAsync(TimeSpan.FromSeconds(10)))
+                    return new BaseBridgeService.BurnRead(BaseBridgeService.BurnVerdict.NotYet, null, "this seat is busy reading Base");
+                slot = _readingOwn;
+            }
             try
             {
                 var read = await BaseBridgeService.ReadBurnAsync(burnHash, vfxExit);
@@ -303,7 +416,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 foreach (var old in _reads.Where(kv => DateTime.UtcNow - kv.Value.At > ReadKept).Select(kv => kv.Key).ToList()) _reads.TryRemove(old, out _);
                 return read;
             }
-            finally { _reading.Release(); }
+            finally { slot.Release(); }
         }
 
         /// <summary>How far an ask's time may be from this node's clock, either way, in seconds.</summary>
@@ -314,6 +427,9 @@ namespace VerifiedXCore.Bitcoin.Services
         /// seat makes a request good at that seat only: one seat cannot send what it was asked on to others.
         /// </summary>
         public static string AskMessage(Claim c, long epoch, long time, string asker, string seat) => $"BURN-ATTEST-ASK|{Message(c, epoch)}|{time}|{asker}|{seat}";
+
+        /// <summary>Why a request is refused unchecked: too many signatures to check from its caller for now (BtcReportSignatureBudget.TryTakeForBurnAsk).</summary>
+        public const string AskBudgetRefusal = "too many requests to check from this caller; send it again later";
 
         /// <summary>Requests one asker may make of this seat per minute, whatever they ask for (four times its share of reads).</summary>
         public const int RequestsPerAskerPerMinute = ReadsPerAskerPerMinute * 4;
@@ -335,15 +451,21 @@ namespace VerifiedXCore.Bitcoin.Services
         /// A request from another node (valapi SignBurnAttestation): answered only when <paramref name="asker"/> signed it with
         /// its validator key, at a time within <see cref="AskWindowSeconds"/> of this node's clock, and is a seat of the P in
         /// force for the next block or a caster of the committee for it (the exit's handler is one). Each asker has its own
-        /// share of this seat's Base reads. A refusal is only a refusal: nothing is banned.
+        /// share of this seat's Base reads. A refusal is only a refusal: nothing is banned. A copy of a request answered
+        /// already is refused before its signature is checked, and <paramref name="mayCheck"/>, when given, is asked just
+        /// before the check (a budget of the caller's that junk cannot take from the asker's own).
         /// </summary>
-        public static async Task<(SeatSignature? Signature, string? Refusal)> SignAskedAsync(Claim c, long epoch, string? asker, long time, string? signature)
+        public static async Task<(SeatSignature? Signature, string? Refusal)> SignAskedAsync(Claim c, long epoch, string? asker, long time, string? signature, Func<bool>? mayCheck = null)
         {
             if (string.IsNullOrEmpty(asker) || string.IsNullOrEmpty(signature)) return (null, "a request names its asker and carries the asker's signature");
             if (Math.Abs(TimeUtil.GetTime() - time) > AskWindowSeconds) return (null, $"the request's time is more than {AskWindowSeconds} s from this node's clock");
             var next = (Globals.LastBlock?.Height ?? 0) + 1;
             var seat = ValidatorSeats.SetInForceAt(next)?.Members.Contains(asker) == true;
             if (!seat && !BridgeCasterConsensus.GetCommitteeForHeight(next).Contains(asker)) return (null, "only a seat or a caster of the committee asks a seat to attest a burn");
+            // Only signatures that checked are held as answered, so this matches a copy and nothing else.
+            lock (_askers)
+                if (_askers.TryGetValue(asker, out var asked) && asked.Seen.Contains(signature)) return (null, "this request was answered already");
+            if (mayCheck != null && !mayCheck()) return (null, AskBudgetRefusal);
             var me = Globals.ValidatorAddress ?? "";
             if (!VerifiedXCore.Services.SignatureService.VerifySignature(asker, AskMessage(c, epoch, time, asker, me), signature)) return (null, "the request is not signed by its asker for this seat");
             // At most so many requests an asker a minute, and each answered once: a copy sent again, at once or later, is
@@ -389,12 +511,22 @@ namespace VerifiedXCore.Bitcoin.Services
             // small to pay: a burn Base shows is not one to Bitcoin is read as one to VFX.
             if (c.BurnType == Refund && !read.Ok && !read.NotYet)
                 read = await ReadAsync(c.BurnHash, vfxExit: true, asker);
+            // A miss counts once the read the ask ends on shows no burn: a refund's first read, of the other kind, does not.
+            NoteIfMiss(asker, Hash(c.BurnHash), read);
             if (!read.Ok || read.Info == null) return (null, $"this seat's read of Base does not show the burn: {read.Reason}");
             var info = read.Info;
             if (info.AmountSats != c.AmountSats) return (null, $"Base shows {info.AmountSats} sats burned, not {c.AmountSats}");
             if (c.BurnType != Refund && !string.Equals(info.Destination?.Trim(), c.Destination, StringComparison.Ordinal)) return (null, "Base shows another destination");
             if (c.BurnType == BtcExit && info.MinPayoutSats != c.MinPayoutSats) return (null, "Base shows another least payout");
             if (!string.Equals(info.Burner, c.Burner, StringComparison.OrdinalIgnoreCase)) return (null, "Base shows another burner");
+            // From the burn floor's height the claim names the burn's Base block, as this seat's own read shows it, and no block
+            // below the floor is signed for.
+            if (next >= Globals.BaseBurnFloorHeight)
+            {
+                if (c.BaseBlockNumber != info.BlockNumber) return (null, $"Base shows the burn in block {info.BlockNumber}, not {c.BaseBlockNumber?.ToString() ?? "none"}");
+                if (info.BlockNumber < Globals.BaseBurnFloorBlock) return (null, $"the burn is in Base block {info.BlockNumber}, below the floor {Globals.BaseBurnFloorBlock}: it is not paid");
+            }
+            else if (c.BaseBlockNumber != null) return (null, "a Base block is named only from the burn floor's height");
 
             var signature = VerifiedXCore.Services.SignatureService.CreateSignature(Message(c, epoch), key, account.PublicKey);
             return signature == "ERROR" ? (null, "signing failed") : (new SeatSignature { Signer = me, Signature = signature }, null);
@@ -403,7 +535,7 @@ namespace VerifiedXCore.Bitcoin.Services
         // ── The committee collects ─────────────────────────────────────────────────────────────────
 
         /// <summary>Test hook: no Base read kept, none counted.</summary>
-        internal static void ResetReadsForTests() { _reads.Clear(); _readsUnderWay.Clear(); while (_recentReads.TryDequeue(out _)) { } lock (_readsByAsker) _readsByAsker.Clear(); lock (_askers) _askers.Clear(); }
+        internal static void ResetReadsForTests() { BaseBridgeService.ForgetBurnReads(); _ownReads.Clear(); _missesByAsker.Clear(); _reads.Clear(); _readsUnderWay.Clear(); while (_recentReads.TryDequeue(out _)) { } lock (_readsByAsker) _readsByAsker.Clear(); lock (_askers) _askers.Clear(); }
 
         /// <summary>
         /// Asks one seat for its signature (valapi/Validator/SignBurnAttestation): the signature, or why there is none (the
@@ -497,6 +629,20 @@ namespace VerifiedXCore.Bitcoin.Services
             var next = (Globals.LastBlock?.Height ?? 0) + 1;
             if (!Active(next) || Row(c.BurnHash, c.BurnType) != null) return null;
             if (BtcAttestTxValidator.BurnAttestationInMempool(c.BurnHash, c.BurnType)) return "the seats' attestation of the burn waits to be mined";
+            // From the burn floor's height the claim names the burn's Base block, from this node's own read; a burn below the
+            // floor is not asked for (no seat signs it, and it is not paid).
+            if (next >= Globals.BaseBurnFloorHeight && c.BaseBlockNumber == null)
+            {
+                var read = await BaseBridgeService.ReadBurnAsync(c.BurnHash, vfxExit: c.BurnType == PoolExit);
+                if (!read.Ok || read.Info == null) return $"the burn's Base block is not read yet: {read.Reason}";
+                if (read.Info.BlockNumber < Globals.BaseBurnFloorBlock)
+                    return $"the burn is in Base block {read.Info.BlockNumber}, below the floor {Globals.BaseBurnFloorBlock}: it is not paid";
+                c = new Claim
+                {
+                    BurnHash = c.BurnHash, BurnType = c.BurnType, AmountSats = c.AmountSats, Destination = c.Destination, Burner = c.Burner,
+                    MinPayoutSats = c.MinPayoutSats, BaseBlockNumber = read.Info.BlockNumber,
+                };
+            }
             var (data, tally) = await CollectAsync(c);
             if (data == null) return $"too few seats have attested the burn yet ({tally})";
             var (ok, why) = await BtcReportService.SubmitAsync(BtcAttestTxValidator.Create(TransactionType.VBTC_V2_BURN_ATTESTATION, data));

@@ -1734,6 +1734,90 @@ namespace VerifiedXCore
         public static long CeremonyLivenessHeight = long.MaxValue;
         public const long CeremonyLivenessTestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this height a block's transactions may carry contract bodies whose reads count, together, at most
+        /// <see cref="MaxBlockContractReadWork"/> units (VerifiedXCore.Trillium.ContractReadWork): each body's read was bounded,
+        /// but nothing bounded a block of them. The producer leaves what does not fit for a later block. Unset (long.MaxValue)
+        /// on mainnet and testnet. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long ContractBlockReadBudgetHeight = long.MaxValue;
+        public const long ContractBlockReadBudgetTestnetHeight = long.MaxValue;
+        /// <summary>
+        /// From this height a vault's books follow what can happen to them: a coin credited by a backfill in a Bitcoin block
+        /// whose credits ask more than the usual depth waits the most depth (later blocks were fixed without its credit); a
+        /// payment settled by a transaction the chain did not fix adds nothing to the sweep-rate ring; and the fees a sweep
+        /// will pay are booked at the most a sweep can be fixed or raised to, and never paid back as surplus. Unset
+        /// (long.MaxValue) on mainnet and testnet. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long VaultAccountingV3Height = long.MaxValue;
+        public const long VaultAccountingV3TestnetHeight = long.MaxValue;
+        /// <summary>
+        /// From this height every bridge burn the casters hold reaches an outcome, judged on what the seats attested: burn ids
+        /// at any position Base gives; an exit's least payout and a refund's kind and destination taken from the seats' row of
+        /// the burn's exit; exit plans found under the lock minimum; a refund for a burn no plan can pay once its row is
+        /// <see cref="NoPlanRefundWaitBlocks"/> old; and a split exit whose part pays its own vault refunding that part
+        /// rather than failing while another part may still pay. Unset (long.MaxValue) on mainnet and testnet. Testnet
+        /// value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long BridgeBurnOutcomeHeight = long.MaxValue;
+        public const long BridgeBurnOutcomeTestnetHeight = long.MaxValue;
+        /// <summary>
+        /// From this height the seats attest a Base burn together with the Base block it is in, and no burn in a block below
+        /// <see cref="BaseBurnFloorBlock"/> is attested, so none is paid: a chain restarted with no record of the burns paid
+        /// before it would otherwise pay each of them again. Never before the seats' roles height (every payout needs the
+        /// attestation from there). Unset (long.MaxValue) on mainnet and testnet; on a restarted mainnet its genesis, with the
+        /// floor from the restart. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long BaseBurnFloorHeight = long.MaxValue;
+        public const long BaseBurnFloorTestnetHeight = long.MaxValue;
+        /// <summary>The lowest Base block a burn may be in to be attested (and paid) from <see cref="BaseBurnFloorHeight"/>.</summary>
+        public static long BaseBurnFloorBlock = 0;
+        public const long BaseBurnFloorTestnetBlock = 0;
+        /// <summary>
+        /// From this height, on a chain that ships its membership anchor record in the release
+        /// (<see cref="MembershipAnchorRecordJson"/>), a block at or past <see cref="MembershipChainHeight"/> follows the anchor
+        /// or carries it: no window of blocks taken by download without a certificate before the chain starts
+        /// (MembershipChain.NotStartedRefusal). A chain that started below the height is not changed. Unset (long.MaxValue)
+        /// on mainnet and testnet; on a restarted mainnet its genesis. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long ReportV3RemainderRulesHeight = long.MaxValue;
+        public const long ReportV3RemainderRulesTestnetHeight = long.MaxValue;
+        /// <summary>
+        /// From this height a block's hash is taken over each of its fields with its length (Block.GetBlockHash): joined as
+        /// they were, two blocks whose fields differ (one field's end moved into the next) had the same hash. Blocks below it
+        /// keep their hash. Unset (long.MaxValue) on mainnet and testnet; on a restarted mainnet its genesis. Testnet value
+        /// in GlobalsNetworkHeights.
+        /// </summary>
+        public static long BlockHashV2Height = long.MaxValue;
+        public const long BlockHashV2TestnetHeight = long.MaxValue;
+        /// <summary>
+        /// The membership anchor record itself, as JSON, shipped in the release beside its hash
+        /// (<see cref="MembershipAnchorRecordHash"/>): every producer can carry it (MembershipChain.AttachPending), so the
+        /// chain's start can be required at its height (<see cref="ReportV3RemainderRulesHeight"/>). Empty when not shipped:
+        /// the start window then stays.
+        /// </summary>
+        public static string MembershipAnchorRecordJson = "";
+        /// <summary>
+        /// VFX blocks a burn's exit attestation must be old before a refund for "no plan can pay it" is valid: about two days.
+        /// A shorter wait on the custom testnet (GlobalsNetworkHeights).
+        /// </summary>
+        public static long NoPlanRefundWaitBlocks = 14_400;
+        /// <summary>
+        /// The most carried-body read units a block may hold from <see cref="ContractBlockReadBudgetHeight"/>: about four
+        /// seconds on the reference node at the worst. The largest block in the census of the chains (testnet to 108,753,
+        /// mainnet to 923) held 228,532; a typical NFT mint is 20,000 to 120,000, the node's largest template about 1,600,000.
+        /// </summary>
+        public static long MaxBlockContractReadWork = 12_000_000;
+        /// <summary>
+        /// From this height a bridge lock on a watched vault is not reopened below the vault's smallest position
+        /// (BtcVaultLedger.MinPositionBtc) when an exit gives back what it drew (VBTCBridgeLockState.RestoreUnlock): what
+        /// would leave it with at least a satoshi and less than that is given back to another open lock of the vault that
+        /// had at least as much drawn, so the pool holds it and no owner is kept on the vault's ledger by a remainder no
+        /// draw may leave. Below it the lock is reopened with any remainder, as before.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long BridgeGiveBackMinimumHeight = long.MaxValue;
+        public const long BridgeGiveBackMinimumTestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this block a Bitcoin report signer without a working own Bitcoin node (BtcNodeRpc) asks nobody which blocks are
         /// valid and signs no report (Bitcoin.Attestation.Net.BtcOwnNode); before it, it is warned and asks the public explorers.
         /// Signer behaviour, not a rule of the chain: no block or transaction means anything else from it. A height so that every

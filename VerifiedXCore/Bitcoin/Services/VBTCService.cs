@@ -360,7 +360,7 @@ namespace VerifiedXCore.Bitcoin.Services
             var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(scState.ContractData)));
             // The same reading as a vault's from Globals.PathAuditRulesHeight: code that is not timeless is never a V1
             // contract, and is not run to ask. (Not cached under the rule: the cache has no place for which rule answered.)
-            if (RuleHeight >= Globals.PathAuditRulesHeight && !VerifiedXCore.Services.LedgerIntegrityRules.ContractCodeIsTimeless(scState.ContractData))
+            if (RuleHeight >= Globals.PathAuditRulesHeight && !VerifiedXCore.Services.LedgerIntegrityRules.ContractCodeIsTimeless(scState.ContractData, digest))
                 return false;
             var budgeted = VerifiedXCore.Trillium.ContractReadScope.IsOpen; // as for V2
             var runLimited = ReadIsRunLimited;

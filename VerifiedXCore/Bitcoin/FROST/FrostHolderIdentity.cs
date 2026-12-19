@@ -71,7 +71,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             {
                 if (!string.IsNullOrEmpty(Globals.ValidatorAddress)) return Globals.ValidatorAddress;
                 var last = LastValidatorAddress();
-                var filed = FrostValidatorKeyStore.Filings().Select(k => k.ValidatorAddress).Distinct(StringComparer.Ordinal).ToList();
+                var filed = FiledAddresses();
                 var wallet = WalletAddresses();
                 // A node with no address of its own (no wallet, no shares) is answered without reading the keys.
                 if (string.IsNullOrEmpty(last) && filed.Count == 0 && wallet.Count == 0) return "";
@@ -85,6 +85,26 @@ namespace VerifiedXCore.Bitcoin.FROST
                 }
                 return "";
             }
+        }
+
+        private static (List<string> Addresses, object? Store, int Records, DateTime At)? _filed;
+
+        /// <summary>
+        /// The addresses this node's shares are filed under: worked out again when a share is added, or every ten minutes.
+        /// Read on every use of <see cref="Current"/> by a key holder that has stopped validating (and by the checks of
+        /// whether it holds a share to sign with), a read of every share filed each time grew with every ceremony any
+        /// funded leader ran that named this node.
+        /// </summary>
+        internal static List<string> FiledAddresses()
+        {
+            var store = DbContext.DB_vBTC;
+            var records = FrostValidatorKeyStore.RecordCount();
+            var cached = _filed;
+            if (cached != null && ReferenceEquals(cached.Value.Store, store) && cached.Value.Records == records && DateTime.UtcNow - cached.Value.At < RecordedFor)
+                return cached.Value.Addresses;
+            var addresses = FrostValidatorKeyStore.Filings().Select(k => k.ValidatorAddress).Distinct(StringComparer.Ordinal).ToList();
+            _filed = (addresses, store, records, DateTime.UtcNow);
+            return addresses;
         }
 
         /// <summary>The addresses of this node's own wallet. Replaceable for tests.</summary>
@@ -148,13 +168,13 @@ namespace VerifiedXCore.Bitcoin.FROST
         public static bool HoldsAShareToSignWith()
         {
             var me = Current;
-            return !string.IsNullOrEmpty(me) && RecordedHolders().Contains(me) && FrostValidatorKeyStore.Filings().Any(f => string.Equals(f.ValidatorAddress, me, StringComparison.Ordinal));
+            return !string.IsNullOrEmpty(me) && RecordedHolders().Contains(me) && FiledAddresses().Contains(me, StringComparer.Ordinal);
         }
 
         /// <summary>Tests only: forgets what is in memory (as a restart does); with <paramref name="onDisk"/>, the stopped address too.</summary>
         internal static void ForgetForTests(bool onDisk = false)
         {
-            _lastValidatorAddress = null; _live = null; _recorded = null;
+            _lastValidatorAddress = null; _live = null; _recorded = null; _filed = null;
             if (onDisk) try { Rows()?.DeleteAll(); } catch { }
         }
     }

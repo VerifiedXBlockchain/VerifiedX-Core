@@ -37,9 +37,13 @@ namespace VerifiedXCore.Tests
                     BurnAttestations.AskSeat = (seat, c, epoch) =>
                         Task.FromResult<(BurnAttestations.SeatSignature?, string?)>((SeatSigns(Signers.First(s => s.Address == seat), c, epoch), null));
 
-                    // The watch of Base finds the burn: its round waits for the seats' attestation, which this caster sent.
+                    // The watch of Base finds the burn: it is due for the sweep, whose round waits for the seats'
+                    // attestation, which this caster sent.
                     await HandleDetectedBurn(burn, BurnExitType.BtcExit, "", BtcDest, 0.004M, Burner);
                     var record = TrackedBurns[burn];
+                    Assert.Single(DueForARound(new[] { record }, TimeUtil.GetTime()));
+                    await (Task)typeof(BurnExitConsensusService).GetMethod("RunConsensusRound", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!
+                        .Invoke(null, new object[] { burn })!;
                     var now = TimeUtil.GetTime();
                     Assert.Equal(BurnExitStatus.Pending, record.Status);
                     Assert.Equal("", record.HandlerCasterAddress);

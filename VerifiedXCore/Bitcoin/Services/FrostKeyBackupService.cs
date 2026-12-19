@@ -956,9 +956,11 @@ namespace VerifiedXCore.Bitcoin.Services
         public static readonly TimeSpan AnswerDeadline = TimeSpan.FromSeconds(60);
         /// <summary>
         /// Items one answer may carry under ids that name no contract on chain (a ceremony's id before its vault exists):
-        /// as many as a peer keeps for one owner.
+        /// as many as a peer keeps for one owner, the recent ones and those it keeps for each ceremony leader. Read up to
+        /// the recent ones only, an answer could leave out a backup the peer held and still be taken as complete.
         /// </summary>
-        public const int MaxUnboundItemsPerAnswer = VerifiedXCore.Bitcoin.FROST.Models.FrostPeerKeyBackup.MaxUnboundBackupsWithinGrace;
+        public const int MaxUnboundItemsPerAnswer = VerifiedXCore.Bitcoin.FROST.Models.FrostPeerKeyBackup.MaxUnboundBackupsWithinGrace
+            + VerifiedXCore.Bitcoin.FROST.Models.FrostPeerKeyBackup.MaxReservedLeaders * VerifiedXCore.Bitcoin.FROST.Models.FrostPeerKeyBackup.MaxReservedBackupsPerLeader;
 
         /// <summary>
         /// A recovery request signed now for one peer, which it names (<see cref="BuildRecoverySignMessage"/>); null when
@@ -999,6 +1001,7 @@ namespace VerifiedXCore.Bitcoin.Services
             var items = new List<BackupRecoveryItem>();
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var unbound = 0;
+            var skippedUnbound = false;
             var read = 0;
             using var limited = new BoundedReadStream(body, maxBytes ?? MaxAnswerBytes, deadline);
             using var text = new StreamReader(limited, Encoding.UTF8);
@@ -1045,7 +1048,7 @@ namespace VerifiedXCore.Bitcoin.Services
                             || (item.PlaintextHash?.Length ?? 0) > VerifiedXCore.Bitcoin.FROST.Models.FrostPeerKeyBackup.PlaintextHashChars) continue;
                         if (!IsPlainId(item.SmartContractUID)) continue;
                         if (!seen.Add(item.SmartContractUID)) continue; // one a contract from one peer
-                        if (!namesAContract(item.SmartContractUID) && ++unbound > MaxUnboundItemsPerAnswer) continue;
+                        if (!namesAContract(item.SmartContractUID) && ++unbound > MaxUnboundItemsPerAnswer) { skippedUnbound = true; continue; }
                         if (taken == null) { items.Add(item); continue; }
                         items.Add(new BackupRecoveryItem { SmartContractUID = item.SmartContractUID, Version = item.Version });
                         taken(item);
@@ -1053,7 +1056,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 }
             }
             catch (BoundedReadStream.LimitReached) { return new RecoveryAnswer(items, Complete: false); } // longer than any honest one: what came first is kept
-            return success == false ? null : new RecoveryAnswer(items, Complete: true);
+            // More under ids that name no contract than a peer keeps: those past the count were left out, so the answer is not whole.
+            return success == false ? null : new RecoveryAnswer(items, Complete: !skippedUnbound);
         }
 
         /// <summary>Whether an id is written in printable ASCII with no space, as every contract's and ceremony's id is.</summary>
@@ -1174,34 +1178,7 @@ namespace VerifiedXCore.Bitcoin.Services
             {
                 try
                 {
-                    var me = VerifiedXCore.Bitcoin.FROST.FrostHolderIdentity.Current; // a holder that has stopped validating keeps its backups current
-                    if (Globals.IsFrostValidator && !string.IsNullOrEmpty(me))
-                    {
-                        var allKeys = FrostValidatorKeyStore.GetAllKeyPackages();
-                        if (allKeys.Count > 0)
-                        {
-                            var validators = VBTCValidatorRegistry.GetActiveValidators();
-                            if (validators != null && validators.Count > 1)
-                            {
-                                LogUtility.Log($"[FROST Backup] Periodic re-broadcast: {allKeys.Count} key packages to {validators.Count} peers",
-                                    "FrostKeyBackupService.PeriodicRebroadcastLoop");
-
-                                foreach (var keyStore in allKeys)
-                                {
-                                    var (success, skip, fail) = await SmartBroadcastBackupToValidators(
-                                        me, keyStore.SmartContractUID, keyStore, validators);
-
-                                    if (success > 0 || fail > 0)
-                                    {
-                                        LogUtility.Log($"[FROST Backup] Re-broadcast for {keyStore.SmartContractUID}: {success} new, {skip} already had, {fail} failed",
-                                            "FrostKeyBackupService.PeriodicRebroadcastLoop");
-                                    }
-
-                                    await Task.Delay(1000); // 1s between contracts to avoid flooding
-                                }
-                            }
-                        }
-                    }
+                    await RebroadcastOnceAsync(delayBetweenContracts: TimeSpan.FromSeconds(1)); // 1s between contracts to avoid flooding
                 }
                 catch (Exception ex)
                 {
@@ -1211,6 +1188,49 @@ namespace VerifiedXCore.Bitcoin.Services
 
                 await Task.Delay(TimeSpan.FromHours(6));
             }
+        }
+
+        /// <summary>
+        /// The ids whose shares a re-broadcast sends: those whose vault is on chain, and those of ceremonies made within
+        /// <see cref="AwaitVaultSeconds"/>, whose vault may yet be minted. A ceremony's vault is minted soon after it or
+        /// never: the records of older ones that never were stay on disk, but are not opened or sent every six hours, so
+        /// ceremonies that are led and abandoned no longer add to every re-broadcast. Read without opening any share.
+        /// </summary>
+        internal static List<string> RebroadcastIds(long nowSeconds) =>
+            FrostValidatorKeyStore.RecordsAfter(0)
+                .Where(r => nowSeconds - r.CreatedTimestamp <= AwaitVaultSeconds || !NotOnChainYet(r.Uid))
+                .Select(r => r.Uid).Distinct(StringComparer.Ordinal).ToList();
+
+        /// <summary>One re-broadcast (<see cref="PeriodicRebroadcastLoop"/>): each share of <see cref="RebroadcastIds"/> to its peers. Returns the shares sent.</summary>
+        internal static async Task<int> RebroadcastOnceAsync(long? nowSeconds = null, TimeSpan? delayBetweenContracts = null)
+        {
+            var me = VerifiedXCore.Bitcoin.FROST.FrostHolderIdentity.Current; // a holder that has stopped validating keeps its backups current
+            if (!Globals.IsFrostValidator || string.IsNullOrEmpty(me)) return 0;
+            var ids = RebroadcastIds(nowSeconds ?? TimeUtil.GetTime());
+            if (ids.Count == 0) return 0;
+            var validators = VBTCValidatorRegistry.GetActiveValidators();
+            if (validators == null || validators.Count <= 1) return 0;
+            LogUtility.Log($"[FROST Backup] Periodic re-broadcast: key packages of {ids.Count} contracts to {validators.Count} peers",
+                "FrostKeyBackupService.PeriodicRebroadcastLoop");
+
+            var sent = 0;
+            foreach (var uid in ids)
+            {
+                foreach (var keyStore in FrostValidatorKeyStore.KeyPackagesFiledUnder(uid))
+                {
+                    var (success, skip, fail) = await SmartBroadcastBackupToValidators(
+                        me, keyStore.SmartContractUID, keyStore, validators);
+                    sent++;
+
+                    if (success > 0 || fail > 0)
+                    {
+                        LogUtility.Log($"[FROST Backup] Re-broadcast for {keyStore.SmartContractUID}: {success} new, {skip} already had, {fail} failed",
+                            "FrostKeyBackupService.PeriodicRebroadcastLoop");
+                    }
+                }
+                if (delayBetweenContracts is { } delay) await Task.Delay(delay);
+            }
+            return sent;
         }
 
         /// <summary>How often a key's backup is checked for a vault that has come on chain (<see cref="SendBackupsOfVaultsNowOnChainAsync"/>).</summary>
@@ -1321,6 +1341,58 @@ namespace VerifiedXCore.Bitcoin.Services
 
         internal static void ResetAwaitingVaultForTests() { _awaitingVault.Clear(); _lastOnChainLook = 0; _lastKeyRecordSeen = 0; }
 
+        /// <summary>How long after a ceremony made its share the share is kept when nothing on chain records its key.</summary>
+        internal const int AbandonedShareDays = 30;
+
+        /// <summary>
+        /// Deletes this node's shares of ceremonies made over <see cref="AbandonedShareDays"/> days before
+        /// <paramref name="nowSeconds"/> whose key the chain does not know: no contract or vault key under the share's id,
+        /// and its group key (in any spelling) is no recorded vault key's, current or retired, no vault contract's on chain,
+        /// and no kept vault contract row's. When in doubt the share is kept: a deleted share cannot be had back. A ceremony's vault is minted soon after it or
+        /// never, so these are the shares of ceremonies led and abandoned; a share of any key the chain records is never
+        /// deleted. Only on a node synced with the chain, whose vault keys can be read. Returns the ids deleted.
+        /// </summary>
+        internal static int DeleteAbandonedKeyPackages(long nowSeconds)
+        {
+            var attest = VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Db;
+            if (!Globals.IsChainSynced || Globals.IsResyncing || attest == null) return 0;
+            var candidates = FrostValidatorKeyStore.FiledBefore(nowSeconds - AbandonedShareDays * 24L * 3600)
+                .Where(r => !string.IsNullOrEmpty(r.Uid)).ToList();
+            if (candidates.Count == 0) return 0;
+            // Every group key the chain knows a vault by: the recorded vault keys (current or retired), every vault contract
+            // on chain, and the vault contract rows kept before keys were recorded. A key in any of them is kept, also one
+            // several contracts carry (left for an operator to bind). Any of them that cannot be read: nothing is deleted.
+            var recordedKeys = new HashSet<string>(StringComparer.Ordinal);
+            try
+            {
+                foreach (var key in attest.GetCollection<VerifiedXCore.Bitcoin.Attestation.VaultDepositScriptRow>(VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Scripts).FindAll())
+                    recordedKeys.Add(VerifiedXCore.Bitcoin.FROST.FrostKeyShareBinding.NormalizeKey(VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.GroupKey(key)));
+                foreach (var (_, groupKey) in VerifiedXCore.Bitcoin.FROST.FrostKeyShareBinding.OnChainVaultKeys())
+                    recordedKeys.Add(VerifiedXCore.Bitcoin.FROST.FrostKeyShareBinding.NormalizeKey(groupKey));
+                foreach (var contract in DbContext.DB_vBTC.GetCollection<VBTCContractV2>(DbContext.RSRV_VBTC_V2_CONTRACTS).FindAll())
+                    recordedKeys.Add(VerifiedXCore.Bitcoin.FROST.FrostKeyShareBinding.NormalizeKey(contract.FrostGroupPublicKey));
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"[FROST Backup] The vault keys on chain could not all be read; no share is deleted: {ex.Message}", "FrostKeyBackupService.DeleteAbandonedKeyPackages");
+                return 0;
+            }
+            recordedKeys.Remove("");
+            bool Recorded(string groupKey) => recordedKeys.Contains(VerifiedXCore.Bitcoin.FROST.FrostKeyShareBinding.NormalizeKey(groupKey));
+            var deleted = 0;
+            foreach (var records in candidates.GroupBy(r => r.Uid, StringComparer.Ordinal))
+            {
+                var uid = records.Key;
+                // Every record under the id old enough, each with a group key no recorded vault key has.
+                if (records.Any(r => string.IsNullOrWhiteSpace(r.GroupKey) || Recorded(r.GroupKey))) continue;
+                if (FrostValidatorKeyStore.FiledUnder(uid).Count() != records.Count()) continue;
+                if (!NotOnChainYet(uid) || VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeyRow(uid) != null) continue;
+                FrostValidatorKeyStore.DeleteKeyPackages(uid);
+                deleted++;
+            }
+            return deleted;
+        }
+
         /// <summary>
         /// Periodic cleanup loop. Runs every 24 hours to remove backups for validators
         /// no longer in the active set, preventing unbounded storage growth.
@@ -1336,6 +1408,10 @@ namespace VerifiedXCore.Bitcoin.Services
                 {
                     if (Globals.IsFrostValidator)
                     {
+                        var deleted = DeleteAbandonedKeyPackages(TimeUtil.GetTime());
+                        if (deleted > 0)
+                            LogUtility.Log($"[FROST Backup] Deleted the shares of {deleted} ceremonies never recorded on chain (made over {AbandonedShareDays} days ago)",
+                                "FrostKeyBackupService.StaleBackupCleanupLoop");
                         var validators = VBTCValidatorRegistry.GetActiveValidators();
                         if (validators != null && validators.Count > 0)
                         {

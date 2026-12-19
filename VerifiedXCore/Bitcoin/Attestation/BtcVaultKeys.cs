@@ -740,7 +740,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         /// <remarks>Less, from <see cref="Globals.CoinBacksHeight"/>, the coins credited as backing nothing (<see cref="UnbackedSats"/>).</remarks>
         public static long BackingSats(string scUID, LiteDatabase? db = null) =>
-            BtcAttestStore.Total(scUID, db).HeldSats - StrandedSats(scUID, db) - UnbackedSats(scUID, db);
+            VaultFigureReads.Read("backing", scUID, 0, db, () => // once per vault in an operation
+                BtcAttestStore.Total(scUID, db).HeldSats - StrandedSats(scUID, db) - UnbackedSats(scUID, db));
 
         /// <summary>
         /// Whether a coin, as it is credited, is one its vault can count on. A coin the vault made from coins that all backed
@@ -750,10 +751,23 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// key) and is worth more than its input at <see cref="BtcWithdrawals.SweepFeeRate"/>; so a coin that backed nothing
         /// does not come to back by being spent back to a replaced key. A coin that is not is still held and still swept; it
         /// backs nothing (<see cref="VaultCoinRow.BacksNothing"/>, from <see cref="Globals.CoinBacksHeight"/>).
+        /// From <see cref="Globals.ReportV3RemainderRulesHeight"/> (<paramref name="vfxHeight"/>, the credit's) worth more than
+        /// its input at the most an exit part bears (<see cref="BackingFeeRate"/>): a coin just above the sweep rate's floor
+        /// counted at its face value while it could not pay its own input at the rates exits are raised to, so the vBTC it
+        /// backed could not all be redeemed. A smaller coin is still held and swept, and backs once a sweep brings it into a
+        /// coin that does.
         /// </summary>
-        public static bool Backs(VaultCoinRow coin, VaultDepositScriptRow? key, bool madeFromBacking) =>
+        public static bool Backs(VaultCoinRow coin, VaultDepositScriptRow? key, bool madeFromBacking, long vfxHeight = 0) =>
             madeFromBacking
-            || (!(key?.RetiredAtVfxHeight > 0) && BtcCanonicalWithdrawal.WorthItsInput(coin.ValueSats, BtcWithdrawals.SweepFeeRate));
+            || (!(key?.RetiredAtVfxHeight > 0) && BtcCanonicalWithdrawal.WorthItsInput(coin.ValueSats, BackingFeeRate(vfxHeight)));
+
+        /// <summary>
+        /// The fee rate a coin credited at <paramref name="vfxHeight"/> must be worth its input at to back the vault: the sweep
+        /// rate, and from <see cref="Globals.ReportV3RemainderRulesHeight"/> the most an exit part bears (its starting rate
+        /// doubled <see cref="BtcWithdrawals.ExitPartBearsDoublings"/> times: 160 sat/vB, so a coin of more than 9,200 sats).
+        /// </summary>
+        public static long BackingFeeRate(long vfxHeight) =>
+            vfxHeight >= Globals.ReportV3RemainderRulesHeight ? BtcWithdrawals.ExitFeeRate << BtcWithdrawals.ExitPartBearsDoublings : BtcWithdrawals.SweepFeeRate;
 
         /// <summary>
         /// Sats of the vault's held coins credited as backing nothing (<see cref="VaultDepositTotalRow.UnbackedSats"/>, one

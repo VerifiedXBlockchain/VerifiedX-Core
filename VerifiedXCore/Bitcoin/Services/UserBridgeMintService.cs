@@ -548,7 +548,7 @@ namespace VerifiedXCore.Bitcoin.Services
             try
             {
                 // Advisory: where this node's own mint transaction stands; the contract judged the mint.
-                var receipt = await BaseRpc.AdvisoryPrimaryAsync(web3 => web3.Eth.Transactions.GetTransactionReceipt.SendRequestAsync(txHash));
+                var receipt = await BaseRpc.AdvisoryAnyAsync(web3 => web3.Eth.Transactions.GetTransactionReceipt.SendRequestAsync(txHash)); // any provider that has it
                 return receipt == null ? null : receipt.Status?.Value == 1;
             }
             catch { return null; }
@@ -631,8 +631,8 @@ namespace VerifiedXCore.Bitcoin.Services
                     var pending = (long)(await tx.SendRequestAsync(address, Nethereum.RPC.Eth.DTOs.BlockParameter.CreatePending())).Value;
                     return (latest, pending);
                 }
-                // Asked of the provider the mint is sent to.
-                return web3 != null ? await Read(web3) : await BaseRpc.AdvisoryPrimaryAsync(Read);
+                // Asked as the mint is sent: the nonce two providers agree on (BaseSendFanOut).
+                return await Read(web3 ?? await BaseRpc.FannedOutReaderAsync());
             }
             catch (Exception ex)
             {
@@ -1113,7 +1113,7 @@ namespace VerifiedXCore.Bitcoin.Services
             try
             {
                 // Advisory: asked of the provider the mint was sent to.
-                var tx = await BaseRpc.AdvisoryPrimaryAsync(web3 => web3.Eth.Transactions.GetTransactionByHash.SendRequestAsync(txHash));
+                var tx = await BaseRpc.AdvisoryAnyAsync(web3 => web3.Eth.Transactions.GetTransactionByHash.SendRequestAsync(txHash)); // any provider that has it
                 return tx != null && tx.BlockNumber?.Value == null;
             }
             catch (Exception ex)

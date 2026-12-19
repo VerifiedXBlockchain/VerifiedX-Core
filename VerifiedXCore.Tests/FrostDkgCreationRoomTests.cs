@@ -28,7 +28,7 @@ namespace VerifiedXCore.Tests
     /// leader's place; one that holds no more is refused as before. Driven through /frost/dkg/start on a participant.
     /// </summary>
     [Collection("DbContextSequential")]
-    public class FrostDkgCreationRoomTests : BtcAttestTestBase
+    public partial class FrostDkgCreationRoomTests : BtcAttestTestBase
     {
         private readonly bool _priorSynced = Globals.IsChainSynced;
         private readonly string _priorValidator = Globals.ValidatorAddress;

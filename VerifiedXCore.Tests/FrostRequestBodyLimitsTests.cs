@@ -86,7 +86,7 @@ namespace VerifiedXCore.Tests
         [InlineData("/frost/dkg/share", FrostRequestBodyLimits.SmallBodyBytes)]
         [InlineData("/frost/no/such/route", FrostRequestBodyLimits.SmallBodyBytes)]
         [InlineData("/frost/sign/start", FrostRequestBodyLimits.SigningBodyBytes)]
-        [InlineData("/frost/sign/round2/any-session", FrostRequestBodyLimits.SigningBodyBytes)]
+        [InlineData("/frost/sign/round2/a-session-not-held-here", FrostRequestBodyLimits.SmallBodyBytes)]
         [InlineData("/FROST/SIGN/START", FrostRequestBodyLimits.SigningBodyBytes)]
         [InlineData("/frost/dkg/round2/a-session-not-held-here", FrostRequestBodyLimits.SmallBodyBytes)]
         [InlineData("/frost/dkg/shares/a-session-not-held-here", FrostRequestBodyLimits.SmallBodyBytes)]
@@ -206,12 +206,6 @@ namespace VerifiedXCore.Tests
                     Assert.True(answer.StartsWith("HTTP/1.1 413", StringComparison.Ordinal), $"{route}: {FirstLine(answer)}");
                 }
 
-                // The encrypted listener refuses the same.
-                using var handler = new SocketsHttpHandler();
-                handler.SslOptions.RemoteCertificateValidationCallback = (_, _, _, _) => true; // the server's certificate is self-signed
-                using var https = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(10) };
-                using var refused = await https.PostAsync($"https://127.0.0.1:{port + 1}/frost/backup/store", new StringContent(Json(FrostRequestBodyLimits.BackupStoreBodyBytes + 1), Encoding.UTF8, "application/json"));
-                Assert.Equal(HttpStatusCode.RequestEntityTooLarge, refused.StatusCode);
             }
             finally { await host.StopAsync(TimeSpan.FromSeconds(2)); }
         }
@@ -530,18 +524,117 @@ namespace VerifiedXCore.Tests
             Assert.Equal(StatusCodes.Status200OK, Request("203.0.200.9"));
         }
 
+        /// <summary>
+        /// A signing session's nonce set is taken as long as its signers make it, up to what a signing route takes; a
+        /// session not held here takes a small body (its route answers without reading one).
+        /// </summary>
+        [Theory]
+        [InlineData(3)]
+        [InlineData(200)]
+        [InlineData(FrostSessionStorage.MAX_PARTICIPANTS)]
+        public void A_nonce_set_is_taken_as_long_as_its_sessions_signers_make_it(int signers)
+        {
+            var id = $"body-limits-sign-{Guid.NewGuid():N}";
+            var session = new SigningSession { SessionId = id, SignerAddresses = Enumerable.Range(0, signers).Select(i => $"xSigner{i:D26}").ToList() };
+            FrostSessionStorage.SigningSessions[id] = session;
+            try
+            {
+                var takes = FrostRequestBodyLimits.MaxBytesFor("/frost/sign/round2/" + id);
+                Assert.Equal((int)Math.Clamp(session.MaxRound2BodyChars, Small, FrostRequestBodyLimits.SigningBodyBytes), takes);
+                Assert.True(takes >= Math.Min(session.MaxRound2BodyChars, FrostRequestBodyLimits.SigningBodyBytes), "what the route reads fits");
+            }
+            finally { FrostSessionStorage.SigningSessions.TryRemove(id, out _); }
+        }
+
+        /// <summary>
+        /// Signing starts are read whole before the route can tell who sent them. Counted with the rest of their kind's
+        /// bodies, those sent from a few networks (or a few validators) held the room a key ceremony's commitment set
+        /// needs, and the set was refused. They are counted apart, a source holding a few of them at most, and the
+        /// commitment set is read. A funded validator's signing bodies have a slice of their own: other validators holding
+        /// theirs leave its signing start room.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task Signing_starts_from_any_caller_do_not_take_the_room_a_ceremonys_bodies_of_the_same_kind_need(bool fromValidators)
+        {
+            const int Signing = FrostRequestBodyLimits.SigningBodyBytes;
+            var sourcesToFill = (int)(FrostRequestBodyLimits.CountedSigningPerKindBytes / FrostRequestBodyLimits.CountedSigningPerSourceBytes);
+            var validators = Enumerable.Range(1, sourcesToFill + 2).Select(i => $"198.51.100.{i}").ToArray();
+            var limits = new FrostConnectionLimits(() => validators);
+            limits.ReadValidators();
+            var served = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var inProgress = new List<Task>();
+            var commitmentSet = FrostRequestBodyLimits.MaxBytesFor(_round2);
+            Assert.True(commitmentSet > Small);
+
+            int? Request(string ip, string path, int bytes)
+            {
+                var context = new DefaultHttpContext();
+                context.Features.Set(limits.TryAdmit(IPAddress.Parse(ip))!);
+                context.Request.Method = "POST";
+                context.Request.Path = path;
+                context.Request.ContentLength = bytes;
+                context.Request.Body = new MemoryStream(new byte[bytes]);
+                var request = FrostRequestBodyLimits.Bound(context, async () =>
+                {
+                    var buffer = new byte[Small];
+                    while (await context.Request.Body.ReadAsync(buffer) > 0) { }
+                    await served.Task;
+                });
+                if (request.IsCompleted) return context.Response.StatusCode;
+                inProgress.Add(request);
+                return null;
+            }
+
+            try
+            {
+                string Sender(int i) => fromValidators ? validators[i] : $"203.0.{i}.9";
+                var perSource = (int)(FrostRequestBodyLimits.CountedSigningPerSourceBytes / Signing);
+                // One source sends signing starts on more connections than its part of the count takes: it holds its part.
+                Assert.Null(Request(Sender(0), "/frost/sign/start", Signing));
+                for (var i = 1; i < perSource; i++) Assert.Null(Request(Sender(0), "/frost/sign/start", Signing));
+                Assert.Equal(StatusCodes.Status503ServiceUnavailable, Request(Sender(0), "/frost/sign/start", Signing));
+                // Small signing bodies are not counted, and are taken.
+                Assert.Null(Request(Sender(0), "/frost/sign/start", Small));
+
+                // Sources enough to hold the kind's whole signing count, each sending on every connection it may hold:
+                // together more than all of the kind's bodies could take, were they counted with the rest.
+                var taken = perSource;
+                for (var sender = 1; sender < sourcesToFill + 1; sender++)
+                    for (var i = 0; i < FrostConnectionLimits.PerOtherSource - 1; i++)
+                        if (Request(Sender(sender), "/frost/sign/start", Signing) == null) taken++;
+                Assert.Equal(FrostConnectionLimits.PerOtherSource, FrostConnectionLimits.PerValidator);
+                Assert.True((long)sourcesToFill * (FrostConnectionLimits.PerOtherSource - 1) * Signing + commitmentSet > PerKind, "enough to fill the kind's whole count");
+                // Each holds its part: validators each in a slice of their own, other sources until their shared count is full.
+                Assert.Equal(fromValidators ? (sourcesToFill + 1) * perSource : FrostRequestBodyLimits.CountedSigningPerKindBytes / Signing, taken);
+
+                // Another caller of the same kind sends a key ceremony's commitment set: it is read.
+                var honest = Sender(sourcesToFill + 1);
+                Assert.Null(Request(honest, _round2, commitmentSet));
+                // Its own large signing start: a validator's is taken, in its own slice; another caller's waits for room
+                // among the signing bodies its kind shares.
+                if (fromValidators) Assert.Null(Request(honest, "/frost/sign/start", Signing));
+                else Assert.Equal(StatusCodes.Status503ServiceUnavailable, Request(honest, "/frost/sign/start", Signing));
+            }
+            finally
+            {
+                served.TrySetResult();
+                await Task.WhenAll(inProgress);
+            }
+            Assert.Equal(0, limits.Bodies.Counted());
+        }
+
         [Fact]
-        public async Task Both_listeners_speak_http_1_1_only_also_to_a_client_that_offers_http_2()
+        public async Task The_listener_speaks_http_1_1_only_also_to_a_client_that_offers_http_2()
         {
             var port = FrostConnectionLimitsTests.FreePortPair();
             using var host = Server(port, Limits());
             await host.StartAsync();
             try
             {
-                using var handler = new SocketsHttpHandler();
-                handler.SslOptions.RemoteCertificateValidationCallback = (_, _, _, _) => true; // the server's certificate is self-signed
-                using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(10) };
-                using var request = new HttpRequestMessage(HttpMethod.Get, $"https://127.0.0.1:{port + 1}/health")
+                using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+                using var request = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{port}/health")
                 {
                     Version = HttpVersion.Version20,
                     VersionPolicy = HttpVersionPolicy.RequestVersionOrLower,
@@ -550,13 +643,13 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(HttpStatusCode.OK, response.StatusCode);
                 Assert.Equal(HttpVersion.Version11, response.Version);
 
-                // Where the platform's TLS cannot offer HTTP/2 at all (macOS on this runtime) that answer is HTTP/1.1
-                // whatever the listeners are set to, so their setting is read as well: both, HTTP/1.1 only.
+                // A client offering HTTP/2 over plain HTTP falls back to HTTP/1.1 on its own, so the listener's setting is
+                // read as well: one listener, HTTP/1.1 only.
                 var kestrel = host.Services.GetRequiredService<IOptions<KestrelServerOptions>>().Value;
                 var listenersProperty = typeof(KestrelServerOptions).GetProperty("CodeBackedListenOptions", BindingFlags.Instance | BindingFlags.NonPublic);
                 Assert.True(listenersProperty != null, "this runtime's Kestrel keeps its listeners elsewhere: read their protocols from there");
                 var listeners = (IEnumerable<ListenOptions>)listenersProperty!.GetValue(kestrel)!;
-                Assert.Equal(new[] { HttpProtocols.Http1, HttpProtocols.Http1 }, listeners.Select(listener => listener.Protocols));
+                Assert.Equal(new[] { HttpProtocols.Http1 }, listeners.Select(listener => listener.Protocols));
             }
             finally { await host.StopAsync(TimeSpan.FromSeconds(2)); }
         }

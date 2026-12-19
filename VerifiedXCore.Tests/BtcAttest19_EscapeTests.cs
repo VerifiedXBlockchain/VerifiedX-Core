@@ -28,7 +28,7 @@ namespace VerifiedXCore.Tests
     /// Transactions are judged as block validation judges them and applied with UpdateTreis.
     /// </summary>
     [Collection("DbContextSequential")]
-    public class BtcAttest19_EscapeTests : BtcAttestTestBase
+    public partial class BtcAttest19_EscapeTests : BtcAttestTestBase
     {
         private const long Checkpoint = 4032;
         private const string BtcDest = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";

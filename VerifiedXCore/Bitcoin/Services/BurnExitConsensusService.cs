@@ -71,6 +71,15 @@ namespace VerifiedXCore.Bitcoin.Services
             /// for stuck as soon as they did.
             /// </summary>
             public long StateSinceBlock { get; set; }
+            /// <summary>Unix seconds at which this node's round on the burn reached consensus; 0 before.</summary>
+            public long ConsensusReachedAt { get; set; }
+            /// <summary>
+            /// The handler whose later rounds this node rejoined (<see cref="RejoinsItsHandlersRound"/>), how often, and the
+            /// stuck-exit clock as it stood at the first rejoin: a rejoined round does not set that handler's clock back.
+            /// </summary>
+            public string RejoinedHandler { get; set; } = "";
+            public int Rejoins { get; set; }
+            public long RejoinClockFrom { get; set; }
             public DateTime DetectedAt { get; set; } = DateTime.UtcNow;
             public string HandlerCasterAddress { get; set; } = "";
             public List<CasterConsensusVote> ConsensusVotes { get; set; } = new();
@@ -256,6 +265,25 @@ namespace VerifiedXCore.Bitcoin.Services
             await processPending();
         }
 
+        /// <summary>Blocks the catch-up sync reads at a time.</summary>
+        internal const long CatchUpChunkBlocks = 5_000;
+
+        /// <summary>
+        /// The first block the catch-up sync reads: the last <see cref="RedemptionWatchBlocks"/>, and from
+        /// Globals.FinalityEnforceHeight every block above the last final one too, since a redemption is watched until its
+        /// block is final (<see cref="RedemptionWatchOver"/>). Read from 500 back alone, a caster restarted during a stall of
+        /// finality lost every unlock older than that, and a reorganisation removing one left its holder unpaid. With no
+        /// final height to read, the state's last final checkpoint.
+        /// </summary>
+        internal static long CatchUpScanFrom(long currentHeight)
+        {
+            var from = Math.Max(0, currentHeight - RedemptionWatchBlocks);
+            if (currentHeight + 1 < Globals.FinalityEnforceHeight) return from;
+            var final = VerifiedXCore.Services.Finality.FinalThrough()
+                ?? (VerifiedXCore.Services.Finality.LastFinal() is { } last ? VerifiedXCore.Services.FinalityVote.HeightOf(last.Epoch) : -1);
+            return Math.Max(0, Math.Min(from, final + 1));
+        }
+
         /// <summary>
         /// Catch-up sync on startup. Scans recent VFX blocks for already-processed burns
         /// to prevent duplicate handling after a caster restart.
@@ -265,14 +293,16 @@ namespace VerifiedXCore.Bitcoin.Services
             try
             {
                 var currentHeight = Globals.LastBlock?.Height ?? 0;
-                var scanFrom = Math.Max(0, currentHeight - 500);
+                var scanFrom = CatchUpScanFrom(currentHeight);
                 var blocksDb = BlockData.GetBlocks();
                 if (blocksDb == null) return;
-                var recentBlocks = blocksDb.Find(b => b.Height >= scanFrom && b.Height <= currentHeight).ToList();
-                if (!recentBlocks.Any()) return;
+                if (currentHeight - scanFrom > RedemptionWatchBlocks)
+                    LogUtility.Log($"[BurnExitConsensus] Catch-up sync reads {currentHeight - scanFrom + 1} blocks, from {scanFrom}: those above the last final one.", "BurnExitConsensusService");
 
                 int syncedCount = 0;
-                foreach (var block in recentBlocks)
+                // Read a chunk at a time: a stall of finality can leave many blocks to read.
+                for (var chunkFrom = scanFrom; chunkFrom <= currentHeight; chunkFrom += CatchUpChunkBlocks)
+                foreach (var block in blocksDb.Find(b => b.Height >= chunkFrom && b.Height < chunkFrom + CatchUpChunkBlocks && b.Height <= currentHeight).ToList())
                 {
                     if (block.Transactions == null || !block.Transactions.Any()) continue;
                     foreach (var tx in block.Transactions)
@@ -486,11 +516,18 @@ namespace VerifiedXCore.Bitcoin.Services
             await Task.WhenAll(burns.Select(async burn =>
             {
                 await gate.WaitAsync();
+                await RoundSlots.WaitAsync(); // shared with the rounds a caster rejoins (RejoinsItsHandlersRound)
                 try { await round(burn); }
                 catch (Exception ex) { ErrorLogUtility.LogError($"[BurnExitConsensus] Round for {burn} failed: {ex.Message}", "BurnExitConsensusService.RunRounds()"); }
-                finally { gate.Release(); }
+                finally { RoundSlots.Release(); gate.Release(); }
             }));
         }
+
+        /// <summary>
+        /// The rounds this caster runs at once, the sweep's and those it rejoins when a handler holds a round again, counted
+        /// together: at most <see cref="MaxConcurrentRounds"/>.
+        /// </summary>
+        private static readonly SemaphoreSlim RoundSlots = new(MaxConcurrentRounds, MaxConcurrentRounds);
 
         private const long RetryBackoffBaseSeconds = 30;
         private const long RetryBackoffMaxSeconds = 300;
@@ -511,6 +548,57 @@ namespace VerifiedXCore.Bitcoin.Services
         /// when its locks are drawn): about five blocks. An exit not mined by then is left to RetryUnminedPoolUnlocks.
         /// </summary>
         internal static readonly TimeSpan MostAnExitHoldsTheTurn = TimeSpan.FromSeconds(60);
+
+        /// <summary>How often a handler waiting for its turn to execute sends the casters its confirmation again (<see cref="NoteStillQueued"/>).</summary>
+        internal static TimeSpan QueuedHandlerNoticeInterval { get; set; } = TimeSpan.FromSeconds(60);
+
+        /// <summary>How recent a handler's own confirmation of itself is, at most, for the casters to take it as still holding its turn.</summary>
+        internal const long QueuedHandlerNoticeFreshSeconds = 150;
+
+        /// <summary>
+        /// The most blocks past the stuck threshold a handler that says it still holds its turn is left to it: about the
+        /// longest its turn waits behind the exits a sweep can hand it (<see cref="MaxRoundsPerSweep"/> of them, each holding
+        /// the turn up to <see cref="MostAnExitHoldsTheTurn"/> after it is sent). Past it the handler is passed over as before.
+        /// </summary>
+        internal const long QueuedHandlerMostExtraBlocks = 200;
+
+        /// <summary>
+        /// The handler of a burn whose round has reached consensus, waiting for its turn to execute: its confirmation of
+        /// itself, signed anew, goes to the other casters, who hold it as its newest (<see cref="HandlerHoldsItsTurn"/>).
+        /// The round's votes are kept as they were.
+        /// </summary>
+        private static async Task NoteStillQueued(ProcessedBurnRecord record, ConcurrentDictionary<string, BurnExitConfirmation> held)
+        {
+            var timestamp = TimeUtil.GetTime();
+            var notice = new BurnExitConfirmation
+            {
+                BaseBurnTxHash = record.BaseBurnTxHash,
+                ConfirmingCasterAddress = Globals.ValidatorAddress,
+                AgreedHandlerAddress = Globals.ValidatorAddress,
+                Signature = SignMessageWithValidatorKey(RoundVoteMessage(record, timestamp, VBTCService.NextBlockHeight)),
+                Timestamp = timestamp,
+                HandlerSignature = SignMessageWithValidatorKey(BridgeCasterConsensus.BuildConfirmationHandlerMessage(record.BaseBurnTxHash, Globals.ValidatorAddress, Globals.ValidatorAddress, timestamp)),
+            };
+            held[Globals.ValidatorAddress] = notice;
+            LogUtility.Log($"[BurnExitConsensus] {record.BaseBurnTxHash}: waiting for its turn to execute; told the casters this handler still holds it.", "BurnExitConsensusService");
+            await BroadcastToAllCasters("BurnExitConfirmation", notice);
+        }
+
+        /// <summary>
+        /// Whether another caster elected as a burn's handler is still waiting for its turn to execute, as it says: within
+        /// <see cref="QueuedHandlerMostExtraBlocks"/> blocks past the stuck threshold, this node holds the handler's own
+        /// confirmation of itself stamped within <see cref="QueuedHandlerNoticeFreshSeconds"/> of now. The stuck-exit check
+        /// leaves such a burn to its handler: counted from consensus, a handler queued behind other exits was passed over
+        /// and a new round held while it was about to pay the burn.
+        /// </summary>
+        internal static bool HandlerHoldsItsTurn(ProcessedBurnRecord r, long tip, long now)
+        {
+            var handler = r.HandlerCasterAddress;
+            if (r.Status != BurnExitStatus.ConsensusReached || handler.Length == 0 || handler == Globals.ValidatorAddress) return false;
+            if (tip - StuckClockFrom(r) > STUCK_EXIT_BLOCK_THRESHOLD + QueuedHandlerMostExtraBlocks) return false;
+            return _confirmations.TryGetValue(r.BaseBurnTxHash, out var held) && held.TryGetValue(handler, out var own)
+                && own.AgreedHandlerAddress == handler && Math.Abs(now - own.Timestamp) <= QueuedHandlerNoticeFreshSeconds;
+        }
 
         /// <summary>
         /// Whether the transaction this caster sent for the exit is in a committed block whose state is applied, so the locks
@@ -569,11 +657,32 @@ namespace VerifiedXCore.Bitcoin.Services
         internal static bool BaseCouldNotBeRead(string? reason) => BaseBridgeService.IsNotYet(reason);
 
         /// <summary>
+        /// Whether a lock the plan draws on no longer holds the part the plan takes from it (drawn, in full or in part, since
+        /// the plan was made, or unlocked), or would keep less than its vault's smallest position after it: the plan is
+        /// stale, and one made from the locks as they are now can pay the burn. The same test as for a sent plan
+        /// (<see cref="SentPlanLostALock"/>).
+        /// </summary>
+        internal static bool PlanLostALock(List<PoolUnlockAllocation>? plan)
+        {
+            if (plan is not { Count: > 0 }) return false;
+            try
+            {
+                var keepsMinimum = VBTCService.NextBlockHeight >= Globals.VaultRemainderMinimumHeight;
+                return plan.Any(a => a != null && (VBTCBridgeLockState.GetByLockId(a.LockId) is not { } held
+                    || held.IsUnlocked || held.RemainingAmount < a.UnlockAmount || held.RemainingAmountSats < (long)(a.UnlockAmount * 100_000_000M)
+                    || keepsMinimum && Attestation.BtcVaultLedger.LockRemainderRefusal(held, a.UnlockAmount) != null));
+            }
+            catch { return false; }
+        }
+
+        /// <summary>
         /// What a burn becomes when its EXIT_TO_BTC transaction was not sent. This node's mempool refusing it (it holds an
         /// exit on the same locks) is judged first: nothing was sent, and the burn is planned again shortly. Its reason says
         /// the transaction conflicts with one "already" waiting, which the check below read as another caster's exit and
-        /// marked the burn complete, out of every retry. A rule refusing a duplicate (another caster reserved the burn) is
-        /// handled; anything else failed.
+        /// marked the burn complete, out of every retry. The burn is handled only when the chain holds it (another caster's
+        /// exit reserved it). A plan one of whose locks no longer holds its part (drawn since the plan was made) is made again
+        /// shortly from the locks as they are then (<see cref="PlanLostALock"/>): read as handled because its refusal said "already", the burn left every
+        /// retry here until its record expired a day later. Anything else failed.
         /// </summary>
         internal static void NoteExitNotSent(ProcessedBurnRecord record, string? reason)
         {
@@ -581,12 +690,18 @@ namespace VerifiedXCore.Bitcoin.Services
             if (NotSentIsRetried(record, err, "EXIT_TO_BTC"))
                 return;
 
-            if (err.IndexOf("Duplicate", StringComparison.OrdinalIgnoreCase) >= 0
-                || err.IndexOf("already", StringComparison.OrdinalIgnoreCase) >= 0)
+            if (ChainHasTheBurn(record.BaseBurnTxHash))
             {
-                // Another caster already reserved — safe to treat as handled
                 record.Status = BurnExitStatus.Complete;
-                LogUtility.Log($"[BurnExitConsensus] EXIT_TO_BTC already broadcast for burn {record.BaseBurnTxHash} — treating as handled.",
+                LogUtility.Log($"[BurnExitConsensus] EXIT_TO_BTC for burn {record.BaseBurnTxHash} not sent ({err}); the chain already holds the burn — treating as handled.",
+                    "BurnExitConsensusService.ExecuteBtcExit()");
+                return;
+            }
+
+            if (PlanLostALock(record.SentPlan))
+            {
+                var wait = NoteShortRound(record, TimeUtil.GetTime());
+                LogUtility.Log($"[BurnExitConsensus] EXIT_TO_BTC for burn {record.BaseBurnTxHash} not sent ({err}); planned again in {wait} s.",
                     "BurnExitConsensusService.ExecuteBtcExit()");
                 return;
             }
@@ -623,7 +738,7 @@ namespace VerifiedXCore.Bitcoin.Services
         internal static async Task<bool> WaitsForItsAttestation(ProcessedBurnRecord record)
         {
             var next = VBTCService.NextBlockHeight;
-            var claim = BurnAttestations.Active(next) ? ClaimOf(record, RefundReasonFor(record, next) != null) : null;
+            var claim = BurnAttestations.Active(next) ? ClaimOf(record, RefundReasonFor(record, next) != null, next) : null;
             if (claim == null || await BurnAttestations.EnsureAttestedAsync(claim) is not { } waits)
             {
                 record.AwaitedAttestation = "";
@@ -680,6 +795,10 @@ namespace VerifiedXCore.Bitcoin.Services
             // not made again: it could not be paid at that minimum.
             if (nextHeight >= Globals.ExitMinPayoutHeight && BridgeBurnRefundRules.FailedMinPayoutExit(r.BaseBurnTxHash) != null)
                 return VBTCBridgeRefundState.MinPayoutExitFailedReason;
+            // From Globals.BridgeBurnOutcomeHeight one no plan can pay, judged as validators judge its refund (the same rule).
+            if (nextHeight >= Globals.BridgeBurnOutcomeHeight
+                && BridgeBurnRefundRules.NoPlanCanPay(r.BaseBurnTxHash, vfxExit: false, (long)(r.Amount * 100_000_000M), r.BtcDestination, nextHeight) == null)
+                return VBTCBridgeRefundState.NoExitPlanReason;
             return null;
         }
 
@@ -704,9 +823,16 @@ namespace VerifiedXCore.Bitcoin.Services
             try
             {
                 var credited = nextHeight >= Globals.PoolUnlockCreditsAddressHeight ? BridgeTxRules.ResolveVfxDestination(destination) : destination;
-                cannotPay = !string.IsNullOrEmpty(credited) && (small
+                // From Globals.BridgeBurnOutcomeHeight a destination that names no VFX address cannot be credited by any unlock:
+                // refunded once its attestation is old enough (the validators' rule, BridgeBurnRefundRules.NoUnlockPlanRefusal).
+                cannotPay = string.IsNullOrEmpty(credited)
+                    ? nextHeight >= Globals.BridgeBurnOutcomeHeight && BridgeBurnRefundRules.AttestationWaitRefusal(r.BaseBurnTxHash, vfxExit: true, nextHeight) == null
+                    : (small
                     ? BridgePoolUnlockService.ComputeUnlockAllocationPlan(amount, nextHeight, credited, r.BaseBurnTxHash) is not { Count: > 0 }
-                    : BridgePoolUnlockService.UnlockBlockedByMinimums((long)(amount * 100_000_000M) / 100_000_000M, nextHeight, credited));
+                    : BridgePoolUnlockService.UnlockBlockedByMinimums((long)(amount * 100_000_000M) / 100_000_000M, nextHeight, credited)
+                      // From Globals.BridgeBurnOutcomeHeight also one no plan pays for any reason, once old enough (the validators' rule).
+                      || nextHeight >= Globals.BridgeBurnOutcomeHeight
+                         && BridgeBurnRefundRules.NoPlanCanPay(r.BaseBurnTxHash, vfxExit: true, (long)(amount * 100_000_000M), credited, nextHeight) == null);
             }
             catch (Exception ex)
             {
@@ -849,12 +975,16 @@ namespace VerifiedXCore.Bitcoin.Services
         }
 
         /// <summary>
-        /// Called by BaseBridgeExitWatchService when a burn event is detected on Base.
+        /// Called by BaseBridgeExitWatchService when a burn event is detected on Base: the burn is tracked, its alert sent to
+        /// the other casters, and it is due at once for the sweep (ProcessPendingBurns), which puts it to a round within the
+        /// sweep's limits (<see cref="MaxConcurrentRounds"/>, <see cref="SweepOrder"/>). Its round was started here, outside
+        /// them: one holder's many burns each held a round at once.
         /// </summary>
         public static async Task HandleDetectedBurn(string baseBurnTxHash, BurnExitType exitType,
             string vfxLockId, string btcDestination, decimal amount, string burnerAddress,
             string vfxDestinationAddress = "")
         {
+            btcDestination ??= ""; vfxDestinationAddress ??= ""; // a burn kept for a restart with none stored reads back null
             if (_processedBurns.ContainsKey(baseBurnTxHash))
             {
                 LogUtility.Log($"[BurnExitConsensus] Skipping already-tracked burn: {baseBurnTxHash}", "BurnExitConsensusService");
@@ -882,6 +1012,11 @@ namespace VerifiedXCore.Bitcoin.Services
 
             LogUtility.Log($"[BurnExitConsensus] Detected burn: {baseBurnTxHash}, type={exitType}, amount={amount}", "BurnExitConsensusService");
 
+            // A destination longer than an alert carries (no address is) goes as none: a caster taking the alert reads the
+            // burn's own from Base in its round (ApplyEvidenceCorrection), and the burn is refunded as one no exit pays.
+            // Sent as it was, every caster refused the alert, and the burn reached only casters that read it themselves.
+            if (btcDestination.Length > MaxAlertFieldLength) btcDestination = "";
+            if (vfxDestinationAddress.Length > MaxAlertFieldLength) vfxDestinationAddress = "";
             var alertTimestamp = TimeUtil.GetTime();
             var alertDestination = exitType == BurnExitType.VfxPoolUnlock ? vfxDestinationAddress : btcDestination;
             var alertSignature = SignMessageWithValidatorKey(
@@ -900,8 +1035,6 @@ namespace VerifiedXCore.Bitcoin.Services
                 Timestamp = alertTimestamp,
                 Signature = alertSignature
             });
-
-            await RunConsensusRound(baseBurnTxHash);
         }
 
         /// <summary>Handle BurnAlert from another caster via HTTP.</summary>
@@ -1018,10 +1151,12 @@ namespace VerifiedXCore.Bitcoin.Services
         {
             if (!_processedBurns.TryGetValue(baseBurnTxHash, out var record))
                 return;
+            bool foundOnBaseBefore;
             lock (record.Sync)
             {
                 if (record.Status != BurnExitStatus.Pending)
                     return;
+                foundOnBaseBefore = record.FoundOnBase;
                 record.Status = BurnExitStatus.InConsensus;
                 record.StateSinceBlock = Globals.LastBlock?.Height ?? 0;
                 // The recorded attestation has woken the burn: a later wait of this round keeps its own retry time
@@ -1046,8 +1181,16 @@ namespace VerifiedXCore.Bitcoin.Services
                 else
                 {
                     LogUtility.Log($"[BurnExitConsensus] NOT participating for {baseBurnTxHash}: {evidenceReason}", "BurnExitConsensusService");
-                    record.Status = evidenceTransient ? BurnExitStatus.Pending : BurnExitStatus.Failed;
-                    if (evidenceTransient) record.NextAttemptAt = TimeUtil.GetTime() + EVIDENCE_RETRY_BACKOFF_SECONDS;
+                    // The watch found the burn final on Base while this round read it: due again at once, not after the
+                    // backoff meant for an unreachable Base (IsAlreadyProcessed leaves a round's record to the round).
+                    // Under the lock IsAlreadyProcessed takes: it finds the burn either before this, and the record is due
+                    // here, or after, and it finds the record pending and makes it due itself.
+                    lock (record.Sync)
+                    {
+                        var foundMeanwhile = !foundOnBaseBefore && record.FoundOnBase;
+                        if (evidenceTransient) record.NextAttemptAt = foundMeanwhile ? 0 : TimeUtil.GetTime() + EVIDENCE_RETRY_BACKOFF_SECONDS;
+                        record.Status = evidenceTransient ? BurnExitStatus.Pending : BurnExitStatus.Failed;
+                    }
                     return;
                 }
             }
@@ -1150,6 +1293,7 @@ namespace VerifiedXCore.Bitcoin.Services
 
             record.Status = BurnExitStatus.ConsensusReached;
             record.StateSinceBlock = Globals.LastBlock?.Height ?? 0;
+            record.ConsensusReachedAt = TimeUtil.GetTime();
             record.ConsensusAction = RoundAction(record, VBTCService.NextBlockHeight);
             record.ConsensusVotes = VotesOf(confirmations, record.ExitType, RoundBurnType(record, VBTCService.NextBlockHeight));
 
@@ -1158,7 +1302,10 @@ namespace VerifiedXCore.Bitcoin.Services
             // Step 7: If this caster is the handler, execute
             if (winner.ProposerCasterAddress == Globals.ValidatorAddress && Globals.IsBlockCaster)
             {
-                await ExecutionGate.WaitAsync();
+                // Queued behind other exits, the handler tells the casters it still holds the burn's turn
+                // (HandlerHoldsItsTurn): they leave it to the handler instead of passing it over as stuck.
+                while (!await ExecutionGate.WaitAsync(QueuedHandlerNoticeInterval))
+                    await NoteStillQueued(record, confirmDict);
                 try
                 {
                     // Waiting its turn, the round's votes may no longer carry the committee that judges the exit: then the
@@ -1324,6 +1471,66 @@ namespace VerifiedXCore.Bitcoin.Services
             // Passed on to the other casters: one shown to only some casters reaches the rest from them.
             if (Globals.IsBlockCaster && IsRelayed(proposal, before))
                 _ = BroadcastToAllCasters("BurnExitProposal", proposal, except: proposal.ProposerCasterAddress);
+
+            // The handler holds a round again (its transaction was not sent): this node takes part in it now, while the
+            // round runs, within the sweep's limit on rounds at once; else the sweep takes it up at its next pass.
+            if (_processedBurns.TryGetValue(proposal.BaseBurnTxHash, out var held) && RejoinsItsHandlersRound(held, proposal)
+                && RoundSlots.Wait(0))
+                _ = Task.Run(async () =>
+                {
+                    try { await RunConsensusRound(proposal.BaseBurnTxHash); }
+                    catch (Exception ex) { ErrorLogUtility.LogError($"[BurnExitConsensus] Rejoined round for {proposal.BaseBurnTxHash} failed: {ex.Message}", "BurnExitConsensusService.HandleBurnExitProposal()"); }
+                    finally { RoundSlots.Release(); }
+                });
+        }
+
+        /// <summary>How many of its handler's later rounds a caster rejoins for one burn.</summary>
+        internal const int MostRejoinsOfAHandler = 3;
+
+        /// <summary>
+        /// Whether the burn goes back to a round because the handler this node agreed on holds one again. A handler whose
+        /// transaction was not sent (its nonce fell behind, its mempool held a conflicting one, Base gave no final answer,
+        /// or the votes aged while it waited) returns to its rounds, and the casters that had agreed took part only once the
+        /// stuck-exit check found the burn stuck, about 50 blocks later. Rejoined only for a proposal of the agreed handler
+        /// made after this node's consensus, while this node holds the burn as agreed, has sent nothing for it, and the chain
+        /// does not hold it redeemed; at most <see cref="MostRejoinsOfAHandler"/> times for one handler. The stuck-exit
+        /// clock is kept from the first rejoin (<see cref="StuckClockFrom"/>), so a handler that keeps holding rounds and
+        /// sends nothing is passed over when it would have been.
+        /// </summary>
+        internal static bool RejoinsItsHandlersRound(ProcessedBurnRecord r, BurnExitProposal p)
+        {
+            if (!Globals.IsBlockCaster || r.Status != BurnExitStatus.ConsensusReached) return false;
+            try { if (VBTCBridgeConsumedBurn.IsBurnUsedAnywhere(r.BaseBurnTxHash)) return false; }
+            catch { return false; } // a store that cannot be read concludes nothing
+            lock (r.Sync)
+            {
+                var handler = r.HandlerCasterAddress;
+                if (r.Status != BurnExitStatus.ConsensusReached || handler.Length == 0 || handler == Globals.ValidatorAddress
+                    || p.ProposerCasterAddress != handler || r.ConsensusReachedAt <= 0 || p.Timestamp <= r.ConsensusReachedAt
+                    || r.CompletionVfxTxHash.Length > 0 || r.BtcTxHash.Length > 0)
+                    return false;
+                var clockFrom = Math.Max(r.DetectedAtBlock, r.StateSinceBlock);
+                if (r.RejoinedHandler != handler || r.RejoinClockFrom < r.DetectedAtBlock)
+                    (r.RejoinedHandler, r.Rejoins, r.RejoinClockFrom) = (handler, 0, clockFrom);
+                if (r.Rejoins >= MostRejoinsOfAHandler) return false;
+                r.Rejoins++;
+                StartAFreshRound(r);
+            }
+            LogUtility.Log($"[BurnExitConsensus] {r.BaseBurnTxHash}: its handler {p.ProposerCasterAddress} holds a round again; this caster takes part ({r.Rejoins} of {MostRejoinsOfAHandler}).", "BurnExitConsensusService");
+            return true;
+        }
+
+        /// <summary>
+        /// The block the stuck-exit check counts from: the later of when the burn was seen and when it entered its state,
+        /// but no later than the clock at the first rejoin of the same handler's round (<see cref="RejoinsItsHandlersRound"/>)
+        /// while that handler is still the burn's. A rejoin made before the burn was last taken up again does not count.
+        /// </summary>
+        internal static long StuckClockFrom(ProcessedBurnRecord r)
+        {
+            var from = Math.Max(r.DetectedAtBlock, r.StateSinceBlock);
+            return r.RejoinedHandler.Length > 0 && r.RejoinedHandler == r.HandlerCasterAddress && r.RejoinClockFrom >= r.DetectedAtBlock
+                ? Math.Min(from, r.RejoinClockFrom)
+                : from;
         }
 
         /// <summary>
@@ -1384,19 +1591,63 @@ namespace VerifiedXCore.Bitcoin.Services
             }
 
             var dict = _confirmations.GetOrAdd(confirmation.BaseBurnTxHash, _ => new ConcurrentDictionary<string, BurnExitConfirmation>());
+            dict.TryGetValue(confirmation.ConfirmingCasterAddress, out var before);
             if (!KeepNewestConfirmation(dict, confirmation))
             {
                 LogUtility.Log($"[BurnExitConsensus] Ignoring confirmation for {confirmation.BaseBurnTxHash} from {confirmation.ConfirmingCasterAddress}: not newer than the one held", "BurnExitConsensusService");
                 return;
             }
             LogUtility.Log($"[BurnExitConsensus] Confirmation from {confirmation.ConfirmingCasterAddress} for {confirmation.BaseBurnTxHash}", "BurnExitConsensusService");
+            // Passed on, as a proposal is: a vote shown to only some casters reaches the rest from them, so the handler it
+            // names holds the votes the casters that agreed on it hold.
+            if (Globals.IsBlockCaster)
+                switch (RelayOf(confirmation, before, committee, TimeUtil.GetTime()))
+                {
+                    case ConfirmationRelay.ToAll:
+                        _ = BroadcastToAllCasters("BurnExitConfirmation", confirmation, except: confirmation.ConfirmingCasterAddress);
+                        break;
+                    case ConfirmationRelay.ToTheHandler:
+                        _ = BroadcastToAllCasters("BurnExitConfirmation", confirmation, except: confirmation.ConfirmingCasterAddress, only: confirmation.AgreedHandlerAddress);
+                        break;
+                }
+        }
+
+        internal enum ConfirmationRelay { None, ToTheHandler, ToAll }
+
+        /// <summary>
+        /// How a confirmation this node has just taken is passed on. Only one stamped within the proposal skew of now, the
+        /// time a round counts confirmations over. To every other caster when this node held none from that caster for the
+        /// burn, or one at least <see cref="RetryBackoffBaseSeconds"/> older (a later round's): at most that often for
+        /// each caster. A newer one naming another committee caster as handler, sooner than that, only to the handler it
+        /// names, whose round counts it: one message from each caster for each, however often a caster changes its vote. A
+        /// handler's confirmation of itself is not passed on: the handler sends it to every caster itself.
+        /// </summary>
+        internal static ConfirmationRelay RelayOf(BurnExitConfirmation taken, BurnExitConfirmation? before, HashSet<string> committee, long now)
+        {
+            if (Math.Abs(now - taken.Timestamp) > BridgeCasterConsensus.PROPOSAL_MAX_SKEW_SECONDS) return ConfirmationRelay.None;
+            // A handler's confirmation of itself it sends to every caster itself (its own vote, or that it still holds its turn).
+            if (string.Equals(taken.ConfirmingCasterAddress, taken.AgreedHandlerAddress, StringComparison.Ordinal)) return ConfirmationRelay.None;
+            if (before == null || taken.Timestamp - before.Timestamp >= RetryBackoffBaseSeconds) return ConfirmationRelay.ToAll;
+            return !string.Equals(taken.AgreedHandlerAddress, before.AgreedHandlerAddress, StringComparison.Ordinal)
+                && committee.Contains(taken.AgreedHandlerAddress ?? "")
+                ? ConfirmationRelay.ToTheHandler : ConfirmationRelay.None;
         }
 
         /// <summary>
         /// Execute the exit transaction: VFX unlock or BTC exit + FROST.
         /// </summary>
         /// <summary>What the seats are asked to attest for <paramref name="r"/>'s burn: a refund, a pool unlock or an exit to Bitcoin.</summary>
-        internal static BurnAttestations.Claim ClaimOf(ProcessedBurnRecord r, bool refund) => new()
+        /// <summary>
+        /// The attestation a burn's next round needs. From Globals.BridgeBurnOutcomeHeight a refund is judged on the row of the
+        /// burn's own exit kind (BridgeBurnRefundRules), so the same claim serves an exit round and a refund round.
+        /// </summary>
+        internal static BurnAttestations.Claim ClaimOf(ProcessedBurnRecord r, bool refund, long height = 0)
+        {
+            if (height >= Globals.BridgeBurnOutcomeHeight) refund = false;
+            return ClaimOfKind(r, refund);
+        }
+
+        private static BurnAttestations.Claim ClaimOfKind(ProcessedBurnRecord r, bool refund) => new()
         {
             BurnHash = r.BaseBurnTxHash,
             BurnType = refund ? BurnAttestations.Refund : r.ExitType == BurnExitType.VfxPoolUnlock ? BurnAttestations.PoolExit : BurnAttestations.BtcExit,
@@ -1420,7 +1671,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 // From the seats' roles height two thirds of P attest the burn before it pays out (TM-X2). Its attestation is
                 // recorded before the round (WaitsForItsAttestation); asked here again for what the round agreed to pay.
                 if (BurnAttestations.Active(next)
-                    && await BurnAttestations.EnsureAttestedAsync(ClaimOf(record, RefundReasonFor(record, next) != null)) is { } waits)
+                    && await BurnAttestations.EnsureAttestedAsync(ClaimOf(record, RefundReasonFor(record, next) != null, next)) is { } waits)
                 {
                     var wait = NoteShortRound(record, TimeUtil.GetTime());
                     LogUtility.Log($"[BurnExitConsensus] Exit for burn {record.BaseBurnTxHash} waits: {waits}; planned again in {wait} s.", "BurnExitConsensusService");
@@ -2143,13 +2394,13 @@ namespace VerifiedXCore.Bitcoin.Services
         private static async Task BroadcastBurnAlert(BurnAlert alert) =>
             await BroadcastToAllCasters("BurnAlert", alert);
 
-        private static async Task BroadcastToAllCasters<T>(string endpoint, T payload, string? except = null)
+        private static async Task BroadcastToAllCasters<T>(string endpoint, T payload, string? except = null, string? only = null)
         {
             var casters = Globals.BlockCasters.ToList();
             var json = JsonConvert.SerializeObject(payload);
 
             var tasks = casters
-                .Where(c => c.ValidatorAddress != Globals.ValidatorAddress && (except == null || c.ValidatorAddress != except) && !string.IsNullOrEmpty(c.PeerIP))
+                .Where(c => c.ValidatorAddress != Globals.ValidatorAddress && (except == null || c.ValidatorAddress != except) && (only == null || c.ValidatorAddress == only) && !string.IsNullOrEmpty(c.PeerIP))
                 .Select(async c =>
                 {
                     try
@@ -2208,6 +2459,16 @@ namespace VerifiedXCore.Bitcoin.Services
         internal const long RedemptionMissingBlocks = 3;
 
         /// <summary>
+        /// Whether the watch of a redemption seen at <paramref name="seenAt"/> is over. Below Globals.FinalityEnforceHeight
+        /// (<paramref name="finalThrough"/> null there) after <see cref="RedemptionWatchBlocks"/>. From it, once the block it
+        /// was seen at is final (Finality.FinalThrough): nothing rolls the node back below that, while a fixed count ended
+        /// the watch during a stall of finality and a reorganisation deeper than it left the holder unpaid. A final height
+        /// that cannot be read ends nothing (<paramref name="finalThrough"/> is then <see cref="long.MinValue"/>).
+        /// </summary>
+        internal static bool RedemptionWatchOver(long seenAt, long currentBlock, long? finalThrough) =>
+            finalThrough is long final ? seenAt <= final : currentBlock - seenAt > RedemptionWatchBlocks;
+
+        /// <summary>
         /// Pool unlocks and refunds this node holds as complete whose redemption the chain no longer has: a
         /// reorganisation removed the block that paid them. Each goes back to pending, to be voted on and paid again from
         /// the burn as Base has it. Only a pool unlock or a refund (a Bitcoin exit may already have paid on Bitcoin), only
@@ -2216,19 +2477,21 @@ namespace VerifiedXCore.Bitcoin.Services
         /// holds it: a node whose tip passed the end of the watch while it caught up, after a stall, still reads the
         /// chain it caught up to before it lets the record go. Never while the node is restoring or replaying its state
         /// (the record of redeemed burns is emptied and refilled then), never on a read that failed, and only when the
-        /// redemption is found missing again <see cref="RedemptionMissingBlocks"/> blocks after it was first. Returns how
-        /// many were reopened.
+        /// redemption is found missing again <see cref="RedemptionMissingBlocks"/> blocks after it was first. From
+        /// Globals.FinalityEnforceHeight the watch lasts until the block it was seen at is final (<see cref="RedemptionWatchOver"/>).
+        /// Returns how many were reopened.
         /// </summary>
         internal static int ReopenUnlocksTheChainLost(long currentBlock, Func<string, bool?>? redeemed = null, Func<string, bool>? inMempool = null, Func<bool>? stateIsSettled = null)
         {
             if (!(stateIsSettled ?? StateIsSettled)()) return 0;
             var reopened = 0;
+            long? finalThrough = currentBlock + 1 >= Globals.FinalityEnforceHeight ? VerifiedXCore.Services.Finality.FinalThrough() ?? long.MinValue : null;
             foreach (var record in _processedBurns.Values.ToList())
             {
                 if (!(record.ExitType == BurnExitType.VfxPoolUnlock || record.IsRefund) || record.Status != BurnExitStatus.Complete
                     || record.CompletionBroadcastAtBlock > 0 || record.RedemptionSeenAtBlock <= 0)
                     continue;
-                var watchOver = currentBlock - record.RedemptionSeenAtBlock > RedemptionWatchBlocks;
+                var watchOver = RedemptionWatchOver(record.RedemptionSeenAtBlock, currentBlock, finalThrough);
                 var has = (redeemed ?? RedeemedOrUnknown)(record.BaseBurnTxHash);
                 if (has == null) continue; // not read: nothing is concluded
                 if (has == true || (inMempool ?? InThisMempool)(record.CompletionVfxTxHash)) // held, or back in the mempool to be mined again
@@ -2480,9 +2743,11 @@ namespace VerifiedXCore.Bitcoin.Services
                              r.Status == BurnExitStatus.ConsensusReached ||
                              r.Status == BurnExitStatus.VfxTxCreated ||
                              r.Status == BurnExitStatus.FrostInProgress) &&
-                            currentBlock - Math.Max(r.DetectedAtBlock, r.StateSinceBlock) > STUCK_EXIT_BLOCK_THRESHOLD
+                            currentBlock - StuckClockFrom(r) > STUCK_EXIT_BLOCK_THRESHOLD
                             // A round still running here (waiting for its turn to execute) is not stuck: it is left to finish.
-                            && !RoundRunning(r.BaseBurnTxHash))
+                            && !RoundRunning(r.BaseBurnTxHash)
+                            // Nor is one whose handler elsewhere says it is still waiting for its turn.
+                            && !HandlerHoldsItsTurn(r, currentBlock, TimeUtil.GetTime()))
                 .ToList();
 
             foreach (var stuck in stuckExits)
@@ -2654,6 +2919,12 @@ namespace VerifiedXCore.Bitcoin.Services
                     record.VfxDestinationAddress = type == BurnExitType.VfxPoolUnlock ? vfxDestination ?? "" : "";
                     record.FieldsFromBase = true;
                 }
+                // Found on Base here for the first time, the burn is final there: a pending record is due at once. Its wait
+                // was set by a round that ran on a peer's alert before the burn was final and read "not yet", and the watch
+                // starts no round for a burn already tracked, so the burn's round waited out the backoff meant for an
+                // unreachable Base.
+                if (!record.FoundOnBase && record.Status == BurnExitStatus.Pending)
+                    record.NextAttemptAt = 0;
                 record.FoundOnBase = true;
             }
             return true;

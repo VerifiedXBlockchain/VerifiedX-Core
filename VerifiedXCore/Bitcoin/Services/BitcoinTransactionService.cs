@@ -630,6 +630,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     AllInputSighashes = allSighashes,
                     TxInputOutpoints = unsignedTx.Inputs.Select(inp => $"{inp.PrevOut.Hash}:{inp.PrevOut.N}".ToLowerInvariant()).ToList(),
                     BtcTxId = unsignedTx.GetHash().ToString(),
+                    GroupKey = frostGroupPublicKey,
                     // Validators rebuild every sighash from the unsigned tx + prevouts and refuse
                     // to sign anything they cannot reproduce and authorize (FrostSigningAuthorization).
                     UnsignedTxHex = unsignedTx.ToHex(),
@@ -639,6 +640,10 @@ namespace VerifiedXCore.Bitcoin.Services
                 };
 
                 var slowSoFar = new HashSet<string>(StringComparer.Ordinal);
+                // How many inputs each holder was late for (FrostCeremonyOutcome.LateHolders). One late on two is left out of
+                // the inputs still to sign, as a slow one is, and named so that the next run leaves it out too.
+                var lateCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+                var lateLeftOut = new HashSet<string>(StringComparer.Ordinal);
                 // FIND-020 Fix: Sign each input individually with its own BIP341 sighash.
                 // Each input has a unique sighash because the input index is part of the BIP341 preimage.
                 for (int i = 0; i < unsignedTx.Inputs.Count; i++)
@@ -667,11 +672,14 @@ namespace VerifiedXCore.Bitcoin.Services
                     }
 
                     if (FrostMPCService.RunDeadline.Value.IsCancellationRequested)
-                        return (false, string.Empty, string.Empty, $"FROST signing failed for input {i}: the signing run's deadline passed", null);
+                        return (false, string.Empty, string.Empty, $"FROST signing failed for input {i}: the signing run's deadline passed",
+                            // The holders this run found slow or late are named, so that the next run does not ask them first.
+                            new FrostCeremonyOutcome { InputIndex = i, Detail = "the signing run's deadline passed", SlowHolders = slowSoFar.ToList(), LateHolders = lateLeftOut.ToList() });
 
-                    // An input this key already signed with this sighash (an earlier attempt that failed at a later input)
-                    // is not signed again: the signature is the same whoever made it.
-                    if (FrostSignatureStore.TryGet(frostGroupPublicKey, sighashHex, out var kept))
+                    // An input this key already signed with this sighash (an earlier attempt that failed at a later input, a
+                    // run before a restart, or another leader's run handed on by the holders) is not signed again: the
+                    // signature is the same whoever made it. It is used only when it signs this input over its own coin.
+                    if (FrostSignatureStore.TryGet(frostGroupPublicKey, sighashHex, out var kept) && FrostKeptSignatures.Signs(unsignedTx, spentOutputs, i, kept))
                     {
                         unsignedTx.Inputs[i].WitScript = new WitScript(Op.GetPushOp(VerifiedXCore.Utilities.BoundedDecode.Hex(kept, 64)));
                         continue;
@@ -714,6 +722,12 @@ namespace VerifiedXCore.Bitcoin.Services
                     }
                     if (withheldSoFar.Count > 0)
                         ceremonyOutcome.Withholders = withheldSoFar.Union(ceremonyOutcome.Withholders ?? new List<string>(), StringComparer.Ordinal).ToList();
+                    foreach (var holder in ceremonyOutcome.LateHolders)
+                        if ((lateCounts[holder] = lateCounts.GetValueOrDefault(holder) + 1) >= 2 && lateLeftOut.Add(holder))
+                            LogUtility.Log($"[FROST] Input {i}: {holder} answered late on two inputs; the inputs still to sign go on without it while the rest are as many as the key signs with.",
+                                "BitcoinTransactionService.SignTransactionWithFROST()");
+                    if (lateLeftOut.Count > 0) validators = WithoutSlowHolders(validators, lateLeftOut, scUID);
+                    ceremonyOutcome.LateHolders = lateLeftOut.ToList();
 
                     if (!ceremonyOutcome.Success)
                     {

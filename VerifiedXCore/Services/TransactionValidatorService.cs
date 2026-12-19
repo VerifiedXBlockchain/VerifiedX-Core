@@ -319,9 +319,14 @@ namespace VerifiedXCore.Services
         public static async Task<(bool, string)> VerifyTX(Transaction txRequest, bool blockDownloads = false, bool blockVerify = false, bool twSkipVerify = false, Dictionary<string, long> processedNonces = null, bool skipPrivatePlonkProofVerification = false, long? blockHeight = null, long? blockTimestamp = null, string? blockValidator = null)
         {
             using var faults = NodeStateFaultException.Watching();
+            // A vault's young sats, backing and sweep fees, read once per vault for this judgment (or for the block or pool
+            // pass it is part of): each owner debit and each figure rule read them again.
+            using var vaultFigures = VerifiedXCore.Bitcoin.Attestation.VaultFigureReads.Open();
             // From StoredReadBudgetHeight (the block's height; admission: tip + 1) every contract body read while the
             // transaction is judged runs within a budget of its own, and a read a limit stops refuses it.
             var readHeight = blockHeight ?? (Globals.LastBlock?.Height ?? 0) + 1;
+            // Below it no budget, also when the caller (an API request) opened a scope: judged the same on every path.
+            using var noScope = readHeight >= Globals.StoredReadBudgetHeight ? null : VerifiedXCore.Trillium.ContractReadScope.Suspend();
             using var reads = readHeight >= Globals.StoredReadBudgetHeight ? VerifiedXCore.Trillium.ContractReadScope.Begin(readHeight) : null;
             (bool, string) verdict;
             try { verdict = await JudgeTX(txRequest, blockDownloads, blockVerify, twSkipVerify, processedNonces, skipPrivatePlonkProofVerification, blockHeight, blockTimestamp, blockValidator); }
@@ -830,9 +835,19 @@ namespace VerifiedXCore.Services
 
             // NEW-29: a carried contract body must be deterministic and terminate - checked on its syntax tree, before any
             // rule below runs the code.
-            var contractBodyError = LedgerIntegrityRules.ContractBodyAllowed(txRequest, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1), inBlock: blockHeight != null);
+            string? contractBodyError;
+            long carriedReadUnits;
+            using (var carriedWork = VerifiedXCore.Trillium.ContractReadWork.Begin()) // its units also count toward the block's (ContractReadWork)
+            {
+                contractBodyError = LedgerIntegrityRules.ContractBodyAllowed(txRequest, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1), inBlock: blockHeight != null);
+                carriedReadUnits = carriedWork.Units;
+            }
             if (contractBodyError != null)
                 return (txResult, contractBodyError);
+            // From ContractBlockReadBudgetHeight one transaction never carries more read work than a whole block may hold:
+            // selectable then means it fits a block.
+            if (LedgerIntegrityRules.CarriedReadOverBlockBudget(carriedReadUnits, dataReaderHeight) is { } overBudget)
+                return (txResult, overBudget);
 
             // NEW-26 (follow-up): a vBTC V2 vault's code (deposit address, DKG data) never changes after creation.
             var vaultCodeError = LedgerIntegrityRules.VaultCodeUnchanged(txRequest, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1));
@@ -4743,7 +4758,8 @@ namespace VerifiedXCore.Services
 
                     // From Globals.ExitPartRefundHeight the Base address that burned, when carried, is written as a refund names it.
                     var exitBurner = "";
-                    if ((exitGateHeight >= Globals.ExitPartRefundHeight || exitGateHeight >= Globals.ExitBurnerRequiredHeight) && jobj["BaseBurner"] is { } exitBurnerToken)
+                    if ((exitGateHeight >= Globals.ExitPartRefundHeight || exitGateHeight >= Globals.ExitBurnerRequiredHeight || exitGateHeight >= Globals.BridgeBurnOutcomeHeight)
+                        && jobj["BaseBurner"] is { } exitBurnerToken)
                     {
                         if (exitBurnerToken.Type != JTokenType.String || !BridgeBurnRefundRules.IsBurnerAddress(exitBurnerToken.ToObject<string>()))
                             return (txResult, "A bridge exit's BaseBurner is a Base address (\"0x\" and 40 lower-case hex digits).");
@@ -4759,7 +4775,7 @@ namespace VerifiedXCore.Services
                     // destination, and the least payout and burner where the exit names them.
                     if (VerifiedXCore.Bitcoin.Services.BurnAttestations.ExitRefusal(VerifiedXCore.Bitcoin.Services.BurnAttestations.BtcExit,
                             exitBurnHash, jobj["TotalAmountSats"]?.ToObject<long?>() ?? amountSats.Value, btcDestination,
-                            exitGateHeight >= Globals.ExitMinPayoutHeight && jobj["MinPayoutSats"] != null ? exitMinPayout : null,
+                            exitGateHeight >= Globals.ExitMinPayoutHeight && (jobj["MinPayoutSats"] != null || exitGateHeight >= Globals.BridgeBurnOutcomeHeight) ? exitMinPayout : null,
                             string.IsNullOrEmpty(exitBurner) ? null : exitBurner, exitGateHeight) is { } exitNotAttested)
                         return (txResult, exitNotAttested);
 
@@ -5504,7 +5520,10 @@ namespace VerifiedXCore.Services
             var colon = id.IndexOf(':');
             if (colon < 0 || !IsValidEvmTxHash32(id[..colon])) return false;
             var position = id[(colon + 1)..];
-            return position.Length is > 0 and <= 3 && position.All(c => c >= '0' && c <= '9') && (position == "0" || position[0] != '0');
+            // From BridgeBurnOutcomeHeight up to 9 digits, as BaseBridgeService.CanonicalBurnId writes a burn's position: at 3
+            // a burn at position 1000 or later in one Base transaction could be neither exited nor refunded.
+            var mostDigits = height >= Globals.BridgeBurnOutcomeHeight ? 9 : 3;
+            return position.Length > 0 && position.Length <= mostDigits && position.All(c => c >= '0' && c <= '9') && (position == "0" || position[0] != '0');
         }
 
         private static bool IsValidEvmTxHash32(string? h)

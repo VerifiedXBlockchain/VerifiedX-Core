@@ -713,6 +713,8 @@ namespace VerifiedXCore.Data
             // Block proposal: an owner debit whose Bitcoin deposit no Electrum server can confirm is left out of this
             // block but kept in the mempool (below), instead of being deleted as invalid.
             using var electrumScope = VerifiedXCore.Bitcoin.Services.ElectrumCheckScope.Enter(VerifiedXCore.Bitcoin.Services.ElectrumCheckMode.BlockProposal);
+            // A vault's figures, read once per vault for the pool's transactions (VaultFigureReads), not once per transaction.
+            using var vaultFigures = VerifiedXCore.Bitcoin.Attestation.VaultFigureReads.Open();
 
             var collection = DbContext.DB_Mempool.GetCollection<Transaction>(DbContext.RSRV_TRANSACTION_POOL);
 

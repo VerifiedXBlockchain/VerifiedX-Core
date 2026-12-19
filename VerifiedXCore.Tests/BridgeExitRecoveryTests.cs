@@ -169,6 +169,100 @@ namespace VerifiedXCore.Tests
             Assert.NotNull(ProcessedBurnForTests(record.BaseBurnTxHash));
         }
 
+        // ── Watched until final (Globals.FinalityEnforceHeight) ─────────────────────────────────────────────
+
+        /// <summary>
+        /// The watch of a pool unlock ended 500 blocks after it was seen; with finality stalled, a reorganisation deeper than
+        /// that removed the unlock and nobody voted on it again. From the enforce height it ends once the block it was seen at
+        /// is final, the depth below which nothing rolls the node back.
+        /// </summary>
+        [Fact]
+        public void FromTheEnforceHeight_AnUnlockIsWatchedUntilItsBlockIsFinal()
+        {
+            var (prior, priorConfig) = (Globals.FinalityEnforceHeight, DbContext.DB_Config);
+            Globals.FinalityEnforceHeight = 1;
+            DbContext.DB_Config = new LiteDB.LiteDatabase(new MemoryStream());          // the node's mark of the final checkpoint it accepted
+            try
+            {
+                if (BlockchainData.GetBlockByHeight(0) == null)                       // the chain is named by its block 0
+                    BlockData.GetBlocks().Insert(new Block { Height = 0, Hash = "genesis-" + _run, Transactions = new List<Transaction>() });
+                var record = Track(30, BurnExitType.VfxPoolUnlock, BurnExitStatus.Complete, r => { r.RedemptionSeenAtBlock = 990; r.CompletionVfxTxHash = "tx"; });
+                var held = true;
+                int Check(long block) => ReopenUnlocksTheChainLost(block, redeemed: _ => held, inMempool: _ => false, stateIsSettled: () => true);
+
+                // 600 blocks on, nothing final: still watched though the chain holds it.
+                Assert.Equal(0, Check(990 + 600));
+                Assert.Equal(990, record.RedemptionSeenAtBlock);
+
+                // A reorganisation deeper than 500 blocks removes it: voted on again.
+                held = false;
+                Assert.Equal(0, Check(990 + 601));
+                Assert.Equal(1, Check(990 + 601 + RedemptionMissingBlocks));
+                Assert.Equal(BurnExitStatus.Pending, record.Status);
+
+                // Once the block it was seen at is final, the next read that finds it held lets it go.
+                var final = Track(31, BurnExitType.VfxPoolUnlock, BurnExitStatus.Complete, r => { r.RedemptionSeenAtBlock = 990; r.CompletionVfxTxHash = "tx2"; });
+                held = true;
+                VerifiedXCore.Services.Finality.NoteFinal(995, "final-995");
+                Assert.Equal(0, Check(1_000));
+                Assert.Equal(0, final.RedemptionSeenAtBlock);
+
+                // Below the enforce height the 500 blocks end it.
+                Globals.FinalityEnforceHeight = long.MaxValue;
+                var before = Track(32, BurnExitType.VfxPoolUnlock, BurnExitStatus.Complete, r => { r.RedemptionSeenAtBlock = 2_000; r.CompletionVfxTxHash = "tx3"; });
+                Assert.Equal(0, Check(2_000 + RedemptionWatchBlocks));
+                Assert.Equal(2_000, before.RedemptionSeenAtBlock);
+                Assert.Equal(0, Check(2_000 + RedemptionWatchBlocks + 1));
+                Assert.Equal(0, before.RedemptionSeenAtBlock);
+            }
+            finally { (Globals.FinalityEnforceHeight, DbContext.DB_Config) = (prior, priorConfig); }
+        }
+
+        /// <summary>
+        /// A caster restarted read back its last 500 blocks only: during a stall of finality an unlock older than that was
+        /// not watched again. From the enforce height it reads every block above the last final one.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task FromTheEnforceHeight_ARestartReadsBackEveryBlockAboveTheLastFinal(bool enforced)
+        {
+            var (prior, priorConfig) = (Globals.FinalityEnforceHeight, DbContext.DB_Config);
+            Globals.FinalityEnforceHeight = enforced ? 1 : long.MaxValue;
+            DbContext.DB_Config = new LiteDB.LiteDatabase(new MemoryStream());          // the node's mark of the final checkpoint it accepted
+            try
+            {
+                if (BlockchainData.GetBlockByHeight(0) == null)                       // the chain is named by its block 0
+                    BlockData.GetBlocks().Insert(new Block { Height = 0, Hash = "genesis-" + _run, Transactions = new List<Transaction>() });
+                Globals.LastBlock = new Block { Height = 3_000 };
+                var burn = Burn(33);
+                var unlock = new Transaction
+                {
+                    Hash = "unlock-old", TransactionType = TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK, FromAddress = "xCaster", ToAddress = "xHolder",
+                    Data = JsonConvert.SerializeObject(new { Function = "BridgePoolUnlock()", ExitBurnTxHash = burn }),
+                };
+                BlockData.GetBlocks().Insert(new Block { Height = 1_000, Hash = "b1000", Transactions = new List<Transaction> { unlock } });
+                await (Task)typeof(BurnExitConsensusService).GetMethod("CatchUpSync", BindingFlags.NonPublic | BindingFlags.Static)!.Invoke(null, null)!;
+
+                var record = ProcessedBurnForTests(burn);
+                if (!enforced)
+                {
+                    Assert.Null(record);                                             // 2,000 blocks back: not read
+                    return;
+                }
+                Assert.NotNull(record);
+                Assert.Equal(1_000, record!.RedemptionSeenAtBlock);                  // watched again
+                Assert.Equal(0, CatchUpScanFrom(3_000));
+
+                // With block 2,000 final, the reading starts above it.
+                VerifiedXCore.Services.Finality.NoteFinal(2_000, "final-2000");
+                Assert.Equal(2_001, CatchUpScanFrom(3_000));
+                Assert.Equal(2_001, CatchUpScanFrom(3_000 + 2_000));                 // every block above it, however many
+                Assert.Equal(2_300 - RedemptionWatchBlocks, CatchUpScanFrom(2_300));   // and never fewer than the last 500
+            }
+            finally { (Globals.FinalityEnforceHeight, DbContext.DB_Config) = (prior, priorConfig); }
+        }
+
         // ── A burn another caster's transaction paid ────────────────────────────────────────────────────────
 
         [Fact]

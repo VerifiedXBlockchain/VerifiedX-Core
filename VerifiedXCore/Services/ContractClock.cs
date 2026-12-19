@@ -58,6 +58,9 @@ namespace VerifiedXCore.Services
         /// <summary>Whether contract code is being read as of a block.</summary>
         public static bool IsSet => Current.Value != null;
 
+        /// <summary>The time the clock answers from when contract code is read as of a block; null outside one.</summary>
+        public static long? BlockTime => Current.Value?.Time;
+
         /// <summary>The chain height an evolving contract is handed: the block before the one being judged, else this node's tip.</summary>
         public static long TipHeight()
         {

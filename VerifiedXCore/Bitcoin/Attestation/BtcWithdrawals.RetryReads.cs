@@ -29,7 +29,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public long PaymentsFrom;
             public List<VaultPaymentRow>? Payments;
             public long TakeableHeight;
-            public Dictionary<long, List<(VaultCoinRow Coin, List<VaultWithdrawalRow> Holders)>>? Takeable;
+            public List<TakeableFact>? Takeable;
         }
 
         [ThreadStatic] private static Dictionary<string, VaultReads>? _retryReads;
@@ -126,19 +126,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return reads.FreeCoins;
         }
 
-        /// <summary><see cref="TakeableCoins"/> at one fee rate, read once per pass.</summary>
-        private static List<(VaultCoinRow Coin, List<VaultWithdrawalRow> Holders)> TakeableCoinsRead(string scUID, long feeRate, long vfxHeight, LiteDatabase? db,
-            Func<List<(VaultCoinRow, List<VaultWithdrawalRow>)>> read)
+        /// <summary>What <see cref="TakeableCoins"/> needs at every fee rate (<see cref="ReadTakeableFacts"/>), read once per pass.</summary>
+        private static List<TakeableFact> TakeableCoinsRead(string scUID, long vfxHeight, LiteDatabase? db, Func<List<TakeableFact>> read)
         {
             if (RetryReadsOf(scUID, db) is not { } reads) return read();
             if (reads.Takeable == null || reads.TakeableHeight != vfxHeight)
             {
-                reads.Takeable = new Dictionary<long, List<(VaultCoinRow, List<VaultWithdrawalRow>)>>();
+                reads.Takeable = read();
                 reads.TakeableHeight = vfxHeight;
             }
-            if (!reads.Takeable.TryGetValue(feeRate, out var takeable))
-                reads.Takeable[feeRate] = takeable = read();
-            return takeable;
+            return reads.Takeable;
         }
 
         /// <summary>

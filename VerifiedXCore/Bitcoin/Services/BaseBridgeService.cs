@@ -159,7 +159,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (string.IsNullOrEmpty(evmAddress) || !evmAddress.StartsWith("0x") || evmAddress.Length != 42)
                     return (false, 0, "Invalid EVM address");
 
-                var wei = await BaseRpc.AdvisoryPrimaryAsync(web3 => web3.Eth.GetBalance.SendRequestAsync(evmAddress));
+                // The highest any provider shows: one reporting nothing no longer makes this validator skip its turn to send.
+                var wei = await BaseRpc.AdvisoryHighestAsync(web3 => web3.Eth.GetBalance.SendRequestAsync(evmAddress), w => w.Value);
                 var eth = Web3.Convert.FromWei(wei.Value);
                 return (true, eth, "OK");
             }
@@ -410,6 +411,21 @@ namespace VerifiedXCore.Bitcoin.Services
             return pending with { Nonce = nonce, CasterAdds = await c.GetFunction("getPendingCasterAdds").CallAsync<List<string>>(at) };
         }
 
+        /// <summary>
+        /// A burn's destination as this node keeps and carries it: as Base holds it (trimmed) when no longer than any address
+        /// can be (BurnExitConsensusService.MaxAlertFieldLength), else "sha256:" and the hex digest of its text. Base takes a
+        /// destination of any length past its minimum, and one of tens of thousands of characters passed into the alert,
+        /// the seats' attestation, the votes and the refund, past what a transaction or a request may hold: the burn could
+        /// then never be refunded. The digest is no address, so such a burn is refunded as one no exit pays, the same on every
+        /// node, which reads it the same way. Every read of a burn's destination from Base goes through here.
+        /// </summary>
+        public static string BoundedDestination(string? destination)
+        {
+            var d = destination?.Trim() ?? "";
+            if (d.Length <= BurnExitConsensusService.MaxAlertFieldLength) return d;
+            return "sha256:" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(d))).ToLowerInvariant();
+        }
+
         public sealed class BurnEventInfo
         {
             public long AmountSats { get; set; }
@@ -417,6 +433,8 @@ namespace VerifiedXCore.Bitcoin.Services
             public string Burner { get; set; } = "";
             /// <summary>The least payout the holder named (BTCExitMinPayout right after this BTCExitBurned); 0 when none.</summary>
             public long MinPayoutSats { get; set; }
+            /// <summary>The Base block the burn is in, from the final receipt the providers agree on.</summary>
+            public long BlockNumber { get; set; }
         }
 
         private static string NormalizeTxHash(string txHash)
@@ -539,7 +557,12 @@ namespace VerifiedXCore.Bitcoin.Services
         /// the consensus validator can bind the unlock to what was actually burned.
         /// </summary>
         /// <summary>Tests only: answers burn look-ups in place of Base.</summary>
-        internal static Func<string, bool, (bool Ok, BurnEventInfo? Info, string Reason)>? BurnEventsForTests;
+        internal static Func<string, bool, (bool Ok, BurnEventInfo? Info, string Reason)>? BurnEventsForTests
+        {
+            get => _burnEventsForTests;
+            set { _burnEventsForTests = value; ForgetBurnReads(); } // a new stand-in for Base: nothing read from the last is kept
+        }
+        private static Func<string, bool, (bool Ok, BurnEventInfo? Info, string Reason)>? _burnEventsForTests;
 
         public static async Task<(bool Ok, BurnEventInfo? Info, string Reason)> TryGetBurnEventAsync(string txHash, bool vfxExit)
         {
@@ -562,7 +585,59 @@ namespace VerifiedXCore.Bitcoin.Services
         /// provider's receipt is no answer, whether it holds a burn or says there is none), and while the positioned id
         /// it is asked by is not yet in force (<see cref="PositionBeforeRules"/>).
         /// </summary>
+        // ── Burn reads kept ──────────────────────────────────────────────────────────────────────────────
+
+        /// <summary>The most burn reads kept; past it the oldest go.</summary>
+        internal const int MaxKeptBurnReads = 8_192;
+        private sealed record KeptBurnRead(DateTime At, BurnRead Read);
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, KeptBurnRead> _keptBurnReads = new(StringComparer.Ordinal);
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, Task<BurnRead>> _burnReadsInFlight = new(StringComparer.Ordinal);
+        [ThreadStatic] private static long _burnReadsMade;
+        /// <summary>Reads of Base (or its stand-in) this thread started (tests).</summary>
+        internal static long BurnReadsMadeForTests => _burnReadsMade;
+        internal static long BurnReadsMadeAllThreads;
+
+        /// <summary>Forgets every kept burn read (tests; a new stand-in for Base).</summary>
+        internal static void ForgetBurnReads() => _keptBurnReads.Clear();
+
+        /// <summary>
+        /// What Base shows for a burn (<see cref="ReadBurnUncachedAsync"/>), read once and kept: a burn or "not a burn" is
+        /// answered by agreeing providers at a finalized block and never changes, so it is kept (the oldest let go past
+        /// <see cref="MaxKeptBurnReads"/>); "not yet" is not kept, as the burn's block may become final at any moment. Concurrent
+        /// reads of one burn share one
+        /// read. Every caller asked Base afresh, so an anonymous route that signs refund attestations could make this node
+        /// spend its providers' quotas on one burn again and again. Node-local: no block is judged on a read of Base.
+        /// </summary>
         public static async Task<BurnRead> ReadBurnAsync(string txHash, bool vfxExit)
+        {
+            // Kept under the rules a read is judged by (which burns of a transaction an id names changes at the path-audit rules).
+            var rules = (Globals.LastBlock?.Height ?? -1) + 1 >= Globals.PathAuditRulesHeight ? "|audit" : "|before";
+            var key = (CanonicalBurnId(txHash) ?? (txHash ?? "").Trim().ToLowerInvariant()) + (vfxExit ? "|vfx" : "|btc") + rules;
+            if (_keptBurnReads.TryGetValue(key, out var kept)) return kept.Read;
+            var mine = new TaskCompletionSource<BurnRead>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var running = _burnReadsInFlight.GetOrAdd(key, mine.Task);
+            if (running != mine.Task) return await running;
+            try
+            {
+                _burnReadsMade++;
+                System.Threading.Interlocked.Increment(ref BurnReadsMadeAllThreads);
+                var read = await ReadBurnUncachedAsync(txHash ?? "", vfxExit);
+                if (read.Verdict != BurnVerdict.NotYet) _keptBurnReads[key] = new KeptBurnRead(DateTime.UtcNow, read);
+                if (_keptBurnReads.Count > MaxKeptBurnReads)
+                    foreach (var old in _keptBurnReads.OrderBy(k => k.Value.At).Take(_keptBurnReads.Count - MaxKeptBurnReads).Select(k => k.Key).ToList())
+                        _keptBurnReads.TryRemove(old, out _);
+                mine.TrySetResult(read);
+                return read;
+            }
+            catch (Exception ex)
+            {
+                mine.TrySetException(ex); // every waiter ends, as this one does
+                throw;
+            }
+            finally { _burnReadsInFlight.TryRemove(key, out _); }
+        }
+
+        private static async Task<BurnRead> ReadBurnUncachedAsync(string txHash, bool vfxExit)
         {
             if (BurnEventsForTests != null) return FromSeam(BurnEventsForTests(txHash, vfxExit));
             if (!IsBridgeConfigured) return new BurnRead(BurnVerdict.NotABurn, null, "Bridge not configured");
@@ -583,7 +658,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     if (!BaseRpc.IsExpectedChain(ev.Event.ChainId)) return BaseAnswer<BurnRead>.No(BurnOnAnotherChain);
                     var amt = ev.Event.Amount;
                     burns.Add((ev.Log.LogIndex?.Value ?? BigInteger.Zero, true, amt <= 0 || amt > long.MaxValue ? null
-                        : new BurnEventInfo { AmountSats = (long)amt, Destination = ev.Event.VfxDestinationAddress?.Trim() ?? "", Burner = ev.Event.Burner ?? "" }));
+                        : new BurnEventInfo { AmountSats = (long)amt, Destination = BoundedDestination(ev.Event.VfxDestinationAddress), Burner = ev.Event.Burner ?? "" }));
                 }
                 foreach (var ev in r.DecodeAllEvents<BaseBridgeExitWatchService.BTCExitBurnedEventDTO>())
                 {
@@ -591,17 +666,18 @@ namespace VerifiedXCore.Bitcoin.Services
                     if (!BaseRpc.IsExpectedChain(ev.Event.ChainId)) return BaseAnswer<BurnRead>.No(BurnOnAnotherChain);
                     var amt = ev.Event.Amount;
                     burns.Add((ev.Log.LogIndex?.Value ?? BigInteger.Zero, false, amt <= 0 || amt > long.MaxValue ? null
-                        : new BurnEventInfo { AmountSats = (long)amt, Destination = ev.Event.BtcDestination?.Trim() ?? "", Burner = ev.Event.Burner ?? "" }));
+                        : new BurnEventInfo { AmountSats = (long)amt, Destination = BoundedDestination(ev.Event.BtcDestination), Burner = ev.Event.Burner ?? "" }));
                 }
                 AttachMinPayouts(burns.Where(b => !b.Vfx).Select(b => (b.LogIndex, b.Info)).ToList(),
                     r.DecodeAllEvents<BaseBridgeExitWatchService.BTCExitMinPayoutEventDTO>()
                         .Where(ev => string.Equals(ev.Log.Address, ContractAddress, StringComparison.OrdinalIgnoreCase))
                         .Select(ev => (ev.Log.LogIndex?.Value ?? BigInteger.Zero, ev.Event.Burner ?? "", ev.Event.MinPayoutSats)));
                 var (ok, info, reason) = BurnAt(burns.OrderBy(b => b.LogIndex).Select(b => (b.Vfx, b.Info)).ToList(), SplitBurnId(txHash).Position, vfxExit);
+                if (info != null) info.BlockNumber = (long)(r.BlockNumber?.Value ?? 0);
                 // A positioned id met before its rules is asked again once they are reached: not a verdict on the burn.
                 var notYet = !ok && string.Equals(reason, PositionBeforeRules, StringComparison.Ordinal);
                 return BaseAnswer<BurnRead>.Yes(new BurnRead(ok ? BurnVerdict.Burned : notYet ? BurnVerdict.NotYet : BurnVerdict.NotABurn, info, reason));
-            }, b => b.Verdict + "|" + b.Info?.AmountSats + "|" + b.Info?.Destination + "|" + b.Info?.Burner?.ToLowerInvariant() + "|" + b.Info?.MinPayoutSats + "|" + b.Reason);
+            }, b => b.Verdict + "|" + b.Info?.AmountSats + "|" + b.Info?.Destination + "|" + b.Info?.Burner?.ToLowerInvariant() + "|" + b.Info?.MinPayoutSats + "|" + b.Info?.BlockNumber + "|" + b.Reason);
             return verdict.Answered ? verdict.Value : new BurnRead(BurnVerdict.NotYet, null, $"{NotYetOnBase}: {verdict.Reason}");
         }
 

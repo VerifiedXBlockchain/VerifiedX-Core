@@ -40,6 +40,19 @@ namespace VerifiedXCore.Utilities
         KeyHolders,
         /// <summary>One entry per input of a Bitcoin transaction (<see cref="BoundedJson.TransactionInputItems"/>).</summary>
         TransactionInputs,
+        /// <summary>As many entries as evidence of a validator's offence can hold (<see cref="BoundedJson.EvidenceEntryItems"/>).</summary>
+        EvidenceEntries,
+    }
+
+    /// <summary>
+    /// The model an action's body is held to by <see cref="BoundedJsonBodies.ForActions"/>, for an action that binds its body
+    /// as plain JSON (a JsonElement) and so declares no bounds of its own.
+    /// </summary>
+    [AttributeUsage(AttributeTargets.Method)]
+    public sealed class BoundedBodyAttribute : Attribute
+    {
+        public BoundedBodyAttribute(Type model) { Model = model; }
+        public Type Model { get; }
     }
 
     /// <summary>
@@ -112,6 +125,13 @@ namespace VerifiedXCore.Utilities
         /// </summary>
         public const int TransactionInputItems = 2_500;
 
+        /// <summary>
+        /// Evidence of a validator's offence is at most SlashingEvidence.MaxDataChars characters written compactly, and each
+        /// entry of a list in it takes at least three (a quoted text, or a number, and its comma): no list of evidence any
+        /// node takes holds more.
+        /// </summary>
+        public const int EvidenceEntryItems = VerifiedXCore.Services.SlashingEvidence.MaxDataChars / 3;
+
         public static int ItemsFor(ListSize size) => size switch
         {
             ListSize.Validators => ValidatorItems,
@@ -119,6 +139,7 @@ namespace VerifiedXCore.Utilities
             ListSize.RecordHistory => RecordHistoryItems,
             ListSize.KeyHolders => KeyHolderItems,
             ListSize.TransactionInputs => TransactionInputItems,
+            ListSize.EvidenceEntries => EvidenceEntryItems,
             _ => CommitteeItems,
         };
 
@@ -233,9 +254,12 @@ namespace VerifiedXCore.Utilities
         /// (with <see cref="Newtonsoft.Json.JsonReaderException"/>, which callers already handle) when it is not of
         /// <paramref name="shape"/>.
         /// </summary>
-        public static Newtonsoft.Json.Linq.JToken Parse(string text, JsonShape shape)
+        public static Newtonsoft.Json.Linq.JToken Parse(string text, JsonShape shape) => Parse(text, shape, null);
+
+        /// <summary>As <see cref="Parse(string, JsonShape)"/>, each list held to the bound <paramref name="model"/> names for it.</summary>
+        public static Newtonsoft.Json.Linq.JToken Parse(string text, JsonShape shape, Type? model)
         {
-            if (Refusal(text, shape) is { } refusal) throw new Newtonsoft.Json.JsonReaderException("Refused: " + refusal);
+            if (Refusal(text, shape, model) is { } refusal) throw new Newtonsoft.Json.JsonReaderException("Refused: " + refusal);
             return Newtonsoft.Json.Linq.JToken.Parse(text);
         }
 
@@ -420,14 +444,15 @@ namespace VerifiedXCore.Utilities
     public static class BoundedJsonBodies
     {
         /// <summary>
-        /// For MVC hosts, after routing: the body of an action that binds one is held to the action's own model,
-        /// within <paramref name="shape"/>.
+        /// For MVC hosts, after routing: the body of an action that binds one is held to the action's own model (or the
+        /// model its <see cref="BoundedBodyAttribute"/> names), within <paramref name="shape"/>.
         /// </summary>
         public static Func<HttpContext, Func<Task>, Task> ForActions(JsonShape shape, BodiesInProgress? inProgress = null) => (context, next) =>
         {
-            var body = context.GetEndpoint()?.Metadata.GetMetadata<ControllerActionDescriptor>()?.Parameters
+            var endpoint = context.GetEndpoint();
+            var body = endpoint?.Metadata.GetMetadata<ControllerActionDescriptor>()?.Parameters
                 .FirstOrDefault(p => p.BindingInfo?.BindingSource == BindingSource.Body);
-            return body == null ? next() : CheckAsync(context, next, shape, body.ParameterType, inProgress);
+            return body == null ? next() : CheckAsync(context, next, shape, endpoint!.Metadata.GetMetadata<BoundedBodyAttribute>()?.Model ?? body.ParameterType, inProgress);
         };
 
         /// <summary>
@@ -496,14 +521,21 @@ namespace VerifiedXCore.Utilities
 
             private readonly long _perSource;
             private readonly long _total;
+            private readonly bool _firstPlaceBeyondTotal;
             private readonly object _gate = new();
             private readonly Dictionary<string, long> _bySource = new(StringComparer.Ordinal);
             private long _all;
 
-            public BodiesInProgress(long perSource, long total)
+            /// <param name="firstPlaceBeyondTotal">
+            /// Whether a source that holds nothing is given its first body even when the host's total is used: for a room
+            /// whose sources are a bounded set the caller has checked (signed validators), so that no set of them can hold
+            /// every place and keep another out. The total then bounds only what sources hold beyond their first body.
+            /// </param>
+            public BodiesInProgress(long perSource, long total, bool firstPlaceBeyondTotal = false)
             {
                 _perSource = perSource;
                 _total = total;
+                _firstPlaceBeyondTotal = firstPlaceBeyondTotal;
             }
 
             /// <summary>What this host holds now, for tests and diagnostics.</summary>
@@ -518,7 +550,8 @@ namespace VerifiedXCore.Utilities
                 lock (_gate)
                 {
                     _bySource.TryGetValue(source, out var ofSource);
-                    if (ofSource + bytes > _perSource || _all + bytes > _total) return new Place(this, source, 0, granted: false);
+                    var beyondTotal = _firstPlaceBeyondTotal && ofSource == 0;
+                    if (ofSource + bytes > _perSource || (_all + bytes > _total && !beyondTotal)) return new Place(this, source, 0, granted: false);
                     _bySource[source] = ofSource + bytes;
                     _all += bytes;
                     return new Place(this, source, bytes, granted: true);

@@ -164,7 +164,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// They do when a shortfall is shared (a young coin is the vault's, it is no shortfall), and not when the surplus pays
         /// back what is owed: a payback becomes spendable at once, and a young deposit could still be undone.
         /// </remarks>
-        private static decimal? OwnerFigure(string scUID, LiteDatabase? db = null, bool withYoungCoins = true)
+        private static decimal? OwnerFigure(string scUID, LiteDatabase? db = null, bool withYoungCoins = true, bool withSweepFees = true)
         {
             System.Threading.Interlocked.Increment(ref _ownerFigureReads);
             var state = SmartContractStateTrei.GetSmartContractState(scUID);
@@ -174,7 +174,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // The sweep fees kept back from what the owner can spend are not paid yet: until they are, they are no shortfall.
             return VBTCService.AttestedOwnerSpendable(state, state.OwnerAddress, height)
                    + BtcAttestBalance.OwedBackBtc(scUID, db) + (withYoungCoins ? BtcAttestBalance.YoungBtc(scUID, db) : 0M)
-                   + (height >= Globals.VaultFeesBookedHeight ? SweepFeesAhead(scUID, db, height) / BtcAttestBalance.SatsPerBtc : 0M);
+                   + (withSweepFees && height >= Globals.VaultFeesBookedHeight ? SweepFeesAhead(scUID, db, height) / BtcAttestBalance.SatsPerBtc : 0M);
         }
 
         /// <summary>
@@ -200,15 +200,26 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <remarks>From <see cref="Globals.SweepAndStepAgreeHeight"/> (<paramref name="vfxHeight"/>) only coins a sweep could move
         /// are counted (BtcCanonicalWithdrawal.MovableSweeps): a coin no sweep can take, such as one of 576 to 2,085 sats left alone
         /// under a key, kept a fee back from the owner forever that no sweep would pay.</remarks>
-        public static long SweepFeesAhead(string? scUID, LiteDatabase? db = null, long vfxHeight = 0)
+        public static long SweepFeesAhead(string? scUID, LiteDatabase? db = null, long vfxHeight = 0) =>
+            string.IsNullOrEmpty(scUID) ? 0 : VaultFigureReads.Read("sweepfees", scUID, vfxHeight, db, () => ReadSweepFeesAhead(scUID, db, vfxHeight)); // once per vault in an operation
+
+        private static long ReadSweepFeesAhead(string scUID, LiteDatabase? db, long vfxHeight)
         {
-            if (string.IsNullOrEmpty(scUID)) return 0;
             var keys = BtcAttestStore.ScriptRowsForVault(scUID, db);
             if (keys.Count == 0) return 0;
             var current = keys[^1];
             var currentDue = current.RekeyDueSinceVfxHeight > 0;
             if (keys.Count < 2 && !currentDue) return 0;
             long fees = 0;
+            // From VaultAccountingV3Height at the most a sweep of those coins can be fixed or raised to: SweepMaxFeeRate, or
+            // BtcCanonicalWithdrawal.MaxFeeRate for a key one of whose coins an exit part holds (a sweep outbids a stuck exit
+            // part up to it, StalledOnKeyRate); and never more than the coins can pay, less the dust a sweep must leave. Kept
+            // back at the floor, a sweep fixed or raised above it took the difference from the holders after the owner had
+            // spent it.
+            var atCeiling = vfxHeight >= Globals.VaultAccountingV3Height;
+            var exitHeld = new HashSet<string>(StringComparer.Ordinal);
+            long CeilingOf(string script) => exitHeld.Contains(script) ? BtcCanonicalWithdrawal.MaxFeeRate : SweepMaxFeeRate;
+            long Payable(long feeSats, long sats) => Math.Max(0, Math.Min(feeSats, sats - BtcCanonicalWithdrawal.DustSats));
             var fixedFor = new HashSet<string>(StringComparer.Ordinal);
             var toMove = new Dictionary<string, List<long>>(StringComparer.Ordinal);
             void Add(string script, long sats)
@@ -218,18 +229,43 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
             bool Moves(VaultDepositScriptRow? key) =>
                 key != null && key.StrandedSinceVfxHeight <= 0 && (key.RetiredAtVfxHeight > 0 || (currentDue && key.ScriptHex == current.ScriptHex));
+            var payments = new List<(VaultWithdrawalRow Row, VaultPin Live)>();
             foreach (var pinned in BtcAttestStore.WithdrawalsOf(scUID, VaultWithdrawalState.Pinned, db))
             {
                 var live = pinned.Pins.LastOrDefault(p => !p.Dead);
                 if (live == null) continue;
-                if (pinned.IsSweep)
+                if (!pinned.IsSweep) { payments.Add((pinned, live)); continue; }
+                if (atCeiling)
                 {
-                    fees += live.FeeSats;
-                    fixedFor.UnionWith(live.Inputs);
+                    var held = live.Inputs.Sum(i => BtcAttestStore.Coin(i, db)?.ValueSats ?? 0);
+                    fees += Math.Max(live.FeeSats, Payable(BtcCanonicalWithdrawal.VSize(live.Inputs.Count) * SweepMaxFeeRate, held));
+                }
+                else fees += live.FeeSats;
+                fixedFor.UnionWith(live.Inputs);
+            }
+            var paymentCoins = new HashSet<string>(StringComparer.Ordinal); // a coin two payments hold (a takeover) is one coin
+            foreach (var (pinned, live) in payments)
+            {
+                if (atCeiling)
+                {
+                    // From VaultAccountingV3Height a payment fixed on a moving key's coins is booked by those coins: once it
+                    // stalls a sweep outbids it and takes them in its place (StalledOnKeyRate, BtcCanonicalWithdrawal.BuildSweep),
+                    // and its change, the other way it can end, is fewer and smaller coins than those. Booked by its change, a
+                    // payment with little or none kept back little or nothing for a sweep of its coins. Not the coins a sweep
+                    // already fixed holds (counted above).
+                    foreach (var input in live.Inputs)
+                    {
+                        var held = BtcAttestStore.Coin(input, db);
+                        var heldKey = held == null ? null : BtcAttestStore.ScriptRowOfCoin(held, db);
+                        if (held == null || fixedFor.Contains(input) || !Moves(heldKey)) continue;
+                        if (pinned.IsBridgeExit) exitHeld.Add(heldKey!.ScriptHex);
+                        if (paymentCoins.Add(input) && BtcCanonicalWithdrawal.WorthItsInput(held.ValueSats, SweepFeeRate)) Add(heldKey!.ScriptHex, held.ValueSats);
+                    }
                     continue;
                 }
                 // A payment fixed on coins of a key that is moving returns its change to that key, and a sweep moves it on.
                 var key = live.Inputs.Count == 0 ? null : BtcAttestStore.ScriptRowOfCoin(BtcAttestStore.Coin(live.Inputs[0], db), db);
+                if (atCeiling && pinned.IsBridgeExit && Moves(key)) exitHeld.Add(key!.ScriptHex);
                 if (Moves(key) && BtcCanonicalWithdrawal.WorthItsInput(live.ChangeSats, SweepFeeRate))
                     Add(key!.ScriptHex, live.ChangeSats);
             }
@@ -241,16 +277,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     Add(key!.ScriptHex, coin.ValueSats);
             }
             var movableOnly = vfxHeight >= Globals.SweepAndStepAgreeHeight;
-            foreach (var values in toMove.Values)
+            foreach (var (script, values) in toMove)
             {
+                var rate = atCeiling ? CeilingOf(script) : SweepFeeRate;
                 if (movableOnly)
                 {
-                    foreach (var (inputs, _) in BtcCanonicalWithdrawal.MovableSweeps(values, SweepFeeRate))
-                        fees += BtcCanonicalWithdrawal.VSize(inputs) * SweepFeeRate;
+                    foreach (var (inputs, sats) in BtcCanonicalWithdrawal.MovableSweeps(values, SweepFeeRate))
+                        fees += atCeiling ? Payable(BtcCanonicalWithdrawal.VSize(inputs) * rate, sats) : BtcCanonicalWithdrawal.VSize(inputs) * rate;
                     continue;
                 }
                 for (var left = values.Count; left > 0; left -= BtcCanonicalWithdrawal.MaxInputs)
-                    fees += BtcCanonicalWithdrawal.VSize(Math.Min(left, BtcCanonicalWithdrawal.MaxInputs)) * SweepFeeRate;
+                    fees += BtcCanonicalWithdrawal.VSize(Math.Min(left, BtcCanonicalWithdrawal.MaxInputs)) * rate;
             }
             return fees;
         }
@@ -317,7 +354,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var through = BtcAttestStore.GetMeta(db)?.EventsThroughHeight ?? 0;
             foreach (var vault in BtcAttestStore.ShareReturnsDue(through, db).GroupBy(r => r.SmartContractUID, StringComparer.Ordinal).OrderBy(g => g.Key, StringComparer.Ordinal))
             {
-                if (OwnerFigure(vault.Key, db, withYoungCoins: false) is not { } owner || owner <= 0M) continue;
+                // From VaultAccountingV3Height the sweep fees kept back are spoken for: no surplus to pay back from. Counted as
+                // the owner's, a payback spent them, and the sweep's fee then fell on the holders.
+                if (OwnerFigure(vault.Key, db, withYoungCoins: false, withSweepFees: vfxHeight < Globals.VaultAccountingV3Height) is not { } owner || owner <= 0M) continue;
                 var surplus = (long)Math.Floor(owner * BtcAttestBalance.SatsPerBtc);
                 foreach (var due in vault.OrderBy(r => r.ShareReturnDueBitcoinHeight).ThenBy(r => r.Ref, StringComparer.Ordinal))
                 {
@@ -335,7 +374,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                             var held = VBTCBridgeLockState.GetByLockId(allocation.LockId);
                             if (held == null || held.IsBlacklisted) continue;
                             var sats = Math.Min(back - restored, Math.Min(SatsOf(allocation.UnlockAmount), held.UnlockedAmountSats));
-                            if (sats <= 0 || !VBTCBridgeLockState.RestoreUnlock(allocation.LockId, sats / BtcAttestBalance.SatsPerBtc, sats)) continue;
+                            if (sats <= 0 || !VBTCBridgeLockState.RestoreUnlock(allocation.LockId, sats / BtcAttestBalance.SatsPerBtc, sats, vfxHeight, VBTCBridgeLockState.LocksDrawnBy(exit, vfxHeight))) continue;
                             restored += sats;
                             if (vfxHeight >= Globals.ExitShareGivenBackHeight)
                                 (row.ShareGivenBackOnLocks ??= new()).Add(new PoolUnlockAllocation

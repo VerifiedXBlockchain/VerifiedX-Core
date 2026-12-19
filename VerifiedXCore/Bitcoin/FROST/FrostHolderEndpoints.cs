@@ -140,10 +140,12 @@ namespace VerifiedXCore.Bitcoin.FROST
 
         /// <summary>
         /// Why a holder's word is not checked once its source has had its signatures of the minute checked
-        /// (<see cref="VerifiedXCore.Bitcoin.Attestation.BtcReportSignatureBudget.ChecksPerSourceAMinute"/>). The route
-        /// takes no caller check, so without it one host could keep a validator's cores busy checking junk. A holder
-        /// has one signature checked by each validator every <see cref="AnnounceEvery"/>, and one more after a restart;
-        /// it is asked at its address on one port, so one address is one holder's.
+        /// (<see cref="VerifiedXCore.Bitcoin.Attestation.BtcReportSignatureBudget.ChecksPerSourceAMinute"/>), or every caller
+        /// not at the address held for the holder named has had theirs
+        /// (<see cref="VerifiedXCore.Bitcoin.Attestation.BtcReportSignatureBudget.ChecksAMinuteFromOthers"/>). The route
+        /// takes no caller check, so without it one host could keep a validator's cores busy checking junk, and many hosts
+        /// as many times more. A holder has one signature checked by each validator every <see cref="AnnounceEvery"/>, and
+        /// one more after a restart; it is asked at its address on one port, so one address is one holder's.
         /// </summary>
         public const string NoBudgetReason = "too many signatures to check from this source; send it again later";
 
@@ -212,7 +214,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             }
             else
                 refusal = Take(address, ip, long.TryParse(query["timestamp"], out var at) ? at : 0, query["signature"], from,
-                    mayCheck: () => VerifiedXCore.Bitcoin.Attestation.BtcReportSignatureBudget.TryTakeForHolderAddress(context.Connection.RemoteIpAddress));
+                    mayCheck: () => VerifiedXCore.Bitcoin.Attestation.BtcReportSignatureBudget.TryTakeForHolderAddress(context.Connection.RemoteIpAddress, address, Rows()?.FindById(address)?.IPAddress));
             context.Response.StatusCode = refusal == null ? StatusCodes.Status200OK
                 : refusal == NoBudgetReason ? StatusCodes.Status429TooManyRequests : StatusCodes.Status403Forbidden;
             await context.Response.WriteAsync(JsonConvert.SerializeObject(refusal == null
@@ -292,7 +294,7 @@ namespace VerifiedXCore.Bitcoin.FROST
         internal static async Task<int> AnnounceAsync(string me, List<VBTCValidator> peers)
         {
             if (!FrostHolderIdentity.RecordedHolders().Contains(me)) return 0;
-            if (!Models.FrostValidatorKeyStore.Filings().Any(f => string.Equals(f.ValidatorAddress, me, StringComparison.Ordinal))) return 0;
+            if (!FrostHolderIdentity.FiledAddresses().Contains(me, StringComparer.Ordinal)) return 0;
             for (var attempt = 0; ; attempt++)
             {
                 var ip = _myAddress ?? "";
