@@ -260,26 +260,46 @@ namespace VerifiedXCore.Services
         internal static bool ExceededTipRefetches(int refetches) => refetches > MAX_TIP_REFETCHES_WITHOUT_PROGRESS;
 
         /// <summary>
+        /// The salt of <see cref="PeerOrderKey"/>, drawn once per run. Test seam.
+        /// </summary>
+        internal static byte[] PeerOrderSalt = System.Security.Cryptography.RandomNumberGenerator.GetBytes(16);
+
+        /// <summary>
+        /// Where a peer stands among others for this run: the same on every call, but drawn at random per node, so no
+        /// peer can choose an address that puts it first or next.
+        /// </summary>
+        private static string PeerOrderKey(string? ip) =>
+            Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(PeerOrderSalt.Concat(System.Text.Encoding.UTF8.GetBytes(ip ?? "")).ToArray()));
+
+        /// <summary>
         /// The peer to ask for a block: among <paramref name="holders"/> (the peers that report its height), the highest
         /// whose height is no more than <paramref name="networkHeight"/> (<see cref="P2PClient.NetworkHeight"/>), so a
         /// peer that alone claims more is asked only for blocks no other peer has; <paramref name="usual"/> when none is.
+        /// Peers at the same height are taken in <see cref="PeerOrderKey"/> order.
         /// </summary>
         internal static NodeInfo CorroboratedSource(NodeInfo usual, IEnumerable<NodeInfo> holders, long networkHeight) =>
             holders.Where(n => n != null && n.NodeHeight <= networkHeight).OrderByDescending(n => n.NodeHeight)
-                .ThenBy(n => n.NodeIP, StringComparer.Ordinal).FirstOrDefault() ?? usual;
+                .ThenBy(n => PeerOrderKey(n.NodeIP), StringComparer.Ordinal).FirstOrDefault() ?? usual;
 
         /// <summary>
-        /// The peer to ask for the block at the tip's next height on its <paramref name="refetch"/>th re-fetch in a row:
-        /// the peer after <paramref name="usual"/> among <paramref name="holders"/> (those that report the height), and on
-        /// each later re-fetch the next one in turn. A peer whose copy keeps being refused is then not the only one asked.
+        /// The peer to ask for the block at the tip's next height when it has already been asked for
+        /// <paramref name="refetch"/> times in a row: <paramref name="usual"/> the first time (0); then, in
+        /// <see cref="PeerOrderKey"/> order, each other holder (of <paramref name="holders"/>, those that report the
+        /// height) whose height is no more than <paramref name="networkHeight"/>, then each holder that alone claims more,
+        /// and round again. A peer whose copy keeps being refused is then not the only one asked, and a peer that alone
+        /// claims more is asked only once every other holder has been, but is still asked: it may be the one honest peer.
         /// </summary>
-        internal static NodeInfo TipRefetchSource(int refetch, NodeInfo usual, IEnumerable<NodeInfo> holders)
+        internal static NodeInfo TipRefetchSource(int refetch, NodeInfo usual, IEnumerable<NodeInfo> holders, long networkHeight)
         {
-            var inTurn = holders.Where(n => n != null).GroupBy(n => n.NodeIP).Select(g => g.First())
-                .OrderBy(n => n.NodeIP, StringComparer.Ordinal).ToList();
-            if (refetch < 1 || inTurn.Count == 0) return usual;
+            var distinct = holders.Where(n => n != null).GroupBy(n => n.NodeIP).Select(g => g.First())
+                .OrderBy(n => PeerOrderKey(n.NodeIP), StringComparer.Ordinal).ToList();
+            if (refetch < 1 || distinct.Count == 0) return usual;
+            var corroborated = distinct.Where(n => n.NodeHeight <= networkHeight).ToList();
+            var from = Math.Max(usual == null ? -1 : corroborated.FindIndex(n => n.NodeIP == usual.NodeIP), 0);
+            var inTurn = corroborated.Skip(from).Concat(corroborated.Take(from))
+                .Concat(distinct.Where(n => n.NodeHeight > networkHeight)).ToList();
             var at = usual == null ? -1 : inTurn.FindIndex(n => n.NodeIP == usual.NodeIP);
-            return inTurn[(int)((Math.Max(at, 0) + (long)refetch) % inTurn.Count)];
+            return inTurn[(int)((at + (long)refetch) % inTurn.Count)];
         }
 
         private static bool ShouldExitLoop(ref long lastProgressHeight, ref long lastProgressTime, string loopName)
@@ -332,7 +352,8 @@ namespace VerifiedXCore.Services
                         // STALL-RESOLVE: while a fork recovery is in flight, only majority-verified
                         // sources are eligible and peers holding our losing hash are quarantined
                         // (see RecoverySourcePolicy). Outside recovery the policy is inert.
-                        var heightsFromNodes = Globals.Nodes.Values.Where(x => x.NodeHeight >= heightToDownload && x.IsConnected && RecoverySourcePolicy.IsEligible(x)).GroupBy(x => x.NodeHeight)
+                        var tipHolders = Globals.Nodes.Values.Where(x => x.NodeHeight >= heightToDownload && x.IsConnected && RecoverySourcePolicy.IsEligible(x)).ToList();
+                        var heightsFromNodes = tipHolders.GroupBy(x => x.NodeHeight)
                             .OrderBy(x => x.Key).Select((x, i) => (node: x.First(), height: heightToDownload + i))
                              .Where(x => x.node.NodeHeight >= x.height).ToArray();
 
@@ -342,15 +363,21 @@ namespace VerifiedXCore.Services
                             P2PClient.UpdateMaxHeight(Globals.Nodes.Values.Max(x => (long?)x.NodeHeight) ?? -1);
                             continue;
                         }
+                        var tipHeight = heightToDownload;
                         heightToDownload += heightsFromNodes.Length;
                         heightsFromNodes.ParallelLoop(h =>
                         {
-                            taskDict[h.height] = (P2PClient.GetBlock(h.height, h.node), h.node.NodeIP);
+                            // The tip's next block goes to a peer whose height another peer also reports, as below.
+                            var node = h.height == tipHeight
+                                ? CorroboratedSource(h.node, tipHolders, P2PClient.NetworkHeight(Globals.Nodes.Values.Select(x => x.NodeHeight)))
+                                : h.node;
+                            taskDict[h.height] = (P2PClient.GetBlock(h.height, node), node.NodeIP);
                         });
 
                         var exitRequested = false;
-                        long tipRefetchHeight = -1;
-                        var tipRefetches = 0;
+                        // The tip's next block has just been asked for once.
+                        long tipRefetchHeight = tipHeight;
+                        var tipRefetches = 1;
 
                         while (taskDict.Any())
                         {
@@ -443,12 +470,14 @@ namespace VerifiedXCore.Services
                                     // The block goes to a peer whose height another peer also reports, not to one
                                     // that alone claims more, when such a peer has it. A peer that served this block
                                     // without the record it carries is asked again only when no other peer has it.
-                                    // Asked again, the block goes to each peer that has it in turn.
+                                    // Asked again, the block goes to each such peer that has it in turn, then to the others.
                                     var holders = Globals.Nodes.Values.Where(x =>
                                         x.IsSendingBlock == 0 && x.IsConnected && x.NodeHeight >= heightToDownload && RecoverySourcePolicy.IsEligible(x)).ToList();
-                                    var source = CorroboratedSource(AvailableNode, holders, P2PClient.NetworkHeight(Globals.Nodes.Values.Select(x => x.NodeHeight)));
+                                    var networkHeight = P2PClient.NetworkHeight(Globals.Nodes.Values.Select(x => x.NodeHeight));
+                                    var source = CorroboratedSource(AvailableNode, holders, networkHeight);
                                     if (heightToDownload == nextHeightToValidate)
-                                        source = CarriedRecordCompletion.PreferSource(heightToDownload, TipRefetchSource(tipRefetches, source, holders), holders);
+                                        source = CarriedRecordCompletion.PreferSource(heightToDownload,
+                                            TipRefetchSource(tipRefetches - 1, source, holders, networkHeight), holders);
                                     taskDict[heightToDownload] = (P2PClient.GetBlock(heightToDownload, source),
                                         source.NodeIP);
                                 }

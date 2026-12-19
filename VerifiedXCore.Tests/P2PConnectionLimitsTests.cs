@@ -11,6 +11,7 @@ using Microsoft.Extensions.Hosting;
 using VerifiedXCore.Data;
 using VerifiedXCore.P2P;
 using VerifiedXCore.Services;
+using VerifiedXCore.Utilities;
 using Xunit;
 
 namespace VerifiedXCore.Tests
@@ -364,6 +365,191 @@ namespace VerifiedXCore.Tests
                 await newer.DisposeAsync();
                 await host.StopAsync(TimeSpan.FromSeconds(2));
             }
+        }
+
+        // ── Hub transports ───────────────────────────────────────────────────────────────────────
+
+        /// <summary>The connection token the port hands out for <paramref name="hub"/>, and the transports it offers.</summary>
+        internal static async Task<(string Token, string[] Transports)> NegotiateAsync(HttpClient http, int port, string hub)
+        {
+            using var answer = await http.PostAsync($"http://127.0.0.1:{port}{hub}/negotiate?negotiateVersion=1", new StringContent(""));
+            Assert.Equal(HttpStatusCode.OK, answer.StatusCode);
+            using var json = System.Text.Json.JsonDocument.Parse(await answer.Content.ReadAsStringAsync());
+            var transports = json.RootElement.GetProperty("availableTransports").EnumerateArray()
+                .Select(t => t.GetProperty("transport").GetString()!).ToArray();
+            return (json.RootElement.GetProperty("connectionToken").GetString()!, transports);
+        }
+
+        /// <summary>
+        /// What a hub connection over long polling sends: a message posted to a negotiated connection, the poll, the
+        /// event stream and the close. Each is refused, the message unread.
+        /// </summary>
+        internal static async Task AssertOnlyAWebSocketIsTakenAsync(int port, string hub)
+        {
+            using var http = new HttpClient();
+            var (token, transports) = await NegotiateAsync(http, port, hub);
+            Assert.Equal(new[] { "WebSockets" }, transports);
+
+            var message = new string('a', 1_000_000) + "\u001e";
+            using (var posted = await http.PostAsync($"http://127.0.0.1:{port}{hub}?id={token}", new StringContent(message)))
+                Assert.Equal(HttpStatusCode.MethodNotAllowed, posted.StatusCode);
+            using (var poll = await http.GetAsync($"http://127.0.0.1:{port}{hub}?id={token}"))
+                Assert.Equal(HttpStatusCode.MethodNotAllowed, poll.StatusCode);
+            using (var events = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{port}{hub}?id={token}"))
+            {
+                events.Headers.Accept.ParseAdd("text/event-stream");
+                using var stream = await http.SendAsync(events, HttpCompletionOption.ResponseHeadersRead);
+                Assert.Equal(HttpStatusCode.MethodNotAllowed, stream.StatusCode);
+            }
+            using (var closed = await http.DeleteAsync($"http://127.0.0.1:{port}{hub}?id={token}"))
+                Assert.Equal(HttpStatusCode.MethodNotAllowed, closed.StatusCode);
+
+            // The same negotiated connection is still opened as a WebSocket.
+            using var socket = new System.Net.WebSockets.ClientWebSocket();
+            await socket.ConnectAsync(new Uri($"ws://127.0.0.1:{port}{hub}?id={token}"), CancellationToken.None);
+            Assert.Equal(System.Net.WebSockets.WebSocketState.Open, socket.State);
+        }
+
+        [Theory]
+        [InlineData(HttpTransportType.LongPolling)]
+        [InlineData(HttpTransportType.ServerSentEvents)]
+        public async Task A_hub_connection_that_asks_for_anything_but_a_WebSocket_is_refused(HttpTransportType transport)
+        {
+            var (host, port) = await StartAsync(new P2PConnectionLimits(perSource: 8, perIPv6Site: 32, total: 100, knownTotal: 100));
+            try
+            {
+                foreach (var hub in new[] { "/blockchain", "/beacon" })
+                {
+                    await using var connection = new HubConnectionBuilder()
+                        .WithUrl($"http://127.0.0.1:{port}{hub}", o => o.Transports = transport)
+                        .Build();
+                    await Assert.ThrowsAnyAsync<Exception>(() => connection.StartAsync());
+                    Assert.NotEqual(HubConnectionState.Connected, connection.State);
+                }
+            }
+            finally
+            {
+                await host.StopAsync(TimeSpan.FromSeconds(2));
+            }
+        }
+
+        [Theory]
+        [InlineData("/blockchain")]
+        [InlineData("/beacon")]
+        public async Task A_peer_hub_takes_only_the_request_that_opens_a_WebSocket(string hub)
+        {
+            var (host, port) = await StartAsync(new P2PConnectionLimits(perSource: 8, perIPv6Site: 32, total: 100, knownTotal: 100));
+            try
+            {
+                await AssertOnlyAWebSocketIsTakenAsync(port, hub);
+            }
+            finally
+            {
+                await host.StopAsync(TimeSpan.FromSeconds(2));
+            }
+        }
+
+        /// <summary>
+        /// A peer on the previous build negotiates and allows every transport (its /blockchain, beacon, mother and
+        /// adjudicator connections) or WebSockets and long polling (its validator connections): it is offered WebSockets
+        /// alone, opens one, and is connected as before. So is this node's own connection (the dial-back check).
+        /// </summary>
+        [Fact]
+        public async Task A_previous_builds_peer_and_this_nodes_own_connection_open_a_WebSocket_and_connect()
+        {
+            var (host, port) = await StartAsync(new P2PConnectionLimits(perSource: 8, perIPv6Site: 32, total: 100, knownTotal: 100));
+            Globals.Port = port;
+            try
+            {
+                foreach (var transports in new[] { HttpTransportType.WebSockets | HttpTransportType.ServerSentEvents | HttpTransportType.LongPolling,
+                                                   HttpTransportType.WebSockets | HttpTransportType.LongPolling })
+                {
+                    await using var previous = new HubConnectionBuilder().WithUrl($"http://127.0.0.1:{port}/blockchain", o =>
+                    {
+                        o.Transports = transports;
+                        o.StayAtItsHost();
+                    }).Build();
+                    await previous.StartAsync();
+                    Assert.Equal(HubConnectionState.Connected, previous.State);
+                    Assert.Equal("HelloBackPeer", await previous.InvokeAsync<string>("PingBackPeer"));
+                }
+
+                Assert.True(await P2PClient.PingBackPeer("127.0.0.1"));
+            }
+            finally
+            {
+                await host.StopAsync(TimeSpan.FromSeconds(2));
+            }
+        }
+
+        /// <summary>The validator port as the node builds it (ValidatorService), without its background services.</summary>
+        private static async Task<(IHost Host, int Port)> StartValidatorPortAsync()
+        {
+            for (var attempt = 1; ; attempt++)
+            {
+                var port = FrostConnectionLimitsTests.FreePortPair();
+                var host = new HostBuilder()
+                    .ConfigureWebHost(web => web
+                        .UseKestrel(options => options.ListenAnyIP(port, listen => listen.Protocols = HttpProtocols.Http1AndHttp2))
+                        .UseStartup<StartupP2PValidator>()
+                        .ConfigureTestServices(services =>
+                        {
+                            foreach (var hosted in services.Where(d => d.ServiceType == typeof(IHostedService)).ToList())
+                                services.Remove(hosted);
+                        }))
+                    .Build();
+                try { await host.StartAsync(); return (host, port); }
+                catch (IOException) when (attempt < 5) { host.Dispose(); }
+            }
+        }
+
+        [Theory]
+        [InlineData("/consensus")]
+        [InlineData("/blockcaster")]
+        public async Task A_validator_hub_takes_only_the_request_that_opens_a_WebSocket(string hub)
+        {
+            var (host, port) = await StartValidatorPortAsync();
+            try
+            {
+                await AssertOnlyAWebSocketIsTakenAsync(port, hub);
+
+                await using var connection = new HubConnectionBuilder()
+                    .WithUrl($"http://127.0.0.1:{port}{hub}", o => o.Transports = HttpTransportType.LongPolling)
+                    .Build();
+                await Assert.ThrowsAnyAsync<Exception>(() => connection.StartAsync());
+            }
+            finally
+            {
+                await host.StopAsync(TimeSpan.FromSeconds(2));
+            }
+        }
+
+        /// <summary>Every hub connection the node opens asks for WebSockets only.</summary>
+        [Fact]
+        public void Every_hub_connection_the_node_opens_asks_for_WebSockets_only()
+        {
+            var dir = new DirectoryInfo(AppContext.BaseDirectory);
+            while (dir != null && !Directory.Exists(Path.Combine(dir.FullName, "VerifiedXCore", "P2P")))
+                dir = dir.Parent;
+            Assert.NotNull(dir);
+            var sources = Directory.GetFiles(Path.Combine(dir!.FullName, "VerifiedXCore"), "*.cs", SearchOption.AllDirectories)
+                .Where(f => !f.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}") && !f.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}"));
+            var builders = 0;
+            foreach (var file in sources)
+            {
+                var text = File.ReadAllText(file);
+                for (var at = text.IndexOf("new HubConnectionBuilder()", StringComparison.Ordinal); at >= 0;
+                     at = text.IndexOf("new HubConnectionBuilder()", at + 1, StringComparison.Ordinal))
+                {
+                    builders++;
+                    var built = text.IndexOf(".Build()", at, StringComparison.Ordinal);
+                    Assert.True(built > at, $"{Path.GetFileName(file)}: a hub connection that is never built");
+                    var options = text.Substring(at, built - at);
+                    Assert.True(options.Contains("options.Transports = HubTransports.Allowed;", StringComparison.Ordinal),
+                        $"{Path.GetFileName(file)}: a hub connection that does not ask for WebSockets only");
+                }
+            }
+            Assert.True(builders >= 8, $"found {builders} hub connections");
         }
     }
 }

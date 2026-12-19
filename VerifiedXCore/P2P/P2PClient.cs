@@ -454,6 +454,7 @@ namespace VerifiedXCore.P2P
                 hubConnection = new HubConnectionBuilder().WithBoundedReplies()
                        .WithUrl(url, options =>
                        {
+                           options.Transports = HubTransports.Allowed;
                            options.StayAtItsHost();
                        })                       
                        .Build();
@@ -670,7 +671,11 @@ namespace VerifiedXCore.P2P
                 var url = "http://" + peerIP + ":" + Globals.Port + "/blockchain";
                 // Runs inside the asking peer's hub call: bounded, and the connection closed, or the call held its slot
                 // for as long as the peer did not answer and the connection stayed open after it.
-                await using var connection = new HubConnectionBuilder().WithBoundedReplies().WithUrl(url, options => options.StayAtItsHost()).Build();
+                await using var connection = new HubConnectionBuilder().WithBoundedReplies().WithUrl(url, options =>
+                {
+                    options.Transports = HubTransports.Allowed;
+                    options.StayAtItsHost();
+                }).Build();
                 string response = "";
                 using var cts = new CancellationTokenSource(ConnectCallTimeout);
                 await connection.StartAsync(cts.Token);
@@ -1148,6 +1153,7 @@ namespace VerifiedXCore.P2P
                     options.Headers.Add("walver", Globals.CLIVersion);
                     options.Headers.Add("uplReq", uplReq);
                     options.Headers.Add("dwnlReq", dwnlReq);
+                    options.Transports = HubTransports.Allowed;
                     // The beacon is named by whoever sent the NFT: no redirect, and never this machine (BeaconClient.NewBeaconHandler).
                     options.StayAtItsHost(refuseLocalOnly: true);
                 })
@@ -1252,6 +1258,7 @@ namespace VerifiedXCore.P2P
                     options.Headers.Add("walver", Globals.CLIVersion);
                     options.Headers.Add("uplReq", uplReq);
                     options.Headers.Add("dwnlReq", dwnlReq);
+                    options.Transports = HubTransports.Allowed;
                     // The beacon is named by whoever sent the NFT: no redirect, and never this machine (BeaconClient.NewBeaconHandler).
                     options.StayAtItsHost(refuseLocalOnly: true);
                 })
