@@ -206,12 +206,6 @@ namespace VerifiedXCore.Tests
                     Assert.True(answer.StartsWith("HTTP/1.1 413", StringComparison.Ordinal), $"{route}: {FirstLine(answer)}");
                 }
 
-                // The encrypted listener refuses the same.
-                using var handler = new SocketsHttpHandler();
-                handler.SslOptions.RemoteCertificateValidationCallback = (_, _, _, _) => true; // the server's certificate is self-signed
-                using var https = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(10) };
-                using var refused = await https.PostAsync($"https://127.0.0.1:{port + 1}/frost/backup/store", new StringContent(Json(FrostRequestBodyLimits.BackupStoreBodyBytes + 1), Encoding.UTF8, "application/json"));
-                Assert.Equal(HttpStatusCode.RequestEntityTooLarge, refused.StatusCode);
             }
             finally { await host.StopAsync(TimeSpan.FromSeconds(2)); }
         }
@@ -531,17 +525,15 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public async Task Both_listeners_speak_http_1_1_only_also_to_a_client_that_offers_http_2()
+        public async Task The_listener_speaks_http_1_1_only_also_to_a_client_that_offers_http_2()
         {
             var port = FrostConnectionLimitsTests.FreePortPair();
             using var host = Server(port, Limits());
             await host.StartAsync();
             try
             {
-                using var handler = new SocketsHttpHandler();
-                handler.SslOptions.RemoteCertificateValidationCallback = (_, _, _, _) => true; // the server's certificate is self-signed
-                using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(10) };
-                using var request = new HttpRequestMessage(HttpMethod.Get, $"https://127.0.0.1:{port + 1}/health")
+                using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+                using var request = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{port}/health")
                 {
                     Version = HttpVersion.Version20,
                     VersionPolicy = HttpVersionPolicy.RequestVersionOrLower,
@@ -550,13 +542,13 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(HttpStatusCode.OK, response.StatusCode);
                 Assert.Equal(HttpVersion.Version11, response.Version);
 
-                // Where the platform's TLS cannot offer HTTP/2 at all (macOS on this runtime) that answer is HTTP/1.1
-                // whatever the listeners are set to, so their setting is read as well: both, HTTP/1.1 only.
+                // A client offering HTTP/2 over plain HTTP falls back to HTTP/1.1 on its own, so the listener's setting is
+                // read as well: one listener, HTTP/1.1 only.
                 var kestrel = host.Services.GetRequiredService<IOptions<KestrelServerOptions>>().Value;
                 var listenersProperty = typeof(KestrelServerOptions).GetProperty("CodeBackedListenOptions", BindingFlags.Instance | BindingFlags.NonPublic);
                 Assert.True(listenersProperty != null, "this runtime's Kestrel keeps its listeners elsewhere: read their protocols from there");
                 var listeners = (IEnumerable<ListenOptions>)listenersProperty!.GetValue(kestrel)!;
-                Assert.Equal(new[] { HttpProtocols.Http1, HttpProtocols.Http1 }, listeners.Select(listener => listener.Protocols));
+                Assert.Equal(new[] { HttpProtocols.Http1 }, listeners.Select(listener => listener.Protocols));
             }
             finally { await host.StopAsync(TimeSpan.FromSeconds(2)); }
         }
