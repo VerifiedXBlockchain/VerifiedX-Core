@@ -48,12 +48,10 @@ namespace VerifiedXCore.Bitcoin.FROST
             if (timestamp < now - MaxSkewSeconds || timestamp > now + MaxSkewSeconds) return TimeTooFar;
             var message = Message(op, sessionId, caller, timestamp);
             if (WasVerified(message, signature, now)) return null;
-            if (source is { } counted && !FrostSignatureChecks.MayCheck(counted)) return FrostSignatureChecks.Busy;
-            if (!VerifiedXCore.Services.SignatureService.VerifySignature(caller, message, signature))
-            {
-                if (source is { } failed) FrostSignatureChecks.Failed(failed);
-                return "the read's signature does not verify";
-            }
+            FrostSignatureChecks.Reservation? reserved = null;
+            if (source is { } counted && (reserved = FrostSignatureChecks.TryReserve(counted)) == null) return FrostSignatureChecks.Busy;
+            if (!VerifiedXCore.Services.SignatureService.VerifySignature(caller, message, signature)) return "the read's signature does not verify";
+            if (reserved is { } place) FrostSignatureChecks.Release(place);
             RememberVerified(message, signature, timestamp, now);
             return null;
         }

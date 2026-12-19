@@ -682,18 +682,9 @@ namespace VerifiedXCore.Bitcoin.FROST
             return true;
         }
 
-        /// <summary>
-        /// Whether <paramref name="signature"/> is <paramref name="signer"/>'s over <paramref name="message"/>, checked only
-        /// while <paramref name="source"/> has room (<see cref="FrostSignatureChecks"/>) and counted there when it does not verify.
-        /// </summary>
-        internal static bool Checked(FrostSignatureChecks.Source source, string signer, string message, string signature, out string reason, string refusal)
-        {
-            if (!FrostSignatureChecks.MayCheck(source)) { reason = FrostSignatureChecks.Busy; return false; }
-            if (VerifiedXCore.Services.SignatureService.VerifySignature(signer, message, signature)) { reason = ""; return true; }
-            FrostSignatureChecks.Failed(source);
-            reason = refusal;
-            return false;
-        }
+        /// <summary>Whether <paramref name="signature"/> is <paramref name="signer"/>'s over <paramref name="message"/>, within <paramref name="source"/>'s counts (<see cref="FrostSignatureChecks.Checked"/>).</summary>
+        internal static bool Checked(FrostSignatureChecks.Source source, string signer, string message, string signature, out string reason, string refusal) =>
+            FrostSignatureChecks.Checked(source, signer, message, signature, out reason, refusal);
 
         /// <summary>Canonical string form of a remote address (IPv4-mapped IPv6 collapsed); "" when unknown.</summary>
         public static string NormalizeRemoteIp(System.Net.IPAddress? ip)

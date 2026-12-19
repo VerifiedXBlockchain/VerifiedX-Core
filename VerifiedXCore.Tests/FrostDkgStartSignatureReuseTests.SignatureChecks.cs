@@ -158,6 +158,56 @@ namespace VerifiedXCore.Tests
             Assert.NotEqual(HttpStatusCode.TooManyRequests, participant.Status);
         }
 
+        /// <summary>
+        /// A place in the counts is taken before a signature is checked: bad reads sent together, with room left for one,
+        /// have one checked and the rest refused unchecked. A read whose signature verifies gives its place back.
+        /// </summary>
+        [Fact]
+        public async Task BadReadsSentTogether_WithRoomForOne_HaveOneChecked_AndAReadThatVerifiesGivesItsPlaceBack()
+        {
+            using var server = await ParticipantServer();
+            using var gate = new SignedStartsFrom(Globals.LastBlock.Height + 1);
+            using var checks = new CountedChecks();
+            var id = (await StartedCeremony(server)).SessionId;
+            var path = $"/frost/dkg/result/{id}";
+            Action<IHeaderDictionary> Read(V signer)
+            {
+                var t = TimeUtil.GetTime();
+                var signature = SignedBy(signer, FrostReadAuth.Message(FrostReadAuth.DkgResult, id, Holder.Address, t));
+                // A browser's fetch headers, so the bad reads are counted without banning anyone.
+                return h => { h[FrostReadAuth.CallerHeader] = Holder.Address; h[FrostReadAuth.TimestampHeader] = t.ToString(); h[FrostReadAuth.SignatureHeader] = signature; h["Sec-Fetch-Site"] = "cross-site"; };
+            }
+            for (var i = 0; i < FrostSignatureChecks.FailuresPerSourceAMinute - 1; i++)
+                Assert.Equal(HttpStatusCode.Forbidden, (await SendFrom(server, "203.0.113.70", "GET", path, Read(Unfunded))).Status);
+            // The participant's own reads from that network verify, and take nothing from what is left.
+            for (var i = 0; i < 3; i++)
+            {
+                var read = await SendFrom(server, "203.0.113.70", "GET", path, Read(Holder));
+                Assert.NotEqual(HttpStatusCode.Forbidden, read.Status);
+                Assert.NotEqual(HttpStatusCode.TooManyRequests, read.Status);
+            }
+
+            var together = await Task.WhenAll(Enumerable.Range(0, 16).Select(i => SendFrom(server, $"203.0.113.{100 + i}", "GET", path, Read(Unfunded))));
+            Assert.Equal(1, together.Count(r => r.Status == HttpStatusCode.Forbidden));
+            Assert.Equal(15, together.Count(r => r.Status == HttpStatusCode.TooManyRequests));
+        }
+
+        [Fact]
+        public async Task AReportOfABadShareWhoseSignatureDoesNotVerify_IsCounted_AndPastTheCountRefusedUnchecked()
+        {
+            using var server = await ParticipantServer();
+            using var gate = new SignedStartsFrom(Globals.LastBlock.Height + 1);
+            using var checks = new CountedChecks();
+            var id = (await StartedCeremony(server)).SessionId;
+            FrostSessionStorage.DKGSessions[id].Round1Commitments.TryAdd(Holder.Address, "the accuser's commitment");
+            var report = JsonConvert.SerializeObject(new { Accuser = Holder.Address, Signature = SignedBy(Unfunded, "not the report") });
+            for (var i = 0; i < FrostSignatureChecks.FailuresPerSourceAMinute; i++)
+                Assert.Equal(HttpStatusCode.Forbidden, (await SendFrom(server, "203.0.113.120", "POST", $"/frost/dkg/reveal/{id}", body: report)).Status);
+            var refused = await SendFrom(server, "203.0.113.120", "POST", $"/frost/dkg/reveal/{id}", body: report);
+            Assert.Equal(HttpStatusCode.TooManyRequests, refused.Status);
+            Assert.Contains(FrostSignatureChecks.Busy, refused.Body);
+        }
+
         [Fact]
         public async Task AKeyCeremonyAbortWhoseSignatureDoesNotVerify_IsCounted_AndTheLeadersOwnAbortStillEndsIt()
         {
@@ -285,6 +335,38 @@ namespace VerifiedXCore.Tests
             Assert.Equal(1, FrostSessionStorage.SeenDkgStartCount);
             Assert.False(FrostSessionStorage.DkgStartWasSeen("s0"));
             FrostSessionStorage.ForgetDkgStarts();
+        }
+
+        /// <summary>A leader's room in the start record is judged as each start is recorded: starts recorded together never pass it.</summary>
+        [Fact]
+        public async Task StartsRecordedTogether_AtALeadersLimit_AreRecordedOnlyUpToIt()
+        {
+            FrostSessionStorage.ForgetDkgStarts();
+            var prior = FrostSessionStorage.MaxSeenDkgStartsPerLeader;
+            FrostSessionStorage.MaxSeenDkgStartsPerLeader = 5;
+            try
+            {
+                const long now = 1_000_000;
+                for (var i = 0; i < 4; i++) Assert.True(FrostSessionStorage.NoteDkgStart($"before{i}", now, "leader"));
+                using var go = new System.Threading.ManualResetEventSlim(false);
+                var tasks = Enumerable.Range(0, 32).Select(i => Task.Run(() =>
+                {
+                    go.Wait();
+                    var noted = FrostSessionStorage.NoteDkgStart($"together{i}", now, "leader", out var refusal);
+                    return (noted, refusal);
+                })).ToList();
+                go.Set();
+                var results = await Task.WhenAll(tasks);
+                Assert.Equal(1, results.Count(r => r.noted));
+                Assert.All(results.Where(r => !r.noted), r => Assert.Equal(FrostSessionStorage.DkgStartsOfLeaderFullReason, r.refusal));
+                Assert.Equal(5, FrostSessionStorage.SeenDkgStartCount);
+                Assert.True(FrostSessionStorage.NoteDkgStart("another-leaders", now, "another"));
+            }
+            finally
+            {
+                FrostSessionStorage.MaxSeenDkgStartsPerLeader = prior;
+                FrostSessionStorage.ForgetDkgStarts();
+            }
         }
 
         [Fact]

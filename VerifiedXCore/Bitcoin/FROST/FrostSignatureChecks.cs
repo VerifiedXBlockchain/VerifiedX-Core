@@ -8,8 +8,9 @@ namespace VerifiedXCore.Bitcoin.FROST
     /// How many signatures that do not verify the FROST server checks a minute for requests that name a public key as their
     /// author (a held session's reads, its leader's round headers, its abort), where the signature is the only caller check.
     /// <list type="bullet">
-    /// <item>A request is asked for (<see cref="MayCheck"/>) before its signature is checked, and only a check that fails
-    /// is counted (<see cref="Failed"/>): an honest caller, whose signatures verify, never uses the budget up.</item>
+    /// <item>A place is taken (<see cref="TryReserve"/>) before a signature is checked and given back when it verifies
+    /// (<see cref="Release"/>): only checks that fail stay counted, so an honest caller, whose signatures verify, never
+    /// uses the budget up, and checks made at the same time never pass the counts between them.</item>
     /// <item>A connection placed as a funded validator's (<see cref="FrostConnectionLimits"/>), the address a session was
     /// started from (its leader's node) and the node's own loopback each have a count of their own, by address. Every
     /// other caller is counted with its network (<see cref="RemoteIp.Group"/>), and all of them together in one count
@@ -57,45 +58,78 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// <summary>A request with no network address: served only by a host in this process, and not counted.</summary>
         private static readonly Source Uncounted = new("", Shared: false);
 
-        /// <summary>Whether a signature from <paramref name="source"/> may be checked now.</summary>
-        public static bool MayCheck(Source source)
+        /// <summary>
+        /// A place taken in <see cref="Source"/>'s counts for one check, with the minutes it was taken in: given back by
+        /// <see cref="Release"/> when the signature verifies, kept when it does not.
+        /// </summary>
+        public readonly record struct Reservation(Source Source, long SourceWindowMs, long OthersWindowMs);
+
+        /// <summary>
+        /// Takes a place for one check of a signature from <paramref name="source"/>, or null when it has no room now. The
+        /// place is taken before the check, in one step with the test for room: requests checked at the same time each hold
+        /// their own, so together they never take more than the counts allow.
+        /// </summary>
+        public static Reservation? TryReserve(Source source)
         {
-            if (source.Key.Length == 0) return true;
+            if (source.Key.Length == 0) return new Reservation(source, 0, 0);
             lock (_failed)
             {
                 var now = NowMs();
-                if (Used(source.Key, now) >= FailuresPerSourceAMinute) return false;
-                if (source.Shared && Used(OthersKey, now) >= FailuresAMinuteFromOthers) return false;
+                if (Used(source.Key, now) >= FailuresPerSourceAMinute) return null;
+                if (source.Shared && Used(OthersKey, now) >= FailuresAMinuteFromOthers) return null;
                 if (!_failed.ContainsKey(source.Key) && _failed.Count >= MaxSources)
                 {
                     // Only finished minutes make room: clearing would hand sources still inside theirs a new count.
                     foreach (var done in _failed.Where(f => now - f.Value.WindowStartMs >= 60_000).Select(f => f.Key).ToList())
                         _failed.Remove(done);
-                    if (_failed.Count >= MaxSources) return false;
+                    if (_failed.Count >= MaxSources) return null;
                 }
-                return true;
+                var sourceWindow = Count(source.Key, now);
+                var othersWindow = source.Shared ? Count(OthersKey, now) : 0;
+                return new Reservation(source, sourceWindow, othersWindow);
             }
         }
 
-        /// <summary>Counts a signature from <paramref name="source"/> that did not verify.</summary>
-        public static void Failed(Source source)
+        /// <summary>Gives back the place of a check whose signature verified: only signatures that did not verify stay counted.</summary>
+        public static void Release(Reservation reservation)
         {
-            if (source.Key.Length == 0) return;
+            if (reservation.Source.Key.Length == 0) return;
             lock (_failed)
             {
-                var now = NowMs();
-                Count(source.Key, now);
-                if (source.Shared) Count(OthersKey, now);
+                Uncount(reservation.Source.Key, reservation.SourceWindowMs);
+                if (reservation.Source.Shared) Uncount(OthersKey, reservation.OthersWindowMs);
             }
+        }
+
+        /// <summary>
+        /// Whether <paramref name="signature"/> is <paramref name="signer"/>'s over <paramref name="message"/>, checked only
+        /// while <paramref name="source"/> has room and counted there when it does not verify. <paramref name="reason"/> is
+        /// <see cref="Busy"/> when it was not checked, <paramref name="refusal"/> when it did not verify.
+        /// </summary>
+        public static bool Checked(Source source, string signer, string message, string signature, out string reason, string refusal)
+        {
+            if (TryReserve(source) is not { } reserved) { reason = Busy; return false; }
+            if (VerifiedXCore.Services.SignatureService.VerifySignature(signer, message, signature)) { Release(reserved); reason = ""; return true; }
+            reason = refusal;
+            return false;
         }
 
         private static int Used(string key, long now) =>
             _failed.TryGetValue(key, out var entry) && now - entry.WindowStartMs < 60_000 ? entry.Failed : 0;
 
-        private static void Count(string key, long now)
+        /// <summary>Counts one in <paramref name="key"/>'s current minute and returns when that minute began.</summary>
+        private static long Count(string key, long now)
         {
             if (!_failed.TryGetValue(key, out var entry) || now - entry.WindowStartMs >= 60_000) entry = (now, 0);
             _failed[key] = (entry.WindowStartMs, entry.Failed + 1);
+            return entry.WindowStartMs;
+        }
+
+        /// <summary>Takes one back from <paramref name="key"/>'s count, if its minute is still the one it was counted in.</summary>
+        private static void Uncount(string key, long windowStartMs)
+        {
+            if (_failed.TryGetValue(key, out var entry) && entry.WindowStartMs == windowStartMs && entry.Failed > 0)
+                _failed[key] = (entry.WindowStartMs, entry.Failed - 1);
         }
 
         /// <summary>Tests only.</summary>

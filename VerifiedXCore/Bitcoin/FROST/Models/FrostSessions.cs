@@ -440,14 +440,29 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             }
         }
 
-        /// <summary>Records an accepted start. False when this session id was accepted before.</summary>
-        public static bool NoteDkgStart(string sessionId, long nowSeconds, string? leaderAddress = null)
+        /// <summary>Records an accepted start. False when this session id was accepted before, or its leader has no room left.</summary>
+        public static bool NoteDkgStart(string sessionId, long nowSeconds, string? leaderAddress = null) => NoteDkgStart(sessionId, nowSeconds, leaderAddress, out _);
+
+        /// <summary>
+        /// Records an accepted start. False when this session id was accepted before (<paramref name="refusal"/> null), or
+        /// when its leader already has <see cref="MaxSeenDkgStartsPerLeader"/> starts kept (<paramref name="refusal"/> says
+        /// so). The leader's room is judged with the start's insertion, under one lock: starts recorded at the same time
+        /// cannot pass the limit between them.
+        /// </summary>
+        public static bool NoteDkgStart(string sessionId, long nowSeconds, string? leaderAddress, out string? refusal)
         {
+            refusal = null;
             lock (SeenDkgStartsGate)
             {
                 DropExpiredDkgStarts(nowSeconds);
                 var leader = leaderAddress ?? "";
-                if (!SeenDkgStarts.TryAdd(sessionId, (nowSeconds, leader))) return false;
+                if (SeenDkgStarts.ContainsKey(sessionId)) return false;
+                if (SeenDkgStartsByLeader.TryGetValue(leader, out var held) && held >= MaxSeenDkgStartsPerLeader)
+                {
+                    refusal = DkgStartsOfLeaderFullReason;
+                    return false;
+                }
+                SeenDkgStarts.Add(sessionId, (nowSeconds, leader));
                 SeenDkgStartsInOrder.Enqueue((nowSeconds, sessionId));
                 SeenDkgStartsByLeader[leader] = SeenDkgStartsByLeader.TryGetValue(leader, out var count) ? count + 1 : 1;
                 return true;

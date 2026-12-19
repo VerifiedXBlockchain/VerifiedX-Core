@@ -1029,7 +1029,16 @@ namespace VerifiedXCore.Bitcoin.FROST
                             }
                             using var startReserved = startTaken; // the session's own state is counted once it is kept
 
-                            if (!FrostSessionStorage.NoteDkgStart(request.SessionId, dkgNow, request.LeaderAddress) || !FrostSessionStorage.DKGSessions.TryAdd(request.SessionId, session))
+                            // The leader's room in the start record is judged again as the start is recorded: the check above
+                            // and this one can see the same room for starts arriving together.
+                            var startNoted = FrostSessionStorage.NoteDkgStart(request.SessionId, dkgNow, request.LeaderAddress, out var startRecordRefusal);
+                            if (startRecordRefusal != null)
+                            {
+                                context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = startRecordRefusal }));
+                                return;
+                            }
+                            if (!startNoted || !FrostSessionStorage.DKGSessions.TryAdd(request.SessionId, session))
                             {
                                 // A copy with other content, unsigned and under this leader, that got here first: the signed start,
                                 // every check passed, takes its place.
@@ -2160,7 +2169,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                         // (FrostSignatureChecks).
                         var dkgAbortSource = FrostSignatureChecks.Of(context, session.StartRemoteIp);
                         var dkgAbortInDate = Math.Abs(TimeUtil.GetTime() - request.Timestamp) <= FrostSessionStorage.DKG_START_MAX_AGE_SECONDS;
-                        if (dkgAbortInDate && !FrostSignatureChecks.MayCheck(dkgAbortSource))
+                        FrostSignatureChecks.Reservation? dkgAbortPlace = null;
+                        if (dkgAbortInDate && (dkgAbortPlace = FrostSignatureChecks.TryReserve(dkgAbortSource)) == null)
                         {
                             context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
                             await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = FrostSignatureChecks.Busy }));
@@ -2171,11 +2181,11 @@ namespace VerifiedXCore.Bitcoin.FROST
                                  || (!string.IsNullOrEmpty(session.ContentSigner) && session.ContentSigner != request.LeaderAddress
                                      && SignatureService.VerifySignature(session.ContentSigner, abortMessage, request.LeaderSignature))))
                         {
-                            if (dkgAbortInDate) FrostSignatureChecks.Failed(dkgAbortSource);
                             context.Response.StatusCode = StatusCodes.Status403Forbidden;
                             await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "Invalid or old leader signature" }));
                             return;
                         }
+                        if (dkgAbortPlace is { } verifiedAbort) FrostSignatureChecks.Release(verifiedAbort);
                         var aborted = FrostSessionStorage.AbortDkg(session);
                         if (aborted) LogUtility.Log($"[FROST] DKG session {request.SessionId} given up by its leader {request.LeaderAddress}.", "FrostStartup.DKGAbort");
                         context.Response.StatusCode = StatusCodes.Status200OK;
@@ -2226,11 +2236,14 @@ namespace VerifiedXCore.Bitcoin.FROST
                         }
                         session.Round1Commitments.TryGetValue(accuser, out var accuserCommitment);
                         session.Round1Commitments.TryGetValue(myAddress, out var myCommitment);
+                        // The report's signature is checked within the sender's counts (FrostSignatureChecks): the accuser's key is public.
+                        var revealRefusal = "Not a signed report of this share's recipient";
                         if (string.IsNullOrEmpty(accuserCommitment) || string.IsNullOrEmpty(myCommitment)
-                            || !SignatureService.VerifySignature(accuser, FrostDkgBlame.AccusationMessage(sessionId, session.StartBodyHash, accuser, myAddress, accuserCommitment, myCommitment), signature))
+                            || !FrostSignatureChecks.Checked(FrostSignatureChecks.Of(context, session.StartRemoteIp), accuser,
+                                FrostDkgBlame.AccusationMessage(sessionId, session.StartBodyHash, accuser, myAddress, accuserCommitment, myCommitment), signature, out revealRefusal, revealRefusal))
                         {
-                            context.Response.StatusCode = StatusCodes.Status403Forbidden;
-                            await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "Not a signed report of this share's recipient" }));
+                            context.Response.StatusCode = revealRefusal == FrostSignatureChecks.Busy ? StatusCodes.Status429TooManyRequests : StatusCodes.Status403Forbidden;
+                            await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = revealRefusal }));
                             return;
                         }
                         if (!BuildAddressToIdentifierMap(session.ParticipantAddresses).TryGetValue(accuser, out var identifier)
