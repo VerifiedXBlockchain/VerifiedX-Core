@@ -3308,11 +3308,16 @@ namespace VerifiedXCore.Bitcoin.Services
         /// is configured with (S3C pool), and submits the re-key the chain then records. The old key's holders sweep its coins
         /// to the new key once it is recorded; if too few of them are left to sign, nothing can move them.
         /// </summary>
-        public static async Task<(bool, string)> LeadS3CVaultMove(string scUID, string ownerAddress)
+        /// <param name="preSigned">
+        /// For a wallet that signs elsewhere (VBTCController.ExecuteS3CVaultMoveRaw): the owner's signed start, share
+        /// distribution and delegation of this ceremony (UID <paramref name="keyUid"/>) to this node's single-use coordinator key.
+        /// </param>
+        public static async Task<(bool, string)> LeadS3CVaultMove(string scUID, string ownerAddress,
+            VerifiedXCore.Bitcoin.FROST.Models.PreSignedLeaderAuth? preSigned = null, string? keyUid = null)
         {
             try
             {
-                if (AccountData.GetSingleAccount(ownerAddress)?.GetPrivKey == null) return (false, $"This node does not hold the key for {ownerAddress}.");
+                if (preSigned == null && AccountData.GetSingleAccount(ownerAddress)?.GetPrivKey == null) return (false, $"This node does not hold the key for {ownerAddress}.");
                 var vault = VBTCChainView.GetVault(scUID);
                 if (vault == null || !vault.Feature.IsS3C) return (false, $"{scUID} is not an S3C vault in state.");
                 if (!string.Equals(vault.OwnerAddress, ownerAddress, StringComparison.Ordinal)) return (false, "Only the vault's owner moves its key.");
@@ -3325,8 +3330,13 @@ namespace VerifiedXCore.Bitcoin.Services
                 var validators = await FrostMPCService.ProbeValidatorReachability(VBTCValidatorRegistry.GetActiveValidators().Where(v => named.Contains(v.ValidatorAddress)).ToList());
                 if (validators.Count != named.Count)
                     return (false, $"{named.Count - validators.Count} of the {named.Count} S3C validators the move names cannot be reached; the ceremony needs all of them.");
-                var run = await FrostMPCService.CoordinateDKGCeremony(Attestation.BtcVaultKeys.NewKeyUid(key, ownerAddress), ownerAddress, validators,
-                    VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.RekeyThresholdPercentAt(tip + 1), rekeyOf: scUID, newContractUid: () => Attestation.BtcVaultKeys.NewKeyUid(key, ownerAddress));
+                // The UID the chain reserved for the vault's next key; a pre-signed ceremony runs once, under the UID its owner signed for.
+                if (keyUid != null && !keyUid.StartsWith(Attestation.BtcVaultKeys.NextKeyHex(key) + ":", StringComparison.Ordinal))
+                    return (false, "The ceremony's UID is not the one the chain fixed for this vault's next key.");
+                var run = await FrostMPCService.CoordinateDKGCeremony(keyUid ?? Attestation.BtcVaultKeys.NewKeyUid(key, ownerAddress), ownerAddress, validators,
+                    VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.RekeyThresholdPercentAt(tip + 1),
+                    preSignedAuths: preSigned == null ? null : new List<VerifiedXCore.Bitcoin.FROST.Models.PreSignedLeaderAuth> { preSigned },
+                    rekeyOf: scUID, newContractUid: () => Attestation.BtcVaultKeys.NewKeyUid(key, ownerAddress));
                 var result = run.Result;
                 if (result == null || string.IsNullOrEmpty(run.ContractUID)) return (false, run.Error ?? "the key ceremony did not complete");
                 var resultError = VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.CeremonyResultError(run.ContractUID!, result.GroupPublicKey, result.TaprootAddress, result.DKGProof,

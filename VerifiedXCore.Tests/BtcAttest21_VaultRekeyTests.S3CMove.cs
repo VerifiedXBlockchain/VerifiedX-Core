@@ -171,6 +171,56 @@ namespace VerifiedXCore.Tests
             finally { Globals.S3CVaultMoveHeight = prior; }
         }
 
+        /// <summary>
+        /// A web wallet's owner: Prepare refuses until a move is open, then gives the UID the chain reserved for the next key
+        /// and a delegation naming it; Execute takes only the owner's signatures and delegation, and runs the move with them.
+        /// </summary>
+        [Fact]
+        public async Task AWalletThatSignsElsewhere_LeadsTheMoveThroughPrepareAndExecute()
+        {
+            var prior = (Globals.S3CVaultMoveHeight, Globals.CeremonyStartSignedHeight);
+            try
+            {
+                var vault = await S3CVaultAndANewPool();
+                Globals.S3CVaultMoveHeight = Tip + 1;
+                Globals.CeremonyStartSignedHeight = Tip + 1;
+                var api = new VerifiedXCore.Bitcoin.Controllers.VBTCController();
+                var payload = new VerifiedXCore.Bitcoin.Controllers.VBTCS3CVaultMovePayload { SmartContractUID = vault, OwnerAddress = Minter.Address };
+
+                var early = Newtonsoft.Json.Linq.JObject.Parse(api.PrepareS3CVaultMoveRaw(payload));
+                Assert.False((bool)early["Success"]!);
+                Assert.Contains("No move of this vault is open", (string)early["Message"]!);
+                Assert.Contains("Only the owner", (string)Newtonsoft.Json.Linq.JObject.Parse(api.PrepareS3CVaultMoveRaw(
+                    new VerifiedXCore.Bitcoin.Controllers.VBTCS3CVaultMovePayload { SmartContractUID = vault, OwnerAddress = Signers[0].Address }))["Message"]!);
+
+                await Apply(Tip + 1, MoveBy(Minter, vault));
+                var prepared = Newtonsoft.Json.Linq.JObject.Parse(api.PrepareS3CVaultMoveRaw(payload));
+                Assert.True((bool)prepared["Success"]!, prepared.ToString());
+                var keyUid = (string)prepared["CeremonyId"]!;
+                Assert.StartsWith(BtcVaultKeys.NextKeyHex(BtcAttestStore.ScriptRowForVault(vault)!) + ":", keyUid);
+                var coordinator = (string)prepared["CoordinatorAddress"]!;
+                Assert.Equal(VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.DelegationMessage(VerifiedXCore.Services.ConsensusMessageFormatter.NetworkName, keyUid, coordinator),
+                    (string)prepared["DelegationMessage"]!);
+
+                string Sign(string field) => VerifiedXCore.Services.SignatureService.CreateSignature((string)prepared[field]!, Minter.Key, Minter.Pub);
+                var execute = new VerifiedXCore.Bitcoin.Controllers.ExecuteS3CVaultMoveRawPayload
+                {
+                    SmartContractUID = vault, OwnerAddress = Minter.Address, CeremonyId = keyUid, SessionId = (string)prepared["SessionId"]!,
+                    StartTimestamp = (long)prepared["StartTimestamp"]!, StartSignature = Sign("StartMessage"),
+                    ShareDistributionTimestamp = (long)prepared["ShareDistributionTimestamp"]!, ShareDistributionSignature = Sign("ShareDistributionMessage"),
+                    DelegationSignature = VerifiedXCore.Services.SignatureService.CreateSignature("not the delegation", Minter.Key, Minter.Pub),
+                };
+                Assert.Contains("Invalid delegation signature", (string)Newtonsoft.Json.Linq.JObject.Parse(await api.ExecuteS3CVaultMoveRaw(execute))["Message"]!);
+
+                // With the owner's delegation the move is led: here none of the named validators answers, so it stops there.
+                execute.DelegationSignature = Sign("DelegationMessage");
+                var run = Newtonsoft.Json.Linq.JObject.Parse(await api.ExecuteS3CVaultMoveRaw(execute));
+                Assert.False((bool)run["Success"]!);
+                Assert.Contains("cannot be reached", (string)run["Message"]!);
+            }
+            finally { (Globals.S3CVaultMoveHeight, Globals.CeremonyStartSignedHeight) = prior; }
+        }
+
         [Fact]
         public async Task AnS3CVaultWithAPinnedWithdrawal_IsNotMoved()
         {
