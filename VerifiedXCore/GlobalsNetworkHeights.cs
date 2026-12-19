@@ -182,6 +182,7 @@ namespace VerifiedXCore
             Globals.BridgeBurnOutcomeHeight = Globals.IsTestNet ? Globals.BridgeBurnOutcomeTestnetHeight : Globals.BridgeBurnOutcomeHeight;
             Globals.BaseBurnFloorHeight = Globals.IsTestNet ? Globals.BaseBurnFloorTestnetHeight : Globals.BaseBurnFloorHeight;
             Globals.BaseBurnFloorBlock = Globals.IsTestNet ? Globals.BaseBurnFloorTestnetBlock : Globals.BaseBurnFloorBlock;
+            Globals.ReportV3RemainderRulesHeight = Globals.IsTestNet ? Globals.ReportV3RemainderRulesTestnetHeight : Globals.ReportV3RemainderRulesHeight;
             Globals.BridgeGiveBackMinimumHeight = Globals.IsTestNet ? Globals.BridgeGiveBackMinimumTestnetHeight : Globals.BridgeGiveBackMinimumHeight;
             Globals.SweepAndStepAgreeHeight = Globals.IsTestNet ? Globals.SweepAndStepAgreeTestnetHeight : Globals.SweepAndStepAgreeHeight;
             Globals.BtcOwnNodeRequiredHeight = Globals.IsTestNet ? Globals.BtcOwnNodeRequiredTestnetHeight : Globals.BtcOwnNodeRequiredHeight;
@@ -229,6 +230,7 @@ namespace VerifiedXCore
             // The membership chain: its height and the record it starts from go together (Globals.MembershipAnchorRecordHash).
             Globals.MembershipChainHeight = Globals.IsTestNet ? Globals.MembershipChainTestnetHeight : Globals.MembershipChainHeight;
             Globals.MembershipAnchorRecordHash = Globals.IsTestNet ? Globals.MembershipAnchorRecordHashTestnet : Globals.MembershipAnchorRecordHash;
+            Globals.MembershipAnchorRecordJson = Globals.IsTestNet ? "" : Globals.MembershipAnchorRecordJson; // testnet's chain started long before
             if (Globals.IsTestNet) Globals.ShieldedSupplyCorrections.Clear(); // the testnet pool was never forged against
             Globals.ChainEpochList = Services.ChainEpochs.Parse(Globals.IsTestNet ? Globals.ChainEpochsTestnet : Globals.ChainEpochsMainnet);
             Globals.SlashCorrections = Globals.IsTestNet ? Globals.SlashCorrectionsTestnet : Globals.SlashCorrectionsMainnet;
@@ -633,6 +635,7 @@ namespace VerifiedXCore
             Globals.BaseCasterCatchUpHeight = CustomTestNetBaseCasterCatchUpHeight;
             Globals.MembershipChainHeight = CustomTestNetMembershipChainHeight;
             Globals.MembershipAnchorRecordHash = CustomTestNetMembershipAnchorRecordHash;
+            Globals.MembershipAnchorRecordJson = "";                                // none shipped on the custom testnet
             Globals.SeatAnchorHeight = CustomTestNetSeatAnchorHeight;
             Globals.SeatPopulationHeight = CustomTestNetSeatPopulationHeight;
             Globals.SeatRolesHeight = CustomTestNetSeatRolesHeight;
@@ -686,6 +689,7 @@ namespace VerifiedXCore
             Globals.BridgeBurnOutcomeHeight = CustomTestNetReportV3RulesHeight;
             Globals.BaseBurnFloorHeight = CustomTestNetReportV3RulesHeight;
             Globals.BaseBurnFloorBlock = 0;                                        // the rule live, no burn below it on the custom testnet
+            Globals.ReportV3RemainderRulesHeight = CustomTestNetReportV3RulesHeight;
             Globals.NoPlanRefundWaitBlocks = 600;                                // a shorter wait on the custom testnet
             Globals.BridgeGiveBackMinimumHeight = CustomTestNetReportV3RulesHeight;
             Globals.SweepAndStepAgreeHeight = CustomTestNetSecondCheckRulesHeight;
