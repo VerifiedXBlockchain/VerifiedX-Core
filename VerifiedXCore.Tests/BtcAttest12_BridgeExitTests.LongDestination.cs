@@ -14,11 +14,18 @@ namespace VerifiedXCore.Tests
     /// </summary>
     public partial class BtcAttest12_BridgeExitTests
     {
-        private static readonly string OverLong = "bc1q" + new string('q', 200);
+        /// <summary>A Bitcoin destination of 129,028 characters, as Base takes it: a refund carrying it would pass a transaction's size.</summary>
+        private static readonly string Huge = "tb1q" + new string('q', 129_024);
+
+        /// <summary>As every read of Base gives it to this node (BaseBridgeService.BoundedDestination).</summary>
+        private static readonly string OverLong = BaseBridgeService.BoundedDestination(Huge);
 
         [Fact]
         public async Task ABitcoinExitToAnOverLongDestination_IsRefundedAsUnpayable()
         {
+            Assert.Equal(71, OverLong.Length);                                                   // what is carried: "sha256:" and the digest
+            Assert.Equal(OverLong, BaseBridgeService.BoundedDestination(" " + Huge + " "));     // the same for the same text, trimmed
+            Assert.Equal("bc1qshort", BaseBridgeService.BoundedDestination(" bc1qshort "));    // an address-length one as it is
             var prior = (Globals.BridgeUnpayableBurnRefundHeight, Globals.BridgeBurnOutcomeHeight);
             try
             {
@@ -57,7 +64,7 @@ namespace VerifiedXCore.Tests
                 Globals.BridgeBurnRefundHeight = Tip + 1;
                 (Globals.BridgeUnpayableBurnRefundHeight, Globals.UnplannableBurnRefundHeight, Globals.VaultMinimumPositionHeight) = (Tip + 1, Tip + 1, Tip + 1);
                 using var seats = new SeatsInForce(Signers, rolesHeight: Tip + 1);
-                var destination = shortName ? "no-such-name.vfx" : "x" + new string('y', 200);
+                var destination = shortName ? "no-such-name.vfx" : BaseBridgeService.BoundedDestination("x" + new string('y', 50_000));
                 var sats = BridgeBurnRefundRules.SmallestPositionSats * 4;
                 var burn = NewBurn();
                 await Mine(Attested(new BurnAttestations.Claim

@@ -85,12 +85,12 @@ namespace VerifiedXCore.Tests
         /// database's limit for one document. They are spread over Base blocks so that each read span's answer stays
         /// within what a provider's answer may hold (<see cref="BaseRpc.MaxAnswerBytes"/>): the watch reads every one of
         /// them, and kept with their destinations they would fill the document past its limit over a few polls. They are
-        /// kept without them (the round reads each burn's own from Base, and refunds it): the caster reads past them, saves
+        /// kept with the digest that stands for each (BaseBridgeService.BoundedDestination), and refunded: the caster reads past them, saves
         /// its cursor each poll, and keeps reading, and each can be handed back after a restart. A burn kept earlier with an
         /// over-long destination is dropped from the list.
         /// </summary>
         [Fact]
-        public async Task BurnsWithOverLongDestinations_AreKeptWithoutThem_AndTheWatchSavesItsCursorAndReadsOn()
+        public async Task BurnsWithOverLongDestinations_AreKeptByTheirDigest_AndTheWatchSavesItsCursorAndReadsOn()
         {
             const long b = 1_000_000;
             const int count = 135;
@@ -121,7 +121,8 @@ namespace VerifiedXCore.Tests
 
             Assert.Equal(count, taken);
             Assert.Equal(count, Cursor.OpenBurns.Count);
-            Assert.All(Cursor.OpenBurns, k => Assert.True(string.IsNullOrEmpty(k.Destination) && k.CanBeRetaken));   // stored without it
+            // Kept with the digest that stands for the destination (BaseBridgeService.BoundedDestination), not the text itself.
+            Assert.All(Cursor.OpenBurns, k => Assert.True(k.Destination == BaseBridgeService.BoundedDestination(longDestination) && k.CanBeRetaken));
             Assert.Equal(all[0].HashAt(last + 10), Cursor.LastScannedBlockHash);
 
             // The watch reads on, and a burn with a real address is read and kept for a restart.
