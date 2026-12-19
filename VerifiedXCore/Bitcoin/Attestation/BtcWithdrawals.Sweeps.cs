@@ -243,6 +243,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 else fees += live.FeeSats;
                 fixedFor.UnionWith(live.Inputs);
             }
+            var paymentCoins = new HashSet<string>(StringComparer.Ordinal); // a coin two payments hold (a takeover) is one coin
             foreach (var (pinned, live) in payments)
             {
                 if (atCeiling)
@@ -258,7 +259,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         var heldKey = held == null ? null : BtcAttestStore.ScriptRowOfCoin(held, db);
                         if (held == null || fixedFor.Contains(input) || !Moves(heldKey)) continue;
                         if (pinned.IsBridgeExit) exitHeld.Add(heldKey!.ScriptHex);
-                        if (BtcCanonicalWithdrawal.WorthItsInput(held.ValueSats, SweepFeeRate)) Add(heldKey!.ScriptHex, held.ValueSats);
+                        if (paymentCoins.Add(input) && BtcCanonicalWithdrawal.WorthItsInput(held.ValueSats, SweepFeeRate)) Add(heldKey!.ScriptHex, held.ValueSats);
                     }
                     continue;
                 }
