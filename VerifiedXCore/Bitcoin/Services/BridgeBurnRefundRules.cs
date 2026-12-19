@@ -221,7 +221,10 @@ namespace VerifiedXCore.Bitcoin.Services
             if (judgedOnRow)
             {
                 var kind = RefundsAVfxExit(refund.Reason) ? BurnAttestations.PoolExit : BurnAttestations.BtcExit;
-                if (BurnAttestations.ExitRefusal(kind, refund.BurnId, refund.AmountSats, VotedDestination(refund.Reason, refund.Destination), null, refund.Burner, height) is { } notAttested)
+                // A refund pays no least payout: the attested one is not compared (an exit's default of 0 would refuse the
+                // refund of every burn that named one, MIN_PAYOUT_EXIT_FAILED's included).
+                var attestedMinimum = BurnAttestations.Row(refund.BurnId, kind)?.MinPayoutSats;
+                if (BurnAttestations.ExitRefusal(kind, refund.BurnId, refund.AmountSats, VotedDestination(refund.Reason, refund.Destination), attestedMinimum, refund.Burner, height) is { } notAttested)
                     return notAttested;
                 var attested = BurnAttestations.Row(refund.BurnId, kind)!;
                 if (ReasonRefusal(refund with { Destination = attested.Destination ?? "" }, height) is { } attestedReasonRefusal) return attestedReasonRefusal;

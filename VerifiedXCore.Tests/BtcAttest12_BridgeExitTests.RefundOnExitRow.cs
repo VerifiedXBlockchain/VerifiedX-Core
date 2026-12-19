@@ -47,6 +47,15 @@ namespace VerifiedXCore.Tests
                     Assert.True(ok, why);
                 }
 
+                // An exit attested with a least payout is refunded all the same: a refund pays none, so none is compared.
+                var withMinimum = NewBurn();
+                await Mine(Attested(new BurnAttestations.Claim
+                {
+                    BurnHash = withMinimum, BurnType = BurnAttestations.BtcExit, AmountSats = sats, Destination = "not-a-bitcoin-address-at-all", Burner = SeatBurner, MinPayoutSats = 390_000,
+                }, Signers.Take(3)));
+                var (minOk, minWhy) = await Verify(RefundNaming(withMinimum, sats, VBTCBridgeRefundState.UnpayableBtcDestinationReason, "not-a-bitcoin-address-at-all"), Tip + 1);
+                Assert.True(minOk, minWhy);
+
                 // A caster's refund round asks the seats for the same exit claim an exit round asks for.
                 var record = BtcExitRecord(NewBurn(), sats, BtcDest);
                 Assert.Equal(BurnAttestations.BtcExit, BurnExitConsensusService.ClaimOf(record, refund: true, Globals.BridgeBurnOutcomeHeight).BurnType);
