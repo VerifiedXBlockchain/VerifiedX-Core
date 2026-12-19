@@ -611,6 +611,54 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        /// <summary>
+        /// An S3C vault's re-key or move request is judged against its owner before the block, and a change of that owner applied
+        /// first in the block made an accepted re-key apply as refused, its key never recorded. The two do not share a block,
+        /// whichever comes first: a Transfer() of the vault, a sale's completion, a reserve recovery or callback of its owner.
+        /// A change of another contract's owner does; below the move height nothing changes.
+        /// </summary>
+        [Fact]
+        public async Task AnS3CVaultsMoveOrReKeyAndAChangeOfItsOwner_DoNotShareABlock()
+        {
+            var prior = Globals.S3CVaultMoveHeight;
+            try
+            {
+                var vault = await S3CVaultAndANewPool();
+                Globals.S3CVaultMoveHeight = Tip + 1;
+                await Apply(Tip + 1, MoveBy(Minter, vault));
+                var rekey = RekeyTx(vault, S3C(vault, _pool, FrostDkgAttestation.RekeyThreshold(3), Minter.Address).Proof);
+                var again = MoveBy(Minter, vault, _otherPool.Select(p => p.Address));
+                VfxTx Call(TransactionType type, string data) => new() { TransactionType = type, FromAddress = Minter.Address, ToAddress = Signers[1].Address, Hash = Guid.NewGuid().ToString("N"), Data = data };
+                var transfer = Call(TransactionType.NFT_TX, $"[{{\"Function\":\"Transfer()\",\"ContractUID\":\"{vault}\"}}]");
+                var sale = Call(TransactionType.NFT_SALE, $"{{\"Function\":\"Sale_Complete()\",\"ContractUID\":\"{vault}\"}}");
+                var recover = Call(TransactionType.RESERVE, "{\"Function\":\"Recover()\",\"RecoveryAddress\":\"xR\",\"RecoverySigScript\":\"s\"}");
+                var otherTransfer = Call(TransactionType.NFT_TX, "[{\"Function\":\"Transfer()\",\"ContractUID\":\"another-nft\"}]");
+
+                foreach (var change in new[] { transfer, sale, recover })
+                    foreach (var moving in new[] { rekey, again })
+                    {
+                        var state = new BtcAttestBlockRules.State();
+                        Assert.True(BtcAttestBlockRules.TryRegister(moving, state).Ok);
+                        Assert.Equal(BtcAttestBlockRules.MoveAndOwnerChangeReason, BtcAttestBlockRules.TryRegister(change, state).Reason);
+                        state = new BtcAttestBlockRules.State();
+                        Assert.True(BtcAttestBlockRules.TryRegister(change, state).Ok);
+                        Assert.Equal(BtcAttestBlockRules.MoveAndOwnerChangeReason, BtcAttestBlockRules.TryRegister(moving, state).Reason);
+                    }
+                var mixed = new BtcAttestBlockRules.State();
+                Assert.True(BtcAttestBlockRules.TryRegister(rekey, mixed).Ok);
+                Assert.True(BtcAttestBlockRules.TryRegister(otherTransfer, mixed).Ok);             // another contract's owner
+
+                // The producer keeps the first of them, as validation would.
+                Assert.Single(VerifiedXCore.Data.TransactionData.ClosingPasses(new List<VfxTx> { rekey, transfer }));
+
+                Globals.S3CVaultMoveHeight = long.MaxValue;                                       // below the height: as before
+                var before = new BtcAttestBlockRules.State();
+                Assert.True(BtcAttestBlockRules.TryRegister(rekey, before).Ok);
+                Assert.True(BtcAttestBlockRules.TryRegister(transfer, before).Ok);
+            }
+            finally { Globals.S3CVaultMoveHeight = prior; }
+        }
+
         /// <summary>A block producer keeps one of a move request and a re-key of the same vault, as block validation does.</summary>
         [Fact]
         public async Task TheProducer_KeepsOneOfAMoveRequestAndARekeyOfOneVault()
