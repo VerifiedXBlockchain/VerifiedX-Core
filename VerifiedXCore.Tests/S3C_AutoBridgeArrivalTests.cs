@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using System.Threading.Tasks;
 using NBitcoin;
 using Newtonsoft.Json;
@@ -6,6 +7,7 @@ using VerifiedXCore.Bitcoin.Attestation;
 using VerifiedXCore.Bitcoin.Models;
 using VerifiedXCore.Bitcoin.Services;
 using VerifiedXCore.Data;
+using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
 using VerifiedXCore.Utilities;
 using Xunit;
@@ -205,6 +207,146 @@ namespace VerifiedXCore.Tests
             var answer = await S3CAutoBridgeService.WaitUntilMined(s3c.Uid, request.Hash, TimeUtil.GetTime() - 1, TimeSpan.FromMilliseconds(20));
             Assert.False(answer.Success);
             Assert.True(BtcVaultView.IsNotMinedYet(answer.ErrorMessage), answer.ErrorMessage);
+        }
+
+        // ── The whole run (RunOrchestration): the request's deadline and the failures after the request ─────────────
+
+        /// <summary>
+        /// The S3C vault (with 150,000 sats deposited) and a companion linked to it, both this wallet's, and the run that
+        /// would bridge <paramref name="amount"/> through them. The run's waits are shortened and its clock is
+        /// <paramref name="clock"/>'s value.
+        /// </summary>
+        private async Task<(string S3C, string Companion, S3CAutoBridgeState State)> ARun(decimal amount, Func<long> clock, Func<string, Task>? beforeRun = null)
+        {
+            await Start();
+            var s3c = await CreateVault(H1 + 1, isS3C: true);
+            var companion = await CreateVault(H1 + 2);
+            await Deposit(s3c.Script, 150_000);
+            AccountData.GetAccounts().InsertSafe(new Account { Address = Minter.Address, PublicKey = Minter.Pub, PrivateKey = Minter.Key.secret.ToString("x") });
+            var local = VBTCContractV2.GetContract(companion.Uid);
+            if (local == null)
+                VBTCContractV2.SaveContract(new VBTCContractV2 { SmartContractUID = companion.Uid, OwnerAddress = Minter.Address, DepositAddress = companion.Address, FrostGroupPublicKey = "02" + new string('a', 64), LinkedContractUID = s3c.Uid });
+            else
+            {
+                local.OwnerAddress = Minter.Address;
+                local.LinkedContractUID = s3c.Uid;
+                local.FrostGroupPublicKey = "02" + new string('a', 64);
+                VBTCContractV2.UpdateContract(local);
+            }
+            if (beforeRun != null) await beforeRun(s3c.Uid);
+            S3CAutoBridgeService.RequestClock = clock;
+            S3CAutoBridgeService.RequestPoll = TimeSpan.FromMilliseconds(20);
+            S3CAutoBridgeService.BtcArrivalPoll = 1;
+            var now = TimeUtil.GetTime();
+            var state = new S3CAutoBridgeState
+            {
+                OrchestrationId = Guid.NewGuid().ToString(), S3CContractUID = s3c.Uid, RequesterAddress = Minter.Address, RequestedAmount = amount,
+                EvmDestination = "0x" + new string('1', 40), StartedTimestamp = now, UpdatedTimestamp = now,
+            };
+            return (s3c.Uid, companion.Uid, state);
+        }
+
+        private static void RestoreRunSeams()
+        {
+            S3CAutoBridgeService.RequestClock = () => TimeUtil.GetTime();
+            S3CAutoBridgeService.RequestPoll = TimeSpan.FromSeconds(5);
+            S3CAutoBridgeService.BtcArrivalPoll = 45;
+        }
+
+        private static async Task Until(Func<bool> condition, string what)
+        {
+            for (var i = 0; i < 500 && !condition(); i++)
+                await Task.Delay(20);
+            Assert.True(condition(), what);
+        }
+
+        private static VfxTx? RequestInPool(string s3c) =>
+            TransactionData.GetPool().FindAll().FirstOrDefault(t => t.TransactionType == TransactionType.VBTC_V2_WITHDRAWAL_REQUEST && t.Data.Contains(s3c));
+
+        [Fact]
+        public void TheRequestsDeadline_IsTheLatestABlockMayCarryIt_SeenByThisNodesClock()
+        {
+            // A block carries a transaction up to the age limit plus the margin in a block past its timestamp, and may be
+            // stamped up to the future-block allowance ahead of this node's clock; the clock skew covers its way here.
+            Assert.Equal(Globals.MaxTxAgeSeconds + VerifiedXCore.Services.LedgerIntegrityRules.BlockTimeMarginSeconds
+                + VerifiedXCore.Services.BlockValidatorService.FutureBlockAllowanceSeconds + Globals.MaxFutureSkewSeconds, S3CAutoBridgeService.MinedWithinSeconds);
+            var request = new VfxTx { Timestamp = 1_000_000 };
+            Assert.False(VerifiedXCore.Services.LedgerIntegrityRules.TimestampOutsideItsBlock(request,
+                request.Timestamp + S3CAutoBridgeService.MinedWithinSeconds - VerifiedXCore.Services.BlockValidatorService.FutureBlockAllowanceSeconds - Globals.MaxFutureSkewSeconds));
+            Assert.True(VerifiedXCore.Services.LedgerIntegrityRules.TimestampOutsideItsBlock(request, request.Timestamp + S3CAutoBridgeService.MinedWithinSeconds));
+        }
+
+        [Fact]
+        public async Task TheRun_WaitsForTheRequestAsLongAsABlockMayCarryIt_ThenFails_WithTheFundsInTheS3CVault()
+        {
+            var at = TimeUtil.GetTime();
+            var clock = at;
+            try
+            {
+                var (s3c, _, state) = await ARun(0.001M, () => System.Threading.Interlocked.Read(ref clock));
+                var run = S3CAutoBridgeService.RunOrchestration(state);
+                await Until(() => RequestInPool(s3c) != null, "the request is sent");
+                Assert.Equal(S3CAutoBridgeStatus.WithdrawingFromS3C, state.Status);
+
+                // As old as a block stamped now may carry it: the run still waits.
+                System.Threading.Interlocked.Exchange(ref clock, at + Globals.MaxTxAgeSeconds + VerifiedXCore.Services.LedgerIntegrityRules.BlockTimeMarginSeconds);
+                await Task.Delay(300);
+                Assert.False(run.IsCompleted);
+                Assert.Equal(S3CAutoBridgeStatus.WithdrawingFromS3C, state.Status);
+
+                // Past the last moment a block can carry it: the run fails, and says the funds did not move.
+                System.Threading.Interlocked.Exchange(ref clock, at + S3CAutoBridgeService.MinedWithinSeconds + 1);
+                Assert.Same(run, await Task.WhenAny(run, Task.Delay(10_000)));
+                Assert.Equal(S3CAutoBridgeStatus.Failed, state.Status);
+                Assert.Contains("Withdrawal completion failed", state.Error);
+                Assert.Contains("Funds still in the S3C contract", state.Error);
+                Assert.Equal(0.0015M, await Balance(s3c));
+            }
+            finally { RestoreRunSeams(); }
+        }
+
+        [Fact]
+        public async Task ARequestMinedJustBeforeItsDeadline_IsFollowed_AndAWithdrawalClosedUnpaid_FailsTheRun()
+        {
+            var at = TimeUtil.GetTime();
+            var clock = at;
+            try
+            {
+                // Another withdrawal holds the vault's only coin, so the run's request waits unpaid until it expires.
+                var (s3c, _, state) = await ARun(0.0002M, () => System.Threading.Interlocked.Read(ref clock),
+                    s3cUid => Mine(WithdrawalRequest(s3cUid, NewTaprootAddress(), 0.001M)));
+                var run = S3CAutoBridgeService.RunOrchestration(state);
+                await Until(() => RequestInPool(s3c) != null, "the request is sent");
+                var request = RequestInPool(s3c)!;
+
+                System.Threading.Interlocked.Exchange(ref clock, at + S3CAutoBridgeService.MinedWithinSeconds - 1);
+                await Mine(request);
+                var requestedAt = Tip;
+                await Until(() => state.Status == S3CAutoBridgeStatus.AwaitingBTCArrival, "the run follows the mined request");
+                Assert.Equal(VaultWithdrawalState.Waiting, Row(request, s3c).State);
+
+                await Apply(requestedAt + VBTCWithdrawalRequest.EXPIRY_BLOCKS + 1);   // never paid in time: closed and refunded
+                Assert.Equal(VaultWithdrawalState.Expired, Row(request, s3c).State);
+                Assert.Same(run, await Task.WhenAny(run, Task.Delay(10_000)));
+                Assert.Equal(S3CAutoBridgeStatus.Failed, state.Status);
+                Assert.Contains("closed without paying the companion (Expired)", state.Error);
+            }
+            finally { RestoreRunSeams(); }
+        }
+
+        [Fact]
+        public async Task ARequestTheNodeRefuses_FailsTheRun_BeforeAnythingMoves()
+        {
+            try
+            {
+                var (s3c, _, state) = await ARun(1M, () => TimeUtil.GetTime());
+                await S3CAutoBridgeService.RunOrchestration(state);
+                Assert.Equal(S3CAutoBridgeStatus.Failed, state.Status);
+                Assert.Contains("Withdrawal request failed", state.Error);
+                Assert.Contains("Insufficient balance", state.Error);
+                Assert.Null(RequestInPool(s3c));
+            }
+            finally { RestoreRunSeams(); }
         }
     }
 }

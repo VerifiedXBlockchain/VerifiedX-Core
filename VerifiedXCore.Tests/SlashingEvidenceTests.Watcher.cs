@@ -741,6 +741,59 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A rung may replace as many members as its election leaves candidates for, and the replaced members are in the text
+        /// the signature covers: election evidence naming more than 256 of them, which a block takes, is admitted to the
+        /// mempool too, and the watcher sends such a pair instead of dropping it as refused for good. A replaced entry that is
+        /// no address is still refused there, and the evidence's size bound is the block's.
+        /// </summary>
+        [Fact]
+        public async Task ElectionEvidenceNamingManyReplacedMembers_IsAdmittedAsABlockTakesIt_AndTheWatcherSendsIt()
+        {
+            await StartTheChain(3);
+            await Advance(12);
+            EvidenceWatcher.ForgetForTests();
+            UseWatcherAccount(Signers[0]);
+            var stall = Tip - 2;
+            ElectionsFrom(stall);
+            var culprit = Signers[1];
+            var replaced = Enumerable.Range(0, 300).Select(i => "x" + i.ToString("d33")).ToList();
+            CasterMembershipRecord Many(params string[] casters)
+            {
+                var r = Election(stall + 1, Epoch1, 61, casters);
+                r.SchemeVersion = VreeElection.SchemeVersionV2;
+                r.Replaced = replaced.ToList();
+                return r;
+            }
+            var evidence = TwoRecords(culprit, Many("xC1", "xC2", "xC3"), Many("xC1", "xC2", "xC4"));
+            Assert.True(SlashingEvidence.InCanonicalOrder(evidence).ToString(Formatting.None).Length <= SlashingEvidence.MaxDataChars);
+            var tx = Sent(Signers[2], evidence);
+            Assert.True((await Verify(tx, Tip + 1)).Ok);                                       // a block takes it
+            var admitted = await Admission(tx);
+            Assert.True(admitted.Ok, admitted.Why);
+
+            // The watcher holds the pair: it is sent, not dropped.
+            var key = SlashingEvidence.OffenceKey(culprit.Address, SlashingEvidence.ElectionKind, Epoch1, 61);
+            DbContext.DB_Config.GetCollection<EvidenceWatcher.WatchedPair>(EvidenceWatcher.Collection).Insert(new EvidenceWatcher.WatchedPair
+            {
+                Key = key, Signer = culprit.Address, Kind = SlashingEvidence.ElectionKind, MessageHeight = stall + 1, DueFromHeight = stall + 1,
+                Evidence = SlashingEvidence.InCanonicalOrder(evidence).ToString(Formatting.None), FoundUtc = DateTime.UtcNow,
+            });
+            var sent = await EvidenceWatcher.TickAsync(DateTime.UtcNow);
+            Assert.NotNull(sent);
+            Assert.Equal(sent, Assert.Single(EvidenceWatcher.HeldPairs(), p => p.Key == key).LastTransactionHash);
+
+            // An entry longer than an address is still refused at admission; no block takes it either (it is outside the
+            // grammar of the text the signature covers).
+            var junk = TwoRecords(culprit, Many("xC1", "xC2", "xC3"), Many("xC1", "xC2", "xC4"));
+            junk["B"]!["Record"]!["Replaced"]![0] = new string('x', 65);
+            var junkTx = Sent(Signers[2], junk);
+            var refused = await Admission(junkTx);
+            Assert.Contains("only the fields", refused.Why);
+            Assert.True(refused.ForGood);
+            Assert.False((await Verify(junkTx, Tip + 1)).Ok);
+        }
+
+        /// <summary>
         /// Election evidence in the mempool carries records with no signatures and text fields within their bounds; a block may
         /// still carry either, as before.
         /// </summary>

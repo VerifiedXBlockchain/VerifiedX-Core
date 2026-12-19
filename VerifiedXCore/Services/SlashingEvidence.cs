@@ -1241,8 +1241,10 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// Why a record in election evidence carries more than the check reads, or null: no signatures (the evidence carries
         /// the one signature it names beside the record), each text field within <see cref="RecordStringBounds"/>, each caster
-        /// an object with fields within <see cref="CasterStringBounds"/>, and the replaced members at most
-        /// <see cref="MaxRecordCasters"/> addresses. Numbers are as the record has them.
+        /// an object with fields within <see cref="CasterStringBounds"/>, and the replaced members addresses. The replaced
+        /// members are in the text the signature covers, and a rung may replace as many as its election leaves candidates
+        /// for (VreeElection.ReplacedRefusal), so their count is bounded here only as a block bounds it, by
+        /// <see cref="MaxDataChars"/>: evidence a block takes is not refused for good here. Numbers are as the record has them.
         /// </summary>
         private static string? RecordFormRefusal(JObject record)
         {
@@ -1264,7 +1266,7 @@ namespace VerifiedXCore.Services
                 }
                 else if (p.Name.Equals(nameof(CasterMembershipRecord.Replaced), StringComparison.OrdinalIgnoreCase))
                 {
-                    if (p.Value.Type != JTokenType.Null && (p.Value is not JArray replaced || replaced.Count > MaxRecordCasters
+                    if (p.Value.Type != JTokenType.Null && (p.Value is not JArray replaced
                         || replaced.Any(r => r.Type != JTokenType.String || !Within(r, MaxReplacedAddressChars))))
                         return extra;
                 }
