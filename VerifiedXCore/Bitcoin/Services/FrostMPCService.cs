@@ -44,6 +44,8 @@ namespace VerifiedXCore.Bitcoin.Services
         /// its share later than that in every session is named and left out, where it used to slow each one down unnamed.
         /// </summary>
         internal static TimeSpan SigningRound2Grace = TimeSpan.FromSeconds(10);
+        /// <summary>The part of a signing Round 2's window a manifest exchange gets before the whole set is posted instead.</summary>
+        internal static TimeSpan ManifestShareOfRound2 = TimeSpan.FromSeconds(10);
         /// <summary>
         /// The deadline of the run this ceremony is part of (a transaction signed input after input), when its caller
         /// set one: the ceremony stops waiting when it passes.
@@ -2068,23 +2070,38 @@ namespace VerifiedXCore.Bitcoin.Services
                             return made;
                         }
                         var asManifest = manifestPayload != null && pullsRound2!.Contains(validator.ValidatorAddress);
-                        using var round2Req = asManifest ? Make(manifestPayload!, manifestSignature, true) : Make(noncePayload, round2BodySignature, false);
                         using var postDeadline = CancellationTokenSource.CreateLinkedTokenSource(round2.Token);
                         postDeadline.CancelAfter(SigningPeerDeadline);
-                        var response = await _httpClient.SendAsync(round2Req, postDeadline.Token);
-                        // Once, the manifest again carrying what this signer could not get from the others.
-                        if (asManifest && response.StatusCode == System.Net.HttpStatusCode.Conflict
-                            && NeededOf(await response.Content.ReadAsStringAsync(postDeadline.Token), nonces) is { Count: > 0 } needed)
+                        HttpResponseMessage? response = null;
+                        if (asManifest)
                         {
-                            var again = VerifiedXCore.Bitcoin.FROST.FrostRound2Delivery.Build(nonces, carriedByLeader.Concat(needed));
-                            using var againReq = Make(again, LocalLeaderSignature(leaderAddress, FrostDkgLeaderAuth.SigningRound2ManifestMessage(sessionId, again)), true);
-                            response = await _httpClient.SendAsync(againReq, postDeadline.Token);
-                            // Still short: the whole set, as before manifests, so no signer is named for what others did.
-                            if (response.StatusCode == System.Net.HttpStatusCode.Conflict && NeededOf(await response.Content.ReadAsStringAsync(postDeadline.Token), nonces).Count > 0)
+                            // The manifest gets part of the round's window. However it does not end in an answer (a refusal,
+                            // a second shortfall, an error, its time running out), the whole set goes with the time left, as
+                            // before manifests: no signer is named for how the manifest exchange went. A signer that made its
+                            // share from the manifest meanwhile answers the whole set with that same share (made once).
+                            try
                             {
-                                using var wholeReq = Make(noncePayload, round2BodySignature, false);
-                                response = await _httpClient.SendAsync(wholeReq, postDeadline.Token);
+                                using var manifestDeadline = CancellationTokenSource.CreateLinkedTokenSource(postDeadline.Token);
+                                manifestDeadline.CancelAfter(ManifestShareOfRound2);
+                                using var manifestReq = Make(manifestPayload!, manifestSignature, true);
+                                response = await _httpClient.SendAsync(manifestReq, manifestDeadline.Token);
+                                // Once, the manifest again carrying what this signer could not get from the others.
+                                if (response.StatusCode == System.Net.HttpStatusCode.Conflict
+                                    && NeededOf(await response.Content.ReadAsStringAsync(manifestDeadline.Token), nonces) is { Count: > 0 } needed)
+                                {
+                                    var again = VerifiedXCore.Bitcoin.FROST.FrostRound2Delivery.Build(nonces, carriedByLeader.Concat(needed));
+                                    using var againReq = Make(again, LocalLeaderSignature(leaderAddress, FrostDkgLeaderAuth.SigningRound2ManifestMessage(sessionId, again)), true);
+                                    response = await _httpClient.SendAsync(againReq, manifestDeadline.Token);
+                                }
                             }
+                            catch (OperationCanceledException) when (!postDeadline.IsCancellationRequested) { response = null; }
+                            catch (HttpRequestException) { response = null; }
+                            if (response is not { IsSuccessStatusCode: true }) response = null;
+                        }
+                        if (response == null)
+                        {
+                            using var wholeReq = Make(noncePayload, round2BodySignature, false);
+                            response = await _httpClient.SendAsync(wholeReq, postDeadline.Token);
                         }
                         
                         if (response.IsSuccessStatusCode)

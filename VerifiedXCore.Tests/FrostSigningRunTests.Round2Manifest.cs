@@ -10,6 +10,7 @@ using System.Threading.Tasks;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using VerifiedXCore.Bitcoin.FROST;
+using VerifiedXCore.Bitcoin.FROST.Models;
 using VerifiedXCore.Bitcoin.Services;
 using Xunit;
 
@@ -109,6 +110,63 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(2, handler.Needed.Count);
             }
             finally { FrostRound2Delivery.SigningManifestThresholdBytes = prior; }
+        }
+
+        /// <summary>Signers whose manifest exchange goes wrong (too slow, or refused); the whole set is answered with a share.</summary>
+        private sealed class ManifestTrouble : HttpMessageHandler
+        {
+            public readonly Dictionary<string, string> AddressOf = new() { ["10.0.0.1"] = "xA", ["10.0.0.2"] = "xB", ["10.0.0.3"] = "xC", ["10.0.0.4"] = "xD" };
+            public readonly ConcurrentQueue<(string Holder, bool Manifest)> Round2 = new();
+            private readonly Dictionary<string, string> _own;
+            private readonly bool _refuse;
+            public ManifestTrouble(bool refuse) { _refuse = refuse; _own = AddressOf.Values.ToDictionary(a => a, _ => FrostSigningMalformedCommitmentTests.Commitment()); }
+
+            protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+            {
+                var me = AddressOf[request.RequestUri!.Host];
+                var path = request.RequestUri.AbsolutePath;
+                var session = path.Split('/').Last();
+                object body = new { Success = true };
+                if (path.StartsWith("/frost/sign/round1/"))
+                    body = new Dictionary<string, object> { ["Success"] = true, ["SessionId"] = session, ["Nonces"] = new Dictionary<string, string> { [me] = _own[me] }, [FrostRound2Delivery.CapabilityField] = true };
+                else if (path.StartsWith("/frost/sign/round2/"))
+                {
+                    var manifest = request.Headers.TryGetValues(FrostRound2Delivery.FormHeader, out var form) && form.Single() == FrostRound2Delivery.ManifestForm;
+                    Round2.Enqueue((me, manifest));
+                    if (manifest && _refuse) return new HttpResponseMessage(HttpStatusCode.Forbidden) { Content = new StringContent("{\"Success\":false}") };
+                    if (manifest) await Task.Delay(TimeSpan.FromSeconds(5), ct);       // longer than the manifest's part of the window
+                    body = new { Success = true, ShareGenerated = true, SignatureShare = FrostTestShares.Of(me), SessionId = session };
+                }
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(JsonConvert.SerializeObject(body), Encoding.UTF8, "application/json") };
+            }
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AManifestExchangeThatGoesWrong_IsFollowedByTheWholeSet_AndNoSignerIsNamedForIt(bool refused)
+        {
+            var prior = (FrostRound2Delivery.SigningManifestThresholdBytes, FrostMPCService.ManifestShareOfRound2);
+            FrostRound2Delivery.SigningManifestThresholdBytes = 1;
+            FrostMPCService.ManifestShareOfRound2 = TimeSpan.FromMilliseconds(300);
+            try
+            {
+                var handler = new ManifestTrouble(refused);
+                FrostMPCService.SigningHttpForTests = new HttpClient(handler);
+                Globals.FrostFFIAvailable = true;
+                var outcome = await FrostMPCService.CoordinateSigningCeremony(new string('a', 64), KeyUid, Holders("xA", "xB", "xC", "xD"), 51);
+
+                var picked = handler.Round2.Select(r => r.Holder).Distinct().ToList();
+                Assert.Equal(2, picked.Count);
+                foreach (var holder in picked)
+                {
+                    var sent = handler.Round2.Where(r => r.Holder == holder).Select(r => r.Manifest).ToList();
+                    Assert.Equal(new[] { true, false }, sent);                         // the manifest, then the whole set
+                }
+                Assert.NotEqual(FrostCeremonyFailureCode.Round2SharesWithheld, outcome.FailureCode);
+                Assert.Empty(outcome.Withholders ?? new List<string>());
+            }
+            finally { (FrostRound2Delivery.SigningManifestThresholdBytes, FrostMPCService.ManifestShareOfRound2) = prior; }
         }
 
         [Fact]
