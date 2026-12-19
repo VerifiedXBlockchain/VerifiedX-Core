@@ -471,5 +471,158 @@ namespace VerifiedXCore.Tests
             Assert.Empty(record.ConsensusVotes);
             Assert.Equal(new[] { handler.Address }, record.PassedOverHandlers.Keys);
         }
+
+        // ── Burns this node's watch of Base finds ────────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// A burn this node's own watch of Base found started its round at once, outside the sweep's limits: one holder's
+        /// many burns each held a round at the same time, ahead of other holders' exits. Now the watch tracks the burn and
+        /// sends its alert, and the burn is due for the sweep, which takes at most its share of one burner's burns.
+        /// </summary>
+        [Fact]
+        public async Task ABurnTheWatchFinds_StartsNoRoundOfItsOwn_AndIsTakenByTheSweepWithinItsLimits()
+        {
+            BaseHoldsTheBurns();
+            const string burner = "0x00000000000000000000000000000000000000aa";
+            var burns = Enumerable.Range(0, MaxRoundsPerBurnerPerSweep + 2).Select(n => $"0x{_run}{new string('0', 24)}{0x0360 + n:x8}").ToList();
+            _burns.AddRange(burns);
+
+            foreach (var burn in burns)
+                await HandleDetectedBurn(burn, BurnExitType.VfxPoolUnlock, "", "", AmountSats / 100_000_000M, burner, vfxDestinationAddress: Destination);
+
+            var records = burns.Select(b => Records[b]).ToList();
+            Assert.All(records, r => Assert.Equal(BurnExitStatus.Pending, r.Status));
+            Assert.All(burns, b => Assert.False(Proposals.ContainsKey(b)));           // no round was held for any of them
+            var due = DueForARound(records, TimeUtil.GetTime());
+            Assert.Equal(burns.Count, due.Count);                                      // due at once, for the sweep
+            Assert.Equal(MaxRoundsPerBurnerPerSweep, SweepOrder(due).Count);           // which takes one burner's share
+
+            // The sweep's round for one of them runs as before.
+            await AwayFromAWindowEdge();
+            await Round(burns[0]);
+            Assert.True(Proposals.ContainsKey(burns[0]));
+            Assert.True(records[0].FoundOnBase);
+        }
+
+        /// <summary>
+        /// A committee caster alerted a real burn before its Base block was final. This node's round on the alert read "not
+        /// yet" and set the wait meant for an unreachable Base (five minutes); once its own watch found the final burn it
+        /// marked the record found but kept that wait, and started nothing, the burn being tracked already. Now finding the
+        /// burn on Base makes the pending record due at once. A record already found on Base keeps the wait its last round
+        /// set when the watch reads the burn again.
+        /// </summary>
+        [Fact]
+        public async Task ABurnAlertedBeforeItWasFinal_IsDueOnceTheWatchFindsIt()
+        {
+            var alerter = Join(new Caster());
+            var burn = $"0x{_run}{new string('0', 24)}{0x0651:x8}";
+            _burns.Add(burn);
+            var ts = TimeUtil.GetTime();
+            await HandleBurnAlert(new BurnAlert
+            {
+                BaseBurnTxHash = burn, ExitType = BurnExitType.VfxPoolUnlock, Amount = AmountSats / 100_000_000M, VfxDestinationAddress = Destination,
+                BurnerAddress = "0x00000000000000000000000000000000000000aa", SenderCasterAddress = alerter.Address, Timestamp = ts,
+                Signature = alerter.Sign(BridgeCasterConsensus.BuildAlertMessage(burn, "POOL_EXIT", AmountSats, Destination, alerter.Address, ts)),
+            });
+            var record = Records[burn];
+            Assert.True(record.IsUnverifiedAlert);
+
+            // The burn's block is not final on Base yet: the round waits.
+            BaseBridgeService.BurnEventsForTests = (_, _) => (false, null, BaseBridgeService.NotYetOnBase + ": its block is not final");
+            await Round(burn);
+            var now = TimeUtil.GetTime();
+            Assert.Equal(BurnExitStatus.Pending, record.Status);
+            Assert.True(record.NextAttemptAt > now);
+            Assert.Empty(DueForARound(new[] { record }, now));
+
+            // The watch reads the final burn while a round is reading it and gets "not yet": due at once as well.
+            var raced = Track(0x0653, r => { r.FoundOnBase = false; r.FieldsFromBase = false; r.AlertedBy = alerter.Address; });
+            BaseBridgeService.BurnEventsForTests = (hash, _) =>
+            {
+                if (hash == raced.BaseBurnTxHash)
+                    IsAlreadyProcessed(hash, BurnExitType.VfxPoolUnlock, AmountSats / 100_000_000M, raced.BurnerAddress, "", Destination);
+                return (false, null, BaseBridgeService.NotYetOnBase + ": its block is not final");
+            };
+            await Round(raced.BaseBurnTxHash);
+            Assert.Equal(BurnExitStatus.Pending, raced.Status);
+            Assert.True(raced.FoundOnBase);
+            Assert.Single(DueForARound(new[] { raced }, TimeUtil.GetTime()));
+
+            // Final now, the watch reads it: due at once.
+            Assert.True(IsAlreadyProcessed(burn, BurnExitType.VfxPoolUnlock, AmountSats / 100_000_000M, "0x00000000000000000000000000000000000000aa", "", Destination));
+            Assert.True(record.FoundOnBase);
+            Assert.Single(DueForARound(new[] { record }, now));
+
+            // Found on Base already, a record's wait after a short round stands when the watch reads the burn again.
+            var shortRound = Track(0x0652);
+            shortRound.NextAttemptAt = now + 120;
+            Assert.True(IsAlreadyProcessed(shortRound.BaseBurnTxHash, BurnExitType.VfxPoolUnlock, AmountSats / 100_000_000M, shortRound.BurnerAddress, "", Destination));
+            Assert.Equal(now + 120, shortRound.NextAttemptAt);
+        }
+
+        // ── Confirmations passed on ──────────────────────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// A caster's vote reached only the casters it sent it to: those could reach the threshold for a handler that, never
+        /// given the vote, could not, and after 50 blocks they passed it over. A caster now passes on a confirmation it
+        /// takes: to every other caster (not back to the one that made it) when it held none from that caster or one a round
+        /// older; the same one again, an older one, or one seconds newer naming the same handler is not passed on; one
+        /// seconds newer naming another committee caster goes to that handler alone, and one naming no committee caster
+        /// nowhere. One stamped further from now than the proposal skew is not passed on, nor is anything by a node that
+        /// casts no blocks.
+        /// </summary>
+        [Fact]
+        public async Task AConfirmationThisNodeTakes_IsPassedOnToTheOtherCasters()
+        {
+            var record = Track(0x0645);
+            var burn = record.BaseBurnTxHash;
+            var voter = Join(new Caster()); var handler = Join(new Caster()); var another = Join(new Caster());
+            var requests = new PeerRequests();
+            VerifiedXCore.Utilities.NodeHttp.PeerHandlerForTests = requests;
+            Globals.BlockCasters = new ConcurrentBag<Peers>(new[]
+            {
+                new Peers { ValidatorAddress = handler.Address, PeerIP = "10.85.5.2" },
+                new Peers { ValidatorAddress = voter.Address, PeerIP = "10.85.5.3" },
+                new Peers { ValidatorAddress = another.Address, PeerIP = "10.85.5.4" },
+                new Peers { ValidatorAddress = _me.Address, PeerIP = "10.85.5.1" },
+            });
+            async Task UntilSent(int count)
+            {
+                for (var i = 0; i < 50 && requests.Sent.Count < count; i++) await Task.Delay(100);
+                await Task.Delay(300);
+                Assert.Equal(count, requests.Sent.Count);
+            }
+            List<string> To() => requests.Sent.Select(r => new Uri(r.Url).Host).ToList();
+            var now = TimeUtil.GetTime();
+            var vote = Confirmation(voter, burn, handler.Address, now - 10);
+
+            HandleBurnExitConfirmation(vote);
+            await UntilSent(2);
+            Assert.Equal(new[] { "10.85.5.2", "10.85.5.4" }, To().OrderBy(h => h));
+            Assert.All(requests.Sent, r => Assert.EndsWith($":{Globals.ValAPIPort}/valapi/Validator/BurnExitConfirmation", r.Url));
+            Assert.All(requests.Sent, r => Assert.Contains(vote.HandlerSignature, r.Body));
+            Assert.Same(vote, Confirmations[burn][voter.Address]);
+
+            HandleBurnExitConfirmation(vote);                                                     // the same again
+            HandleBurnExitConfirmation(Confirmation(voter, burn, handler.Address, now - 15));     // an older one
+            HandleBurnExitConfirmation(Confirmation(voter, burn, handler.Address, now - 5));      // seconds newer, same handler
+            await UntilSent(2);
+            Assert.Equal(now - 5, Confirmations[burn][voter.Address].Timestamp);
+
+            HandleBurnExitConfirmation(Confirmation(voter, burn, another.Address, now - 4));      // another handler: to it alone
+            await UntilSent(3);
+            Assert.Equal("10.85.5.4", To()[^1]);
+            HandleBurnExitConfirmation(Confirmation(voter, burn, "xNotACommitteeCaster", now - 3)); // no committee caster
+            await UntilSent(3);
+
+            HandleBurnExitConfirmation(Confirmation(voter, burn, another.Address, now + 30));     // a round newer: to all
+            await UntilSent(5);
+            HandleBurnExitConfirmation(Confirmation(voter, burn, handler.Address, now + 30 + BridgeCasterConsensus.PROPOSAL_MAX_SKEW_SECONDS + 40)); // stamped far ahead
+            await UntilSent(5);
+
+            Globals.IsBlockCaster = false;
+            HandleBurnExitConfirmation(Confirmation(voter, burn, handler.Address, now + 300));
+            await UntilSent(5);
+        }
     }
 }

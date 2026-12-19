@@ -273,8 +273,9 @@ namespace VerifiedXCore.Bitcoin.Services
                     return (false, null, RefundInsideReorgWindowReason);
                 if (!string.Equals(refund.BaseBurner, (request.To ?? "").Trim(), StringComparison.OrdinalIgnoreCase))
                     return (false, null, "Refund recipient mismatch");
-                if (DestinationStartsWithAdminTag(request.To))
-                    return (false, null, DestinationIsAdminTagReason);
+                // No admin-tag check on the recipient: that guards a packed mint message, which an admin message could be
+                // read as. A refund is signed only in its typed form (RefundDigest, the versions IsExpected takes), which no
+                // admin message shares, and refused for a burner whose address began with a tag its refund was never paid.
                 if (refund.AmountSats != request.AmountSats)
                     return (false, null, "Amount mismatch");
                 if (string.IsNullOrEmpty(request.ContractAddress) || request.ChainId != Globals.BaseEvmChainId

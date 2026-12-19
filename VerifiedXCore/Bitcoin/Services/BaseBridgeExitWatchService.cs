@@ -504,7 +504,7 @@ namespace VerifiedXCore.Bitcoin.Services
         internal static long RetakeWaitSeconds(int retakes) =>
             Math.Min(RetakeMaxWaitSeconds, RetakeFirstWaitSeconds << Math.Clamp(retakes - 1, 0, 10));
 
-        /// <summary>The most burns handed back in one pass (each starts a round at once); the rest wait for the next pass.</summary>
+        /// <summary>The most burns handed back in one pass (each is due at once for the sweep's round); the rest wait for the next pass.</summary>
         internal const int MaxRetakesPerPass = BurnExitConsensusService.MaxRoundsPerSweep;
 
         private sealed class RetakeState
