@@ -220,6 +220,19 @@ namespace VerifiedXCore.Bitcoin.Services
         }
 
         /// <summary>
+        /// How many validators on <paramref name="contract"/> that <paramref name="removes"/> leaves out are taken off by
+        /// <paramref name="alsoRemoves"/> as well (a pending removal beside a change, or a change beside a removal): both can
+        /// run, in either order, so a floor counts the two together.
+        /// </summary>
+        public static int AlsoRemoved(IEnumerable<string> contract, IEnumerable<string> removes, IEnumerable<string>? alsoRemoves)
+        {
+            if (alsoRemoves == null) return 0;
+            var on = new HashSet<string>(contract.Select(a => (a ?? "").Trim().ToLowerInvariant()), StringComparer.Ordinal);
+            var counted = new HashSet<string>(removes.Select(a => (a ?? "").Trim().ToLowerInvariant()), StringComparer.Ordinal);
+            return alsoRemoves.Select(a => (a ?? "").Trim().ToLowerInvariant()).Where(a => on.Contains(a) && !counted.Contains(a)).Distinct().Count();
+        }
+
+        /// <summary>
         /// The validators left on <paramref name="contract"/> once a change that removes <paramref name="remove"/> and seats
         /// <paramref name="adds"/> has run beside a pending removal of <paramref name="pendingRemoval"/>, in either order.
         /// </summary>
