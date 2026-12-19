@@ -426,7 +426,7 @@ namespace VerifiedXCore.Tests
             Assert.Equal(text, await connection.InvokeAsync<string>("Return", text));
         }
 
-        /// <summary>A validator's hub connections also allow long polling: its requests are answered at the hub as before.</summary>
+        /// <summary>A hub connection kept at its host works over long polling too (the node's own connections now ask for WebSockets only, HubTransports).</summary>
         [Fact]
         public async Task AHubConnection_OverLongPolling_IsOpenedAndUsed()
         {

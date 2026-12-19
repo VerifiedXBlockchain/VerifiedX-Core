@@ -386,11 +386,46 @@ namespace VerifiedXCore.Services
         public static (bool Ok, string Reason) TryRegister(Transaction tx, State state)
         {
             // Debits that add up past the largest decimal are more than any balance holds: an overspend, refused like one.
-            try { return Register(tx, state); }
+            try { return Register(tx, state, facts: null); }
             catch (OverflowException) { return (false, $"{ReasonPrefix}: {tx?.FromAddress} debits more within block than a balance can hold."); }
         }
 
-        private static (bool Ok, string Reason) Register(Transaction tx, State state)
+        /// <summary>
+        /// <see cref="TryRegister(Transaction, State)"/> of a pending transaction passed without its Data, judged from what
+        /// <paramref name="facts"/> read from its data (<see cref="DataFacts.Of"/>), for the pool's check at admission.
+        /// </summary>
+        private static (bool Ok, string Reason) TryRegister(Transaction tx, State state, DataFacts facts)
+        {
+            try { return Register(tx, state, facts); }
+            catch (OverflowException) { return (false, $"{ReasonPrefix}: {tx?.FromAddress} debits more within block than a balance can hold."); }
+        }
+
+        /// <summary>
+        /// What judging a transaction reads from its Data, read once: its debits, whether it is a reserve's Recover() or
+        /// Register(), a pool unlock's shares, whether it is a vBTC transfer. Each is read as <see cref="Register"/> reads
+        /// it, at <c>height</c> (the tip + 1 when not given), so it holds for one tip of the chain.
+        /// </summary>
+        internal sealed record DataFacts(List<(DebitKey Key, decimal Amount)> Debits, bool IsSweep, bool IsReserveRegister,
+            List<(string ContractUid, string Holder, decimal Share)> PoolUnlockShares, bool IsVbtcTransfer)
+        {
+            internal static DataFacts Of(Transaction tx, long? height)
+            {
+                var judgedAt = height ?? ((Globals.LastBlock?.Height ?? 0) + 1);
+                var shares = judgedAt < Globals.VaultRemainderMinimumHeight || tx.TransactionType != TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK
+                    ? new List<(string, string, decimal)>()
+                    : Bitcoin.Attestation.BtcVaultLedger.PoolUnlockShares(tx, judgedAt);
+                return new DataFacts(GetDebits(tx, height), IsReserveRecover(tx), SameBlockDebitGuard.IsReserveRegister(tx), shares, SameBlockDebitGuard.IsVbtcTransfer(tx));
+            }
+        }
+
+        /// <summary>
+        /// The <see cref="DataFacts"/> of waiting transactions whose judging reads their Data, by hash (which covers the
+        /// Data), for the tip they were read at: the pool's check reads such a transaction's Data once for each tip, not once
+        /// for every later transaction of its sender. Node-local.
+        /// </summary>
+        internal static readonly Data.PerTipCache<DataFacts> WaitingFacts = new();
+
+        private static (bool Ok, string Reason) Register(Transaction tx, State state, DataFacts? facts)
         {
             if (tx == null || state == null)
                 return (true, "");
@@ -410,7 +445,7 @@ namespace VerifiedXCore.Services
             // fresh Pending row after the sweep and paid out again at unlock. Recover() must be the only transaction
             // from its reserve in the block.
             var sender = tx.FromAddress ?? "";
-            var isSweep = IsReserveRecover(tx);
+            var isSweep = facts?.IsSweep ?? IsReserveRecover(tx);
             if (state.Swept.Contains(sender))
                 return (false, $"{ReasonPrefix}: {sender} is swept by Recover() in this block; no other transaction from it may share the block.");
             if (isSweep && state.Senders.Contains(sender))
@@ -419,7 +454,7 @@ namespace VerifiedXCore.Services
             // A reserve registers its recovery account once: the check reads committed state, so two Register() of one
             // reserve in a block both passed and the last applied replaced the first's recovery account. From the
             // path-audit rules a block carries one Register() per reserve (the producer keeps the first).
-            var isRegister = IsReserveRegister(tx) && (state.BlockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1)) >= Globals.PathAuditRulesHeight;
+            var isRegister = (facts?.IsReserveRegister ?? IsReserveRegister(tx)) && (state.BlockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1)) >= Globals.PathAuditRulesHeight;
             if (isRegister && state.Registered.Contains(sender))
                 return (false, $"{ReasonPrefix}: {sender} registers its recovery account more than once in this block.");
 
@@ -439,7 +474,8 @@ namespace VerifiedXCore.Services
             // From VaultRemainderMinimumHeight a pool unlock's credit counts in what a holder has left after the block's
             // other transactions, whichever comes first: a holder ends the block with nothing or at least a watched vault's
             // smallest position, as each debit alone already leaves it.
-            var credits = PoolUnlockCredits(tx, state);
+            var credits = facts == null ? PoolUnlockCredits(tx, state)
+                : facts.PoolUnlockShares.Select(c => (Canonical(new DebitKey(LedgerKind.VbtcV2, c.ContractUid, c.Holder), state.CanonicalUids), c.Share)).ToList();
             foreach (var (key, share) in credits)
             {
                 state.Spent.TryGetValue(key, out var spent);
@@ -448,7 +484,7 @@ namespace VerifiedXCore.Services
                     return (false, $"{MinimumPositionPrefix}: a pool unlock of {share} on vault {key.ContractUid} leaves {key.Holder} {held} after the block's other transactions; a holder keeps nothing or at least {Bitcoin.Attestation.BtcVaultLedger.MinPositionBtc} vBTC.");
             }
 
-            var debits = GetDebits(tx, state.BlockHeight);
+            var debits = facts?.Debits ?? GetDebits(tx, state.BlockHeight);
             if (debits.Count == 0)
             {
                 AddCredits(state, credits);
@@ -478,7 +514,7 @@ namespace VerifiedXCore.Services
             var judgedAt = state.BlockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1);
             if (judgedAt >= Globals.VaultMinimumPositionHeight)
             {
-                var isTransfer = IsVbtcTransfer(tx);
+                var isTransfer = facts?.IsVbtcTransfer ?? IsVbtcTransfer(tx);
                 foreach (var (key, sum, _) in byKey)
                 {
                     if (key.Kind != LedgerKind.VbtcV2) continue;
@@ -638,12 +674,14 @@ namespace VerifiedXCore.Services
             var result = new List<Transaction>();
             foreach (var tx in approved)
             {
-                if (tx.FromAddress != null && blockedSenders.Contains(tx.FromAddress))
+                // Keyed by sender so the proposal has no nonce gap; a private transaction has no sender of its own (CutSender).
+                var sender = Privacy.PrivateTransactionTypes.CutSender(tx);
+                if (sender != null && blockedSenders.Contains(sender))
                     continue;
                 var (ok, reason) = TryRegister(tx, state);
                 if (!ok)
                 {
-                    if (tx.FromAddress != null) blockedSenders.Add(tx.FromAddress);
+                    if (sender != null) blockedSenders.Add(sender);
                     Utilities.LogUtility.Log($"[ProcessTxPool] Skipping {tx.Hash} for this block: {reason}", "TransactionData.ProcessTxPool()");
                     continue;
                 }
@@ -658,25 +696,88 @@ namespace VerifiedXCore.Services
         /// </summary>
         public static (bool Ok, string Reason) CheckAgainstPending(Transaction tx, IEnumerable<Transaction> pendingFromSameSender)
         {
-            try { return AgainstPending(tx, pendingFromSameSender); }
+            try { return AgainstPending(tx, pendingFromSameSender, whole: null); }
             catch (OverflowException) { return (false, $"{ReasonPrefix}: {tx?.FromAddress} debits more than a balance can hold."); }
         }
 
-        private static (bool Ok, string Reason) AgainstPending(Transaction tx, IEnumerable<Transaction> pendingFromSameSender)
+        /// <summary>
+        /// The same verdict as <see cref="CheckAgainstPending(Transaction, IEnumerable{Transaction})"/> over the sender's
+        /// pending transactions passed without their Data: <paramref name="whole"/> reads one whole (null when it is gone).
+        /// A pending transaction is read whole only when its Data is read: to learn its debits when they are read from it
+        /// (<see cref="DebitsReadData"/>), unless <paramref name="tx"/> debits VFX alone and the pending one's VFX debit is not
+        /// read from its data (only a sale's is); and when it shares a debit with <paramref name="tx"/> and the check that
+        /// judges it with <paramref name="tx"/> reads its data (<see cref="JudgingReadsData"/>). The rest are judged, or
+        /// passed over, without it, as they are when read whole. Node-local: the pool's check, so its cost does not grow
+        /// with what the sender's other waiting transactions carry.
+        /// </summary>
+        public static (bool Ok, string Reason) CheckAgainstPending(Transaction tx, IEnumerable<Transaction> pendingWithoutData, Func<Transaction, Transaction?> whole)
+        {
+            try { return AgainstPending(tx, pendingWithoutData, whole); }
+            catch (OverflowException) { return (false, $"{ReasonPrefix}: {tx?.FromAddress} debits more than a balance can hold."); }
+        }
+
+        /// <summary>
+        /// Whether <see cref="GetDebits"/> reads a transaction of <paramref name="type"/>'s Data: for any other type its debits
+        /// are read from its sender, amount, fee and type alone.
+        /// </summary>
+        internal static bool DebitsReadData(TransactionType type) =>
+            type is TransactionType.VBTC_V2_TRANSFER or TransactionType.VBTC_V2_WITHDRAWAL_REQUEST or TransactionType.VBTC_V2_PAYMENT_BOOKED
+                or TransactionType.VBTC_V2_BRIDGE_LOCK or TransactionType.VBTC_V2_SHIELD or TransactionType.NFT_SALE
+            || Privacy.PrivateTransactionTypes.IsZkAuthorizedPrivate(type)
+            || IsFunctionDispatchType(type);
+
+        /// <summary>
+        /// Whether judging a pending transaction of <paramref name="type"/> with another of its sender's (TryRegister, at
+        /// admission) reads its Data: its debits (<see cref="DebitsReadData"/>), a reserve's Recover() or Register(), a pool
+        /// unlock's credits. For any other type it reads the sender, hash, amount, fee and type alone.
+        /// </summary>
+        internal static bool JudgingReadsData(TransactionType type) =>
+            DebitsReadData(type) || type is TransactionType.RESERVE or TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK;
+
+        private static (bool Ok, string Reason) AgainstPending(Transaction tx, IEnumerable<Transaction> pendingFromSameSender, Func<Transaction, Transaction?>? whole)
         {
             var debits = GetDebits(tx); // admission: judged at the tip + 1
             if (debits.Count == 0)
                 return (true, "");
             var state = State.ForPolicy();
             var keys = new HashSet<DebitKey>(debits.Select(d => Canonical(d.Key, state.CanonicalUids)));
-            foreach (var p in pendingFromSameSender.OrderBy(p => p.Nonce))
+            var vfxOnly = keys.All(k => k.Kind == LedgerKind.Native);
+            foreach (var listed in pendingFromSameSender.OrderBy(p => p.Nonce))
             {
-                if (p.Hash == tx.Hash)
+                if (listed.Hash == tx.Hash)
                     continue;
-                if (!GetDebits(p, state.BlockHeight).Any(d => keys.Contains(Canonical(d.Key, state.CanonicalUids))))
+                bool Shares(List<(DebitKey Key, decimal Amount)> d) => d.Any(x => keys.Contains(Canonical(x.Key, state.CanonicalUids)));
+                if (whole == null)
+                {
+                    if (!Shares(GetDebits(listed, state.BlockHeight)))
+                        continue;
+                    // A pending transaction that itself no longer fits is left for the proposal to drop.
+                    TryRegister(listed, state);
+                    continue;
+                }
+                DataFacts facts;
+                if (!JudgingReadsData(listed.TransactionType))
+                    facts = DataFacts.Of(listed, state.BlockHeight); // read from what it was passed with
+                else
+                {
+                    // When this one debits VFX alone, the VFX debit is all the two could share, and a pending one's VFX debit is
+                    // read from its data only for a sale: one that shares nothing is passed over unread.
+                    if (vfxOnly && listed.TransactionType != TransactionType.NFT_SALE && !Shares(GetDebits(listed, state.BlockHeight)))
+                        continue;
+                    if (WaitingFacts.Get(listed.Hash, out var readAt) is { } known)
+                        facts = known;
+                    else
+                    {
+                        if (whole(listed) is not { } wholeRow)
+                            continue;
+                        facts = DataFacts.Of(wholeRow, state.BlockHeight);
+                        WaitingFacts.Put(listed.Hash, facts, readAt);
+                    }
+                }
+                if (!Shares(facts.Debits))
                     continue;
                 // A pending transaction that itself no longer fits is left for the proposal to drop.
-                TryRegister(p, state);
+                TryRegister(listed, state, facts);
             }
             return TryRegister(tx, state);
         }

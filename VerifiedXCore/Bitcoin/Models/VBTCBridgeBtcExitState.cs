@@ -74,12 +74,16 @@ namespace VerifiedXCore.Bitcoin.Models
             return h;
         }
 
+        /// <summary>Tests only: called with each burn the exit records are searched for.</summary>
+        internal static Action<string>? SearchedForTests;
+
         /// <summary>
         /// Exit record for a burn, matched on the NORMALIZED hash. An exact-string match let a
         /// case/0x variant of an already-used burn pass the duplicate check.
         /// </summary>
         public static VBTCBridgeBtcExitState? GetByBurnHash(string baseBurnTxHash)
         {
+            SearchedForTests?.Invoke(baseBurnTxHash);
             var n = NormalizeBurn(baseBurnTxHash);
             if (n.Length == 0 || DbContext.DB_VBTCWithdrawalRequests == null) return null; // no store at all holds nothing
             // A store that cannot be read throws: "no exit recorded" is an answer only from a store read in full.

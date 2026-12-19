@@ -34,8 +34,12 @@ namespace VerifiedXCore.Tests
             {
                 // Who may send a pool unlock, and (in one check before the exit branches) an exit to Bitcoin and an exit's
                 // completion or failure: the committee's members less those slashed by a block below the height, which the
-                // chain carries.
-                ["CountingCommitteeForHeight"] = 2,
+                // chain carries. The third: whether one of those four kinds naming more contracts than the count is from such
+                // a member (ContractsNamedRefusal), the same set the two checks above judge its sender by. Its refusal is the
+                // committee check's own (SubmitterNotInCommitteeReason / CommitteeUnavailableReason), so a node behind on its
+                // record reads it as a committee refusal, asks for a newer record and judges the block again
+                // (BlockValidatorService.NoteCommitteeRefusal).
+                ["CountingCommitteeForHeight"] = 3,
             },
             ["Services/BlockValidatorService.cs"] = new()
             {

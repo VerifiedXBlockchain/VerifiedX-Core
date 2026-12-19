@@ -398,6 +398,83 @@ namespace VerifiedXCore.Data
         }
 
         /// <summary>
+        /// A waiting transaction as the checks of one sender's waiting transactions read it: what identifies it, its kind and
+        /// its amounts, without its Data. Those checks count, sum or pick a sender's rows by kind, and a row's Data can be
+        /// tens of kilobytes (some kinds have no per-sender limit), so each check reads these fields only and reads a row
+        /// whole only when it reads that row's Data. Node-local.
+        /// </summary>
+        internal sealed record WaitingRow(LiteDB.ObjectId Id, string Hash, string FromAddress, TransactionType TransactionType,
+            decimal Amount, decimal Fee, long Nonce, string Signature, TransactionRating? TransactionRating)
+        {
+            /// <summary>This row as a transaction with no Data, for a rule that reads nothing else of it.</summary>
+            public Transaction WithoutData() => new()
+            {
+                Id = Id, Hash = Hash, FromAddress = FromAddress, TransactionType = TransactionType, Amount = Amount, Fee = Fee, Nonce = Nonce,
+                Signature = Signature, TransactionRating = TransactionRating,
+            };
+        }
+
+        /// <summary>
+        /// The rows of <paramref name="pool"/> that <paramref name="filter"/> selects, in the order a Find with the same filter
+        /// returns them, read without their Data: the store reads only the fields the filter and the row name.
+        /// </summary>
+        internal static List<WaitingRow> WaitingRows(LiteDB.ILiteCollection<Transaction> pool, System.Linq.Expressions.Expression<Func<Transaction, bool>> filter)
+        {
+            // Mapped by the pool's own mapper, as a Find maps a row (text kept as stored).
+            var mapper = DbContext.DB_Mempool?.Mapper ?? LiteDB.BsonMapper.Global;
+            return pool.Query().Where(filter)
+                .Select(WaitingRowFields)
+                .ToEnumerable()
+                .Select(doc => mapper.ToObject<Transaction>(doc))
+                .Select(x => new WaitingRow(x.Id, x.Hash, x.FromAddress, x.TransactionType, x.Amount, x.Fee, x.Nonce, x.Signature, x.TransactionRating))
+                .ToList();
+        }
+
+        private static readonly LiteDB.BsonExpression WaitingRowFields =
+            LiteDB.BsonExpression.Create("{ _id, Hash, FromAddress, TransactionType, Amount, Fee, Nonce, Signature, TransactionRating }");
+
+        /// <summary>The whole transactions of <paramref name="rows"/>, in their order; a row deleted since it was read is left out.</summary>
+        internal static List<Transaction> WholeRows(LiteDB.ILiteCollection<Transaction> pool, IEnumerable<WaitingRow> rows)
+        {
+            var whole = new List<Transaction>();
+            foreach (var row in rows)
+                if (pool.FindById(row.Id) is { } tx)
+                    whole.Add(tx);
+            return whole;
+        }
+
+        /// <summary>A waiting transaction's token-vote key (LedgerIntegrityRules.TokenVoteKey), null when it carries none.</summary>
+        internal sealed record TokenVoteKeyRead(string? Key);
+
+        /// <summary>The token-vote keys of waiting transactions, read once for each tip (TokenVoteKey reads at the tip + 1).</summary>
+        internal static readonly PerTipCache<TokenVoteKeyRead> WaitingTokenVoteKeyReads = new();
+
+        /// <summary>
+        /// The token-vote keys of <paramref name="tx"/>'s sender's other waiting transactions, read at
+        /// <paramref name="height"/> (admission: the tip + 1). Only the kinds a vote is sent as are read
+        /// (LedgerIntegrityRules.TokenVoteKey reads no other), each one's Data once for each tip.
+        /// </summary>
+        internal static HashSet<string> WaitingTokenVoteKeys(Transaction tx, long height)
+        {
+            var keys = new HashSet<string>(StringComparer.Ordinal);
+            var pool = GetPool();
+            if (pool == null) return keys;
+            foreach (var row in WaitingRows(pool, x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash)
+                         .Where(w => LedgerIntegrityRules.ContractFunctionTypes.Contains(w.TransactionType)))
+            {
+                var read = WaitingTokenVoteKeyReads.Get(row.Hash, out var readAt);
+                if (read == null)
+                {
+                    if (pool.FindById(row.Id) is not { } whole) continue;
+                    read = new TokenVoteKeyRead(LedgerIntegrityRules.TokenVoteKey(whole, height));
+                    WaitingTokenVoteKeyReads.Put(row.Hash, read, readAt);
+                }
+                if (read.Key != null) keys.Add(read.Key);
+            }
+            return keys;
+        }
+
+        /// <summary>
         /// Bridge locks from <paramref name="tx"/>'s sender waiting in the mempool ahead of it: every other one for a
         /// transaction not in the pool, and for one that is, those that arrived before it (by row id, which this node
         /// assigns on insert; an id the transaction carries in is not used).
@@ -407,7 +484,7 @@ namespace VerifiedXCore.Data
             if (string.IsNullOrEmpty(tx.FromAddress)) return 0;
             var pool = GetPool();
             if (pool == null) return 0;
-            var locks = pool.Find(x => x.FromAddress == tx.FromAddress)
+            var locks = WaitingRows(pool, x => x.FromAddress == tx.FromAddress)
                 .Where(x => x.TransactionType == TransactionType.VBTC_V2_BRIDGE_LOCK && x.FromAddress == tx.FromAddress)
                 .ToList();
             var own = locks.FirstOrDefault(x => x.Hash == tx.Hash && x.Signature == tx.Signature);
@@ -759,6 +836,8 @@ namespace VerifiedXCore.Data
             // txs that redeem the same burn or draw on the same lock, so an honest producer must not
             // select such a pair in the first place.
             var poolBridgeState = new VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.State();
+            // The height of the block this pass proposes, which the guard's height-gated rules are judged at.
+            var proposedHeight = (Globals.LastBlock?.Height ?? -1) + 1;
             // Bridge transactions this pass left out only because BridgeIntraBlockGuard refused them (what the block's earlier
             // selected transactions claimed): tried again when a replaced transaction gives its claims back.
             var leftOutForClaims = new List<Transaction>();
@@ -772,7 +851,7 @@ namespace VerifiedXCore.Data
                         continue;
                     if (approvedMemPoolList.Any(a => a.FromAddress == leftOut.FromAddress && a.Nonce == leftOut.Nonce))
                         continue;
-                    if (VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(leftOut, poolBridgeState).Ok)
+                    if (VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(leftOut, poolBridgeState, proposedHeight).Ok)
                     {
                         approvedMemPoolList.Add(leftOut);
                         leftOutForClaims.Remove(leftOut);
@@ -1132,6 +1211,13 @@ namespace VerifiedXCore.Data
                                 reject = true;
                                 LogUtility.Log($"[ProcessTxPool] Evicting {tx.Hash}: {unreadableAllocations}", "TransactionData.ProcessTxPool()");
                             }
+                            // Nor is a bridge transaction that names a lock it does not draw on proposed by this node: its claims would keep
+                            // out the exits that draw on that lock.
+                            if (!reject && VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.NamesLockItDoesNotDrawRefusal(tx) is { } namesLockNotDrawn)
+                            {
+                                reject = true;
+                                LogUtility.Log($"[ProcessTxPool] Evicting {tx.Hash}: {namesLockNotDrawn}", "TransactionData.ProcessTxPool()");
+                            }
 
                             // ===== EXIT_TO_BTC STALE/DUPLICATE EVICTION =====
                             // For EXIT_TO_BTC transactions, check if:
@@ -1326,7 +1412,7 @@ namespace VerifiedXCore.Data
 
                                                     var (bridgeBatchOk, bridgeBatchReason) = approvedMemPoolList.Any(a => a.FromAddress == tx.FromAddress && a.Nonce == tx.Nonce)
                                                         ? (false, $"nonce {tx.Nonce} of {tx.FromAddress} is already taken in this block")
-                                                        : VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(tx, poolBridgeState);
+                                                        : VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(tx, poolBridgeState, proposedHeight);
 
                                                     if (bridgeBatchOk)
 
@@ -1350,7 +1436,7 @@ namespace VerifiedXCore.Data
                                             else if (tx.Nonce == expectedNonce)
                                             {
                                                 // Nonce is sequential - accept it
-                                                var (bridgeBatchOk, bridgeBatchReason) = VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(tx, poolBridgeState);
+                                                var (bridgeBatchOk, bridgeBatchReason) = VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(tx, poolBridgeState, proposedHeight);
                                                 if (bridgeBatchOk)
                                                     approvedMemPoolList.Add(tx);
                                                 else
@@ -1368,7 +1454,7 @@ namespace VerifiedXCore.Data
                                         }
                                         else
                                         {
-                                            var (bridgeBatchOk, bridgeBatchReason) = VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(tx, poolBridgeState);
+                                            var (bridgeBatchOk, bridgeBatchReason) = VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(tx, poolBridgeState, proposedHeight);
                                             if (bridgeBatchOk)
                                                 approvedMemPoolList.Add(tx);
                                             else
@@ -1592,9 +1678,9 @@ namespace VerifiedXCore.Data
             for (var i = 0; i < kept.Count;)
             {
                 var tx = kept[i];
-                if (tx.FromAddress != null && (blockedSenders.Contains(tx.FromAddress) || ConflictsWithContractSibling(tx, kept)))
+                if (PrivateTransactionTypes.CutSender(tx) is { } sender && (blockedSenders.Contains(sender) || ConflictsWithContractSibling(tx, kept)))
                 {
-                    blockedSenders.Add(tx.FromAddress);
+                    blockedSenders.Add(sender);
                     kept.RemoveAt(i);
                     continue;
                 }
@@ -1611,7 +1697,9 @@ namespace VerifiedXCore.Data
             var result = new List<Transaction>();
             foreach (var tx in approved)
             {
-                if (tx.FromAddress != null && blockedSenders.Contains(tx.FromAddress))
+                // Keyed by sender so the proposal has no nonce gap; a private transaction has no sender of its own (CutSender).
+                var sender = PrivateTransactionTypes.CutSender(tx);
+                if (sender != null && blockedSenders.Contains(sender))
                     continue;
                 // The same registration block validation makes (one creation per UID, and from
                 // Globals.PathAuditRulesHeight one per vault deposit address), so a proposal never carries what its own
@@ -1624,7 +1712,7 @@ namespace VerifiedXCore.Data
                                 ?? LedgerIntegrityRules.RegisterNftStepInBlock(tx, nftSteps, nextHeight);
                 if (duplicate != null)
                 {
-                    if (tx.FromAddress != null) blockedSenders.Add(tx.FromAddress);
+                    if (sender != null) blockedSenders.Add(sender);
                     LogUtility.Log($"[ProcessTxPool] Skipping tx {tx.Hash} for this block: {duplicate}", "TransactionData.ProcessTxPool()");
                     continue;
                 }
@@ -1643,13 +1731,17 @@ namespace VerifiedXCore.Data
         {
             try
             {
-                var waiting = GetPool().Find(x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash).ToList();
+                var pool = GetPool();
+                var waiting = WaitingRows(pool, x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash);
                 if (waiting.Count == 0) return null;
-                var (ok, reason) = SameBlockDebitGuard.CheckAgainstPending(tx, waiting);
+                var (ok, reason) = SameBlockDebitGuard.CheckAgainstPending(tx, waiting.Select(w => w.WithoutData()), WholeRowOf(pool));
                 return ok ? null : reason;
             }
             catch { return null; }
         }
+
+        /// <summary>Reads a row passed to the debit guard without its Data whole, by its id (null when it is gone).</summary>
+        private static Func<Transaction, Transaction?> WholeRowOf(LiteDB.ILiteCollection<Transaction> pool) => row => pool.FindById(row.Id);
 
         public static async Task<bool> DoubleSpendReplayCheck(Transaction tx, bool skipDebitGuard = false)
         {
@@ -1671,7 +1763,9 @@ namespace VerifiedXCore.Data
             }
 
             var mempool = GetPool();
-            var txs = mempool.Find(x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash).ToList();
+            // The sender's waiting rows without their Data: counted and summed here, and read whole below only where a check
+            // reads a row's Data.
+            var txs = WaitingRows(mempool, x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash);
 
             if(txs.Count() > 0)
             {
@@ -1711,7 +1805,7 @@ namespace VerifiedXCore.Data
                     if (txOutflows.Any())
                     {
                         // From the sender's rows already read above, not a second read of the pool.
-                        var otherVbtcTxs = txs.Where(x => x.TransactionType == TransactionType.VBTC_V2_TRANSFER).ToList();
+                        var otherVbtcTxs = WholeRows(mempool, txs.Where(x => x.TransactionType == TransactionType.VBTC_V2_TRANSFER));
 
                         // Each waiting transfer read once, not once per vault this one draws on.
                         var waitingOutflows = Bitcoin.Services.VBTCService.TransferOutflowsByVault(otherVbtcTxs);
@@ -1747,7 +1841,7 @@ namespace VerifiedXCore.Data
 
             // NEW-07: every debit-writing type (vBTC V2/V1 and fungible tokens, both data shapes), jointly with the
             // sender's pending transactions. The vBTC V2 check above only counted typed transfers against each other.
-            if (!skipDebitGuard && !SameBlockDebitGuard.CheckAgainstPending(tx, txs).Ok)
+            if (!skipDebitGuard && !SameBlockDebitGuard.CheckAgainstPending(tx, txs.Select(w => w.WithoutData()), WholeRowOf(mempool)).Ok)
                 return true;
 
             //double NFT transfer or burn check
@@ -1824,7 +1918,8 @@ namespace VerifiedXCore.Data
                         {
                             case "Transfer()":
                                 //do something
-                                var otherTransferTxs = mempool.Find(x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash).ToList();
+                                var otherTransferTxs = WholeRows(mempool, WaitingRows(mempool, x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash)
+                                    .Where(x => x.TransactionType == TransactionType.NFT_TX || x.TransactionType == TransactionType.NFT_BURN));
                                 if(otherTransferTxs.Count() > 0)
                                 {
                                     foreach(var ottx in otherTransferTxs)
@@ -1860,7 +1955,8 @@ namespace VerifiedXCore.Data
 
                                 break;
                             case "Burn()":
-                                var otherBurnTxs = mempool.Find(x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash).ToList();
+                                var otherBurnTxs = WholeRows(mempool, WaitingRows(mempool, x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash)
+                                    .Where(x => x.TransactionType == TransactionType.NFT_TX || x.TransactionType == TransactionType.NFT_BURN));
                                 if (otherBurnTxs.Count() > 0)
                                 {
                                     foreach (var obtx in otherBurnTxs)
@@ -1896,8 +1992,8 @@ namespace VerifiedXCore.Data
                                 break;
                             case string i when i == "TokenTransfer()" || i == "TokenBurn()":
                                 {
-                                    var otherTxs = mempool.Find(x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash).ToList();
-                                    if(otherTxs.Count() > 0)
+                                    var waitingRows = WaitingRows(mempool, x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash);
+                                    if(waitingRows.Count() > 0)
                                     {
                                         decimal xferBurnAmount = 0.0M;
                                         var originaljobj = JObject.Parse(tx.Data);
@@ -1914,6 +2010,8 @@ namespace VerifiedXCore.Data
 
                                         xferBurnAmount += amount.Value;
 
+                                        // Only the NFT_TX rows are read: the others were only counted.
+                                        var otherTxs = WholeRows(mempool, waitingRows.Where(x => x.TransactionType == TransactionType.NFT_TX));
                                         foreach (var otx in otherTxs)
                                         {
                                             if (otx.TransactionType == TransactionType.NFT_TX)

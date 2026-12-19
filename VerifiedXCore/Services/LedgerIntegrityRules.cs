@@ -92,11 +92,14 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// The ContractUID a transaction creates (Mint(), TokenDeploy(), vBTC V2 contract create), or null. The
         /// "already deployed" checks read committed state only, so two creations of one UID in the same block both
-        /// passed and the second credited its own supply under the first's contract.
+        /// passed and the second credited its own supply under the first's contract. From Globals.TypeDefinedFieldsHeight
+        /// only a transaction of a type whose Data state application runs as a contract call (<see cref="ContractFunctionTypes"/>)
+        /// creates anything: the same fields in another type's Data create nothing and are not read as a creation.
         /// </summary>
-        public static string? CreatedContractUid(Transaction tx)
+        public static string? CreatedContractUid(Transaction tx, long height)
         {
             if (tx?.Data == null) return null;
+            if (height >= Globals.TypeDefinedFieldsHeight && !ContractFunctionTypes.Contains(tx.TransactionType)) return null;
             try
             {
                 var (_, _, uid, function, _) = TransactionUtility.GetSCTXFunctionAndUID(tx);
@@ -791,7 +794,7 @@ namespace VerifiedXCore.Services
         public static string? CreatedUidWasNeverBurned(Transaction tx, long height)
         {
             if (height < Globals.PathAuditRulesHeight) return null;
-            var uid = CreatedContractUid(tx);
+            var uid = CreatedContractUid(tx, height);
             return uid != null && RetiredContractUid.IsRetired(uid)
                 ? $"Contract UID {uid} was burned; a burned contract's UID is never created again."
                 : null;
@@ -805,7 +808,7 @@ namespace VerifiedXCore.Services
         public static string? CreatedUidIsNotAnothersVault(Transaction tx, long height)
         {
             if (height < Globals.VaultUidBoundHeight) return null;
-            var uid = CreatedContractUid(tx);
+            var uid = CreatedContractUid(tx, height);
             return uid != null && VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.IsBoundUidForm(uid)
                    && !VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.UidBoundTo(uid, tx.FromAddress)
                 ? "This UID is a vBTC V2 vault UID made for another address; only that address creates a contract under it."
@@ -817,9 +820,9 @@ namespace VerifiedXCore.Services
         /// coins and its withdrawals are kept under that UID and are never deleted. Any creation, at any height (only
         /// these rules write a watched script). Null when the rule passes.
         /// </summary>
-        public static string? CreatedUidWasNeverWatched(Transaction tx)
+        public static string? CreatedUidWasNeverWatched(Transaction tx, long height)
         {
-            var uid = CreatedContractUid(tx);
+            var uid = CreatedContractUid(tx, height);
             if (uid == null) return null;
             if (VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.ScriptRowForVault(uid) != null) return VaultCreatedBefore;
             // Nor under the UID the chain fixed for a due key's successor (plan 8.8): an S3C vault made in seconds by a
@@ -1158,7 +1161,7 @@ namespace VerifiedXCore.Services
         public static string? VbtcV2DkgAttestation(Transaction tx, long height)
         {
             if (height < Globals.VbtcV2DkgAttestationHeight) return null;
-            var uid = CreatedContractUid(tx);
+            var uid = CreatedContractUid(tx, height);
             if (uid == null) return null;
             var payload = SmartContractDeployBinding.ReadPayload(tx.Data, height);
             // Whether this creation makes a vault is asked of the body's code. Code that is not timeless can answer no
@@ -1351,11 +1354,11 @@ namespace VerifiedXCore.Services
             && ContractCodeIsTimeless(body);
 
         /// <summary>The deposit script a vault creation would register, as hex; null when the transaction creates no vault.</summary>
-        public static string? CreatedVaultDepositScript(Transaction tx)
+        public static string? CreatedVaultDepositScript(Transaction tx, long height)
         {
             try
             {
-                if (CreatedContractUid(tx) == null) return null;
+                if (CreatedContractUid(tx, height) == null) return null;
                 var payload = SmartContractDeployBinding.ReadPayload(tx.Data);
                 if (string.IsNullOrEmpty(payload.Data)) return null;
                 if (!ContractCodeIsTimeless(payload.Data)) return null;
@@ -2282,10 +2285,11 @@ namespace VerifiedXCore.Services
         public static string? ContractUids(Transaction tx, long? height = null)
         {
             if (tx == null || string.IsNullOrEmpty(tx.Data)) return null;
-            var created = CreatedContractUid(tx);
+            var at = height ?? ((Globals.LastBlock?.Height ?? 0) + 1);
+            var created = CreatedContractUid(tx, at);
             if (created != null && !CreationUidFormat.IsMatch(created))
                 return $"Contract UID '{created}' must be lowercase hex, ':' and digits.";
-            var asciiFromHere = (height ?? ((Globals.LastBlock?.Height ?? 0) + 1)) >= Globals.PathAuditRulesHeight;
+            var asciiFromHere = at >= Globals.PathAuditRulesHeight;
             // The format's "$" also matches before a final line break: "abc:1\n" was created, and from the rule below
             // every transaction naming it was refused, freezing what it held (fifth review, round 27).
             if (created != null && asciiFromHere && created.EndsWith('\n'))
@@ -2335,18 +2339,30 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>Every contract UID named in the transaction data (any depth), plus the debit keys (privacy payloads).</summary>
-        public static HashSet<string> ReferencedContractUids(Transaction tx)
+        public static HashSet<string> ReferencedContractUids(Transaction tx) => ReferencedContractUids(tx, anyValue: false);
+
+        /// <summary>
+        /// <see cref="ReferencedContractUids(Transaction)"/>, and with <paramref name="anyValue"/> also each contract field whose
+        /// value is not a string (a number, an object), counted by its JSON text: a typed reader turns such a value into a
+        /// UID and looks it up, though the lookups by name above pass over it.
+        /// </summary>
+        public static HashSet<string> ReferencedContractUids(Transaction tx, bool anyValue)
         {
             var uids = new HashSet<string>(StringComparer.Ordinal);
             try
             {
                 var root = Newtonsoft.Json.Linq.JToken.Parse(tx.Data);
                 foreach (var prop in (root as Newtonsoft.Json.Linq.JContainer)?.Descendants().OfType<Newtonsoft.Json.Linq.JProperty>() ?? Enumerable.Empty<Newtonsoft.Json.Linq.JProperty>())
-                    if (UidFieldNames.Contains(prop.Name) && prop.Value.Type == Newtonsoft.Json.Linq.JTokenType.String)
+                {
+                    if (!UidFieldNames.Contains(prop.Name)) continue;
+                    if (prop.Value.Type == Newtonsoft.Json.Linq.JTokenType.String)
                     {
                         var v = (string?)prop.Value;
                         if (!string.IsNullOrEmpty(v)) uids.Add(v);
                     }
+                    else if (anyValue && prop.Value.Type != Newtonsoft.Json.Linq.JTokenType.Null)
+                        uids.Add("\u0000" + prop.Value.ToString(Newtonsoft.Json.Formatting.None)); // apart from any string UID
+                }
             }
             catch { }
             foreach (var (key, _) in SameBlockDebitGuard.GetDebits(tx))
@@ -2358,14 +2374,14 @@ namespace VerifiedXCore.Services
         /// <summary>NEW-06: registers a block transaction's contract creation; the reason when its UID was already created in this block.</summary>
         public const string SameDepositAddressInBlock = "Another vault created in this block has the same deposit address.";
 
-        public static string? RegisterCreationInBlock(Transaction tx, HashSet<string> createdInBlock, long height = 0)
+        public static string? RegisterCreationInBlock(Transaction tx, HashSet<string> createdInBlock, long height)
         {
-            var uid = CreatedContractUid(tx);
+            var uid = CreatedContractUid(tx, height);
             if (uid != null && !createdInBlock.Add(uid)) return $"Duplicate creation of contract {uid} within block.";
             // One deposit address, one vault: the creation rule looks at the vaults already in state, so two
             // creations naming one address could share a block; the second would then be a vault the chain does not
             // watch, reading the first one's Bitcoin.
-            if (uid != null && height >= Globals.PathAuditRulesHeight && CreatedVaultDepositScript(tx) is { } script && !createdInBlock.Add("script:" + script))
+            if (uid != null && height >= Globals.PathAuditRulesHeight && CreatedVaultDepositScript(tx, height) is { } script && !createdInBlock.Add("script:" + script))
                 return SameDepositAddressInBlock;
             return null;
         }
@@ -2380,7 +2396,7 @@ namespace VerifiedXCore.Services
         /// The transaction types StateData runs a contract's functions for (UpdateTreis' dispatch). Only these move a
         /// contract by Transfer() or Burn(); the same text in another transaction's Data (a plain payment) does nothing.
         /// </summary>
-        private static readonly HashSet<TransactionType> ContractFunctionTypes = new()
+        internal static readonly HashSet<TransactionType> ContractFunctionTypes = new()
         {
             TransactionType.NFT_TX, TransactionType.NFT_MINT, TransactionType.NFT_BURN,
             TransactionType.FTKN_MINT, TransactionType.FTKN_TX, TransactionType.FTKN_BURN,
@@ -2463,8 +2479,7 @@ namespace VerifiedXCore.Services
             var kept = new List<Transaction>();
             foreach (var tx in afterCoinbase)
             {
-                // The Bitcoin attestation's transactions share one sender name and carry no nonce.
-                var sender = VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType) ? null : tx.FromAddress ?? "";
+                var sender = ProposalCutSender(tx);
                 var take = (sender == null || !cutSenders.Contains(sender))
                     && (MempoolSizeUtility.InPriorityLane(tx) ? laneLeft-- > 0 : othersLeft-- > 0);
                 if (take) kept.Add(tx);
@@ -2472,6 +2487,17 @@ namespace VerifiedXCore.Services
             }
             return kept;
         }
+
+        /// <summary>
+        /// The sender whose later transactions a proposal's cut leaves out with the one it cuts (so no nonce gap is left), or
+        /// null when there is none to hold back: the Bitcoin attestation's transactions share one sender name and carry no
+        /// nonce, and so do the ZK-authorized private ones (Privacy.PrivateTransactionTypes.CutSender). Node-local.
+        /// </summary>
+        private static string? ProposalCutSender(Transaction tx) =>
+            VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType)
+            || VerifiedXCore.Privacy.PrivateTransactionTypes.CutSender(tx) == null && VerifiedXCore.Privacy.PrivateTransactionTypes.IsZkAuthorizedPrivate(tx.TransactionType)
+                ? null
+                : tx.FromAddress ?? "";
 
         public const string CarriedReadOverBudget = "The contract code the block's transactions carry costs more to read than a block may";
 
@@ -2502,10 +2528,12 @@ namespace VerifiedXCore.Services
             using var clock = ContractClock.ForBlock(blockTimestamp ?? VerifiedXCore.Utilities.TimeUtil.GetTime(), height);
             foreach (var tx in chosen)
             {
-                var sender = VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType) ? null : tx.FromAddress ?? "";
+                var sender = ProposalCutSender(tx);
                 if (sender != null && cutSenders.Contains(sender)) continue;
                 long units = 0;
-                if (tx.Data != null) // read as validation reads it: a key spelled with escapes carries a body too
+                // Read as validation reads it: a key spelled with escapes carries a body too. A private transaction's Data is
+                // its payload, which block validation never reads as a contract body: it costs nothing here either.
+                if (tx.Data != null && !VerifiedXCore.Privacy.PrivateTransactionTypes.IsPrivateTransaction(tx.TransactionType))
                 {
                     using var work = VerifiedXCore.Trillium.ContractReadWork.Begin();
                     ContractBodyAllowed(tx, height, inBlock: true);

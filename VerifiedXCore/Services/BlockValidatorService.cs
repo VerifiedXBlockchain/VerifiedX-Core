@@ -140,6 +140,13 @@ namespace VerifiedXCore.Services
                 return false;
             if (reason.StartsWith("Bridge lock ", StringComparison.Ordinal))
                 return false;
+            // Named on its own, not only through the prefix above that its wording happens to share.
+            if (reason.StartsWith(Bitcoin.Services.BridgeIntraBlockGuard.LockIdClaimedPrefix, StringComparison.Ordinal))
+                return false;
+            // A bridge transaction naming a lock it does not draw on: read from the transaction alone, refused the same on every node.
+            if (reason.StartsWith(Bitcoin.Services.BridgeIntraBlockGuard.RefundNamesLocksPrefix, StringComparison.Ordinal)
+                || reason.StartsWith(Bitcoin.Services.BridgeIntraBlockGuard.NamesLockItDoesNotDrawPrefix, StringComparison.Ordinal))
+                return false;
             // NEW-06 / NEW-07: producer-selection faults within one block, not local state corruption.
             if (reason.StartsWith("Duplicate creation", StringComparison.Ordinal))
                 return false;
@@ -168,6 +175,9 @@ namespace VerifiedXCore.Services
             // count) was judged by the transaction and this node's membership record alone. The record is in no snapshot,
             // so a restore refuses the block the same way; what changes the verdict is a newer record, which is asked for.
             if (Bitcoin.Services.BridgeCasterConsensus.IsCommitteeRefusalApartFromState(reason))
+                return false;
+            // Too many contracts named: read from the transaction alone, refused the same on every node.
+            if (reason.StartsWith(TransactionValidatorService.ContractsNamedPrefix, StringComparison.Ordinal))
                 return false;
             return true;
         }
@@ -654,6 +664,11 @@ namespace VerifiedXCore.Services
             {
                 ErrorLogUtility.LogError($"[ValidateBlock] Applying block {block.Height} to the state threw: {ex.Message}", "BlockValidatorService.ApplyStateAsync()");
                 return false;
+            }
+            finally
+            {
+                // What the pool's checks kept from waiting transactions was read against the state before this block's.
+                Data.CacheTip.StateApplied();
             }
         }
 

@@ -53,6 +53,13 @@ namespace VerifiedXCore.Services
         /// none has. The row itself, its amount and its digest entry stay as recorded: the correction is an entry of its own.
         /// </summary>
         public long? CorrectedAtHeight { get; set; }
+        /// <summary>
+        /// The block at which the correction or held burn this row's offence was pinned for could not have its writes worked
+        /// out from the rows (SlashingEvidence.PlanFaultIsNoOp, from CsReportV3RulesHeight): it is a no-op on every node, and
+        /// this mark, written alike by every node, says so to every later look (the node's checks, a restore, a rebuild,
+        /// which redoes it). Null otherwise, and so on every row written before the height.
+        /// </summary>
+        public long? PlanRefusedAtHeight { get; set; }
         /// <summary>As <see cref="DebitPending"/>, for a correction's credit: set while the correction is written and its credit not known to have landed.</summary>
         public bool CreditPending { get; set; }
         /// <summary>The signer's balance as the correction read it, before its credit.</summary>

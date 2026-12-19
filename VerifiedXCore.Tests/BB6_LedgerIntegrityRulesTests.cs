@@ -76,9 +76,9 @@ namespace VerifiedXCore.Tests
                 TransactionType = t,
                 Data = JsonConvert.SerializeObject(new[] { new { Function = fn, ContractUID = "uid-1", Data = "x" } }),
             };
-            Assert.Equal("uid-1", LedgerIntegrityRules.CreatedContractUid(Tx(TransactionType.FTKN_MINT, "TokenDeploy()")));
-            Assert.Equal("uid-1", LedgerIntegrityRules.CreatedContractUid(Tx(TransactionType.NFT_MINT, "Mint()")));
-            Assert.Null(LedgerIntegrityRules.CreatedContractUid(Tx(TransactionType.NFT_TX, "Transfer()")));
+            Assert.Equal("uid-1", LedgerIntegrityRules.CreatedContractUid(Tx(TransactionType.FTKN_MINT, "TokenDeploy()"), 0));
+            Assert.Equal("uid-1", LedgerIntegrityRules.CreatedContractUid(Tx(TransactionType.NFT_MINT, "Mint()"), 0));
+            Assert.Null(LedgerIntegrityRules.CreatedContractUid(Tx(TransactionType.NFT_TX, "Transfer()"), 0));
         }
     }
 }
