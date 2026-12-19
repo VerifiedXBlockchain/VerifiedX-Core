@@ -67,12 +67,63 @@ namespace VerifiedXCore.Tests
                 FrostSessionStorage.DKGSessions.Values.Count(s => s.LeaderAddress == "xSeat" && FrostSessionStorage.DkgIsUnderWay(s, now)));
         }
 
-        /// <summary>The start route settles a kept start's places this way before it answers (a production caller).</summary>
+        /// <summary>
+        /// A leader's signed start that replaces an unsigned copy holding its session id is counted with the leader's signed
+        /// places too: a leader at its cap of signed places does not gain one by first holding unsigned sessions and then
+        /// sending signed starts for them. The copy keeps the place it had.
+        /// </summary>
+        [Fact]
+        public void ASignedStartReplacingAnUnsignedCopy_IsCountedWithItsLeadersSignedPlaces()
+        {
+            FrostSessionStorage.DKGSessions.Clear();
+            var now = TimeUtil.GetTime();
+            for (var i = 0; i < FrostSessionStorage.MAX_DKG_SESSIONS_PER_LEADER; i++) Place("xFull", $"10.{i}.0.0/24"); // signed, at its cap
+            var copy = Place("xFull", "10.50.0.0/24");
+            copy.LeaderSigned = false;
+            copy.StartBodyHash = "copy";
+            var signed = new DKGSession
+            {
+                SessionId = copy.SessionId, LeaderAddress = "xFull", SourceIp = "10.51.0.0/24", ParticipantAddresses = copy.ParticipantAddresses,
+                StartTimestamp = now, LastProgressTimestamp = now, LeaderSigned = true, StartBodyHash = "signed", Round1SecretPackage = "secret",
+            };
+
+            // As the start route settles a replacement: its leader's places first, then the room.
+            Assert.False(FrostSessionStorage.ReplaceWithSignedStart(signed, "signed", kept => FrostSessionStorage.SettleLeaderPlaces(kept, now)));
+            Assert.Same(copy, FrostSessionStorage.DKGSessions[copy.SessionId]);                 // the copy keeps its place
+            Assert.False(copy.IsAborted);
+            Assert.Equal(FrostSessionStorage.MAX_DKG_SESSIONS_PER_LEADER,
+                FrostSessionStorage.DKGSessions.Values.Count(s => s.LeaderAddress == "xFull" && s.LeaderSigned && FrostSessionStorage.DkgIsUnderWay(s, now)));
+        }
+
+        /// <summary>
+        /// The same start signed in full, arriving after an unsigned copy of it opened the session, makes the session its
+        /// leader's only while the leader holds fewer signed places than its cap.
+        /// </summary>
+        [Fact]
+        public void TheSameStartSignedInFull_MakesTheSessionItsLeaders_OnlyWithinItsCap()
+        {
+            FrostSessionStorage.DKGSessions.Clear();
+            var now = TimeUtil.GetTime();
+            for (var i = 0; i < FrostSessionStorage.MAX_DKG_SESSIONS_PER_LEADER - 1; i++) Place("xNear", $"10.{i}.0.0/24");
+            var a = Place("xNear", "10.60.0.0/24"); a.LeaderSigned = false;
+            var b = Place("xNear", "10.61.0.0/24"); b.LeaderSigned = false;
+
+            Assert.True(FrostSessionStorage.MakeLeaderSigned(a, "xCoordinator", now));        // the last signed place
+            Assert.True(a.LeaderSigned);
+            Assert.Equal("xCoordinator", a.ContentSigner);
+            Assert.False(FrostSessionStorage.MakeLeaderSigned(b, "xNear", now));              // over the cap: left as it was
+            Assert.False(b.LeaderSigned);
+        }
+
+        /// <summary>The start route settles a kept start's places this way before it answers (a production caller), on every path.</summary>
         [Fact]
         public void TheStartRoute_SettlesAKeptStartsLeaderPlaces()
         {
             var source = System.IO.File.ReadAllText(System.IO.Path.Combine(RepoRootForRace(), "VerifiedXCore", "Bitcoin", "FROST", "FrostStartup.cs"));
             Assert.Contains("FrostSessionStorage.SettleLeaderPlaces(session, dkgNow)", source);
+            Assert.Contains("FrostSessionStorage.SettleLeaderPlaces(kept, dkgNow)", source);              // a replacement
+            Assert.Equal(2, source.Split("FrostSessionStorage.MakeLeaderSigned(").Length - 1);         // the same start, twice
+            Assert.DoesNotContain(".LeaderSigned = true", source);
         }
 
         private static string RepoRootForRace([System.Runtime.CompilerServices.CallerFilePath] string thisFile = "") =>
