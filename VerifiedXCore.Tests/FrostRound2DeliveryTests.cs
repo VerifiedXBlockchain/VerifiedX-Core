@@ -384,13 +384,15 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// At the ceiling (512 participants, commitments as long as a two-thirds threshold makes them), every participant is
-        /// served by its manifest within the manifest's part of Round 2 over a leader uplink of 20 Mbit/s, where posting the
-        /// whole set to each (about 6 GB) needs about 570 Mbit/s within the 90 s client timeout. The uplink is one pipe the
-        /// leader's posts share; the test runs ten times faster than the real case (200 Mbit/s against a 2 s part).
+        /// At the ceiling (512 participants, commitments as long as a two-thirds threshold makes them), with every participant
+        /// serving its own commitment, every participant is served by its manifest within the manifest's part of Round 2 over
+        /// a leader uplink of 20 Mbit/s, where posting the whole set to each (about 6 GB) needs about 570 Mbit/s within the
+        /// 90 s client timeout. The uplink is one pipe the leader's posts share; the test runs ten times faster than the real
+        /// case (200 Mbit/s against a 2 s part). Each member that serves no commitment of its own is carried in every
+        /// manifest (about 25 KB each at this size), so the uplink this needs grows with those members.
         /// </summary>
         [Fact]
-        public async Task AtTheCeiling_EveryParticipantIsServedByItsManifest_OverAConstrainedLeaderUplink()
+        public async Task AtTheCeiling_WithEveryParticipantServingItsOwn_EveryParticipantIsServedByItsManifest_OverAConstrainedLeaderUplink()
         {
             const int n = VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.MaxParticipants;
             const int t = n * 2 / 3 + 1;

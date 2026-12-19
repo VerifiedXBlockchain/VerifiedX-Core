@@ -84,6 +84,9 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(Math.Max(100, 2 * first), FrostSessionStorage.RekeyRoomSize());     // failed: the last count holds
 
                 FrostSessionStorage.DueKeysReadForTests = null;
+                VerifiedXCore.Data.DbContext.DB_BtcAttest = null!;                                // the store not open: a failed read
+                Assert.Equal(Math.Max(100, 2 * first), FrostSessionStorage.RekeyRoomSize());     // the last count holds, nothing kept
+                VerifiedXCore.Data.DbContext.DB_BtcAttest = store;
                 Assert.Equal(Math.Max(100, 2 * (first + 20)), FrostSessionStorage.RekeyRoomSize()); // not kept: read again, same block
             }
             finally
