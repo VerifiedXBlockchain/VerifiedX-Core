@@ -178,7 +178,20 @@ namespace VerifiedXCore.Bitcoin.Services
             // Both refuse, so only the order of refusals changes.
             var (subOk, subReason) = BridgeTxRules.CheckSubmitter(tx.FromAddress, BridgeCasterConsensus.CountingCommitteeForHeight(height));
             if (!subOk) return subReason;
-            if (ReasonRefusal(refund, height) is { } reasonRefusal) return reasonRefusal;
+            // From BridgeBurnOutcomeHeight a refund is judged on what the seats attested for the burn's own exit (its kind,
+            // destination, amount and burner), never on the refund's own word: the destination it names must be the attested
+            // one, and its reason is judged on the attested destination. A committee majority could otherwise refund a
+            // payable exit, or a VFX exit under a Bitcoin reason.
+            var judgedOnRow = height >= Globals.BridgeBurnOutcomeHeight && BurnAttestations.Active(height);
+            if (judgedOnRow)
+            {
+                var kind = RefundsAVfxExit(refund.Reason) ? BurnAttestations.PoolExit : BurnAttestations.BtcExit;
+                if (BurnAttestations.ExitRefusal(kind, refund.BurnId, refund.AmountSats, VotedDestination(refund.Reason, refund.Destination), null, refund.Burner, height) is { } notAttested)
+                    return notAttested;
+                var attested = BurnAttestations.Row(refund.BurnId, kind)!;
+                if (ReasonRefusal(refund with { Destination = attested.Destination ?? "" }, height) is { } attestedReasonRefusal) return attestedReasonRefusal;
+            }
+            else if (ReasonRefusal(refund, height) is { } reasonRefusal) return reasonRefusal;
 
             if (VBTCBridgeConsumedBurn.IsBurnUsedAnywhere(refund.BurnId) || VBTCBridgeRefundState.IsBurnRefunded(refund.BurnId))
                 return "This Base burn is already redeemed, held by an exit or refunded.";
@@ -190,9 +203,10 @@ namespace VerifiedXCore.Bitcoin.Services
                 voteMessage: v => VoteMessage(v.BaseBurnTxHash, refund.AmountSats, refund.Burner, refund.Reason, refund.Destination, v.Timestamp));
             if (!votesOk) return $"Caster consensus votes rejected for the bridge burn refund: {votesReason}";
 
-            // From the seats' roles height two thirds of P attest the burn and its burner first (TM-X2).
-            if (BurnAttestations.ExitRefusal(BurnAttestations.Refund, refund.BurnId, refund.AmountSats, null, null, refund.Burner, height) is { } notAttested)
-                return notAttested;
+            // From the seats' roles height two thirds of P attest the burn and its burner first (TM-X2); from
+            // BridgeBurnOutcomeHeight on the row of its exit kind, above.
+            if (!judgedOnRow && BurnAttestations.ExitRefusal(BurnAttestations.Refund, refund.BurnId, refund.AmountSats, null, null, refund.Burner, height) is { } refundNotAttested)
+                return refundNotAttested;
 
             // Admission only: a block is judged on the committee's votes, never on a live answer from Base.
             if (BridgeBurnEvidencePolicy.ShouldQueryBase(blockHeight, BaseBridgeService.IsBridgeConfigured))
