@@ -180,6 +180,14 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(0, searched);
                 Assert.False(BlockValidatorService.IsStateCorruptionSignal((await Verify(tooMany, Tip + 1)).Why));
 
+                // Entries that are not Bitcoin transaction ids, or the same one again in another spelling, raise the bound by nothing.
+                var padded = string.Join(",", withdrawals.Select(w => w.BtcTxHash)
+                    .Concat(new[] { "a", "a", new string('z', 64), "0x" + withdrawals[0].BtcTxHash.ToUpperInvariant(), withdrawals[1].BtcTxHash }));
+                await RefusedForNamesWithoutReads(SignedBy(Caster, Caster.Address, TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_COMPLETE, new
+                {
+                    Function = "VBTCBridgeExitToBTCComplete()", BaseBurnTxHash = paidBurn, BtcTxHash = padded, BtcWithdrawals = more,
+                }, free: true), $"names a vault for each Bitcoin transaction it names, at most {withdrawals.Count}");
+
                 // As the caster makes them: taken at admission, in a block and by the builder.
                 await AcceptedEverywhere(completion, "the completion");
                 await AcceptedEverywhere(failure, "the failure");
@@ -188,7 +196,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public async Task ARetiredCompletionOrFailureOnManyVaults_IsRefusedForItsKind_BeforeTheCommitteeOrTheExitRecordsAreRead()
+        public async Task ARetiredCompletionOrFailureOnManyVaults_IsRefusedForItsKind_BeforeTheCommitteeOrTheExitRecordsAreRead_ByTheBuilderToo()
         {
             var priorEnforce = Globals.BitcoinAttestationHeight;
             try
@@ -213,6 +221,16 @@ namespace VerifiedXCore.Tests
                 {
                     await RefusedForNamesWithoutReads(completion, "Bridge exit completion transactions are no longer accepted");
                     await RefusedForNamesWithoutReads(failure, "Bridge exit failure transactions are no longer accepted");
+                    // Nor does the block builder propose either, or search the exit records for them.
+                    foreach (var tx in new[] { completion, failure })
+                    {
+                        tx.TransactionRating = TransactionRating.A;
+                        TransactionData.GetPool().InsertSafe(tx);
+                    }
+                    var (proposed, reads) = await HeaderReadsOf(async () => { var p = await TransactionData.ProcessTxPool(); return (p.Count == 0 || !p.Any(t => t.Hash == completion.Hash || t.Hash == failure.Hash), ""); });
+                    Assert.True(proposed.Ok, "the builder proposed a retired completion or failure");
+                    Assert.Equal(0, reads);
+                    TransactionData.GetPool().DeleteMany(t => t.Hash == completion.Hash || t.Hash == failure.Hash);
                 }
                 finally { VBTCBridgeBtcExitState.SearchedForTests = null; }
                 Assert.Equal(0, searched);

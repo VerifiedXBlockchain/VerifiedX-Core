@@ -74,13 +74,13 @@ namespace VerifiedXCore.Bitcoin.Models
             return h;
         }
 
+        /// <summary>Tests only: called with each burn the exit records are searched for.</summary>
+        internal static Action<string>? SearchedForTests;
+
         /// <summary>
         /// Exit record for a burn, matched on the NORMALIZED hash. An exact-string match let a
         /// case/0x variant of an already-used burn pass the duplicate check.
         /// </summary>
-        /// <summary>Tests only: called with each burn the exit records are searched for.</summary>
-        internal static Action<string>? SearchedForTests;
-
         public static VBTCBridgeBtcExitState? GetByBurnHash(string baseBurnTxHash)
         {
             SearchedForTests?.Invoke(baseBurnTxHash);

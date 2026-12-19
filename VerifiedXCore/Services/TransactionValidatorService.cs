@@ -5350,7 +5350,7 @@ namespace VerifiedXCore.Services
         /// planner (BridgePoolUnlockService) makes none whose allocations take more than MaxPlanBytes, so an unlock's, an
         /// exit's or a failure's allocations take no more (a failure's are part of its exit's plan). A completion records a
         /// vault with each Bitcoin transaction it pays (BtcTxHash lists them, joined by commas): it names no more vaults than
-        /// it names Bitcoin transactions, each at least 64 characters, so within its size cap it names a few hundred at most,
+        /// it names distinct Bitcoin transaction ids, each 64 hex characters, so within its size cap it names a few hundred at most,
         /// as an unlock within MaxPlanBytes does. Nothing here reads this node's state, so every refusal carries
         /// ContractsNamedPrefix.
         /// </summary>
@@ -5375,7 +5375,12 @@ namespace VerifiedXCore.Services
                     return outside;
                 // One Bitcoin transaction for each vault: the handler records a vault with each transaction it joins into
                 // BtcTxHash. Read from the transaction alone, no exit record.
-                var paid = (jobj["BtcTxHash"]?.ToObject<string>() ?? "").Split(',').Count(t => t.Trim().Length > 0);
+                // Counted as distinct Bitcoin transaction ids (64 hex characters, as BridgeTxRules.IsBtcTxIdShape reads one):
+                // a list of short or repeated entries is no more Bitcoin transactions.
+                var paid = (jobj["BtcTxHash"]?.ToObject<string>() ?? "").Split(',')
+                    .Where(BridgeTxRules.IsBtcTxIdShape)
+                    .Select(t => { var id = t.Trim().ToLowerInvariant(); return id.StartsWith("0x", StringComparison.Ordinal) ? id[2..] : id; })
+                    .Distinct(StringComparer.Ordinal).Count();
                 return vaults.Count > paid
                     ? $"{ContractsNamedPrefix}a completion names a vault for each Bitcoin transaction it names, at most {paid}."
                     : null;
