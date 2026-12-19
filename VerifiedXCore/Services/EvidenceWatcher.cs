@@ -78,6 +78,8 @@ namespace VerifiedXCore.Services
             public string Signature { get; set; } = "";
             /// <summary>The text the signature was verified over.</summary>
             public string Payload { get; set; } = "";
+            /// <summary>The record's rung: in a full store the highest rung kept gives way to a lower one.</summary>
+            public int Rung { get; set; }
         }
 
         /// <summary>
@@ -138,8 +140,17 @@ namespace VerifiedXCore.Services
         /// in practice (one per committee member).
         /// </summary>
         public const int MaxTextsPerHeight = MaxTextsPerSigner * ConsensusAttestationStore.MaxPerHeight;
-        /// <summary>First election texts kept on disk, one per elector, epoch and rung, inside the window.</summary>
+        /// <summary>
+        /// First election texts kept on disk, one per elector, epoch and rung, inside the window. A full store keeps the lowest
+        /// rungs: a text of a lower rung than the highest kept takes that one's place, so an elector's records for rungs it
+        /// chose (any number of them) keep out no text of a lower rung, and a text of rung r is kept out only by this many of
+        /// rung r or below, at most r + 1 for each elector and epoch.
+        /// </summary>
         public const int MaxElectionTexts = 4_096;
+
+        /// <summary>Test seam: a smaller <see cref="MaxElectionTexts"/>.</summary>
+        internal static int? MaxElectionTextsForTests;
+        private static int ElectionTextsCap => MaxElectionTextsForTests ?? MaxElectionTexts;
         /// <summary>The most voters a finality link has: P is at most this many seats (ValidatorSeats.MaxSeats as released).</summary>
         public const int MaxFinalityVoters = VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.MaxParticipants;
         /// <summary>
@@ -163,6 +174,11 @@ namespace VerifiedXCore.Services
         /// <summary>Same-block alarms remembered (so each is counted once) inside the window; past it, a new one is not raised.</summary>
         public const int MaxAlarms = 4_096;
         public static readonly TimeSpan TickInterval = TimeSpan.FromMinutes(1);
+        /// <summary>
+        /// Due pairs a tick tries before it gives up until the next: a pair the check refuses for now waits its interval
+        /// again, and the tick tries the next, until one is sent or the mempool refuses one.
+        /// </summary>
+        public const int MaxTriedPerTick = 8;
 
         private static readonly object PairLock = new();
         private static readonly object TextLock = new();
@@ -186,6 +202,7 @@ namespace VerifiedXCore.Services
             if (!ReferenceEquals(_electionsIndexedIn, db))
             {
                 elections.EnsureIndex(x => x.EffectiveFromHeight);
+                elections.EnsureIndex(x => x.Rung);
                 _electionsIndexedIn = db;
             }
             return elections;
@@ -296,9 +313,41 @@ namespace VerifiedXCore.Services
                 OwnKeyAlarm.SawAttestation(block.Height, own.CasterAddress, own, verified: false);
             if (!Watching) return;
             // A certificate's entries are outside the block's hash: anyone who passes the block on can add some, so each is
-            // verified before it is kept (at most the store's count per height).
-            foreach (var entry in entries.Where(e => e?.Text != null && !string.IsNullOrEmpty(e.CasterAddress)).Take(ConsensusAttestationStore.MaxPerHeight))
+            // verified before it is kept (at most the store's count per height). The block's attestors are read first, then
+            // the rest, each caster's first signed entry only (as the count and the trim read it): entries of other
+            // addresses placed ahead of a member's cannot take its place.
+            foreach (var entry in CertificateEntriesToRead(block, entries))
                 SawText(block.Height, entry.CasterAddress, entry, ConsensusAttestationStore.GetForCaster(block.Height, entry.CasterAddress), verified: false, "EvidenceWatcher.SawBlock()");
+        }
+
+        /// <summary>
+        /// The certificate entries <see cref="SawBlock"/> reads: those of the block's attestors
+        /// (ConsensusCertificateVerifier.AttestorSetFor), then those of anyone else, one per caster (its first with a text and
+        /// a signature), at most
+        /// <see cref="ConsensusAttestationStore.MaxPerHeight"/>.
+        /// </summary>
+        private static List<CasterAttestation> CertificateEntriesToRead(Block block, List<CasterAttestation> entries)
+        {
+            HashSet<string> attestors;
+            try { attestors = ConsensusCertificateVerifier.AttestorSetFor(block); }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"Reading the attestors of block {block.Height}: {ex.Message}", "EvidenceWatcher.CertificateEntriesToRead()");
+                attestors = new HashSet<string>(StringComparer.Ordinal);
+            }
+            var read = new List<CasterAttestation>();
+            var casters = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var attestorsPass in new[] { true, false })
+                foreach (var entry in entries)
+                {
+                    if (read.Count >= ConsensusAttestationStore.MaxPerHeight) return read;
+                    if (entry?.Text == null || string.IsNullOrEmpty(entry.CasterAddress) || string.IsNullOrEmpty(entry.Signature)
+                        || attestors.Contains(entry.CasterAddress) != attestorsPass
+                        || !casters.Add(entry.CasterAddress))
+                        continue;
+                    read.Add(entry);
+                }
+            return read;
         }
 
         /// <summary>
@@ -347,7 +396,7 @@ namespace VerifiedXCore.Services
             if (SlashingEvidence.Exempt(fa, fb)) return false;
             var key = SlashingEvidence.OffenceKey(signer, SlashingEvidence.AttestationKind, height);
             if (Held(key)) return true;
-            if (!Room(signer) || ValidatorBond.Row(signer) == null) return false;
+            if (!Room(signer) || ValidatorBond.Row(signer) == null || CannotCount(signer, SlashingEvidence.AttestationKind, height, Tip + 1)) return false;
             if (SlashingEvidence.CommitteeRefusal(signer, height, Tip + 1, fa.Committee, fb.Committee) != null) return false;
             if (!Signed(signer, a) || !Signed(signer, b)) return false;
             var evidence = new JObject
@@ -404,12 +453,18 @@ namespace VerifiedXCore.Services
                         first = elections.FindById(key);
                         if (first == null)
                         {
-                            if (elections.Count() < MaxElectionTexts)
-                                elections.Insert(new WatchedElection
-                                {
-                                    Key = key, Signer = sig.SignerAddress, EffectiveFromHeight = record.EffectiveFromHeight,
-                                    Record = JsonConvert.SerializeObject(bare), Signature = sig.Signature, Payload = payload,
-                                });
+                            if (elections.Count() >= ElectionTextsCap)
+                            {
+                                // Full: the highest rung kept gives way to a lower one; a rung as high or higher is not kept.
+                                var highest = elections.Query().OrderByDescending(x => x.Rung).Limit(1).FirstOrDefault();
+                                if (highest == null || highest.Rung <= record.Rung) continue;
+                                elections.Delete(highest.Key);
+                            }
+                            elections.Insert(new WatchedElection
+                            {
+                                Key = key, Signer = sig.SignerAddress, EffectiveFromHeight = record.EffectiveFromHeight,
+                                Record = JsonConvert.SerializeObject(bare), Signature = sig.Signature, Payload = payload, Rung = record.Rung,
+                            });
                             continue;
                         }
                     }
@@ -626,13 +681,29 @@ namespace VerifiedXCore.Services
         /// <summary>Whether the offence is kept here already, or recorded on chain under any spelling of its key.</summary>
         private static bool Held(string key) => Pairs()?.FindById(key) != null || SlashingEvidence.RecordedUnderAnySpelling(key);
 
-        /// <summary>Whether a pair against <paramref name="signer"/> could be kept: checked before any signature is.</summary>
+        /// <summary>
+        /// Whether a pair against <paramref name="signer"/> could be kept: checked before any signature is. Never against a
+        /// signer slashed as of the next block, whose evidence the check refuses.
+        /// </summary>
         private static bool Room(string signer)
         {
             var pairs = Pairs();
-            if (pairs == null) return false;
+            if (pairs == null || ValidatorBond.SlashedBefore(signer, Tip + 1)) return false;
             lock (PairLock)
                 return pairs.Count() < MaxPairs && pairs.Count(p => p.Signer == signer) < SlashingEvidence.MaxRowsPerSigner;
+        }
+
+        /// <summary>
+        /// Whether the check at <paramref name="next"/> refuses any pair against <paramref name="signer"/> of
+        /// <paramref name="kind"/> at <paramref name="messageHeight"/>, from its bond row alone: the signer is slashed as of that
+        /// block, or (an attestation, from the burn height) its exit was recorded below the message's height, so nothing it
+        /// signed there counts. Only a rollback undoes either, so such a pair is not kept and not sent.
+        /// </summary>
+        private static bool CannotCount(string signer, string kind, long messageHeight, long next)
+        {
+            var bond = ValidatorBond.Row(signer);
+            return (ValidatorBond.BurnActive(next) && ValidatorBond.SlashedBefore(bond, next))
+                || (kind == SlashingEvidence.AttestationKind && ValidatorBond.BurnActive(messageHeight) && ValidatorBond.ExitAsOf(bond, messageHeight) != null);
         }
 
         /// <summary>
@@ -703,13 +774,15 @@ namespace VerifiedXCore.Services
             Pairs()?.FindAll().OrderBy(p => p.MessageHeight).ThenBy(p => p.Key, StringComparer.Ordinal).ToList() ?? new List<WatchedPair>();
 
         /// <summary>
-        /// Drops what the window has passed; marks what the chain has recorded (and takes this node's own evidence of it out
+        /// Drops what the window has passed, and the unrecorded pairs of a signer slashed by a block deeper than
+        /// ForkChoiceUtility.MAX_REORG_DEPTH (the check refuses them, and no reorg undoes that slash); marks what the chain has recorded (and takes this node's own evidence of it out
         /// of the pool: it is not mined now), and makes due again at once what it no longer records (a rollback undid it);
         /// forgets texts, election texts and alarms outside the window.
         /// </summary>
         private static void Prune()
         {
             var floor = Tip + 1 - SlashingEvidence.WindowBlocks;
+            var settled = Tip + 1 - ForkChoiceUtility.MAX_REORG_DEPTH;
             var pairs = Pairs();
             if (pairs != null)
                 lock (PairLock)
@@ -722,6 +795,12 @@ namespace VerifiedXCore.Services
                             continue;
                         }
                         var recorded = SlashingEvidence.RecordedUnderAnySpelling(pair.Key);
+                        if (!pair.Recorded && !recorded && ValidatorBond.SlashedBefore(pair.Signer, settled) && ValidatorBond.SlashedBefore(pair.Signer, Tip + 1))
+                        {
+                            pairs.Delete(pair.Key);
+                            LogUtility.Log($"Evidence {pair.Key} is dropped: {pair.Signer} is slashed.", "EvidenceWatcher.Prune()");
+                            continue;
+                        }
                         if (recorded == pair.Recorded) continue;
                         pair.Recorded = recorded;
                         if (recorded)
@@ -777,7 +856,9 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// One tick: prunes, then sends the oldest pair that is due (not recorded, its newer message at or below the next
-        /// block, its time come), from this node's validator account. One at a time: peers take only a sender's next nonce,
+        /// block, its time come, its signer neither slashed nor exited before it signed), from this node's validator account;
+        /// pairs not yet tried and refused go first. A pair the check refuses for now waits its interval and the next
+        /// is tried, at most <see cref="MaxTriedPerTick"/> a tick. One sent at a time: peers take only a sender's next nonce,
         /// so a second evidence waits until the first is mined or dropped; this node's own stale evidence
         /// (<see cref="MempoolEvictionUtility.DropStaleEvidence"/>) holds nothing back. Returns the transaction sent, or null.
         /// </summary>
@@ -793,11 +874,21 @@ namespace VerifiedXCore.Services
             // The store gives a time back in local time: compared in UTC.
             var next = Tip + 1;
             // A pair against this node's own key (kept before its key was this one) is never sent.
-            var due = HeldPairs().FirstOrDefault(p => !p.Recorded && !OwnKeyAlarm.IsOwn(p.Signer) && p.DueFromHeight <= next && (p.NextSubmitUtc is not { } at || nowUtc >= at.ToUniversalTime()));
-            return due == null ? null : await SubmitAsync(pairs, due, account, nowUtc);
+            var due = HeldPairs()
+                .Where(p => !p.Recorded && !OwnKeyAlarm.IsOwn(p.Signer) && p.DueFromHeight <= next && (p.NextSubmitUtc is not { } at || nowUtc >= at.ToUniversalTime())
+                    && !CannotCount(p.Signer, p.Kind, p.MessageHeight, next))
+                .OrderBy(p => p.LastSubmittedUtc != null && !string.IsNullOrEmpty(p.LastRefusal))
+                .Take(MaxTriedPerTick).ToList();
+            foreach (var pair in due)
+            {
+                var (sent, tryAnother) = await SubmitAsync(pairs, pair, account, nowUtc);
+                if (sent != null || !tryAnother) return sent;
+            }
+            return null;
         }
 
-        private static async Task<string?> SubmitAsync(ILiteCollection<WatchedPair> pairs, WatchedPair pair, string account, DateTime nowUtc)
+        /// <summary>Sends one pair: the transaction, or null with whether another pair may be tried this tick (the check refused this one).</summary>
+        private static async Task<(string? Sent, bool TryAnother)> SubmitAsync(ILiteCollection<WatchedPair> pairs, WatchedPair pair, string account, DateTime nowUtc)
         {
             pair.LastSubmittedUtc = nowUtc;
             pair.NextSubmitUtc = nowUtc + ResubmitInterval + TimeSpan.FromSeconds(Random.Shared.NextDouble() * ResubmitInterval.TotalSeconds / 4);
@@ -807,7 +898,7 @@ namespace VerifiedXCore.Services
             {
                 pair.LastRefusal = $"No key for {account} in this node's wallet.";
                 pairs.Update(pair);
-                return null;
+                return (null, false);
             }
             var evidence = ConsensusData.ParseObjectNoDates(pair.Evidence, Tip + 1);
             var tx = SlashingEvidence.BuildTransaction(account, SlashingEvidence.InCanonicalOrder(evidence));
@@ -820,17 +911,17 @@ namespace VerifiedXCore.Services
                 {
                     pairs.Delete(pair.Key);
                     ErrorLogUtility.LogError($"Evidence {pair.Key} is refused for good and dropped: {why}", "EvidenceWatcher.SubmitAsync()");
-                    return null;
+                    return (null, true);
                 }
                 pair.LastRefusal = why;
                 pairs.Update(pair);
-                return null;
+                return (null, true);
             }
             if (await TransactionData.SubmitOwnTransaction(tx, account, tx.Fee + tx.Amount) is { } notSent)
             {
                 pair.LastRefusal = notSent;
                 pairs.Update(pair);
-                return null;
+                return (null, false);
             }
             pair.Submissions++;
             pair.LastTransactionHash = tx.Hash;
@@ -838,7 +929,7 @@ namespace VerifiedXCore.Services
             pairs.Update(pair);
             Interlocked.Increment(ref _submissions);
             LogUtility.Log($"Evidence {pair.Key} sent as {tx.Hash} (send {pair.Submissions}).", "EvidenceWatcher.SubmitAsync()");
-            return tx.Hash;
+            return (tx.Hash, false);
         }
 
         /// <summary>The watcher's counters, for the consensus state route.</summary>
