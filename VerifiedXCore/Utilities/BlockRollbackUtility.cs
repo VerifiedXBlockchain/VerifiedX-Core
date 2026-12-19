@@ -776,6 +776,7 @@ namespace VerifiedXCore.Utilities
                 {
                     DbContext.DB_VBTCWithdrawalRequests.GetCollection(DbContext.RSRV_VBTC_WITHDRAWAL_REQUESTS).DeleteAll();
                     DbContext.DB_VBTCWithdrawalRequests.GetCollection(VBTCBridgeLockState.CollectionName).DeleteAll();
+                    VBTCBridgeLockState.NoteChanged(); // what is read from the locks is read again
                     DbContext.DB_VBTCWithdrawalRequests.GetCollection(VBTCBridgeBtcExitState.CollectionName).DeleteAll();
                     // Consumed Base burns are chain-derived too. Left in place, a full replay would find
                     // every post-gate pool unlock "already consumed" and credit nothing (state divergence).

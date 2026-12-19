@@ -182,6 +182,8 @@ namespace VerifiedXCore
             Globals.NftPurchaseKeyCapHeight = Globals.IsTestNet ? Globals.NftPurchaseKeyCapTestnetHeight : Globals.NftPurchaseKeyCapHeight;
             Globals.WithdrawalGateBlockHeightHeight = Globals.IsTestNet ? Globals.WithdrawalGateBlockHeightTestnetHeight : Globals.WithdrawalGateBlockHeightHeight;
             Globals.CommitmentDefaultFieldsHeight = Globals.IsTestNet ? Globals.CommitmentDefaultFieldsTestnetHeight : Globals.CommitmentDefaultFieldsHeight;
+            Globals.BridgeLockIdClaimHeight = Globals.IsTestNet ? Globals.BridgeLockIdClaimTestnetHeight : Globals.BridgeLockIdClaimHeight;
+            Globals.TransferInputsCapHeight = Globals.IsTestNet ? Globals.TransferInputsCapTestnetHeight : Globals.TransferInputsCapHeight;
             // END v2 testnet
             // The draw's and finality's clocks: the same on mainnet and the live testnet, whatever a custom testnet set before.
             Globals.CommitteeSeedLagBitcoinBlocks = Globals.CommitteeSeedLagStandardBitcoinBlocks;
@@ -469,6 +471,11 @@ namespace VerifiedXCore
         public const long CustomTestNetReportV2RulesHeight = 135_000;
         public const long CustomTestNetSecondCheckRulesHeight = 145_000;
         /// <summary>
+        /// The rules answering the third report of the outside review (Version 3): one height on Marigold for all of them.
+        /// Provisional: set from Marigold's tip on the day the release that carries them ships.
+        /// </summary>
+        public const long CustomTestNetReportV3RulesHeight = 200_000;
+        /// <summary>
         /// Marigold's height for the limits on reading a transaction's contract bodies (Globals.ContractReadLimitsHeight).
         /// Added with Marigold's tip about 111,500 on 11 December 2026, so a later block again: 120,000 leaves about a day
         /// (7,200 blocks a day) to upgrade every Marigold node first. Move it if the devnet is near it before the rollout.
@@ -664,6 +671,8 @@ namespace VerifiedXCore
             Globals.NftPurchaseKeyCapHeight = CustomTestNetSecondCheckRulesHeight;
             Globals.WithdrawalGateBlockHeightHeight = CustomTestNetSecondCheckRulesHeight;
             Globals.CommitmentDefaultFieldsHeight = CustomTestNetSecondCheckRulesHeight;
+            Globals.BridgeLockIdClaimHeight = CustomTestNetReportV3RulesHeight;
+            Globals.TransferInputsCapHeight = CustomTestNetReportV3RulesHeight;
             // END v2 marigold
             Globals.BaseBridgeV6Height = CustomTestNetBaseBridgeV6Height;
             Globals.SeatAgeBlocks = CustomTestNetSeatAgeBlocks;

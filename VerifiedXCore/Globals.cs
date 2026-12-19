@@ -1786,6 +1786,27 @@ namespace VerifiedXCore
         public const long CommitmentDefaultFieldsTestnetHeight = FinalityVoteTestnetHeight;
         // END ChainSecurity v2 report rules
 
+        /// <summary>
+        /// From this height the bridge locks of one block name distinct lock ids, compared as the lock store compares them
+        /// (BridgeIntraBlockGuard): a lock is stored under its id, and VerifyTX refuses an id only once a block has stored it,
+        /// so two locks of one id in one block both passed, and the second was applied as a success that stored and debited
+        /// nothing. Below it a block's locks are judged one by one as before. A node without the rule accepts a block with two
+        /// such locks that a node with it refuses, so every producer upgrades before the height is set.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it.
+        /// </summary>
+        public static long BridgeLockIdClaimHeight = long.MaxValue;
+        public const long BridgeLockIdClaimTestnetHeight = long.MaxValue;
+        /// <summary>
+        /// From this height a VBTC_V2_TRANSFER carries at most VBTCService.MaxMultiTransferInputs entries in its "Inputs",
+        /// whatever its function (TransactionValidatorService.EntryLimitRefusal): the holder limit reads the inputs of a
+        /// single-contract transfer too and looks up the vault of each, and only the multi-contract function was capped.
+        /// A single-contract transfer the wallet builds carries none. A node without the rule accepts a block with such a
+        /// transfer that a node with it refuses, so every producer upgrades before the height is set.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it.
+        /// </summary>
+        public static long TransferInputsCapHeight = long.MaxValue;
+        public const long TransferInputsCapTestnetHeight = long.MaxValue;
+
         /// <summary>Blocks between checkpoints: about ten minutes, so a withdrawal waits 13 to 23 minutes for its request to be final.</summary>
         public static long FinalityEpochBlocks = FinalityEpochStandardBlocks;
         public const long FinalityEpochStandardBlocks = 50L;
