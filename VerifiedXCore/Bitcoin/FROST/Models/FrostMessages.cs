@@ -46,6 +46,12 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// <summary>The owner's (<see cref="LeaderAddress"/>) signature over <see cref="FrostDkgLeaderAuth.DelegationMessage"/>.</summary>
         [JsonBound(Bytes = FrostRequestBodyLimits.SignatureBytes)]
         public string? DelegationSignature { get; set; }
+        /// <summary>
+        /// From Globals.CeremonyLivenessHeight a web wallet's delegated start: the time its owner signed the session at
+        /// (<see cref="LeaderSignature"/> is over it), while <see cref="Timestamp"/> is the attempt's own, set and signed by
+        /// the coordinator. Before it the attempt took the owner's time, which a series of stalled attempts used up.
+        /// </summary>
+        public long? OwnerTimestamp { get; set; }
     }
 
     /// <summary>
@@ -67,7 +73,8 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         public static string StartBodyHash(FrostDKGStartRequest r) =>
             Sha256Hex($"{r.SessionId}|{r.SmartContractUID}|{r.LeaderAddress}|{r.Timestamp}|{r.RequiredThreshold}|{r.RekeyOf}|"
                 + string.Join(",", (r.ParticipantAddresses ?? new List<string>()).Where(a => !string.IsNullOrEmpty(a)).Distinct(StringComparer.Ordinal).OrderBy(a => a, StringComparer.Ordinal))
-                + (r.Network == null && r.CoordinatorAddress == null ? "" : $"|{r.Network}|{r.CoordinatorAddress}"));
+                + (r.Network == null && r.CoordinatorAddress == null ? "" : $"|{r.Network}|{r.CoordinatorAddress}")
+                + (r.OwnerTimestamp == null ? "" : $"|{r.OwnerTimestamp}"));
 
         /// <summary>From this height every key ceremony's start is signed in full, names its network, and its round messages are signed (TM-K1).</summary>
         public static bool StartSignedActive(long height) => height >= Globals.CeremonyStartSignedHeight;
