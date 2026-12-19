@@ -4,6 +4,7 @@ using System.Linq;
 using System.Threading.Tasks;
 using VerifiedXCore.Bitcoin.Attestation;
 using VerifiedXCore.Services;
+using VerifiedXCore.Extensions;
 using Xunit;
 
 namespace VerifiedXCore.Tests
@@ -223,6 +224,45 @@ namespace VerifiedXCore.Tests
                 var tookPart = BtcReportOutage.At(Tip + Globals.AttestationOutageBlocks)!.TookPart;
                 Assert.Contains(_seats[3].Address, tookPart);
                 Assert.DoesNotContain(_seats[4].Address, tookPart);
+            });
+
+        /// <summary>
+        /// The mempool holds one stalled report of a block: a variant that brings no more signers with no credit yet is refused
+        /// before it is verified (broken signatures get the mempool's answer), one that brings more is taken and the held one
+        /// goes, and a report of another block waits beside it.
+        /// </summary>
+        [Fact]
+        public async Task TheMempool_HoldsOneStalledReportOfABlock_ReplacedOnlyByOneBringingMoreSigners() =>
+            await WithEvidenceRule(H1, async () =>
+            {
+                await Start();
+                var vault = await CreateVault(H1 + 1);
+                var at = DepositedTwice(vault.Script);
+                var later = Deposited(vault.Script);
+                var pool = VerifiedXCore.Data.TransactionData.GetPool();
+
+                var squat = ReportOf(at);
+                squat.Events.RemoveAt(1);
+                var held = Stalled(squat, _seats.Skip(5));                                   // two signers
+                Assert.True((await TransactionValidatorService.VerifyTX(held)).Item1);
+                pool.InsertSafe(held);
+
+                var variant = ReportOf(at);
+                variant.Events.RemoveAt(0);
+                variant.Signatures = _seats.Skip(3).Take(2).Select(v => new BtcReportSignature { ValidatorAddress = v.Address, Signature = "not a signature" }).ToList();
+                var (taken, why) = await TransactionValidatorService.VerifyTX(BtcAttestTxValidator.Create(Models.TransactionType.VBTC_V2_BTC_STALLED_REPORT, variant.ToCanonicalJson()));
+                Assert.False(taken);
+                Assert.Contains("already in the mempool", why);
+
+                var honest = Stalled(ReportOf(at), Honest);                                  // four signers
+                Assert.True((await TransactionValidatorService.VerifyTX(honest)).Item1);
+                Assert.Null(BtcAttestTxValidator.FirstCopyRefusal(honest));
+                pool.InsertSafe(honest);
+                BtcAttestTxValidator.DropCopiesReplacedBy(honest);
+                Assert.Null(pool.FindOne(x => x.Hash == held.Hash));
+
+                var otherBlock = Stalled(ReportOf(later), Honest);                           // says the first block was empty: another covering
+                Assert.Null(BtcAttestTxValidator.FirstCopyRefusal(otherBlock));
             });
     }
 }

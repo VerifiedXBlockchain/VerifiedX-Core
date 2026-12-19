@@ -188,6 +188,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 .Distinct(StringComparer.Ordinal).OrderBy(a => a, StringComparer.Ordinal).ToList();
         }
 
+        /// <summary>How many signers a stalled report brings that count for the outage and have no credit yet (see <see cref="Fresh"/>).</summary>
+        public static int FreshSignerCount(BtcReport report, long vfxHeight, LiteDatabase? db = null)
+        {
+            var meta = BtcAttestStore.GetMeta(db);
+            return meta == null ? 0 : Fresh(report, meta, Rows(db).FindById(report.Hash()), vfxHeight, db).Count;
+        }
+
         /// <summary>What a stalled report says on the state it extends, as a record (before its proof is read).</summary>
         private static StalledReportRow Claim(AttestationMetaRow meta, BtcReport report, long vfxHeight)
         {
