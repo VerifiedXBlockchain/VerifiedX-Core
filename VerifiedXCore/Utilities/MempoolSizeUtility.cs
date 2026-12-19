@@ -15,11 +15,14 @@ namespace VerifiedXCore.Utilities
         /// The transactions whose timing matters to the chain and its funds, in the order the lane takes them: the Bitcoin
         /// report or rewind (the chain's view of Bitcoin waits for it), vault re-keys (a vault whose holders fall below its
         /// threshold first is lost), validator heartbeats and registrations (a validator leaves the active set without
-        /// one), and reserve Recover() (refused ten minutes after it is signed). Null for every other transaction.
+        /// one), and reserve Recover() (refused ten minutes after it is signed); last a stalled Bitcoin report, which a block
+        /// takes only when no report or rewind waits (one report a block: a stalled one taken first, backdated by its sender,
+        /// held the report back). Null for every other transaction.
         /// </summary>
         public static int? PriorityLaneRank(Transaction tx) => tx.TransactionType switch
         {
-            TransactionType.VBTC_V2_BTC_REPORT or TransactionType.VBTC_V2_BTC_REORG or TransactionType.VBTC_V2_BTC_STALLED_REPORT => 0,
+            TransactionType.VBTC_V2_BTC_REPORT or TransactionType.VBTC_V2_BTC_REORG => 0,
+            TransactionType.VBTC_V2_BTC_STALLED_REPORT => 5,
             TransactionType.VBTC_V2_VAULT_REKEY or TransactionType.VBTC_V2_PAYMENT_BOOKED => 1,
             TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT or TransactionType.VBTC_V2_VALIDATOR_REGISTER => 2,
             TransactionType.RESERVE when IsRecover(tx) => 3,
@@ -61,6 +64,14 @@ namespace VerifiedXCore.Utilities
 
         public static bool InPriorityLane(Transaction tx) => PriorityLaneRank(tx) != null;
 
+        /// <summary>A stalled report's place among the others: the signers it brings with no credit yet, and its report hash.</summary>
+        private static (int Fresh, string Hash) StalledOrder(Transaction tx, long height)
+        {
+            if (!VerifiedXCore.Bitcoin.Attestation.BtcReport.TryParse(tx.Data, out var report, out _) || report == null) return (0, "");
+            try { return (VerifiedXCore.Bitcoin.Attestation.BtcReportOutage.FreshSignerCount(report, height), report.Hash()); }
+            catch (Exception) { return (0, report.Hash()); }
+        }
+
         private static bool IsRecover(Transaction tx)
         {
             if (string.IsNullOrEmpty(tx.Data)) return false;
@@ -84,7 +95,15 @@ namespace VerifiedXCore.Utilities
             var lane = TakeEvidence(eligible, PriorityLaneBytes, out var laneBytes);
             eligible = eligible.Where(x => x.TransactionType != TransactionType.VALIDATOR_EVIDENCE).ToList();
             var laneSenders = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var tx in eligible.Where(InPriorityLane).OrderBy(x => PriorityLaneRank(x)).ThenBy(x => x.Timestamp))
+            var next = (Globals.LastBlock?.Height ?? 0) + 1;
+            // Stalled reports among themselves: most signers with no credit yet first, then by report hash, never by the
+            // timestamp their sender chose.
+            var stalledOrder = eligible.Where(x => x.TransactionType == TransactionType.VBTC_V2_BTC_STALLED_REPORT)
+                .ToDictionary(x => x, x => StalledOrder(x, next), ReferenceEqualityComparer.Instance);
+            foreach (var tx in eligible.Where(InPriorityLane).OrderBy(x => PriorityLaneRank(x))
+                         .ThenByDescending(x => stalledOrder.TryGetValue(x, out var o) ? o.Fresh : 0)
+                         .ThenBy(x => stalledOrder.TryGetValue(x, out var o) ? o.Hash : "", StringComparer.Ordinal)
+                         .ThenBy(x => x.Timestamp))
             {
                 if (!VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType) && !laneSenders.Add(tx.FromAddress ?? ""))
                     continue;
