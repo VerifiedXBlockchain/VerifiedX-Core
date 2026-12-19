@@ -1,4 +1,6 @@
 using VerifiedXCore;
+using VerifiedXCore.Data;
+using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
 using VerifiedXCore.Privacy;
 using VerifiedXCore.Services;
@@ -10,35 +12,45 @@ namespace VerifiedXCore.Tests
     /// <see cref="Globals.VbtcPrivacyDisableHeight"/> onward. Deterministic under replay:
     /// block validation gates on the block's own height (blockHeight param); mempool
     /// admission gates on the height the tx would mine into (tip + 1).
-    /// Mutates Globals.LastBlock, so serialized via the GlobalCasterState collection.
+    /// Mutates Globals.LastBlock, and a shield's sender has an account in the test's own database (its account is checked
+    /// before the gate), so serialized via the DbContextSequential collection.
     /// </summary>
-    [Collection("GlobalCasterState")]
+    [Collection("DbContextSequential")]
     public class VbtcPrivacyDisableGateTests : IDisposable
     {
         private const string DisabledMessage = "vBTC privacy transactions are temporarily disabled.";
 
         private readonly Block _originalLastBlock;
         private readonly long _originalDisableHeight;
+        private readonly string _tempRoot;
+        private readonly string? _priorCustomPath = Globals.CustomPath;
 
         public VbtcPrivacyDisableGateTests()
         {
             _originalLastBlock = Globals.LastBlock;
             _originalDisableHeight = Globals.VbtcPrivacyDisableHeight;
+            _tempRoot = Path.Combine(Path.GetTempPath(), $"vbtcprivacygate_{Guid.NewGuid():N}") + Path.DirectorySeparatorChar;
+            Directory.CreateDirectory(_tempRoot);
+            Globals.CustomPath = _tempRoot;
+            DbContext.Initialize();
         }
 
         public void Dispose()
         {
+            try { DbContext.CloseDB(); } catch { }
+            Globals.CustomPath = _priorCustomPath;
+            try { Directory.Delete(_tempRoot, recursive: true); } catch { }
             Globals.LastBlock = _originalLastBlock;
             Globals.VbtcPrivacyDisableHeight = _originalDisableHeight;
         }
 
         /// <summary>A timestamp no node takes makes VerifyPrivateTX fail deterministically at its first check after the
-        /// Data cap (which is judged before the gate), proving the TX passed (or was stopped by) the disable gate without
-        /// touching DB state.</summary>
+        /// Data cap (which is judged before the gate), proving the TX passed (or was stopped by) the disable gate.</summary>
         private const string PastTheGate = "The timestamp of this transaction is too old or too far in the future.";
 
-        /// <summary>A shield is signed by its sender over its hash at <paramref name="blockHeight"/> (admission: tip + 1), as
-        /// VerifyTX checks before the gate; the other types carry a placeholder hash, checked only after it.</summary>
+        /// <summary>A shield is signed by its sender over its hash at <paramref name="blockHeight"/> (admission: tip + 1), and its
+        /// sender has an account, as VerifyTX checks before the gate; the other types carry a placeholder hash, checked only
+        /// after it.</summary>
         private static Transaction MakeTx(TransactionType type, long? blockHeight = null)
         {
             var tx = new Transaction
@@ -56,6 +68,7 @@ namespace VerifiedXCore.Tests
                 var key = new VerifiedXCore.EllipticCurve.PrivateKey("secp256k1");
                 var pub = "04" + Convert.ToHexString(key.publicKey().toString()).ToLowerInvariant();
                 tx.FromAddress = VerifiedXCore.Data.AccountData.GetHumanAddress(pub);
+                StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = tx.FromAddress, Balance = 10M, Nonce = 0 });
                 tx.BuildPrivate(blockHeight ?? Globals.LastBlock.Height + 1);
                 tx.Signature = SignatureService.CreateSignature(tx.Hash, key, pub);
             }

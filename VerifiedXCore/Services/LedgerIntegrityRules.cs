@@ -491,11 +491,22 @@ namespace VerifiedXCore.Services
             var move = ContractFunctionTypes.Contains(tx.TransactionType) && function == "Transfer()";
             if (!sale && !move) return null;
             uid = SmartContractStateTrei.GetSmartContractHeader(uid)?.SmartContractUID ?? uid;
-            if (!VerifiedXCore.Bitcoin.Attestation.BtcAttestBalance.IsAttestedVault(uid)) return null;
-            var young = VerifiedXCore.Bitcoin.Attestation.BtcDepositMaturity.YoungSats(uid);
-            return young > VerifiedXCore.Bitcoin.Attestation.BtcDepositMaturity.UsualTierSats
+            return YoungCoinsHoldBackAChangeOfHands(uid) is long young
                 ? $"Vault {uid} holds {young} sats of deposits not yet buried as deep as their value asks; it changes hands once they are."
                 : null;
+        }
+
+        /// <summary>
+        /// The sats of deposits not yet buried as deep as their value asks that a watched vault holds, when they are more than
+        /// <see cref="VerifiedXCore.Bitcoin.Attestation.BtcDepositMaturity.UsualTierSats"/> (the vault does not change hands
+        /// then); null otherwise. The rule <see cref="VaultChangesHandsWithMatureCoins"/> and a reserve's delayed transfer as it
+        /// settles (StateData.UpdateTreiFromReserve) read it alike.
+        /// </summary>
+        public static long? YoungCoinsHoldBackAChangeOfHands(string uid)
+        {
+            if (!VerifiedXCore.Bitcoin.Attestation.BtcAttestBalance.IsAttestedVault(uid)) return null;
+            var young = VerifiedXCore.Bitcoin.Attestation.BtcDepositMaturity.YoungSats(uid);
+            return young > VerifiedXCore.Bitcoin.Attestation.BtcDepositMaturity.UsualTierSats ? young : null;
         }
 
         /// <summary>
@@ -1012,13 +1023,11 @@ namespace VerifiedXCore.Services
             if (string.IsNullOrEmpty(body)) return (null, false);
             var bodyDigest = BodyDigest(body);
             // A body whose only outside call is the clock (dateProc) gives the same features for the same clock: in a block
-            // the block's time and the height it is handed; at admission this node's tip (an answer there is at most one
-            // block behind the clock, as admission and blocks already read different clocks). Kept by that clock too.
+            // the block's time and the height it is handed, and it is kept by that clock too. At admission the clock is this
+            // node's own, which moves between blocks, so such a body is read each time there, as before.
             var timeless = FeaturesAreTimeless(body, bodyDigest);
-            var clockOnly = !timeless && FeaturesAreClockOnly(body, bodyDigest);
-            var digest = !clockOnly ? bodyDigest
-                : ContractClock.IsSet ? $"{bodyDigest}|block|{ContractClock.BlockTime}|{ContractClock.HeightNow()}"
-                : $"{bodyDigest}|tip|{ContractClock.HeightNow()}";
+            var clockOnly = !timeless && ContractClock.IsSet && FeaturesAreClockOnly(body, bodyDigest);
+            var digest = !clockOnly ? bodyDigest : $"{bodyDigest}|block|{ContractClock.BlockTime}|{ContractClock.HeightNow()}";
             var budgeted = VerifiedXCore.Trillium.ContractReadScope.IsOpen;
             var runLimited = !(ContractClock.BlockHeight is long judged && judged < Globals.ContractRunLimitsHeight);
             if (_storedFeatureReads.TryGet(digest, out var kept)
@@ -2326,18 +2335,30 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>Every contract UID named in the transaction data (any depth), plus the debit keys (privacy payloads).</summary>
-        public static HashSet<string> ReferencedContractUids(Transaction tx)
+        public static HashSet<string> ReferencedContractUids(Transaction tx) => ReferencedContractUids(tx, anyValue: false);
+
+        /// <summary>
+        /// <see cref="ReferencedContractUids(Transaction)"/>, and with <paramref name="anyValue"/> also each contract field whose
+        /// value is not a string (a number, an object), counted by its JSON text: a typed reader turns such a value into a
+        /// UID and looks it up, though the lookups by name above pass over it.
+        /// </summary>
+        public static HashSet<string> ReferencedContractUids(Transaction tx, bool anyValue)
         {
             var uids = new HashSet<string>(StringComparer.Ordinal);
             try
             {
                 var root = Newtonsoft.Json.Linq.JToken.Parse(tx.Data);
                 foreach (var prop in (root as Newtonsoft.Json.Linq.JContainer)?.Descendants().OfType<Newtonsoft.Json.Linq.JProperty>() ?? Enumerable.Empty<Newtonsoft.Json.Linq.JProperty>())
-                    if (UidFieldNames.Contains(prop.Name) && prop.Value.Type == Newtonsoft.Json.Linq.JTokenType.String)
+                {
+                    if (!UidFieldNames.Contains(prop.Name)) continue;
+                    if (prop.Value.Type == Newtonsoft.Json.Linq.JTokenType.String)
                     {
                         var v = (string?)prop.Value;
                         if (!string.IsNullOrEmpty(v)) uids.Add(v);
                     }
+                    else if (anyValue && prop.Value.Type != Newtonsoft.Json.Linq.JTokenType.Null)
+                        uids.Add("\u0000" + prop.Value.ToString(Newtonsoft.Json.Formatting.None)); // apart from any string UID
+                }
             }
             catch { }
             foreach (var (key, _) in SameBlockDebitGuard.GetDebits(tx))
@@ -2371,7 +2392,7 @@ namespace VerifiedXCore.Services
         /// The transaction types StateData runs a contract's functions for (UpdateTreis' dispatch). Only these move a
         /// contract by Transfer() or Burn(); the same text in another transaction's Data (a plain payment) does nothing.
         /// </summary>
-        private static readonly HashSet<TransactionType> ContractFunctionTypes = new()
+        internal static readonly HashSet<TransactionType> ContractFunctionTypes = new()
         {
             TransactionType.NFT_TX, TransactionType.NFT_MINT, TransactionType.NFT_BURN,
             TransactionType.FTKN_MINT, TransactionType.FTKN_TX, TransactionType.FTKN_BURN,

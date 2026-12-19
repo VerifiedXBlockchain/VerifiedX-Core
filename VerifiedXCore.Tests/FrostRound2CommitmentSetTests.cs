@@ -24,7 +24,7 @@ namespace VerifiedXCore.Tests
     /// Driven through POST /frost/sign/round2 with key packages from a real key ceremony over five holders, three to sign.
     /// </summary>
     [Collection("DbContextSequential")]
-    public class FrostRound2CommitmentSetTests : IDisposable
+    public partial class FrostRound2CommitmentSetTests : IDisposable
     {
         private const string MessageHash = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
         private static readonly List<string> Holders = FrostAggregateParticipantOrderTests.DkgParticipants; // xAlpha .. xEcho
@@ -75,7 +75,7 @@ namespace VerifiedXCore.Tests
         /// Posts <paramref name="body"/> as Round 2 of a session this validator opened with its real share, signed by its
         /// leader. The session's signer list is <paramref name="signers"/>; its stored order is the key ceremony's holders.
         /// </summary>
-        private async Task<(System.Net.HttpStatusCode Code, string Body, SigningSession Session)> Round2(List<string> signers, string body, bool withStoredOrder = true)
+        private async Task<(System.Net.HttpStatusCode Code, string Body, SigningSession Session)> Round2(List<string> signers, string body, bool withStoredOrder = true, bool asManifest = false)
         {
             var key = new VerifiedXCore.EllipticCurve.PrivateKey("secp256k1");
             var pub = "04" + Convert.ToHexString(key.publicKey().toString()).ToLowerInvariant();
@@ -93,6 +93,7 @@ namespace VerifiedXCore.Tests
                 using var server = new Microsoft.AspNetCore.TestHost.TestServer(new WebHostBuilder().UseStartup<FrostStartup>());
                 var req = new System.Net.Http.HttpRequestMessage(System.Net.Http.HttpMethod.Post, $"/frost/sign/round2/{session.SessionId}")
                 { Content = new System.Net.Http.StringContent(body, System.Text.Encoding.UTF8, "application/json") };
+                if (asManifest) req.Headers.TryAddWithoutValidation(FrostRound2Delivery.FormHeader, FrostRound2Delivery.ManifestForm);
                 req.Headers.TryAddWithoutValidation("X-Frost-Leader", leader);
                 req.Headers.TryAddWithoutValidation("X-Frost-Timestamp", session.LeaderStartTimestamp.ToString());
                 req.Headers.TryAddWithoutValidation("X-Frost-Signature", VerifiedXCore.Services.SignatureService.CreateSignature($"{session.SessionId}.{leader}.{session.LeaderStartTimestamp}", key, pub));

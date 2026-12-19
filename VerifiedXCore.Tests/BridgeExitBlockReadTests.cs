@@ -162,6 +162,90 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The same limit holds when the provider sends the last receipt's headers and half its body, then nothing more
+        /// while it holds the connection open: the read fails once the limit is passed, not when the provider lets go.
+        /// </summary>
+        [Fact]
+        public async Task ReadingABlocksReceipts_EndsAtOneTimeLimit_ThoughTheLastReceiptFallsSilentHalfway()
+        {
+            const long b = 3_650_000;
+            var all = Providers(1);
+            all.At(b + 20);
+            var burns = Enumerable.Range(0, 4).Select(_ => Burn()).ToList();
+            foreach (var burn in burns) all.AddBurn(burn, Contract, vfxExit: false, 400_000, BtcDestination, blockNumber: b);
+            all[0].CutBody = (method, args) => method == "eth_getTransactionReceipt" && string.Equals(args[0]!.ToString(), burns[^1], StringComparison.OrdinalIgnoreCase)
+                ? FakeBaseRpc.BodyCut.StallHalfway : FakeBaseRpc.BodyCut.None;
+            var priorLimit = BaseBridgeExitWatchService.ReceiptsReadLimit;
+            var priorTimeout = BaseRpc.RpcTimeout;
+            BaseBridgeExitWatchService.ReceiptsReadLimit = TimeSpan.FromSeconds(2);
+            BaseRpc.RpcTimeout = TimeSpan.FromSeconds(60); // the read's one limit ends it, not the call's own
+            try
+            {
+                var web3 = new Nethereum.Web3.Web3(all[0].Url);
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                var read = BaseBridgeExitWatchService.BurnsFromReceiptsAsync(all[0].Url, web3, b, BaseBridgeService.ContractAddress, BaseBridgeService.ContractAddress);
+                Assert.Same(read, await Task.WhenAny(read, Task.Delay(TimeSpan.FromSeconds(15))));
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => read);
+                Assert.True(clock.Elapsed < TimeSpan.FromSeconds(6), $"the read took {clock.Elapsed}");
+
+                all[0].CutBody = null;
+                var (_, btc) = await BaseBridgeExitWatchService.BurnsFromReceiptsAsync(all[0].Url, web3, b, BaseBridgeService.ContractAddress, BaseBridgeService.ContractAddress);
+                Assert.Equal(4, btc.Count);
+            }
+            finally
+            {
+                BaseBridgeExitWatchService.ReceiptsReadLimit = priorLimit;
+                BaseRpc.RpcTimeout = priorTimeout;
+            }
+        }
+
+        /// <summary>
+        /// One of three providers sends the headers and half the body of every answer the watch reads as it arrives (a
+        /// block's logs read again on its own, and the receipts it falls back to), then nothing more, holding the
+        /// connection open. The poll ends within the calls' deadlines, the burn the other two agree on is taken and its
+        /// block cleared, and the next poll runs: the poll before it let go of the watch.
+        /// </summary>
+        [Fact]
+        public async Task AProviderThatFallsSilentHalfwayThroughAnAnswer_DoesNotHoldThePoll_AndTheNextPollRuns()
+        {
+            const long b = 3_700_000;
+            var all = Providers(3);
+            all.At(b + 20);
+            var state = Cursor;
+            state.LastScannedBlock = b - 1;
+            BridgeExitSyncState.Save(state);
+            await PollUntil(b + 20, maxPolls: 120); // the restart's stretch read, with every provider whole
+
+            // A burn in a block kept to be read again on its own: the one-block read is the one read as it arrives.
+            var kept = Burn();
+            all.AddBurn(kept, Contract, vfxExit: false, 400_000, BtcDestination, blockNumber: b + 5);
+            state = Cursor;
+            state.UnreadBlocks.Add(b + 5);
+            BridgeExitSyncState.Save(state);
+            all[0].CutBody = (method, args) =>
+                method == "eth_getTransactionReceipt" || (method == "eth_getLogs" && Covers(args, b + 5) && ((JObject)args[0]!)["fromBlock"]!.ToString() == ((JObject)args[0]!)["toBlock"]!.ToString())
+                    ? FakeBaseRpc.BodyCut.StallHalfway : FakeBaseRpc.BodyCut.None;
+            var priorTimeout = BaseRpc.RpcTimeout;
+            BaseRpc.RpcTimeout = TimeSpan.FromSeconds(1);
+            try
+            {
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                var poll = BaseBridgeExitWatchService.PollOnce();
+                Assert.True(ReferenceEquals(poll, await Task.WhenAny(poll, Task.Delay(TimeSpan.FromSeconds(20)))), "the poll was still waiting on the silent provider");
+                await poll;
+                Assert.True(clock.Elapsed < TimeSpan.FromSeconds(10), $"the poll took {clock.Elapsed}");
+                Assert.True(all[0].CallsTo("eth_getTransactionReceipt") > 0, "the silent provider's receipts were never asked for");
+                Assert.True(Taken(kept));
+                Assert.Empty(Cursor.UnreadBlocks);
+
+                var next = BaseBridgeExitWatchService.PollOnce();
+                Assert.True(ReferenceEquals(next, await Task.WhenAny(next, Task.Delay(TimeSpan.FromSeconds(20)))), "the next poll could not start");
+                await next;
+            }
+            finally { BaseRpc.RpcTimeout = priorTimeout; }
+        }
+
+        /// <summary>
         /// Every provider refuses the logs of a block holding a burn, as one with more logs than a provider answers at once
         /// is refused, while they serve its transactions' receipts. The cursor reads on past the block and keeps it; read
         /// again, its burn is read from the receipts, taken and kept, and the block is cleared, though no provider ever
@@ -459,8 +543,10 @@ namespace VerifiedXCore.Tests
             }
             Assert.True(Taken(real));
             Assert.Empty(Cursor.UnreadBlocks);
-            var kept = Assert.Single(Cursor.OpenBurns, o => o.BurnId != later);
+            var kept = Assert.Single(Cursor.OpenBurns, o => o.BurnId == real);
             Assert.Equal((real, b, BtcDestination), (kept.BurnId, kept.BaseBlock, kept.Destination));
+            // The burns with over-long destinations are kept by the digest that stands for each, to be handed back and refunded.
+            Assert.All(Cursor.OpenBurns.Where(o => o.BurnId != real && o.BurnId != later), o => Assert.StartsWith("sha256:", o.Destination));
             Assert.True(kept.CanBeRetaken);
             Assert.Equal(b + 10, Cursor.LastScannedBlock);
         }

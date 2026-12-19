@@ -411,12 +411,37 @@ namespace VerifiedXCore.Services
                         return (false, "This transactions hash is not equal to the private hash.");
                     if (SignatureError(txRequest) is { } shieldSignatureError)
                         return (false, shieldSignatureError);
+                    // ... its sender has an account, which its own validator refuses it without in the same words (so only
+                    // the order of refusals changes), and it names no more inputs than a transfer may (EntryLimitRefusal,
+                    // from Globals.TransferInputsCapHeight) and, from Globals.ShieldContractsNamedHeight, no more contracts
+                    // than an unshield or private transfer may (a new rule): a shield from a fresh key or carrying many
+                    // entries no longer has what its data names looked up first.
+                    if (StateData.GetSpecificAccountStateTrei(txRequest.FromAddress) == null)
+                        return (false, NewAccountNoBalanceReason);
+                    if (EntryLimitRefusal(txRequest, dataReaderHeight) is { } shieldEntryLimitRefusal)
+                        return (false, shieldEntryLimitRefusal);
+                    if (dataReaderHeight >= Globals.ShieldContractsNamedHeight
+                        && LedgerIntegrityRules.ReferencedContractUids(txRequest, anyValue: true).Count > PrivateTransactionValidatorService.MaxContractsNamed)
+                        return (false, PrivateTransactionValidatorService.TooManyShieldContractsNamedReason);
                 }
                 // An unshield or private transfer is authorized only by its proof, checked last: from the height, the
                 // contracts its Data names are counted before any is looked up (a new rule, not a reordering).
-                else if (dataReaderHeight >= Globals.PrivateTxContractsNamedHeight
-                    && LedgerIntegrityRules.ReferencedContractUids(txRequest).Count > PrivateTransactionValidatorService.MaxContractsNamed)
-                    return (false, PrivateTransactionValidatorService.TooManyContractsNamedReason);
+                else
+                {
+                    // From Globals.PrivateTxEntryLimitsHeight, before any lookup: no more inputs than a transfer may carry
+                    // (the holder limit reads them as a transfer's and looks up the vault of each), and the contracts counted
+                    // whatever their fields' values (a number is read as a UID and looked up). New rules.
+                    if (dataReaderHeight >= Globals.PrivateTxEntryLimitsHeight)
+                    {
+                        if (TransferInputsRead(txRequest) is { Count: > Bitcoin.Services.VBTCService.MaxMultiTransferInputs })
+                            return (false, $"A vBTC transfer carries at most {Bitcoin.Services.VBTCService.MaxMultiTransferInputs} inputs.");
+                        if (LedgerIntegrityRules.ReferencedContractUids(txRequest, anyValue: true).Count > PrivateTransactionValidatorService.MaxContractsNamed)
+                            return (false, PrivateTransactionValidatorService.TooManyContractsNamedReason);
+                    }
+                    if (dataReaderHeight >= Globals.PrivateTxContractsNamedHeight
+                        && LedgerIntegrityRules.ReferencedContractUids(txRequest).Count > PrivateTransactionValidatorService.MaxContractsNamed)
+                        return (false, PrivateTransactionValidatorService.TooManyContractsNamedReason);
+                }
             }
             else if (VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(txRequest.TransactionType))
             {
@@ -1360,7 +1385,7 @@ namespace VerifiedXCore.Services
                                             if (blockHeight == null && !blockDownloads && !blockVerify
                                                 && (Globals.LastBlock?.Height ?? 0) + 1 >= Globals.VoteTopicRulesHeight
                                                 && LedgerIntegrityRules.TokenVoteKey(txRequest, dataReaderHeight) is { } voteKey
-                                                && TransactionData.GetPool().Find(x => x.FromAddress == txRequest.FromAddress && x.Hash != txRequest.Hash).Any(p => LedgerIntegrityRules.TokenVoteKey(p, dataReaderHeight) == voteKey))
+                                                && TransactionData.WaitingTokenVoteKeys(txRequest, dataReaderHeight).Contains(voteKey))
                                                 return (txResult, $"{LedgerIntegrityRules.TokenVotedTwiceInBlock}: this holder's vote on this topic is already pending.");
 
                                             break;
@@ -4728,7 +4753,8 @@ namespace VerifiedXCore.Services
 
                     // From Globals.ExitPartRefundHeight the Base address that burned, when carried, is written as a refund names it.
                     var exitBurner = "";
-                    if ((exitGateHeight >= Globals.ExitPartRefundHeight || exitGateHeight >= Globals.ExitBurnerRequiredHeight) && jobj["BaseBurner"] is { } exitBurnerToken)
+                    if ((exitGateHeight >= Globals.ExitPartRefundHeight || exitGateHeight >= Globals.ExitBurnerRequiredHeight || exitGateHeight >= Globals.BridgeBurnOutcomeHeight)
+                        && jobj["BaseBurner"] is { } exitBurnerToken)
                     {
                         if (exitBurnerToken.Type != JTokenType.String || !BridgeBurnRefundRules.IsBurnerAddress(exitBurnerToken.ToObject<string>()))
                             return (txResult, "A bridge exit's BaseBurner is a Base address (\"0x\" and 40 lower-case hex digits).");
@@ -4744,7 +4770,7 @@ namespace VerifiedXCore.Services
                     // destination, and the least payout and burner where the exit names them.
                     if (VerifiedXCore.Bitcoin.Services.BurnAttestations.ExitRefusal(VerifiedXCore.Bitcoin.Services.BurnAttestations.BtcExit,
                             exitBurnHash, jobj["TotalAmountSats"]?.ToObject<long?>() ?? amountSats.Value, btcDestination,
-                            exitGateHeight >= Globals.ExitMinPayoutHeight && jobj["MinPayoutSats"] != null ? exitMinPayout : null,
+                            exitGateHeight >= Globals.ExitMinPayoutHeight && (jobj["MinPayoutSats"] != null || exitGateHeight >= Globals.BridgeBurnOutcomeHeight) ? exitMinPayout : null,
                             string.IsNullOrEmpty(exitBurner) ? null : exitBurner, exitGateHeight) is { } exitNotAttested)
                         return (txResult, exitNotAttested);
 
@@ -5489,7 +5515,10 @@ namespace VerifiedXCore.Services
             var colon = id.IndexOf(':');
             if (colon < 0 || !IsValidEvmTxHash32(id[..colon])) return false;
             var position = id[(colon + 1)..];
-            return position.Length is > 0 and <= 3 && position.All(c => c >= '0' && c <= '9') && (position == "0" || position[0] != '0');
+            // From BridgeBurnOutcomeHeight up to 9 digits, as BaseBridgeService.CanonicalBurnId writes a burn's position: at 3
+            // a burn at position 1000 or later in one Base transaction could be neither exited nor refunded.
+            var mostDigits = height >= Globals.BridgeBurnOutcomeHeight ? 9 : 3;
+            return position.Length > 0 && position.Length <= mostDigits && position.All(c => c >= '0' && c <= '9') && (position == "0" || position[0] != '0');
         }
 
         private static bool IsValidEvmTxHash32(string? h)

@@ -211,6 +211,11 @@ namespace VerifiedXCore.Privacy
         internal static string TooManyContractsNamedReason =>
             $"A private transaction authorized by its proof names at most {MaxContractsNamed} contracts.";
 
+        /// <summary>Why a shield naming more contracts than <see cref="MaxContractsNamed"/> is refused (from
+        /// Globals.ShieldContractsNamedHeight): an honest one names one at most, the vault it shields from.</summary>
+        internal static string TooManyShieldContractsNamedReason =>
+            $"A shield names at most {MaxContractsNamed} contracts.";
+
         internal const string PreEpochProofAdmissionReason = "Before the proof-rules height a private transaction carries no proof.";
 
         internal static string CurrentRulesPendingReason =>

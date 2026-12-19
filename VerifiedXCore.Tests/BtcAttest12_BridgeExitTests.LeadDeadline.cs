@@ -32,10 +32,11 @@ namespace VerifiedXCore.Tests
             var pinA = Assert.Single(Part(first, vault.Uid).Pins);
             var pinB = Assert.Single(Part(second, vault.Uid).Pins);
 
-            // A deadline that grows with the inputs: nothing of a part-signed transaction is kept, so a fixed one shorter
-            // than an honest run would leave a transaction of many inputs never signed.
+            // A deadline that grows with the inputs, up to one slice: the inputs a run signed are kept, so a transaction of
+            // many inputs is signed over several slices, and no run holds the rows after it for longer than one.
             Assert.Equal(TimeSpan.FromSeconds(90), BtcWithdrawalSigner.LeadDeadline(1));
-            Assert.Equal(TimeSpan.FromSeconds(60 + 30 * 50), BtcWithdrawalSigner.LeadDeadline(50));
+            Assert.Equal(TimeSpan.FromSeconds(300), BtcWithdrawalSigner.LeadDeadline(8));
+            Assert.Equal(TimeSpan.FromSeconds(BtcWithdrawalSigner.LeadSliceSeconds), BtcWithdrawalSigner.LeadDeadline(50));
 
             var priorDeadline = BtcWithdrawalSigner.LeadDeadline;
             BtcWithdrawalSigner.LeadDeadline = inputs => TimeSpan.FromMilliseconds(400 * inputs);

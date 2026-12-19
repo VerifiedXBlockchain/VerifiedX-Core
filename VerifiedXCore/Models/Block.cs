@@ -123,6 +123,7 @@ namespace VerifiedXCore.Models
 		}
 		public string GetBlockHash()
 		{
+			if (Height >= Globals.BlockHashV2Height) return HashingService.GenerateHash(PreimageV2());
 			var strSum = Version + PrevHash + MerkleRoot + Timestamp + NumOfTx + Validator + TotalValidators.ToString() + ValidatorAnswer + ChainRefId;
 			// From the VRF height the producer's proof and the mix are the block's: a copy with either changed or left out
 			// is another block.
@@ -134,6 +135,62 @@ namespace VerifiedXCore.Models
 				strSum += "|mrun|" + MembershipRunDigest(run);
 			var hash = HashingService.GenerateHash(strSum);
 			return hash;
+		}
+
+		/// <summary>
+		/// The text a block's hash is taken over from Globals.BlockHashV2Height: a tag, then each field written with its length
+		/// (<see cref="Field"/>), so no two blocks whose fields differ have the same text. The height is in it; the VRF proof and
+		/// mix from Globals.VrfMixHeight, and the run of membership records it carries, each record and signature by its
+		/// length too (<see cref="MembershipRunDigestV2"/>).
+		/// </summary>
+		internal string PreimageV2()
+		{
+			var sb = new System.Text.StringBuilder("VFXBLOCK2;");
+			Field(sb, Height.ToString(System.Globalization.CultureInfo.InvariantCulture));
+			Field(sb, Version.ToString(System.Globalization.CultureInfo.InvariantCulture));
+			Field(sb, PrevHash);
+			Field(sb, MerkleRoot);
+			Field(sb, Timestamp.ToString(System.Globalization.CultureInfo.InvariantCulture));
+			Field(sb, NumOfTx.ToString(System.Globalization.CultureInfo.InvariantCulture));
+			Field(sb, Validator);
+			Field(sb, TotalValidators.ToString(System.Globalization.CultureInfo.InvariantCulture));
+			Field(sb, ValidatorAnswer);
+			Field(sb, ChainRefId);
+			if (Height >= Globals.VrfMixHeight) { Field(sb, VrfProof); Field(sb, VrfMix); }
+			Field(sb, Height >= Globals.MembershipChainHeight && MembershipRun is { Count: > 0 } run ? MembershipRunDigestV2(run) : null);
+			return sb.ToString();
+		}
+
+		/// <summary>A field as the version-2 block hash takes it: "-;" for none, else its length, ":", the text and ";".</summary>
+		internal static void Field(System.Text.StringBuilder sb, string? value)
+		{
+			if (value == null) { sb.Append("-;"); return; }
+			sb.Append(value.Length.ToString(System.Globalization.CultureInfo.InvariantCulture)).Append(':').Append(value).Append(';');
+		}
+
+		/// <summary>
+		/// The digest of a carried run as the version-2 block hash covers it: the number of records, then each record's
+		/// sequence, hash, number of signatures and each signer and signature, every one written with its length.
+		/// </summary>
+		public static string MembershipRunDigestV2(IReadOnlyList<CasterMembershipRecord?> run)
+		{
+			var sb = new System.Text.StringBuilder();
+			Field(sb, run.Count.ToString(System.Globalization.CultureInfo.InvariantCulture));
+			foreach (var r in run)
+			{
+				if (r == null) { Field(sb, null); continue; }
+				Field(sb, r.RecordSeq.ToString(System.Globalization.CultureInfo.InvariantCulture));
+				Field(sb, r.RecordHash);
+				var signatures = r.Signatures;
+				Field(sb, signatures == null ? null : signatures.Count.ToString(System.Globalization.CultureInfo.InvariantCulture));
+				foreach (var s in signatures ?? new List<RecordSignature>())
+				{
+					Field(sb, s?.SignerAddress);
+					Field(sb, s?.Signature);
+				}
+			}
+			using var sha = System.Security.Cryptography.SHA256.Create();
+			return Convert.ToHexString(sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes(sb.ToString()))).ToLowerInvariant();
 		}
 
 		/// <summary>The digest of a carried run of records as the block hash covers it: each record's sequence, hash and signatures, in order.</summary>

@@ -73,11 +73,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>Tests only.</summary>
         internal static TimeSpan? WithheldForOverride;
         /// <summary>
-        /// How long this node leads the signing of one pinned transaction before it gives the attempt up. The inputs are
-        /// signed one after another and nothing of a part-signed transaction is kept, so the time grows with the inputs:
-        /// a fixed one shorter than an honest run would leave a transaction of many inputs never signed. Replaceable for tests.
+        /// How long this node leads the signing of one pinned transaction before it gives the attempt up: 60 seconds and 30
+        /// more per input, but never more than <see cref="LeadSliceSeconds"/>. The rows are led one after another, so a run
+        /// with slow holders held every row after it for up to 26 minutes. The inputs a run signed are kept
+        /// (FrostSignatureStore, on disk), so a transaction of many inputs is signed over several slices, and between them
+        /// the other due rows are led. Replaceable for tests.
         /// </summary>
-        internal static Func<int, TimeSpan> LeadDeadline = inputs => TimeSpan.FromSeconds(60 + 30 * Math.Max(1, inputs));
+        internal static Func<int, TimeSpan> LeadDeadline = inputs => TimeSpan.FromSeconds(Math.Min(LeadSliceSeconds, 60 + 30 * Math.Max(1, inputs)));
+        /// <summary>The longest one run leads one pinned transaction.</summary>
+        internal const int LeadSliceSeconds = 300;
         /// <summary>Which of the key's holders answer now. Replaceable for tests.</summary>
         internal static Func<List<VBTCValidator>, Task<List<VBTCValidator>>> Reachable = FrostMPCService.ProbeValidatorReachability;
         /// <summary>Tests only: runs the ceremony instead of ExecuteFROSTWithdrawal, given the holders asked and the threshold.</summary>
@@ -414,6 +418,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // And one that answered with something that is not a commitment.
             if (!result.Success && result.Ceremony?.UnreadableCommitmentHolders.Count > 0)
                 NoteWithheld(pin.Txid, result.Ceremony.UnreadableCommitmentHolders, signers);
+            // And one that answered late on two of the run's inputs (FrostCeremonyOutcome.LateHolders).
+            if (!result.Success && result.Ceremony?.LateHolders.Count > 0)
+                NoteWithheld(pin.Txid, result.Ceremony.LateHolders, signers);
             if (result.Success) Withheld.TryRemove(pin.Txid, out _);
             // Signed, whether or not its broadcast went through: kept, so that it is sent again with no new ceremony.
             var spent = string.IsNullOrEmpty(result.SignedTxHex) ? null : SpentByPin(pin);

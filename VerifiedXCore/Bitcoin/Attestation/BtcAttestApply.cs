@@ -258,7 +258,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 long CreditOf(long h) => credits.TryGetValue(h, out var c) ? c
                     : credits[h] = BtcDepositMaturity.BlockCreditSats(h, db) + (pending.TryGetValue(h, out var more) ? more : 0);
                 var depths = new Dictionary<long, int>();
-                depthOf = h => depths.TryGetValue(h, out var d) ? d : depths[h] = BtcDepositMaturity.DepthAtCredit(h, CreditOf);
+                // From VaultAccountingV3Height a backfill (a report for some vaults, not the forward scan) credits a block after
+                // later blocks were fixed without its credit, and the depth at credit looks back only: its coins in a block
+                // whose credits ask more than the usual depth wait the most, so registering vaults in any order never
+                // shortens a wait below what the forward scan alone would fix.
+                var backfillWaitsLongest = report.Scope != BtcReport.ScopeAll && vfxHeight >= Globals.VaultAccountingV3Height;
+                depthOf = h => depths.TryGetValue(h, out var d) ? d : depths[h] =
+                    backfillWaitsLongest && BtcDepositMaturity.ForCredit(CreditOf(h)) > BtcAttestRules.Depth ? BtcDepositMaturity.MostRequired
+                    : BtcDepositMaturity.DepthAtCredit(h, CreditOf);
                 foreach (var h in pending.Keys.ToList()) depthOf(h);                       // every credit read before any write
                 // A block too large for one report comes in parts, each with its own credits: a later part of the forward scan
                 // raises what the block's earlier parts fixed. None of the block's coins is spendable before its last part
@@ -318,7 +325,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         created.RequiredDepthAtCredit = created.IsCoinbase ? Math.Max(BtcAttestRules.Depth, BtcAttestRules.CoinbaseMaturity)
                             : created.VaultMade ? BtcAttestRules.Depth : depthOf(effect.BitcoinHeight);
                     created.BacksNothing = vfxHeight >= Globals.CoinBacksHeight
-                        && !BtcVaultKeys.Backs(created, BtcAttestStore.ScriptRowOfCoin(created, db), created.VaultMade && MadeFromBacking(outcome.Effects, effect, db));
+                        && !BtcVaultKeys.Backs(created, BtcAttestStore.ScriptRowOfCoin(created, db), created.VaultMade && MadeFromBacking(outcome.Effects, effect, db), vfxHeight);
                     created.Status = BtcWithdrawals.SetHolders(created, db) ? VaultCoinStatus.Pinned : VaultCoinStatus.Unspent;
                     BtcAttestStore.SaveCoin(created, existing, db);
                 }

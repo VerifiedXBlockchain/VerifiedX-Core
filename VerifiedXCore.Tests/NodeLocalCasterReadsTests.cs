@@ -73,9 +73,10 @@ namespace VerifiedXCore.Tests
             {
                 // The committee as the chain carried it. Only the store's pure checks of a record's own fields and
                 // signatures (a run's records, and an election or seed reset the run that starts the chain keeps), and a
-                // name: nothing this node holds.
+                // name: nothing this node holds. And the hash of the anchor the release ships (ShippedAnchor), a constant
+                // of the release, the same on every node.
                 ["CasterMembershipStore.BootstrapResetChangeType"] = 2,
-                ["CasterMembershipStore.ComputeRecordHash"] = 2,
+                ["CasterMembershipStore.ComputeRecordHash"] = 3,
                 ["CasterMembershipStore.FieldHoldingTheSeparator"] = 2,
                 ["CasterMembershipStore.ValidateSuccessor"] = 1,
                 ["CasterMembershipStore.ValidateBootstrapReset"] = 1,

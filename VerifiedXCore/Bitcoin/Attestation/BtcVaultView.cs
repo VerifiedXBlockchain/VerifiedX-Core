@@ -123,6 +123,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 ReleaseFeesSats = total.ReleaseFeeSats,
                 // Bitcoin fees of moving the vault's coins to a new key (plan 8.8); they fall on the owner's figure.
                 SweepFeesSats = total.SweepFeeSats,
+                // Sweep fees not paid yet, kept back from what the owner can spend (from VaultAccountingV3Height at the most a sweep
+                // can be fixed or raised to): the owner's figure is held at least this far above the holders' due.
+                SweepFeesKeptBackSats = BtcWithdrawals.SweepFeesAhead(scUID, null, (Globals.LastBlock?.Height ?? 0) + 1),
                 // What the vault has paid back to requesters of settled withdrawals of the share of a shortfall they were not paid.
                 ShareReturnSats = total.ShareReturnSats,
                 // What settled payments recorded as owed and the vault has not paid back: paid first when it holds more than it owes.

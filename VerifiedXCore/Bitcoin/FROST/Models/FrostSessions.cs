@@ -53,6 +53,8 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// </summary>
         [Newtonsoft.Json.JsonIgnore]
         public SemaphoreSlim Gate { get; } = new(1, 1);
+        /// <summary>Held while the ceremony's step is moved on, and while it is judged and given up for a newcomer (FrostSessionStorage.EvictDkg).</summary>
+        internal readonly object StageGate = new();
 
         /// <summary>How many requests for this session's result are being answered at once, by the network they come from.</summary>
         [Newtonsoft.Json.JsonIgnore]
@@ -376,6 +378,43 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// </summary>
         public const int MAX_REKEY_DKG_SESSIONS = 100;
 
+        /// <summary>
+        /// How many re-keys may be under way here: <see cref="MAX_REKEY_DKG_SESSIONS"/>, or two places for every key due for
+        /// replacement when more are due. A re-key starts only for a due key, and the turn holder of a due key takes the
+        /// place of a ceremony led out of turn (<see cref="RekeyPlaceToTake"/>), so with a place for each due key's turn
+        /// holder and its retry, seats holding the turns of some due keys can no longer keep every other due key out of the
+        /// room; each holds only its own keys' places, which refusing to take part would hold up anyway.
+        /// </summary>
+        public static int RekeyRoomSize() => Math.Max(MAX_REKEY_DKG_SESSIONS, MAX_REKEY_DKG_SESSIONS_PER_LEADER * DueKeysNow());
+
+        /// <summary>Tests only: how many keys are due, in place of the store.</summary>
+        internal static Func<int>? DueKeysForTests;
+        private static readonly object DueKeysGate = new();
+        private static (long Tip, int Count)? _dueKeys;
+
+        /// <summary>How many vault keys are due for replacement, read once per block.</summary>
+        private static int DueKeysNow()
+        {
+            if (DueKeysForTests != null) return DueKeysForTests();
+            var tip = Globals.LastBlock?.Height ?? 0;
+            lock (DueKeysGate)
+            {
+                if (_dueKeys is { } known && known.Tip == tip) return known.Count;
+                var count = 0;
+                try
+                {
+                    count = VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Db?.GetCollection<VerifiedXCore.Bitcoin.Attestation.VaultDepositScriptRow>(VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Scripts)
+                        .Count(x => x.RetiredAtVfxHeight == 0 && x.RekeyDueSinceVfxHeight > 0) ?? 0;
+                }
+                catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"The due keys could not be counted: {ex.Message}", "FrostSessionStorage.DueKeysNow"); }
+                _dueKeys = (tip, count);
+                return count;
+            }
+        }
+
+        /// <summary>Tests only.</summary>
+        internal static void ForgetDueKeys() { lock (DueKeysGate) _dueKeys = null; }
+
         /// <summary>The refusal when every re-key's place is taken and the start's leader does not hold its vault's turn.</summary>
         public const string RekeyRoomFullReason = "Maximum concurrent re-key ceremonies reached. Try again later.";
 
@@ -393,9 +432,21 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// <summary>Records that a ceremony went a step further here. A step already taken changes nothing, so no message keeps a place by being sent again.</summary>
         public static void MarkDkgStage(DKGSession s, int stage, long? nowSeconds = null)
         {
-            if (stage <= s.Stage) return;
-            s.Stage = stage;
-            s.LastProgressTimestamp = nowSeconds ?? TimeUtil.GetTime();
+            lock (s.StageGate)
+            {
+                if (stage <= s.Stage) return;
+                s.Stage = stage;
+                s.LastProgressTimestamp = nowSeconds ?? TimeUtil.GetTime();
+            }
+        }
+
+        /// <summary>
+        /// Gives up a creation for a newcomer's start, unless it has received its shares here (<see cref="DkgStage.SharesIn"/>):
+        /// judged and given up under the ceremony's own step lock, so a share batch that completes it meanwhile is never thrown away.
+        /// </summary>
+        public static bool EvictDkg(DKGSession s)
+        {
+            lock (s.StageGate) return s.Stage < DkgStage.SharesIn && AbortDkg(s);
         }
 
         /// <summary>
@@ -572,7 +623,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 return "This ceremony start is not recent. Sign a new one.";
             var rekey = !string.IsNullOrEmpty(rekeyOf);
             var underWay = sessions.Where(s => DkgIsUnderWay(s, nowSeconds) && string.IsNullOrEmpty(s.RekeyOf) != rekey).ToList();
-            if (countRoom && underWay.Count >= (rekey ? MAX_REKEY_DKG_SESSIONS : MAX_DKG_SESSIONS))
+            if (countRoom && underWay.Count >= (rekey ? RekeyRoomSize() : MAX_DKG_SESSIONS))
                 return rekey ? RekeyRoomFullReason : DkgRoomFullReason;
             if (string.IsNullOrEmpty(leaderAddress)) return null;
             if (!replacesHeld && DkgStartWasSeen(sessionId))
@@ -591,11 +642,18 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
 
         /// <summary>
         /// When every creation's place is taken: the ceremony whose place a start led by <paramref name="leaderAddress"/>
-        /// takes, or null. Only for a start its leader signed in full (the caller's check): a start signed only over
+        /// takes, or null. Places are ranked first by what their leader spent: the fees its address paid in the last
+        /// <see cref="DkgTicketBlocks"/> blocks (<see cref="LeaderTicketNow"/>; fees are burned, so this is spent for good),
+        /// for each place it holds here; then by what it holds. Holding funds alone, an attacker kept an owner out for as long
+        /// as it held more for each of the 200 places, at no cost; now an owner kept out can send a transaction with a fee
+        /// (to itself) once, and keeping it out costs more than that fee for every place, burned again every 50 blocks.
+        /// A ceremony that has received its shares here (<see cref="DkgStage.SharesIn"/>) is never given up: it ends or
+        /// lapses on its own shortly. Only for a start its leader signed in full (the caller's check): a start signed only over
         /// "{sessionId}.{leader}.{timestamp}" may carry a signature the leader gave a signing ceremony, and must not end
-        /// another owner's ceremony with the funds of a leader whose key its sender does not hold. Places are ranked by what their leader's account holds on chain for each place it holds here,
-        /// read now (funds moved to another key after a start count where they are now); the newcomer takes the lowest if it
-        /// holds strictly more for each place it would hold. Ties go to the ceremony that has gone fewest steps, then the
+        /// another owner's ceremony with the funds of a leader whose key its sender does not hold. Among leaders that spent
+        /// alike, places are ranked by what their leader's account holds on chain for each place it holds here, read now (funds
+        /// moved to another key after a start count where they are now); the newcomer takes the lowest if it ranks strictly
+        /// above it for each place it would hold. Ties go to the ceremony that has gone fewest steps, then the
         /// newest. A start's other limits (its leader's places, its network's) are judged before this.
         /// <para>
         /// Without it the places went to whoever came first: fresh keys holding one creation's fee each, from 25 networks,
@@ -604,25 +662,66 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// for each of the 200 places, for as long as it lasts; nothing is charged, and an owner kept out can hold more.
         /// </para>
         /// </summary>
-        public static DKGSession? DkgPlaceToTake(IEnumerable<DKGSession> sessions, long nowSeconds, string? leaderAddress, Func<string, decimal>? balanceOf = null)
+        public static DKGSession? DkgPlaceToTake(IEnumerable<DKGSession> sessions, long nowSeconds, string? leaderAddress, Func<string, decimal>? balanceOf = null, Func<string, decimal>? ticketOf = null)
         {
             if (string.IsNullOrEmpty(leaderAddress)) return null;
             var read = balanceOf ?? (a => LeaderBalanceNow(a, nowSeconds));
+            var spent = ticketOf ?? LeaderTicketNow;
             var places = sessions.Where(s => DkgIsUnderWay(s, nowSeconds) && string.IsNullOrEmpty(s.RekeyOf)).ToList();
             var held = places.GroupBy(s => s.LeaderAddress ?? "", StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
-            var balances = new Dictionary<string, decimal>(StringComparer.Ordinal);
-            decimal Each(string leader, int count)
+            var known = new Dictionary<string, (decimal Ticket, decimal Balance)>(StringComparer.Ordinal);
+            (decimal Ticket, decimal Balance) Each(string leader, int count)
             {
-                if (!balances.TryGetValue(leader, out var balance)) balances[leader] = balance = leader.Length == 0 ? 0M : read(leader);
-                return balance / Math.Max(1, count);
+                if (!known.TryGetValue(leader, out var of)) known[leader] = of = leader.Length == 0 ? (0M, 0M) : (spent(leader), read(leader));
+                return (of.Ticket / Math.Max(1, count), of.Balance / Math.Max(1, count));
             }
+            static bool Above((decimal Ticket, decimal Balance) a, (decimal Ticket, decimal Balance) b) =>
+                a.Ticket > b.Ticket || (a.Ticket == b.Ticket && a.Balance > b.Balance);
             var mine = Each(leaderAddress, (held.TryGetValue(leaderAddress, out var own) ? own : 0) + 1);
-            var lowest = places.Where(s => !string.Equals(s.LeaderAddress, leaderAddress, StringComparison.Ordinal))
+            var lowest = places.Where(s => !string.Equals(s.LeaderAddress, leaderAddress, StringComparison.Ordinal) && s.Stage < DkgStage.SharesIn)
                 .Select(s => (Session: s, Each: Each(s.LeaderAddress ?? "", held[s.LeaderAddress ?? ""])))
-                .OrderBy(x => x.Each).ThenBy(x => x.Session.Stage).ThenByDescending(x => x.Session.StartTimestamp).ThenBy(x => x.Session.SessionId, StringComparer.Ordinal)
+                .OrderBy(x => x.Each.Ticket).ThenBy(x => x.Each.Balance).ThenBy(x => x.Session.Stage).ThenByDescending(x => x.Session.StartTimestamp).ThenBy(x => x.Session.SessionId, StringComparer.Ordinal)
                 .FirstOrDefault();
-            return lowest.Session != null && mine > lowest.Each ? lowest.Session : null;
+            return lowest.Session != null && Above(mine, lowest.Each) ? lowest.Session : null;
         }
+
+        /// <summary>How many blocks back the fees a creation's leader paid count for its place in a full room.</summary>
+        public const int DkgTicketBlocks = 50;
+        private static readonly object TicketGate = new();
+        private static (long Tip, Dictionary<string, decimal> Fees)? _ticketFees;
+        /// <summary>Tests only: what each leader spent, in place of the blocks.</summary>
+        internal static Func<string, decimal>? TicketFeesForTests;
+
+        /// <summary>
+        /// The fees <paramref name="leader"/>'s address paid in the last <see cref="DkgTicketBlocks"/> blocks this node holds.
+        /// Read only when a creation room is full, once for every leader per new block. Node-local: a node that lacks a block
+        /// counts nothing for it, which only ranks that leader lower here.
+        /// </summary>
+        public static decimal LeaderTicketNow(string leader)
+        {
+            if (TicketFeesForTests != null) return TicketFeesForTests(leader);
+            var tip = Globals.LastBlock?.Height ?? 0;
+            lock (TicketGate)
+            {
+                if (_ticketFees is not { } known || known.Tip != tip)
+                {
+                    var fees = new Dictionary<string, decimal>(StringComparer.Ordinal);
+                    try
+                    {
+                        for (var h = Math.Max(0, tip - DkgTicketBlocks + 1); h <= tip; h++)
+                            foreach (var tx in VerifiedXCore.Data.BlockchainData.GetBlockByHeight(h)?.Transactions ?? new List<VerifiedXCore.Models.Transaction>())
+                                if (!string.IsNullOrEmpty(tx.FromAddress) && tx.Fee > 0)
+                                    fees[tx.FromAddress] = (fees.TryGetValue(tx.FromAddress, out var sum) ? sum : 0M) + tx.Fee;
+                    }
+                    catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"The fees of recent blocks could not be read: {ex.Message}", "FrostSessionStorage.LeaderTicketNow"); }
+                    _ticketFees = known = (tip, fees);
+                }
+                return known.Fees.TryGetValue(leader, out var paid) ? paid : 0M;
+            }
+        }
+
+        /// <summary>Tests only.</summary>
+        internal static void ForgetTicketFees() { lock (TicketGate) _ticketFees = null; }
 
         /// <summary>Tests only: the turn holder of a vault's due key, in place of BtcVaultKeyService.TurnHolder.</summary>
         internal static Func<string, string?>? RekeyTurnHolderForTests;
@@ -672,14 +771,18 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             {
                 var rekey = !string.IsNullOrEmpty(kept.RekeyOf);
                 if (DKGSessions.Values.Count(s => DkgIsUnderWay(s, nowSeconds) && string.IsNullOrEmpty(s.RekeyOf) != rekey)
-                    <= (rekey ? MAX_REKEY_DKG_SESSIONS : MAX_DKG_SESSIONS)) return true;
+                    <= (rekey ? RekeyRoomSize() : MAX_DKG_SESSIONS)) return true;
                 var others = DKGSessions.Values.Where(s => !ReferenceEquals(s, kept));
+                // A creation is given up only while it has not received its shares (EvictDkg, under its step lock); one that
+                // has by now leaves the next lowest, chosen again, to give its place.
+                bool GiveUp(DKGSession? v) => v != null && !ReferenceEquals(v, kept) && (rekey ? AbortDkg(v) : EvictDkg(v));
                 var victim = DkgIsUnderWay(chosen, nowSeconds) ? chosen
                     : rekey ? RekeyPlaceToTake(others, nowSeconds) : DkgPlaceToTake(others, nowSeconds, kept.LeaderAddress);
-                if (victim != null && !ReferenceEquals(victim, kept) && AbortDkg(victim))
+                if (GiveUp(victim)) { gaveUp = victim; return true; }
+                if (!rekey && victim != null)
                 {
-                    gaveUp = victim;
-                    return true;
+                    var next = DkgPlaceToTake(DKGSessions.Values.Where(s => !ReferenceEquals(s, kept) && !ReferenceEquals(s, victim)), nowSeconds, kept.LeaderAddress);
+                    if (GiveUp(next)) { gaveUp = next; return true; }
                 }
                 AbortDkg(kept);
                 DKGSessions.TryRemove(new KeyValuePair<string, DKGSession>(kept.SessionId, kept));

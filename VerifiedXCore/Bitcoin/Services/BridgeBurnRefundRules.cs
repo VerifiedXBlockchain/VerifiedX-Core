@@ -36,7 +36,8 @@ namespace VerifiedXCore.Bitcoin.Services
         /// exit no unlock plan can pay, else none.
         /// </summary>
         public static string? VotedDestination(string? reason, string? destination) =>
-            reason == VBTCBridgeRefundState.UnpayableBtcDestinationReason || reason == VBTCBridgeRefundState.NoUnlockPlanReason ? destination ?? "" : null;
+            reason == VBTCBridgeRefundState.UnpayableBtcDestinationReason || reason == VBTCBridgeRefundState.NoUnlockPlanReason
+            || reason == VBTCBridgeRefundState.NoExitPlanReason ? destination ?? "" : null;
 
         /// <summary>
         /// What a caster signs to vote for a refund for <paramref name="reason"/>: the plain refund vote, the vote naming the
@@ -119,6 +120,10 @@ namespace VerifiedXCore.Bitcoin.Services
             if (refund.Reason == VBTCBridgeRefundState.NoUnlockPlanReason && height >= Globals.UnplannableBurnRefundHeight
                 && height >= Globals.BridgeUnpayableBurnRefundHeight)
                 return NoUnlockPlanRefusal(refund, height);
+            // From BridgeBurnOutcomeHeight an exit to Bitcoin no plan can pay is refunded, once its attestation is old enough:
+            // without it such a burn was neither paid nor refunded.
+            if (refund.Reason == VBTCBridgeRefundState.NoExitPlanReason && height >= Globals.BridgeBurnOutcomeHeight)
+                return NoPlanCanPay(refund.BurnId, vfxExit: false, refund.AmountSats, refund.Destination, height);
             return $"A bridge burn is not refunded for the reason \"{refund.Reason}\".";
         }
 
@@ -135,13 +140,59 @@ namespace VerifiedXCore.Bitcoin.Services
             if (refund.AmountSats < SmallestPositionSats)
                 return $"A burn of {refund.AmountSats} sats is below the smallest position ({SmallestPositionSats}); it is refunded for that reason, not this one.";
             var credited = height >= Globals.PoolUnlockCreditsAddressHeight ? BridgeTxRules.ResolveVfxDestination(refund.Destination) : refund.Destination;
-            if (string.IsNullOrEmpty(credited)) return "A refund of an exit to VFX no unlock plan can pay names the VFX destination of its burn.";
+            // From BridgeBurnOutcomeHeight a destination that names no VFX address (none, or a name no address holds) is one
+            // no unlock can credit, once its attestation is old enough for the name to be registered: such a burn was
+            // neither paid nor refunded.
+            if (string.IsNullOrEmpty(credited))
+                return height >= Globals.BridgeBurnOutcomeHeight
+                    ? AttestationWaitRefusal(refund.BurnId, vfxExit: true, height)
+                    : "A refund of an exit to VFX no unlock plan can pay names the VFX destination of its burn.";
             bool blocked;
             try { blocked = BridgePoolUnlockService.UnlockBlockedByMinimums(refund.AmountSats / 100_000_000M, height, credited); }
             catch (Exception ex) { return $"Whether a pool unlock can pay the burn could not be judged: {ex.Message}"; }
-            return blocked
-                ? null
-                : $"A pool unlock can pay {refund.AmountSats} sats to {refund.Destination}, or the locks cannot pay it at all; it is not refunded for the vaults' minimums.";
+            if (blocked) return null;
+            // From BridgeBurnOutcomeHeight also when no unlock plan pays it for any reason (full ledgers, keys that cannot
+            // sign), once its attestation is old enough: before, only the minimums alone refunded it.
+            if (height >= Globals.BridgeBurnOutcomeHeight && NoPlanCanPay(refund.BurnId, vfxExit: true, refund.AmountSats, credited, height) == null)
+                return null;
+            return $"A pool unlock can pay {refund.AmountSats} sats to {refund.Destination}, or the locks cannot pay it at all; it is not refunded for the vaults' minimums.";
+        }
+
+        /// <summary>
+        /// From <see cref="Globals.BridgeBurnOutcomeHeight"/>: why a burn is not refunded as one no plan can pay, or null. The
+        /// seats' attestation of its exit (to Bitcoin, or to VFX when <paramref name="vfxExit"/>) must be at least
+        /// <see cref="Globals.NoPlanRefundWaitBlocks"/> old, so a vault paused for a while, a key failing its count or
+        /// liquidity on its way makes the burn wait, not be refunded; and no plan on the committed locks may pay it (paused
+        /// vaults count as able to pay). Chain state only, the same on every node; the casters ask it too
+        /// (BurnExitConsensusService.RefundReasonFor), so they and the validators cannot disagree.
+        /// </summary>
+        public static string? NoPlanCanPay(string burnId, bool vfxExit, long amountSats, string? destination, long height)
+        {
+            if (AttestationWaitRefusal(burnId, vfxExit, height) is { } waits) return waits;
+            if (string.IsNullOrEmpty(destination)) return "A burn no plan can pay is refunded on its attested destination.";
+            bool noPlan;
+            try
+            {
+                noPlan = vfxExit
+                    ? BridgePoolUnlockService.NoUnlockPlanOnChain(amountSats / 100_000_000M, height, destination)
+                    : BridgePoolUnlockService.NoExitPlanOnChain(amountSats / 100_000_000M, height, destination);
+            }
+            catch (Exception ex) { return $"Whether a plan can pay the burn could not be judged: {ex.Message}"; }
+            return noPlan ? null : $"A plan on the committed locks can pay {amountSats} sats to {destination}; it is not refunded.";
+        }
+
+        /// <summary>
+        /// Why a burn is not yet refunded for want of a way to pay it, or null: the seats attest burns, its exit (to VFX when
+        /// <paramref name="vfxExit"/>) is attested, and the attestation is at least <see cref="Globals.NoPlanRefundWaitBlocks"/> old.
+        /// </summary>
+        public static string? AttestationWaitRefusal(string burnId, bool vfxExit, long height)
+        {
+            if (!BurnAttestations.Active(height)) return "A burn no plan can pay is refunded only while the seats attest burns.";
+            var row = BurnAttestations.Row(burnId, vfxExit ? BurnAttestations.PoolExit : BurnAttestations.BtcExit);
+            if (row == null) return $"Burn {burnId} has no attested exit.";
+            if (row.RecordedAtHeight > height - Globals.NoPlanRefundWaitBlocks)
+                return $"The burn's attestation (block {row.RecordedAtHeight}) is less than {Globals.NoPlanRefundWaitBlocks} blocks old; it waits for a plan first.";
+            return null;
         }
 
         /// <summary>The exit recorded for the burn when it carried the holder's least payout and was failed by rule (expired), else null.</summary>
@@ -178,7 +229,23 @@ namespace VerifiedXCore.Bitcoin.Services
             // Both refuse, so only the order of refusals changes.
             var (subOk, subReason) = BridgeTxRules.CheckSubmitter(tx.FromAddress, BridgeCasterConsensus.CountingCommitteeForHeight(height));
             if (!subOk) return subReason;
-            if (ReasonRefusal(refund, height) is { } reasonRefusal) return reasonRefusal;
+            // From BridgeBurnOutcomeHeight a refund is judged on what the seats attested for the burn's own exit (its kind,
+            // destination, amount and burner), never on the refund's own word: the destination it names must be the attested
+            // one, and its reason is judged on the attested destination. A committee majority could otherwise refund a
+            // payable exit, or a VFX exit under a Bitcoin reason.
+            var judgedOnRow = height >= Globals.BridgeBurnOutcomeHeight && BurnAttestations.Active(height);
+            if (judgedOnRow)
+            {
+                var kind = RefundsAVfxExit(refund.Reason) ? BurnAttestations.PoolExit : BurnAttestations.BtcExit;
+                // A refund pays no least payout: the attested one is not compared (an exit's default of 0 would refuse the
+                // refund of every burn that named one, MIN_PAYOUT_EXIT_FAILED's included).
+                var attestedMinimum = BurnAttestations.Row(refund.BurnId, kind)?.MinPayoutSats;
+                if (BurnAttestations.ExitRefusal(kind, refund.BurnId, refund.AmountSats, VotedDestination(refund.Reason, refund.Destination), attestedMinimum, refund.Burner, height) is { } notAttested)
+                    return notAttested;
+                var attested = BurnAttestations.Row(refund.BurnId, kind)!;
+                if (ReasonRefusal(refund with { Destination = attested.Destination ?? "" }, height) is { } attestedReasonRefusal) return attestedReasonRefusal;
+            }
+            else if (ReasonRefusal(refund, height) is { } reasonRefusal) return reasonRefusal;
 
             if (VBTCBridgeConsumedBurn.IsBurnUsedAnywhere(refund.BurnId) || VBTCBridgeRefundState.IsBurnRefunded(refund.BurnId))
                 return "This Base burn is already redeemed, held by an exit or refunded.";
@@ -190,9 +257,10 @@ namespace VerifiedXCore.Bitcoin.Services
                 voteMessage: v => VoteMessage(v.BaseBurnTxHash, refund.AmountSats, refund.Burner, refund.Reason, refund.Destination, v.Timestamp));
             if (!votesOk) return $"Caster consensus votes rejected for the bridge burn refund: {votesReason}";
 
-            // From the seats' roles height two thirds of P attest the burn and its burner first (TM-X2).
-            if (BurnAttestations.ExitRefusal(BurnAttestations.Refund, refund.BurnId, refund.AmountSats, null, null, refund.Burner, height) is { } notAttested)
-                return notAttested;
+            // From the seats' roles height two thirds of P attest the burn and its burner first (TM-X2); from
+            // BridgeBurnOutcomeHeight on the row of its exit kind, above.
+            if (!judgedOnRow && BurnAttestations.ExitRefusal(BurnAttestations.Refund, refund.BurnId, refund.AmountSats, null, null, refund.Burner, height) is { } refundNotAttested)
+                return refundNotAttested;
 
             // Admission only: a block is judged on the committee's votes, never on a live answer from Base.
             if (BridgeBurnEvidencePolicy.ShouldQueryBase(blockHeight, BaseBridgeService.IsBridgeConfigured))
