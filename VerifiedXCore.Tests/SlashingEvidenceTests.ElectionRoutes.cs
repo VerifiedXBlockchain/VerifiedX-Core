@@ -484,7 +484,7 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// A lone text kept while the chain stalled at the tip, then seen in a record that ratified, is marked ratified on the
         /// row kept. The chain then moved on in a second (the blocks read no stall there), and after a restart the store's
-        /// cleanup keeps that row; another elector's lone text for the same election, never ratified, is dropped.
+        /// cleanup keeps that row, as it keeps another elector's lone text this version kept, never ratified.
         /// </summary>
         [Fact]
         public async Task ALoneTextLaterSeenRatified_SurvivesTheCleanupAfterARestart()
@@ -517,10 +517,10 @@ namespace VerifiedXCore.Tests
                     for (var i = 0; i < 3; i++) Assert.True(await Take(Next()));
                     Assert.Contains($"did not stall at {effective - 1}", VreeElection.NeverOpenedRefusal(Passing(effective, 2, 0)));
                     EvidenceWatcher.ForgetForTests();   // as a restart
-                    Assert.Equal(4, EvidenceWatcher.ElectionTextsHeldForTests());   // the four signers of the ratified record
+                    Assert.Equal(5, EvidenceWatcher.ElectionTextsHeldForTests());   // the four signers of the ratified record, and the lone one
                 });
-                Assert.Equal(1, ElectionTextsOf(alone));
-                Assert.Equal(0, ElectionTextsOf(never));
+                Assert.True(Assert.Single(ElectionTexts(alone)).Ratified);
+                Assert.False(Assert.Single(ElectionTexts(never)).Ratified);
             }
             finally { restore(); Globals.LastBlockAddedTimestamp = priorAdded; }
         }

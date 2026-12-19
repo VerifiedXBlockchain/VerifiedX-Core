@@ -275,7 +275,8 @@ namespace VerifiedXCore.Services
         {
             if (_tally != null) return _tally;
             var tally = new ElectionTally();
-            foreach (var row in elections.FindAll()) tally.Add(row.Signer, row.Epoch, row.EpochCap);
+            // A text of an earlier version names no epoch (and the store reads an empty one back as none): its own group, no room.
+            foreach (var row in elections.FindAll()) tally.Add(row.Signer ?? "", row.Epoch ?? "", row.EpochCap);
             return _tally = tally;
         }
 
@@ -622,7 +623,7 @@ namespace VerifiedXCore.Services
                             {
                                 if (GivingWay(elections, tally, sig.SignerAddress) is not { } giving) continue;
                                 elections.Delete(giving.Key);
-                                tally.Remove(giving.Signer, giving.Epoch);
+                                tally.Remove(giving.Signer ?? "", giving.Epoch ?? "");
                             }
                             elections.Insert(new WatchedElection
                             {
