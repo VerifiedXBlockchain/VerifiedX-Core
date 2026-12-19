@@ -400,15 +400,19 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             lock (DueKeysGate)
             {
                 if (_dueKeys is { } known && known.Tip == tip) return known.Count;
-                var count = 0;
                 try
                 {
-                    count = VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Db?.GetCollection<VerifiedXCore.Bitcoin.Attestation.VaultDepositScriptRow>(VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Scripts)
+                    var count = VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Db?.GetCollection<VerifiedXCore.Bitcoin.Attestation.VaultDepositScriptRow>(VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Scripts)
                         .Count(x => x.RetiredAtVfxHeight == 0 && x.RekeyDueSinceVfxHeight > 0) ?? 0;
+                    _dueKeys = (tip, count);
+                    return count;
                 }
-                catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"The due keys could not be counted: {ex.Message}", "FrostSessionStorage.DueKeysNow"); }
-                _dueKeys = (tip, count);
-                return count;
+                catch (Exception ex)
+                {
+                    // Not kept: the next start reads again, and meanwhile the last count read (or none) holds.
+                    VerifiedXCore.Utilities.ErrorLogUtility.LogError($"The due keys could not be counted: {ex.Message}", "FrostSessionStorage.DueKeysNow");
+                    return _dueKeys?.Count ?? 0;
+                }
             }
         }
 
