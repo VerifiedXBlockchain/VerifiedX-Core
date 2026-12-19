@@ -1325,20 +1325,26 @@ namespace VerifiedXCore.Bitcoin.FROST
                         // height a caller with neither is banned for good.
                         if (await ReadRefusedAsync(context, FrostReadAuth.DkgRound1, sessionId, DkgReaders(session), session.StartRemoteIp)) return;
 
-                        // Return all commitments collected so far
-                        var commitments = session.Round1Commitments.ToDictionary(kvp => kvp.Key, kvp => kvp.Value);
+                        // Return all commitments collected so far, or, to a participant pulling its Round 2 set
+                        // (FrostRound2Delivery), this node's own alone: after its Round 2 it holds every participant's.
+                        var ownOnly = context.Request.Query.ContainsKey(FrostRound2Delivery.OwnOnlyQuery);
+                        var me = Globals.ValidatorAddress;
+                        var commitments = ownOnly
+                            ? session.Round1Commitments.Where(kvp => kvp.Key == me).ToDictionary(kvp => kvp.Key, kvp => kvp.Value)
+                            : session.Round1Commitments.ToDictionary(kvp => kvp.Key, kvp => kvp.Value);
                         var requiredCount = (int)Math.Ceiling(session.ParticipantAddresses.Count * (session.RequiredThreshold / 100.0));
 
                         context.Response.StatusCode = StatusCodes.Status200OK;
-                        await context.Response.WriteAsync(JsonConvert.SerializeObject(new
+                        await context.Response.WriteAsync(JsonConvert.SerializeObject(new Dictionary<string, object>
                         {
-                            Success = true,
-                            Message = "Round 1 commitments retrieved",
-                            SessionId = sessionId,
-                            Commitments = commitments,
-                            CommitmentCount = commitments.Count,
-                            RequiredCount = requiredCount,
-                            ThresholdReached = commitments.Count >= requiredCount
+                            ["Success"] = true,
+                            ["Message"] = "Round 1 commitments retrieved",
+                            ["SessionId"] = sessionId,
+                            ["Commitments"] = commitments,
+                            ["CommitmentCount"] = commitments.Count,
+                            ["RequiredCount"] = requiredCount,
+                            ["ThresholdReached"] = commitments.Count >= requiredCount,
+                            [FrostRound2Delivery.CapabilityField] = true,
                         }, Formatting.Indented));
                     }
                     catch (Exception ex)
@@ -1404,8 +1410,10 @@ namespace VerifiedXCore.Bitcoin.FROST
                         using (var reader = new StreamReader(context.Request.Body))
                         {
                             var body = await reader.ReadToEndAsync();
+                            // A manifest is signed under its own tag (FrostRound2Delivery), so neither form's signature passes for the other.
+                            var asManifest = FrostRound2Delivery.IsManifest(context.Request.Headers);
                             if (session.LeaderSigned && !SignatureService.VerifySignature(session.ContentSigner ?? session.LeaderAddress,
-                                    FrostDkgLeaderAuth.ContentMessage("ROUND2", sessionId, body), context.Request.Headers[FrostDkgLeaderAuth.ContentSignatureHeader].ToString()))
+                                    FrostDkgLeaderAuth.ContentMessage(asManifest ? FrostRound2Delivery.ManifestTag : "ROUND2", sessionId, body), context.Request.Headers[FrostDkgLeaderAuth.ContentSignatureHeader].ToString()))
                             {
                                 context.Response.StatusCode = StatusCodes.Status403Forbidden;
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "This session's Round 2 set is signed by its leader." }));
@@ -1455,7 +1463,35 @@ namespace VerifiedXCore.Bitcoin.FROST
                             // Build BTreeMap<Identifier, Package> JSON that FROST native expects.
                             // Each commitment is a serialized round1::Package containing its own FROST Identifier.
                             // We parse each as a JSON object, extract the identifier, and use it as the map key.
-                            var addressCommitments = JsonConvert.DeserializeObject<Dictionary<string, string>>(body);
+                            Dictionary<string, string>? addressCommitments;
+                            if (asManifest)
+                            {
+                                // The set as the leader's hashes give it: carried, this node's own, or pulled from each origin.
+                                var (manifest, manifestRefusal) = FrostRound2Delivery.Parse(body, session.ParticipantAddresses);
+                                if (manifest == null)
+                                {
+                                    context.Response.StatusCode = StatusCodes.Status400BadRequest;
+                                    await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = manifestRefusal }));
+                                    return;
+                                }
+                                var (assembled, need) = await FrostRound2Delivery.AssembleAsync(manifest,
+                                    member => member == Globals.ValidatorAddress && session.Round1Commitments.TryGetValue(member, out var own) ? own : null,
+                                    (member, cancel) => FrostRound2Delivery.PullDkgCommitmentAsync(member, sessionId, cancel), context.RequestAborted);
+                                if (need.Count > 0)
+                                {
+                                    // Nothing is kept: the leader sends these, and the set is made again from the start.
+                                    context.Response.StatusCode = StatusCodes.Status409Conflict;
+                                    await context.Response.WriteAsync(JsonConvert.SerializeObject(new Dictionary<string, object>
+                                    {
+                                        ["Success"] = false,
+                                        ["Message"] = "Some commitments could not be got from their origins.",
+                                        [FrostRound2Delivery.NeedField] = need,
+                                    }));
+                                    return;
+                                }
+                                addressCommitments = assembled;
+                            }
+                            else addressCommitments = JsonConvert.DeserializeObject<Dictionary<string, string>>(body);
                             if (FrostRequestBodyLimits.CommitmentSetRefusal(addressCommitments) is { } setRefusal)
                             {
                                 context.Response.StatusCode = StatusCodes.Status400BadRequest;
