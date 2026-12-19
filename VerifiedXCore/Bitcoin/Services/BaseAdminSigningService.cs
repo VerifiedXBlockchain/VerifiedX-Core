@@ -126,7 +126,14 @@ namespace VerifiedXCore.Bitcoin.Services
                     {
                         var kept = BaseSignerSetPolicy.KeptForRemovalV6At(signingTip);
                         if (unnamed.FirstOrDefault(t => kept.Contains(t.ToLowerInvariant())) is { } seat)
-                            return Fail($"{seat} is kept on the V6 list (a seat, or a seat inside its exit hold); name it in NotSigningOnBase if it no longer signs on Base");
+                            return Fail($"{seat} is kept on the V6 list (a seat, or a seat an outage suspended); name it in NotSigningOnBase if it no longer signs on Base");
+                        // From the Base list rule a removal may not leave fewer than the floor on the contract (what the members'
+                        // veto cancels), unless the operator names the validators it removes as no longer signing.
+                        var ejectedNow = BaseSignerSetPolicy.EjectionsAt(signingTip).Keys.ToHashSet(StringComparer.Ordinal);
+                        if (unnamed.Any(t => !ejectedNow.Contains(t.ToLowerInvariant()))
+                            && BaseSignerSetPolicy.FloorV6(VerifiedXCore.Services.ValidatorSeats.ChangePointAtOrBelow(signingTip)) is int floor
+                            && view.Validators.Count - targets.Count(t => view.Validators.Contains(t, StringComparer.OrdinalIgnoreCase)) < floor)
+                            return Fail($"The removal would leave fewer than {floor} validators on the V6 list (two thirds of the seats' reference); name them in NotSigningOnBase if they no longer sign on Base");
                     }
                     else if (stillLive.LiveValidator(unnamed) is { } live)
                         return Fail($"{live} is still a registered vBTC validator (seen on VFX in the last {BaseSignerSetPolicy.RemovalLiveBlocks} blocks)");

@@ -157,7 +157,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 var pending = await PendingForSigningAsync();
                 if (pending == null) return (null, "Could not read the Base contract");
                 // Judged on what this node already knows of the pending removal: a request never makes it read Base for more.
-                if (LiveTargetOf(pending, tip, view.AdminNonce) == null) return (null, "No pending removal names a validator or caster that is still live");
+                if (LiveTargetOf(pending, tip, view.AdminNonce, view.Validators) == null) return (null, "No pending removal names a validator or caster that is still live");
                 return (new Authorized(VetoDigest(pending, view.AdminNonce, chainId, BaseBridgeService.ContractAddress), action, null, epoch, view.AdminNonce.ToString()), "");
             }
 
@@ -297,7 +297,7 @@ namespace VerifiedXCore.Bitcoin.Services
             if (!view.Validators.Contains(myBase, StringComparer.OrdinalIgnoreCase)) return (null, "Only a validator on the contract signs a cancellation");
             var pending = await PendingForSigningAsync();
             if (pending == null) return (null, "Could not read the Base contract");
-            if (LiveTargetOf(pending, tip, view.AdminNonce) == null) return (null, "No pending removal names a seat the list keeps");
+            if (LiveTargetOf(pending, tip, view.AdminNonce, view.Validators) == null) return (null, "No pending removal names a seat the list keeps");
             return (new Authorized(VetoDigest(pending, view.AdminNonce, BaseBridgeService.BaseChainId, BaseBridgeService.ContractAddress), "CANCEL", null, epoch, view.AdminNonce.ToString()), "");
         }
 
@@ -453,7 +453,8 @@ namespace VerifiedXCore.Bitcoin.Services
         /// From V5, also the first caster a caster replacement would seat that is not in the current caster record. Null
         /// for a removal proposed before V5: the contract never executes it.
         /// </summary>
-        internal static string? LiveTargetOf(BaseBridgeService.PendingRemoval pending, long tip, System.Numerics.BigInteger adminNonce)
+        internal static string? LiveTargetOf(BaseBridgeService.PendingRemoval pending, long tip, System.Numerics.BigInteger adminNonce,
+            IReadOnlyCollection<string>? contractValidators = null)
         {
             if (pending.Eta == 0 || pending.Nonce == 0) return null;
             // V6 (TM-B2): the Base list is the seats and seats in their hold. A removal naming one of them is hostile, unless
@@ -464,7 +465,20 @@ namespace VerifiedXCore.Bitcoin.Services
                 var kept = BaseSignerSetPolicy.KeptForRemovalV6At(tip);
                 var overridden = VerifiedXCore.Bitcoin.Models.BaseRemovalOverride.For(BaseBridgeService.ContractAddress, BaseBridgeService.BaseChainId,
                     pending, adminNonce, BaseRemovalProposal.ProposedUnder(pending));
-                return pending.Validators.FirstOrDefault(v => kept.Contains((v ?? "").Trim().ToLowerInvariant()) && !overridden.Contains((v ?? "").Trim().ToLowerInvariant()));
+                if (pending.Validators.FirstOrDefault(v => kept.Contains((v ?? "").Trim().ToLowerInvariant()) && !overridden.Contains((v ?? "").Trim().ToLowerInvariant())) is { } keptSeat)
+                    return keptSeat;
+                // From the Base list rule a removal that would leave fewer than the floor on the contract is cancelled too, as
+                // the changes this node signs never do (an ejected seat's removal is left to run; so is what the operator named).
+                if (contractValidators != null && BaseSignerSetPolicy.FloorV6(VerifiedXCore.Services.ValidatorSeats.ChangePointAtOrBelow(tip)) is int floor)
+                {
+                    var ejected = BaseSignerSetPolicy.EjectionsAt(tip).Keys.ToHashSet(StringComparer.Ordinal);
+                    var targets = pending.Validators.Select(v => (v ?? "").Trim().ToLowerInvariant())
+                        .Where(v => contractValidators.Contains(v, StringComparer.OrdinalIgnoreCase)).Distinct().ToList();
+                    if (contractValidators.Count - targets.Count < floor
+                        && targets.FirstOrDefault(v => !ejected.Contains(v) && !overridden.Contains(v)) is { } belowFloor)
+                        return belowFloor;
+                }
+                return null;
             }
             var live = BaseSignerSetPolicy.LiveForRemovalAt(tip);
             if (live.LiveCaster(pending.Casters) is { } caster) return caster;
@@ -607,7 +621,7 @@ namespace VerifiedXCore.Bitcoin.Services
             // while a removal this node's operator signed waits on it).
             if (VerifiedXCore.Bitcoin.Models.BaseRemovalOverride.WaitsOnTheProposalsNonce(BaseBridgeService.ContractAddress, pending, view.AdminNonce))
                 await BaseRemovalProposal.SearchAsync(pending);
-            if (LiveTargetOf(pending, tip, view.AdminNonce) is not { } live) return;
+            if (LiveTargetOf(pending, tip, view.AdminNonce, view.Validators) is not { } live) return;
 
             var seed = pending.Eta.ToString();
             var turn = members.OrderBy(m => BaseSignerSetPolicy.RankOf(seed, m), StringComparer.Ordinal).ToList().IndexOf(myBase.ToLowerInvariant());

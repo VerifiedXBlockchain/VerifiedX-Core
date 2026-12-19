@@ -113,8 +113,16 @@ namespace VerifiedXCore.Bitcoin.Services
                 .Where(r => r.ExitPointHeight > 0 && !members.Contains(r.Address)
                             && VerifiedXCore.Services.ValidatorBond.Holds(VerifiedXCore.Services.ValidatorBond.Row(r.Address), nextHeight))
                 .Select(r => r.Address);
+            // From the same rule, seats an outage suspended (finality or attestation) stay on the target while the reference counts
+            // them: taken off at once, one outage left the list to the few seats that kept signing, a minority that mints alone.
+            var suspended = changePoint >= Globals.BaseListReferenceRuleHeight
+                ? VerifiedXCore.Services.ValidatorSeats.AllRows()
+                    .Where(r => r.State == VerifiedXCore.Services.SeatState.Suspended && !r.IsS3C && !members.Contains(r.Address)
+                                && (r.SuspendedForFinality || VerifiedXCore.Bitcoin.Attestation.BtcReportOutage.IsSuspended(r.Address)))
+                    .Select(r => r.Address)
+                : Enumerable.Empty<string>();
             var contacts = SeatContactsV6(nextHeight - 1);
-            return members.Concat(departed)
+            return members.Concat(departed).Concat(suspended)
                 .Select(a => contacts.TryGetValue(a, out var c) ? BaseAddressOf(c.PublicKey).ToLowerInvariant() : "")
                 .Where(IsAddress).Distinct().OrderBy(a => a, StringComparer.Ordinal).Take(MaxValidatorsV6).ToList();
         }
@@ -176,14 +184,35 @@ namespace VerifiedXCore.Bitcoin.Services
             var adds = want.Except(have).OrderBy(a => a, StringComparer.Ordinal).ToList();
             var removes = have.Except(want).OrderBy(a => a, StringComparer.Ordinal).ToList();
             var alsoLeaving = (pendingRemoval ?? Enumerable.Empty<string>()).Select(a => (a ?? "").Trim().ToLowerInvariant()).Where(have.Contains).Distinct().ToList();
+            // From the Base list rule a change keeps at least FloorV6 of the validators already on the contract, a pending
+            // removal counted as gone and additions not counted (they may not land); when that bites, the removals made are
+            // drawn by the seed, not taken in address order (addresses can be ground).
+            var floor = FloorV6(changePoint);
+            if (floor != null && have.Count - removes.Count - alsoLeaving.Count(a => !removes.Contains(a, StringComparer.Ordinal)) < floor)
+                removes = removes.OrderBy(a => RankOf(drawSeed, a), StringComparer.Ordinal).ThenBy(a => a, StringComparer.Ordinal).ToList();
             var r = Math.Min(removes.Count, MaxChangeV6);
             int AddsBeside(int removed) => Math.Min(adds.Count, MaxChangeV6 - removed);
             int Leaving(int removed) => removed + alsoLeaving.Count(a => !removes.Take(removed).Contains(a, StringComparer.Ordinal));
             while (r > 0 && have.Count - Leaving(r) + AddsBeside(r) < MinValidators) r--;
+            while (floor != null && r > 0 && have.Count - Leaving(r) < floor) r--;
             var room = AddsBeside(r);
             var drawn = adds.Count <= room ? adds
                 : adds.OrderBy(a => RankOf(drawSeed, a), StringComparer.Ordinal).ThenBy(a => a, StringComparer.Ordinal).Take(room).OrderBy(a => a, StringComparer.Ordinal).ToList();
-            return new ChangeV6(changePoint, drawn, removes.Take(r).ToList());
+            return new ChangeV6(changePoint, drawn, removes.Take(r).OrderBy(a => a, StringComparer.Ordinal).ToList());
+        }
+
+        /// <summary>
+        /// From <see cref="Globals.BaseListReferenceRuleHeight"/>: the fewest validators a V6 change or removal may leave on the
+        /// contract at the change point <paramref name="changePoint"/>, two thirds of the seats' reference (rounded up) and
+        /// never below the contract's minimum. The reference falls only at the seats' pace (and by ejections), so the list
+        /// cannot shrink faster: a coalition under a third of the reference never holds two thirds of it. Null below the rule.
+        /// </summary>
+        public static int? FloorV6(long changePoint)
+        {
+            if (changePoint < Globals.BaseListReferenceRuleHeight) return null;
+            var set = VerifiedXCore.Services.ValidatorSeats.SetInForceAt(changePoint + 1);
+            if (set == null) return null;
+            return Math.Max(MinValidators, (int)((2L * set.Reference + 2) / 3));
         }
 
         /// <summary>
