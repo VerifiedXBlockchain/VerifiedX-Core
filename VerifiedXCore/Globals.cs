@@ -1761,6 +1761,18 @@ namespace VerifiedXCore
         public static long BridgeBurnOutcomeHeight = long.MaxValue;
         public const long BridgeBurnOutcomeTestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this height the seats attest a Base burn together with the Base block it is in, and no burn in a block below
+        /// <see cref="BaseBurnFloorBlock"/> is attested, so none is paid: a chain restarted with no record of the burns paid
+        /// before it would otherwise pay each of them again. Never before the seats' roles height (every payout needs the
+        /// attestation from there). Unset (long.MaxValue) on mainnet and testnet; on a restarted mainnet its genesis, with the
+        /// floor from the restart. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long BaseBurnFloorHeight = long.MaxValue;
+        public const long BaseBurnFloorTestnetHeight = long.MaxValue;
+        /// <summary>The lowest Base block a burn may be in to be attested (and paid) from <see cref="BaseBurnFloorHeight"/>.</summary>
+        public static long BaseBurnFloorBlock = 0;
+        public const long BaseBurnFloorTestnetBlock = 0;
+        /// <summary>
         /// VFX blocks a burn's exit attestation must be old before a refund for "no plan can pay it" is valid: about two days.
         /// A shorter wait on the custom testnet (GlobalsNetworkHeights).
         /// </summary>
