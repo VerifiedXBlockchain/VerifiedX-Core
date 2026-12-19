@@ -41,7 +41,8 @@ namespace VerifiedXCore.P2P
                 return;
             }
 
-            Globals.P2PPeerDict[peerIP] = Context;
+            // This connection takes the address's entry in one operation; the one it replaced is closed below.
+            var previousOnIp = ReplaceOnAddress(Globals.P2PPeerDict, peerIP, Context);
 
             //Save Peer here
             var peers = Peers.GetAll();
@@ -68,9 +69,9 @@ namespace VerifiedXCore.P2P
                 }
             }
 
-            if (Globals.P2PPeerDict.TryGetValue(peerIP, out var context) && context.ConnectionId != Context.ConnectionId)
+            if (previousOnIp != null && previousOnIp.ConnectionId != Context.ConnectionId)
             {
-                context.Abort();
+                previousOnIp.Abort();
             }
 
             await Clients.Caller.SendAsync("GetMessage", "IP", peerIP);
@@ -80,10 +81,31 @@ namespace VerifiedXCore.P2P
         public override async Task OnDisconnectedAsync(Exception? ex)
         {
             var peerIP = GetIP(Context);
-            Globals.P2PPeerDict.TryRemove(peerIP, out _);
+            // Only this connection's own entry: the newer connection that replaced it keeps its place.
+            Globals.P2PPeerDict.TryRemove(new KeyValuePair<string, HubCallerContext>(peerIP, Context));
         }
 
         #endregion
+
+        /// <summary>
+        /// Makes <paramref name="context"/> the entry for <paramref name="address"/> in <paramref name="registry"/> in one
+        /// operation and returns the entry it replaced (null when there was none), which the caller closes. Two
+        /// connections from one address arriving together each replace a different entry, so every one that is replaced
+        /// is closed and only the last one stays.
+        /// </summary>
+        internal static HubCallerContext? ReplaceOnAddress(ConcurrentDictionary<string, HubCallerContext> registry, string address, HubCallerContext context)
+        {
+            while (true)
+            {
+                if (registry.TryGetValue(address, out var prior))
+                {
+                    if (ReferenceEquals(prior, context)) return null;
+                    if (registry.TryUpdate(address, context, prior)) return prior;
+                }
+                else if (registry.TryAdd(address, context))
+                    return null;
+            }
+        }
 
         #region GetConnectedPeerCount
         public static int GetConnectedPeerCount()
@@ -166,6 +188,21 @@ namespace VerifiedXCore.P2P
                 return 1024;
             long size = 1024L + 2L * ((long)(tx.Data?.Length ?? 0) + (tx.Hash?.Length ?? 0) + (tx.ToAddress?.Length ?? 0)
                 + (tx.FromAddress?.Length ?? 0) + (tx.Signature?.Length ?? 0));
+            return (int)Math.Min(int.MaxValue, size);
+        }
+
+        /// <summary>
+        /// Queue cost of a text a peer sent as an argument: the two bytes a character its decoded text takes, and the
+        /// request's own 1,024, as <see cref="TransactionQueueCost"/> counts a transaction's text.
+        /// </summary>
+        public static int TextQueueCost(string? text) => (int)Math.Min(int.MaxValue, 1024L + 2L * (text?.Length ?? 0));
+
+        /// <summary>Queue cost of a list of texts a peer sent as an argument: each text's, and 64 bytes an entry for the list's own.</summary>
+        public static int TextQueueCost(IEnumerable<string?>? texts)
+        {
+            long size = 1024;
+            foreach (var text in texts ?? Enumerable.Empty<string?>())
+                size += 64 + 2L * (text?.Length ?? 0);
             return (int)Math.Min(int.MaxValue, size);
         }
 
@@ -495,8 +532,6 @@ namespace VerifiedXCore.P2P
                     // Evidence refused for good costs its relayer (EvidenceAdmission).
                     using var evidenceVerdict = EvidenceAdmission.Watch();
                     var result = "";
-
-                    var data = JsonConvert.SerializeObject(txReceived);
 
                     var ablList = Globals.ABL.ToList();
                     if (ablList.Exists(x => x == txReceived.FromAddress))

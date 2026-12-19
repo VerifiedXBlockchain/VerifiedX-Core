@@ -350,6 +350,9 @@ namespace VerifiedXCore.Services
                 if (Globals.BeaconPeerDict.TryRemove(ipAddress, out var beaconContext))
                     beaconContext?.Abort();
 
+                // Every other connection the address holds on the P2P port, hub or not.
+                VerifiedXCore.P2P.P2PConnectionLimits.Server.CloseAll(ipAddress);
+
                 // Disconnect from Fortis pool
                 if (Globals.FortisPool.TryGetFromKey1(ipAddress, out var pool))
                     pool.Value.Context?.Abort();

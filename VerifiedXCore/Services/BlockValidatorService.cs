@@ -124,6 +124,9 @@ namespace VerifiedXCore.Services
                 return true;
             if (reason == TransactionValidatorService.TX_ALREADY_SENT_REASON)
                 return false;
+            // Data no rule could read: refused the same on every node, whatever this node's state.
+            if (reason.StartsWith(TransactionValidatorService.UnreadableDataPrefix, StringComparison.Ordinal))
+                return false;
             if (reason.StartsWith("Duplicate nullifier", StringComparison.Ordinal))
                 return false;
             if (reason.StartsWith("Duplicate withdrawal request", StringComparison.Ordinal))
@@ -661,6 +664,8 @@ namespace VerifiedXCore.Services
         /// </summary>
         private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> _refusedForItsContents = new(StringComparer.Ordinal);
         private const long RefusedForItsContentsKeptBlocks = 100;
+        /// <summary>The longest hash noted: a block hash, SHA-256 written as hex.</summary>
+        private const int MaxNotedHashLength = 64;
 
         /// <summary>
         /// Notes a refusal for a fault in the block's own contents. Called only after its producer's signature over its hash
@@ -670,6 +675,8 @@ namespace VerifiedXCore.Services
         private static void NoteRefusedForItsContents(Block block)
         {
             if (block.Height == 0 || string.IsNullOrEmpty(block.Hash) || block.PrevHash != Globals.LastBlock.Hash) return;
+            // A block's hash is 64 hex characters: a longer one is no block's, and is not kept.
+            if (block.Hash.Length > MaxNotedHashLength) return;
             _refusedForItsContents[block.Hash] = block.Height;
             foreach (var stale in _refusedForItsContents.Where(kv => kv.Value < block.Height - RefusedForItsContentsKeptBlocks).Select(kv => kv.Key).ToList())
                 _refusedForItsContents.TryRemove(stale, out _);
@@ -1526,36 +1533,44 @@ namespace VerifiedXCore.Services
                                     catch { }
                                 }
 
-                                if (effectiveTxResult.Item1)
+                                // The block's own running guards: a throw caused by what the transaction says refuses it, as in VerifyTX.
+                                try
                                 {
-                                    var duplicateCreation = LedgerIntegrityRules.RegisterCreationInBlock(blkTransaction, blockCreatedContracts, block.Height);
-                                    if (duplicateCreation != null)
-                                        effectiveTxResult = (false, duplicateCreation);
+                                    if (effectiveTxResult.Item1)
+                                    {
+                                        var duplicateCreation = LedgerIntegrityRules.RegisterCreationInBlock(blkTransaction, blockCreatedContracts, block.Height);
+                                        if (duplicateCreation != null)
+                                            effectiveTxResult = (false, duplicateCreation);
+                                    }
+
+                                    if (effectiveTxResult.Item1 && LedgerIntegrityRules.RegisterNftStepInBlock(blkTransaction, blockNftSteps, block.Height) is { } nftStep)
+                                        effectiveTxResult = (false, nftStep);
+
+                                    // NEW-07: debits by one holder on one contract within the block may not exceed its balance.
+                                    if (effectiveTxResult.Item1)
+                                    {
+                                        var (debitOk, debitReason) = SameBlockDebitGuard.TryRegister(blkTransaction, blockDebitState);
+                                        if (!debitOk) effectiveTxResult = (false, debitReason);
+                                    }
+
+                                    if (effectiveTxResult.Item1)
+                                    {
+                                        var (attestOk, attestReason) = VerifiedXCore.Bitcoin.Attestation.BtcAttestBlockRules.TryRegister(blkTransaction, blockAttestState);
+                                        if (!attestOk) effectiveTxResult = (false, attestReason);
+                                    }
+
+                                    // Bridge: one redemption per Base burn and one draw per lock within a block
+                                    // (height-gated; see Globals.BridgeIntraBlockGuardHeight).
+                                    if (effectiveTxResult.Item1 && block.Height >= Globals.BridgeIntraBlockGuardHeight
+                                        && Bitcoin.Services.BridgeIntraBlockGuard.AppliesTo(blkTransaction.TransactionType))
+                                    {
+                                        var (bridgeOk, bridgeReason) = Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(blkTransaction, blockBridgeState, block.Height);
+                                        if (!bridgeOk) effectiveTxResult = (false, bridgeReason);
+                                    }
                                 }
-
-                                if (effectiveTxResult.Item1 && LedgerIntegrityRules.RegisterNftStepInBlock(blkTransaction, blockNftSteps, block.Height) is { } nftStep)
-                                    effectiveTxResult = (false, nftStep);
-
-                                // NEW-07: debits by one holder on one contract within the block may not exceed its balance.
-                                if (effectiveTxResult.Item1)
+                                catch (Exception guardEx) when (StateData.IsTransactionDataFault(guardEx))
                                 {
-                                    var (debitOk, debitReason) = SameBlockDebitGuard.TryRegister(blkTransaction, blockDebitState);
-                                    if (!debitOk) effectiveTxResult = (false, debitReason);
-                                }
-
-                                if (effectiveTxResult.Item1)
-                                {
-                                    var (attestOk, attestReason) = VerifiedXCore.Bitcoin.Attestation.BtcAttestBlockRules.TryRegister(blkTransaction, blockAttestState);
-                                    if (!attestOk) effectiveTxResult = (false, attestReason);
-                                }
-
-                                // Bridge: one redemption per Base burn and one draw per lock within a block
-                                // (height-gated; see Globals.BridgeIntraBlockGuardHeight).
-                                if (effectiveTxResult.Item1 && block.Height >= Globals.BridgeIntraBlockGuardHeight
-                                    && Bitcoin.Services.BridgeIntraBlockGuard.AppliesTo(blkTransaction.TransactionType))
-                                {
-                                    var (bridgeOk, bridgeReason) = Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(blkTransaction, blockBridgeState, block.Height);
-                                    if (!bridgeOk) effectiveTxResult = (false, bridgeReason);
+                                    effectiveTxResult = (false, TransactionValidatorService.UnreadableDataPrefix + $"{guardEx.GetType().Name}: {guardEx.Message}");
                                 }
 
                                 if(effectiveTxResult.Item1 == false)
@@ -2440,24 +2455,31 @@ namespace VerifiedXCore.Services
                             if (!MempoolNullifierTracker.TryAddBlockScopedNullifiers(transaction, blockPrivateNullifierKeys, out var nulErr, block.Height))
                                 effectiveTxResult = (false, nulErr ?? "Duplicate nullifier within block.");
                         }
-                        if (effectiveTxResult.Item1 && block.Height >= Globals.BridgeIntraBlockGuardHeight
-                            && Bitcoin.Services.BridgeIntraBlockGuard.AppliesTo(transaction.TransactionType))
+                        try
                         {
-                            var (bridgeOk, bridgeReason) = Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(transaction, blockBridgeStateTask, block.Height);
-                            if (!bridgeOk) effectiveTxResult = (false, bridgeReason);
+                            if (effectiveTxResult.Item1 && block.Height >= Globals.BridgeIntraBlockGuardHeight
+                                && Bitcoin.Services.BridgeIntraBlockGuard.AppliesTo(transaction.TransactionType))
+                            {
+                                var (bridgeOk, bridgeReason) = Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(transaction, blockBridgeStateTask, block.Height);
+                                if (!bridgeOk) effectiveTxResult = (false, bridgeReason);
+                            }
+                            if (effectiveTxResult.Item1)
+                            {
+                                var (debitOk, debitReason) = SameBlockDebitGuard.TryRegister(transaction, blockDebitStateTask);
+                                if (!debitOk) effectiveTxResult = (false, debitReason);
+                            }
+                            if (effectiveTxResult.Item1)
+                            {
+                                var (attestOk, attestReason) = VerifiedXCore.Bitcoin.Attestation.BtcAttestBlockRules.TryRegister(transaction, blockAttestStateTask);
+                                if (!attestOk) effectiveTxResult = (false, attestReason);
+                            }
+                            if (effectiveTxResult.Item1 && LedgerIntegrityRules.RegisterNftStepInBlock(transaction, blockNftStepsTask, block.Height) is { } nftStepTask)
+                                effectiveTxResult = (false, nftStepTask);
                         }
-                        if (effectiveTxResult.Item1)
+                        catch (Exception guardEx) when (StateData.IsTransactionDataFault(guardEx))
                         {
-                            var (debitOk, debitReason) = SameBlockDebitGuard.TryRegister(transaction, blockDebitStateTask);
-                            if (!debitOk) effectiveTxResult = (false, debitReason);
+                            effectiveTxResult = (false, TransactionValidatorService.UnreadableDataPrefix + $"{guardEx.GetType().Name}: {guardEx.Message}");
                         }
-                        if (effectiveTxResult.Item1)
-                        {
-                            var (attestOk, attestReason) = VerifiedXCore.Bitcoin.Attestation.BtcAttestBlockRules.TryRegister(transaction, blockAttestStateTask);
-                            if (!attestOk) effectiveTxResult = (false, attestReason);
-                        }
-                        if (effectiveTxResult.Item1 && LedgerIntegrityRules.RegisterNftStepInBlock(transaction, blockNftStepsTask, block.Height) is { } nftStepTask)
-                            effectiveTxResult = (false, nftStepTask);
                         rejectBlock = effectiveTxResult.Item1 == false ? rejectBlock = true : false;
                         if (rejectBlock)
                         {

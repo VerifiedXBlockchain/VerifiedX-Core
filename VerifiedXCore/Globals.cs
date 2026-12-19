@@ -1690,6 +1690,14 @@ namespace VerifiedXCore
         public static long AttestationOutageSuspendHeight = long.MaxValue;
         public const long AttestationOutageSuspendTestnetHeight = 378_500L;
         /// <summary>
+        /// From this height a validator registration or heartbeat whose IsS3C is present must carry a JSON boolean (or null),
+        /// and the seats and the validator registry read IsS3C as a JSON boolean only (ConsensusData.StrictBool). Below it a
+        /// number or text there was read through a typed conversion, which throws for an integer past its range.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long CsReportV3RulesHeight = long.MaxValue;
+        public const long CsReportV3RulesTestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this block a Bitcoin report signer without a working own Bitcoin node (BtcNodeRpc) asks nobody which blocks are
         /// valid and signs no report (Bitcoin.Attestation.Net.BtcOwnNode); before it, it is warned and asks the public explorers.
         /// Signer behaviour, not a rule of the chain: no block or transaction means anything else from it. A height so that every

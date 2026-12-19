@@ -207,7 +207,7 @@ namespace VerifiedXCore.Tests
             finally { BtcWithdrawals.RewindStepForTests = null; }
             try
             {
-                Assert.False(applied);
+                Assert.Equal(!localFault, applied);                             // a throw the data causes is the same on every node: not an incomplete apply
                 Assert.Equal(at, Meta.EventsThroughHeight);                      // nothing was taken back
                 Assert.Equal(VaultCoinStatus.Unspent, Coin(deposit, 0).Status);
                 Assert.Equal(localFault, VBTCWithdrawalStoreRebuildService.HoldsBlocks());
