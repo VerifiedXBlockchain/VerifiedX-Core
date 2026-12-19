@@ -17,7 +17,7 @@ namespace VerifiedXCore.Tests
     /// The watcher's bounded stores and its send slot are not held by evidence the check refuses: pairs of a signer slashed
     /// (or, for an attestation, exited before it signed) are neither kept nor sent, and are kept until their window passes,
     /// taking no room: a new pair in a full store takes the place of one; a tick tries further due pairs when the check
-    /// refuses one for now, pairs never refused first; a full election store keeps the lowest rungs; a block's attestors'
+    /// refuses one for now, pairs never refused first; an elector's election texts take the place of its own only; a block's attestors'
     /// certificate entries are read before anyone else's, each caster's first that verifies.
     /// </summary>
     public partial class SlashingEvidenceTests
@@ -154,13 +154,13 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// A full election store keeps the lowest rungs: one elector's records for many rungs keep out no other elector's text
-        /// of a lower rung, whose second text still pairs; a text of a rung as high as the highest kept is not kept.
+        /// One elector's records for many rungs fill only its own share, of its lowest rungs: another elector's text is kept,
+        /// of a lower rung or a higher one, and its second text pairs.
         /// </summary>
         [Fact]
-        public async Task OneElectorsRecordsForManyRungs_KeepNoOtherElectorsLowerRungOut()
+        public async Task OneElectorsRecordsForManyRungs_KeepNoOtherElectorsTextOut()
         {
-            const int cap = 32;
+            const int cap = 32, share = EvidenceWatcher.MaxElectionTextsPerSigner;
             EvidenceWatcher.MaxElectionTextsForTests = cap;
             try
             {
@@ -174,7 +174,7 @@ namespace VerifiedXCore.Tests
                 var (epoch, prev) = Electorate(effective);
                 for (var rung = 0; rung < cap + 8; rung++)
                     VreeElection.ContentRefusal(epoch, prev, SignedBy(epoch.Build(prev, rung, effective), filler));
-                Assert.Equal(cap, EvidenceWatcher.ElectionTextsHeldForTests());
+                Assert.Equal(share, EvidenceWatcher.ElectionTextsHeldForTests());
 
                 VreeElection.ContentRefusal(epoch, prev, SignedBy(epoch.Build(prev, 1, effective), culprit));
                 VreeElection.ContentRefusal(epoch, prev, SignedBy(epoch.Build(prev, 1, effective + 1), culprit));
@@ -182,14 +182,14 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(SlashingEvidence.OffenceKey(culprit.Address, SlashingEvidence.ElectionKind, Epoch1, 1), pair.Key);
                 var (ok, why) = await TransactionValidatorService.VerifyTX(Sent(Signers[0], Newtonsoft.Json.Linq.JObject.Parse(pair.Evidence)));
                 Assert.True(ok, why);
-                Assert.Equal(cap, EvidenceWatcher.ElectionTextsHeldForTests());
+                Assert.Equal(share + 1, EvidenceWatcher.ElectionTextsHeldForTests());
 
-                // The highest rung kept is now cap - 2: a text of that rung or above is not kept.
+                // A rung above every one the filler kept is kept too, and pairs.
                 var other = Signers[3];
                 VreeElection.ContentRefusal(epoch, prev, SignedBy(epoch.Build(prev, cap - 2, effective), other));
                 VreeElection.ContentRefusal(epoch, prev, SignedBy(epoch.Build(prev, cap - 2, effective + 1), other));
-                Assert.Single(EvidenceWatcher.HeldPairs());
-                Assert.Equal(cap, EvidenceWatcher.ElectionTextsHeldForTests());
+                Assert.Equal(2, EvidenceWatcher.HeldPairs().Count);
+                Assert.Equal(share + 2, EvidenceWatcher.ElectionTextsHeldForTests());
             }
             finally
             {
@@ -199,13 +199,13 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// The same over several epochs (each a stall at its own block): one elector's records for many rungs in every epoch
-        /// keep out no other elector's text of a lower rung in any of them, whose second text still pairs; a text of a rung as
-        /// high as the highest kept, in any epoch, is not kept.
+        /// keep its share, of the latest epoch's lowest rungs, and no other elector's text out in any epoch, whose second text
+        /// still pairs.
         /// </summary>
         [Fact]
-        public async Task OneElectorsRecordsForManyRungsInManyEpochs_KeepNoOtherElectorsLowerRungOut()
+        public async Task OneElectorsRecordsForManyRungsInManyEpochs_KeepNoOtherElectorsTextOut()
         {
-            const int cap = 32, epochs = 4;
+            const int cap = 32, epochs = 4, share = EvidenceWatcher.MaxElectionTextsPerSigner;
             EvidenceWatcher.MaxElectionTextsForTests = cap;
             try
             {
@@ -227,8 +227,10 @@ namespace VerifiedXCore.Tests
                 foreach (var e in elections)
                     for (var rung = 0; rung < cap + 8; rung++)
                         VreeElection.ContentRefusal(e.Epoch, e.Prev, SignedBy(e.Epoch.Build(e.Prev, rung, e.Effective), filler));
-                Assert.Equal(cap, EvidenceWatcher.ElectionTextsHeldForTests());
-                var highestKept = cap / epochs - 1;   // the lowest rungs of every epoch are kept
+                var kept = DbContext.DB_Config.GetCollection<EvidenceWatcher.WatchedElection>(EvidenceWatcher.ElectionCollection).FindAll().ToList();
+                Assert.Equal(share, kept.Count);
+                Assert.All(kept, x => Assert.Equal(elections.Last().Effective, x.EffectiveFromHeight));
+                Assert.Equal(Enumerable.Range(0, share), kept.Select(x => x.Rung).OrderBy(r => r));
 
                 // The culprit's two texts for rung 1, in the first epoch and in the last: each pairs, and the check takes it.
                 foreach (var e in new[] { elections.First(), elections.Last() })
@@ -241,14 +243,13 @@ namespace VerifiedXCore.Tests
                     Assert.True(ok, why);
                 }
                 Assert.Equal(2, EvidenceWatcher.HeldPairs().Count);
-                Assert.Equal(cap, EvidenceWatcher.ElectionTextsHeldForTests());
 
-                // A text of a rung as high as the highest kept is not kept, in any epoch.
+                // Another elector's text of a rung above every one kept, in an epoch the filler holds nothing of, pairs.
                 var middle = elections[1];
-                VreeElection.ContentRefusal(middle.Epoch, middle.Prev, SignedBy(middle.Epoch.Build(middle.Prev, highestKept, middle.Effective), other));
-                VreeElection.ContentRefusal(middle.Epoch, middle.Prev, SignedBy(middle.Epoch.Build(middle.Prev, highestKept, middle.Effective + 1), other));
-                Assert.Equal(2, EvidenceWatcher.HeldPairs().Count);
-                Assert.Equal(cap, EvidenceWatcher.ElectionTextsHeldForTests());
+                VreeElection.ContentRefusal(middle.Epoch, middle.Prev, SignedBy(middle.Epoch.Build(middle.Prev, cap, middle.Effective), other));
+                VreeElection.ContentRefusal(middle.Epoch, middle.Prev, SignedBy(middle.Epoch.Build(middle.Prev, cap, middle.Effective + 1), other));
+                Assert.Equal(3, EvidenceWatcher.HeldPairs().Count);
+                Assert.Equal(share + 3, EvidenceWatcher.ElectionTextsHeldForTests());
             }
             finally
             {

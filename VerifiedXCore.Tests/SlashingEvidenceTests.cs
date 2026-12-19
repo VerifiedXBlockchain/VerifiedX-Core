@@ -100,11 +100,14 @@ namespace VerifiedXCore.Tests
 
         private static async Task<bool> Take(VfxBlock block) => await BlockValidatorService.ValidateBlock(Relayed(block), false);
 
+        /// <summary>Blocks are dated one second after their parent, not now (a chain dated in the past, <see cref="DateTheChainBack"/>).</summary>
+        private bool _blocksOneSecondApart;
+
         /// <summary>The next block with <paramref name="txs"/>, after its parent's time and certified by every member in the V2 text.</summary>
         private VfxBlock Next(params Transaction[] txs)
         {
             var block = NextBlock(null, null, txs);
-            if (block.Timestamp <= Globals.LastBlock.Timestamp)
+            if (_blocksOneSecondApart || block.Timestamp <= Globals.LastBlock.Timestamp)
             {
                 block.Timestamp = Globals.LastBlock.Timestamp + 1;
                 block.Hash = block.GetBlockHash();
@@ -1281,10 +1284,13 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// Elections stall at <paramref name="stall"/> on this chain: every validator active from block 1, aged, and the epoch
-        /// anchored at block 10. The committee in force (the anchor's) is not among the electors.
+        /// anchored at block 10. The committee in force (the anchor's) is not among the electors. The chain stood still there
+        /// (<see cref="StoodStillAt"/>; at <paramref name="stoodStillAt"/> when given), so the watcher keeps an elector's lone
+        /// text for it.
         /// </summary>
-        private void ElectionsFrom(long stall)
+        private void ElectionsFrom(long stall, long? stoodStillAt = null)
         {
+            StoodStillAt(stoodStillAt ?? stall);
             Globals.VrfSeedHeight = stall;
             Assert.NotNull(VrfSeed.SeedMaterialAt(VrfSeed.AnchorHeight(stall)));
             VrfSeed.ActiveAt = _ => Signers.Concat(Casters).Select(v => new VBTCValidator { ValidatorAddress = v.Address, IPAddress = "10.0.0.1", RegistrationBlockHeight = 1, IsActive = true }).ToList();

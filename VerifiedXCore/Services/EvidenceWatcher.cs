@@ -78,7 +78,7 @@ namespace VerifiedXCore.Services
             public string Signature { get; set; } = "";
             /// <summary>The text the signature was verified over.</summary>
             public string Payload { get; set; } = "";
-            /// <summary>The record's rung: in a full store the highest rung kept gives way to a lower one.</summary>
+            /// <summary>The record's rung: past its signer's share, the highest rung of its oldest epoch gives way to a lower one.</summary>
             public int Rung { get; set; }
         }
 
@@ -145,16 +145,25 @@ namespace VerifiedXCore.Services
         /// </summary>
         public const int MaxTextsPerHeight = MaxTextsPerSigner * ConsensusAttestationStore.MaxPerHeight;
         /// <summary>
-        /// First election texts kept on disk, one per elector, epoch and rung, inside the window. A full store keeps the lowest
-        /// rungs: a text of a lower rung than the highest kept takes that one's place, so an elector's records for rungs it
-        /// chose (any number of them) keep out no text of a lower rung, and a text of rung r is kept out only by this many of
-        /// rung r or below, at most r + 1 for each elector and epoch.
+        /// First election texts kept on disk, one per elector, epoch and rung, inside the window, a lone one only for a rung
+        /// that opened (<see cref="SawElectionRecord"/>). Each elector has its own share (<see cref="MaxElectionTextsPerSigner"/>),
+        /// and a text takes the place only of one of its own signer's: one elector's records for epochs and rungs it chose (any
+        /// number of them) keep out no other elector's text.
         /// </summary>
         public const int MaxElectionTexts = 4_096;
 
         /// <summary>Test seam: a smaller <see cref="MaxElectionTexts"/>.</summary>
         internal static int? MaxElectionTextsForTests;
         private static int ElectionTextsCap => MaxElectionTextsForTests ?? MaxElectionTexts;
+        /// <summary>
+        /// First election texts kept per elector: <see cref="MaxElectionTexts"/> shared by the most electors there can be: from
+        /// Globals.SeatRolesHeight electors are seats, and there are at most <see cref="MaxFinalityVoters"/> of them
+        /// (8 = 4,096 / 512). While no more electors than that hold texts, the store is never full before an elector's share
+        /// is; past that, an elector holding no text keeps none until texts leave the window. Past its share an elector's
+        /// new text takes the place of its own oldest epoch's highest rung, if the new one is of a later epoch or a lower rung.
+        /// </summary>
+        public const int MaxElectionTextsPerSigner = MaxElectionTexts / MaxFinalityVoters;
+
         /// <summary>The most voters a finality link has: P is at most this many seats (ValidatorSeats.MaxSeats as released).</summary>
         public const int MaxFinalityVoters = VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.MaxParticipants;
         /// <summary>
@@ -213,7 +222,7 @@ namespace VerifiedXCore.Services
             if (!ReferenceEquals(_electionsIndexedIn, db))
             {
                 elections.EnsureIndex(x => x.EffectiveFromHeight);
-                elections.EnsureIndex(x => x.Rung);
+                elections.EnsureIndex(x => x.Signer);
                 _electionsIndexedIn = db;
             }
             return elections;
@@ -445,8 +454,13 @@ namespace VerifiedXCore.Services
         /// An election record this node judged up to its signatures (<see cref="VreeElection.ContentRefusal"/>), with
         /// <paramref name="verified"/>, the signatures that judgement verified over <paramref name="payload"/>, each an
         /// elector's of <paramref name="epoch"/>, at most its ratifying count. Each is kept on disk as that elector's first text
-        /// for the epoch and rung (at most <see cref="MaxElectionTexts"/>, until its window passes), so a later record with
-        /// another text for one of them makes a pair, after a restart too. Nothing is verified here:
+        /// for the epoch and rung (at most <see cref="MaxElectionTextsPerSigner"/> per elector and <see cref="MaxElectionTexts"/>
+        /// in all, until its window passes), so a later record with another text for one of them makes a pair, after a restart
+        /// too. A text of a record that does not ratify is kept only for a rung that opened on this chain
+        /// (VreeElection.NeverOpenedRefusal): one elector's lone texts for blocks the chain moved through are not kept, so they
+        /// take no place in its share. The routes that take records from peers refuse a record with fewer signatures than any
+        /// election ratifies with before verifying any (VreeElection.IncomingRefusal); a record a relayed block carries is judged by the block's own check, and reaches
+        /// here as it did. Nothing is verified here:
         /// a record whose content is not the rung, or whose signatures do not verify, leaves nothing, and costs nothing more.
         /// Only records of the V2 election text, inside the window or announced ahead of it, are read.
         /// </summary>
@@ -463,6 +477,8 @@ namespace VerifiedXCore.Services
                     return;
                 var epochHash = ConsensusMessageFormatter.NormalizeHash(record.EpochHash);
                 var bare = WithoutSignatures(record);
+                // Two thirds of the electorate each checked the stall before they signed: a record that ratifies opened.
+                var opened = verified.Count >= epoch.RatifyNeeded || VreeElection.NeverOpenedRefusal(record) == null;
                 foreach (var sig in verified.Take(epoch.RatifyNeeded))
                 {
                     if (string.IsNullOrEmpty(sig?.SignerAddress) || string.IsNullOrEmpty(sig.Signature) || !epoch.Electors.ContainsKey(sig.SignerAddress)) continue;
@@ -474,12 +490,17 @@ namespace VerifiedXCore.Services
                         first = elections.FindById(key);
                         if (first == null)
                         {
-                            if (elections.Count() >= ElectionTextsCap)
+                            if (!opened) continue;
+                            // The signer's own share: at its share, or in a full store, its new text takes the place of its own
+                            // text of the oldest epoch and, of that epoch, the highest rung, when the new one is of a later
+                            // epoch or a lower rung; it is not kept otherwise, and never takes another signer's place.
+                            var own = elections.Find(x => x.Signer == sig.SignerAddress).ToList();
+                            if (own.Count >= MaxElectionTextsPerSigner || elections.Count() >= ElectionTextsCap)
                             {
-                                // Full: the highest rung kept gives way to a lower one; a rung as high or higher is not kept.
-                                var highest = elections.Query().OrderByDescending(x => x.Rung).Limit(1).FirstOrDefault();
-                                if (highest == null || highest.Rung <= record.Rung) continue;
-                                elections.Delete(highest.Key);
+                                var worst = own.OrderBy(x => x.EffectiveFromHeight).ThenByDescending(x => x.Rung).FirstOrDefault();
+                                if (worst == null || !(record.EffectiveFromHeight > worst.EffectiveFromHeight
+                                                       || (record.EffectiveFromHeight == worst.EffectiveFromHeight && record.Rung < worst.Rung))) continue;
+                                elections.Delete(worst.Key);
                             }
                             elections.Insert(new WatchedElection
                             {

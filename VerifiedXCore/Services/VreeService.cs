@@ -728,7 +728,10 @@ namespace VerifiedXCore.Services
         /// </summary>
         private static (string Ip, long HeadSeq, List<CasterMembershipRecord> Records)? ProbeRecords(VreeProbe probe, string? senderIp)
         {
-            var records = CasterMembershipStore.ValidRunFromHead((probe.Records ?? new List<CasterMembershipRecord>()).Where(r => r != null).Take(MaxProbeRecords));
+            // A lone election text for a rung that never opened here is left out before any of its signatures is verified: the run
+            // ends at its seq.
+            var records = CasterMembershipStore.ValidRunFromHead((probe.Records ?? new List<CasterMembershipRecord>()).Where(r => r != null).Take(MaxProbeRecords)
+                .Where(r => VreeElection.IncomingRefusal(r) == null));
             if (records.Count == 0) return null;
             return (senderIp ?? $"the prober {probe.Prober}", records.Max(r => r.RecordSeq), records);
         }

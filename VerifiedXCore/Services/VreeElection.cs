@@ -1208,6 +1208,68 @@ namespace VerifiedXCore.Services
             return tipAgeSeconds < ElectSeconds ? $"our tip is only {tipAgeSeconds}s old (need {ElectSeconds}s)" : null;
         }
 
+        /// <summary>
+        /// Node-local, read from this node's own blocks and stall clock: why an election record is for a rung that never opened
+        /// on this chain, or null. The evidence watcher keeps a lone text (one of a record that does not ratify) only for a
+        /// rung that opened, and the routes that take records from peers refuse such a record before any of its signatures is
+        /// verified (<see cref="IncomingRefusal"/>). Never part of a block's or evidence's validity.
+        /// <para>The stall is the one that opens an election: the chain stood <see cref="ElectSeconds"/> at the block before
+        /// the record's effective height E (<see cref="ViewAt"/>, <see cref="BindingRefusal"/>), and a rung opened by then is
+        /// at most one above the rung that stand gives (<see cref="ClockRungAt"/>; rule 6 of <see cref="SignRefusal"/>). For
+        /// the next block (E = tip + 1) it is this node's own stall clock, as <see cref="BindingRefusal"/> reads it
+        /// (<see cref="StallSeconds"/>; the rung from the tip's age, <see cref="TipTimestampAgeSeconds"/>). For a block this
+        /// node holds, the chain stood at E - 1 from when E - 1 arrived until E was in place. A validator crafts E once, right
+        /// after E - 1 arrives, and the block after E once E is the tip (<see cref="StallSeconds"/>): so the stand is read from
+        /// E's own time to the time of the block after it (for E at the tip, to when this node took it). E's time is not
+        /// moved by the stall that held E, so the block after a stall reads as an ordinary gap. A block stamped more than
+        /// BlockValidatorService.FutureBlockAllowanceSeconds ahead of the clock is refused, far below
+        /// <see cref="ElectSeconds"/>, so no producer can make a stall of a block the chain moved through. A producer that
+        /// stamps the block after E early shortens the reading; that keeps only lone texts out, never a record that ratifies.</para>
+        /// <para>Not refused: a record this node holds or its own block at E carries, and rung 0 of a rotation, which opens
+        /// at the lapse with no stall. Refused: a record above the next block (this node does not hold the block its stall is
+        /// at), and one whose blocks this node does not hold (it cannot be judged here, as <see cref="OwnChainCarries"/> cannot).</para>
+        /// </summary>
+        public static string? NeverOpenedRefusal(CasterMembershipRecord? r)
+        {
+            if (r == null || !IsElectionRecord(r) || (r.ChangeType == ScheduledRotationChangeType && r.Rung == 0)) return null;
+            var tip = Globals.LastBlock;
+            var effective = r.EffectiveFromHeight;
+            var rotation = r.ChangeType == ScheduledRotationChangeType;
+            if (tip == null || tip.Height < 0 || !Active(effective)) return null;
+            if (CasterMembershipStore.GetBySeq(r.RecordSeq) is { } held && string.Equals(held.RecordHash, r.RecordHash, StringComparison.OrdinalIgnoreCase)) return null;
+            if (effective > tip.Height + 1) return $"this node does not hold block {effective - 1}, where its stall would be";
+            long stood;
+            if (effective == tip.Height + 1)
+            {
+                stood = StallSeconds();
+                if (stood < ElectSeconds) return $"the chain is not stalled at {tip.Height}: it has stood {stood}s, and an election opens at {ElectSeconds}s";
+                var openNow = ClockRungAt(TipTimestampAgeSeconds(), rotation);
+                return r.Rung > openNow + 1 ? $"rung {r.Rung} is not open at {tip.Height}: the tip's age opens rung {openNow}" : null;
+            }
+            var carrier = BlockAt(effective);
+            if (carrier?.MembershipRecord != null && string.Equals(carrier.MembershipRecord.RecordHash, r.RecordHash, StringComparison.OrdinalIgnoreCase)) return null;
+            long? arrived = carrier == null ? null
+                : effective < tip.Height ? BlockAt(effective + 1)?.Timestamp
+                : Math.Max(carrier.Timestamp, Globals.LastBlockAddedTimestamp);
+            if (carrier == null || arrived == null) return $"this node does not hold the blocks at {effective} and {effective + 1}";
+            stood = arrived.Value - carrier.Timestamp;
+            if (stood < ElectSeconds) return $"the chain did not stall at {effective - 1}: it stood {stood}s there, and an election opens at {ElectSeconds}s";
+            var open = ClockRungAt(stood, rotation);
+            return r.Rung > open + 1 ? $"rung {r.Rung} never opened at {effective - 1}: the chain stood {stood}s there, which opens rung {open}" : null;
+        }
+
+        /// <summary>
+        /// What a route taking records from peers (an announce, a caster's probe, a membership pull, a history check) refuses
+        /// before any of its signatures is verified: an election record taking effect at or below the next block that carries fewer
+        /// signatures than any election ratifies with (<see cref="MinElectors"/>), for a rung that never opened
+        /// (<see cref="NeverOpenedRefusal"/>). A record that could ratify goes on to be judged as before, so what a node adopts
+        /// never rests on a block's time; a record above the next block is left to the rules that judge it there (a block that
+        /// carries it, CarriedRecordCompletion).
+        /// </summary>
+        public static string? IncomingRefusal(CasterMembershipRecord? r) =>
+            r != null && IsElectionRecord(r) && (r.Signatures?.Count ?? 0) < MinElectors && r.EffectiveFromHeight <= (Globals.LastBlock?.Height ?? -1) + 1
+                ? NeverOpenedRefusal(r) : null;
+
         // ── The record a block carries ──────────────────────────────────────────────────────────
 
         public enum CarriedVerdict { None, Valid, Invalid, CannotJudge }

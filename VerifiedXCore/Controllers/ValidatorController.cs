@@ -1663,6 +1663,9 @@ namespace VerifiedXCore.Controllers
         {
             if (record == null)
                 return BadRequest();
+            // A lone election text for a rung that never opened here: refused before any of its signatures is verified.
+            if (VreeElection.IncomingRefusal(record) is { } neverOpened)
+                return Conflict(neverOpened);
 
             // Wave 6: a valid seed-signed GENESIS is accepted even when the local store is empty —
             // this is how adopting the record arms a node's era. TryAppend validates everything.
