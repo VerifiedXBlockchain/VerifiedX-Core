@@ -175,6 +175,11 @@ namespace VerifiedXCore.Bitcoin.Services
             // as no allocations, so a node with that rule took a block that every node without it refused.
             if (at >= Globals.BridgeAllocationsDrawnHeight && UnreadableAllocations(jobj))
                 return (false, $"{UnreadableAllocationsPrefix}: its Allocations array cannot be read as allocations.");
+            // From Globals.TypeDefinedFieldsHeight one that names a lock it does not draw on is refused, as the mempool refuses
+            // it: the locks it names are claimed below and would keep out of the block the transactions that draw on them.
+            // Which locks are claimed is unchanged.
+            if (at >= Globals.TypeDefinedFieldsHeight && NamesLockItDoesNotDrawRefusal(tx.TransactionType, jobj) is { } namesLockNotDrawn)
+                return (false, namesLockNotDrawn);
             var lockIds = at >= Globals.BridgeAllocationsArrayHeight ? AllocatedLockIds(jobj) : ExtractLockIds(jobj, asApply: at >= Globals.PathAuditRulesHeight);
 
             // Check everything first, then register, so a rejected tx leaves the state untouched.
@@ -274,8 +279,9 @@ namespace VerifiedXCore.Bitcoin.Services
         public const string NamesLockItDoesNotDrawPrefix = "Bridge unlock or exit refused";
 
         /// <summary>
-        /// Node-local (the mempool and the block builder): why <paramref name="tx"/> names a lock for the block's guard to
-        /// claim that it does not draw on, or null. <see cref="TryRegister"/> claims every lock a bridge transaction's
+        /// The mempool and the block builder at every height, and a block from Globals.TypeDefinedFieldsHeight
+        /// (<see cref="TryRegister"/>): why <paramref name="tx"/> names a lock for the block's guard to claim that it does not
+        /// draw on, or null. <see cref="TryRegister"/> claims every lock a bridge transaction's
         /// Allocations and outer LockId name, so a transaction naming other holders' locks kept the exits drawing on them out
         /// of its block. Refused here:
         /// - a burn refund carrying Allocations or LockId: it draws on no lock and its own rules read neither field;
@@ -284,13 +290,11 @@ namespace VerifiedXCore.Bitcoin.Services
         ///   its builder writes the first allocation's lock there;
         /// - a bridge unlock carrying Allocations: it draws on its LockId, and its rules and its builder never use them.
         /// None of these is sent by an honest caster. The fields are found as TryRegister finds them (its two readers differ
-        /// only in how they read a date-shaped value). What a block may carry is unchanged.
+        /// only in how they read a date-shaped value). Below Globals.TypeDefinedFieldsHeight a block may carry them.
         /// </summary>
         public static string? NamesLockItDoesNotDrawRefusal(Transaction tx)
         {
-            if (tx == null || string.IsNullOrWhiteSpace(tx.Data)
-                || tx.TransactionType is not (TransactionType.VBTC_V2_BRIDGE_BURN_REFUND or TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK
-                    or TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC or TransactionType.VBTC_V2_BRIDGE_UNLOCK))
+            if (tx == null || string.IsNullOrWhiteSpace(tx.Data) || !NamesLocksOfItsOwn(tx.TransactionType))
                 return null;
             JObject jobj;
             try { jobj = ConsensusData.ParseObjectNoDates(tx.Data); }
@@ -298,7 +302,21 @@ namespace VerifiedXCore.Bitcoin.Services
             {
                 return null; // data the guard cannot read claims no lock there; the transaction's own rules refuse it
             }
-            switch (tx.TransactionType)
+            return NamesLockItDoesNotDrawRefusal(tx.TransactionType, jobj);
+        }
+
+        private static bool NamesLocksOfItsOwn(TransactionType type) =>
+            type is TransactionType.VBTC_V2_BRIDGE_BURN_REFUND or TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK
+                or TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC or TransactionType.VBTC_V2_BRIDGE_UNLOCK;
+
+        /// <summary>
+        /// <see cref="NamesLockItDoesNotDrawRefusal(Transaction)"/> on Data already read (by <see cref="TryRegister"/>, for a
+        /// block from Globals.TypeDefinedFieldsHeight).
+        /// </summary>
+        internal static string? NamesLockItDoesNotDrawRefusal(TransactionType type, JObject jobj)
+        {
+            if (!NamesLocksOfItsOwn(type)) return null;
+            switch (type)
             {
                 case TransactionType.VBTC_V2_BRIDGE_BURN_REFUND:
                     return jobj.ContainsKey("Allocations") || jobj.ContainsKey("LockId")

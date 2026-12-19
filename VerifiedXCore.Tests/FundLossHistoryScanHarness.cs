@@ -230,7 +230,7 @@ namespace VerifiedXCore.Tests
                     foreach (var tx in block.Transactions ?? new System.Collections.Generic.List<Transaction>())
                     {
                         if (tx?.Data == null || !tx.Data.Contains("\"Data\"")) continue;
-                        var uid = LedgerIntegrityRules.CreatedContractUid(tx);
+                        var uid = LedgerIntegrityRules.CreatedContractUid(tx, block.Height);
                         if (uid == null) continue;
                         var body = SmartContractDeployBinding.ReadPayload(tx.Data).Data;
                         if (string.IsNullOrEmpty(body)) continue;
@@ -304,7 +304,7 @@ namespace VerifiedXCore.Tests
                         if (tx == null) continue;
                         txs++;
                         var why = CallBackHashRefusal(tx) ?? LockIdRefusal(tx) ?? LedgerIntegrityRules.IdentifiersArePlainAscii(tx, long.MaxValue) ?? LedgerIntegrityRules.VbtcDataKeysAreDistinct(tx, long.MaxValue)
-                            ?? UidTextRefusal(tx);
+                            ?? UidTextRefusal(tx, block.Height);
                         if (why == null) continue;
                         refused++;
                         var key = tx.TransactionType.ToString();
@@ -345,11 +345,11 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>The contract-UID text the path-audit rules refuse, read from the transaction alone (no state look-up).</summary>
-        private static string? UidTextRefusal(Transaction tx)
+        private static string? UidTextRefusal(Transaction tx, long height)
         {
             try
             {
-                if (LedgerIntegrityRules.CreatedContractUid(tx)?.EndsWith('\n') == true) return "contract UID created with a final line break";
+                if (LedgerIntegrityRules.CreatedContractUid(tx, height)?.EndsWith('\n') == true) return "contract UID created with a final line break";
                 foreach (var uid in LedgerIntegrityRules.ReferencedContractUids(tx))
                     if (!uid.All(c => c >= 0x20 && c <= 0x7E)) return "named contract UID not plain ASCII: " + uid;
             }
@@ -452,7 +452,7 @@ namespace VerifiedXCore.Tests
                     blockTimes.Add((block.Height, block.Timestamp));
                     foreach (var tx in block.Transactions ?? new System.Collections.Generic.List<Transaction>())
                     {
-                        var created = tx?.Data == null ? null : LedgerIntegrityRules.CreatedContractUid(tx);
+                        var created = tx?.Data == null ? null : LedgerIntegrityRules.CreatedContractUid(tx, block.Height);
                         if (created != null && created.Length > longestUid.Length) { longestUid = created; longestUidHeight = block.Height; }
                         if (tx?.FromAddress == null || !tx.FromAddress.StartsWith("xRBX", StringComparison.Ordinal) || tx.TransactionType == TransactionType.RESERVE) continue;
                         reserveTxs++;

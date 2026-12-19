@@ -334,7 +334,7 @@ namespace VerifiedXCore.Services
                     {
                         txCount++;
                         hits.AddRange(CheckTransaction(tx, block.Height));
-                        var dup = LedgerIntegrityRules.RegisterCreationInBlock(tx, createdInBlock);
+                        var dup = LedgerIntegrityRules.RegisterCreationInBlock(tx, createdInBlock, block.Height);
                         if (dup != null)
                             hits.Add(new Hit(block.Height, tx.Hash ?? "", tx.TransactionType, "NEW-06 duplicate creation in block", dup));
                         try { TrackV1(tx, block.Height, v1, hits); } catch { }
