@@ -678,8 +678,10 @@ namespace VerifiedXCore.Tests
         public async Task AShieldAsAWalletMakesIt_IsAccepted_OnBothSidesOfTheShieldRules(bool rulesInForce)
         {
             var prior = (Globals.ShieldContractsNamedHeight, Globals.TransferInputsCapHeight);
+            var priorPrivacyGate = Globals.VbtcPrivacyDisableHeight;
             try
             {
+                Globals.VbtcPrivacyDisableHeight = long.MaxValue; // vBTC privacy on, whatever a test before set
                 await Start();
                 var vault = await CreateVault(H1 + 1);
                 await Deposit(vault.Script, 500_000);
@@ -692,7 +694,11 @@ namespace VerifiedXCore.Tests
                     Assert.True(admitted, $"{shield.TransactionType} at admission: {admittedWhy}");
                 }
             }
-            finally { (Globals.ShieldContractsNamedHeight, Globals.TransferInputsCapHeight) = prior; }
+            finally
+            {
+                (Globals.ShieldContractsNamedHeight, Globals.TransferInputsCapHeight) = prior;
+                Globals.VbtcPrivacyDisableHeight = priorPrivacyGate;
+            }
         }
 
         [Fact]
