@@ -275,11 +275,18 @@ namespace VerifiedXCore.Services
         /// The peer to ask for a block: among <paramref name="holders"/> (the peers that report its height), the highest
         /// whose height is no more than <paramref name="networkHeight"/> (<see cref="P2PClient.NetworkHeight"/>), so a
         /// peer that alone claims more is asked only for blocks no other peer has; <paramref name="usual"/> when none is.
-        /// Peers at the same height are taken in <see cref="PeerOrderKey"/> order.
+        /// Peers at the same height are taken in <see cref="PeerOrderKey"/> order, and a peer whose last answer was slow
+        /// (<see cref="AnsweredSlowly"/>) only when no other is.
         /// </summary>
         internal static NodeInfo CorroboratedSource(NodeInfo usual, IEnumerable<NodeInfo> holders, long networkHeight) =>
-            holders.Where(n => n != null && n.NodeHeight <= networkHeight).OrderByDescending(n => n.NodeHeight)
+            holders.Where(n => n != null && n.NodeHeight <= networkHeight).OrderBy(AnsweredSlowly).ThenByDescending(n => n.NodeHeight)
                 .ThenBy(n => PeerOrderKey(n.NodeIP), StringComparer.Ordinal).FirstOrDefault() ?? usual;
+
+        /// <summary>
+        /// Whether a peer's last answer to a block request took more than half the time allowed, within
+        /// <see cref="NO_PROGRESS_EXIT_SECONDS"/> (<see cref="NodeInfo.SlowAnswerUntil"/>, set in P2PClient.GetBlock).
+        /// </summary>
+        internal static bool AnsweredSlowly(NodeInfo node) => node.SlowAnswerUntil > TimeUtil.GetTime();
 
         /// <summary>
         /// The peer to ask for the block at the tip's next height when it has already been asked for
@@ -288,6 +295,7 @@ namespace VerifiedXCore.Services
         /// height) whose height is no more than <paramref name="networkHeight"/>, then each holder that alone claims more,
         /// and round again. A peer whose copy keeps being refused is then not the only one asked, and a peer that alone
         /// claims more is asked only once every other holder has been, but is still asked: it may be the one honest peer.
+        /// A holder whose last answer was slow (<see cref="AnsweredSlowly"/>) is moved past while any other is not.
         /// </summary>
         internal static NodeInfo TipRefetchSource(int refetch, NodeInfo usual, IEnumerable<NodeInfo> holders, long networkHeight)
         {
@@ -299,6 +307,11 @@ namespace VerifiedXCore.Services
             var inTurn = corroborated.Skip(from).Concat(corroborated.Take(from))
                 .Concat(distinct.Where(n => n.NodeHeight > networkHeight)).ToList();
             var at = usual == null ? -1 : inTurn.FindIndex(n => n.NodeIP == usual.NodeIP);
+            for (var step = 0; step < inTurn.Count; step++)
+            {
+                var next = inTurn[(int)((at + (long)refetch + step) % inTurn.Count)];
+                if (!AnsweredSlowly(next)) return next;
+            }
             return inTurn[(int)((at + (long)refetch) % inTurn.Count)];
         }
 

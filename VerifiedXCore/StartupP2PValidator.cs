@@ -81,7 +81,7 @@ namespace VerifiedXCore
             //app.UseHttpsRedirection();
 
             app.UseRouting();
-            app.UseWebSocketOnlyHubs(P2PConnectionLimits.ValidatorPortNegotiated);
+            app.UseWebSocketOnlyHubs();
 
             //app.UseAuthorization();
 

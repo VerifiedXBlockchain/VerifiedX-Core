@@ -837,7 +837,7 @@ namespace VerifiedXCore.P2P
                 if (node != null)
                 {
                     node.TotalDataSent += blockSize;
-                    node.SendingBlockTime += (DateTime.Now - startTime).Milliseconds;
+                    node.SendingBlockTime += (long)(DateTime.Now - startTime).TotalMilliseconds;
                 }
             }
 
@@ -849,6 +849,9 @@ namespace VerifiedXCore.P2P
         #endregion
 
         #region Get Block
+        /// <summary>How long a peer has to answer a request for one block. Test seam.</summary>
+        internal static int BlockRequestTimeoutMs = 10_000;
+
         public static async Task<Block> GetBlock(long height, NodeInfo node) //base example
         {
             //if (Interlocked.Exchange(ref node.IsSendingBlock, 1) != 0)
@@ -859,7 +862,7 @@ namespace VerifiedXCore.P2P
             Block Block = null;
             try
             {
-                var source = new CancellationTokenSource(10000);
+                var source = new CancellationTokenSource(BlockRequestTimeoutMs);
                 Block = await node.Connection.InvokeCoreAsync<Block>("SendBlock", args: new object?[] { height - 1 }, source.Token);
                 if (Block != null)
                 {
@@ -874,8 +877,12 @@ namespace VerifiedXCore.P2P
                 Interlocked.Exchange(ref node.IsSendingBlock, 0);
                 if (node != null)
                 {
+                    var took = (long)(DateTime.Now - startTime).TotalMilliseconds;
                     node.TotalDataSent += blockSize;
-                    node.SendingBlockTime += (DateTime.Now - startTime).Milliseconds;
+                    node.SendingBlockTime += took;
+                    // An answer that took more than half the time allowed: the peer is passed over for a while (BlockDownloadService).
+                    if (took > BlockRequestTimeoutMs / 2)
+                        node.SlowAnswerUntil = TimeUtil.GetTime() + BlockDownloadService.NO_PROGRESS_EXIT_SECONDS;
                 }
             }
 

@@ -191,6 +191,9 @@ namespace VerifiedXCore.Tests
             public static readonly System.Collections.Concurrent.ConcurrentQueue<(string Peer, long Height)> Asked = new();
             public static long AnsweredAtOnce;
             public static TaskCompletionSource Held = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            /// <summary>A peer that answers the tip's next block correctly but only after <see cref="SlowBy"/>.</summary>
+            public static string? Slow;
+            public static TimeSpan SlowBy;
 
             public async Task<Block> SendBlock(long previous)
             {
@@ -199,6 +202,8 @@ namespace VerifiedXCore.Tests
                 Asked.Enqueue((peer, height));
                 if (height != AnsweredAtOnce)
                     await Held.Task;
+                else if (peer == Slow)
+                    await Task.Delay(SlowBy);
                 return new Block { Height = height, Hash = $"refused-{peer}-{Guid.NewGuid():N}", PrevHash = "0", ChainRefId = "x", Transactions = new List<Transaction>() };
             }
         }
@@ -279,6 +284,108 @@ namespace VerifiedXCore.Tests
                 await host.StopAsync(TimeSpan.FromSeconds(2));
                 host.Dispose();
                 BlockDownloadService.BlockDict.Clear();
+                // A validation the loop started and did not wait for is over before the database is closed.
+                await BlockValidatorService.ValidateBlocks(true);
+                Globals.Nodes.Clear();
+                foreach (var (ip, node) in priorNodes) Globals.Nodes[ip] = node;
+                Globals.LastBlock = priorTip;
+                Globals.IsChainSynced = priorSynced;
+                P2PClient.UpdateMaxHeight(priorMax);
+            }
+        }
+
+        [Fact]
+        public void A_peer_whose_last_answer_was_slow_is_passed_over_while_another_holder_is_not()
+        {
+            var slow = Peer("10.0.0.5", 1_002);
+            slow.SlowAnswerUntil = VerifiedXCore.Utilities.TimeUtil.GetTime() + 60;
+            var holders = new List<NodeInfo> { slow, Peer("10.0.0.1", 1_002), Peer("10.0.0.2", 1_001) };
+
+            var usual = BlockDownloadService.CorroboratedSource(slow, holders, 1_002);
+            Assert.Equal("10.0.0.1", usual.NodeIP); // not the slow peer at the same height
+            var asked = Enumerable.Range(1, 6).Select(refetch => BlockDownloadService.TipRefetchSource(refetch, usual, holders, 1_002).NodeIP).ToList();
+            Assert.DoesNotContain("10.0.0.5", asked);
+
+            // When every holder answered slowly, they are still asked.
+            foreach (var holder in holders) holder.SlowAnswerUntil = slow.SlowAnswerUntil;
+            Assert.Contains(BlockDownloadService.CorroboratedSource(null!, holders, 1_002).NodeIP, new[] { "10.0.0.5", "10.0.0.1" });
+            Assert.NotNull(BlockDownloadService.TipRefetchSource(1, usual, holders, 1_002));
+        }
+
+        [Fact]
+        public async Task The_download_loop_passes_over_a_corroborated_source_that_answers_just_under_the_timeout()
+        {
+            const long tip = 2_000;
+            var priorNodes = Globals.Nodes.ToArray();
+            var priorTip = Globals.LastBlock;
+            var priorMax = P2PClient.MaxHeight();
+            var priorSynced = Globals.IsChainSynced;
+            var priorSalt = BlockDownloadService.PeerOrderSalt;
+            var priorTimeout = P2PClient.BlockRequestTimeoutMs;
+            BlockPeerHub.Asked.Clear();
+            BlockPeerHub.AnsweredAtOnce = tip + 1;
+            BlockPeerHub.Held = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            BlockPeerHub.Slow = "10.0.0.1";
+            BlockPeerHub.SlowBy = TimeSpan.FromMilliseconds(700);
+            P2PClient.BlockRequestTimeoutMs = 1_000; // the slow answer comes in under it, past its half
+
+            var host = new Microsoft.AspNetCore.Hosting.WebHostBuilder()
+                .UseKestrel(options => options.Listen(System.Net.IPAddress.Loopback, 0))
+                .ConfigureServices(services => { services.AddRouting(); services.AddSignalR(o => o.MaximumParallelInvocationsPerClient = 200); })
+                .Configure(app => { app.UseRouting(); app.UseEndpoints(endpoints => endpoints.MapHub<BlockPeerHub>("/blockchain")); })
+                .Build();
+            host.Start();
+            var port = new Uri(host.ServerFeatures.Get<Microsoft.AspNetCore.Hosting.Server.Features.IServerAddressesFeature>()!.Addresses.First()).Port;
+            var connections = new List<HubConnection>();
+            try
+            {
+                async Task<NodeInfo> Connected(string ip, long height)
+                {
+                    var connection = new HubConnectionBuilder().WithBoundedReplies()
+                        .WithUrl($"http://127.0.0.1:{port}/blockchain?peer={ip}", options =>
+                        {
+                            options.Transports = HubTransports.Allowed;
+                            options.StayAtItsHost();
+                        })
+                        .Build();
+                    await connection.StartAsync();
+                    connections.Add(connection);
+                    return new NodeInfo { NodeIP = ip, NodeHeight = height, Connection = connection };
+                }
+
+                var peers = new[] { await Connected("10.0.0.1", tip + 5), await Connected("10.0.0.2", tip + 5), await Connected("10.0.0.3", tip + 1) };
+                // A salt that makes the slow peer the first one asked.
+                do BlockDownloadService.PeerOrderSalt = System.Security.Cryptography.RandomNumberGenerator.GetBytes(16);
+                while (BlockDownloadService.CorroboratedSource(null!, peers, tip + 5).NodeIP != "10.0.0.1");
+
+                Globals.Nodes.Clear();
+                foreach (var peer in peers) Globals.Nodes[peer.NodeIP] = peer;
+                Globals.LastBlock = new Block { Height = tip, Hash = "tip" };
+                Globals.IsChainSynced = false;
+                BlockDownloadService.BlockDict.Clear();
+                P2PClient.UpdateMaxHeight(tip + 5);
+
+                await BlockDownloadService.GetAllBlocks().WaitAsync(TimeSpan.FromSeconds(60));
+
+                var tipAsks = BlockPeerHub.Asked.Where(a => a.Height == tip + 1).Select(a => a.Peer).ToList();
+                Assert.Equal(BlockDownloadService.MAX_TIP_REFETCHES_WITHOUT_PROGRESS, tipAsks.Count);
+                Assert.Equal("10.0.0.1", tipAsks[0]);
+                // After its slow answer it is not asked again while the others answer at once.
+                Assert.Equal(1, tipAsks.Count(a => a == "10.0.0.1"));
+                Assert.True(BlockDownloadService.AnsweredSlowly(peers[0]));
+            }
+            finally
+            {
+                BlockPeerHub.Held.TrySetResult();
+                BlockPeerHub.Slow = null;
+                P2PClient.BlockRequestTimeoutMs = priorTimeout;
+                BlockDownloadService.PeerOrderSalt = priorSalt;
+                foreach (var connection in connections) await connection.DisposeAsync();
+                await host.StopAsync(TimeSpan.FromSeconds(2));
+                host.Dispose();
+                BlockDownloadService.BlockDict.Clear();
+                // A validation the loop started and did not wait for is over before the database is closed.
+                await BlockValidatorService.ValidateBlocks(true);
                 Globals.Nodes.Clear();
                 foreach (var (ip, node) in priorNodes) Globals.Nodes[ip] = node;
                 Globals.LastBlock = priorTip;

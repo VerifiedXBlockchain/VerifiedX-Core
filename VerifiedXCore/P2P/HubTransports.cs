@@ -9,8 +9,8 @@ namespace VerifiedXCore.P2P
 {
     /// <summary>
     /// The node's hubs, on the P2P port and the validator port, are reached over WebSockets only, and the node's own hub
-    /// connections ask for nothing else. A WebSocket connection is one TCP connection, which the port's connection limits
-    /// count (<see cref="P2PConnectionLimits"/>). Long polling and server-sent events carry each hub connection over
+    /// connections ask for nothing else. A WebSocket connection is one TCP connection, which each port's connection guard
+    /// counts (<see cref="P2PConnectionLimits.Server"/>, <see cref="P2PConnectionLimits.ValidatorPort"/>). Long polling and server-sent events carry each hub connection over
     /// short HTTP requests instead, so one TCP connection could open many hub connections and fill each one's receive
     /// buffer, none of which the limits saw. A hub connection negotiated but not yet opened is held by the server too: it
     /// takes a place of the same limits until its socket opens or the server forgets it.
@@ -36,14 +36,13 @@ namespace VerifiedXCore.P2P
         /// On a hub's connection path (not its negotiate path) only the request that opens a WebSocket is taken; any
         /// other ends here with 405. The hub's own transport check refuses a long-polling or event-stream GET, but a POST
         /// to a negotiated connection that has no transport yet is written into that connection's buffer whatever the
-        /// hub allows. A negotiate takes a place of the limits that admitted its TCP connection (or of
-        /// <paramref name="negotiatedLimits"/> where no guard admits connections), before the server makes the hub
-        /// connection; with no place left the request is cut off, as the guard cuts off a connection it has no room for.
+        /// hub allows. A negotiate takes a place of the limits that admitted its TCP connection, before the server makes
+        /// the hub connection; with no place left the request is cut off, as the guard cuts off a connection it has no room for.
         /// The place is given back when the connection's socket opens (101), or once the server has forgotten a
         /// connection that was never opened (its DisconnectTimeout, which the server checks each second, and a second
         /// more). Placed after routing, so the request's endpoint is known.
         /// </summary>
-        public static IApplicationBuilder UseWebSocketOnlyHubs(this IApplicationBuilder app, P2PConnectionLimits? negotiatedLimits = null)
+        public static IApplicationBuilder UseWebSocketOnlyHubs(this IApplicationBuilder app)
         {
             var forgottenAfter = (app.ApplicationServices.GetService<IOptions<ConnectionOptions>>()?.Value.DisconnectTimeout
                                   ?? TimeSpan.FromSeconds(15)) + TimeSpan.FromSeconds(2);
@@ -57,7 +56,7 @@ namespace VerifiedXCore.P2P
                 }
                 if (endpoint.Metadata.GetMetadata<NegotiateMetadata>() != null)
                 {
-                    await NegotiateAsync(context, next, negotiatedLimits, forgottenAfter);
+                    await NegotiateAsync(context, next, forgottenAfter);
                     return;
                 }
                 if (!OpensAWebSocket(context))
@@ -77,11 +76,11 @@ namespace VerifiedXCore.P2P
             });
         }
 
-        private static async Task NegotiateAsync(HttpContext context, RequestDelegate next, P2PConnectionLimits? negotiatedLimits, TimeSpan forgottenAfter)
+        private static async Task NegotiateAsync(HttpContext context, RequestDelegate next, TimeSpan forgottenAfter)
         {
             var limits = context.Features.Get<IConnectionItemsFeature>()?.Items.TryGetValue(typeof(P2PConnectionLimits), out var guard) == true
                 ? guard as P2PConnectionLimits
-                : negotiatedLimits;
+                : null;
             if (limits == null)
             {
                 await next(context);
