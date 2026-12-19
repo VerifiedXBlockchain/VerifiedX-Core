@@ -2479,7 +2479,7 @@ namespace VerifiedXCore.Services
         /// read work they carry stays within nine tenths of <see cref="Globals.MaxBlockContractReadWork"/>, each read as the
         /// block will judge it (its clock, the block's height). A sender with one left out has its later ones left out too,
         /// so no nonce gap is left; what is left out stays in the pool for a later block. The tenth spare covers the block's
-        /// clock being a moment later than the one read here.
+        /// clock being read differently here (the producer passes the block's own timestamp).
         /// </summary>
         public static List<Transaction> WithinContractReadBudget(List<Transaction> chosen, long height, long? blockTimestamp = null)
         {
@@ -2494,7 +2494,7 @@ namespace VerifiedXCore.Services
                 var sender = VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType) ? null : tx.FromAddress ?? "";
                 if (sender != null && cutSenders.Contains(sender)) continue;
                 long units = 0;
-                if (tx.Data != null && tx.Data.Contains("\"Data\"", StringComparison.Ordinal))
+                if (tx.Data != null) // read as validation reads it: a key spelled with escapes carries a body too
                 {
                     using var work = VerifiedXCore.Trillium.ContractReadWork.Begin();
                     ContractBodyAllowed(tx, height, inBlock: true);
