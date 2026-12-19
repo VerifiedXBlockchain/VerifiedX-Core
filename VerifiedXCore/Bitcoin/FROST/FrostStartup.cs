@@ -68,6 +68,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                         // Whether this validator has its own validating Bitcoin node (None, Unusable, Working; NotStarted before it
                         // follows Bitcoin): what is counted before a release requires one of every report signer. No address.
                         BtcOwnNode = VerifiedXCore.Bitcoin.Attestation.Net.BtcLightClient.Current?.OwnNodeState.ToString() ?? "NotStarted",
+                        // It takes a web wallet's start delegated to a coordinator key below the signed-start height.
+                        DelegatedStarts = true,
                         Timestamp = TimeUtil.GetTime()
                     }, Formatting.Indented);
                     await context.Response.WriteAsync(response);

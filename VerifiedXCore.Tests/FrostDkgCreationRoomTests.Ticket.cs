@@ -207,6 +207,61 @@ namespace VerifiedXCore.Tests
             finally { FrostSessionStorage.TicketFeesForTests = null; }
         }
 
+        /// <summary>
+        /// Below the signed-start height, a web wallet's creation delegated to its coordinator key is signed in full, so in a
+        /// full room of keys holding far more it takes a place by the fee its owner spent, as an owner's own node does. Signed
+        /// by its owner alone it is kept out, as before.
+        /// </summary>
+        [Fact]
+        public async Task BelowTheSignedStartHeight_AWebWalletsDelegatedStart_TakesAPlaceInAFullRoomByItsOwnersFee()
+        {
+            var client = await Participant();
+            Assert.False(FrostDkgLeaderAuth.StartSignedActive((Globals.LastBlock?.Height ?? 0) + 1));
+            FrostSessionStorage.DKGSessions.Clear();
+            var fillers = new List<DKGSession>();
+            for (var i = 0; i < FrostSessionStorage.MAX_DKG_SESSIONS; i++)
+            {
+                var leader = "xRich" + (i / FrostSessionStorage.MAX_DKG_SESSIONS_PER_LEADER);
+                if (i % FrostSessionStorage.MAX_DKG_SESSIONS_PER_LEADER == 0) Holds(leader, 1_000M);
+                fillers.Add(Place(leader, $"10.0.{i / FrostSessionStorage.MAX_DKG_SESSIONS_PER_LEADER}.0/24"));
+            }
+            var owner = NewKey();
+            Holds(owner.Address, FrostSessionStorage.MinDkgLeaderBalance);
+            FrostDKGStartRequest WebWalletStart(bool delegated)
+            {
+                var timestamp = TimeUtil.GetTime();
+                var sessionId = Guid.NewGuid().ToString();
+                var uid = "vault-" + Guid.NewGuid().ToString("N");
+                var start = new FrostDKGStartRequest
+                {
+                    SessionId = sessionId, SmartContractUID = uid, LeaderAddress = owner.Address, Timestamp = timestamp,
+                    LeaderSignature = VerifiedXCore.Services.SignatureService.CreateSignature($"{sessionId}.{owner.Address}.{timestamp}", owner.Key, owner.Pub),
+                    ParticipantAddresses = Signers.Select(s => s.Address).ToList(), RequiredThreshold = 51,
+                };
+                if (!delegated) return start;
+                var coordinator = VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKeys.NewFor(uid)!;
+                start.Network = VerifiedXCore.Services.ConsensusMessageFormatter.NetworkName;
+                start.CoordinatorAddress = coordinator.Address;
+                start.DelegationSignature = VerifiedXCore.Services.SignatureService.CreateSignature(
+                    FrostDkgLeaderAuth.DelegationMessage(start.Network, uid, coordinator.Address), owner.Key, owner.Pub);
+                start.BodySignature = coordinator.Sign(FrostDkgLeaderAuth.StartMessage(FrostDkgLeaderAuth.StartBodyHash(start)));
+                return start;
+            }
+            try
+            {
+                FrostSessionStorage.TicketFeesForTests = a => a == owner.Address ? 0.001M : 0M;
+                var (status, body) = await Post(client, WebWalletStart(delegated: false));
+                Assert.Equal(HttpStatusCode.TooManyRequests, status);              // by its owner alone: kept out, as before
+                Assert.All(fillers, f => Assert.False(f.IsAborted));
+
+                (status, body) = await Post(client, WebWalletStart(delegated: true));
+                Assert.True(status == HttpStatusCode.OK, body);
+                Assert.Single(fillers, f => f.IsAborted);
+                Assert.Equal(FrostSessionStorage.MAX_DKG_SESSIONS, UnderWay());
+            }
+            finally { FrostSessionStorage.TicketFeesForTests = null; }
+        }
+
         /// <summary>What a leader spent is read from the blocks: the fees its address paid in the last 50, and no others.</summary>
         [Fact]
         public void ALeadersTicket_IsTheFeesItPaidInTheLast50Blocks()

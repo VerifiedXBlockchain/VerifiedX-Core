@@ -83,8 +83,14 @@ namespace VerifiedXCore.Bitcoin.Services
         /// This prevents the DKG ceremony from being passed 34 validators when only 4 are online.
         /// </summary>
         /// <param name="validators">All registered/active validators to probe</param>
+        /// <param name="takesDelegatedStarts">Filled with the reachable validators whose answer says they take a web wallet's
+        /// start delegated to a coordinator key below the signed-start height (FrostDkgLeaderAuth.DelegatedStartsField).</param>
         /// <returns>List of validators that responded successfully to the health check</returns>
-        public static async Task<List<VBTCValidator>> ProbeValidatorReachability(List<VBTCValidator> validators)
+        public static Task<List<VBTCValidator>> ProbeValidatorReachability(List<VBTCValidator> validators) =>
+            ProbeValidatorReachability(validators, null);
+
+        public static async Task<List<VBTCValidator>> ProbeValidatorReachability(List<VBTCValidator> validators,
+            System.Collections.Concurrent.ConcurrentDictionary<string, bool>? takesDelegatedStarts)
         {
             var reachable = new System.Collections.Concurrent.ConcurrentBag<VBTCValidator>();
             var unreachableCount = 0;
@@ -112,6 +118,7 @@ namespace VerifiedXCore.Bitcoin.Services
                         if (body.Contains("\"Success\":true") || body.Contains("\"Success\": true"))
                         {
                             reachable.Add(validator);
+                            if (takesDelegatedStarts != null && TakesDelegatedStarts(body)) takesDelegatedStarts[validator.ValidatorAddress] = true;
                             return;
                         }
                     }
@@ -291,6 +298,33 @@ namespace VerifiedXCore.Bitcoin.Services
         /// spent all six attempts there was.
         /// </summary>
         public const int MaxDelegatedDkgAttempts = 32;
+
+        /// <summary>Whether a validator's /health answer says it takes a delegated start below the signed-start height.</summary>
+        internal static bool TakesDelegatedStarts(string healthAnswer)
+        {
+            try
+            {
+                var field = JObject.Parse(healthAnswer)[FrostDkgLeaderAuth.DelegatedStartsField];
+                return field?.Type == JTokenType.Boolean && field.Value<bool>();
+            }
+            catch (Exception) { return false; }
+        }
+
+        /// <summary>
+        /// Below the signed-start height a validator on an earlier build refuses a delegated start: a web wallet's ceremony is
+        /// delegated to its coordinator key only when every participant says it takes one, else it runs signed by its owner
+        /// alone, as before. From the height every participant takes one, and nothing is changed.
+        /// </summary>
+        internal static void DelegateOnlyWhereTaken(IEnumerable<PreSignedLeaderAuth> auths, IEnumerable<VBTCValidator> participants,
+            IReadOnlyDictionary<string, bool> takesDelegatedStarts, bool startsSigned)
+        {
+            if (startsSigned || participants.All(v => takesDelegatedStarts.ContainsKey(v.ValidatorAddress))) return;
+            foreach (var auth in auths)
+            {
+                auth.Coordinator = null;
+                auth.DelegationSignature = null;
+            }
+        }
 
         /// <summary>The attempts a web wallet's owner signs beforehand: more when this node holds a coordinator key to give the failed ones up.</summary>
         public static int PreSignedAttemptsFor(bool delegated) => delegated ? MaxDelegatedDkgAttempts : MaxPreSignedDkgAttempts;
@@ -702,8 +736,9 @@ namespace VerifiedXCore.Bitcoin.Services
                 RekeyOf = rekeyOf,
             };
             // From Globals.CeremonyStartSignedHeight the start names its network, and a web wallet's start names the
-            // coordinator key its owner delegated to (TM-K1); both are in the hash the start is signed over.
-            if (FrostDkgLeaderAuth.StartSignedActive((Globals.LastBlock?.Height ?? 0) + 1))
+            // coordinator key its owner delegated to (TM-K1); both are in the hash the start is signed over. Below the height a
+            // web wallet's start delegated to a coordinator does the same (only when every participant takes one).
+            if (FrostDkgLeaderAuth.StartSignedActive((Globals.LastBlock?.Height ?? 0) + 1) || preSignedAuth?.Coordinator != null)
             {
                 startRequest.Network = VerifiedXCore.Services.ConsensusMessageFormatter.NetworkName;
                 if (preSignedAuth?.Coordinator != null)
@@ -722,7 +757,7 @@ namespace VerifiedXCore.Bitcoin.Services
             }
             // A leader whose key is here signs the whole start, and a web wallet's delegated coordinator does in its owner's
             // place; its Round 2 set and share batch are then signed too, and validators take that session's content from
-            // it only. (Below the height a web wallet's pre-signed start is signed by nothing more.)
+            // it only. (A web wallet's start not delegated, below the height, is signed by nothing more.)
             if (preSignedAuth == null)
                 startRequest.BodySignature = VerifiedXCore.Services.SignatureService.AddressSignature(leaderAddress, FrostDkgLeaderAuth.StartMessage(FrostDkgLeaderAuth.StartBodyHash(startRequest)));
             else if (startRequest.CoordinatorAddress != null)
@@ -899,7 +934,7 @@ namespace VerifiedXCore.Bitcoin.Services
             // The leader's key here, or the coordinator a web wallet's owner delegated to (TM-K1), signs each round message.
             string? SignContent(string message) => preSignedAuth == null
                 ? VerifiedXCore.Services.SignatureService.AddressSignature(leaderAddress, message)
-                : FrostDkgLeaderAuth.StartSignedActive((Globals.LastBlock?.Height ?? 0) + 1) ? preSignedAuth.Coordinator?.Sign(message) : null;
+                : preSignedAuth.Coordinator?.Sign(message); // a delegated web wallet's ceremony, at any height
             var round2Signature = SignContent(FrostDkgLeaderAuth.ContentMessage("ROUND2", sessionId, commitmentPayload));
             // To participants that take one, a manifest (FrostRound2Delivery): the commitments of members that serve none
             // themselves are carried in it, every other one is pulled from its origin. Made and signed once, when needed.
