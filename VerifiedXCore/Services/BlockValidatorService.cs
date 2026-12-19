@@ -143,6 +143,10 @@ namespace VerifiedXCore.Services
             // Named on its own, not only through the prefix above that its wording happens to share.
             if (reason.StartsWith(Bitcoin.Services.BridgeIntraBlockGuard.LockIdClaimedPrefix, StringComparison.Ordinal))
                 return false;
+            // A bridge transaction naming a lock it does not draw on: read from the transaction alone, refused the same on every node.
+            if (reason.StartsWith(Bitcoin.Services.BridgeIntraBlockGuard.RefundNamesLocksPrefix, StringComparison.Ordinal)
+                || reason.StartsWith(Bitcoin.Services.BridgeIntraBlockGuard.NamesLockItDoesNotDrawPrefix, StringComparison.Ordinal))
+                return false;
             // NEW-06 / NEW-07: producer-selection faults within one block, not local state corruption.
             if (reason.StartsWith("Duplicate creation", StringComparison.Ordinal))
                 return false;

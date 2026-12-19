@@ -674,12 +674,14 @@ namespace VerifiedXCore.Services
             var result = new List<Transaction>();
             foreach (var tx in approved)
             {
-                if (tx.FromAddress != null && blockedSenders.Contains(tx.FromAddress))
+                // Keyed by sender so the proposal has no nonce gap; a private transaction has no sender of its own (CutSender).
+                var sender = Privacy.PrivateTransactionTypes.CutSender(tx);
+                if (sender != null && blockedSenders.Contains(sender))
                     continue;
                 var (ok, reason) = TryRegister(tx, state);
                 if (!ok)
                 {
-                    if (tx.FromAddress != null) blockedSenders.Add(tx.FromAddress);
+                    if (sender != null) blockedSenders.Add(sender);
                     Utilities.LogUtility.Log($"[ProcessTxPool] Skipping {tx.Hash} for this block: {reason}", "TransactionData.ProcessTxPool()");
                     continue;
                 }

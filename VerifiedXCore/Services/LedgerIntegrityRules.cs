@@ -92,11 +92,14 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// The ContractUID a transaction creates (Mint(), TokenDeploy(), vBTC V2 contract create), or null. The
         /// "already deployed" checks read committed state only, so two creations of one UID in the same block both
-        /// passed and the second credited its own supply under the first's contract.
+        /// passed and the second credited its own supply under the first's contract. From Globals.TypeDefinedFieldsHeight
+        /// only a transaction of a type whose Data state application runs as a contract call (<see cref="ContractFunctionTypes"/>)
+        /// creates anything: the same fields in another type's Data create nothing and are not read as a creation.
         /// </summary>
-        public static string? CreatedContractUid(Transaction tx)
+        public static string? CreatedContractUid(Transaction tx, long height)
         {
             if (tx?.Data == null) return null;
+            if (height >= Globals.TypeDefinedFieldsHeight && !ContractFunctionTypes.Contains(tx.TransactionType)) return null;
             try
             {
                 var (_, _, uid, function, _) = TransactionUtility.GetSCTXFunctionAndUID(tx);
@@ -791,7 +794,7 @@ namespace VerifiedXCore.Services
         public static string? CreatedUidWasNeverBurned(Transaction tx, long height)
         {
             if (height < Globals.PathAuditRulesHeight) return null;
-            var uid = CreatedContractUid(tx);
+            var uid = CreatedContractUid(tx, height);
             return uid != null && RetiredContractUid.IsRetired(uid)
                 ? $"Contract UID {uid} was burned; a burned contract's UID is never created again."
                 : null;
@@ -805,7 +808,7 @@ namespace VerifiedXCore.Services
         public static string? CreatedUidIsNotAnothersVault(Transaction tx, long height)
         {
             if (height < Globals.VaultUidBoundHeight) return null;
-            var uid = CreatedContractUid(tx);
+            var uid = CreatedContractUid(tx, height);
             return uid != null && VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.IsBoundUidForm(uid)
                    && !VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.UidBoundTo(uid, tx.FromAddress)
                 ? "This UID is a vBTC V2 vault UID made for another address; only that address creates a contract under it."
@@ -817,9 +820,9 @@ namespace VerifiedXCore.Services
         /// coins and its withdrawals are kept under that UID and are never deleted. Any creation, at any height (only
         /// these rules write a watched script). Null when the rule passes.
         /// </summary>
-        public static string? CreatedUidWasNeverWatched(Transaction tx)
+        public static string? CreatedUidWasNeverWatched(Transaction tx, long height)
         {
-            var uid = CreatedContractUid(tx);
+            var uid = CreatedContractUid(tx, height);
             if (uid == null) return null;
             if (VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.ScriptRowForVault(uid) != null) return VaultCreatedBefore;
             // Nor under the UID the chain fixed for a due key's successor (plan 8.8): an S3C vault made in seconds by a
@@ -1158,7 +1161,7 @@ namespace VerifiedXCore.Services
         public static string? VbtcV2DkgAttestation(Transaction tx, long height)
         {
             if (height < Globals.VbtcV2DkgAttestationHeight) return null;
-            var uid = CreatedContractUid(tx);
+            var uid = CreatedContractUid(tx, height);
             if (uid == null) return null;
             var payload = SmartContractDeployBinding.ReadPayload(tx.Data, height);
             // Whether this creation makes a vault is asked of the body's code. Code that is not timeless can answer no
@@ -1351,11 +1354,11 @@ namespace VerifiedXCore.Services
             && ContractCodeIsTimeless(body);
 
         /// <summary>The deposit script a vault creation would register, as hex; null when the transaction creates no vault.</summary>
-        public static string? CreatedVaultDepositScript(Transaction tx)
+        public static string? CreatedVaultDepositScript(Transaction tx, long height)
         {
             try
             {
-                if (CreatedContractUid(tx) == null) return null;
+                if (CreatedContractUid(tx, height) == null) return null;
                 var payload = SmartContractDeployBinding.ReadPayload(tx.Data);
                 if (string.IsNullOrEmpty(payload.Data)) return null;
                 if (!ContractCodeIsTimeless(payload.Data)) return null;
@@ -2282,10 +2285,11 @@ namespace VerifiedXCore.Services
         public static string? ContractUids(Transaction tx, long? height = null)
         {
             if (tx == null || string.IsNullOrEmpty(tx.Data)) return null;
-            var created = CreatedContractUid(tx);
+            var at = height ?? ((Globals.LastBlock?.Height ?? 0) + 1);
+            var created = CreatedContractUid(tx, at);
             if (created != null && !CreationUidFormat.IsMatch(created))
                 return $"Contract UID '{created}' must be lowercase hex, ':' and digits.";
-            var asciiFromHere = (height ?? ((Globals.LastBlock?.Height ?? 0) + 1)) >= Globals.PathAuditRulesHeight;
+            var asciiFromHere = at >= Globals.PathAuditRulesHeight;
             // The format's "$" also matches before a final line break: "abc:1\n" was created, and from the rule below
             // every transaction naming it was refused, freezing what it held (fifth review, round 27).
             if (created != null && asciiFromHere && created.EndsWith('\n'))
@@ -2370,14 +2374,14 @@ namespace VerifiedXCore.Services
         /// <summary>NEW-06: registers a block transaction's contract creation; the reason when its UID was already created in this block.</summary>
         public const string SameDepositAddressInBlock = "Another vault created in this block has the same deposit address.";
 
-        public static string? RegisterCreationInBlock(Transaction tx, HashSet<string> createdInBlock, long height = 0)
+        public static string? RegisterCreationInBlock(Transaction tx, HashSet<string> createdInBlock, long height)
         {
-            var uid = CreatedContractUid(tx);
+            var uid = CreatedContractUid(tx, height);
             if (uid != null && !createdInBlock.Add(uid)) return $"Duplicate creation of contract {uid} within block.";
             // One deposit address, one vault: the creation rule looks at the vaults already in state, so two
             // creations naming one address could share a block; the second would then be a vault the chain does not
             // watch, reading the first one's Bitcoin.
-            if (uid != null && height >= Globals.PathAuditRulesHeight && CreatedVaultDepositScript(tx) is { } script && !createdInBlock.Add("script:" + script))
+            if (uid != null && height >= Globals.PathAuditRulesHeight && CreatedVaultDepositScript(tx, height) is { } script && !createdInBlock.Add("script:" + script))
                 return SameDepositAddressInBlock;
             return null;
         }

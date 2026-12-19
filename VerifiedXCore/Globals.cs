@@ -1973,6 +1973,20 @@ namespace VerifiedXCore
         public static long TransparentContractsNamedHeight = long.MaxValue;
         public const long TransparentContractsNamedTestnetHeight = long.MaxValue;
 
+        /// <summary>
+        /// From this height a block's transaction is read only for the fields its type gives meaning to: a contract creation
+        /// (Mint(), TokenDeploy()) is read only from the types whose Data state application runs as a contract call
+        /// (LedgerIntegrityRules.CreatedContractUid), and a bridge refund, unlock, pool unlock or exit that names a lock it
+        /// does not draw on is refused in a block (BridgeIntraBlockGuard.TryRegister). A node without the rule refuses a
+        /// block with two transactions of other types carrying the same creation fields, and accepts a block with a bridge
+        /// transaction naming a lock it does not draw on, so every node upgrades before the height is set. Set at or above
+        /// Globals.CanonicalReadsHeight: the bridge rule reads Data as TryRegister read it, and below that height it reads a
+        /// date-shaped value in the node's time zone.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it.
+        /// </summary>
+        public static long TypeDefinedFieldsHeight = long.MaxValue;
+        public const long TypeDefinedFieldsTestnetHeight = long.MaxValue;
+
         /// <summary>Blocks between checkpoints: about ten minutes, so a withdrawal waits 13 to 23 minutes for its request to be final.</summary>
         public static long FinalityEpochBlocks = FinalityEpochStandardBlocks;
         public const long FinalityEpochStandardBlocks = 50L;
