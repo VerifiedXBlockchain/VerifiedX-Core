@@ -162,6 +162,33 @@ namespace VerifiedXCore.Tests
             finally { FrostSessionStorage.DKGSessions.TryRemove(session.SessionId, out _); }
         }
 
+        /// <summary>A dealer's entry relayed as an object, not as the text the dealer made, is not opened: the batch carries no share for this validator.</summary>
+        [Fact]
+        public async Task AShareBatchWhoseEntryIsAnObject_IsRefused_AndTheSameEntryAsText_IsTaken()
+        {
+            var session = NewSession();
+            using var server = new TestServer(new WebHostBuilder().UseStartup<FrostStartup>());
+            var myId = FrostStartup.BuildAddressToIdentifierMap(session.ParticipantAddresses)[_me.Address];
+            Assert.True(FrostSessionStorage.DKGSessions.TryAdd(session.SessionId, session));
+            try
+            {
+                var asObject = JsonConvert.SerializeObject(new
+                {
+                    LeaderAddress = _leaderAddress, Timestamp = _now,
+                    LeaderSignature = VerifiedXCore.Services.SignatureService.CreateSignature($"{session.SessionId}.{_leaderAddress}.{_now}", _leader, _leaderPub),
+                    AllGeneratedShares = new JObject { ["xV2"] = new JObject { [myId] = FrostShareCrypto.Prefix + "AAAA" } },
+                });
+                var refused = await Send(server, "POST", $"/frost/dkg/shares/{session.SessionId}", asObject);
+                Assert.Equal(HttpStatusCode.Conflict, refused.Status);
+                Assert.Contains("not addressed to this validator", refused.Body); // refused before the session's lock is taken
+                Assert.False(session.Reported);
+
+                var taken = await Send(server, "POST", $"/frost/dkg/shares/{session.SessionId}", Batch(session, myId));
+                Assert.Equal(HttpStatusCode.OK, taken.Status);
+            }
+            finally { FrostSessionStorage.DKGSessions.TryRemove(session.SessionId, out _); }
+        }
+
         [Fact]
         public async Task TheStartEndpoint_HasResultPlacesOfItsOwn_AndItsNetworkKeepsTheLimit()
         {

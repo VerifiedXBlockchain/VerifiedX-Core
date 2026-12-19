@@ -1,3 +1,4 @@
+using System.Linq;
 using System;
 using System.IO;
 using System.Threading.Tasks;
@@ -255,6 +256,111 @@ namespace VerifiedXCore.Tests
             Assert.Equal(50M, accounts.FindOne(x => x.Key == _recoveryAddress).TokenAccounts!.Single(t => t.SmartContractUID == "tok:1").Balance);
             Assert.Equal(0M, accounts.FindOne(x => x.Key == _reserve).TokenAccounts!.Single().Balance);
             Assert.Equal(_recoveryAddress, SmartContractStateTrei.GetSmartContractState("tok:1")!.TokenDetails!.ContractOwner);
+        }
+
+        /// <summary>
+        /// From CsReportV3RulesHeight a recovery merges the reserve's tokens only while the recovery address has room (tokens
+        /// it holds first, then new ones in UID order, up to the per-address count): the rest stay on the reserve with their
+        /// balances for a later Recover(), and the VFX moves whatever the tokens do. Below the height every token merged.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task FromTheHeight_Recover_MergesTheTokensThatFit_AndLeavesTheRestOnTheReserve(bool rule)
+        {
+            var prior = (Globals.CsReportV3RulesHeight, Globals.ValidatorBondHeight);
+            Globals.ValidatorBondHeight = long.MaxValue;                                // no bonds in this state: the block is applied in full
+            var height = Math.Max(Globals.PathAuditRulesHeight, Gate) + 10;
+            Globals.CsReportV3RulesHeight = rule ? height : height + 1;
+            try
+            {
+                var accounts = StateData.GetAccountStateTrei();
+                var reserve = accounts.FindOne(x => x.Key == _reserve);
+                reserve.TokenAccounts = new[] { "tok:e", "tok:shared", "tok:c", "tok:a", "tok:d", "tok:b" }
+                    .Select(uid => TokenAccount.CreateTokenAccount(uid, "T", "T", uid == "tok:shared" ? 10M : 5M, 2)).ToList();
+                accounts.UpdateSafe(reserve);
+                var held = Enumerable.Range(0, LedgerIntegrityRules.MaxTokenAccounts - 2).Select(i => TokenAccount.CreateTokenAccount($"fill:{i:D4}", "F", "F", 1M, 0))
+                    .Append(TokenAccount.CreateTokenAccount("tok:shared", "T", "T", 1M, 2)).ToList();
+                accounts.InsertSafe(new AccountStateTrei { Key = _recoveryAddress, Balance = 7M, Nonce = 0, TokenAccounts = held });
+                Assert.Equal(LedgerIntegrityRules.MaxTokenAccounts - 1, held.Count);
+
+                async Task<decimal> RecoverAt(long h)
+                {
+                    var sigTime = TimeUtil.GetTime();
+                    var recover = Recover(new { Function = "Recover()", RecoveryAddress = _recoveryAddress, RecoverySigScript = RecoverySig(sigTime, _recoveryAddress), SignatureTime = sigTime });
+                    recover.Height = h;
+                    Assert.True(await StateData.UpdateTreis(new Block { Height = h, StateRoot = "root", Transactions = new List<Transaction> { recover } }));
+                    return recover.Fee;
+                }
+                var fee = await RecoverAt(height);
+
+                var to = accounts.FindOne(x => x.Key == _recoveryAddress);
+                var from = accounts.FindOne(x => x.Key == _reserve);
+                Assert.Equal(1007M - fee, to.Balance);                                 // the VFX once (the reserve paid the fee)
+                Assert.Equal(0M, from.Balance);
+                Assert.Equal(11M, to.TokenAccounts!.Single(t => t.SmartContractUID == "tok:shared").Balance);
+                Assert.Equal(5M, to.TokenAccounts!.Single(t => t.SmartContractUID == "tok:a").Balance);
+                var left = new[] { "tok:b", "tok:c", "tok:d", "tok:e" };
+                if (rule)
+                {
+                    Assert.Equal(LedgerIntegrityRules.MaxTokenAccounts, to.TokenAccounts!.Count);
+                    Assert.All(left, uid => Assert.Equal(5M, from.TokenAccounts!.Single(t => t.SmartContractUID == uid).Balance));
+                    Assert.All(left, uid => Assert.DoesNotContain(to.TokenAccounts!, t => t.SmartContractUID == uid));
+
+                    // Once the recovery address has sent tokens on (a transfer leaves its entry at nothing), a later
+                    // Recover() makes room from those entries and moves the rest.
+                    foreach (var sent in to.TokenAccounts!.Where(t => t.SmartContractUID.StartsWith("fill:", StringComparison.Ordinal)).Take(4)) sent.Balance = 0M;
+                    accounts.UpdateSafe(to);
+                    fee += await RecoverAt(height + 1);                                   // (a test shortcut: its fee too comes off the reserve)
+                    to = accounts.FindOne(x => x.Key == _recoveryAddress);
+                    from = accounts.FindOne(x => x.Key == _reserve);
+                    Assert.All(left, uid => Assert.Equal(5M, to.TokenAccounts!.Single(t => t.SmartContractUID == uid).Balance));
+                    Assert.All(from.TokenAccounts!, t => Assert.Equal(0M, t.Balance));
+                    Assert.Equal(1007M - fee, to.Balance);
+                    Assert.True(to.TokenAccounts!.Count <= LedgerIntegrityRules.MaxTokenAccounts);
+                    Assert.DoesNotContain(to.TokenAccounts!, t => t.Balance == 0M);              // the emptied entries made the room
+                }
+                else
+                {
+                    Assert.Equal(LedgerIntegrityRules.MaxTokenAccounts + 4, to.TokenAccounts!.Count);   // below: every token merged
+                    Assert.All(from.TokenAccounts!, t => Assert.Equal(0M, t.Balance));
+                }
+            }
+            finally { (Globals.CsReportV3RulesHeight, Globals.ValidatorBondHeight) = prior; }
+        }
+
+        /// <summary>
+        /// From CsReportV3RulesHeight the reserve is debited before the recovery address is credited: a write that fails in
+        /// between leaves the balance taken off the reserve and credited nowhere, a fault of this node's store that it flags,
+        /// never the same VFX on both rows.
+        /// </summary>
+        [Fact]
+        public async Task FromTheHeight_ARecoveryWhoseCreditFails_NeverLeavesTheBalanceOnBothRows()
+        {
+            var prior = (Globals.CsReportV3RulesHeight, Globals.ValidatorBondHeight);
+            var priorFailedAt = StateData.BlockStartFailedAtHeight;
+            Globals.ValidatorBondHeight = long.MaxValue;                                // no bonds in this state: the block is applied in full
+            var height = Math.Max(Globals.PathAuditRulesHeight, Gate) + 10;
+            Globals.CsReportV3RulesHeight = height;
+            StateData.BeforeRecoveryCreditForTests = () => throw new IOException("disk full");
+            try
+            {
+                var accounts = StateData.GetAccountStateTrei();
+                accounts.InsertSafe(new AccountStateTrei { Key = _recoveryAddress, Balance = 7M, Nonce = 0 });
+                var sigTime = TimeUtil.GetTime();
+                var recover = Recover(new { Function = "Recover()", RecoveryAddress = _recoveryAddress, RecoverySigScript = RecoverySig(sigTime, _recoveryAddress), SignatureTime = sigTime });
+                recover.Height = height;
+                var applied = await StateData.UpdateTreis(new Block { Height = height, StateRoot = "root", Transactions = new List<Transaction> { recover } });
+                Assert.False(applied);                                                  // a fault of this node: flagged, not applied
+                Assert.Equal(7M, accounts.FindOne(x => x.Key == _recoveryAddress).Balance);
+                Assert.Equal(0M, accounts.FindOne(x => x.Key == _reserve).Balance);
+            }
+            finally
+            {
+                StateData.BeforeRecoveryCreditForTests = null;
+                StateData.BlockStartFailedAtHeight = priorFailedAt;
+                (Globals.CsReportV3RulesHeight, Globals.ValidatorBondHeight) = prior;
+            }
         }
 
         /// <summary>

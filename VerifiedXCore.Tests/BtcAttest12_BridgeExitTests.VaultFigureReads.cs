@@ -202,7 +202,7 @@ namespace VerifiedXCore.Tests
                 Same("c cancels");
                 Assert.True(VBTCBridgeLockState.ApplyPartialUnlock(lockA, 0.002M, 200_000)); Same("a's lock is drawn whole");
                 Assert.True(VBTCBridgeLockState.ApplyPartialUnlock(earlyLock, 0.001M, 100_000)); Same("d's lock is drawn in part");
-                Assert.True(VBTCBridgeLockState.RestoreUnlock(lockA, 0.001M, 100_000)); Same("a's lock is given back in part");
+                Assert.True(VBTCBridgeLockState.RestoreUnlock(lockA, 0.001M, 100_000, Tip + 1, new[] { lockA })); Same("a's lock is given back in part");
                 Assert.False(VaultClaims.IsClaimant(vault.Uid, c.Address));
                 Assert.True(VaultClaims.IsClaimant(vault.Uid, b.Address));
                 Assert.NotNull(request);

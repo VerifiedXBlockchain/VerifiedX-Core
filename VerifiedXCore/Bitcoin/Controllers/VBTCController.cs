@@ -3997,6 +3997,18 @@ namespace VerifiedXCore.Bitcoin.Controllers
         #region MPC Ceremony Raw (DKG with Pre-Signed Auth)
 
         /// <summary>
+        /// A session id for a web wallet's ceremony, whose starts name its owner as their leader. From the signed-start height
+        /// it is tagged with the owner (<see cref="VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.NewSessionId"/>): a
+        /// participant then takes it only from a start of that leader signed in full by the owner or its coordinator, so
+        /// another leader's start under the id cannot take it first. Below the height an untagged id, which starts without
+        /// a full signature may still use.
+        /// </summary>
+        internal static string RawCeremonySessionId(string ownerAddress, long height) =>
+            VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.StartSignedActive(height)
+                ? VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.NewSessionId(ownerAddress)
+                : Guid.NewGuid().ToString();
+
+        /// <summary>
         /// Prepare an MPC ceremony for web wallet use. Probes validators, generates session IDs,
         /// and returns the exact messages the web wallet must sign for leader authentication.
         /// Call this first, sign the messages client-side, then call ExecuteMPCCeremonyRaw.
@@ -4039,7 +4051,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 var threshold = FrostDkgAttestation.CreationThresholdPercent(VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight, isS3C: false); // the percentage the ceremony is asked for
 
                 // Generate session ID and ceremony ID
-                var sessionId = Guid.NewGuid().ToString();
+                var sessionId = RawCeremonySessionId(payload.OwnerAddress, VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight);
                 var ceremonyId = FrostDkgAttestation.NewContractUid(payload.OwnerAddress); // NEW-26: the contract UID
 
                 // Generate timestamps for the leader auth messages
@@ -4064,7 +4076,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 var delegationMessage = DelegationFor(ceremonyId);
                 var retrySessions = Enumerable.Range(1, Services.FrostMPCService.PreSignedAttemptsFor(signedStarts) - 1).Select(i =>
                 {
-                    var retrySessionId = Guid.NewGuid().ToString();
+                    var retrySessionId = RawCeremonySessionId(payload.OwnerAddress, VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight);
                     var retryStart = startTimestamp + 2 * i;
                     var retryUid = signedStarts ? FrostDkgAttestation.NewContractUid(payload.OwnerAddress) : null;
                     return new
