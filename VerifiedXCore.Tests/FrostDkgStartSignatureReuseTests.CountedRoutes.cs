@@ -18,7 +18,7 @@ namespace VerifiedXCore.Tests
     /// <summary>
     /// A vault UID made for its owner is led only by that owner; a check remembered as verified is known by its signer,
     /// message and signature, not by their text joined; a held ceremony's Round 2 set and share batch have their
-    /// signatures checked within their sender's counts (FrostSignatureChecks), as the reads' are; and the start and backup
+    /// signatures checked within their sender's own counts (FrostSignatureChecks), never the one other networks share; and the start and backup
     /// routes, whose honest callers may have no count of their own, still check an honest caller's signature while the
     /// count every other network shares is used. Driven through the FROST routes on a test server, each request from the
     /// address it names.
@@ -155,39 +155,48 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// A held ceremony's Round 2 set and share batch are taken from its leader only, signed: a body from anyone else,
-        /// signed by another key, is counted with its network, and the leader's node, at the address it started the session
-        /// from, keeps its own count.
+        /// A held ceremony's Round 2 set and share batch are taken from its leader only, signed. A body from anyone else,
+        /// signed by another key, is counted with its network alone: past that network's count it is refused unchecked, and
+        /// no other network's count is touched. The session here was kept from a copy of the leader's start sent from
+        /// another address, so the leader's node is not the address it was started from; with the count every other network
+        /// shares used, the leader's own body is still checked.
         /// </summary>
         [Theory]
         [InlineData("round2", "ROUND2")]
         [InlineData("shares", "SHARES")]
-        public async Task AHeldSessionsBodyFromANonParticipant_IsCounted_AndTheLeadersNodeKeepsItsOwnCount(string route, string kind)
+        public async Task AHeldSessionsBodyFromANonParticipant_IsCountedByItsNetwork_AndTheLeadersBodyIsStillChecked(string route, string kind)
         {
             using var server = await ParticipantServer();
             using var gate = new SignedStartsFrom(Globals.LastBlock.Height + 1);
             using var checks = new CountedChecks();
-            var id = (await StartedCeremony(server)).SessionId;
+            const string copiedFrom = "198.18.0.77";
+            var start = NetworkStart(FrostDkgAttestation.NewContractUid(Leader.Address));
+            var (copyStatus, copyBody) = await SendFrom(server, copiedFrom, "POST", "/frost/dkg/start", body: JsonConvert.SerializeObject(start));
+            Assert.True(copyStatus == HttpStatusCode.OK, copyBody);
+            _opened.Add(start.SessionId);
+            var (ownStatus, ownBody) = await SendFrom(server, StartedFrom, "POST", "/frost/dkg/start", body: JsonConvert.SerializeObject(start));
+            Assert.True(ownStatus == HttpStatusCode.OK, ownBody);
+            var id = start.SessionId;
             const string body = "{}";
             Action<IHeaderDictionary> ContentBy(V signer) => h => h[FrostDkgLeaderAuth.ContentSignatureHeader] = SignedBy(signer, FrostDkgLeaderAuth.ContentMessage(kind, id, body));
 
             await FailuresAreCounted_ThenRefusedUnchecked(from => SendFrom(server, from, "POST", $"/frost/dkg/{route}/{id}", ContentBy(Unfunded), body));
+            // Another network has a count of its own.
+            Assert.Equal(HttpStatusCode.Forbidden, (await SendFrom(server, "203.0.114.1", "POST", $"/frost/dkg/{route}/{id}", ContentBy(Unfunded), body)).Status);
 
-            // Every other network is counted together with it: four of them use the count all share.
-            for (var n = 1; n < FrostSignatureChecks.FailuresAMinuteFromOthers / FrostSignatureChecks.FailuresPerSourceAMinute; n++)
-                for (var i = 0; i < FrostSignatureChecks.FailuresPerSourceAMinute; i++)
-                    Assert.Equal(HttpStatusCode.Forbidden, (await SendFrom(server, $"203.0.{114 + n}.1", "POST", $"/frost/dkg/{route}/{id}", ContentBy(Unfunded), body)).Status);
-            Assert.Equal(HttpStatusCode.TooManyRequests, (await SendFrom(server, "192.0.2.1", "POST", $"/frost/dkg/{route}/{id}", ContentBy(Unfunded), body)).Status);
-
-            // The leader's node is still checked.
-            var fromLeader = await SendFrom(server, StartedFrom, "POST", $"/frost/dkg/{route}/{id}", ContentBy(Unfunded), body);
-            Assert.Equal(HttpStatusCode.Forbidden, fromLeader.Status);
+            // The count every other network shares is used; the leader's node, from an address that did not start the
+            // session, has its body checked and taken past its signature.
+            await SharedCountUsed(server);
+            var fromLeader = await SendFrom(server, StartedFrom, "POST", $"/frost/dkg/{route}/{id}", ContentBy(Leader), body);
+            Assert.NotEqual(HttpStatusCode.TooManyRequests, fromLeader.Status);
             Assert.DoesNotContain(FrostSignatureChecks.Busy, fromLeader.Body);
+            Assert.DoesNotContain("signed by its leader", fromLeader.Body);
+            Assert.DoesNotContain("sent by its leader, signed", fromLeader.Body);
         }
 
         /// <summary>
         /// A share batch whose content its leader signed, and whose own leader signature (in the body) is another key's: the
-        /// session's leader could have this validator check the second for nothing. It is counted with the sender's network.
+        /// session's leader could have this validator check the second for nothing. It is counted with the sender's network alone.
         /// </summary>
         [Fact]
         public async Task AShareBatchWhoseBodySignatureDoesNotVerify_IsCounted_AndPastTheCountRefusedUnchecked()
@@ -248,7 +257,7 @@ namespace VerifiedXCore.Tests
             };
             for (var n = 0; n < FrostSignatureChecks.FailuresAMinuteFromOthers / FrostSignatureChecks.FailuresPerSourceAMinute; n++)
                 for (var i = 0; i < FrostSignatureChecks.FailuresPerSourceAMinute; i++)
-                    Assert.Equal(HttpStatusCode.Forbidden, (await SendFrom(server, $"203.0.{113 + n}.1", "GET", path, Bad())).Status);
+                    Assert.Equal(HttpStatusCode.Forbidden, (await SendFrom(server, $"203.0.{200 + n}.1", "GET", path, Bad())).Status);
             Assert.Equal(HttpStatusCode.TooManyRequests, (await SendFrom(server, "192.0.2.1", "GET", path, Bad())).Status);
             return id;
         }

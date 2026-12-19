@@ -1413,9 +1413,11 @@ namespace VerifiedXCore.Bitcoin.FROST
                         using (var reader = new StreamReader(context.Request.Body))
                         {
                             var body = await reader.ReadToEndAsync();
-                            // Checked within the sender's counts (FrostSignatureChecks): the leader's node, at the address it
-                            // started the session from, has its own; anyone else sending a body for the session shares one.
-                            if (session.LeaderSigned && !FrostSignatureChecks.Checked(FrostSignatureChecks.Of(context, session.StartRemoteIp), session.ContentSigner ?? session.LeaderAddress,
+                            // Checked within the sender's counts (FrostSignatureChecks): the address the session was started
+                            // from has its own, and any other sender is counted by its network alone, never in the count other
+                            // networks share. The session's start may have been kept from a copy sent from another address, so
+                            // its leader's node can be any sender here: bad bodies from other networks never refuse it.
+                            if (session.LeaderSigned && !FrostSignatureChecks.Checked(FrostSignatureChecks.Of(context, session.StartRemoteIp) with { Shared = false }, session.ContentSigner ?? session.LeaderAddress,
                                     FrostDkgLeaderAuth.ContentMessage("ROUND2", sessionId, body), context.Request.Headers[FrostDkgLeaderAuth.ContentSignatureHeader].ToString(),
                                     out var round2SignatureRefusal, "This session's Round 2 set is signed by its leader."))
                             {
@@ -1822,8 +1824,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                         using (var bodyReader = new StreamReader(context.Request.Body)) body = await bodyReader.ReadToEndAsync();
                         // The leader's signature is checked before the lock, and the lock is waited for a bounded time:
                         // unsigned bodies queued behind it were hashed one by one while the leader's batch waited (round 13).
-                        // Within the sender's counts, as Round 2's set is (FrostSignatureChecks).
-                        if (session.LeaderSigned && !FrostSignatureChecks.Checked(FrostSignatureChecks.Of(context, session.StartRemoteIp), session.ContentSigner ?? session.LeaderAddress,
+                        // Within the sender's own counts, as Round 2's set is (FrostSignatureChecks).
+                        if (session.LeaderSigned && !FrostSignatureChecks.Checked(FrostSignatureChecks.Of(context, session.StartRemoteIp) with { Shared = false }, session.ContentSigner ?? session.LeaderAddress,
                                 FrostDkgLeaderAuth.ContentMessage("SHARES", sessionId, body), context.Request.Headers[FrostDkgLeaderAuth.ContentSignatureHeader].ToString(),
                                 out var sharesSignatureRefusal, "This session's shares are sent by its leader, signed."))
                         {
@@ -1862,7 +1864,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                         // The answer is made with the gate held and written once it is given back: a caller that does not read
                         // its answer would otherwise keep the gate, and the leader's request for this session's result would time out.
                         (int Status, string Answer) batchAnswer;
-                        try { batchAnswer = ShareBatchAnswer(session, sessionId, body, FrostSignatureChecks.Of(context, session.StartRemoteIp)); }
+                        try { batchAnswer = ShareBatchAnswer(session, sessionId, body, FrostSignatureChecks.Of(context, session.StartRemoteIp) with { Shared = false }); }
                         finally { session.Gate.Release(); }
                         context.Response.StatusCode = batchAnswer.Status;
                         await context.Response.WriteAsync(batchAnswer.Answer);
