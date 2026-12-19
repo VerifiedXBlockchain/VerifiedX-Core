@@ -840,13 +840,9 @@ namespace VerifiedXCore
                 {
                     webBuilder.UseKestrel()
                     .UseStartup<StartupP2P>()
-                    .UseUrls(url2)
                     .ConfigureLogging(!signalrLog ? loggingBuilder => loggingBuilder.ClearProviders() : loggingBuilder => loggingBuilder.AddSimpleConsole());
-                    webBuilder.ConfigureKestrel(options =>
-                    {
-
-
-                    });
+                    // The port of url2, on every interface, with the connections one source and all sources may hold.
+                    webBuilder.ConfigureKestrel(options => P2PConnectionLimits.ConfigureKestrel(options, Globals.Port, P2PConnectionLimits.Server));
                 });
 
             if (useElmah)
@@ -1226,7 +1222,8 @@ namespace VerifiedXCore
                     // a silently-failing consensus round cannot reset.
                     _ = ChainProgressWatchdog.TickAsync("Program.BlockHeightCheck");
 
-                    var MaxHeight = P2PClient.MaxHeight();
+                    // Lag is measured against a height at least two peers report, not the highest one peer claims.
+                    var MaxHeight = Math.Max(Globals.LastBlock.Height, P2PClient.NetworkHeight(Globals.Nodes.Values.Select(x => x.NodeHeight)));
                     foreach (var node in Globals.Nodes.Values)
                     {
                         if (node.NodeHeight < MaxHeight - 3)

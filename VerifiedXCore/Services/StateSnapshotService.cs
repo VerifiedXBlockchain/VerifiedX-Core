@@ -107,10 +107,12 @@ namespace VerifiedXCore.Services
             new SnapColl { Tag = "rsrvtxcb", SourceDb = () => DbContext.DB_Reserve, SourceColl = DbContext.RSRV_RESERVE_TRANSACTIONS_CALLED_BACK },
             new SnapColl { Tag = "tokwd", SourceDb = () => DbContext.DB_TokenizedWithdrawals, SourceColl = DbContext.RSRV_TOKENIZED_WITHDRAWALS },
             new SnapColl { Tag = "vbtcwd", SourceDb = () => DbContext.DB_VBTCWithdrawalRequests, SourceColl = DbContext.RSRV_VBTC_WITHDRAWAL_REQUESTS },
-            new SnapColl { Tag = "bridgelocks", SourceDb = () => DbContext.DB_VBTCWithdrawalRequests, SourceColl = VBTCBridgeLockState.CollectionName },
-            new SnapColl { Tag = "bridgeexits", SourceDb = () => DbContext.DB_VBTCWithdrawalRequests, SourceColl = VBTCBridgeBtcExitState.CollectionName },
-            new SnapColl { Tag = "bridgeburns", SourceDb = () => DbContext.DB_VBTCWithdrawalRequests, SourceColl = VBTCBridgeConsumedBurn.CollectionName },
-            new SnapColl { Tag = "bridgerefunds", SourceDb = () => DbContext.DB_VBTCWithdrawalRequests, SourceColl = VBTCBridgeRefundState.CollectionName },
+            // The bridge's locks, exits, redeemed burns and refunds: kept for good, so copied by stamp, not whole. Only a
+            // failed exit's record is ever deleted (when its burn is exited again), so only exits have tombstones.
+            new SnapColl { Tag = "bridgelocks", SourceDb = () => DbContext.DB_VBTCWithdrawalRequests, SourceColl = VBTCBridgeLockState.CollectionName, DiffTracked = true },
+            new SnapColl { Tag = "bridgeexits", SourceDb = () => DbContext.DB_VBTCWithdrawalRequests, SourceColl = VBTCBridgeBtcExitState.CollectionName, DiffTracked = true, KeyField = "_id", TombstoneTag = StateTombstone.COLL_BRIDGE_EXITS },
+            new SnapColl { Tag = "bridgeburns", SourceDb = () => DbContext.DB_VBTCWithdrawalRequests, SourceColl = VBTCBridgeConsumedBurn.CollectionName, DiffTracked = true },
+            new SnapColl { Tag = "bridgerefunds", SourceDb = () => DbContext.DB_VBTCWithdrawalRequests, SourceColl = VBTCBridgeRefundState.CollectionName, DiffTracked = true },
             new SnapColl { Tag = "vbtcv2c", SourceDb = () => DbContext.DB_vBTC, SourceColl = DbContext.RSRV_VBTC_V2_CONTRACTS },
             new SnapColl { Tag = "vbtcv2x", SourceDb = () => DbContext.DB_vBTC, SourceColl = DbContext.RSRV_VBTC_V2_CANCELLATIONS },
             // Bitcoin facts in consensus. These grow with the number of vaults and deposits, so they are copied by
@@ -849,7 +851,11 @@ namespace VerifiedXCore.Services
         {
             if (DbContext.DB_Snapshot == null) return false;
             try { return CopySlotToLive(slotId); }
-            finally { VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.NoteScriptsWritten(); } // the vault keys are among the rows copied
+            finally
+            {
+                VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.NoteScriptsWritten(); // the vault keys are among the rows copied
+                VBTCBridgeLockState.NoteChanged(); // and the bridge locks: what is read from them is read again
+            }
         }
 
         private static bool CopySlotToLive(int slotId)

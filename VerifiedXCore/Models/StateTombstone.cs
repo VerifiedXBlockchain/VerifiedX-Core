@@ -23,6 +23,8 @@ namespace VerifiedXCore.Models
 
         public const string COLL_SCSTATE = "scstate";
         public const string COLL_ASTATE = "astate";
+        /// <summary>A bridge exit record (VBTCBridgeBtcExitState), keyed by its id: a failed exit's record is deleted when the burn is exited again.</summary>
+        public const string COLL_BRIDGE_EXITS = "bridgeexits";
 
         public static LiteDB.ILiteCollection<StateTombstone>? GetTombstones()
         {

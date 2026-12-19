@@ -155,6 +155,194 @@ namespace VerifiedXCore.Tests
             await Refused(SignedBy(Minter, Minter.Address, TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK, PoolUnlock("xNew")), VaultFull);
         }
 
+        // ── Bridge exits and pool unlocks from outside the committee ─────────────────────────────────────────
+
+        /// <summary>Runs <paramref name="body"/> with the bridge's committee rules in force from the first block.</summary>
+        private static async Task WithCommitteeRules(Func<Task> body)
+        {
+            var (binding, guard, credits, refunds) = (Globals.BridgeBurnBindingHeight, Globals.BridgeIntraBlockGuardHeight, Globals.PoolUnlockCreditsAddressHeight, Globals.BridgeBurnRefundHeight);
+            Globals.BridgeBurnBindingHeight = 1;
+            Globals.BridgeIntraBlockGuardHeight = 1;
+            Globals.PoolUnlockCreditsAddressHeight = 1;
+            Globals.BridgeBurnRefundHeight = 1;
+            try { await body(); }
+            finally { (Globals.BridgeBurnBindingHeight, Globals.BridgeIntraBlockGuardHeight, Globals.PoolUnlockCreditsAddressHeight, Globals.BridgeBurnRefundHeight) = (binding, guard, credits, refunds); }
+        }
+
+        /// <summary>A self-transaction with no fee, as the bridge's casters send them.</summary>
+        private static VfxTx FeeFree(V signer, TransactionType type, object data)
+        {
+            var tx = new VfxTx
+            {
+                Timestamp = TimeUtil.GetTime(), FromAddress = signer.Address, ToAddress = signer.Address, Amount = 0.0M, Fee = 0.0M, Nonce = 0,
+                TransactionType = type, Data = JsonConvert.SerializeObject(data),
+            };
+            tx.Build();
+            tx.Signature = SignatureService.CreateSignature(tx.Hash, signer.Key, signer.Pub);
+            return tx;
+        }
+
+        private static void AssertCommitteeRefusal(string reason) =>
+            Assert.True(reason.Contains(BridgeTxRules.SubmitterNotInCommitteeReason) || reason.Contains(BridgeTxRules.CommitteeUnavailableReason), reason);
+
+        [Fact]
+        public async Task ABridgeExitFromOutsideTheCommittee_IsRefusedForItsSender_BeforeItsBurnIsLookedUp()
+        {
+            var (vault, _, lockId) = await FullVaultWithALock();
+            await WithCommitteeRules(async () =>
+            {
+                var sender = NewKey();
+                StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = sender.Address, Balance = 1M, Nonce = 0 });
+                // A burn already redeemed: looked up, the exit would be refused as a repeat.
+                var burn = new string('b', 64);
+                Assert.True(VBTCBridgeConsumedBurn.TryMarkConsumed(burn, "TEST", "vfx", Tip));
+                var exit = FeeFree(sender, TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC, new
+                {
+                    Function = "VBTCBridgeExitToBTC()", ContractUID = vault, LockId = lockId, Amount = 0.0001M, AmountSats = 10_000,
+                    TotalAmount = 0.0001M, TotalAmountSats = 10_000, BtcDestination = BtcDest, BaseBurnTxHash = burn,
+                    Allocations = new[] { new { LockId = lockId, UnlockAmount = 0.0001M, SmartContractUID = vault } },
+                });
+
+                foreach (var (ok, why) in new[] { await Verify(exit, Tip + 1), await TransactionValidatorService.VerifyTX(exit) })
+                {
+                    Assert.False(ok);
+                    AssertCommitteeRefusal(why);
+                    Assert.DoesNotContain("Duplicate Base burn", why);
+                }
+            });
+        }
+
+        [Fact]
+        public async Task APoolUnlockFromOutsideTheCommittee_IsRefusedForItsSender_BeforeItsDestinationNameIsLookedUp()
+        {
+            var (vault, _, lockId) = await FullVaultWithALock();
+            await WithCommitteeRules(async () =>
+            {
+                var sender = NewKey();
+                StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = sender.Address, Balance = 0M, Nonce = 0 });
+                // A destination that is a name nobody registered: looked up, the unlock would be refused for its credit.
+                var unlock = FeeFree(sender, TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK, new
+                {
+                    Function = "VBTCBridgePoolUnlock()", TotalAmount = 0.0001M, TotalAmountSats = 10_000, VfxDestinationAddress = "nobody",
+                    VfxCreditAddress = Minter.Address, ExitBurnTxHash = new string('c', 64),
+                    Allocations = new[] { new { LockId = lockId, UnlockAmount = 0.0001M, SmartContractUID = vault } },
+                });
+
+                foreach (var (ok, why) in new[] { await Verify(unlock, Tip + 1), await TransactionValidatorService.VerifyTX(unlock) })
+                {
+                    Assert.False(ok);
+                    AssertCommitteeRefusal(why);
+                    Assert.DoesNotContain("VfxCreditAddress", why);
+                }
+            });
+        }
+
+        [Fact]
+        public async Task AnExitsCompletionOrFailureFromOutsideTheCommittee_IsRefusedForItsSender_BeforeItsExitIsLookedUp()
+        {
+            await Start();
+            await WithCommitteeRules(async () =>
+            {
+                var sender = NewKey();
+                StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = sender.Address, Balance = 0M, Nonce = 0 });
+                var burn = "0x" + new string('d', 64);
+                foreach (var (type, data) in new (TransactionType, object)[]
+                {
+                    (TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_COMPLETE, new { Function = "VBTCBridgeExitToBTCComplete()", BaseBurnTxHash = burn, BtcTxHash = new string('e', 64) }),
+                    (TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_FAIL, new { Function = "VBTCBridgeExitToBTCFail()", BaseBurnTxHash = burn, FailedAllocations = new[] { new { LockId = "l", UnlockAmount = 0.0001M } } }),
+                })
+                {
+                    // Looked up, no exit is recorded for the burn.
+                    var close = FeeFree(sender, type, data);
+                    foreach (var (ok, why) in new[] { await Verify(close, Tip + 1), await TransactionValidatorService.VerifyTX(close) })
+                    {
+                        Assert.False(ok);
+                        AssertCommitteeRefusal(why);
+                        Assert.DoesNotContain("No pending bridge exit", why);
+                    }
+                }
+            });
+        }
+
+        [Fact]
+        public async Task ABurnRefundFromOutsideTheCommittee_IsRefusedForItsSender_BeforeItsReasonIsJudged()
+        {
+            await Start();
+            await WithCommitteeRules(async () =>
+            {
+                var sender = NewKey();
+                StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = sender.Address, Balance = 0M, Nonce = 0 });
+                // Judged, its reason does not hold: a burn this large can be paid by an exit.
+                var refund = FeeFree(sender, TransactionType.VBTC_V2_BRIDGE_BURN_REFUND, new
+                {
+                    Function = BridgeBurnRefundRules.Function, BaseBurnTxHash = "0x" + new string('f', 64), BaseBurner = "0x" + new string('a', 40),
+                    AmountSats = 10_000_000, Reason = VBTCBridgeRefundState.BelowSmallestExitReason, CasterConsensusVotes = Array.Empty<object>(),
+                });
+                foreach (var (ok, why) in new[] { await Verify(refund, Tip + 1), await TransactionValidatorService.VerifyTX(refund) })
+                {
+                    Assert.False(ok);
+                    AssertCommitteeRefusal(why);
+                    Assert.DoesNotContain("can be paid by an exit", why);
+                }
+            });
+        }
+
+        // ── A sender with no account ────────────────────────────────────────────────────────────────────────
+
+        [Fact]
+        public async Task ATransactionFromAKeyWithNoAccount_IsRefusedForTheAccount_BeforeTheContractsItNamesAreLookedUp()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1);
+            var misspelt = vault.Uid.ToUpperInvariant();
+            var fresh = NewKey();
+            // Named under another spelling and as many inputs: looked up, the stored record is found and the spelling refused.
+            object Transfer(V from) => new
+            {
+                Function = "TransferVBTCV2()", ContractUID = misspelt, FromAddress = from.Address, ToAddress = Signers[0].Address, Amount = 0.0001M,
+                Inputs = Enumerable.Range(0, 20).Select(i => new { SCUID = $"{i:x}:1", Amount = 0.00001M }).ToArray(),
+            };
+
+            await RefusedWithoutHeaderReads(SignedBy(fresh, Signers[0].Address, TransactionType.VBTC_V2_TRANSFER, Transfer(fresh)),
+                TransactionValidatorService.NewAccountNoBalanceReason);
+            // Its sender with an account: judged by the rule that looks the contracts up, as before.
+            await RefusedAfterHeaderReads(SignedBy(Minter, Signers[0].Address, TransactionType.VBTC_V2_TRANSFER, Transfer(Minter)), InexactUid);
+        }
+
+        // ── Inputs on a single-contract transfer ────────────────────────────────────────────────────────────
+
+        [Fact]
+        public async Task FromTheHeight_ASingleContractTransferWithMoreInputsThanAMultiTransferTakes_IsRefused_BeforeItsVaultsAreLookedUp()
+        {
+            var prior = Globals.TransferInputsCapHeight;
+            try
+            {
+                // The single transfer the wallet sends (no inputs) is mined from the height.
+                Globals.TransferInputsCapHeight = 1;
+                var (vault, holder, _) = await FullVaultWithALock();
+                BtcVaultLedger.MaxHoldersOverride = null;
+                Globals.TransferInputsCapHeight = Tip + 1;
+                object Single(int inputs) => new
+                {
+                    Function = "TransferVBTCV2()", ContractUID = vault, FromAddress = holder.Address, ToAddress = Minter.Address, Amount = 0.0001M,
+                    Inputs = Enumerable.Range(0, inputs).Select(i => new { SCUID = $"{i:x}:1", Amount = 0.00001M }).ToArray(),
+                };
+                var cap = $"carries at most {VBTCService.MaxMultiTransferInputs} inputs";
+
+                await RefusedWithoutHeaderReads(SignedBy(holder, Minter.Address, TransactionType.VBTC_V2_TRANSFER, Single(VBTCService.MaxMultiTransferInputs + 1)), cap);
+                Assert.Null(TransactionValidatorService.EntryLimitRefusal(SignedBy(holder, Minter.Address, TransactionType.VBTC_V2_TRANSFER, Single(VBTCService.MaxMultiTransferInputs)), Tip + 1));
+                // The same function under another transaction type, as the holder limit reads it.
+                Assert.Contains(cap, TransactionValidatorService.EntryLimitRefusal(SignedBy(holder, Minter.Address, TransactionType.SC_TX, Single(VBTCService.MaxMultiTransferInputs + 1)), Tip + 1));
+
+                // Below the height it is not refused for its inputs.
+                Assert.Null(TransactionValidatorService.EntryLimitRefusal(SignedBy(holder, Minter.Address, TransactionType.VBTC_V2_TRANSFER, Single(VBTCService.MaxMultiTransferInputs + 1)), Tip));
+                Globals.TransferInputsCapHeight = Tip + 2;
+                var (below, belowWhy) = await Verify(SignedBy(holder, Minter.Address, TransactionType.VBTC_V2_TRANSFER, Single(VBTCService.MaxMultiTransferInputs + 1)), Tip + 1);
+                Assert.DoesNotContain(cap, belowWhy ?? "");
+            }
+            finally { Globals.TransferInputsCapHeight = prior; }
+        }
+
         // ── Multi-vault withdrawal requests ─────────────────────────────────────────────────────────────────
 
         private object MultiRequest(string btcAddress, IEnumerable<string> vaults) => new

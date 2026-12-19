@@ -198,8 +198,7 @@ namespace VerifiedXCore.P2P
                 // Registered only now that the connection has authenticated: a socket from the same IP (a shared NAT or
                 // host) used to abort the session already here before its own signature was checked.
                 // HUB-SPLIT (Sep 2026): own registry — see Globals.P2PCasterDict.
-                var previousOnIp = Globals.P2PCasterDict.TryGetValue(peerIP, out var prior) ? prior : null;
-                Globals.P2PCasterDict[peerIP] = Context;
+                var previousOnIp = ReplaceOnAddress(Globals.P2PCasterDict, peerIP, Context);
                 if (previousOnIp != null && previousOnIp.ConnectionId != Context.ConnectionId)
                     previousOnIp.Abort();
 

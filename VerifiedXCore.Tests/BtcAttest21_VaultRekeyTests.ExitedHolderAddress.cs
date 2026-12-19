@@ -584,7 +584,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public async Task AHolderThatStoppedValidating_IsLockedAgainByTheTimer_OnceNoKeyOfItsHoldsCoins()
+        public async Task AHolderThatStoppedValidating_KeepsItsPassword_AfterItsKeyIsEmptied_SoCoinsPaidThereLaterCanBeSigned()
         {
             const string password = "correct horse 12";
             const string share = "{\"header\":{\"version\":0},\"identifier\":\"04\",\"signing_share\":\"5ecre7\"}";
@@ -611,31 +611,33 @@ namespace VerifiedXCore.Tests
                 // Its old key still has coins to sweep: the password stays, and its operator is told so.
                 ClientCallService.ClearPasswordIfDue();
                 Assert.True(Globals.EncryptPassword.Length > 0);
-                Assert.Equal("while this node holds a share of a vault key that holds coins", ClientCallService.PasswordKeptFor());
+                Assert.Equal("while this node holds a share of a vault key", ClientCallService.PasswordKeptFor());
 
-                // The sweep confirms. It is a recorded holder still, with its share, of a key that holds nothing: there is
-                // nothing left to sign for, and the timer locks its wallet as it locks any other.
+                // The sweep confirms. It is a recorded holder still, with its share, of a key that holds nothing now. Bitcoin
+                // can still be paid to that key's address, and only its holders can move it: the timer keeps the password.
                 await ConfirmEverySweep(vault);
                 Assert.Equal(0, BtcVaultKeys.HeldUnder(BtcAttestStore.ScriptRow(old.ScriptHex)!));
                 FrostHolderIdentity.ForgetForTests();
                 Assert.Contains(gone.Address, FrostHolderIdentity.RecordedHolders());
+                Assert.False(FrostHolderIdentity.HoldsLiveKey(gone.Address));
                 Assert.Equal(gone.Address, FrostHolderIdentity.Current);
-                Assert.Equal("for about 10 minutes", ClientCallService.PasswordKeptFor());
-                ClientCallService.ClearPasswordIfDue();
-                Assert.Equal(0, Globals.EncryptPassword.Length);
-                Assert.True(KeystoreCrypto.IsSealed(FrostValidatorKeyStore.GetKeyPackage(vault, gone.Address)!.KeyPackage));
-
-                // Coins paid to that key later are again its holders' to move: unlocked, it stays unlocked and can sign.
-                // The answer worked out while the key was empty is still held when the timer next runs: it is not what
-                // the password is cleared on.
-                Assert.False(FrostHolderIdentity.HoldsLiveKey(gone.Address));
-                await Deposit(ScriptOf(old), 100_000);
-                Assert.False(FrostHolderIdentity.HoldsLiveKey(gone.Address));
-                Globals.EncryptPassword = Typed();
-                Assert.Equal("while this node holds a share of a vault key that holds coins", ClientCallService.PasswordKeptFor());
+                Assert.Equal("while this node holds a share of a vault key", ClientCallService.PasswordKeptFor());
                 ClientCallService.ClearPasswordIfDue();
                 Assert.True(Globals.EncryptPassword.Length > 0);
                 Assert.Equal(share, FrostValidatorKeyStore.GetKeyPackage(vault, gone.Address)!.KeyPackage);
+
+                // Coins paid to that key later are signed for with no unlock by its operator: the share still opens.
+                await Deposit(ScriptOf(old), 100_000);
+                ClientCallService.ClearPasswordIfDue();
+                Assert.True(Globals.EncryptPassword.Length > 0);
+                Assert.Equal(share, FrostValidatorKeyStore.GetKeyPackage(vault, gone.Address)!.KeyPackage);
+
+                // With no share of any recorded key left, the timer locks its wallet as it locks any other.
+                FrostValidatorKeyStore.DeleteKeyPackages(vault);
+                FrostHolderIdentity.ForgetForTests();
+                Assert.Equal("for about 10 minutes", ClientCallService.PasswordKeptFor());
+                ClientCallService.ClearPasswordIfDue();
+                Assert.Equal(0, Globals.EncryptPassword.Length);
 
                 // A validator is told what holds for it.
                 Globals.ValidatorAddress = Signers[0].Address;

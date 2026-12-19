@@ -292,7 +292,9 @@ namespace VerifiedXCore.Data
             {
                 if (Globals.NetworkBlockQueue.Any())
                 {
-                    foreach (var block in Globals.NetworkBlockQueue)
+                    // Only a queued block above the tip: one at a height that is already in the chain did not win it.
+                    var tip = Globals.LastBlock.Height;
+                    foreach (var block in Globals.NetworkBlockQueue.Where(x => x.Key > tip))
                     {
                         var txExist = block.Value.Transactions.Where(x => x.Hash == tx.Hash).FirstOrDefault();
                         if (txExist != null)
@@ -777,7 +779,8 @@ namespace VerifiedXCore.Data
             }
             var queuedMempoolTxList = new List<Transaction>();
 
-            queuedMempoolTxList = Globals.NetworkBlockQueue.Values.SelectMany(x => x.Transactions).ToList();
+            var queuedAboveTip = Globals.LastBlock.Height;
+            queuedMempoolTxList = Globals.NetworkBlockQueue.Where(x => x.Key > queuedAboveTip).SelectMany(x => x.Value.Transactions).ToList();
 
             var adnrNameList = new List<string>();
             var btcNameAddressList = new HashSet<string>(StringComparer.OrdinalIgnoreCase); // as the name table matches addresses

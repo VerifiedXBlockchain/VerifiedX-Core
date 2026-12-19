@@ -60,6 +60,7 @@ namespace VerifiedXCore.Models
         /// <summary>An election rung of scheme 2: the ranked electors it passes over because its electors found them
         /// unreachable, in rank order (empty for rung 0). Covered by the hash from scheme 2 only.</summary>
         [VerifiedXCore.Utilities.JsonBound(VerifiedXCore.Utilities.ListSize.Validators)]
+        [System.Text.Json.Serialization.JsonConverter(typeof(VerifiedXCore.Utilities.PeerReplyLimits.RecordReplacedList))]
         public List<string> Replaced { get; set; } = new();
     }
 

@@ -41,12 +41,20 @@ namespace VerifiedXCore.Utilities
         public static int MaxBlockContainers => MaxBlockBytes / 30;
 
         /// <summary>
-        /// What a message from a hub this node connected to may hold: the objects and lists of one block of any height,
-        /// and the few of the message around it. An entry that is no more than <c>{}</c> is three bytes of a message and
-        /// an object once built, so a message is held to the count before any of it is built. Text is bounded by the
-        /// message's length alone.
+        /// The most texts, numbers and other values a block of any height holds. Each takes at least 2 bytes of the block
+        /// as the size checks measure it (a one-digit number and the comma after it), so no block that passes them holds
+        /// more.
         /// </summary>
-        public static JsonShape Replies => new(MaxDepth: 64, MaxItems: int.MaxValue, MaxContainers: MaxBlockContainers + 16, MaxStringBytes: int.MaxValue);
+        public static int MaxBlockValues => MaxBlockBytes / 2;
+
+        /// <summary>
+        /// What a message from a hub this node connected to may hold: the objects and lists, and the texts, numbers and
+        /// other values, of one block of any height, and the few of the message around it. An entry that is no more than
+        /// <c>{}</c> or <c>""</c> is three bytes of a message and an object once built, so a message is held to the counts
+        /// before any of it is built. The length of each text is bounded by the message's length alone.
+        /// </summary>
+        public static JsonShape Replies => new(MaxDepth: 64, MaxItems: int.MaxValue, MaxContainers: MaxBlockContainers + 16, MaxStringBytes: int.MaxValue,
+            MaxValues: MaxBlockValues + 16);
 
         /// <summary>
         /// What a message a peer sends to one of this node's hubs may hold. The largest is a block just produced, which
@@ -152,6 +160,44 @@ namespace VerifiedXCore.Utilities
                 writer.WriteStartArray();
                 foreach (var transaction in value)
                     JsonSerializer.Serialize(writer, transaction, options);
+                writer.WriteEndArray();
+            }
+        }
+
+        /// <summary>
+        /// The most electors a membership record read from a hub message may name as replaced: the bound its model names
+        /// for the list (<see cref="ListSize.Validators"/>), which an election's ranked electors are within.
+        /// </summary>
+        public static int MaxReplacedEntries => BoundedJson.ItemsFor(ListSize.Validators);
+
+        /// <summary>
+        /// Reads a membership record's replaced electors from a hub message, up to <see cref="MaxReplacedEntries"/>
+        /// entries, and writes the list as it is written without it.
+        /// </summary>
+        public sealed class RecordReplacedList : System.Text.Json.Serialization.JsonConverter<List<string>>
+        {
+            public override List<string>? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+            {
+                if (reader.TokenType != JsonTokenType.StartArray)
+                    throw new JsonException("A record's replaced electors are a list.");
+                var max = MaxReplacedEntries;
+                var replaced = new List<string>();
+                while (reader.Read() && reader.TokenType != JsonTokenType.EndArray)
+                {
+                    if (replaced.Count >= max)
+                        throw new JsonException($"A record names at most {max} replaced electors.");
+                    if (reader.TokenType is not (JsonTokenType.String or JsonTokenType.Null))
+                        throw new JsonException("A record's replaced electors are texts.");
+                    replaced.Add(reader.GetString()!);
+                }
+                return replaced;
+            }
+
+            public override void Write(Utf8JsonWriter writer, List<string> value, JsonSerializerOptions options)
+            {
+                writer.WriteStartArray();
+                foreach (var entry in value)
+                    writer.WriteStringValue(entry);
                 writer.WriteEndArray();
             }
         }
