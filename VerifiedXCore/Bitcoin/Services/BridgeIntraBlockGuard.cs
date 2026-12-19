@@ -274,15 +274,14 @@ namespace VerifiedXCore.Bitcoin.Services
         /// Node-local (the mempool and the block builder): why <paramref name="tx"/>, a bridge burn refund, carries an
         /// Allocations or LockId field, or null. A refund draws on no lock and its own rules read neither field, but
         /// <see cref="TryRegister"/> claims the locks they name for the block, so a refund naming other holders' locks kept
-        /// the exits drawing on them out of its block. An honest refund carries neither. Read as TryRegister reads the data
-        /// at <paramref name="height"/> (by default the next block). What a block may carry is unchanged.
+        /// the exits drawing on them out of its block. An honest refund carries neither. The fields are found as TryRegister
+        /// finds them (its two readers differ only in how they read a date-shaped value). What a block may carry is unchanged.
         /// </summary>
-        public static string? RefundNamesLocksRefusal(Transaction tx, long? height = null)
+        public static string? RefundNamesLocksRefusal(Transaction tx)
         {
             if (tx?.TransactionType != TransactionType.VBTC_V2_BRIDGE_BURN_REFUND || string.IsNullOrWhiteSpace(tx.Data)) return null;
-            var at = height ?? ((Globals.LastBlock?.Height ?? -1) + 1);
             JObject jobj;
-            try { jobj = at >= Globals.CanonicalReadsHeight ? ConsensusData.ParseObjectNoDates(tx.Data) : JObject.Parse(tx.Data); }
+            try { jobj = ConsensusData.ParseObjectNoDates(tx.Data); }
             catch (Exception ex) when (ex is Newtonsoft.Json.JsonException or ArgumentException)
             {
                 return null; // data the guard cannot read claims no lock there; the refund's own rules refuse it

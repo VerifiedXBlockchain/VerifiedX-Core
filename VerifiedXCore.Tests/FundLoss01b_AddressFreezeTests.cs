@@ -1,7 +1,9 @@
 using System;
+using System.IO;
 using System.Threading.Tasks;
 using VerifiedXCore;
 using VerifiedXCore.Data;
+using VerifiedXCore.Extensions;
 using VerifiedXCore.EllipticCurve;
 using VerifiedXCore.Models;
 using VerifiedXCore.Services;
@@ -11,9 +13,10 @@ namespace VerifiedXCore.Tests
 {
     /// <summary>
     /// Fund-loss audit item 1 (freeze): from Globals.AddressFreezeHeight nothing is sent from an address in
-    /// Globals.FrozenAddresses. Below the height (and for every other sender) validation is unchanged.
+    /// Globals.FrozenAddresses. Below the height (and for every other sender) validation is unchanged. A shield's sender
+    /// has an account in the test's own database (its account is checked before the freeze).
     /// </summary>
-    [Collection("GlobalCasterState")]
+    [Collection("DbContextSequential")]
     public class FundLoss01b_AddressFreezeTests : IDisposable
     {
         private const long Gate = 1000;
@@ -25,9 +28,15 @@ namespace VerifiedXCore.Tests
         private readonly PrivateKey _frozenKey = new PrivateKey("secp256k1");
         private readonly string _frozenPub;
         private readonly string _frozenWithKey;
+        private readonly string _tempRoot;
+        private readonly string? _priorCustomPath = Globals.CustomPath;
 
         public FundLoss01b_AddressFreezeTests()
         {
+            _tempRoot = Path.Combine(Path.GetTempPath(), $"addressfreeze_{Guid.NewGuid():N}") + Path.DirectorySeparatorChar;
+            Directory.CreateDirectory(_tempRoot);
+            Globals.CustomPath = _tempRoot;
+            DbContext.Initialize();
             _priorLastBlock = Globals.LastBlock;
             _priorGate = Globals.AddressFreezeHeight;
             _priorPrivacyGate = Globals.VbtcPrivacyDisableHeight;
@@ -40,6 +49,9 @@ namespace VerifiedXCore.Tests
 
         public void Dispose()
         {
+            try { DbContext.CloseDB(); } catch { }
+            Globals.CustomPath = _priorCustomPath;
+            try { Directory.Delete(_tempRoot, recursive: true); } catch { }
             Globals.FrozenAddresses.Remove(_frozenWithKey);
             Globals.LastBlock = _priorLastBlock;
             Globals.AddressFreezeHeight = _priorGate;
@@ -68,8 +80,8 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A vBTC shield while vBTC privacy is disabled is refused for that right AFTER the freeze rule: proves a
-        /// transaction got past (or was stopped by) the freeze without touching any database. A private transaction
-        /// is signed by its sender over its hash at <paramref name="judgedAt"/> (the block's height; admission: tip + 1), which
+        /// transaction got past (or was stopped by) the freeze. A shield is signed by its sender over its hash at
+        /// <paramref name="judgedAt"/> (the block's height; admission: tip + 1), and its sender has an account, both of which
         /// VerifyTX judges before the freeze: from the frozen address this test holds the key of, or from another sender.
         /// </summary>
         private Transaction DbFreeProbe(bool fromFrozen, long judgedAt)
@@ -87,6 +99,8 @@ namespace VerifiedXCore.Tests
             };
             tx.BuildPrivate(judgedAt);
             tx.Signature = SignatureService.CreateSignature(tx.Hash, key, pub);
+            if (StateData.GetSpecificAccountStateTrei(tx.FromAddress) == null)
+                StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = tx.FromAddress, Balance = 10M, Nonce = 0 });
             return tx;
         }
 
