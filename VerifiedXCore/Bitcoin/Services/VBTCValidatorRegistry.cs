@@ -214,7 +214,17 @@ namespace VerifiedXCore.Bitcoin.Services
 
         private static readonly System.Collections.Concurrent.ConcurrentDictionary<long, BlockSummary> _summaries = new();
         [ThreadStatic] private static long _blocksReadOnThisThread;
-        private static long _widestWindow = SCAN_WINDOW, _highestAsked;
+        private static long _widestWindow = SCAN_WINDOW, _widestAskedAt, _highestAsked;
+
+        /// <summary>Block summaries kept (tests).</summary>
+        internal static int KeptSummariesForTests => _summaries.Count;
+
+        /// <summary>Forgets the kept summaries and the windows asked (tests).</summary>
+        internal static void ResetWindowForTests()
+        {
+            _summaries.Clear();
+            (_widestWindow, _widestAskedAt, _highestAsked) = (SCAN_WINDOW, 0, 0);
+        }
 
         /// <summary>Blocks this thread read from the store to scan (tests).</summary>
         internal static long BlocksReadOnThisThread => _blocksReadOnThisThread;
@@ -256,8 +266,12 @@ namespace VerifiedXCore.Bitcoin.Services
             // Kept for the widest window asked so far, up to the highest block asked: a scan of the last SCAN_WINDOW blocks
             // otherwise dropped what a longer one (the days a Base seat is judged over, read at the tip) reuses at the
             // next block, and that one read its whole window from the store again.
-            _widestWindow = Math.Max(_widestWindow, currentHeight - scanFrom);
+            // A window no scan asked for over the last SCAN_WINDOW blocks is let go: the kept summaries shrink to what is
+            // still read, instead of keeping the widest window ever asked for as long as the node runs.
+            var asked = currentHeight - scanFrom;
             _highestAsked = Math.Max(_highestAsked, currentHeight);
+            if (asked >= _widestWindow) (_widestWindow, _widestAskedAt) = (asked, Math.Max(_widestAskedAt, currentHeight));
+            else if (_highestAsked - _widestAskedAt > SCAN_WINDOW) (_widestWindow, _widestAskedAt) = (Math.Max(SCAN_WINDOW, asked), _highestAsked);
             var keepFrom = currentHeight - _widestWindow - SCAN_WINDOW;
             var keepTo = _highestAsked + SCAN_WINDOW;
             foreach (var old in _summaries.Keys.Where(k => k < keepFrom || k > keepTo).ToList())

@@ -288,6 +288,22 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>Every bond row (the seeding marker left out), for read-only figures.</summary>
+        /// <summary>
+        /// The highest block any bond row was last written at, and how many rows there are: it moves whenever a row is
+        /// written, added or taken away. For a node-local reader that keeps something worked out from every row.
+        /// </summary>
+        internal static (long Height, int Count) WriteMark(LiteDatabase? db = null)
+        {
+            if (db == null && Db == null) return (-1, 0);
+            try
+            {
+                var rows = Rows(db);
+                var count = rows.Count();
+                return (count == 0 ? -1 : rows.Max(x => x.LastModifiedHeight), count);
+            }
+            catch { return (long.MinValue, -1); }
+        }
+
         public static IEnumerable<ValidatorBondRow> AllRows(LiteDatabase? db = null) =>
             (db == null && Db == null) ? Enumerable.Empty<ValidatorBondRow>() : Rows(db).FindAll().Where(r => r.Address != SeededMarker);
 

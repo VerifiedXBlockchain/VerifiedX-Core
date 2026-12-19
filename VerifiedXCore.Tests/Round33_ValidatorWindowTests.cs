@@ -200,5 +200,23 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(1, Reads(() => Long(tip)));                               // and the tip's blocks are still kept
             }
         }
+
+        /// <summary>
+        /// The summaries kept for a long window are let go once no scan has asked for that window over the last scan window
+        /// of blocks: the kept window shrinks to what is still read.
+        /// </summary>
+        [Fact]
+        public void ALongWindowNoLongerAsked_IsLetGo()
+        {
+            VBTCValidatorRegistry.ResetWindowForTests();
+            var v = NewKey();
+            Chain(0, 3_200, "w", h => h % 50 == 0 ? Validator(TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, v, h) : null);
+            VBTCValidatorRegistry.GetValidatorsSeenWithin(2_000, 2_000);                    // a long window, once
+            var afterLong = VBTCValidatorRegistry.KeptSummariesForTests;
+            Assert.True(afterLong > 1_500, $"{afterLong} kept");
+            for (long h = 2_001; h <= 3_200; h++) VBTCValidatorRegistry.GetValidatorsSeenWithin(h, 100);   // only short ones
+            Assert.True(VBTCValidatorRegistry.KeptSummariesForTests < 2_200, $"{VBTCValidatorRegistry.KeptSummariesForTests} kept");
+            Assert.True(VBTCValidatorRegistry.KeptSummariesForTests < afterLong + 1_200);
+        }
     }
 }

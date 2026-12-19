@@ -346,5 +346,31 @@ namespace VerifiedXCore.Tests
             Assert.Contains(lines, l => l.Contains("Seat aged: xNewcomer"));                // recorded late, still told once
             Assert.Contains(lines, l => l.Contains("Seat queued: xNewcomer"));
         }
+
+        /// <summary>
+        /// Whether a block is a key step of some bond's exit, answered from heights kept until a bond row is written: the
+        /// same answer as reading every bond row (BtcVaultKeys.KeyMayReachAStepAt), without reading them on every block.
+        /// </summary>
+        [Fact]
+        public void TheKeyStepBlocks_AreKeptUntilABondIsWritten_WithTheAnswerOfReadingEveryBond()
+        {
+            var prior = Globals.UnsweptResponseHeight;
+            try
+            {
+                Globals.UnsweptResponseHeight = 0;
+                var bonds = DbContext.DB_BtcAttest.GetCollection<ValidatorBondRow>(ValidatorBond.Collection);
+                bonds.Upsert(new ValidatorBondRow { Address = "xLeft", BondedAtHeight = 1, FundedSinceHeight = 1, ExitHeight = 1_000, LastModifiedHeight = 1_000 });
+                var response = 1_000 + VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.UnsweptResponseBlocks;
+                var publish = 1_000 + VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.UnsweptPublishBlocks;
+                foreach (var at in new[] { response - 1, response, response + 1, publish })
+                    Assert.Equal(VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeyMayReachAStepAt(at), SeatNotices.KeyMayReachAStepAt(at, null));
+                Assert.True(SeatNotices.KeyMayReachAStepAt(response, null));
+
+                // Another bond exits: written, so the kept heights are read again.
+                bonds.Upsert(new ValidatorBondRow { Address = "xAlsoLeft", BondedAtHeight = 1, FundedSinceHeight = 1, ExitHeight = 2_000, LastModifiedHeight = 2_000 });
+                Assert.True(SeatNotices.KeyMayReachAStepAt(2_000 + VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.UnsweptResponseBlocks, null));
+            }
+            finally { Globals.UnsweptResponseHeight = prior; }
+        }
     }
 }

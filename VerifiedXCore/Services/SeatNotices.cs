@@ -207,7 +207,7 @@ namespace VerifiedXCore.Services
                 // From Globals.UnsweptResponseHeight: a key a departed holder still has a share of, told on the block 150,000
                 // after the exit and again at 204,000, when it is published. The keys are read only on such a block.
                 // Each step reached is kept (ReachedKeyNotices), so the feed still gives it once the key is swept.
-                if (VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeyMayReachAStepAt(at, db))
+                if (KeyMayReachAStepAt(at, db))
                     foreach (var key in VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.HeldPastExit(at, db))
                     {
                         var since = at - key.HolderExitHeight;
@@ -231,6 +231,35 @@ namespace VerifiedXCore.Services
                 VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Seat notices on block {at}: {ex.Message}", "SeatNotices.AtBlock()");
             }
             return told;
+        }
+
+        private static readonly object StepLock = new();
+        private static ((long, int) Mark, HashSet<long> Steps)? _stepHeights;
+
+        /// <summary>
+        /// BtcVaultKeys.KeyMayReachAStepAt, on the blocks at which a bond's exit reaches a key step, kept until a bond row is
+        /// written (ValidatorBond.WriteMark): every block is asked as it is applied, and reading every bond row for it
+        /// each time put work growing with the bonds back on the apply path.
+        /// </summary>
+        internal static bool KeyMayReachAStepAt(long at, LiteDatabase? db)
+        {
+            if (db != null) return VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeyMayReachAStepAt(at, db);
+            if (at < Globals.UnsweptResponseHeight) return false;
+            var mark = ValidatorBond.WriteMark();
+            lock (StepLock)
+            {
+                if (_stepHeights is not { } kept || kept.Mark != mark)
+                {
+                    var steps = new HashSet<long>();
+                    foreach (var b in ValidatorBond.AllRows().Where(b => !b.Released && b.ExitHeight > 0))
+                    {
+                        steps.Add(b.ExitHeight + VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.UnsweptResponseBlocks);
+                        steps.Add(b.ExitHeight + VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.UnsweptPublishBlocks);
+                    }
+                    _stepHeights = kept = (mark, steps);
+                }
+                return kept.Steps.Contains(at);
+            }
         }
 
         /// <summary>
