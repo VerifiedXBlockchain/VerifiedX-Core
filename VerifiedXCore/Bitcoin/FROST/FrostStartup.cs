@@ -760,13 +760,10 @@ namespace VerifiedXCore.Bitcoin.FROST
                             // From Globals.CeremonyStartSignedHeight every start (TM-K1): its network named, signed in full by its
                             // leader or by the coordinator its owner delegated to.
                             var startBodyHash = FrostDkgLeaderAuth.StartBodyHash(request);
-                            // Every signature of the start is checked within its sender's counts (FrostSignatureChecks): the leader's
-                            // and the owner's keys are public, so anyone could have each one checked.
-                            var startChecks = FrostSignatureChecks.Of(context);
-                            var (startSignatureRefusal, contentSigner, leaderSignedStart) = FrostDkgLeaderAuth.StartSignature(request, startBodyHash, (Globals.LastBlock?.Height ?? 0) + 1, startChecks);
+                            var (startSignatureRefusal, contentSigner, leaderSignedStart) = FrostDkgLeaderAuth.StartSignature(request, startBodyHash, (Globals.LastBlock?.Height ?? 0) + 1);
                             if (startSignatureRefusal != null)
                             {
-                                context.Response.StatusCode = startSignatureRefusal == FrostSignatureChecks.Busy ? StatusCodes.Status429TooManyRequests : StatusCodes.Status403Forbidden;
+                                context.Response.StatusCode = StatusCodes.Status403Forbidden;
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = startSignatureRefusal }));
                                 return;
                             }
@@ -834,15 +831,15 @@ namespace VerifiedXCore.Bitcoin.FROST
                             // signed the session at beside its own; any other start is signed at its own time.
                             var ownerTime = !string.IsNullOrEmpty(request.CoordinatorAddress) && request.OwnerTimestamp.HasValue ? request.OwnerTimestamp.Value : request.Timestamp;
                             var leaderMessage = $"{request.SessionId}.{request.LeaderAddress}.{ownerTime}";
-                            if (!FrostSignatureChecks.Checked(startChecks, request.LeaderAddress, leaderMessage, request.LeaderSignature, out var leaderSigRefusal, "Invalid leader signature"))
+                            var leaderSigValid = SignatureService.VerifySignature(request.LeaderAddress, leaderMessage, request.LeaderSignature);
+                            if (!leaderSigValid)
                             {
-                                if (leaderSigRefusal != FrostSignatureChecks.Busy)
-                                    ErrorLogUtility.LogError($"FIND-0013 Security: Invalid leader signature for DKG start. Leader: {request.LeaderAddress}, Session: {request.SessionId}", "FrostStartup.DKGStart");
-                                context.Response.StatusCode = leaderSigRefusal == FrostSignatureChecks.Busy ? StatusCodes.Status429TooManyRequests : StatusCodes.Status403Forbidden;
+                                ErrorLogUtility.LogError($"FIND-0013 Security: Invalid leader signature for DKG start. Leader: {request.LeaderAddress}, Session: {request.SessionId}", "FrostStartup.DKGStart");
+                                context.Response.StatusCode = StatusCodes.Status403Forbidden;
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new
                                 {
                                     Success = false,
-                                    Message = leaderSigRefusal
+                                    Message = "Invalid leader signature"
                                 }));
                                 return;
                             }
@@ -2492,15 +2489,10 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "This session id is reserved." }));
                                 return;
                             }
-                            // Within the sender's counts (FrostSignatureChecks): a leader's key is public. A start whose headers
-                            // were found signed before its body was read (FrostSigningPreAuth) is not checked again.
-                            var signStartChecks = FrostSignatureChecks.Of(context);
-                            var signStartMessage = $"{request.SessionId}.{request.LeaderAddress}.{request.Timestamp}";
-                            if (!FrostReadAuth.WasVerified(request.LeaderAddress, signStartMessage, request.LeaderSignature, TimeUtil.GetTime(), FrostSessionStorage.SIGNING_START_MAX_AGE_SECONDS)
-                                && !FrostSignatureChecks.Checked(signStartChecks, request.LeaderAddress, signStartMessage, request.LeaderSignature, out var signStartRefusal, "Invalid leader signature"))
+                            if (!SignatureService.VerifySignature(request.LeaderAddress, $"{request.SessionId}.{request.LeaderAddress}.{request.Timestamp}", request.LeaderSignature))
                             {
-                                context.Response.StatusCode = signStartRefusal == FrostSignatureChecks.Busy ? StatusCodes.Status429TooManyRequests : StatusCodes.Status403Forbidden;
-                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = signStartRefusal }));
+                                context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "Invalid leader signature" }));
                                 return;
                             }
 
@@ -2653,24 +2645,15 @@ namespace VerifiedXCore.Bitcoin.FROST
                             // Matched on what was signed, not on the signature's spelling: one signature verifies under
                             // several encodings, and a copy re-encoded by a forwarder made the leader's own start a stranger
                             // (round 19).
-                            // The start signature is checked within the sender's counts (FrostSignatureChecks), the leader's
-                            // node at the address it started the session from having its own.
-                            var openStartRefusal = "";
                             if (FrostSessionStorage.SigningSessions.TryGetValue(request.SessionId, out var openSession)
                                 && !string.IsNullOrEmpty(openSession.StartMessage)
                                 && !string.IsNullOrEmpty(request.ContentSignature)
                                 && string.Equals(openSession.StartMessage, FrostDkgLeaderAuth.SigningStartMessage(request), StringComparison.Ordinal)
-                                && FrostSignatureChecks.Checked(FrostSignatureChecks.Of(context, openSession.LeaderRemoteIp), openSession.LeaderAddress, openSession.StartMessage, request.ContentSignature, out openStartRefusal, ""))
+                                && SignatureService.VerifySignature(openSession.LeaderAddress, openSession.StartMessage, request.ContentSignature))
                             {
                                 // The leader's own start, arriving after a copy of it opened the session: the same session (round 18).
                                 context.Response.StatusCode = StatusCodes.Status200OK;
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = true, Message = "Signing ceremony already started", SessionId = request.SessionId, MessageHash = openSession.MessageHash, NonceGenerated = true }));
-                                return;
-                            }
-                            if (openStartRefusal == FrostSignatureChecks.Busy)
-                            {
-                                context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
-                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = openStartRefusal }));
                                 return;
                             }
                             if (FrostSessionStorage.SigningSessions.ContainsKey(request.SessionId) || FrostSessionStorage.SigningStartSeen(request.SessionId))
@@ -2680,20 +2663,19 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 return;
                             }
 
-                            // The leader's signature over this session, leader and time was checked before any work was done
-                            // for the start, above: checked again here, a start already found signed could be refused for want of room.
+                            // The leader's signature over this session, leader and time was checked above, before any work was done
+                            // for the start: the request has not changed since, so it is not checked a second time.
 
                             // A vault the chain watches is signed only for a start its leader signed in full: the plain
                             // signature names no content, and any signer holding one of the leader's could open a session
                             // under it with content of its own and take the leader's places (fifth review, round 17).
                             // Such signings are led by validators, which sign their starts on their own nodes.
-                            var contentRefusal = "A signing start for this vault is signed in full by its leader.";
                             if (VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeyRow(request.SmartContractUID) != null
                                 && (string.IsNullOrEmpty(request.ContentSignature)
-                                    || !FrostSignatureChecks.Checked(signStartChecks, request.LeaderAddress, FrostDkgLeaderAuth.SigningStartMessage(request), request.ContentSignature, out contentRefusal, contentRefusal)))
+                                    || !SignatureService.VerifySignature(request.LeaderAddress, FrostDkgLeaderAuth.SigningStartMessage(request), request.ContentSignature)))
                             {
-                                context.Response.StatusCode = contentRefusal == FrostSignatureChecks.Busy ? StatusCodes.Status429TooManyRequests : StatusCodes.Status403Forbidden;
-                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = contentRefusal }));
+                                context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "A signing start for this vault is signed in full by its leader." }));
                                 return;
                             }
 
@@ -3618,13 +3600,12 @@ namespace VerifiedXCore.Bitcoin.FROST
                             // Checked before the contract is read below: reading a contract's snapshot runs its body.
                             var signMessage = VerifiedXCore.Bitcoin.Services.FrostKeyBackupService.BuildStoreSignMessage(
                                 ownerAddress, smartContractUID, timestamp, version, groupPublicKey, plaintextHash, encryptedBlob, namedLeader);
-                            // Within the sender's counts (FrostSignatureChecks): a validator's address is public.
-                            if (!FrostSignatureChecks.Checked(FrostSignatureChecks.Of(context), ownerAddress, signMessage, signature, out var storeSignatureRefusal, "Invalid signature"))
+                            var sigValid = SignatureService.VerifySignature(ownerAddress, signMessage, signature);
+                            if (!sigValid)
                             {
-                                if (storeSignatureRefusal != FrostSignatureChecks.Busy)
-                                    ErrorLogUtility.LogError($"Invalid signature for backup store from {ownerAddress}", "FrostStartup.BackupStore");
-                                context.Response.StatusCode = storeSignatureRefusal == FrostSignatureChecks.Busy ? StatusCodes.Status429TooManyRequests : StatusCodes.Status403Forbidden;
-                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = storeSignatureRefusal }));
+                                ErrorLogUtility.LogError($"Invalid signature for backup store from {ownerAddress}", "FrostStartup.BackupStore");
+                                context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "Invalid signature" }));
                                 return;
                             }
 
@@ -3792,13 +3773,12 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 return;
                             }
                             var signMessage = VerifiedXCore.Bitcoin.Services.FrostKeyBackupService.BuildRecoverySignMessage(requesterAddress, peerAddress, timestamp, nonce);
-                            // Within the sender's counts (FrostSignatureChecks): a validator's address is public.
-                            if (!FrostSignatureChecks.Checked(FrostSignatureChecks.Of(context), requesterAddress, signMessage, signature, out var recoverSignatureRefusal, "Invalid signature"))
+                            var sigValid = SignatureService.VerifySignature(requesterAddress, signMessage, signature);
+                            if (!sigValid)
                             {
-                                if (recoverSignatureRefusal != FrostSignatureChecks.Busy)
-                                    ErrorLogUtility.LogError($"Invalid signature for backup recovery from {requesterAddress}", "FrostStartup.BackupRecover");
-                                context.Response.StatusCode = recoverSignatureRefusal == FrostSignatureChecks.Busy ? StatusCodes.Status429TooManyRequests : StatusCodes.Status403Forbidden;
-                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = recoverSignatureRefusal }));
+                                ErrorLogUtility.LogError($"Invalid signature for backup recovery from {requesterAddress}", "FrostStartup.BackupRecover");
+                                context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "Invalid signature" }));
                                 return;
                             }
 

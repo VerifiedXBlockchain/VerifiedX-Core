@@ -17,10 +17,11 @@ namespace VerifiedXCore.Tests
 {
     /// <summary>
     /// A vault UID made for its owner is led only by that owner; a check remembered as verified is known by its signer,
-    /// message and signature, not by their text joined; and the signature checks of the key ceremony and signing starts,
-    /// of a held ceremony's Round 2 set and share batch and of the backup routes are made within
-    /// their sender's counts (FrostSignatureChecks), as the reads' are. Driven through the FROST routes on a test server,
-    /// each request from the address it names.
+    /// message and signature, not by their text joined; a held ceremony's Round 2 set and share batch have their
+    /// signatures checked within their sender's counts (FrostSignatureChecks), as the reads' are; and the start and backup
+    /// routes, whose honest callers may have no count of their own, still check an honest caller's signature while the
+    /// count every other network shares is used. Driven through the FROST routes on a test server, each request from the
+    /// address it names.
     /// </summary>
     public partial class FrostDkgStartSignatureReuseTests
     {
@@ -153,80 +154,6 @@ namespace VerifiedXCore.Tests
             }
         }
 
-        [Fact]
-        public async Task KeyCeremonyStartsWhoseSignaturesDoNotVerify_AreCounted_AndPastTheCountRefusedUnchecked()
-        {
-            using var server = await ParticipantServer();
-            using var gate = new SignedStartsFrom(Globals.LastBlock.Height + 1);
-            using var checks = new CountedChecks();
-
-            // The whole start signed by another key.
-            await FailuresAreCounted_ThenRefusedUnchecked(from =>
-            {
-                var start = NetworkStart(FrostDkgAttestation.NewContractUid(Leader.Address));
-                start.BodySignature = SignedBy(Unfunded, FrostDkgLeaderAuth.StartMessage(FrostDkgLeaderAuth.StartBodyHash(start)));
-                return SendFrom(server, from, "POST", "/frost/dkg/start", body: JsonConvert.SerializeObject(start));
-            });
-
-            // A leader's start from a network with room is checked and taken. One from the counted network is refused
-            // unchecked, a delegated one as well.
-            var leaders = NetworkStart(FrostDkgAttestation.NewContractUid(Leader.Address));
-            var (status, body) = await SendFrom(server, StartedFrom, "POST", "/frost/dkg/start", body: JsonConvert.SerializeObject(leaders));
-            Assert.True(status == HttpStatusCode.OK, body);
-            _opened.Add(leaders.SessionId);
-            var uid = FrostDkgAttestation.NewContractUid(Holder.Address);
-            var delegated = DelegatedStart(uid, Holder, FrostCoordinatorKeys.NewFor(uid)!);
-            Assert.Equal(HttpStatusCode.TooManyRequests, (await SendFrom(server, Junk, "POST", "/frost/dkg/start", body: JsonConvert.SerializeObject(delegated))).Status);
-
-            // A minute on, a session signature that does not verify (the whole start verifying) is counted too.
-            checks.Now += 60_000;
-            await FailuresAreCounted_ThenRefusedUnchecked(from =>
-            {
-                var start = NetworkStart(FrostDkgAttestation.NewContractUid(Leader.Address));
-                start.LeaderSignature = SignedBy(Unfunded, $"{start.SessionId}.{start.LeaderAddress}.{start.Timestamp}");
-                start.BodySignature = SignedBy(Leader, FrostDkgLeaderAuth.StartMessage(FrostDkgLeaderAuth.StartBodyHash(start)));
-                return SendFrom(server, from, "POST", "/frost/dkg/start", body: JsonConvert.SerializeObject(start));
-            });
-
-            // And a delegation its owner did not sign.
-            checks.Now += 60_000;
-            await FailuresAreCounted_ThenRefusedUnchecked(from =>
-            {
-                var forged = FrostDkgAttestation.NewContractUid(Holder.Address);
-                var coordinator = FrostCoordinatorKeys.NewFor(forged)!;
-                var start = DelegatedStart(forged, Holder, coordinator);
-                start.DelegationSignature = SignedBy(Unfunded, FrostDkgLeaderAuth.DelegationMessage(start.Network, forged, coordinator.Address));
-                start.BodySignature = coordinator.Sign(FrostDkgLeaderAuth.StartMessage(FrostDkgLeaderAuth.StartBodyHash(start)));
-                return SendFrom(server, from, "POST", "/frost/dkg/start", body: JsonConvert.SerializeObject(start));
-            });
-        }
-
-        [Fact]
-        public async Task SigningStartsWhoseLeaderSignatureDoesNotVerify_AreCounted_AndPastTheCountRefusedUnchecked()
-        {
-            using var server = await ParticipantServer();
-            using var checks = new CountedChecks();
-            FrostSigningStartRequest Start()
-            {
-                var t = TimeUtil.GetTime();
-                var id = Guid.NewGuid().ToString();
-                return new FrostSigningStartRequest
-                {
-                    SessionId = id, SmartContractUID = "vault-" + Guid.NewGuid().ToString("N") + ":1", LeaderAddress = Leader.Address, Timestamp = t,
-                    LeaderSignature = SignedBy(Unfunded, $"{id}.{Leader.Address}.{t}"),
-                    SignerAddresses = Signers.Select(s => s.Address).ToList(), RequiredThreshold = 51, MessageHash = new string('a', 64),
-                };
-            }
-            await FailuresAreCounted_ThenRefusedUnchecked(from => SendFrom(server, from, "POST", "/frost/sign/start", body: JsonConvert.SerializeObject(Start())));
-
-            // A start whose leader signature verifies is checked on past it, from another network.
-            var signed = Start();
-            signed.LeaderSignature = SignedBy(Leader, $"{signed.SessionId}.{signed.LeaderAddress}.{signed.Timestamp}");
-            var (status, body) = await SendFrom(server, "192.0.2.1", "POST", "/frost/sign/start", body: JsonConvert.SerializeObject(signed));
-            Assert.NotEqual(HttpStatusCode.TooManyRequests, status);
-            Assert.DoesNotContain("Invalid leader signature", body);
-        }
-
         /// <summary>
         /// A held ceremony's Round 2 set and share batch are taken from its leader only, signed: a body from anyone else,
         /// signed by another key, is counted with its network, and the leader's node, at the address it started the session
@@ -304,69 +231,146 @@ namespace VerifiedXCore.Tests
             };
         }
 
+        /// <summary>
+        /// Uses the count every network without one of its own shares: bad reads of a held session from four networks.
+        /// Returns the session's id.
+        /// </summary>
+        private async Task<string> SharedCountUsed(TestServer server)
+        {
+            var id = (await StartedCeremony(server)).SessionId;
+            var path = $"/frost/dkg/result/{id}";
+            Action<IHeaderDictionary> Bad() => h =>
+            {
+                var t = TimeUtil.GetTime();
+                h[FrostReadAuth.CallerHeader] = Leader.Address; h[FrostReadAuth.TimestampHeader] = t.ToString();
+                h[FrostReadAuth.SignatureHeader] = SignedBy(Unfunded, FrostReadAuth.Message(FrostReadAuth.DkgResult, id, Leader.Address, t));
+                h["Sec-Fetch-Site"] = "cross-site";
+            };
+            for (var n = 0; n < FrostSignatureChecks.FailuresAMinuteFromOthers / FrostSignatureChecks.FailuresPerSourceAMinute; n++)
+                for (var i = 0; i < FrostSignatureChecks.FailuresPerSourceAMinute; i++)
+                    Assert.Equal(HttpStatusCode.Forbidden, (await SendFrom(server, $"203.0.{113 + n}.1", "GET", path, Bad())).Status);
+            Assert.Equal(HttpStatusCode.TooManyRequests, (await SendFrom(server, "192.0.2.1", "GET", path, Bad())).Status);
+            return id;
+        }
+
+        private const string Shared = "192.0.2.1";
+
         [Fact]
-        public async Task BackupStoresAndRecoveriesWhoseSignaturesDoNotVerify_AreCounted_AndPastTheCountRefusedUnchecked()
+        public async Task WhileTheSharedCountIsUsed_AnOwnersNodesKeyCeremonyStartIsStillTaken()
         {
             using var server = await ParticipantServer();
+            using var gate = new SignedStartsFrom(Globals.LastBlock.Height + 1);
+            using var checks = new CountedChecks();
+            await SharedCountUsed(server);
+
+            var start = NetworkStart(FrostDkgAttestation.NewContractUid(Leader.Address));
+            var (status, body) = await SendFrom(server, Shared, "POST", "/frost/dkg/start", body: JsonConvert.SerializeObject(start));
+            Assert.True(status == HttpStatusCode.OK, body);
+            _opened.Add(start.SessionId);
+
+            // So is a web wallet's start, delegated to its coordinator.
+            var uid = FrostDkgAttestation.NewContractUid(Holder.Address);
+            var delegated = DelegatedStart(uid, Holder, FrostCoordinatorKeys.NewFor(uid)!,
+                sessionId: VerifiedXCore.Bitcoin.Controllers.VBTCController.RawCeremonySessionId(Holder.Address, Globals.LastBlock.Height + 1));
+            var (delegatedStatus, delegatedBody) = await SendFrom(server, "192.0.2.2", "POST", "/frost/dkg/start", body: JsonConvert.SerializeObject(delegated));
+            Assert.True(delegatedStatus == HttpStatusCode.OK, delegatedBody);
+            _opened.Add(delegated.SessionId);
+        }
+
+        [Fact]
+        public async Task WhileTheSharedCountIsUsed_ASigningStartsLeaderSignatureIsStillChecked()
+        {
+            using var server = await ParticipantServer();
+            using var gate = new SignedStartsFrom(Globals.LastBlock.Height + 1);
+            using var checks = new CountedChecks();
+            await SharedCountUsed(server);
+
+            var t = TimeUtil.GetTime();
+            var id = Guid.NewGuid().ToString();
+            var start = new FrostSigningStartRequest
+            {
+                SessionId = id, SmartContractUID = "vault-" + Guid.NewGuid().ToString("N") + ":1", LeaderAddress = Leader.Address, Timestamp = t,
+                LeaderSignature = SignedBy(Leader, $"{id}.{Leader.Address}.{t}"),
+                SignerAddresses = Signers.Select(s => s.Address).ToList(), RequiredThreshold = 51, MessageHash = new string('a', 64),
+            };
+            var (status, body) = await SendFrom(server, Shared, "POST", "/frost/sign/start", body: JsonConvert.SerializeObject(start));
+            // Past the leader's signature: refused later, for the spend this fixture has none of.
+            Assert.NotEqual(HttpStatusCode.TooManyRequests, status);
+            Assert.DoesNotContain("Invalid leader signature", body);
+            Assert.DoesNotContain(FrostSignatureChecks.Busy, body);
+        }
+
+        [Fact]
+        public async Task WhileTheSharedCountIsUsed_AnOwnersBackupStoreIsStillChecked()
+        {
+            using var server = await ParticipantServer();
+            using var gate = new SignedStartsFrom(Globals.LastBlock.Height + 1);
             using var checks = new CountedChecks();
             FrostPeerKeyBackup.ForgetStoreRequests();
+            await SharedCountUsed(server);
 
-            await FailuresAreCounted_ThenRefusedUnchecked(from => SendFrom(server, from, "POST", "/frost/backup/store", body: JsonConvert.SerializeObject(StoreBody(Leader, Unfunded))));
-            checks.Now += 60_000;
-            await FailuresAreCounted_ThenRefusedUnchecked(from => SendFrom(server, from, "POST", "/frost/backup/recover", body: JsonConvert.SerializeObject(RecoverBody(Leader, Unfunded))));
-
-            // The owner's own store, from another network, is checked and gets past its signature.
-            var (status, body) = await SendFrom(server, "192.0.2.1", "POST", "/frost/backup/store", body: JsonConvert.SerializeObject(StoreBody(Leader, Leader)));
+            var (status, body) = await SendFrom(server, Shared, "POST", "/frost/backup/store", body: JsonConvert.SerializeObject(StoreBody(Leader, Leader)));
             Assert.NotEqual(HttpStatusCode.TooManyRequests, status);
             Assert.DoesNotContain("Invalid signature", body);
+            Assert.DoesNotContain(FrostSignatureChecks.Busy, body);
+        }
+
+        [Fact]
+        public async Task WhileTheSharedCountIsUsed_ARecoveryRequestIsStillChecked()
+        {
+            using var server = await ParticipantServer();
+            using var gate = new SignedStartsFrom(Globals.LastBlock.Height + 1);
+            using var checks = new CountedChecks();
+            await SharedCountUsed(server);
+
+            var (status, body) = await SendFrom(server, Shared, "POST", "/frost/backup/recover", body: JsonConvert.SerializeObject(RecoverBody(Leader, Leader)));
+            Assert.NotEqual(HttpStatusCode.TooManyRequests, status);
+            Assert.DoesNotContain("Invalid signature", body);
+            Assert.DoesNotContain(FrostSignatureChecks.Busy, body);
         }
 
         /// <summary>
-        /// A connection the FROST server placed as a funded validator's (FrostConnectionLimits) has a count of its own: it
-        /// is checked while every other network shares a count that is used, and once its own is used it is refused
-        /// unchecked. The same address without that place is counted with the others.
+        /// A connection the FROST server placed as a funded validator's (FrostConnectionLimits) has a count of its own: its
+        /// reads are checked while every other network shares a count that is used, and once its own is used they are
+        /// refused unchecked. The same address without that place is counted with the others.
         /// </summary>
         [Fact]
         public async Task AConnectionPlacedAsAFundedValidators_HasItsOwnCount()
         {
             using var server = await ParticipantServer();
+            using var gate = new SignedStartsFrom(Globals.LastBlock.Height + 1);
             using var checks = new CountedChecks();
-            FrostPeerKeyBackup.ForgetStoreRequests();
             const string validatorIp = "198.51.100.30";
             var limits = new FrostConnectionLimits(() => new[] { validatorIp });
             limits.ReadValidators();
             using var place = limits.TryAdmit(IPAddress.Parse(validatorIp));
             Assert.NotNull(place);
             Assert.NotNull(place!.ValidatorAddress);
+            var id = await SharedCountUsed(server);
+            var path = $"/frost/dkg/result/{id}";
 
-            async Task<(HttpStatusCode Status, string Body)> Store(string from, bool placed)
+            async Task<(HttpStatusCode Status, string Body)> BadRead(bool placed)
             {
                 var context = await server.SendAsync(c =>
                 {
-                    c.Request.Method = "POST";
-                    c.Request.Path = "/frost/backup/store";
-                    c.Connection.RemoteIpAddress = IPAddress.Parse(from);
+                    var t = TimeUtil.GetTime();
+                    c.Request.Method = "GET";
+                    c.Request.Path = path;
+                    c.Connection.RemoteIpAddress = IPAddress.Parse(validatorIp);
                     if (placed) c.Features.Set(place);
-                    var bytes = System.Text.Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(StoreBody(Leader, Unfunded)));
-                    c.Request.Body = new System.IO.MemoryStream(bytes);
-                    c.Request.ContentLength = bytes.Length;
-                    c.Request.ContentType = "application/json";
+                    c.Request.Headers[FrostReadAuth.CallerHeader] = Leader.Address;
+                    c.Request.Headers[FrostReadAuth.TimestampHeader] = t.ToString();
+                    c.Request.Headers[FrostReadAuth.SignatureHeader] = SignedBy(Unfunded, FrostReadAuth.Message(FrostReadAuth.DkgResult, id, Leader.Address, t));
+                    c.Request.Headers["Sec-Fetch-Site"] = "cross-site";
                 });
                 using var reader = new System.IO.StreamReader(context.Response.Body);
                 return ((HttpStatusCode)context.Response.StatusCode, await reader.ReadToEndAsync());
             }
 
-            // Every other network's count is used.
-            for (var n = 0; n < FrostSignatureChecks.FailuresAMinuteFromOthers / FrostSignatureChecks.FailuresPerSourceAMinute; n++)
-                for (var i = 0; i < FrostSignatureChecks.FailuresPerSourceAMinute; i++)
-                    Assert.Equal(HttpStatusCode.Forbidden, (await Store($"203.0.{113 + n}.1", placed: false)).Status);
-            Assert.Equal(HttpStatusCode.TooManyRequests, (await Store("192.0.2.1", placed: false)).Status);
-            Assert.Equal(HttpStatusCode.TooManyRequests, (await Store(validatorIp, placed: false)).Status);
-
-            // The validator's placed connection is still checked, up to its own count.
+            Assert.Equal(HttpStatusCode.TooManyRequests, (await BadRead(placed: false)).Status);
             for (var i = 0; i < FrostSignatureChecks.FailuresPerSourceAMinute; i++)
-                Assert.Equal(HttpStatusCode.Forbidden, (await Store(validatorIp, placed: true)).Status);
-            var refused = await Store(validatorIp, placed: true);
+                Assert.Equal(HttpStatusCode.Forbidden, (await BadRead(placed: true)).Status);
+            var refused = await BadRead(placed: true);
             Assert.Equal(HttpStatusCode.TooManyRequests, refused.Status);
             Assert.Contains(FrostSignatureChecks.Busy, refused.Body);
         }

@@ -90,32 +90,20 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// Why a start is refused at <paramref name="height"/> for its signature (TM-K1), or null, with the address its content
         /// is signed by. From the height: it names this network, a coordinator only with the owner's delegation, and is signed
         /// in full by its leader or that coordinator. Below it: as before, a start signed in full by its leader, or (a creation
-        /// only) none at all. With <paramref name="checks"/>, each signature is checked only while that source has room, and
-        /// counted there when it does not verify (<see cref="FrostSignatureChecks"/>): past the count the start is refused
-        /// unchecked with <see cref="FrostSignatureChecks.Busy"/>.
+        /// only) none at all.
         /// </summary>
-        public static (string? Refusal, string ContentSigner, bool Signed) StartSignature(FrostDKGStartRequest r, string startBodyHash, long height, FrostSignatureChecks.Source? checks = null)
+        public static (string? Refusal, string ContentSigner, bool Signed) StartSignature(FrostDKGStartRequest r, string startBodyHash, long height)
         {
-            var busy = false;
-            bool Verified(string signer, string message, string signature)
-            {
-                if (checks is not { } source) return VerifiedXCore.Services.SignatureService.VerifySignature(signer, message, signature);
-                if (FrostSignatureChecks.Checked(source, signer, message, signature, out var reason, "")) return true;
-                busy |= reason == FrostSignatureChecks.Busy;
-                return false;
-            }
             var gate = StartSignedActive(height);
             var delegated = !string.IsNullOrEmpty(r.CoordinatorAddress);
             if (gate && !string.Equals(r.Network, VerifiedXCore.Services.ConsensusMessageFormatter.NetworkName, StringComparison.Ordinal))
                 return ($"A key ceremony's start names its network ({VerifiedXCore.Services.ConsensusMessageFormatter.NetworkName}).", r.LeaderAddress, false);
             if (delegated && (!gate || string.IsNullOrEmpty(r.DelegationSignature)
-                || !Verified(r.LeaderAddress, DelegationMessage(r.Network, r.SmartContractUID, r.CoordinatorAddress), r.DelegationSignature)))
-                return (busy ? FrostSignatureChecks.Busy : "A coordinator signs a ceremony's start only with the owner's delegation naming it, for this vault and network.", r.LeaderAddress, false);
+                || !VerifiedXCore.Services.SignatureService.VerifySignature(r.LeaderAddress, DelegationMessage(r.Network, r.SmartContractUID, r.CoordinatorAddress), r.DelegationSignature)))
+                return ("A coordinator signs a ceremony's start only with the owner's delegation naming it, for this vault and network.", r.LeaderAddress, false);
             var signer = delegated ? r.CoordinatorAddress! : r.LeaderAddress;
             var signed = !string.IsNullOrEmpty(r.BodySignature)
-                && Verified(signer, StartMessage(startBodyHash), r.BodySignature);
-            // Not checked for want of room: refused, never taken as a start without the full signature.
-            if (busy) return (FrostSignatureChecks.Busy, signer, false);
+                && VerifiedXCore.Services.SignatureService.VerifySignature(signer, StartMessage(startBodyHash), r.BodySignature);
             if (gate && !signed)
                 return ("A key ceremony's start is signed in full by its leader or the coordinator its owner named.", signer, false);
             if (!signed && (!string.IsNullOrEmpty(r.BodySignature) || !string.IsNullOrEmpty(r.RekeyOf)))
