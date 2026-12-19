@@ -44,12 +44,12 @@ namespace VerifiedXCore.Bitcoin.Models
         public string? ExitBurnTxHash { get; set; }
 
         /// <summary>
-        /// From Globals.BridgeGiveBackMinimumHeight: give-backs of other locks this lock took in their place
-        /// (<see cref="RestoreUnlocks"/>), each under the lock it came from (LockId) and its amount. A later give-back on this
-        /// lock that finds less drawn than it returns gives the rest back to those locks, and no more than they hold here.
-        /// Null when none.
+        /// From Globals.BridgeGiveBackMinimumHeight: satoshis taken off what is drawn on this lock in place of other locks'
+        /// give-backs (<see cref="RestoreUnlocks"/>) and not yet passed on: what its own exits may later find missing here. A later give-back on this lock that finds
+        /// less drawn than it returns passes on no more than this; any further surplus was never placed by that rule and is
+        /// clamped, as before. 0 for a lock that took none.
         /// </summary>
-        public List<PoolUnlockAllocation>? MovedIn { get; set; }
+        public long MovedInSats { get; set; }
 
         /// <summary>
         /// When true, this lock is permanently excluded from FIFO allocation.
@@ -266,24 +266,25 @@ namespace VerifiedXCore.Bitcoin.Models
         /// drawn than that is left with nothing drawn, as before. From that height a watched vault's part of the pass is
         /// worked out on copies of its locks (<see cref="PlaceOnVault"/>) and written once:
         /// <list type="bullet">
-        /// <item>The give-backs that would each leave their lock with at least a satoshi and less than the vault's smallest
-        /// position (BtcVaultLedger.MinPositionBtc), which no draw may leave, are added up and given to locks of the vault in
-        /// turn, each up to what it has drawn: first the vault's other open locks that no exit able to give back has drawn
-        /// on (<see cref="DrawnByReversibleExits"/>), then the pass's own such locks, by lock id each; only when none of
-        /// those can hold it, the pass's own locks by lock id whoever drew on them, then the vault's other open locks by lock
-        /// id whoever drew on them (never a closed lock of another owner, never a blacklisted one). Every lock but the last one given part
-        /// is whole again, so one pass leaves at most one lock of the vault below the smallest position. What a lock takes
-        /// for another is recorded on it (<see cref="MovedIn"/>).</item>
-        /// <item>A give-back that finds less drawn on its lock than it returns takes what is drawn, and gives the rest back
-        /// to the locks recorded there as having moved it in, up to what each moved; anything beyond those records is
-        /// clamped, as before (it was never placed by this rule).</item>
+        /// <item>A give-back that finds less drawn on its lock than it returns gives the lock what it has drawn; the rest, up
+        /// to what the lock took in for others (<see cref="MovedInSats"/>), is placed as below, and anything beyond is
+        /// clamped as before.</item>
+        /// <item>A give-back that would leave its lock with at least a satoshi and less than the vault's smallest position
+        /// (BtcVaultLedger.MinPositionBtc), which no draw may leave, is placed as below with the others of the pass.</item>
         /// </list>
+        /// What is placed goes to the vault's locks in turn, each filled up to what it has drawn, so every lock but the last
+        /// one given part is whole again and one pass leaves at most one lock of the vault below the smallest position. The
+        /// order: other open locks no exit able to give back has drawn on (<see cref="DrawnByReversibleExits"/>), then the
+        /// pass's own such locks; then the pass's own locks and then other open locks, whoever drew on them; then the vault's
+        /// closed locks; a blacklisted lock last of all (value left on it beats value clamped away). What a lock takes for
+        /// others is added to its <see cref="MovedInSats"/>. What one exit gives back on a vault is first held to what it
+        /// drew there less what it already gave back (<paramref name="outstandingByVault"/>); a surplus is clamped, not placed.
         /// When not all can be placed, with <paramref name="allOrNothing"/> nothing of that vault's part is written and its
         /// give-backs are reported as not given (a share given back this way stays owed); otherwise each lock is given back
         /// its own amount, clamped at what it has drawn, as below the height.
         /// </summary>
         public static bool[] RestoreUnlocks(IReadOnlyList<(string LockId, decimal Amount, long Sats)> giveBacks, long height, IReadOnlyCollection<string>? alsoNotGivenOthers = null,
-            bool allOrNothing = false)
+            bool allOrNothing = false, IReadOnlyDictionary<string, long>? outstandingByVault = null)
         {
             var col = GetCollection();
             var given = new bool[giveBacks.Count];
@@ -305,9 +306,25 @@ namespace VerifiedXCore.Bitcoin.Models
                 onVault.Add(i);
             }
 
+            var held = giveBacks.ToList();
             foreach (var (vault, onVault) in byVault)
             {
-                if (PlaceOnVault(col, vault, onVault, giveBacks, height, alsoNotGivenOthers, allOrNothing) is { } placed)
+                // What the exit gives back on the vault, held to what it drew there less what it already gave back: a
+                // miscount above that costs a clamp, never new value on the vault's locks.
+                if (outstandingByVault != null && outstandingByVault.TryGetValue(vault, out var outstanding)
+                    && onVault.Sum(i => held[i].Sats) - Math.Max(0, outstanding) is var over && over > 0)
+                {
+                    ErrorLogUtility.LogError($"Bridge give-back at {height} on vault {vault}: {over} sats more than the exit still has drawn there; clamped.", "VBTCBridgeLockState.RestoreUnlocks");
+                    foreach (var i in Enumerable.Reverse(onVault))
+                    {
+                        if (over <= 0) break;
+                        var (lockId, amount, sats) = held[i];
+                        var cut = Math.Min(over, sats);
+                        held[i] = (lockId, sats - cut == 0 ? 0M : amount - cut / Attestation.BtcAttestBalance.SatsPerBtc, sats - cut);
+                        over -= cut;
+                    }
+                }
+                if (PlaceOnVault(col, vault, onVault.Where(i => held[i].Sats > 0).ToList(), held, height, alsoNotGivenOthers, allOrNothing) is { } placed)
                 {
                     var ok = true;
                     foreach (var rec in placed.OrderBy(x => x.LockId, StringComparer.Ordinal)) ok &= Write(col, rec);
@@ -319,8 +336,8 @@ namespace VerifiedXCore.Bitcoin.Models
                 if (allOrNothing) continue;
                 foreach (var i in onVault)
                 {
-                    var (lockId, amount, sats) = giveBacks[i];
-                    given[i] = col.FindOne(x => x.LockId == lockId) is { } rec && GiveBack(col, rec, amount, sats);
+                    var (lockId, amount, sats) = held[i];
+                    given[i] = sats <= 0 || col.FindOne(x => x.LockId == lockId) is { } rec && GiveBack(col, rec, amount, sats);
                 }
             }
             return given;
@@ -348,33 +365,30 @@ namespace VerifiedXCore.Bitcoin.Models
             }
             static decimal AmountOf(long sats) => sats / Attestation.BtcAttestBalance.SatsPerBtc;
 
-            // What is still to be placed, each amount under the lock it is the give-back of.
-            var pending = new List<(string From, decimal Amount, long Sats)>();
+            // What is still to be placed, each under the lock whose own give-back it is (null: passed on from another lock).
+            var pending = new List<(string? Own, decimal Amount, long Sats)>();
             var own = new List<string>();
             foreach (var i in onVault)
             {
                 var (lockId, amount, sats) = giveBacks[i];
                 var rec = Copy(lockId)!;
-                // Less drawn here than it returns: what this lock took in for others goes back to them, and no more; the lock
-                // itself is given back what it has drawn.
                 var room = RoomOf(rec);
                 if (room < sats || rec.UnlockedAmount < amount)
                 {
+                    // Less drawn here than it returns: the lock is given what it has drawn, and what it took in for others,
+                    // no more, is placed elsewhere.
                     var beyond = sats - Math.Min(room, sats);
-                    foreach (var moved in (rec.MovedIn ?? new List<PoolUnlockAllocation>()).ToList())
+                    var passed = Math.Min(beyond, rec.MovedInSats);
+                    if (passed > 0)
                     {
-                        if (beyond <= 0) break;
-                        var back = Math.Min(beyond, SatsOf(moved.UnlockAmount));
-                        if (back <= 0) continue;
-                        pending.Add((moved.LockId, AmountOf(back), back));
-                        beyond -= back;
-                        Unrecord(rec, moved.LockId, back);
+                        rec.MovedInSats -= passed;
                         changed.Add(rec.LockId);
+                        pending.Add((null, AmountOf(passed), passed));
                     }
-                    if (beyond > 0)
+                    if (beyond > passed)
                     {
                         if (allOrNothing) return null; // never placed by this rule: clamped, as before, unless asked not to
-                        ErrorLogUtility.LogError($"Bridge give-back at {height}: lock {lockId} on vault {vault} has {beyond} sats less drawn than it is given back, none of it moved in by a give-back; clamped.", "VBTCBridgeLockState.PlaceOnVault");
+                        ErrorLogUtility.LogError($"Bridge give-back at {height}: lock {lockId} on vault {vault} has {beyond - passed} sats less drawn than it is given back, none of it taken in for another lock; clamped.", "VBTCBridgeLockState.PlaceOnVault");
                     }
                     sats = Math.Min(room, sats);
                     amount = sats == giveBacks[i].Sats && rec.UnlockedAmount >= amount ? amount : AmountOf(sats);
@@ -394,77 +408,55 @@ namespace VerifiedXCore.Bitcoin.Models
             void Place(VBTCBridgeLockState rec)
             {
                 var room = RoomOf(rec);
-                for (var k = 0; k < pending.Count && room > 0; k++)
-                {
-                    var (from, amount, sats) = pending[k];
-                    if (sats <= 0) continue;
-                    var put = Math.Min(sats, room);
-                    var putAmount = put == sats ? amount : AmountOf(put);
-                    Take(rec, putAmount, put);
-                    if (!string.Equals(from, rec.LockId, StringComparison.Ordinal)) Record(rec, from, vault, put);
-                    pending[k] = (from, amount - putAmount, sats - put);
-                    room -= put;
-                    leftSats -= put;
-                }
+                // Its own give-back first: that is not taken in for another lock.
+                foreach (var ownFirst in new[] { true, false })
+                    for (var k = 0; k < pending.Count && room > 0; k++)
+                    {
+                        var (from, amount, sats) = pending[k];
+                        var isOwn = string.Equals(from, rec.LockId, StringComparison.Ordinal);
+                        if (sats <= 0 || isOwn != ownFirst) continue;
+                        var put = Math.Min(sats, room);
+                        var putAmount = put == sats ? amount : AmountOf(put);
+                        Take(rec, putAmount, put);
+                        if (!isOwn) rec.MovedInSats += put;
+                        pending[k] = (from, amount - putAmount, sats - put);
+                        room -= put;
+                        leftSats -= put;
+                    }
             }
             if (leftSats > 0)
             {
-                // A pass-on goes first to the lock it came from, where it was drawn.
-                foreach (var from in pending.Where(p => p.Sats > 0 && !own.Contains(p.From, StringComparer.Ordinal)).Select(p => p.From).Distinct(StringComparer.Ordinal).ToList())
-                    if (Copy(from) is { IsBlacklisted: false } source) PlaceOnly(source, from);
                 // Locks this pass reopened count as open, as they will be once it is written.
-                var open = OpenLocksOf(vault).Select(Current).Concat(changed.Select(id => copies[id]).Where(x => !x.IsBlacklisted))
-                    .GroupBy(x => x.LockId, StringComparer.Ordinal).Select(g => g.First()).ToList();
-                if (leftSats > 0)
-                    foreach (var taker in TakersOf(open, own.Select(Copy).Where(x => x != null).Select(x => x!).ToList(), vault, height, alsoNotGivenOthers))
-                        if (leftSats > 0) Place(taker);
-                // Then the pass's own locks, which it reopens, whole but for the last, even where an exit able to give back drew too.
-                foreach (var id in own.OrderBy(x => x, StringComparer.Ordinal))
-                    if (leftSats > 0 && Copy(id) is { IsBlacklisted: false } rec) Place(rec);
-                // Last, the vault's other open locks, whoever drew on them: recorded there, so a later give-back that finds less
-                // drawn gives it back. A closed lock of another owner is not reopened, and a blacklisted lock takes nothing.
-                foreach (var rec in open.Where(x => !x.IsBlacklisted && !own.Contains(x.LockId, StringComparer.Ordinal)).OrderBy(x => x.LockId, StringComparer.Ordinal))
+                var open = OpenLocksOf(vault).Select(Current).Concat(changed.Select(id => copies[id]).Where(x => !x.IsBlacklisted && !x.IsUnlocked))
+                    .GroupBy(x => x.LockId, StringComparer.Ordinal).Select(g => g.First()).OrderBy(x => x.LockId, StringComparer.Ordinal).ToList();
+                var owned = own.Select(Copy).Where(x => x is { IsBlacklisted: false }).Select(x => x!).OrderBy(x => x.LockId, StringComparer.Ordinal).ToList();
+                var others = open.Where(x => !own.Contains(x.LockId, StringComparer.Ordinal)).ToList();
+                var drawn = DrawnByReversibleExits(vault, height);
+                if (alsoNotGivenOthers != null) drawn.UnionWith(alsoNotGivenOthers);
+                foreach (var rec in others.Where(x => !drawn.Contains(x.LockId)).Concat(owned.Where(x => !drawn.Contains(x.LockId)))
+                             .Concat(owned).Concat(others))
                     if (leftSats > 0) Place(rec);
-            }
-            void PlaceOnly(VBTCBridgeLockState rec, string from)
-            {
-                var room = RoomOf(rec);
-                for (var k = 0; k < pending.Count && room > 0; k++)
-                {
-                    var (f, amount, sats) = pending[k];
-                    if (sats <= 0 || !string.Equals(f, from, StringComparison.Ordinal)) continue;
-                    var put = Math.Min(sats, room);
-                    var putAmount = put == sats ? amount : AmountOf(put);
-                    Take(rec, putAmount, put);
-                    pending[k] = (f, amount - putAmount, sats - put);
-                    room -= put;
-                    leftSats -= put;
-                }
+                // Then the vault's closed locks, which hold the rest of what is drawn: each reopened whole but for the last.
+                // A blacklisted lock last of all: value left on it beats value clamped away.
+                if (leftSats > 0)
+                    foreach (var rec in LocksOf(vault).Select(Current).Where(x => x.IsUnlocked || x.IsBlacklisted)
+                                 .OrderBy(x => x.IsBlacklisted).ThenBy(x => x.LockId, StringComparer.Ordinal))
+                        if (leftSats > 0) Place(rec);
             }
             return leftSats > 0 ? null : changed.Select(id => copies[id]).ToList();
         }
 
-        /// <summary>Records on <paramref name="rec"/> that it took <paramref name="sats"/> of lock <paramref name="from"/>'s give-back.</summary>
-        private static void Record(VBTCBridgeLockState rec, string from, string vault, long sats)
+        /// <summary>Every lock of the vault, open or closed, read through <see cref="LockVaultIndexExpression"/> as <see cref="AnyOfVault"/> reads it.</summary>
+        private static List<VBTCBridgeLockState> LocksOf(string scUID)
         {
-            rec.MovedIn ??= new List<PoolUnlockAllocation>();
-            var at = rec.MovedIn.FindIndex(m => string.Equals(m.LockId, from, StringComparison.Ordinal));
-            if (at < 0) rec.MovedIn.Add(new PoolUnlockAllocation { LockId = from, SmartContractUID = vault, UnlockAmount = sats / Attestation.BtcAttestBalance.SatsPerBtc });
-            else rec.MovedIn[at].UnlockAmount += sats / Attestation.BtcAttestBalance.SatsPerBtc;
+            var col = GetCollection();
+            if (string.IsNullOrEmpty(scUID) || scUID.Length > 200)
+                return col.Find(x => x.SmartContractUID == scUID).ToList();
+            var collation = DbContext.DB_VBTCWithdrawalRequests.Collation;
+            return col.Find(LiteDB.Query.EQ(LockVaultIndexExpression, scUID)).Concat(col.Find(LiteDB.Query.EQ(LockVaultIndexExpression, "|long")))
+                .GroupBy(x => x.LockId, StringComparer.Ordinal).Select(g => g.First())
+                .Where(x => !string.IsNullOrEmpty(x.SmartContractUID) && collation.Compare(x.SmartContractUID, scUID) == 0).ToList();
         }
-
-        /// <summary>Takes <paramref name="sats"/> off what <paramref name="rec"/> records having taken of lock <paramref name="from"/>.</summary>
-        private static void Unrecord(VBTCBridgeLockState rec, string from, long sats)
-        {
-            if (rec.MovedIn == null) return;
-            var at = rec.MovedIn.FindIndex(m => string.Equals(m.LockId, from, StringComparison.Ordinal));
-            if (at < 0) return;
-            rec.MovedIn[at].UnlockAmount -= sats / Attestation.BtcAttestBalance.SatsPerBtc;
-            if (rec.MovedIn[at].UnlockAmount <= 0) rec.MovedIn.RemoveAt(at);
-            if (rec.MovedIn.Count == 0) rec.MovedIn = null;
-        }
-
-        private static long SatsOf(decimal amount) => (long)Math.Round(amount * Attestation.BtcAttestBalance.SatsPerBtc);
 
         /// <summary>The satoshis a lock has drawn, as both its figures hold them: what a give-back can take off it.</summary>
         private static long RoomOf(VBTCBridgeLockState rec) =>
@@ -500,26 +492,30 @@ namespace VerifiedXCore.Bitcoin.Models
 
         /// <summary>
         /// The locks of vault <paramref name="scUID"/> drawn on by an exit that can still give back what it drew there: one
-        /// with a part on the vault waiting or pinned, or settled by a Bitcoin spend fewer than
-        /// <see cref="Attestation.BtcAttestRules.RewindWindowBlocks"/> blocks below the attested tip. A rewind can take back such
-        /// a settlement (BtcWithdrawals.Unsettle; it replaces at most BtcAttestRules.MaxHeaders headers, BtcReportVerifier.VerifyRewind),
-        /// and the part, voided or expired afterwards, gives back all it drew. A settled part whose spend is not found counts
-        /// as within the window. Closed parts (void, expired) are final. Each exit's record is read by the burn id its parts
-        /// hold (its key); a part whose record is not found adds nothing, which only changes where a give-back goes first.
+        /// with a part on the vault waiting or pinned; settled with a share of the vault's shortfall still owed back (its
+        /// share is given back on its locks, however old the payment); or settled by a Bitcoin spend fewer than
+        /// <see cref="Attestation.BtcAttestRules.RewindWindowBlocks"/> blocks below the attested tip, which a rewind can
+        /// still take back (BtcWithdrawals.Unsettle). Closed parts (void, expired) are final. The settled parts in the window
+        /// are found from the vault's coins spent in it (indexed by the height they were spent in), not from all its history.
+        /// Each exit's record is read by the burn id its parts hold (its key); one not found adds nothing, which only
+        /// changes where a give-back goes first.
         /// </summary>
         internal static HashSet<string> DrawnByReversibleExits(string scUID, long height)
         {
             var drawn = new HashSet<string>(StringComparer.Ordinal);
             var tip = Attestation.BtcAttestStore.GetMeta()?.TipHeight ?? 0;
-            bool WithinTheWindow(Attestation.VaultWithdrawalRow part)
-            {
-                var paid = part.Pins.FirstOrDefault(p => p.Txid == part.SettledTxid);
-                var spentIn = paid?.Inputs.Select(o => Attestation.BtcAttestStore.Coin(o)?.SpentInHeight ?? 0).DefaultIfEmpty(0).Max() ?? 0;
-                return spentIn <= 0 || tip - spentIn < Attestation.BtcAttestRules.RewindWindowBlocks;
-            }
+            var db = Attestation.BtcAttestStore.Db;
+            var collation = db.Collation;
+            var recentlyPaid = db.GetCollection<Attestation.VaultCoinRow>(Attestation.BtcAttestStore.Coins)
+                .Find(LiteDB.Query.GT(nameof(Attestation.VaultCoinRow.SpentInHeight), tip - Attestation.BtcAttestRules.RewindWindowBlocks))
+                .Where(c => c.SpentByTxid != null && !string.IsNullOrEmpty(c.SmartContractUID) && collation.Compare(c.SmartContractUID, scUID) == 0)
+                .SelectMany(c => Attestation.BtcWithdrawals.RefsOn(c).Select(r => (Ref: r, c.SpentByTxid)))
+                .Select(x => Attestation.BtcAttestStore.Withdrawal(x.Ref) is { State: Attestation.VaultWithdrawalState.Settled } row && row.SettledTxid == x.SpentByTxid ? row : null)
+                .Where(r => r != null).Select(r => r!);
             var parts = Attestation.BtcAttestStore.WithdrawalsOf(scUID, Attestation.VaultWithdrawalState.Waiting)
                 .Concat(Attestation.BtcAttestStore.WithdrawalsOf(scUID, Attestation.VaultWithdrawalState.Pinned))
-                .Concat(Attestation.BtcAttestStore.WithdrawalsOf(scUID, Attestation.VaultWithdrawalState.Settled).Where(p => p.IsBridgeExit && WithinTheWindow(p)));
+                .Concat(Attestation.BtcAttestStore.SharesStillOwed(scUID))
+                .Concat(recentlyPaid);
             var exits = VBTCBridgeBtcExitState.GetCollection();
             foreach (var burn in parts.Where(p => p.IsBridgeExit && !string.IsNullOrEmpty(p.ExitBurnHash)).Select(p => p.ExitBurnHash!).Distinct(StringComparer.Ordinal))
                 drawn.UnionWith(LocksDrawnBy(NodeStateFaultException.OnRead("the bridge exit records", () => exits.FindById(burn)), height));

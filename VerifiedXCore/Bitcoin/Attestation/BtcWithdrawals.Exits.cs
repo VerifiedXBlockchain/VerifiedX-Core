@@ -490,7 +490,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
             // A part closed as never payable gave its locks back when it was voided; only the open parts' locks come back here.
             var openVaults = parts.Select(p => p.SmartContractUID).ToHashSet(StringComparer.Ordinal);
-            VBTCBridgeLockState.RestoreUnlocks(GiveBacksOf(LessSharesGivenBack(GivenBackAllocationsOf(exit, vfxHeight).Where(a => vfxHeight < Globals.ExitPartTakeoverHeight || openVaults.Contains(VaultOfLock(a) ?? "")), allParts)), vfxHeight);
+            VBTCBridgeLockState.RestoreUnlocks(GiveBacksOf(LessSharesGivenBack(GivenBackAllocationsOf(exit, vfxHeight).Where(a => vfxHeight < Globals.ExitPartTakeoverHeight || openVaults.Contains(VaultOfLock(a) ?? "")), allParts)), vfxHeight,
+                outstandingByVault: OutstandingOnVaults(exit, allParts, vfxHeight));
             exit.IsComplete = true;
             exit.BtcTxHash = $"{VBTCBridgeBtcExitState.FailedMarkerPrefix}expired@{vfxHeight}";
             VBTCBridgeBtcExitState.Update(exit);
@@ -551,7 +552,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 part.ExitRefundedAtVfxHeight = vfxHeight;
                 part.WaitingReason = why;
                 BtcAttestStore.SaveWithdrawal(part, db);
-                GiveBackVoided(LessSharesGivenBack(GivenBackAllocationsOf(exit, vfxHeight).Where(a => VaultOfLock(a) == part.SmartContractUID), new[] { part }), vfxHeight, why);
+                GiveBackVoided(LessSharesGivenBack(GivenBackAllocationsOf(exit, vfxHeight).Where(a => VaultOfLock(a) == part.SmartContractUID), new[] { part }), vfxHeight, why, exit, new[] { part });
                 RecordPartRefund(exit, part, vfxHeight);
 
                 var parts = BtcAttestStore.ExitParts(part.RequestHash, part.RequestVfxHeight, db);
@@ -649,15 +650,38 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// the exit unpaid), its vault kept out of exit plans for a while (<see cref="PausedByVoidedExit"/>); before it,
         /// blacklisted as older builds did.
         /// </summary>
-        private static void GiveBackVoided(IReadOnlyList<PoolUnlockAllocation> allocations, long vfxHeight, string why)
+        private static void GiveBackVoided(IReadOnlyList<PoolUnlockAllocation> allocations, long vfxHeight, string why, VBTCBridgeBtcExitState exit, IEnumerable<VaultWithdrawalRow> parts)
         {
             if (vfxHeight >= Globals.BridgeVoidKeepsLocksHeight)
             {
-                VBTCBridgeLockState.RestoreUnlocks(GiveBacksOf(allocations), vfxHeight);
+                VBTCBridgeLockState.RestoreUnlocks(GiveBacksOf(allocations), vfxHeight, outstandingByVault: OutstandingOnVaults(exit, parts, vfxHeight));
                 return;
             }
             foreach (var allocation in allocations)
                 VBTCBridgeLockState.BlacklistLock(allocation.LockId, allocation.UnlockAmount, SatsOf(allocation.UnlockAmount), $"exit voided: {why}");
+        }
+
+        /// <summary>
+        /// What an exit still has drawn on each vault of <paramref name="parts"/>: what it drew there, less a share of the part
+        /// already given back on its locks (<see cref="ShareGivenBackSats"/>). A share paid back before
+        /// Globals.ExitShareGivenBackHeight left no record on its locks; what it gave back is read from its refund to the
+        /// burner, else taken as the whole share. Read only from Globals.BridgeGiveBackMinimumHeight
+        /// (VBTCBridgeLockState.RestoreUnlocks), to hold a give-back to it.
+        /// </summary>
+        internal static Dictionary<string, long> OutstandingOnVaults(VBTCBridgeBtcExitState exit, IEnumerable<VaultWithdrawalRow> parts, long vfxHeight)
+        {
+            var outstanding = new Dictionary<string, long>(StringComparer.Ordinal);
+            if (vfxHeight < Globals.BridgeGiveBackMinimumHeight) return outstanding;
+            var drawn = GivenBackAllocationsOf(exit, vfxHeight);
+            foreach (var part in parts.Where(p => p != null))
+            {
+                var onVault = drawn.Where(a => VaultOfLock(a) == part.SmartContractUID).Sum(a => SatsOf(a.UnlockAmount));
+                var givenBack = part.ShareGivenBackOnLocks is { Count: > 0 } ? ShareGivenBackSats(part)
+                    : part.ShareReturnedAtVfxHeight > 0 ? VBTCBridgeRefundState.Get(ShareRefundId(exit.BaseBurnTxHash, part.SmartContractUID))?.AmountSats ?? part.ShareReturnSats
+                    : 0;
+                outstanding[part.SmartContractUID] = onVault - givenBack;
+            }
+            return outstanding;
         }
 
         /// <summary>Allocations as one pass of give-backs, in their order.</summary>
@@ -737,7 +761,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 }
                 givenBack.Add(given);
             }
-            GiveBackVoided(givenBack, vfxHeight, why);
+            GiveBackVoided(givenBack, vfxHeight, why, exit, new[] { row });
             var anyOpen = parts.Any(p => p.State == VaultWithdrawalState.Pinned);
             var anyPaid = parts.Any(p => p.State == VaultWithdrawalState.Settled || RefundedByRule(p));
             // From Globals.BridgeBurnOutcomeHeight a part that pays its own vault is refunded, and its exit kept paying, also with
@@ -756,7 +780,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     refixed.ClosedAtVfxHeight = vfxHeight;
                     refixed.WaitingReason = $"the exit failed: {why}";
                     BtcAttestStore.SaveWithdrawal(refixed, db);
-                    GiveBackVoided(LessSharesGivenBack(GivenBackAllocationsOf(exit, vfxHeight).Where(a => VaultOfLock(a) == refixed.SmartContractUID), new[] { refixed }), vfxHeight, why);
+                    GiveBackVoided(LessSharesGivenBack(GivenBackAllocationsOf(exit, vfxHeight).Where(a => VaultOfLock(a) == refixed.SmartContractUID), new[] { refixed }), vfxHeight, why, exit, new[] { refixed });
                 }
                 exit.IsComplete = true;
                 exit.BtcTxHash = $"{VBTCBridgeBtcExitState.FailedMarkerPrefix}void@{vfxHeight}";
