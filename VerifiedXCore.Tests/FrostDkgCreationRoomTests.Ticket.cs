@@ -63,6 +63,37 @@ namespace VerifiedXCore.Tests
             Assert.Null(FrostSessionStorage.DkgPlaceToTake(new[] { sharesIn }, now, "xNew", Of, _ => 0M));
         }
 
+        /// <summary>
+        /// A chosen ceremony that received its shares after it was chosen is not given up: the next lowest is, and a ceremony
+        /// marked as having its shares is never evicted, whichever comes first.
+        /// </summary>
+        [Fact]
+        public void AChosenCeremonyThatGetsItsSharesMeanwhile_KeepsThem_AndTheNextLowestGivesItsPlace()
+        {
+            FrostSessionStorage.DKGSessions.Clear();
+            var now = TimeUtil.GetTime();
+            for (var i = 0; i < FrostSessionStorage.MAX_DKG_SESSIONS; i++)
+            {
+                var leader = "xFill" + (i / FrostSessionStorage.MAX_DKG_SESSIONS_PER_LEADER);
+                if (i % FrostSessionStorage.MAX_DKG_SESSIONS_PER_LEADER == 0) Holds(leader, 0.04M);
+                Place(leader, $"10.0.{i / FrostSessionStorage.MAX_DKG_SESSIONS_PER_LEADER}.0/24");
+            }
+            var owner = NewKey();
+            Holds(owner.Address, 1M);
+            var chosen = FrostSessionStorage.DkgPlaceToTake(FrostSessionStorage.DKGSessions.Values, now, owner.Address)!;
+            var kept = Place(owner.Address, "10.9.0.0/24");
+            chosen.ReceivedSharesJson.TryAdd("xDealer", "share");
+            FrostSessionStorage.MarkDkgStage(chosen, FrostSessionStorage.DkgStage.SharesIn); // its shares came after it was chosen
+
+            Assert.True(FrostSessionStorage.SettleDkgPlace(chosen, kept, now, out var gaveUp));
+            Assert.NotNull(gaveUp);
+            Assert.NotSame(chosen, gaveUp);
+            Assert.False(chosen.IsAborted);
+            Assert.Equal("share", chosen.ReceivedSharesJson["xDealer"]);
+            Assert.False(FrostSessionStorage.EvictDkg(chosen));
+            Assert.Equal(FrostSessionStorage.MAX_DKG_SESSIONS, UnderWay());
+        }
+
         /// <summary>Through /frost/dkg/start: a room full of keys holding far more lets in an owner that spent a fee.</summary>
         [Fact]
         public async Task AFullRoomOfRichKeys_GivesAPlaceToAnOwnerThatSpentAFee()

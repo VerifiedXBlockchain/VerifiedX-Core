@@ -53,6 +53,8 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// </summary>
         [Newtonsoft.Json.JsonIgnore]
         public SemaphoreSlim Gate { get; } = new(1, 1);
+        /// <summary>Held while the ceremony's step is moved on, and while it is judged and given up for a newcomer (FrostSessionStorage.EvictDkg).</summary>
+        internal readonly object StageGate = new();
 
         /// <summary>How many requests for this session's result are being answered at once, by the network they come from.</summary>
         [Newtonsoft.Json.JsonIgnore]
@@ -393,9 +395,21 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// <summary>Records that a ceremony went a step further here. A step already taken changes nothing, so no message keeps a place by being sent again.</summary>
         public static void MarkDkgStage(DKGSession s, int stage, long? nowSeconds = null)
         {
-            if (stage <= s.Stage) return;
-            s.Stage = stage;
-            s.LastProgressTimestamp = nowSeconds ?? TimeUtil.GetTime();
+            lock (s.StageGate)
+            {
+                if (stage <= s.Stage) return;
+                s.Stage = stage;
+                s.LastProgressTimestamp = nowSeconds ?? TimeUtil.GetTime();
+            }
+        }
+
+        /// <summary>
+        /// Gives up a creation for a newcomer's start, unless it has received its shares here (<see cref="DkgStage.SharesIn"/>):
+        /// judged and given up under the ceremony's own step lock, so a share batch that completes it meanwhile is never thrown away.
+        /// </summary>
+        public static bool EvictDkg(DKGSession s)
+        {
+            lock (s.StageGate) return s.Stage < DkgStage.SharesIn && AbortDkg(s);
         }
 
         /// <summary>
@@ -722,13 +736,16 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 if (DKGSessions.Values.Count(s => DkgIsUnderWay(s, nowSeconds) && string.IsNullOrEmpty(s.RekeyOf) != rekey)
                     <= (rekey ? MAX_REKEY_DKG_SESSIONS : MAX_DKG_SESSIONS)) return true;
                 var others = DKGSessions.Values.Where(s => !ReferenceEquals(s, kept));
-                // The chosen ceremony may have received its shares since it was chosen: then it is not given up.
-                var victim = DkgIsUnderWay(chosen, nowSeconds) && (rekey || chosen.Stage < DkgStage.SharesIn) ? chosen
+                // A creation is given up only while it has not received its shares (EvictDkg, under its step lock); one that
+                // has by now leaves the next lowest, chosen again, to give its place.
+                bool GiveUp(DKGSession? v) => v != null && !ReferenceEquals(v, kept) && (rekey ? AbortDkg(v) : EvictDkg(v));
+                var victim = DkgIsUnderWay(chosen, nowSeconds) ? chosen
                     : rekey ? RekeyPlaceToTake(others, nowSeconds) : DkgPlaceToTake(others, nowSeconds, kept.LeaderAddress);
-                if (victim != null && !ReferenceEquals(victim, kept) && AbortDkg(victim))
+                if (GiveUp(victim)) { gaveUp = victim; return true; }
+                if (!rekey && victim != null)
                 {
-                    gaveUp = victim;
-                    return true;
+                    var next = DkgPlaceToTake(DKGSessions.Values.Where(s => !ReferenceEquals(s, kept) && !ReferenceEquals(s, victim)), nowSeconds, kept.LeaderAddress);
+                    if (GiveUp(next)) { gaveUp = next; return true; }
                 }
                 AbortDkg(kept);
                 DKGSessions.TryRemove(new KeyValuePair<string, DKGSession>(kept.SessionId, kept));
