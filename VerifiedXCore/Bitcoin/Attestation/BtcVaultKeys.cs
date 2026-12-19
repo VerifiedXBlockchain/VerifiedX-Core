@@ -143,9 +143,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>
         /// A holder that counts: an active validator now, its stake bonded and no exit sent. A bond slashed by a block below the
         /// height holds nothing (ValidatorBond.Holds), so from the block after a slash the share counts as gone.
+        /// From Globals.CeremonyLivenessHeight a holder of an S3C key (<paramref name="s3c"/>) also counts once it has exited while
+        /// its bond still holds the stake: the chain never replaces an S3C key, its holders keep their shares and are still
+        /// asked to sign after an exit, and an exited validator sends no heartbeat. Counted out, a pool's own exits froze the
+        /// vault's withdrawals for everyone holding its vBTC.
         /// </summary>
-        private static bool IsHealthy(string address, HashSet<string> active, long height, LiteDatabase? db)
+        private static bool IsHealthy(string address, HashSet<string> active, long height, LiteDatabase? db, bool s3c = false)
         {
+            if (s3c && height >= Globals.CeremonyLivenessHeight && VerifiedXCore.Services.ValidatorBond.Active(height)
+                && VerifiedXCore.Services.ValidatorBond.Row(address, db) is { ExitHeight: not 0 } exited)
+                return VerifiedXCore.Services.ValidatorBond.Holds(exited, height, db);
             if (!active.Contains(address)) return false;
             if (!VerifiedXCore.Services.ValidatorBond.Active(height)) return true;
             var bond = VerifiedXCore.Services.ValidatorBond.Row(address, db);
@@ -165,7 +172,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // Each validator is looked at once per count, however many keys it holds a share of: the same validators
             // hold most keys, and a lookup per key and holder grew with vaults times validators (fourth review, round 2).
             // Nothing changes the bonds while the count runs.
-            private readonly Dictionary<string, bool> _healthyByAddress = new(StringComparer.Ordinal);
+            // Keyed by the key's class too: an exited holder counts for an S3C key while its bond holds, never for a public one.
+            private readonly Dictionary<(string Address, bool S3C), bool> _healthyByAddress = new();
 
             /// <summary>
             /// From Globals.MigrateFirstHeight a seat that asked to leave counts as gone in every current key it holds, and each
@@ -182,18 +190,30 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     .Where(v => v != null && v.IsActive && !string.IsNullOrEmpty(v.ValidatorAddress)).Select(v => v.ValidatorAddress), StringComparer.Ordinal);
             }
 
-            private bool Counts(string address)
+            private bool Counts(string address, bool s3c)
             {
-                if (!_healthyByAddress.TryGetValue(address, out var counts))
-                    _healthyByAddress[address] = counts = IsHealthy(address, _active, _height, _db);
+                if (!_healthyByAddress.TryGetValue((address, s3c), out var counts))
+                    _healthyByAddress[(address, s3c)] = counts = IsHealthy(address, _active, _height, _db, s3c);
                 return counts;
             }
 
+            /// <summary>Whether <paramref name="key"/> is an S3C vault's, read only from Globals.CeremonyLivenessHeight (below it the class changes nothing).</summary>
+            private bool S3C(VaultDepositScriptRow key) =>
+                _height >= Globals.CeremonyLivenessHeight && VBTCChainView.GetVault(key.SmartContractUID)?.Feature?.IsS3C == true;
+
             /// <summary>The holders of a current key that count: a holder asked to leave does not.</summary>
-            public int Current(List<string> holders) => holders.Count(h => Counts(h) && !Leaving.Contains(h));
+            public int Current(VaultDepositScriptRow key, List<string> holders)
+            {
+                var s3c = S3C(key);
+                return holders.Count(h => Counts(h, s3c) && !Leaving.Contains(h));
+            }
 
             /// <summary>The holders of a retired key that count.</summary>
-            public int Retired(List<string> holders) => holders.Count(Counts);
+            public int Retired(VaultDepositScriptRow key, List<string> holders)
+            {
+                var s3c = S3C(key);
+                return holders.Count(h => Counts(h, s3c));
+            }
         }
 
         /// <summary>
@@ -216,8 +236,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             var holders = Holders(key);
             if (holders.Count == 0 || MinSigners(key) <= 0) return null;
-            if (key.RetiredAtVfxHeight == 0) return count().Current(holders);
-            return vfxHeight >= Globals.RetiredKeyHealthHeight ? count().Retired(holders) : null;
+            if (key.RetiredAtVfxHeight == 0) return count().Current(key, holders);
+            return vfxHeight >= Globals.RetiredKeyHealthHeight ? count().Retired(key, holders) : null;
         }
 
         /// <summary>
@@ -282,7 +302,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var holders = Holders(key);
                 var threshold = MinSigners(key);
                 if (holders.Count == 0 || threshold <= 0) continue;
-                var healthy = count.Current(holders);
+                var healthy = count.Current(key, holders);
                 var due = healthy < threshold + SpareBeforeRekey(holders.Count, threshold)
                     || (leaving.Count > 0 && holders.Any(leaving.Contains))
                     // From the seats' roles height keys off the pair move to it one at a time (below), not all at once: a key
@@ -323,7 +343,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var holders = Holders(key);
                 var threshold = MinSigners(key);
                 if (holders.Count == 0 || threshold <= 0) continue;
-                var healthy = count.Retired(holders);
+                var healthy = count.Retired(key, holders);
                 var stranded = healthy < threshold;
                 var since = stranded ? (key.StrandedSinceVfxHeight > 0 ? key.StrandedSinceVfxHeight : vfxHeight) : 0;
                 if (key.HealthyHolders == healthy && key.StrandedSinceVfxHeight == since) continue;
