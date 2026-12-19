@@ -74,7 +74,9 @@ namespace VerifiedXCore.Tests
                 StateData.TxApplyForTests = _ => throw (storageFault ? new System.IO.IOException("disk") : new InvalidOperationException("what the transaction says"));
                 var block = new Block { Height = 7, StateRoot = "sr", Transactions = new List<Transaction> { new Transaction { Hash = "t", FromAddress = "xA", ToAddress = "xB", Amount = 1M } } };
 
-                Assert.False(await StateData.UpdateTreis(block)); // either way the block did not apply in full
+                // A storage fault leaves this node without what the block wrote: the apply is incomplete. A throw caused by
+                // what the transaction says happens on every node alike, so the apply is as complete as anywhere else.
+                Assert.Equal(!storageFault, await StateData.UpdateTreis(block));
 
                 Assert.Equal(storageFault ? 7 : -1, StateData.BlockStartFailedAtHeight);
             }
@@ -83,6 +85,64 @@ namespace VerifiedXCore.Tests
                 StateData.TxApplyForTests = null;
                 StateData.BlockStartFailedAtHeight = prior;
             }
+        }
+
+        /// <summary>
+        /// A transaction's apply that throws for its data does not make the block's apply incomplete: an integer too large
+        /// for a later conversion (an OverflowException the step's own filter did not list) left every node's state marked
+        /// unfinished, so no node signed the next block. Faults of the node or its environment still do.
+        /// </summary>
+        [Theory]
+        [InlineData("overflow", true)]
+        [InlineData("format", true)]
+        [InlineData("io", false)]
+        [InlineData("node-state", false)]
+        [InlineData("http", false)]
+        [InlineData("cancelled", false)]
+        public async Task OnlyAFaultOfTheNodeOrItsEnvironment_MakesTheApplyIncomplete(string fault, bool applied)
+        {
+            Exception Fault() => fault switch
+            {
+                "overflow" => new OverflowException("Value was either too large or too small for an Int32."),
+                "format" => new FormatException("what the transaction says"),
+                "io" => new System.IO.IOException("disk"),
+                "node-state" => new NodeStateFaultException("this node lost a row"),
+                "http" => new System.Net.Http.HttpRequestException("no answer"),
+                _ => new OperationCanceledException(),
+            };
+            var prior = StateData.BlockStartFailedAtHeight;
+            try
+            {
+                StateData.BlockStartFailedAtHeight = -1;
+                StateData.TxApplyForTests = _ => throw Fault();
+                var block = new Block { Height = 8, StateRoot = "sr", Transactions = new List<Transaction> { new Transaction { Hash = "t8", FromAddress = "xA", ToAddress = "xB", Amount = 1M } } };
+
+                Assert.Equal(applied, await StateData.UpdateTreis(block));
+                Assert.Equal(applied, await BlockValidatorService.ApplyStateAsync(new Block { Height = 9, StateRoot = "sr", Transactions = new List<Transaction> { new Transaction { Hash = "t9", FromAddress = "xA", ToAddress = "xB", Amount = 1M } } }));
+            }
+            finally
+            {
+                StateData.TxApplyForTests = null;
+                StateData.BlockStartFailedAtHeight = prior;
+            }
+        }
+
+        /// <summary>
+        /// An account row of this node's store that no longer reads is a fault of this node, not of the transaction that
+        /// touches it: the read throws as one, and the block's apply is incomplete, though a throw the transaction's own data
+        /// causes is not. A key too long for any row to carry reads as no account.
+        /// </summary>
+        [Fact]
+        public async Task AnAccountRowThatNoLongerReads_IsAFaultOfThisNode_NotOfTheTransaction()
+        {
+            DbContext.DB_AccountStateTrei.GetCollection(DbContext.RSRV_ASTATE_TREI)
+                .Insert(new LiteDB.BsonDocument { ["Key"] = "xDamaged", ["Balance"] = "not a number", ["Nonce"] = 0 });
+
+            Assert.Throws<NodeStateFaultException>(() => StateData.GetSpecificAccountStateTrei("xDamaged"));
+            Assert.Null(StateData.GetSpecificAccountStateTrei(new string('x', 2_000)));
+
+            var block = new Block { Height = 10, StateRoot = "sr", Transactions = new List<Transaction> { new Transaction { Hash = "t10", FromAddress = "xA", ToAddress = "xDamaged", Amount = 1M } } };
+            Assert.False(await StateData.UpdateTreis(block));
         }
 
         /// <summary>
