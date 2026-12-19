@@ -1438,6 +1438,7 @@ namespace VerifiedXCore.Controllers
         [HttpPost]
         [OperatorRoute]
         [Route("SubmitEvidence")]
+        [BoundedBody(typeof(SlashingEvidence.SubmitEvidenceShape))]
         public async Task<ActionResult<string>> SubmitEvidence([FromBody] System.Text.Json.JsonElement request)
         {
             try

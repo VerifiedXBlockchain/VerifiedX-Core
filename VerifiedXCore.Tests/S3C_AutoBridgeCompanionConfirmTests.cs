@@ -93,10 +93,18 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public void ACompanionABlockMayStillCarry_IsStillPending_PastTheMempoolsAgeLimit()
+        {
+            // Older than the mempool's age limit, but a block stamped later may still carry its creation: not given up.
+            SetCreated(Companion, TimeUtil.GetTime() - Globals.MaxTxAgeSeconds - VerifiedXCore.Services.LedgerIntegrityRules.BlockTimeMarginSeconds);
+            Assert.Equal(Companion, S3CAutoBridgeService.DiscoverCompanion("xRequester", "s3c:1")?.SmartContractUID);
+        }
+
+        [Fact]
         public void DeadCompanion_IsIgnored_SoARetryCreatesANewOne()
         {
-            // Older than the transaction age limit: no honest node will mine its creation.
-            SetCreated(Companion, TimeUtil.GetTime() - Globals.MaxTxAgeSeconds - Globals.MaxFutureSkewSeconds - 10);
+            // Older than any block may carry: its creation can no longer be mined.
+            SetCreated(Companion, TimeUtil.GetTime() - S3CAutoBridgeService.MinedWithinSeconds - 10);
             Assert.Null(S3CAutoBridgeService.DiscoverCompanion("xRequester", "s3c:1"));
             Assert.NotNull(VBTCContractV2.GetContract(Companion));                    // the record is kept
         }

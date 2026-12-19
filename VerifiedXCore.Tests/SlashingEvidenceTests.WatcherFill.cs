@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
+using Newtonsoft.Json.Linq;
 using VerifiedXCore.Data;
 using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
@@ -107,8 +108,9 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// Older pairs the check refuses for now (here the signer's bond is gone) do not keep a valid one back: the tick tries
-        /// the next due pair, up to its limit, and pairs never refused go before those refused before.
+        /// Older pairs the check refuses for now do not keep a valid one back: the tick tries the next due pair, up to its
+        /// limit, and pairs never refused go before those refused before. Here they are refused as production refuses them
+        /// most often: another node found the same offences first, and its evidence of each is waiting in the pool.
         /// </summary>
         [Fact]
         public async Task PairsRefusedForNow_DoNotKeepAValidPairBack()
@@ -122,12 +124,20 @@ namespace VerifiedXCore.Tests
             for (var i = 0; i < junk; i++)
                 Conflict(gone, Tip - 14 + i, 100 + 2 * i);
             Assert.Equal(junk, PairsOf(gone).Count);
-            DbContext.DB_BtcAttest.GetCollection<ValidatorBondRow>(ValidatorBond.Collection).Delete(gone.Address);
+            var others = new[] { Signers[0], Signers[2], Signers[3] };
+            var pool = TransactionData.GetPool();
+            foreach (var (pair, i) in PairsOf(gone).Select((p, i) => (p, i)))
+            {
+                var relayed = Sent(others[i % others.Length], JObject.Parse(pair.Evidence));
+                var (verified, why) = await TransactionValidatorService.VerifyTX(relayed);
+                Assert.True(verified, why);
+                pool.InsertSafe(relayed);
+            }
 
             // One tick tries its limit of them, every one refused for now and kept.
             var start = DateTime.UtcNow;
             Assert.Null(await EvidenceWatcher.TickAsync(start));
-            Assert.Equal(EvidenceWatcher.MaxTriedPerTick, PairsOf(gone).Count(p => p.LastRefusal?.Contains("no validator bond") == true));
+            Assert.Equal(EvidenceWatcher.MaxTriedPerTick, PairsOf(gone).Count(p => p.LastRefusal?.Contains("already waiting") == true));
 
             // A newer valid pair behind the last of them is sent on the next tick.
             Conflict(honest, Tip - 2, 200);
@@ -179,6 +189,65 @@ namespace VerifiedXCore.Tests
                 VreeElection.ContentRefusal(epoch, prev, SignedBy(epoch.Build(prev, cap - 2, effective), other));
                 VreeElection.ContentRefusal(epoch, prev, SignedBy(epoch.Build(prev, cap - 2, effective + 1), other));
                 Assert.Single(EvidenceWatcher.HeldPairs());
+                Assert.Equal(cap, EvidenceWatcher.ElectionTextsHeldForTests());
+            }
+            finally
+            {
+                EvidenceWatcher.MaxElectionTextsForTests = null;
+            }
+        }
+
+        /// <summary>
+        /// The same over several epochs (each a stall at its own block): one elector's records for many rungs in every epoch
+        /// keep out no other elector's text of a lower rung in any of them, whose second text still pairs; a text of a rung as
+        /// high as the highest kept, in any epoch, is not kept.
+        /// </summary>
+        [Fact]
+        public async Task OneElectorsRecordsForManyRungsInManyEpochs_KeepNoOtherElectorsLowerRungOut()
+        {
+            const int cap = 32, epochs = 4;
+            EvidenceWatcher.MaxElectionTextsForTests = cap;
+            try
+            {
+                await StartTheChain(3);
+                await Advance(16);
+                EvidenceWatcher.ForgetForTests();
+                var firstStall = Tip - 2 - epochs;
+                ElectionsFrom(firstStall);
+                var (filler, culprit, other) = (Signers[2], Signers[1], Signers[3]);
+                var elections = Enumerable.Range(0, epochs).Select(i =>
+                {
+                    var effective = firstStall + 1 + i;
+                    var hash = Hash(700 + i);
+                    var epoch = VreeElection.EpochOnChainUncached(Election(effective, hash, 0, "xC1", "xC2", "xC3"));
+                    Assert.NotNull(epoch);
+                    return (Effective: effective, Hash: hash, Epoch: epoch!, Prev: MembershipChain.ChainBefore(effective)!.Last());
+                }).ToList();
+
+                foreach (var e in elections)
+                    for (var rung = 0; rung < cap + 8; rung++)
+                        VreeElection.ContentRefusal(e.Epoch, e.Prev, SignedBy(e.Epoch.Build(e.Prev, rung, e.Effective), filler));
+                Assert.Equal(cap, EvidenceWatcher.ElectionTextsHeldForTests());
+                var highestKept = cap / epochs - 1;   // the lowest rungs of every epoch are kept
+
+                // The culprit's two texts for rung 1, in the first epoch and in the last: each pairs, and the check takes it.
+                foreach (var e in new[] { elections.First(), elections.Last() })
+                {
+                    VreeElection.ContentRefusal(e.Epoch, e.Prev, SignedBy(e.Epoch.Build(e.Prev, 1, e.Effective), culprit));
+                    VreeElection.ContentRefusal(e.Epoch, e.Prev, SignedBy(e.Epoch.Build(e.Prev, 1, e.Effective + 1), culprit));
+                    var key = SlashingEvidence.OffenceKey(culprit.Address, SlashingEvidence.ElectionKind, e.Hash, 1);
+                    var pair = Assert.Single(EvidenceWatcher.HeldPairs(), p => p.Key == key);
+                    var (ok, why) = await TransactionValidatorService.VerifyTX(Sent(Signers[0], JObject.Parse(pair.Evidence)));
+                    Assert.True(ok, why);
+                }
+                Assert.Equal(2, EvidenceWatcher.HeldPairs().Count);
+                Assert.Equal(cap, EvidenceWatcher.ElectionTextsHeldForTests());
+
+                // A text of a rung as high as the highest kept is not kept, in any epoch.
+                var middle = elections[1];
+                VreeElection.ContentRefusal(middle.Epoch, middle.Prev, SignedBy(middle.Epoch.Build(middle.Prev, highestKept, middle.Effective), other));
+                VreeElection.ContentRefusal(middle.Epoch, middle.Prev, SignedBy(middle.Epoch.Build(middle.Prev, highestKept, middle.Effective + 1), other));
+                Assert.Equal(2, EvidenceWatcher.HeldPairs().Count);
                 Assert.Equal(cap, EvidenceWatcher.ElectionTextsHeldForTests());
             }
             finally
