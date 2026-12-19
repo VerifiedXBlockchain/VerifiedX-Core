@@ -232,7 +232,9 @@ namespace VerifiedXCore.Bitcoin.Models
         /// Globals.BridgeGiveBackMinimumHeight, a give-back that would leave a lock on a watched vault with at least a
         /// satoshi and less than the vault's smallest position (BtcVaultLedger.MinPositionBtc), which no draw may leave,
         /// goes to another open lock of the vault that has at least as much drawn (the first by lock id), and the lock
-        /// stays as it is; only when there is none is the lock itself given it back.
+        /// stays as it is; only when there is none is the lock itself given it back. A lock an exit not yet finished drew
+        /// on (<see cref="ReservedByOpenExits"/>) is not given it: that exit may still give back what it drew there, and
+        /// what it gives back is held to the lock's drawn amount.
         /// </summary>
         public static bool RestoreUnlock(string lockId, decimal restoreAmount, long restoreSats, long height)
         {
@@ -244,12 +246,31 @@ namespace VerifiedXCore.Bitcoin.Models
                 && Attestation.BtcAttestBalance.IsAttestedVault(rec.SmartContractUID)
                 && OpenLocksOf(rec.SmartContractUID)
                     .Where(x => !string.Equals(x.LockId, lockId, StringComparison.Ordinal) && x.UnlockedAmount >= restoreAmount && x.UnlockedAmountSats >= restoreSats)
-                    .OrderBy(x => x.LockId, StringComparer.Ordinal).FirstOrDefault() is { } instead)
+                    .OrderBy(x => x.LockId, StringComparer.Ordinal).ToList() is { Count: > 0 } candidates
+                && ReservedByOpenExits(rec.SmartContractUID, height) is var reserved
+                && candidates.FirstOrDefault(x => !reserved.Contains(x.LockId)) is { } instead)
                 rec = instead;
             rec.UnlockedAmount = Math.Max(0, rec.UnlockedAmount - restoreAmount);
             rec.UnlockedAmountSats = Math.Max(0, rec.UnlockedAmountSats - restoreSats);
             rec.IsUnlocked = false;
             return Write(col, rec);
+        }
+
+        /// <summary>
+        /// The locks of vault <paramref name="scUID"/> that an exit may still give back to: those its exits drew whose parts
+        /// on the vault are waiting, pinned, or settled with a share still owed back, read from the vault's open withdrawal
+        /// rows (as BtcVaultLedger.OpenClaimants reads them) and each exit's drawn allocations.
+        /// </summary>
+        internal static HashSet<string> ReservedByOpenExits(string scUID, long height)
+        {
+            var reserved = new HashSet<string>(StringComparer.Ordinal);
+            var parts = Attestation.BtcAttestStore.WithdrawalsOf(scUID, Attestation.VaultWithdrawalState.Waiting)
+                .Concat(Attestation.BtcAttestStore.WithdrawalsOf(scUID, Attestation.VaultWithdrawalState.Pinned))
+                .Concat(Attestation.BtcAttestStore.SharesStillOwed(scUID));
+            foreach (var burn in parts.Where(p => p.IsBridgeExit && !string.IsNullOrEmpty(p.ExitBurnHash)).Select(p => p.ExitBurnHash!).Distinct(StringComparer.Ordinal))
+                foreach (var allocation in Attestation.BtcWithdrawals.GivenBackAllocationsOf(VBTCBridgeBtcExitState.GetByBurnHash(burn), height))
+                    if (!string.IsNullOrEmpty(allocation.LockId)) reserved.Add(allocation.LockId);
+            return reserved;
         }
 
         /// <summary>
