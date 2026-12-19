@@ -23,7 +23,7 @@ namespace VerifiedXCore.Tests
         {
             var names = served.Keys.OrderBy(a => a, StringComparer.Ordinal).ToList(); // a URL's host is lower-cased: reached by index
             FrostRound2Delivery.OriginIpForTests = a => "origin-" + names.IndexOf(a);
-            FrostRound2Delivery.PullHandlerForTests = new Answers(request =>
+            FrostRound2Delivery.PullHttpForTests = new HttpClient(new Answers(request =>
             {
                 var origin = names[int.Parse(request.RequestUri!.Host.Substring("origin-".Length))];
                 if (!request.RequestUri.Query.Contains(FrostRound2Delivery.OwnOnlyQuery + "=1") || !served.TryGetValue(origin, out var nonce))
@@ -31,13 +31,13 @@ namespace VerifiedXCore.Tests
                 var session = request.RequestUri.AbsolutePath.Split('/').Last();
                 return new HttpResponseMessage(HttpStatusCode.OK)
                 { Content = new StringContent(JsonConvert.SerializeObject(new { Success = true, SessionId = session, Nonces = new Dictionary<string, string> { [origin] = nonce } })) };
-            });
+            }));
         }
 
         private static void StopServing()
         {
             FrostRound2Delivery.OriginIpForTests = null;
-            FrostRound2Delivery.PullHandlerForTests = null;
+            FrostRound2Delivery.PullHttpForTests = null;
         }
 
         [Fact]

@@ -174,11 +174,11 @@ namespace VerifiedXCore.Bitcoin.FROST
             return (set.ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.Ordinal), need);
         }
 
-        /// <summary>Tests only: answers an origin read in place of the network.</summary>
-        internal static HttpMessageHandler? PullHandlerForTests;
+        /// <summary>Tests only: the client origin reads are sent with, in place of the network's.</summary>
+        internal static HttpClient? PullHttpForTests;
         /// <summary>Tests only: where an origin is reached, in place of the validator registry.</summary>
         internal static Func<string, string?>? OriginIpForTests;
-        private static readonly HttpClient _client = new() { Timeout = TimeSpan.FromSeconds(15) };
+        private static readonly HttpClient _client = FrostPeerHttp.ForCeremonies(TimeSpan.FromSeconds(15), MaxOriginAnswerChars);
 
         /// <summary>
         /// Where <paramref name="origin"/> is reached: from this node's own list of validators, never from the leader, so a
@@ -211,8 +211,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             if (string.IsNullOrEmpty(ip) || string.IsNullOrEmpty(me)) return null;
             using var request = new HttpRequestMessage(HttpMethod.Get, $"http://{ip}:{Globals.FrostValidatorPort}{route}{sessionId}?{OwnOnlyQuery}=1");
             FrostReadAuth.Sign(request, op, sessionId, me, message => ReadSignature(me, message));
-            using var client = PullHandlerForTests is { } handler ? new HttpClient(handler, disposeHandler: false) : null;
-            using var response = await (client ?? _client).SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancel);
+            using var response = await (PullHttpForTests ?? _client).SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancel);
             if (!response.IsSuccessStatusCode) return null;
             var text = await ReadAtMostAsync(response, MaxOriginAnswerChars, cancel);
             if (text == null) return null;

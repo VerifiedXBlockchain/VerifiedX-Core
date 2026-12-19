@@ -47,7 +47,7 @@ namespace VerifiedXCore.Tests
             Globals.IsChainSynced = _priorSynced;
             FrostRound2Delivery.PerOriginWait = _priorWait;
             FrostRound2Delivery.PullBudget = _priorBudget;
-            FrostRound2Delivery.PullHandlerForTests = null;
+            FrostRound2Delivery.PullHttpForTests = null;
             FrostRound2Delivery.OriginIpForTests = null;
             FrostMPCService.CeremonyHttpForTests = _priorCeremonyClient;
         }
@@ -85,7 +85,7 @@ namespace VerifiedXCore.Tests
         {
             var asked = new ConcurrentBag<Uri>();
             FrostRound2Delivery.OriginIpForTests = a => addresses.Contains(a) ? $"origin-{addresses.IndexOf(a)}" : null;
-            FrostRound2Delivery.PullHandlerForTests = new Handler(async request =>
+            FrostRound2Delivery.PullHttpForTests = new HttpClient(new Handler(async request =>
             {
                 asked.Add(request.RequestUri!);
                 var origin = addresses[int.Parse(request.RequestUri!.Host.Substring("origin-".Length))];
@@ -95,7 +95,7 @@ namespace VerifiedXCore.Tests
                 {
                     Content = new StringContent(JsonConvert.SerializeObject(new { Success = true, SessionId = sessionId, Commitments = new Dictionary<string, string> { [origin] = commitment } }))
                 };
-            });
+            }));
             return asked;
         }
 
