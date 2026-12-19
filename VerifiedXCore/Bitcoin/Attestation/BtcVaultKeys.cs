@@ -457,7 +457,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// Whether a re-key that takes the 80% step (FrostDkgAttestation.RekeyStepsDown) to replace <paramref name="replaced"/>
         /// with a key held by <paramref name="newHolders"/> leaves the vault better off under the seats' rooms rule at
         /// <paramref name="height"/>: the new key, signing with the count every re-key's key signs with, is not due as it is made (its room is above the
-        /// spare), or its room is larger than the replaced key's by at least the spare. A key from 80% to 90% of the seats can be
+        /// spare), or its room is larger than the replaced key's by at least the spare (from Globals.CeremonyLivenessHeight, larger at
+        /// all). A key from 80% to 90% of the seats can be
         /// due as it is made (60 seats, 53 holders: room 3, spare 3): replacing a key with one no better made the vault re-key and
         /// sweep each time the step came round. True where the rooms rule does not apply (below the roles height or the floor).
         /// </summary>
@@ -470,7 +471,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var holders = newHolders.Distinct(StringComparer.Ordinal).ToList();
             var threshold = FrostDkgAttestation.CeremonyThreshold(holders.Count, FrostDkgAttestation.RekeyThresholdPercentAt(height), replaced.SmartContractUID);
             var room = rooms.Room(holders, threshold);
-            return room > rooms.Spare || room >= rooms.Room(Holders(replaced), MinSigners(replaced)) + rooms.Spare;
+            var oldRoom = rooms.Room(Holders(replaced), MinSigners(replaced));
+            // From Globals.CeremonyLivenessHeight any gain in room is enough. Those who stay out of the ceremony set the new
+            // key's room, so asking for a whole spare more let under a fifth of the seats hold the step until the old key was
+            // two to four rooms below nothing. With the same holders the new key's room equals the old one's and the step is
+            // still refused, and RekeyStepsDown's three days stay the gap between steps.
+            if (height >= Globals.CeremonyLivenessHeight) return room > rooms.Spare || room > oldRoom;
+            return room > rooms.Spare || room >= oldRoom + rooms.Spare;
         }
 
         /// <summary>
