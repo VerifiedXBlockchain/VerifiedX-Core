@@ -96,24 +96,36 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// </summary>
         /// <remarks>
         /// A validator's address has the room only once it has held it for <see cref="AddressSettleBlocks"/> blocks: a
-        /// validator the registry named then under another address is not given the room at its new one until that many
-        /// blocks have passed. Moving its registered address every few seconds, one funded validator could otherwise hold
-        /// the validator room from many addresses in turn. A validator the registry did not name then (a new one) has it
-        /// at once.
+        /// validator the registry named then under another address, or whose registration or heartbeat in any of those
+        /// blocks named another address, is not given the room at its current one until that many blocks have passed.
+        /// Moving its registered address every few seconds, one funded validator could otherwise hold the validator room
+        /// from many addresses in turn; comparing only the two ends of the window, a validator cycling through as many
+        /// addresses as the window has blocks matched at both. A validator the registry did not name then (a new one),
+        /// and that has named no other address since, has it at once.
         /// </remarks>
         internal static IReadOnlyCollection<string>? FundedValidatorAddresses()
         {
             if (!Globals.IsChainSynced || Globals.LastBlock == null) return null;
             var height = Globals.LastBlock.Height;
             Dictionary<string, string?> earlier;
+            var namedWithin = new Dictionary<string, List<string>>(StringComparer.Ordinal);
             using (VBTCValidatorRegistry.ReadingAside())
+            {
                 earlier = VBTCValidatorRegistry.GetActiveValidatorsAt(height - AddressSettleBlocks)
                     .GroupBy(v => v.ValidatorAddress, StringComparer.Ordinal)
                     .ToDictionary(g => g.Key, g => g.First().IPAddress, StringComparer.Ordinal);
+                foreach (var (_, tx) in VBTCValidatorRegistry.ValidatorTxsWithin(height, (int)AddressSettleBlocks))
+                    if (AddressNamedBy(tx) is { } named)
+                    {
+                        if (!namedWithin.TryGetValue(named.Validator, out var list)) namedWithin[named.Validator] = list = new List<string>();
+                        list.Add(named.Ip);
+                    }
+            }
             var addresses = new HashSet<string>(StringComparer.Ordinal);
             foreach (var validator in VBTCValidatorRegistry.FundedOnly(VBTCValidatorRegistry.GetActiveValidatorsAt(height)))
             {
                 if (earlier.TryGetValue(validator.ValidatorAddress, out var before) && !SameAddress(before, validator.IPAddress)) continue;
+                if (namedWithin.TryGetValue(validator.ValidatorAddress, out var named) && named.Any(ip => !SameAddress(ip, validator.IPAddress))) continue;
                 if (IPAddress.TryParse(validator.IPAddress, out var ip))
                     addresses.Add(RemoteIp.Text(ip)!);
             }
@@ -125,6 +137,25 @@ namespace VerifiedXCore.Bitcoin.FROST
 
         private static bool SameAddress(string? a, string? b) =>
             IPAddress.TryParse(a, out var x) && IPAddress.TryParse(b, out var y) && RemoteIp.Text(x) == RemoteIp.Text(y);
+
+        /// <summary>
+        /// The validator and the address a registration or heartbeat sets, read as the registry reads it; null for an exit,
+        /// or for one that names no address (a heartbeat without one leaves the registered address as it was).
+        /// </summary>
+        private static (string Validator, string Ip)? AddressNamedBy(VerifiedXCore.Models.Transaction tx)
+        {
+            if (tx.TransactionType != VerifiedXCore.Models.TransactionType.VBTC_V2_VALIDATOR_REGISTER
+                && tx.TransactionType != VerifiedXCore.Models.TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT) return null;
+            try
+            {
+                var data = ConsensusData.ParseObjectNoDates(tx.Data);
+                var validator = data["ValidatorAddress"]?.ToObject<string>();
+                var ip = data["IPAddress"]?.ToObject<string>();
+                return string.IsNullOrEmpty(validator) || string.IsNullOrEmpty(ip) ? null : (validator, ip);
+            }
+            // The registry skips a transaction it cannot read, and so does this.
+            catch (Exception ex) when (ex is Newtonsoft.Json.JsonException or ArgumentException or InvalidCastException or FormatException) { return null; }
+        }
 
         /// <summary>
         /// Kestrel connection middleware: a connection its source has no room for ends here, before TLS and before a
@@ -259,13 +290,15 @@ namespace VerifiedXCore.Bitcoin.FROST
                 {
                     _validators = read;
                     // Connections placed as a validator's whose address no longer has that room give it back: an idle one
-                    // is closed now, one serving a request closes once that is answered (TrackRequest).
+                    // is closed now, one serving a request closes once that is answered (TrackRequest), or at the next
+                    // read that still finds it serving. Kept counted for as long as a request took, the places of
+                    // addresses that had lost the room let one validator moving from address to address hold many.
                     foreach (var held in _bySource.Values.ToList())
                     {
                         foreach (var place in held.ToList())
                         {
                             if (place.ValidatorAddress == null || read.Contains(place.ValidatorAddress)) continue;
-                            if (place.Requests > 0) place.Demoted = true;
+                            if (place.Requests > 0 && !place.Demoted) place.Demoted = true;
                             else
                             {
                                 ReleaseLocked(place);
@@ -349,7 +382,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             internal bool Released;
             /// <summary>The registered validator address this connection was placed for; null when placed as another source.</summary>
             internal string? ValidatorAddress;
-            /// <summary>Placed as a validator's, and its address no longer has that room: it closes after the request it serves.</summary>
+            /// <summary>Placed as a validator's, and its address no longer has that room: it closes after the request it serves, or at the next read of the validators if that is sooner.</summary>
             internal bool Demoted;
 
             internal Place(FrostConnectionLimits limits, string source, Budget? budget, ConnectionContext? connection, long now)

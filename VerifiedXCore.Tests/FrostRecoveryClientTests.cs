@@ -285,6 +285,32 @@ namespace VerifiedXCore.Tests
             Assert.Equal(Enumerable.Range(0, most).Select(i => "ceremony-" + i), read.Items.Select(i => i.SmartContractUID));
         }
 
+        /// <summary>
+        /// A peer keeps an owner's recent backups under ids that name no contract and, apart from them, the newest of each
+        /// ceremony leader's: an answer carrying all of them is read in full. One carrying more is read up to that many
+        /// and is not taken as complete.
+        /// </summary>
+        [Fact]
+        public async Task An_answer_carrying_the_recent_backups_and_every_leaders_is_read_in_full_and_one_carrying_more_is_incomplete()
+        {
+            var most = VerifiedXCore.Bitcoin.FROST.Models.FrostPeerKeyBackup.MaxUnboundBackupsWithinGrace
+                + VerifiedXCore.Bitcoin.FROST.Models.FrostPeerKeyBackup.MaxReservedLeaders * VerifiedXCore.Bitcoin.FROST.Models.FrostPeerKeyBackup.MaxReservedBackupsPerLeader;
+            Assert.Equal(most, FrostKeyBackupService.MaxUnboundItemsPerAnswer);
+            string Answer(int count) => JsonConvert.SerializeObject(new
+            {
+                Success = true,
+                Backups = Enumerable.Range(0, count).Select(i => (object)new { SmartContractUID = "ceremony-" + i, EncryptedBlob = "blob" + i, PlaintextHash = "", Version = 1 }).ToList(),
+            });
+
+            var whole = (await FrostKeyBackupService.ReadRecoveryAnswerAsync(new MemoryStream(Encoding.UTF8.GetBytes(Answer(most))), default, _ => false))!;
+            Assert.True(whole.Complete);
+            Assert.Equal(Enumerable.Range(0, most).Select(i => "ceremony-" + i), whole.Items.Select(i => i.SmartContractUID));
+
+            var over = (await FrostKeyBackupService.ReadRecoveryAnswerAsync(new MemoryStream(Encoding.UTF8.GetBytes(Answer(most + 1))), default, _ => false))!;
+            Assert.False(over.Complete);
+            Assert.Equal(most, over.Items.Count);
+        }
+
         private static string AnswerOf(int contracts) => "{\"Success\":true,\"Backups\":[" + string.Join(",", Enumerable.Range(0, contracts).Select(i =>
             JsonConvert.SerializeObject(new { SmartContractUID = "sc-" + i, EncryptedBlob = new string('e', 16 * 1024), PlaintextHash = "", Version = 1 }))) + "]}";
 
