@@ -170,20 +170,17 @@ namespace VerifiedXCore.Services
             {
                 if(string.IsNullOrEmpty(Globals.ValidatorAddress) && Globals.AdjudicateAccount == null && !Globals.NFTsDownloading)
                 {
-                    // A node that stopped validating still signs for the vault keys it holds shares of while they hold
-                    // coins (a replaced key's sweep, withdrawals pinned under it), and its shares open only under the
-                    // password: it is kept until then, as it is while validating. With no password in memory the
-                    // operator is told once to unlock.
-                    // A held answer that says no is read again now before the password goes: coins may have come
-                    // to a key of this node's since it was worked out.
-                    if (VerifiedXCore.Bitcoin.FROST.FrostHolderIdentity.HoldsAShareToSignWith()
-                        || VerifiedXCore.Bitcoin.FROST.FrostHolderIdentity.HoldsAShareToSignWith(fresh: true))
+                    // A node that stopped validating still signs for the vault keys it holds shares of (a replaced key's
+                    // sweep, withdrawals pinned under it, coins paid to a key's address later), and its shares open only
+                    // under the password: it is kept while it holds one, as it is while validating. With no password in
+                    // memory the operator is told once to unlock.
+                    if (VerifiedXCore.Bitcoin.FROST.FrostHolderIdentity.HoldsAShareToSignWith())
                     {
                         if (Globals.EncryptPassword.Length > 0) _toldHolderIsLocked = false;
                         else if (!_toldHolderIsLocked)
                         {
                             _toldHolderIsLocked = true;
-                            LogUtility.Log("This node holds vault key shares sealed under the wallet password and the wallet is locked: it cannot sign for its keys until the wallet is unlocked. Once unlocked it stays unlocked while those keys hold coins.", "ClientCallService.ClearPasswordIfDue");
+                            LogUtility.Log("This node holds vault key shares sealed under the wallet password and the wallet is locked: it cannot sign for its keys until the wallet is unlocked. Once unlocked it stays unlocked while it holds those shares.", "ClientCallService.ClearPasswordIfDue");
                             Console.WriteLine("This node holds vault key shares and its wallet is locked. Unlock the wallet so it can sign for its keys.");
                         }
                         return;
@@ -205,8 +202,8 @@ namespace VerifiedXCore.Services
         {
             if (!string.IsNullOrEmpty(Globals.ValidatorAddress) || Globals.AdjudicateAccount != null) return "while this node validates";
             var holds = false;
-            try { holds = VerifiedXCore.Bitcoin.FROST.FrostHolderIdentity.HoldsAShareToSignWith() || VerifiedXCore.Bitcoin.FROST.FrostHolderIdentity.HoldsAShareToSignWith(fresh: true); } catch { }
-            return holds ? "while this node holds a share of a vault key that holds coins" : $"for about {Globals.PasswordClearTime} minutes";
+            try { holds = VerifiedXCore.Bitcoin.FROST.FrostHolderIdentity.HoldsAShareToSignWith(); } catch { }
+            return holds ? "while this node holds a share of a vault key" : $"for about {Globals.PasswordClearTime} minutes";
         }
         #endregion
 

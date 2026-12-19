@@ -315,6 +315,9 @@ namespace VerifiedXCore.Bitcoin.Services
         /// </summary>
         public static string AskMessage(Claim c, long epoch, long time, string asker, string seat) => $"BURN-ATTEST-ASK|{Message(c, epoch)}|{time}|{asker}|{seat}";
 
+        /// <summary>Why a request is refused unchecked: too many signatures to check from its caller for now (BtcReportSignatureBudget.TryTakeForBurnAsk).</summary>
+        public const string AskBudgetRefusal = "too many requests to check from this caller; send it again later";
+
         /// <summary>Requests one asker may make of this seat per minute, whatever they ask for (four times its share of reads).</summary>
         public const int RequestsPerAskerPerMinute = ReadsPerAskerPerMinute * 4;
 
@@ -335,15 +338,21 @@ namespace VerifiedXCore.Bitcoin.Services
         /// A request from another node (valapi SignBurnAttestation): answered only when <paramref name="asker"/> signed it with
         /// its validator key, at a time within <see cref="AskWindowSeconds"/> of this node's clock, and is a seat of the P in
         /// force for the next block or a caster of the committee for it (the exit's handler is one). Each asker has its own
-        /// share of this seat's Base reads. A refusal is only a refusal: nothing is banned.
+        /// share of this seat's Base reads. A refusal is only a refusal: nothing is banned. A copy of a request answered
+        /// already is refused before its signature is checked, and <paramref name="mayCheck"/>, when given, is asked just
+        /// before the check (a budget of the caller's that junk cannot take from the asker's own).
         /// </summary>
-        public static async Task<(SeatSignature? Signature, string? Refusal)> SignAskedAsync(Claim c, long epoch, string? asker, long time, string? signature)
+        public static async Task<(SeatSignature? Signature, string? Refusal)> SignAskedAsync(Claim c, long epoch, string? asker, long time, string? signature, Func<bool>? mayCheck = null)
         {
             if (string.IsNullOrEmpty(asker) || string.IsNullOrEmpty(signature)) return (null, "a request names its asker and carries the asker's signature");
             if (Math.Abs(TimeUtil.GetTime() - time) > AskWindowSeconds) return (null, $"the request's time is more than {AskWindowSeconds} s from this node's clock");
             var next = (Globals.LastBlock?.Height ?? 0) + 1;
             var seat = ValidatorSeats.SetInForceAt(next)?.Members.Contains(asker) == true;
             if (!seat && !BridgeCasterConsensus.GetCommitteeForHeight(next).Contains(asker)) return (null, "only a seat or a caster of the committee asks a seat to attest a burn");
+            // Only signatures that checked are held as answered, so this matches a copy and nothing else.
+            lock (_askers)
+                if (_askers.TryGetValue(asker, out var asked) && asked.Seen.Contains(signature)) return (null, "this request was answered already");
+            if (mayCheck != null && !mayCheck()) return (null, AskBudgetRefusal);
             var me = Globals.ValidatorAddress ?? "";
             if (!VerifiedXCore.Services.SignatureService.VerifySignature(asker, AskMessage(c, epoch, time, asker, me), signature)) return (null, "the request is not signed by its asker for this seat");
             // At most so many requests an asker a minute, and each answered once: a copy sent again, at once or later, is

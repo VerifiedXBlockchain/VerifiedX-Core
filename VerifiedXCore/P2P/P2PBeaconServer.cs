@@ -27,12 +27,13 @@ namespace VerifiedXCore.P2P
             var peerIP = GetIP(Context);
             SCLogUtility.Log($"IP Found: {peerIP}", "CustomLogging");
             await Task.Delay(10);
-            if (Globals.BeaconPeerDict.TryGetValue(peerIP, out var context) && context.ConnectionId != Context.ConnectionId)
-                context.Abort();
+            // This connection takes the address's entry in one operation and closes the one it replaced.
+            var replaced = P2PServer.ReplaceOnAddress(Globals.BeaconPeerDict, peerIP, Context);
+            if (replaced != null && replaced.ConnectionId != Context.ConnectionId)
+                replaced.Abort();
 
             SCLogUtility.Log($"Beyond Context", "CustomLogging");
             await Task.Delay(10);
-            Globals.BeaconPeerDict[peerIP] = Context;
 
             var httpContext = Context.GetHttpContext();
             if (httpContext != null)
@@ -183,7 +184,8 @@ namespace VerifiedXCore.P2P
         public override async Task OnDisconnectedAsync(Exception? ex)
         {
             var peerIP = GetIP(Context);
-            Globals.BeaconPeerDict.TryRemove(peerIP, out _);
+            // Only this connection's own entry: the newer connection that replaced it keeps its place.
+            Globals.BeaconPeerDict.TryRemove(new KeyValuePair<string, HubCallerContext>(peerIP, Context));
             // NEW-15: this only LOOKED the entry up, so BeaconPool entries were never removed (unbounded growth on every
             // node's /beacon hub). Remove this connection's entry (not a newer connection's from the same address).
             // Found by connection id wherever it is filed: an entry moved to a new address in place stays filed under its

@@ -131,6 +131,9 @@ namespace VerifiedXCore.Services
                     // The same vote again: its row may be on disk only in the log if the flush after it failed, so flush first.
                     if (string.Equals(mine!.Text, vote.Text, StringComparison.Ordinal))
                         return !_memory && !SigningRecord.Durable() ? (null, "the finality vote record could not be flushed to disk") : (Sign(vote, key, publicKey), null);
+                    // A vote signed under a chain epoch its target no longer has is not evidence (evidence names the chain at
+                    // each vote's target), so it holds nothing back: kept, a rollback release left seats unable to vote.
+                    if (!StillBinding(mine)) continue;
                     if (FinalityVote.Conflict(mine, vote))
                         return (null, $"it would conflict with this node's vote {mine.SourceEpoch}->{mine.TargetEpoch}");
                 }
@@ -141,6 +144,17 @@ namespace VerifiedXCore.Services
                 return (Sign(vote, key, publicKey), null);
             }
         }
+
+        /// <summary>
+        /// Whether a vote this node signed can still be named in evidence: it names the chain at its target's height, as
+        /// SlashingEvidence requires of each vote. One that does not is no longer binding.
+        /// </summary>
+        public static bool StillBinding(FinalityVote vote) =>
+            string.Equals(vote.ChainId, ConsensusMessageFormatter.ChainIdAt(FinalityVote.HeightOf(vote.TargetEpoch)), StringComparison.Ordinal);
+
+        /// <summary>The vote this node signed for <paramref name="targetEpoch"/> that is still binding (to send again), or null.</summary>
+        public static SignedVote? BindingSignedFor(long targetEpoch) =>
+            Signed().FirstOrDefault(s => s.Id == targetEpoch && FinalityVote.TryParse(s.Text, out var v, out _) && StillBinding(v!));
 
         private static string? Sign(FinalityVote vote, PrivateKey key, string publicKey)
         {
@@ -157,7 +171,9 @@ namespace VerifiedXCore.Services
         private static bool Save(SignedVote row)
         {
             if (_memory) { Memory.RemoveAll(r => r.Id == row.Id); Memory.Add(row); return true; }
-            try { var col = Col(); if (col == null) return false; col.Insert(row); return true; }
+            // An upsert: a row at the same target is replaced only when it is no longer binding (a binding one there is the same
+            // vote or a double, both answered before this).
+            try { var col = Col(); if (col == null) return false; col.Upsert(row); return true; }
             catch { return false; }
         }
 

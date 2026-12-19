@@ -99,6 +99,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (report.Part > 1 && (report.Headers.Count > 0 || report.ReplaceAbove != 0))
                 return BtcReportOutcome.Fail("only the first part of a report carries headers");
             var forward = report.Scope == BtcReport.ScopeAll;
+            // From the rule every Merkle proof sibling has one spelling: lowercase hex, as honest builders write it. The
+            // siblings decode either case, and the report's hash is taken over the text, so one uppercase letter made a
+            // true report a different report (a new hash for the same block).
+            if (vfxHeight >= Globals.StalledReportEvidenceHeight && !ProofsSpelledOnce(report))
+                return BtcReportOutcome.Fail("every Merkle proof sibling is 64 lowercase hex characters");
 
             // ── What state alone refuses, before the signatures: a copy of a report already mined (anyone can wrap one
             // with a new timestamp) costs a node nothing but this. The same conditions are checked again below. ─────
@@ -527,6 +532,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
             return effects.Count - before;
         }
+
+        /// <summary>Whether every sibling of the coinbase's and each event's Merkle proof is 64 lowercase hex characters.</summary>
+        internal static bool ProofsSpelledOnce(BtcReport report) =>
+            (report.CoinbaseBranch ?? new List<string>()).All(IsLowerHex64)
+            && report.Events.All(ev => (ev?.Branch ?? new List<string>()).All(IsLowerHex64));
 
         internal static bool IsLowerHex64(string? s) => s is { Length: 64 } && s.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f');
 

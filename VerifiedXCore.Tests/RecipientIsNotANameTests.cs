@@ -1,5 +1,6 @@
 using VerifiedXCore;
 using VerifiedXCore.Data;
+using VerifiedXCore.Extensions;
 using VerifiedXCore.EllipticCurve;
 using VerifiedXCore.Models;
 using VerifiedXCore.Services;
@@ -105,6 +106,8 @@ namespace VerifiedXCore.Tests
                 };
                 tx.Build();
                 tx.Signature = SignatureService.CreateSignature(tx.Hash, key, pub);
+                // A sender with an account: one without is refused for that before the recipient.
+                StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = tx.FromAddress, Balance = 1M, Nonce = 0 });
                 var (blockOk, blockWhy) = await TransactionValidatorService.VerifyTX(tx, false, true, false, null, false, Height);
                 Assert.False(blockOk);
                 Assert.Equal(LedgerIntegrityRules.RecipientIsANameReason, blockWhy);

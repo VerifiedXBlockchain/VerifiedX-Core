@@ -264,6 +264,22 @@ namespace VerifiedXCore.Tests
                 var removalOnly = await Proposed();
                 Assert.Empty(removalOnly.Add);
                 Assert.Equal(new[] { outsider }, removalOnly.Remove);
+
+                // Once they answer, a member asking for the removal alone is refused: an added seat signs its own seat when this
+                // node asks it, so leaving it out would only keep it off the list a delay longer.
+                network.Down.Clear();
+                BaseValidatorSyncService.ForgetLeftOutAnswers();
+                var (alone, why) = await BaseValidatorSyncService.AuthorizeAsync(BaseValidatorSyncService.SignedRequest("CHANGE", Array.Empty<string>(), new[] { outsider }, 1, "5"));
+                Assert.Null(alone);
+                Assert.StartsWith(BaseValidatorSyncService.LeftOutSignsReason, why);
+
+                // The newcomers do not answer the collector but answer the members that check them: the members refuse the
+                // removal alone and hand their signatures back, and the collector sends the full list with them.
+                network.Refuses = (ip, asker) => (ip == IpOf(keys[3]) || ip == IpOf(keys[4])) && asker == first.Address;
+                var viaMembers = await Proposed();
+                Assert.Equal(new[] { s3, s4 }.OrderBy(a => a, StringComparer.Ordinal), viaMembers.Add);
+                Assert.Equal(new[] { outsider }, viaMembers.Remove);
+                network.Refuses = null;
             }
             finally
             {
@@ -486,6 +502,67 @@ namespace VerifiedXCore.Tests
             var named = await Sign(new[] { dark, outsider }, new[] { dark });
             Assert.True(named.Success, named.Error);
             Assert.Null(BaseValidatorSyncService.LiveTargetOf(Pending(new[] { dark, outsider }), Tip, 3));
+        }
+
+        /// <summary>
+        /// From the Base list rule the operator's signature on a removal may not leave fewer than the floor on the contract,
+        /// counting a standing validator change beside it: both can run, in either order. Unreadable, the change refuses it.
+        /// </summary>
+        [Fact]
+        public async Task FromTheListRule_TheOperatorsRemoval_CountsTheStandingChangeAgainstTheFloor()
+        {
+            await Start();
+            for (var i = 0; i < BaseSignerSetPolicy.SettleBlocks + 2; i++) await Apply(Tip + 1);
+            using var seats = new SeatsInForce(Signers.Take(3), rolesHeight: 1);
+            using var v6 = new V6From(1);
+            var me = Signers[0];
+            var contract = ContractFor(nameof(FromTheListRule_TheOperatorsRemoval_CountsTheStandingChangeAgainstTheFloor));
+            using var asValidator = new AsValidator(me, contract);
+            string Base(V v) => BaseSignerSetPolicy.BaseAddressOf(v.Pub).ToLowerInvariant();
+            var outsider = "0x" + new string('d', 40);
+            BaseBridgeService.ReadSignerViewForTests = () => Task.FromResult<BaseBridgeService.SignerView?>(
+                new BaseBridgeService.SignerView(new[] { Base(me), Base(Signers[1]), Base(Signers[3]), outsider }, VbtcbTypedData.MessageVersionV6, 2, 2));
+            var priorRule = Globals.BaseListReferenceRuleHeight;
+            BaseValidatorSyncService.PendingChangeV6? change = null;
+            var readable = true;
+            BaseValidatorSyncService.PendingChangeForTests = () => Task.FromResult(readable ? change ?? new BaseValidatorSyncService.PendingChangeV6(Array.Empty<string>(), Array.Empty<string>(), 0) : null);
+            try
+            {
+                Globals.BaseListReferenceRuleHeight = 1;
+                Assert.Equal(3, BaseSignerSetPolicy.FloorV6(VerifiedXCore.Services.ValidatorSeats.ChangePointAtOrBelow(Tip)));
+                Task<BaseAdminSigningService.Result> Sign() => BaseAdminSigningService.SignAsync(new BaseAdminSigningService.Request
+                {
+                    Action = BaseAdminSigningService.ProposeRemoval, Validators = new[] { outsider }, VfxBlockHeight = 1_234,
+                });
+
+                // By itself the removal leaves three: signed.
+                BaseValidatorSyncService.PendingChangeCache = null;
+                var alone = await Sign();
+                Assert.True(alone.Success, alone.Error);
+
+                // A standing change removes another: the two leave two. Refused.
+                change = new BaseValidatorSyncService.PendingChangeV6(Array.Empty<string>(), new[] { Base(Signers[3]) }, VerifiedXCore.Utilities.TimeUtil.GetTime() + 3_600);
+                BaseValidatorSyncService.PendingChangeCache = null;
+                var beside = await Sign();
+                Assert.False(beside.Success);
+                Assert.Contains("counting the pending validator change", beside.Error);
+
+                // A change past its grace period can no longer run: signed again. An unreadable one refuses it.
+                change = new BaseValidatorSyncService.PendingChangeV6(Array.Empty<string>(), new[] { Base(Signers[3]) }, 1);
+                BaseValidatorSyncService.PendingChangeCache = null;
+                Assert.True((await Sign()).Success);
+                readable = false;
+                BaseValidatorSyncService.PendingChangeCache = null;
+                var unread = await Sign();
+                Assert.False(unread.Success);
+                Assert.Contains("Could not read the Base contract's pending validator change", unread.Error);
+            }
+            finally
+            {
+                Globals.BaseListReferenceRuleHeight = priorRule;
+                BaseValidatorSyncService.PendingChangeForTests = null;
+                BaseValidatorSyncService.PendingChangeCache = null;
+            }
         }
 
         /// <summary>

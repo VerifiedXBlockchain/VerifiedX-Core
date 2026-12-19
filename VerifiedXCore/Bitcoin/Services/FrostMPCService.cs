@@ -704,6 +704,14 @@ namespace VerifiedXCore.Bitcoin.Services
                 {
                     startRequest.CoordinatorAddress = preSignedAuth.Coordinator.Address;
                     startRequest.DelegationSignature = preSignedAuth.DelegationSignature;
+                    // From CeremonyLivenessHeight the coordinator times each attempt itself (and signs it with the whole start);
+                    // the owner's time travels beside it, for the owner's signature over the session. Aged on the owner's time,
+                    // a few validators stalling one attempt after another used up every attempt the owner signed for.
+                    if ((Globals.LastBlock?.Height ?? 0) + 1 >= Globals.CeremonyLivenessHeight)
+                    {
+                        startRequest.OwnerTimestamp = startRequest.Timestamp;
+                        startRequest.Timestamp = TimeUtil.GetTime();
+                    }
                 }
             }
             // A leader whose key is here signs the whole start, and a web wallet's delegated coordinator does in its owner's

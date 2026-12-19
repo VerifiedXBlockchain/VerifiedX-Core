@@ -27,10 +27,27 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>The ceiling for a block at <paramref name="height"/>, in sats; 0 when no set of seats is in force.</summary>
         public static long CeilingSats(long height) => (ValidatorSeats.SetInForceAt(height)?.Members.Count ?? 0) * SatsPerSeat;
 
-        /// <summary>The Bitcoin locked for vBTC.b in committed state, in sats. Reads the locks not yet unlocked, by their index.</summary>
-        public static long LockedSats() =>
-            VBTCBridgeLockState.GetCollection().Find(LiteDB.Query.EQ(nameof(VBTCBridgeLockState.IsUnlocked), false))
+        /// <summary>
+        /// The Bitcoin locked for vBTC.b in committed state, in sats. Reads the locks not yet unlocked, by their index, once for
+        /// each state of the store: the sum is kept with the tip it was read at and the store's change count
+        /// (VBTCBridgeLockState.Changes), and read again when either moves or the store is another, so every lock judged
+        /// against one committed state does not read every open lock again. Node-local: the answer is the same sum.
+        /// </summary>
+        public static long LockedSats()
+        {
+            var store = VerifiedXCore.Data.DbContext.DB_VBTCWithdrawalRequests;
+            var tip = Globals.LastBlock;
+            var changes = VBTCBridgeLockState.Changes; // before the read: a write during it moves the count past this
+            if (_locked is { } kept && ReferenceEquals(kept.Store, store) && kept.Height == tip?.Height && kept.Hash == tip?.Hash && kept.Changes == changes)
+                return kept.Sats;
+            var sats = VBTCBridgeLockState.GetCollection().Find(LiteDB.Query.EQ(nameof(VBTCBridgeLockState.IsUnlocked), false))
                 .Sum(x => Math.Max(0L, x.AmountSats - x.UnlockedAmountSats));
+            _locked = new LockedAt(store, tip?.Height, tip?.Hash, changes, sats);
+            return sats;
+        }
+
+        private sealed record LockedAt(object? Store, long? Height, string? Hash, long Changes, long Sats);
+        private static volatile LockedAt? _locked;
 
         /// <summary>
         /// Why a lock of <paramref name="amountSats"/> in a block at <paramref name="height"/> is refused by the ceiling, after

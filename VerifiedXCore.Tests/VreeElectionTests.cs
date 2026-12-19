@@ -1256,6 +1256,52 @@ namespace VerifiedXCore.Tests
             BlockDiagnostics.RollbackSnapshot().Where(r => r.TimeUtc >= since).Select(r => r.Location).ToList();
 
         /// <summary>
+        /// The block hash joins some fields with nothing between them, so a relayer can move a digit from one to the next and
+        /// keep the hash and the producer's signature. Such a copy is refused for its contents, but its producer never served
+        /// it: the producer is not left out of the height's election for it, even when the copy agreed on is the producer's own.
+        /// </summary>
+        [Fact]
+        public async Task ACopyWithTextMovedBetweenHashedFields_IsRefused_ButCountsAgainstNobody()
+        {
+            var record = Ratified(0);
+            var producer = _electors[11];
+            var height = Globals.LastBlock.Height + 1;
+            var prev = Globals.LastBlock.Hash;
+            var reward = new Transaction
+            {
+                FromAddress = "Coinbase_BlkRwd", ToAddress = producer.Address, TransactionType = TransactionType.TX, Timestamp = TimeUtil.GetTime(),
+                Amount = BlockVersionUtility.GetBlockVersion(height) < 4 ? BlockchainData.GetBlockReward() : 0.0M,
+            };
+            reward.Build();
+            var block = new Block
+            {
+                Height = height, Version = BlockVersionUtility.GetBlockVersion(height), PrevHash = prev, Timestamp = TimeUtil.GetTime(), NumOfTx = 1,
+                Validator = producer.Address, TotalValidators = 12, ValidatorAnswer = ProofUtility.ComputeVrf(producer.Pub, height, VrfSeed.ThirdInput(height, prev)!).ProofHash,
+                ChainRefId = "test-chain", Transactions = new List<Transaction> { reward }, MembershipRecord = record,
+            };
+            block.MerkleRoot = block.MerkleRootOf();
+            block.Hash = block.GetBlockHash();
+            block.ValidatorSignature = SignatureService.CreateSignature(block.Hash, producer.Key, producer.Pub);
+            var msg = ConsensusMessageFormatter.FormatAttestationV1(block.Height, block.Hash, block.Validator, block.PrevHash);
+            block.ConsensusCertificate = new ConsensusCertificate
+            {
+                BlockHeight = block.Height, BlockHash = block.Hash, WinnerAddress = block.Validator, PrevHash = block.PrevHash,
+                Attestations = Members(record).Take(3).Select(m => new CasterAttestation { CasterAddress = m.Address, Signature = SignatureService.CreateSignature(msg, m.Key, m.Pub) }).ToList(),
+            };
+            ProofUtility.NoteServedByProducer(block);
+
+            var moved = JsonConvert.DeserializeObject<Block>(JsonConvert.SerializeObject(block))!;
+            moved.TotalValidators = 1;
+            moved.ValidatorAnswer = "2" + block.ValidatorAnswer;
+            Assert.Equal(block.Hash, moved.GetBlockHash());                     // the same hash, the producer's signature still holds
+
+            Assert.False(await BlockValidatorService.ValidateBlock(moved, false));
+            Assert.True(BlockValidatorService.WasRefusedForItsContents(moved.Height, moved.Hash));
+            Assert.False(VerifiedXCore.Nodes.BlockcasterNode.ExcludeProducerOfRefusedBlock(block, triedAtTip: true));
+            Assert.NotEqual("refused-block-at-height", ProofUtility.ProducerIneligibility(producer.Address, block.Height));
+        }
+
+        /// <summary>
         /// The producer signs the block's hash, which covers its merkle root but not its transactions. A copy whose
         /// transactions are not the ones its root names is still its own hash and still carries the producer's signature,
         /// whoever made it: the producer (its root is wrong) or anyone passing the block on (transactions removed). The
@@ -1527,15 +1573,22 @@ namespace VerifiedXCore.Tests
             Assert.False(VerifiedXCore.Nodes.BlockcasterNode.ExcludeProducerOfRefusedBlock(block, triedAtTip: false));
             // A copy that came through anyone but the producer counts against nobody: a peer can change a transaction and
             // keep the hash it carries, and the root and the producer's signature cover only that hash.
+            // Blame goes with the copy judged: once that copy is the peer's, the producer is not left out, whichever copy is
+            // agreed on afterwards.
             passedOn.Transactions[1].Amount = 2M;
             Assert.True(ProofUtility.IsWholeCopy(passedOn, out _));
+            Assert.False(await BlockValidatorService.ValidateBlock(passedOn, false));
             Assert.False(VerifiedXCore.Nodes.BlockcasterNode.ExcludeProducerOfRefusedBlock(passedOn, triedAtTip: true));
+            Assert.False(VerifiedXCore.Nodes.BlockcasterNode.ExcludeProducerOfRefusedBlock(block, triedAtTip: true));
             // Nor a copy with an amount re-spelled to the same value: the transaction's hash covers the spelling.
             var respelled = JsonConvert.DeserializeObject<Block>(JsonConvert.SerializeObject(block))!;
             respelled.Transactions[1].Fee = 0.000010M;
             Assert.Equal(block.Transactions[1].Fee, respelled.Transactions[1].Fee);
+            Assert.False(await BlockValidatorService.ValidateBlock(respelled, false));
             Assert.False(VerifiedXCore.Nodes.BlockcasterNode.ExcludeProducerOfRefusedBlock(respelled, triedAtTip: true));
             Assert.NotEqual("refused-block-at-height", ProofUtility.ProducerIneligibility(producer.Address, block.Height));
+            // The producer's own copy judged again: refused for its own fault, so the producer is left out.
+            Assert.False(await BlockValidatorService.ValidateBlock(block, false));
             Assert.True(VerifiedXCore.Nodes.BlockcasterNode.ExcludeProducerOfRefusedBlock(block, triedAtTip: true));
             Assert.Equal("refused-block-at-height", ProofUtility.ProducerIneligibility(producer.Address, block.Height));
             Assert.NotEqual("refused-block-at-height", ProofUtility.ProducerIneligibility(producer.Address, block.Height + 1));

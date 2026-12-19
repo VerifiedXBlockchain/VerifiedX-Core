@@ -206,6 +206,12 @@ namespace VerifiedXCore.Data
                     return true;
                 if (IsLiteDbIntegrityFailure(e))
                     return true;
+                // A stored row that no longer reads back into its class (a field that no longer converts): the store's
+                // decoding threw it, and only stored rows are decoded there. It throws what a transaction's own data throws
+                // (format, cast, overflow), so taken for the transaction's fault the step counted as done though its write
+                // was skipped, and the node went on with a state the others do not hold.
+                if (IsStoreDecodeFailure(e))
+                    return true;
                 // A document past LiteDB's size (thrown with no error code): the write did not happen, and the steps of the
                 // transaction before it did. Taken as a step that wrote, a bridge lock was recorded while its debit was lost
                 // (vBTC.b minted against an unchanged balance) and an unlock consumed its burn while its credit was lost.
@@ -213,6 +219,45 @@ namespace VerifiedXCore.Data
                 if (IsDocumentTooLarge(e))
                     return true;
             }
+            return false;
+        }
+
+        /// <summary>
+        /// Whether an exception comes from what a transaction says: neither a fault of this node's storage or process
+        /// (<see cref="IsNodeLocalFault"/>) nor of its environment (a cancellation or a network call, whose answer depends on
+        /// the node). Such a throw happens on every node alike, so it is the transaction's fault and no node's.
+        /// </summary>
+        public static bool IsTransactionDataFault(Exception? ex)
+        {
+            if (ex == null || IsNodeLocalFault(ex)) return false;
+            for (var e = ex; e != null; e = e.InnerException)
+                if (e is OperationCanceledException || e is System.Net.Http.HttpRequestException || e is System.Net.Sockets.SocketException)
+                    return false;
+            return true;
+        }
+
+        /// <summary>
+        /// Whether <paramref name="e"/> was thrown while LiteDB's mapper read a stored document back into a class (its own
+        /// stack passes through the mapper's decoding). Writes are not counted: a transaction's data is encoded there, and a
+        /// value it cannot encode is the transaction's fault on every node.
+        /// </summary>
+        internal static bool IsStoreDecodeFailure(Exception e)
+        {
+            try { return IsStoreDecodeFailure(new System.Diagnostics.StackTrace(e, false)); }
+            catch (Exception) { return false; }
+        }
+
+        /// <summary>Whether a stack passes through LiteDB's mapper reading a stored document back into a class.</summary>
+        internal static bool IsStoreDecodeFailure(System.Diagnostics.StackTrace trace)
+        {
+            try
+            {
+                foreach (var frame in trace.GetFrames() ?? Array.Empty<System.Diagnostics.StackFrame>())
+                    if (frame.GetMethod() is { } method && method.DeclaringType == typeof(LiteDB.BsonMapper)
+                        && (method.Name == nameof(LiteDB.BsonMapper.Deserialize) || method.Name == nameof(LiteDB.BsonMapper.ToObject)))
+                        return true;
+            }
+            catch (Exception) { }
             return false;
         }
 
@@ -531,6 +576,9 @@ namespace VerifiedXCore.Data
             var txList = block.Transactions.ToList();
             var txCount = txList.Count();
             int txTreiUpdateSuccessCount = 0;
+            // Transactions whose apply threw for what they say (IsTransactionDataFault): the throw is the same on every node,
+            // so the state each leaves is the same everywhere and nothing is missing on this node. Counted as handled.
+            int txDataFaults = 0;
             var txFailList = new List<Transaction>();
 
             var accStTrei = GetAccountStateTrei();
@@ -538,6 +586,9 @@ namespace VerifiedXCore.Data
 
             foreach(var tx in txList)
             {
+                // A fault of this node met while the transaction applies, even one a step's own catch answered for (a stored
+                // row that no longer decodes): the transaction did not apply in full here.
+                using var txFaults = NodeStateFaultException.Watching();
                 try
                 {
                     TxApplyForTests?.Invoke(tx);
@@ -1147,6 +1198,7 @@ namespace VerifiedXCore.Data
                     if (tx.TransactionType == TransactionType.VBTC_V2_BTC_STALLED_REPORT)
                         VerifiedXCore.Bitcoin.Attestation.BtcReportOutage.Apply(tx, block.Height);
 
+                    if (txFaults.Seen is { } swallowed) throw swallowed;
                     txTreiUpdateSuccessCount += 1;
                 }
                 catch(Exception ex)
@@ -1154,8 +1206,15 @@ namespace VerifiedXCore.Data
                     txFailList.Add(tx);
                     // A storage fault on this node (not what the transaction says) is reported like a failed block step, so a
                     // rebuild that hits one does not count as complete. Faults the transaction's data causes are not: they
-                    // happen on every node alike, and some historical transactions do.
+                    // happen on every node alike, and some historical transactions do. Nor do they make the apply incomplete:
+                    // counted as one, a value the strict reader admits but a later conversion refuses left every node's
+                    // state marked unfinished, and no node signed the next block.
                     NoteApplyStepFailed(block.Height, ex);
+                    if (IsTransactionDataFault(ex))
+                    {
+                        txDataFaults += 1;
+                        ErrorLogUtility.LogError($"APPLY-DATA-FAULT: block {block.Height}, transaction {tx.Hash} ({tx.TransactionType}): {ex.GetType().Name}: {ex.Message}", "StateData.UpdateTreis()");
+                    }
                     var txJson = JsonConvert.SerializeObject(tx);
                     ErrorLogUtility.LogError($"Error Updating State Treis. Error: {ex.ToString()}", "StateData.UpdateTreis() - Part 1");
                     ErrorLogUtility.LogError($"TX Info. TX: {txJson}", "StateData.UpdateTreis() - Part 2");
@@ -1176,7 +1235,7 @@ namespace VerifiedXCore.Data
                 ErrorLogUtility.LogError($"Block {block.Height}: fixing the block's withdrawals on coins failed: {ex}", "StateData.UpdateTreis() - block end");
             }
 
-            if(txTreiUpdateSuccessCount != txCount)
+            if(txTreiUpdateSuccessCount + txDataFaults != txCount)
             {
                 var txFailListJson = JsonConvert.SerializeObject(txFailList);
                 ErrorLogUtility.LogError($"TX Success Count Failed to match tx Count. TX Fail List: {txFailListJson}", "StateData.UpdateTreis() - Part 3");
@@ -1200,7 +1259,7 @@ namespace VerifiedXCore.Data
             // A false here means the block was/will be committed to the chain while its state
             // effects are missing — the exact condition that produces a permanent
             // "new account with no balance" hole and gets a node stuck on a later block.
-            return txTreiUpdateSuccessCount == txCount && !blockStartFailed && !_applyStepFailed;
+            return txTreiUpdateSuccessCount + txDataFaults == txCount && !blockStartFailed && !_applyStepFailed;
         }
 
         /// <param name="asOf">The block whose timestamp made these transfers fall due: contract code is read as of it.</param>
@@ -1496,19 +1555,20 @@ namespace VerifiedXCore.Data
             
         }
 
+        /// <summary>
+        /// The account row of <paramref name="address"/>, or null when there is none. A read of this node's own store by key:
+        /// a row that no longer reads (or any other fault of the store) is thrown as a fault of this node, never taken for a
+        /// fault of the transaction being applied or judged. A key longer than LiteDB indexes reads as no account: no row
+        /// can carry one.
+        /// </summary>
         public static AccountStateTrei? GetSpecificAccountStateTrei(string address)
         {
-            var aTrei = GetAccountStateTrei();
-            var account = aTrei.FindOne(x => x.Key == address);
-            if (account == null)
-            {
-                return null;
-            }
-            else
-            {
-                return account;
-            }
+            if (address != null && System.Text.Encoding.UTF8.GetByteCount(address) >= MaxIndexKeyBytes) return null;
+            return NodeStateFaultException.OnRead("an account row", () => GetAccountStateTrei().FindOne(x => x.Key == address));
         }
+
+        /// <summary>LiteDB's limit on an indexed key, in bytes: no stored row's key reaches it.</summary>
+        private const int MaxIndexKeyBytes = 1023;
 
         public static SmartContractStateTrei GetSpecificSmartContractStateTrei(string scUID)
         {

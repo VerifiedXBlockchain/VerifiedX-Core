@@ -117,6 +117,30 @@ namespace VerifiedXCore.Tests
             Assert.False(MempoolSizeUtility.InPriorityLane(pool.Single(t => t.Hash == "callback")));
         }
 
+        /// <summary>
+        /// The casters' bridge transactions are in the lane: a megabyte of transfers dated earlier does not keep a pool unlock,
+        /// an exit to Bitcoin, its completion or failure, or a burn refund out of the block. A user's bridge lock is not.
+        /// </summary>
+        [Fact]
+        public void TheCastersBridgeTransactions_AreInTheLane_AheadOfEarlierDatedTransfers()
+        {
+            var pool = Enumerable.Range(0, 30).Select(i => Tx($"transfer-{i}", $"xT{i}", 10 + i, TransactionType.VBTC_V2_TRANSFER, 40_000)).ToList();
+            var bridge = new[]
+            {
+                TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK, TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC, TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_COMPLETE,
+                TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_FAIL, TransactionType.VBTC_V2_BRIDGE_BURN_REFUND,
+            };
+            for (var i = 0; i < bridge.Length; i++)
+                pool.Add(Tx($"bridge-{i}", $"xCaster{i}", 900 + i, bridge[i], 1_000));
+            pool.Add(Tx("lock", "xHolder", 950, TransactionType.VBTC_V2_BRIDGE_LOCK, 1_000));
+
+            var sized = MempoolSizeUtility.SizeMempoolDown(pool);
+
+            var lane = sized.TakeWhile(MempoolSizeUtility.InPriorityLane).Select(t => t.Hash).ToList();
+            Assert.Equal(Enumerable.Range(0, bridge.Length).Select(i => $"bridge-{i}"), lane);
+            Assert.False(MempoolSizeUtility.InPriorityLane(pool.Single(t => t.Hash == "lock"))); // it takes its turn by rating and time
+        }
+
         [Fact]
         public void TheLane_TakesOnePerSender_AndNoMoreThanItsSpace_TheRestWaitsInThePool()
         {

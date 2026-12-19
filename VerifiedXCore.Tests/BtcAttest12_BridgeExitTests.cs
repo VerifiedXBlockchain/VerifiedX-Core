@@ -2099,7 +2099,10 @@ namespace VerifiedXCore.Tests
                 Function = "VBTCBridgeExitToBTCFail()", BaseBurnTxHash = burn, ExitTxHash = old.Hash, Reason = "test",
                 FailedAllocations = new[] { new PoolUnlockAllocation { LockId = olderLock, SmartContractUID = older.Uid, UnlockAmount = 0.001M } },
             }, free: true);
-            await RefusedInBlock(notMine, "only by the caster that made it");
+            // (Outside the committee here, it is refused for that first: the committee is checked before the exit is read.)
+            var (notMineOk, notMineWhy) = await Verify(notMine, Tip + 1);
+            Assert.False(notMineOk);
+            Assert.True(notMineWhy.Contains("only by the caster that made it") || notMineWhy.Contains(BridgeTxRules.SubmitterNotInCommitteeReason), notMineWhy);
             // From the freeze no failure is taken either.
             Assert.Contains("no longer accepted", BtcLegacyFreeze.Refusal(notMine, Globals.BitcoinAttestationHeight));
 

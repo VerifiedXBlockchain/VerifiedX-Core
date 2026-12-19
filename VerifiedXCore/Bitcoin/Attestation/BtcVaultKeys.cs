@@ -143,9 +143,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>
         /// A holder that counts: an active validator now, its stake bonded and no exit sent. A bond slashed by a block below the
         /// height holds nothing (ValidatorBond.Holds), so from the block after a slash the share counts as gone.
+        /// From Globals.CeremonyLivenessHeight a holder of an S3C key (<paramref name="s3c"/>) also counts once it has exited while
+        /// its bond still holds the stake: the chain never replaces an S3C key, its holders keep their shares and are still
+        /// asked to sign after an exit, and an exited validator sends no heartbeat. Counted out, a pool's own exits froze the
+        /// vault's withdrawals for everyone holding its vBTC.
         /// </summary>
-        private static bool IsHealthy(string address, HashSet<string> active, long height, LiteDatabase? db)
+        private static bool IsHealthy(string address, HashSet<string> active, long height, LiteDatabase? db, bool s3c = false)
         {
+            if (s3c && height >= Globals.CeremonyLivenessHeight && VerifiedXCore.Services.ValidatorBond.Active(height)
+                && VerifiedXCore.Services.ValidatorBond.Row(address, db) is { ExitHeight: not 0 } exited)
+                return VerifiedXCore.Services.ValidatorBond.Holds(exited, height, db);
             if (!active.Contains(address)) return false;
             if (!VerifiedXCore.Services.ValidatorBond.Active(height)) return true;
             var bond = VerifiedXCore.Services.ValidatorBond.Row(address, db);
@@ -165,7 +172,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // Each validator is looked at once per count, however many keys it holds a share of: the same validators
             // hold most keys, and a lookup per key and holder grew with vaults times validators (fourth review, round 2).
             // Nothing changes the bonds while the count runs.
-            private readonly Dictionary<string, bool> _healthyByAddress = new(StringComparer.Ordinal);
+            // Keyed by the key's class too: an exited holder counts for an S3C key while its bond holds, never for a public one.
+            private readonly Dictionary<(string Address, bool S3C), bool> _healthyByAddress = new();
 
             /// <summary>
             /// From Globals.MigrateFirstHeight a seat that asked to leave counts as gone in every current key it holds, and each
@@ -182,18 +190,30 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     .Where(v => v != null && v.IsActive && !string.IsNullOrEmpty(v.ValidatorAddress)).Select(v => v.ValidatorAddress), StringComparer.Ordinal);
             }
 
-            private bool Counts(string address)
+            private bool Counts(string address, bool s3c)
             {
-                if (!_healthyByAddress.TryGetValue(address, out var counts))
-                    _healthyByAddress[address] = counts = IsHealthy(address, _active, _height, _db);
+                if (!_healthyByAddress.TryGetValue((address, s3c), out var counts))
+                    _healthyByAddress[(address, s3c)] = counts = IsHealthy(address, _active, _height, _db, s3c);
                 return counts;
             }
 
+            /// <summary>Whether <paramref name="key"/> is an S3C vault's, read only from Globals.CeremonyLivenessHeight (below it the class changes nothing).</summary>
+            private bool S3C(VaultDepositScriptRow key) =>
+                _height >= Globals.CeremonyLivenessHeight && VBTCChainView.GetVault(key.SmartContractUID)?.Feature?.IsS3C == true;
+
             /// <summary>The holders of a current key that count: a holder asked to leave does not.</summary>
-            public int Current(List<string> holders) => holders.Count(h => Counts(h) && !Leaving.Contains(h));
+            public int Current(VaultDepositScriptRow key, List<string> holders)
+            {
+                var s3c = S3C(key);
+                return holders.Count(h => Counts(h, s3c) && !Leaving.Contains(h));
+            }
 
             /// <summary>The holders of a retired key that count.</summary>
-            public int Retired(List<string> holders) => holders.Count(Counts);
+            public int Retired(VaultDepositScriptRow key, List<string> holders)
+            {
+                var s3c = S3C(key);
+                return holders.Count(h => Counts(h, s3c));
+            }
         }
 
         /// <summary>
@@ -216,8 +236,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             var holders = Holders(key);
             if (holders.Count == 0 || MinSigners(key) <= 0) return null;
-            if (key.RetiredAtVfxHeight == 0) return count().Current(holders);
-            return vfxHeight >= Globals.RetiredKeyHealthHeight ? count().Retired(holders) : null;
+            if (key.RetiredAtVfxHeight == 0) return count().Current(key, holders);
+            return vfxHeight >= Globals.RetiredKeyHealthHeight ? count().Retired(key, holders) : null;
         }
 
         /// <summary>
@@ -282,7 +302,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var holders = Holders(key);
                 var threshold = MinSigners(key);
                 if (holders.Count == 0 || threshold <= 0) continue;
-                var healthy = count.Current(holders);
+                var healthy = count.Current(key, holders);
                 var due = healthy < threshold + SpareBeforeRekey(holders.Count, threshold)
                     || (leaving.Count > 0 && holders.Any(leaving.Contains))
                     // From the seats' roles height keys off the pair move to it one at a time (below), not all at once: a key
@@ -323,7 +343,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var holders = Holders(key);
                 var threshold = MinSigners(key);
                 if (holders.Count == 0 || threshold <= 0) continue;
-                var healthy = count.Retired(holders);
+                var healthy = count.Retired(key, holders);
                 var stranded = healthy < threshold;
                 var since = stranded ? (key.StrandedSinceVfxHeight > 0 ? key.StrandedSinceVfxHeight : vfxHeight) : 0;
                 if (key.HealthyHolders == healthy && key.StrandedSinceVfxHeight == since) continue;
@@ -457,7 +477,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// Whether a re-key that takes the 80% step (FrostDkgAttestation.RekeyStepsDown) to replace <paramref name="replaced"/>
         /// with a key held by <paramref name="newHolders"/> leaves the vault better off under the seats' rooms rule at
         /// <paramref name="height"/>: the new key, signing with the count every re-key's key signs with, is not due as it is made (its room is above the
-        /// spare), or its room is larger than the replaced key's by at least the spare. A key from 80% to 90% of the seats can be
+        /// spare), or its room is larger than the replaced key's by at least the spare (from Globals.CeremonyLivenessHeight, larger at
+        /// all). A key from 80% to 90% of the seats can be
         /// due as it is made (60 seats, 53 holders: room 3, spare 3): replacing a key with one no better made the vault re-key and
         /// sweep each time the step came round. True where the rooms rule does not apply (below the roles height or the floor).
         /// </summary>
@@ -470,7 +491,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var holders = newHolders.Distinct(StringComparer.Ordinal).ToList();
             var threshold = FrostDkgAttestation.CeremonyThreshold(holders.Count, FrostDkgAttestation.RekeyThresholdPercentAt(height), replaced.SmartContractUID);
             var room = rooms.Room(holders, threshold);
-            return room > rooms.Spare || room >= rooms.Room(Holders(replaced), MinSigners(replaced)) + rooms.Spare;
+            var oldRoom = rooms.Room(Holders(replaced), MinSigners(replaced));
+            // From Globals.CeremonyLivenessHeight any gain in room is enough. Those who stay out of the ceremony set the new
+            // key's room, so asking for a whole spare more let under a fifth of the seats hold the step until the old key was
+            // two to four rooms below nothing. With the same holders the new key's room equals the old one's and the step is
+            // still refused, and RekeyStepsDown's three days stay the gap between steps.
+            if (height >= Globals.CeremonyLivenessHeight) return room > rooms.Spare || room > oldRoom;
+            return room > rooms.Spare || room >= oldRoom + rooms.Spare;
         }
 
         /// <summary>
@@ -885,13 +912,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // One text per proof, so a pending re-key cannot be copied with its proof re-spelled or padded under another hash:
             // the text the proof parses to, no key-possession terms (a re-key's ceremony writes none, and nothing reads them),
             // the attestations in the participants' order, each signature as the node writes it.
-            if (vfxHeight >= Globals.CanonicalReadsHeight
-                && (proof.Attestations == null || proof.Participants == null || proof.Attestations.Any(a => a == null)
-                    || !string.Equals(FrostDkgAttestation.Encode(proof), rekey.DKGProof, StringComparison.Ordinal)
-                    || proof.Round1Proofs != null
-                    || !proof.Attestations.Select(a => a.ValidatorAddress).SequenceEqual(proof.Participants, StringComparer.Ordinal)
-                    || proof.Attestations.Any(a => !string.Equals(VerifiedXCore.Services.SignatureSpelling.NodeForm(a.Signature), a.Signature, StringComparison.Ordinal))))
-                return "the re-key's key ceremony proof is not in its canonical form";
+            if (vfxHeight >= Globals.CanonicalReadsHeight && FrostDkgAttestation.RekeyProofSpellingRefusal(proof, rekey.DKGProof) is { } spelling)
+                return spelling;
             var keyUid = proof.ContractUID ?? "";
             // The new key's UID is one of its own: the ceremony ran under it and its holders file their shares under it.
             if (!LooksLikeContractUid(keyUid)) return "the new key's UID is not a UID";

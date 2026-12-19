@@ -1498,11 +1498,13 @@ namespace VerifiedXCore.Services
                         continue;
                     }
                     noPeerIterations = 0;
+                    // The height at least two peers report: one peer claiming more does not keep the node from being synced.
+                    var networkHeight = P2PClient.NetworkHeight(Globals.Nodes.Values.Select(x => x.NodeHeight));
 
                     var lastBlock = Globals.LastBlock;
                     var currentTimestamp = TimeUtil.GetTime(-90);
 
-                    if ((lastBlock.Height - 5) > highestReportedBlock?.NodeHeight)
+                    if ((lastBlock.Height - 5) > networkHeight)
                         continue;
 
                     // Coordinated cold start on MAINNET: the chain is halted so the tip is hours old,
@@ -1511,7 +1513,7 @@ namespace VerifiedXCore.Services
                     // exit above never fires either, so a seed spun here forever and never became
                     // IsChainSynced — which stall detection requires — so bootstrap never started.
                     // A seed caster at (or within 2 of) the highest reported height IS synced.
-                    if((lastBlock.Timestamp >= currentTimestamp || Globals.IsTestNet || Globals.IsBlockCaster || Globals.IsLocalBootstrapCaster) && (lastBlock.Height + 2 >= highestReportedBlock?.NodeHeight))
+                    if((lastBlock.Timestamp >= currentTimestamp || Globals.IsTestNet || Globals.IsBlockCaster || Globals.IsLocalBootstrapCaster) && (lastBlock.Height + 2 >= networkHeight))
                     {
                         DateTime endTime = DateTime.UtcNow;
                         ConsoleWriterService.Output($"Block downloads finished on: {endTime.ToLocalTime()}");

@@ -448,6 +448,95 @@ namespace VerifiedXCore.Tests
             Assert.False(MempoolEvictionUtility.IsDeadlineBound(Send(1M)));
         }
 
+        private static Transaction Bridge(TransactionType type, string from = "xCaster") => new()
+        {
+            Hash = Guid.NewGuid().ToString("N"), FromAddress = from, ToAddress = from, Amount = 0M, Fee = 0M, Timestamp = 1,
+            TransactionType = type, Data = JsonConvert.SerializeObject(new { BaseBurnTxHash = "0x" + new string('a', 64) }),
+            TransactionRating = TransactionRating.A,
+        };
+
+        /// <summary>
+        /// The casters' bridge transactions that carry the committee's votes (fee-free, rated A, the votes aging out within
+        /// the hour) are deadline-bound: a pool kept full of same-rated transfers does not hold them out. An exit's completion
+        /// or failure carries no votes and does not expire, and a user's bridge lock pays its own fee: neither is.
+        /// </summary>
+        [Theory]
+        [InlineData(TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK)]
+        [InlineData(TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC)]
+        [InlineData(TransactionType.VBTC_V2_BRIDGE_BURN_REFUND)]
+        public void AFullPoolOfSameRatedTransfers_StillAdmitsACastersVotedBridgeTransaction(TransactionType type)
+        {
+            FillPool(TransactionRating.A);
+            foreach (var other in new[] { TransactionType.VBTC_V2_BRIDGE_LOCK, TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_COMPLETE, TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_FAIL })
+            {
+                Assert.False(MempoolEvictionUtility.IsDeadlineBound(Bridge(other)));
+                Assert.False(MempoolEvictionUtility.CheckAdmissionBounds(Bridge(other)).admit);
+            }
+
+            Assert.True(MempoolEvictionUtility.IsDeadlineBound(Bridge(type)));
+            var (admit, reason) = MempoolEvictionUtility.CheckAdmissionBounds(Bridge(type));
+
+            Assert.True(admit, reason);
+            Assert.True(PoolCount() < Globals.MaxMempoolEntries);
+        }
+
+        /// <summary>
+        /// A caster's voted bridge transactions make room in a full pool only within its share: with ProtectedPerSender of
+        /// them waiting, another of its own is refused as an ordinary transaction would be. Another caster's is not held.
+        /// </summary>
+        [Fact]
+        public void ACastersVotedBridgeTransactions_MakeRoomOnlyWithinItsShare()
+        {
+            FillPool(TransactionRating.A);
+            var pool = TransactionData.GetPool();
+            var share = MempoolEvictionUtility.ProtectedPerSender;
+            pool.DeleteMany(x => x.Timestamp < share); // FillPool's first rows make way for the caster's
+            pool.InsertBulk(Enumerable.Range(0, MempoolEvictionUtility.ProtectedPerSender).Select(_ => Bridge(TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC)));
+            MempoolEvictionUtility.InvalidateAdmissionStats();
+            Assert.Equal(Globals.MaxMempoolEntries, PoolCount());
+
+            Assert.False(MempoolEvictionUtility.CheckAdmissionBounds(Bridge(TransactionType.VBTC_V2_BRIDGE_BURN_REFUND)).admit);
+            Assert.Equal(Globals.MaxMempoolEntries, PoolCount());
+
+            var (admit, reason) = MempoolEvictionUtility.CheckAdmissionBounds(Bridge(TransactionType.VBTC_V2_BRIDGE_BURN_REFUND, from: "xOtherCaster"));
+            Assert.True(admit, reason);
+        }
+
+        /// <summary>
+        /// One sender has at most MaxPendingVbtcTransfersPerSender vBTC transfers waiting, on every path that inserts: each
+        /// check of one of its transfers reads all of them. Other senders, and the sender's other transactions, are not held.
+        /// </summary>
+        [Fact]
+        public async Task ASendersVbtcTransfers_WaitingInThePool_AreBounded()
+        {
+            Transaction VbtcTransfer(string from, int i) => new()
+            {
+                Hash = $"vbtc-{from}-{i}-{Guid.NewGuid():N}", FromAddress = from, ToAddress = _receiver.Address, Amount = 0M, Fee = 0.0001M,
+                Nonce = 0, Timestamp = TimeUtil.GetTime(), TransactionType = TransactionType.VBTC_V2_TRANSFER, TransactionRating = TransactionRating.A,
+                Data = JsonConvert.SerializeObject(new { Function = "TransferVBTCV2()", ContractUID = "vault:1", FromAddress = from, ToAddress = _receiver.Address, Amount = 0.00000001M }),
+            };
+            var pool = TransactionData.GetPool();
+            for (var i = 0; i < MempoolEvictionUtility.MaxPendingVbtcTransfersPerSender - 1; i++)
+                Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(VbtcTransfer(_sender.Address, i), pool, out var why), why);
+            var last = VbtcTransfer(_sender.Address, 999);
+            Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(last, pool, out var lastWhy), lastWhy); // the last place
+
+            var over = VbtcTransfer(_sender.Address, 1000);
+            Assert.False(MempoolEvictionUtility.TryAdmitAndInsert(over, pool, out var refused));
+            Assert.Contains($"already has {MempoolEvictionUtility.MaxPendingVbtcTransfersPerSender} vBTC transfers waiting", refused);
+            Assert.False(await TransactionData.AddToPool(over));   // this node's own route too
+            Assert.Null(pool.FindOne(x => x.Hash == over.Hash));
+
+            Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(VbtcTransfer(_receiver.Address, 0), pool, out var otherWhy), otherWhy);
+            var plain = Send(1M);
+            plain.TransactionRating = TransactionRating.A;
+            Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(plain, pool, out var plainWhy), plainWhy);
+
+            // Once one is mined (out of the pool), the sender has a place again.
+            pool.DeleteManySafe(x => x.Hash == last.Hash);
+            Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(over, pool, out var againWhy), againWhy);
+        }
+
         [Fact]
         public async Task ATransactionJustUnderTheCapAtAdmission_ButOverItInABlock_IsRefusedAtAdmission()
         {
