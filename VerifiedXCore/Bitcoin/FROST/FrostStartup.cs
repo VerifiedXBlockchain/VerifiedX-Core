@@ -4520,8 +4520,10 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// proxy, or a start a participant relayed and that arrived first) was counted with its network, and a host there
         /// holding unread requests had it refused and the validator left out. It must name this validator under the
         /// signer's second signature (<see cref="FrostReadAuth.SignedFor"/>): the read signature alone names no receiver, so
-        /// copies of the read the leader sent another participant held the leader's places here. A leader-signed read that
-        /// does not name this validator (a copy, or a leader on an earlier build) is counted as any other request.
+        /// copies of the read the leader sent another participant held the leader's places here. Each read is counted so
+        /// once, by the nonce it is signed with (<see cref="FrostReadAuth.FirstUse"/>): a copy of the leader's own read of
+        /// this validator, sent again, is not. A leader-signed read that does not name this validator, or that this node has
+        /// seen before (a copy, or a leader on an earlier build), is counted as any other request.
         /// </remarks>
         internal static string? ResultAskSource(DKGSession session, System.Net.IPAddress? remote, IHeaderDictionary? headers = null, string? sessionId = null)
         {
@@ -4529,7 +4531,8 @@ namespace VerifiedXCore.Bitcoin.FROST
             {
                 var leaders = new[] { session.LeaderAddress, session.ContentSigner }.Where(a => !string.IsNullOrEmpty(a)).ToList();
                 if (leaders.Count > 0 && FrostReadAuth.Refusal(headers, FrostReadAuth.DkgResult, sessionId, leaders, TimeUtil.GetTime()) == null
-                    && FrostReadAuth.SignedFor(headers, FrostReadAuth.DkgResult, sessionId, Globals.ValidatorAddress))
+                    && FrostReadAuth.SignedFor(headers, FrostReadAuth.DkgResult, sessionId, Globals.ValidatorAddress)
+                    && FrostReadAuth.FirstUse(headers, FrostReadAuth.DkgResult, sessionId, TimeUtil.GetTime()))
                     return "leader:" + headers[FrostReadAuth.CallerHeader].ToString();
             }
             var endpoint = FrostSigningAuthorization.NormalizeRemoteIp(remote);

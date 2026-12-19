@@ -556,7 +556,8 @@ namespace VerifiedXCore.Tests
         /// Signing starts are read whole before the route can tell who sent them. Counted with the rest of their kind's
         /// bodies, those sent from a few networks (or a few validators) held the room a key ceremony's commitment set
         /// needs, and the set was refused. They are counted apart, a source holding a few of them at most, and the
-        /// commitment set is read.
+        /// commitment set is read. A funded validator's signing bodies have a slice of their own: other validators holding
+        /// theirs leave its signing start room.
         /// </summary>
         [Theory]
         [InlineData(false)]
@@ -611,13 +612,16 @@ namespace VerifiedXCore.Tests
                         if (Request(Sender(sender), "/frost/sign/start", Signing) == null) taken++;
                 Assert.Equal(FrostConnectionLimits.PerOtherSource, FrostConnectionLimits.PerValidator);
                 Assert.True((long)sourcesToFill * (FrostConnectionLimits.PerOtherSource - 1) * Signing + commitmentSet > PerKind, "enough to fill the kind's whole count");
-                Assert.Equal(FrostRequestBodyLimits.CountedSigningPerKindBytes / Signing, taken);
+                // Each holds its part: validators each in a slice of their own, other sources until their shared count is full.
+                Assert.Equal(fromValidators ? (sourcesToFill + 1) * perSource : FrostRequestBodyLimits.CountedSigningPerKindBytes / Signing, taken);
 
                 // Another caller of the same kind sends a key ceremony's commitment set: it is read.
                 var honest = Sender(sourcesToFill + 1);
                 Assert.Null(Request(honest, _round2, commitmentSet));
-                // Its own large signing start waits for room among the signing bodies.
-                Assert.Equal(StatusCodes.Status503ServiceUnavailable, Request(honest, "/frost/sign/start", Signing));
+                // Its own large signing start: a validator's is taken, in its own slice; another caller's waits for room
+                // among the signing bodies its kind shares.
+                if (fromValidators) Assert.Null(Request(honest, "/frost/sign/start", Signing));
+                else Assert.Equal(StatusCodes.Status503ServiceUnavailable, Request(honest, "/frost/sign/start", Signing));
             }
             finally
             {

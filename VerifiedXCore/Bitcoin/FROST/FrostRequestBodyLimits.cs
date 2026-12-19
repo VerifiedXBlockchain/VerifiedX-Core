@@ -24,7 +24,7 @@ namespace VerifiedXCore.Bitcoin.FROST
     /// caller may ask again.
     /// With one request at a time on a connection (both listeners speak HTTP/1.1 only), the bodies held for one kind
     /// of caller are at most its connections times <see cref="SmallBodyBytes"/>, plus <see cref="CountedPerKindBytes"/> and
-    /// <see cref="CountedSigningPerKindBytes"/>.
+    /// <see cref="CountedSigningPerKindBytes"/> (for validators, <see cref="CountedValidatorSigningBytes"/> instead of the latter).
     /// </summary>
     public sealed class FrostRequestBodyLimits
     {
@@ -88,10 +88,16 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// </summary>
         public const long CountedSigningPerKindBytes = 32L * SigningBodyBytes;
         /// <summary>
-        /// Counted signing bodies one source may have in progress, so that holding <see cref="CountedSigningPerKindBytes"/>
-        /// takes sixteen sources (networks, or funded validators), not one at its connection limit.
+        /// Counted signing bodies one source may have in progress. A funded validator's address has this much of its own,
+        /// whatever other validators hold (<see cref="CountedValidatorSigningBytes"/>); other sources share
+        /// <see cref="CountedSigningPerKindBytes"/>, so holding that takes sixteen networks.
         /// </summary>
         public const long CountedSigningPerSourceBytes = 2L * SigningBodyBytes;
+        /// <summary>
+        /// Counted signing bodies all funded validators' addresses may have in progress: each one's own part, for as many
+        /// validators as a key ceremony can seat (as <see cref="FrostConnectionLimits.ValidatorTotal"/> is for connections).
+        /// </summary>
+        public const long CountedValidatorSigningBytes = CountedSigningPerSourceBytes * FrostDkgAttestation.MaxParticipants;
 
         /// <summary>
         /// The longest an address, a session id, a vault's or a key's UID, a hash or an outpoint may be in a request:
@@ -231,6 +237,9 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// <summary>The count a kind of caller's signing bodies are held to, apart from its other bodies.</summary>
         private sealed record SigningOf(object Kind);
 
+        /// <summary>The kind of funded validators' signing bodies: each address held to its own part (<see cref="CountedSigningPerSourceBytes"/>), all together to <see cref="CountedValidatorSigningBytes"/>.</summary>
+        private static readonly SigningOf OwnSlice = new(new object());
+
         /// <summary>Marks a source's count of signing bodies, held apart from its other bodies (<see cref="CountedSigningPerSourceBytes"/>).</summary>
         private const string SigningSourcePrefix = "signing ";
 
@@ -265,7 +274,11 @@ namespace VerifiedXCore.Bitcoin.FROST
             var source = place?.Source ?? "";
             if (kind != null && IsSigningRoute(context.Request.Path))
             {
-                kind = new SigningOf(kind);
+                // A funded validator's signing bodies have a slice of their own (its source's part, within a count that
+                // holds every validator a ceremony can seat): sixteen validators holding their parts left another
+                // validator's signing start no room. Other callers cannot be told apart before the body is read, and
+                // share their kind's count.
+                kind = place!.ValidatorAddress != null ? OwnSlice : new SigningOf(kind);
                 source = SigningSourcePrefix + source;
             }
             var counted = new CountedBody(place?.Bodies ?? Unplaced, source, kind);
@@ -306,7 +319,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                 if (kind != null)
                 {
                     _byKind.TryGetValue(kind, out ofKind);
-                    if (ofKind + bytes > (kind is SigningOf ? CountedSigningPerKindBytes : CountedPerKindBytes)) return false;
+                    if (ofKind + bytes > (ReferenceEquals(kind, OwnSlice) ? CountedValidatorSigningBytes : kind is SigningOf ? CountedSigningPerKindBytes : CountedPerKindBytes)) return false;
                 }
                 if (!count) return true;
                 if (kind != null) _byKind[kind] = ofKind + bytes;

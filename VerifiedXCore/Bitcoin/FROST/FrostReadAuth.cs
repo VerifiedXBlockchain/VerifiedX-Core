@@ -25,14 +25,19 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// <summary>The validator a read is sent to, named by a second signature of the caller's (<see cref="ReceiverSignatureHeader"/>).</summary>
         public const string ReceiverHeader = "X-Frost-Read-For";
         public const string ReceiverSignatureHeader = "X-Frost-Read-For-Signature";
+        /// <summary>A value the caller draws for each read and signs under the second signature: the read is counted once by it.</summary>
+        public const string NonceHeader = "X-Frost-Read-Nonce";
+        /// <summary>The longest a read's nonce may be.</summary>
+        public const int MaxNonceChars = 64;
 
         /// <summary>
-        /// What the second signature covers: the read's message and the validator it is sent to. The first signature names
-        /// no receiver, so a read sent to one validator also passes the check at another; this one does not. It travels
-        /// beside the first, which a node on an earlier build checks alone.
+        /// What the second signature covers: the read's message, the validator it is sent to and the read's own nonce. The
+        /// first signature names no receiver, so a read sent to one validator also passes the check at another; this one
+        /// does not, and its nonce makes each read one of its kind. It travels beside the first, which a node on an earlier
+        /// build checks alone.
         /// </summary>
-        public static string ReceiverMessage(string op, string sessionId, string caller, long timestamp, string receiver) =>
-            $"FROST-READ-FOR|{op}|{sessionId}|{caller}|{timestamp}|{receiver}";
+        public static string ReceiverMessage(string op, string sessionId, string caller, long timestamp, string receiver, string nonce) =>
+            $"FROST-READ-FOR|{op}|{sessionId}|{caller}|{timestamp}|{receiver}|{nonce}";
 
         /// <summary>
         /// Whether a read that passed <see cref="Refusal"/> was signed by its caller for <paramref name="receiver"/> (this node's
@@ -43,8 +48,32 @@ namespace VerifiedXCore.Bitcoin.FROST
             if (string.IsNullOrEmpty(receiver) || !string.Equals(headers[ReceiverHeader].ToString(), receiver, StringComparison.Ordinal)) return false;
             var caller = headers[CallerHeader].ToString();
             var signature = headers[ReceiverSignatureHeader].ToString();
-            if (string.IsNullOrEmpty(caller) || string.IsNullOrEmpty(signature) || !long.TryParse(headers[TimestampHeader].ToString(), out var timestamp)) return false;
-            return VerifiedXCore.Services.SignatureService.VerifySignature(caller, ReceiverMessage(op, sessionId, caller, timestamp, receiver), signature);
+            var nonce = headers[NonceHeader].ToString();
+            if (string.IsNullOrEmpty(caller) || string.IsNullOrEmpty(signature) || string.IsNullOrEmpty(nonce) || nonce.Length > MaxNonceChars
+                || !long.TryParse(headers[TimestampHeader].ToString(), out var timestamp)) return false;
+            return VerifiedXCore.Services.SignatureService.VerifySignature(caller, ReceiverMessage(op, sessionId, caller, timestamp, receiver, nonce), signature);
+        }
+
+        /// <summary>Reads counted by their nonce (<see cref="FirstUse"/>), with the time each was signed at.</summary>
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> _used = new(StringComparer.Ordinal);
+        /// <summary>Most reads remembered at once; a read past them while none has expired is not counted as the first of its kind.</summary>
+        public const int MaxRemembered = 16_384;
+
+        /// <summary>
+        /// Whether this is the first time this node sees the read (one that passed <see cref="SignedFor"/>) by its nonce, and
+        /// remembers it: a copy sent again is not the first, wherever it comes from. A read is remembered until its time is
+        /// past the skew window, after which <see cref="Refusal"/> refuses it anyway. Only reads signed for this node are
+        /// remembered, so only their signers can fill the memory; when it is full, a read is not counted as a first one.
+        /// </summary>
+        public static bool FirstUse(IHeaderDictionary headers, string op, string sessionId, long now)
+        {
+            var nonce = headers[NonceHeader].ToString();
+            if (string.IsNullOrEmpty(nonce) || !long.TryParse(headers[TimestampHeader].ToString(), out var timestamp)) return false;
+            if (_used.Count >= MaxRemembered)
+                foreach (var old in _used.Where(e => e.Value < now - MaxSkewSeconds || e.Value > now + MaxSkewSeconds).Select(e => e.Key).ToList())
+                    _used.TryRemove(old, out _);
+            if (_used.Count >= MaxRemembered) return false;
+            return _used.TryAdd($"{op}|{sessionId}|{headers[CallerHeader]}|{nonce}", timestamp);
         }
 
         /// <summary>
@@ -83,10 +112,12 @@ namespace VerifiedXCore.Bitcoin.FROST
             request.Headers.TryAddWithoutValidation(TimestampHeader, timestamp.ToString());
             request.Headers.TryAddWithoutValidation(SignatureHeader, signature);
             if (string.IsNullOrEmpty(receiver)) return;
-            var forReceiver = sign(ReceiverMessage(op, sessionId, caller, timestamp, receiver));
+            var nonce = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(16));
+            var forReceiver = sign(ReceiverMessage(op, sessionId, caller, timestamp, receiver, nonce));
             if (string.IsNullOrEmpty(forReceiver)) return;
             request.Headers.TryAddWithoutValidation(ReceiverHeader, receiver);
             request.Headers.TryAddWithoutValidation(ReceiverSignatureHeader, forReceiver);
+            request.Headers.TryAddWithoutValidation(NonceHeader, nonce);
         }
     }
 }
