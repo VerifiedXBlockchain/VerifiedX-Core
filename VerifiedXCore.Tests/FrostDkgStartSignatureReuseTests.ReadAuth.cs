@@ -135,12 +135,12 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// An allowed caller's signed read with a clock more than MaxSkewSeconds off is refused but its sender is not banned:
-        /// a wrong clock is not a forged read. A read from someone not allowed, or with a signature that does not verify, is
-        /// banned whatever time it names, so a bad time cannot be used to escape the ban. Through ReadRefusedAsync, the
-        /// function every round-data route calls.
+        /// a wrong clock is not a forged read. Such a read is refused before its signature is checked, so it costs nothing,
+        /// forged or not. A read from someone not allowed is banned whatever time it names, and one in date whose signature
+        /// does not verify is banned. Through ReadRefusedAsync, the function every round-data route calls.
         /// </summary>
         [Fact]
-        public async Task ASignedReadWithASkewedClock_IsRefusedNotBanned_AndAForgedOneIsBannedWhateverItsTime()
+        public async Task ASignedReadWithASkewedClock_IsRefusedUncheckedNotBanned_AndAForgedOneInDateIsBanned()
         {
             using var gate = new SignedStartsFrom(Globals.LastBlock.Height + 1);
             var prior = Globals.BannedIPs;
@@ -165,8 +165,10 @@ namespace VerifiedXCore.Tests
 
                 Assert.True(await Refused("203.0.113.42", Unfunded, Unfunded, now - FrostReadAuth.MaxSkewSeconds - 60)); // not allowed
                 Assert.True(Globals.BannedIPs.ContainsKey("203.0.113.42"));
-                Assert.True(await Refused("203.0.113.43", Leader, Unfunded, now - FrostReadAuth.MaxSkewSeconds - 60));   // forged
-                Assert.True(Globals.BannedIPs.ContainsKey("203.0.113.43"));
+                Assert.True(await Refused("203.0.113.43", Leader, Unfunded, now - FrostReadAuth.MaxSkewSeconds - 60));   // forged, and out of date: unchecked
+                Assert.False(Globals.BannedIPs.ContainsKey("203.0.113.43"));
+                Assert.True(await Refused("203.0.113.44", Leader, Unfunded, now));                                       // forged, in date
+                Assert.True(Globals.BannedIPs.ContainsKey("203.0.113.44"));
             }
             finally { Globals.BannedIPs = prior; }
         }
