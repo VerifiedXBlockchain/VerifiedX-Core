@@ -84,12 +84,13 @@ namespace VerifiedXCore.Tests
         /// 135 Bitcoin-exit burns with 129,028-character destinations, about 17 MB of destinations together, past the
         /// database's limit for one document. They are spread over Base blocks so that each read span's answer stays
         /// within what a provider's answer may hold (<see cref="BaseRpc.MaxAnswerBytes"/>): the watch reads every one of
-        /// them, and kept they would fill the document past its limit over a few polls. The caster reads past them, saves
-        /// its cursor each poll, and keeps reading: a burn in the next blocks is read and kept. A burn kept earlier with
-        /// an over-long destination is dropped from the list.
+        /// them, and kept with their destinations they would fill the document past its limit over a few polls. They are
+        /// kept with the digest that stands for each (BaseBridgeService.BoundedDestination), and refunded: the caster reads past them, saves
+        /// its cursor each poll, and keeps reading, and each can be handed back after a restart. A burn kept earlier with an
+        /// over-long destination is dropped from the list.
         /// </summary>
         [Fact]
-        public async Task BurnsWithOverLongDestinations_AreNotKept_AndTheWatchSavesItsCursorAndReadsOn()
+        public async Task BurnsWithOverLongDestinations_AreKeptByTheirDigest_AndTheWatchSavesItsCursorAndReadsOn()
         {
             const long b = 1_000_000;
             const int count = 135;
@@ -119,7 +120,9 @@ namespace VerifiedXCore.Tests
             var taken = await PollUntil(last + 10, maxPolls: 40);
 
             Assert.Equal(count, taken);
-            Assert.Empty(Cursor.OpenBurns);
+            Assert.Equal(count, Cursor.OpenBurns.Count);
+            // Kept with the digest that stands for the destination (BaseBridgeService.BoundedDestination), not the text itself.
+            Assert.All(Cursor.OpenBurns, k => Assert.True(k.Destination == BaseBridgeService.BoundedDestination(longDestination) && k.CanBeRetaken));
             Assert.Equal(all[0].HashAt(last + 10), Cursor.LastScannedBlockHash);
 
             // The watch reads on, and a burn with a real address is read and kept for a restart.
@@ -127,22 +130,25 @@ namespace VerifiedXCore.Tests
             all.AddBurn(real, Contract, vfxExit: false, 30_000, BtcDestination, blockNumber: last + 15);
             all.At(last + 20);
             Assert.Equal(1, await PollUntil(last + 20, maxPolls: 3));
-            var kept = Assert.Single(Cursor.OpenBurns);
+            var kept = Assert.Single(Cursor.OpenBurns, k => k.BurnId == real);
             Assert.Equal((real, last + 15, BtcDestination), (kept.BurnId, kept.BaseBlock, kept.Destination));
             Assert.True(kept.CanBeRetaken);
         }
 
         [Fact]
-        public void AFieldAsLongAsAnAlertTakes_IsKept_AndOneLonger_IsNot()
+        public void AFieldAsLongAsAnAlertTakes_IsKept_ALongerDestinationIsKeptWithoutIt_AndALongerBurnerIsNot()
         {
             var state = new BridgeExitSyncState();
             var longest = Burn();
-            var tooLong = Burn();
+            var longDestination = Burn();
+            var longBurner = Burn();
             BaseBridgeExitWatchService.NoteOpenBurn(state, longest, 5_000, BurnExitType.VfxPoolUnlock, 1M, "0x00000000000000000000000000000000000000b1", new string('x', MaxAlertFieldLength));
-            BaseBridgeExitWatchService.NoteOpenBurn(state, tooLong, 5_000, BurnExitType.VfxPoolUnlock, 1M, "0x00000000000000000000000000000000000000b1", new string('x', MaxAlertFieldLength + 1));
-            BaseBridgeExitWatchService.NoteOpenBurn(state, tooLong, 5_000, BurnExitType.VfxPoolUnlock, 1M, new string('b', MaxAlertFieldLength + 1), "xVfxDestination");
+            BaseBridgeExitWatchService.NoteOpenBurn(state, longDestination, 5_000, BurnExitType.VfxPoolUnlock, 1M, "0x00000000000000000000000000000000000000b1", new string('x', MaxAlertFieldLength + 1));
+            BaseBridgeExitWatchService.NoteOpenBurn(state, longBurner, 5_000, BurnExitType.VfxPoolUnlock, 1M, new string('b', MaxAlertFieldLength + 1), "xVfxDestination");
 
-            Assert.Equal(new[] { longest }, state.OpenBurns.Select(b => b.BurnId));
+            Assert.Equal(new[] { longest, longDestination }, state.OpenBurns.Select(b => b.BurnId));
+            var withoutIt = state.OpenBurns[1];
+            Assert.True(withoutIt.Destination == "" && withoutIt.CanBeRetaken);              // the round reads it from Base
             Assert.Null(state.LeftOutFromBlock); // not left out of a full list: not kept at all
         }
 

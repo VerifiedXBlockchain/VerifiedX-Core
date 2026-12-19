@@ -123,10 +123,11 @@ namespace VerifiedXCore.Bitcoin.Models
         public string Destination { get; set; } = "";
 
         /// <summary>
-        /// Whether the burn's fields were kept, so it can be handed back without reading Base. A Bitcoin exit may have burned
-        /// to a destination that is empty once trimmed (Globals.BridgeUnpayableBurnRefundHeight refunds it).
+        /// Whether the burn's fields were kept, so it can be handed back without reading Base. Its destination may be empty:
+        /// a Bitcoin exit may have burned to one that is empty once trimmed (Globals.BridgeUnpayableBurnRefundHeight refunds
+        /// it), and a destination longer than a burn alert carries is kept as none (BaseBridgeExitWatchService.NoteOpenBurn).
+        /// The round reads the burn's own destination from Base.
         /// </summary>
-        public bool CanBeRetaken => ExitType != null && Amount > 0 && Burner.Length > 0
-            && (Destination.Length > 0 || ExitType == VerifiedXCore.Bitcoin.Services.BurnExitConsensusService.BurnExitType.BtcExit);
+        public bool CanBeRetaken => ExitType != null && Amount > 0 && !string.IsNullOrEmpty(Burner);
     }
 }

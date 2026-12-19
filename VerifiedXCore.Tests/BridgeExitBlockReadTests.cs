@@ -543,8 +543,10 @@ namespace VerifiedXCore.Tests
             }
             Assert.True(Taken(real));
             Assert.Empty(Cursor.UnreadBlocks);
-            var kept = Assert.Single(Cursor.OpenBurns, o => o.BurnId != later);
+            var kept = Assert.Single(Cursor.OpenBurns, o => o.BurnId == real);
             Assert.Equal((real, b, BtcDestination), (kept.BurnId, kept.BaseBlock, kept.Destination));
+            // The burns with over-long destinations are kept by the digest that stands for each, to be handed back and refunded.
+            Assert.All(Cursor.OpenBurns.Where(o => o.BurnId != real && o.BurnId != later), o => Assert.StartsWith("sha256:", o.Destination));
             Assert.True(kept.CanBeRetaken);
             Assert.Equal(b + 10, Cursor.LastScannedBlock);
         }

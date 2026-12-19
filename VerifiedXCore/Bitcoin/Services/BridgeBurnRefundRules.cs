@@ -140,7 +140,13 @@ namespace VerifiedXCore.Bitcoin.Services
             if (refund.AmountSats < SmallestPositionSats)
                 return $"A burn of {refund.AmountSats} sats is below the smallest position ({SmallestPositionSats}); it is refunded for that reason, not this one.";
             var credited = height >= Globals.PoolUnlockCreditsAddressHeight ? BridgeTxRules.ResolveVfxDestination(refund.Destination) : refund.Destination;
-            if (string.IsNullOrEmpty(credited)) return "A refund of an exit to VFX no unlock plan can pay names the VFX destination of its burn.";
+            // From BridgeBurnOutcomeHeight a destination that names no VFX address (none, or a name no address holds) is one
+            // no unlock can credit, once its attestation is old enough for the name to be registered: such a burn was
+            // neither paid nor refunded.
+            if (string.IsNullOrEmpty(credited))
+                return height >= Globals.BridgeBurnOutcomeHeight
+                    ? AttestationWaitRefusal(refund.BurnId, vfxExit: true, height)
+                    : "A refund of an exit to VFX no unlock plan can pay names the VFX destination of its burn.";
             bool blocked;
             try { blocked = BridgePoolUnlockService.UnlockBlockedByMinimums(refund.AmountSats / 100_000_000M, height, credited); }
             catch (Exception ex) { return $"Whether a pool unlock can pay the burn could not be judged: {ex.Message}"; }
@@ -162,11 +168,7 @@ namespace VerifiedXCore.Bitcoin.Services
         /// </summary>
         public static string? NoPlanCanPay(string burnId, bool vfxExit, long amountSats, string? destination, long height)
         {
-            if (!BurnAttestations.Active(height)) return "A burn no plan can pay is refunded only while the seats attest burns.";
-            var row = BurnAttestations.Row(burnId, vfxExit ? BurnAttestations.PoolExit : BurnAttestations.BtcExit);
-            if (row == null) return $"Burn {burnId} has no attested exit.";
-            if (row.RecordedAtHeight > height - Globals.NoPlanRefundWaitBlocks)
-                return $"The burn's attestation (block {row.RecordedAtHeight}) is less than {Globals.NoPlanRefundWaitBlocks} blocks old; it waits for a plan first.";
+            if (AttestationWaitRefusal(burnId, vfxExit, height) is { } waits) return waits;
             if (string.IsNullOrEmpty(destination)) return "A burn no plan can pay is refunded on its attested destination.";
             bool noPlan;
             try
@@ -177,6 +179,20 @@ namespace VerifiedXCore.Bitcoin.Services
             }
             catch (Exception ex) { return $"Whether a plan can pay the burn could not be judged: {ex.Message}"; }
             return noPlan ? null : $"A plan on the committed locks can pay {amountSats} sats to {destination}; it is not refunded.";
+        }
+
+        /// <summary>
+        /// Why a burn is not yet refunded for want of a way to pay it, or null: the seats attest burns, its exit (to VFX when
+        /// <paramref name="vfxExit"/>) is attested, and the attestation is at least <see cref="Globals.NoPlanRefundWaitBlocks"/> old.
+        /// </summary>
+        public static string? AttestationWaitRefusal(string burnId, bool vfxExit, long height)
+        {
+            if (!BurnAttestations.Active(height)) return "A burn no plan can pay is refunded only while the seats attest burns.";
+            var row = BurnAttestations.Row(burnId, vfxExit ? BurnAttestations.PoolExit : BurnAttestations.BtcExit);
+            if (row == null) return $"Burn {burnId} has no attested exit.";
+            if (row.RecordedAtHeight > height - Globals.NoPlanRefundWaitBlocks)
+                return $"The burn's attestation (block {row.RecordedAtHeight}) is less than {Globals.NoPlanRefundWaitBlocks} blocks old; it waits for a plan first.";
+            return null;
         }
 
         /// <summary>The exit recorded for the burn when it carried the holder's least payout and was failed by rule (expired), else null.</summary>
