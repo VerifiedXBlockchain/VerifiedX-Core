@@ -141,6 +141,9 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// <summary>A watched vault's signing Round 2, as its leader signs it: the session and the nonce set it sends.</summary>
         public static string SigningRound2Message(string sessionId, string body) => $"SIGN-ROUND2|{sessionId}|{Sha256Hex(body ?? "")}";
 
+        /// <summary>A watched vault's signing Round 2 sent as a manifest (FrostRound2Delivery), as its leader signs it.</summary>
+        public static string SigningRound2ManifestMessage(string sessionId, string body) => $"{VerifiedXCore.Bitcoin.FROST.FrostRound2Delivery.SigningManifestTag}|{sessionId}|{Sha256Hex(body ?? "")}";
+
         /// <summary>A watched vault's signing abort, as its leader signs it.</summary>
         public static string SigningAbortMessage(string sessionId) => $"SIGN-ABORT|{sessionId}";
 
@@ -351,6 +354,23 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// <summary>Prevout (value + scriptPubKey) of every input, in input order. REQUIRED.</summary>
         [JsonBound(ListSize.TransactionInputs)]
         public List<VerifiedXCore.Bitcoin.Models.PinnedWithdrawalCoin>? Prevouts { get; set; }
+
+        /// <summary>
+        /// Inputs of this transaction the leader already holds signed (FrostKeptSignatures). Not covered by the start's
+        /// signature and not needed to be: a holder keeps one only after checking it signs that input of the transaction
+        /// it has just authorized. Older holders ignore it.
+        /// </summary>
+        [JsonBound(ListSize.TransactionInputs)]
+        public List<KeptInputSignature>? KeptSignatures { get; set; }
+    }
+
+    /// <summary>A finished signature of one input of a transaction being signed.</summary>
+    public class KeptInputSignature
+    {
+        public int InputIndex { get; set; }
+        /// <summary>The 64-byte Schnorr signature, hex.</summary>
+        [JsonBound(Bytes = FrostRequestBodyLimits.NameBytes)]
+        public string Signature { get; set; } = "";
     }
 
     /// <summary>
@@ -390,6 +410,8 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         public string UnsignedTxHex { get; set; } = "";
         /// <summary>Prevouts in input order — validators rebuild sighashes from them.</summary>
         public List<VerifiedXCore.Bitcoin.Models.PinnedWithdrawalCoin> Prevouts { get; set; } = new();
+        /// <summary>The key's group public key, as this node keeps its signatures under it (FrostSignatureStore).</summary>
+        public string? GroupKey { get; set; }
     }
 
     /// <summary>

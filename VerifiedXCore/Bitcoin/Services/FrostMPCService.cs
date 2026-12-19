@@ -1468,6 +1468,20 @@ namespace VerifiedXCore.Bitcoin.Services
                 abortLeader = leaderAddress;
                 startBroadcast = startCount > 0;
 
+                // A holder handed back this very input signed (an earlier leader's run): it is used, and the session ends.
+                if (txContext != null && FrostSignatureStore.TryGet(txContext.GroupKey, messageHash, out var handed)
+                    && FrostKeptSignatures.Rebuild(txContext.UnsignedTxHex, txContext.Prevouts) is { } built
+                    && FrostKeptSignatures.Signs(built.Tx, built.Spent, inputIndex, handed))
+                {
+                    AbortCeremony();
+                    LogUtility.Log($"[FROST MPC] sid={sessionId} input={inputIndex} wrh={Shorten(withdrawalRequestHash)} phase=start — signed before, handed back by a holder", "FrostMPCService.CoordinateSigningCeremony");
+                    return FrostCeremonyOutcome.Ok(new FrostSigningResult
+                    {
+                        SessionId = sessionId, MessageHash = messageHash, SchnorrSignature = handed, SignatureValid = true,
+                        CompletionTimestamp = TimeUtil.GetTime(), SignerAddresses = new List<string>(), Threshold = threshold,
+                    }, sessionId, inputIndex);
+                }
+
                 // The holders that had not answered when enough others had: the ceremony goes on without them. They may
                 // still open the session when the request reaches them, so they are told it is over for them.
                 var unanswered = validators.Where(v => !started.Contains(v.ValidatorAddress) && startFailures.All(f => f.ValidatorAddress != v.ValidatorAddress)).ToList();
@@ -1496,7 +1510,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 }
 
                 // Phase 2: Signing Round 1 - Nonce commitments
-                var (round1Nonces, withoutNonce, unreadable) = await CollectSigningRound1Nonces(sessionId, asked, Math.Min(enough, asked.Count), cancel, ReadSigner(leaderAddress, preSignedAuth));
+                var pullsRound2 = new System.Collections.Concurrent.ConcurrentDictionary<string, bool>(StringComparer.Ordinal);
+                var (round1Nonces, withoutNonce, unreadable) = await CollectSigningRound1Nonces(sessionId, asked, Math.Min(enough, asked.Count), cancel, ReadSigner(leaderAddress, preSignedAuth), pullsRound2);
                 slow.AddRange(withoutNonce);
                 // A holder that answered with something that is not a commitment is named, and left out of what is signed
                 // next as a slow one is: unnamed, it was asked again every attempt and every attempt failed with nobody named.
@@ -1532,7 +1547,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 // is over, or the session it opened would keep one of this leader's places there until it lapsed.
                 var leftOut = asked.Where(v => !round1Nonces.ContainsKey(v.ValidatorAddress)).ToList();
                 if (leftOut.Count > 0 && !string.IsNullOrEmpty(startSignature)) _ = BroadcastSigningAbort(sessionId, leaderAddress, startTimestamp, startSignature, leftOut);
-                var round2Shares = await CollectSigningRound2Shares(sessionId, committed, round1Nonces, leaderAddress, startTimestamp, startSignature, cancel);
+                var round2Shares = await CollectSigningRound2Shares(sessionId, committed, round1Nonces, leaderAddress, startTimestamp, startSignature, cancel, pullsRound2.Keys.ToHashSet(StringComparer.Ordinal));
                 // Only the holders in the commitment set sign this session: a share from one whose commitment was not
                 // taken has nothing to aggregate against, and is not counted.
                 round2Shares = round2Shares?.Where(kv => round1Nonces.ContainsKey(kv.Key)).ToDictionary(kv => kv.Key, kv => kv.Value);
@@ -1742,8 +1757,11 @@ namespace VerifiedXCore.Bitcoin.Services
                     TxInputOutpoints = txContext?.TxInputOutpoints,
                     BtcTxId = txContext?.BtcTxId,
                     UnsignedTxHex = txContext?.UnsignedTxHex,
-                    Prevouts = txContext?.Prevouts
+                    Prevouts = txContext?.Prevouts,
+                    // The inputs this node holds signed, for the holders to keep for any later leader (FrostKeptSignatures).
+                    KeptSignatures = txContext == null ? null : FrostKeptSignatures.Held(txContext.GroupKey, txContext.UnsignedTxHex, txContext.Prevouts),
                 };
+                var handedBack = new System.Collections.Concurrent.ConcurrentBag<KeptInputSignature>();
                 // The whole start, signed on the leader's node (required for a vault the chain watches; round 17).
                 if (preSignedAuth == null || string.IsNullOrEmpty(preSignedAuth.StartSignature))
                     startRequest.ContentSignature = VerifiedXCore.Services.SignatureService.AddressSignature(leaderAddress, FrostDkgLeaderAuth.SigningStartMessage(startRequest));
@@ -1776,6 +1794,17 @@ namespace VerifiedXCore.Bitcoin.Services
                                 Message = errorBody.Length > 300 ? errorBody.Substring(0, 300) : errorBody
                             });
                         }
+                        // The inputs this holder holds signed (from an earlier leader): kept below once checked.
+                        try
+                        {
+                            var answer = VerifiedXCore.Utilities.BoundedJson.Parse(await response.Content.ReadAsStringAsync(ct), VerifiedXCore.Utilities.BoundedJson.ValidatorApi);
+                            if (answer["KeptSignatures"] is JArray pairs)
+                                foreach (var pair in pairs.OfType<JObject>().Take(txContext?.InputCount ?? 0))
+                                    if (pair["InputIndex"]?.Type == JTokenType.Integer && pair["Signature"]?.Type == JTokenType.String)
+                                        handedBack.Add(new KeptInputSignature { InputIndex = pair["InputIndex"]!.Value<int>(), Signature = pair["Signature"]!.Value<string>()! });
+                        }
+                        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+                        catch { } // an answer not read hands back nothing
                         return (Success: true, Failure: (FrostValidatorFailure?)null);
                     }
                     catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; } // cut off: no answer
@@ -1792,6 +1821,8 @@ namespace VerifiedXCore.Bitcoin.Services
                     }
                 }, r => r.Success, enough, SigningPeerDeadline, SigningGrace, cancel);
 
+                if (txContext != null && !handedBack.IsEmpty)
+                    FrostKeptSignatures.TakeValid(txContext.GroupKey, txContext.UnsignedTxHex, txContext.Prevouts, handedBack);
                 var results = answers.Values.ToList();
                 var successCount = results.Count(r => r.Success);
                 var failures = results.Where(r => r.Failure != null).Select(r => r.Failure!).ToList();
@@ -1874,7 +1905,8 @@ namespace VerifiedXCore.Bitcoin.Services
             List<VBTCValidator> validators,
             int enough,
             CancellationToken cancel,
-            (string Caller, Func<string, string?> Sign)? reader = null)
+            (string Caller, Func<string, string?> Sign)? reader = null,
+            System.Collections.Concurrent.ConcurrentDictionary<string, bool>? pullsRound2 = null)
         {
             try
             {
@@ -1911,7 +1943,13 @@ namespace VerifiedXCore.Bitcoin.Services
                                 {
                                     var data = own.Type == JTokenType.String ? own.Value<string>() : null;
                                     if (IsSigningCommitment(data))
+                                    {
+                                        // It takes its Round 2 set as a manifest, and serves its own nonce to the others.
+                                        if (pullsRound2 != null && json[VerifiedXCore.Bitcoin.FROST.FrostRound2Delivery.CapabilityField]?.Type == JTokenType.Boolean
+                                            && json[VerifiedXCore.Bitcoin.FROST.FrostRound2Delivery.CapabilityField]!.Value<bool>())
+                                            pullsRound2[validator.ValidatorAddress] = true;
                                         return (data, false);
+                                    }
                                     // It answered for itself with anything else (another type, JSON null included): that
                                     // holder is named, not taken for slow.
                                     return (null, true);
@@ -1954,7 +1992,8 @@ namespace VerifiedXCore.Bitcoin.Services
             string leaderAddress,
             long startTimestamp,
             string startSignature,
-            CancellationToken cancel = default)
+            CancellationToken cancel = default,
+            IReadOnlySet<string>? pullsRound2 = null)
         {
             try
             {
@@ -1966,6 +2005,13 @@ namespace VerifiedXCore.Bitcoin.Services
                 // directly from POST responses (the endpoint returns the share inline)
                 var noncePayload = JsonConvert.SerializeObject(nonces);
                 var round2BodySignature = LocalLeaderSignature(leaderAddress, FrostDkgLeaderAuth.SigningRound2Message(sessionId, noncePayload));
+                // A set large enough that posting it to every signer costs more than a pull's round trip goes as a manifest
+                // to the signers that take one (FrostRound2Delivery): only the nonces of signers that serve none are carried.
+                var byManifest = pullsRound2 != null && pullsRound2.Count > 0
+                    && (long)noncePayload.Length * validators.Count > VerifiedXCore.Bitcoin.FROST.FrostRound2Delivery.SigningManifestThresholdBytes;
+                var carriedByLeader = nonces.Keys.Where(a => pullsRound2 == null || !pullsRound2.Contains(a)).ToList();
+                var manifestPayload = byManifest ? VerifiedXCore.Bitcoin.FROST.FrostRound2Delivery.Build(nonces, carriedByLeader) : null;
+                var manifestSignature = manifestPayload == null ? null : LocalLeaderSignature(leaderAddress, FrostDkgLeaderAuth.SigningRound2ManifestMessage(sessionId, manifestPayload));
                 var postSuccessCount = 0;
                 // One window for the whole round, shortened once half of the signers have given their shares.
                 var began = System.Diagnostics.Stopwatch.StartNew();
@@ -1985,14 +2031,28 @@ namespace VerifiedXCore.Bitcoin.Services
                     try
                     {
                         var url = $"http://{validator.IPAddress}:{Globals.FrostValidatorPort}/frost/sign/round2/{sessionId}";
-                        var content = new StringContent(noncePayload, Encoding.UTF8, "application/json");
-                        using var round2Req = new HttpRequestMessage(HttpMethod.Post, url) { Content = content };
-                        AddLeaderAuthHeaders(round2Req, leaderAddress, startTimestamp, startSignature);
-                        // A watched vault's session takes Round 2 on the leader's signature over the nonce set (round 18).
-                        if (round2BodySignature != null) round2Req.Headers.TryAddWithoutValidation(FrostDkgLeaderAuth.SigningContentHeader, round2BodySignature);
+                        HttpRequestMessage Make(string body, string? bodySignature, bool manifest)
+                        {
+                            var made = new HttpRequestMessage(HttpMethod.Post, url) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
+                            AddLeaderAuthHeaders(made, leaderAddress, startTimestamp, startSignature);
+                            // A watched vault's session takes Round 2 on the leader's signature over the nonce set (round 18).
+                            if (bodySignature != null) made.Headers.TryAddWithoutValidation(FrostDkgLeaderAuth.SigningContentHeader, bodySignature);
+                            if (manifest) made.Headers.TryAddWithoutValidation(VerifiedXCore.Bitcoin.FROST.FrostRound2Delivery.FormHeader, VerifiedXCore.Bitcoin.FROST.FrostRound2Delivery.ManifestForm);
+                            return made;
+                        }
+                        var asManifest = manifestPayload != null && pullsRound2!.Contains(validator.ValidatorAddress);
+                        using var round2Req = asManifest ? Make(manifestPayload!, manifestSignature, true) : Make(noncePayload, round2BodySignature, false);
                         using var postDeadline = CancellationTokenSource.CreateLinkedTokenSource(round2.Token);
                         postDeadline.CancelAfter(SigningPeerDeadline);
                         var response = await _httpClient.SendAsync(round2Req, postDeadline.Token);
+                        // Once, the manifest again carrying what this signer could not get from the others.
+                        if (asManifest && response.StatusCode == System.Net.HttpStatusCode.Conflict
+                            && NeededOf(await response.Content.ReadAsStringAsync(postDeadline.Token), nonces) is { Count: > 0 } needed)
+                        {
+                            var again = VerifiedXCore.Bitcoin.FROST.FrostRound2Delivery.Build(nonces, carriedByLeader.Concat(needed));
+                            using var againReq = Make(again, LocalLeaderSignature(leaderAddress, FrostDkgLeaderAuth.SigningRound2ManifestMessage(sessionId, again)), true);
+                            response = await _httpClient.SendAsync(againReq, postDeadline.Token);
+                        }
                         
                         if (response.IsSuccessStatusCode)
                         {

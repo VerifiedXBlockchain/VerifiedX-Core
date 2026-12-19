@@ -630,6 +630,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     AllInputSighashes = allSighashes,
                     TxInputOutpoints = unsignedTx.Inputs.Select(inp => $"{inp.PrevOut.Hash}:{inp.PrevOut.N}".ToLowerInvariant()).ToList(),
                     BtcTxId = unsignedTx.GetHash().ToString(),
+                    GroupKey = frostGroupPublicKey,
                     // Validators rebuild every sighash from the unsigned tx + prevouts and refuse
                     // to sign anything they cannot reproduce and authorize (FrostSigningAuthorization).
                     UnsignedTxHex = unsignedTx.ToHex(),
@@ -669,9 +670,10 @@ namespace VerifiedXCore.Bitcoin.Services
                     if (FrostMPCService.RunDeadline.Value.IsCancellationRequested)
                         return (false, string.Empty, string.Empty, $"FROST signing failed for input {i}: the signing run's deadline passed", null);
 
-                    // An input this key already signed with this sighash (an earlier attempt that failed at a later input)
-                    // is not signed again: the signature is the same whoever made it.
-                    if (FrostSignatureStore.TryGet(frostGroupPublicKey, sighashHex, out var kept))
+                    // An input this key already signed with this sighash (an earlier attempt that failed at a later input, a
+                    // run before a restart, or another leader's run handed on by the holders) is not signed again: the
+                    // signature is the same whoever made it. It is used only when it signs this input over its own coin.
+                    if (FrostSignatureStore.TryGet(frostGroupPublicKey, sighashHex, out var kept) && FrostKeptSignatures.Signs(unsignedTx, spentOutputs, i, kept))
                     {
                         unsignedTx.Inputs[i].WitScript = new WitScript(Op.GetPushOp(VerifiedXCore.Utilities.BoundedDecode.Hex(kept, 64)));
                         continue;

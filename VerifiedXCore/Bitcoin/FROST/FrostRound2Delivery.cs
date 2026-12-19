@@ -42,6 +42,16 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// keep a participant past the leader's request and get it counted as failing.
         /// </summary>
         internal static TimeSpan PullBudget = TimeSpan.FromSeconds(30);
+        /// <summary>A signing Round 2 runs inside a 20-second window: its pulls get this much in all, and each origin a part of it.</summary>
+        internal static TimeSpan SigningPullBudget = TimeSpan.FromSeconds(5);
+        internal static TimeSpan SigningPerOriginWait = TimeSpan.FromSeconds(3);
+        /// <summary>
+        /// A signing Round 2 set is small (one nonce commitment per signer), so it is posted whole until the set times its
+        /// recipients passes this; past it, the round trip a pull adds is worth less than the upload it saves.
+        /// </summary>
+        internal static long SigningManifestThresholdBytes = 8L * 1024 * 1024;
+        /// <summary>The tag of the leader's signed text for a signing Round 2 manifest (FrostDkgLeaderAuth.SigningRound2ManifestMessage).</summary>
+        public const string SigningManifestTag = "SIGN-ROUND2M";
         /// <summary>Most origins read at once.</summary>
         public const int ParallelPulls = 32;
         /// <summary>The longest origin answer read: one commitment with room for its envelope.</summary>
@@ -86,10 +96,12 @@ namespace VerifiedXCore.Bitcoin.FROST
             string.Equals(headers[FormHeader].ToString(), ManifestForm, StringComparison.Ordinal);
 
         /// <summary>
-        /// The manifest in <paramref name="body"/>, or why it is refused: it must give a hash for every one of
-        /// <paramref name="members"/> and for nobody else, and every commitment it carries must match its hash.
+        /// The manifest in <paramref name="body"/>, or why it is refused: it must give a hash only for
+        /// <paramref name="members"/>, for every one of them when <paramref name="everyMember"/> (a key ceremony's set holds
+        /// every participant; a signing set holds the signers picked for Round 2), and every commitment it carries must
+        /// match its hash.
         /// </summary>
-        public static (Manifest? Manifest, string? Refusal) Parse(string body, IReadOnlyCollection<string> members)
+        public static (Manifest? Manifest, string? Refusal) Parse(string body, IReadOnlyCollection<string> members, bool everyMember = true)
         {
             JObject root;
             try
@@ -108,7 +120,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                     return (null, "A manifest hash is not 64 lower-case hex characters.");
                 manifest.Hashes[entry.Name] = hash;
             }
-            if (manifest.Hashes.Count != memberSet.Count) return (null, "The manifest does not give a hash for every participant.");
+            if (everyMember && manifest.Hashes.Count != memberSet.Count) return (null, "The manifest does not give a hash for every participant.");
+            if (manifest.Hashes.Count == 0) return (null, "The manifest gives no hashes.");
             if (root["Commitments"] is JObject carried)
                 foreach (var entry in carried.Properties())
                 {
@@ -127,7 +140,8 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// whose commitment could not be got that way are returned as needed, and the set is then incomplete.
         /// </summary>
         public static async Task<(Dictionary<string, string> Set, List<string> Need)> AssembleAsync(
-            Manifest manifest, Func<string, string?> local, Func<string, CancellationToken, Task<string?>> pull, CancellationToken cancel = default)
+            Manifest manifest, Func<string, string?> local, Func<string, CancellationToken, Task<string?>> pull, CancellationToken cancel = default,
+            TimeSpan? budgetFor = null, TimeSpan? perOrigin = null)
         {
             var set = new System.Collections.Concurrent.ConcurrentDictionary<string, string>(StringComparer.Ordinal);
             var toPull = new List<string>();
@@ -139,7 +153,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             }
             using var slots = new SemaphoreSlim(ParallelPulls, ParallelPulls);
             using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancel);
-            budget.CancelAfter(PullBudget);
+            budget.CancelAfter(budgetFor ?? PullBudget);
             await Task.WhenAll(toPull.Select(async member =>
             {
                 try { await slots.WaitAsync(budget.Token); }
@@ -147,7 +161,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                 try
                 {
                     using var wait = CancellationTokenSource.CreateLinkedTokenSource(budget.Token);
-                    wait.CancelAfter(PerOriginWait);
+                    wait.CancelAfter(perOrigin ?? PerOriginWait);
                     var pulled = await pull(member, wait.Token);
                     if (pulled != null && Hash(pulled) == manifest.Hashes[member]) set[member] = pulled;
                 }
@@ -181,13 +195,22 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// The commitment <paramref name="origin"/> made for key ceremony <paramref name="sessionId"/>, read from it alone
         /// (<see cref="OwnOnlyQuery"/>) and signed as this node's validator, or null.
         /// </summary>
-        public static async Task<string?> PullDkgCommitmentAsync(string origin, string sessionId, CancellationToken cancel)
+        public static Task<string?> PullDkgCommitmentAsync(string origin, string sessionId, CancellationToken cancel) =>
+            PullOwnAsync(origin, sessionId, "/frost/dkg/round1/", FrostReadAuth.DkgRound1, "Commitments", Globals.ValidatorAddress, cancel);
+
+        /// <summary>
+        /// The nonce commitment <paramref name="origin"/> made for signing session <paramref name="sessionId"/>, read from it
+        /// alone and signed as <paramref name="me"/> (the holder the session was started as), or null.
+        /// </summary>
+        public static Task<string?> PullSigningNonceAsync(string origin, string sessionId, string? me, CancellationToken cancel) =>
+            PullOwnAsync(origin, sessionId, "/frost/sign/round1/", FrostReadAuth.SignRound1, "Nonces", me, cancel);
+
+        private static async Task<string?> PullOwnAsync(string origin, string sessionId, string route, string op, string field, string? me, CancellationToken cancel)
         {
             var ip = OriginIp(origin);
-            var me = Globals.ValidatorAddress;
             if (string.IsNullOrEmpty(ip) || string.IsNullOrEmpty(me)) return null;
-            using var request = new HttpRequestMessage(HttpMethod.Get, $"http://{ip}:{Globals.FrostValidatorPort}/frost/dkg/round1/{sessionId}?{OwnOnlyQuery}=1");
-            FrostReadAuth.Sign(request, FrostReadAuth.DkgRound1, sessionId, me, ValidatorReadSignature);
+            using var request = new HttpRequestMessage(HttpMethod.Get, $"http://{ip}:{Globals.FrostValidatorPort}{route}{sessionId}?{OwnOnlyQuery}=1");
+            FrostReadAuth.Sign(request, op, sessionId, me, message => ReadSignature(me, message));
             using var client = PullHandlerForTests is { } handler ? new HttpClient(handler, disposeHandler: false) : null;
             using var response = await (client ?? _client).SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancel);
             if (!response.IsSuccessStatusCode) return null;
@@ -196,16 +219,21 @@ namespace VerifiedXCore.Bitcoin.FROST
             var answer = VerifiedXCore.Utilities.BoundedJson.Parse(text, VerifiedXCore.Utilities.BoundedJson.ValidatorApi);
             return answer["Success"]?.Type == JTokenType.Boolean && answer["Success"]!.Value<bool>()
                 && answer["SessionId"]?.Value<string>() == sessionId
-                && answer["Commitments"] is JObject commitments && commitments[origin]?.Type == JTokenType.String
+                && answer[field] is JObject commitments && commitments[origin]?.Type == JTokenType.String
                 ? commitments[origin]!.Value<string>() : null;
         }
 
-        /// <summary>This validator's signature on a read, or null (the read then goes unsigned, and its origin judges it so).</summary>
-        private static string? ValidatorReadSignature(string message)
+        /// <summary>
+        /// This node's signature on a read as <paramref name="caller"/> (its validator key, or the wallet key of the address a
+        /// session was started under), or null: the read then goes unsigned, and its origin judges it so.
+        /// </summary>
+        private static string? ReadSignature(string caller, string message)
         {
             try
             {
-                var signature = VerifiedXCore.Services.SignatureService.ValidatorSignature(message);
+                var signature = caller == Globals.ValidatorAddress
+                    ? VerifiedXCore.Services.SignatureService.ValidatorSignature(message)
+                    : VerifiedXCore.Services.SignatureService.AddressSignature(caller, message);
                 return string.IsNullOrEmpty(signature) || signature == "F" || signature == "ERROR" ? null : signature;
             }
             catch { return null; }
