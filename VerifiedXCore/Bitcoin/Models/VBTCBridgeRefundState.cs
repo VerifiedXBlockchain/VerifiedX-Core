@@ -59,6 +59,11 @@ namespace VerifiedXCore.Bitcoin.Models
         /// refund carries the destination, which its votes sign and validators plan for.
         /// </summary>
         public const string NoUnlockPlanReason = "NO_UNLOCK_PLAN";
+        /// <summary>
+        /// From Globals.BridgeBurnOutcomeHeight: an exit to Bitcoin no plan on the committed locks can pay, once the seats'
+        /// attestation of its burn is Globals.NoPlanRefundWaitBlocks old (BridgeBurnRefundRules.NoPlanCanPay).
+        /// </summary>
+        public const string NoExitPlanReason = "NO_EXIT_PLAN";
 
         /// <summary>
         /// A part of an exit that its vault could not pay after its transaction was voided while another part was paid

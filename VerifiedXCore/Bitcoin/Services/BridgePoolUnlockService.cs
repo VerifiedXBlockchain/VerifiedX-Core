@@ -441,6 +441,18 @@ namespace VerifiedXCore.Bitcoin.Services
         /// search is the rule: a plan it does not find counts as none. The locks are read in the one order a caster plans
         /// on (<see cref="Pool"/>).
         /// </summary>
+        /// <summary>
+        /// Whether no exit plan on the committed locks pays <paramref name="amountBtc"/> to <paramref name="btcDestination"/>
+        /// at <paramref name="height"/>: the plan as an exit is made, never the mempool's holds. Consensus from
+        /// Globals.BridgeBurnOutcomeHeight (BridgeBurnRefundRules.NoPlanCanPay): any change to the exit planner is gated.
+        /// </summary>
+        public static bool NoExitPlanOnChain(decimal amountBtc, long height, string? btcDestination) =>
+            ExitPlanOn(Pool(), amountBtc, null, height, btcDestination) == null;
+
+        /// <summary>Whether no unlock plan (with the vaults' minimums) on the committed locks pays it there; consensus as above.</summary>
+        public static bool NoUnlockPlanOnChain(decimal amountBtc, long height, string destination) =>
+            UnlockPlanOn(Pool(), amountBtc, height, destination) == null;
+
         public static bool UnlockBlockedByMinimums(decimal amountBtc, long height, string destination)
         {
             var pool = Pool();

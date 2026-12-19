@@ -680,6 +680,10 @@ namespace VerifiedXCore.Bitcoin.Services
             // not made again: it could not be paid at that minimum.
             if (nextHeight >= Globals.ExitMinPayoutHeight && BridgeBurnRefundRules.FailedMinPayoutExit(r.BaseBurnTxHash) != null)
                 return VBTCBridgeRefundState.MinPayoutExitFailedReason;
+            // From Globals.BridgeBurnOutcomeHeight one no plan can pay, judged as validators judge its refund (the same rule).
+            if (nextHeight >= Globals.BridgeBurnOutcomeHeight
+                && BridgeBurnRefundRules.NoPlanCanPay(r.BaseBurnTxHash, vfxExit: false, (long)(r.Amount * 100_000_000M), r.BtcDestination, nextHeight) == null)
+                return VBTCBridgeRefundState.NoExitPlanReason;
             return null;
         }
 
@@ -706,7 +710,10 @@ namespace VerifiedXCore.Bitcoin.Services
                 var credited = nextHeight >= Globals.PoolUnlockCreditsAddressHeight ? BridgeTxRules.ResolveVfxDestination(destination) : destination;
                 cannotPay = !string.IsNullOrEmpty(credited) && (small
                     ? BridgePoolUnlockService.ComputeUnlockAllocationPlan(amount, nextHeight, credited, r.BaseBurnTxHash) is not { Count: > 0 }
-                    : BridgePoolUnlockService.UnlockBlockedByMinimums((long)(amount * 100_000_000M) / 100_000_000M, nextHeight, credited));
+                    : BridgePoolUnlockService.UnlockBlockedByMinimums((long)(amount * 100_000_000M) / 100_000_000M, nextHeight, credited)
+                      // From Globals.BridgeBurnOutcomeHeight also one no plan pays for any reason, once old enough (the validators' rule).
+                      || nextHeight >= Globals.BridgeBurnOutcomeHeight
+                         && BridgeBurnRefundRules.NoPlanCanPay(r.BaseBurnTxHash, vfxExit: true, (long)(amount * 100_000_000M), credited, nextHeight) == null);
             }
             catch (Exception ex)
             {

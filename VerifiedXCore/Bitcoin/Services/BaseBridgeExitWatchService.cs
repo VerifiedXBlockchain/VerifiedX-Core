@@ -473,12 +473,21 @@ namespace VerifiedXCore.Bitcoin.Services
         /// </summary>
         internal static void PruneOpenBurns(BridgeExitSyncState state, long latest)
         {
-            state.OpenBurns.RemoveAll(b => latest - b.BaseBlock > MaxOpenBurnAgeBlocks || !FitsAnAlert(b.BurnId, b.Burner, b.Destination) || Redeemed(b.BurnId));
+            // From Globals.BridgeBurnOutcomeHeight a burn the seats attested an exit for is kept past its age until it is redeemed:
+            // one no plan can pay is refunded only once that attestation is NoPlanRefundWaitBlocks old, and dropped sooner it was
+            // never handed back to reach it. The list stays bounded by MaxOpenBurns.
+            var keepAttested = (Globals.LastBlock?.Height ?? 0) + 1 >= Globals.BridgeBurnOutcomeHeight;
+            state.OpenBurns.RemoveAll(b => (latest - b.BaseBlock > MaxOpenBurnAgeBlocks && !(keepAttested && ExitAttested(b.BurnId)))
+                || !FitsAnAlert(b.BurnId, b.Burner, b.Destination) || Redeemed(b.BurnId));
             if (state.LeftOutToBlock is { } newest && latest - newest > MaxOpenBurnAgeBlocks)
                 state.LeftOutFromBlock = state.LeftOutToBlock = null;
             else if (state.LeftOutFromBlock is { } oldest && latest - oldest > MaxOpenBurnAgeBlocks)
                 state.LeftOutFromBlock = latest - MaxOpenBurnAgeBlocks;
         }
+
+        /// <summary>Whether the seats attested an exit (to Bitcoin or to VFX) for the burn.</summary>
+        private static bool ExitAttested(string burnId) =>
+            BurnAttestations.Row(burnId, BurnAttestations.BtcExit) != null || BurnAttestations.Row(burnId, BurnAttestations.PoolExit) != null;
 
         /// <summary>
         /// Whether a burn's id, burner and destination each fit in a burn alert (<see cref="BurnExitConsensusService.MaxAlertFieldLength"/>),
