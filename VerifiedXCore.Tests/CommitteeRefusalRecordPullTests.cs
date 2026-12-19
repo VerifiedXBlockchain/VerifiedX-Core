@@ -330,6 +330,40 @@ namespace VerifiedXCore.Tests
             Assert.Equal(block.Height - 1, Tip);
         }
 
+        /// <summary>
+        /// A block's own guard reads a row of this node's store that no longer reads back, a catch answers for it, and the guard
+        /// refuses (as the vBTC overspend guard does with whatever it catches): the refusal is no verdict on the block. It is not
+        /// noted as refused for its contents, so its producer is not left out, and it counts towards no restore. The same guard
+        /// refusing with the store sound is a refusal for the block's contents.
+        /// </summary>
+        [Fact]
+        public async Task AGuardsRefusalWhileThisNodesStoreFailed_IsNotARefusalForTheBlocksContents()
+        {
+            await StartWithTheRecordBeforeTheChange();
+            Assert.True(CasterMembershipStore.TryAppend(_new, out var why, fromSync: true), why);
+            DbContext.DB_SmartContractStateTrei.GetCollection(DbContext.RSRV_SCSTATE_TREI)
+                .Insert(new LiteDB.BsonDocument { ["SmartContractUID"] = "damaged:row", ["Nonce"] = "not a number" });
+            var counted = BlockValidatorService.ConsecutiveTxFailures;
+            try
+            {
+                BlockValidatorService.BlockGuardForTests = _ =>
+                {
+                    try { SmartContractStateTrei.GetSmartContractState("damaged:row"); } catch (Exception) { }
+                    return "the guard could not read what it needs";
+                };
+                var block = NextBlock(_casters.Take(3), Unlock(_casters.Take(2)));
+                Assert.False(await BlockValidatorService.ValidateBlock(block, false));
+                Assert.False(BlockValidatorService.WasRefusedForItsContents(block.Height, block.Hash));
+                Assert.Equal(counted, BlockValidatorService.ConsecutiveTxFailures);
+
+                BlockValidatorService.BlockGuardForTests = _ => "the guard refuses this transaction";
+                var refused = NextBlock(_casters.Take(3), Unlock(_casters.Take(2)));
+                Assert.False(await BlockValidatorService.ValidateBlock(refused, false));
+                Assert.True(BlockValidatorService.WasRefusedForItsContents(refused.Height, refused.Hash));
+            }
+            finally { BlockValidatorService.BlockGuardForTests = null; }
+        }
+
         private static VerifiedXCore.P2P.P2PValidatorServer ValidatorHubCalledFrom(string ip)
         {
             var context = new Moq.Mock<Microsoft.AspNetCore.SignalR.HubCallerContext>();
