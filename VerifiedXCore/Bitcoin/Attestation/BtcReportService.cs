@@ -621,13 +621,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var meta = BtcAttestStore.GetMeta();
             if (meta == null) return;
             var since = ShortSince.GetOrAdd(BtcReportOutage.CoverageKey(meta, report), _ => DateTime.UtcNow);
-            if (DateTime.UtcNow - since < StalledAfter || BtcReportOutage.IsRecorded(reportHash) || BtcAttestTxValidator.ReportInMempool(reportHash)) return;
+            if (DateTime.UtcNow - since < StalledAfter || BtcAttestTxValidator.ReportInMempool(reportHash)) return;
             var set = BtcAttestStore.SignerSet(report.SignerEpoch);
             if (set == null) return;
             var members = new HashSet<string>(set.Addresses, StringComparer.Ordinal);
             members.ExceptWith(VerifiedXCore.Services.ValidatorBond.SlashedAmong(set.Addresses, next));
             var signatures = held.Where(s => members.Contains(s.ValidatorAddress)).OrderBy(s => s.ValidatorAddress, StringComparer.Ordinal).ToList();
             if (signatures.Count == 0 || signatures.Count >= BtcAttestRules.RequiredSignatures(set.Addresses.Count)) return;
+            // Recorded already (with every signature held, under the evidence rule): nothing to send.
+            if (BtcReportOutage.RecordedWithAll(reportHash, signatures.Select(s => s.ValidatorAddress), next)) return;
             if (!BtcReport.TryParse(report.ToCanonicalJson(), out var copy, out _) || copy == null) return;
             copy.Signatures = signatures;
             var tx = BtcAttestTxValidator.Create(TransactionType.VBTC_V2_BTC_STALLED_REPORT, copy.ToCanonicalJson());
