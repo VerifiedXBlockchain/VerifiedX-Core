@@ -138,6 +138,10 @@ namespace VerifiedXCore.Bitcoin.Services
             // seat on the list longer (ValidatorBond.WaitAfter), and from Globals.KeyShareHoldHeight as long as the oldest exit
             // still held (ValidatorBond.LongestWaitAt); as before below them.
             var window = Globals.SeatSignOfLifeBlocks + Globals.SeatChangePointBlocks + VerifiedXCore.Services.ValidatorBond.LongestWaitAt(tip);
+            // From the Base list rule a seat an outage suspended stays on the target until its suspension ends in an exit, and
+            // may send nothing meanwhile: its key is looked up over that much too, or it fell off the target unseen.
+            if (tip + 1 >= Globals.BaseListReferenceRuleHeight)
+                window = Math.Max(window, Globals.SeatSuspendedExitBlocks + Globals.SeatSignOfLifeBlocks + Globals.SeatChangePointBlocks);
             var latest = new Dictionary<string, (string, string)>(StringComparer.Ordinal);
             foreach (var (height, tx) in VBTCValidatorRegistry.ValidatorTxsWithin(tip, (int)Math.Min(int.MaxValue, window)))
             {

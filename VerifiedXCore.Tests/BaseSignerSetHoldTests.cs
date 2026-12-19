@@ -193,6 +193,21 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(3, second.Count);
                 Assert.NotEqual(first, second);
 
+                // A seat the outage suspended that sends nothing for longer than the usual key window keeps its place on the target.
+                var priorExit = Globals.SeatSuspendedExitBlocks;
+                try
+                {
+                    Globals.SeatSuspendedExitBlocks = 50_000;
+                    var quiet = NewSeat();
+                    DbContext.DB_BtcAttest.GetCollection<ValidatorSeatRow>(ValidatorSeats.Collection)
+                        .Upsert(new ValidatorSeatRow { Address = quiet.Address, State = SeatState.Suspended, SuspendedAtHeight = ChangePoint });
+                    VerifiedXCore.Bitcoin.Attestation.BtcReportOutage.NoteSuspended(quiet.Address, ChangePoint);
+                    Heartbeats(Tip - 5_000, new[] { quiet });
+                    VBTCValidatorRegistry.InvalidateCache();
+                    Assert.Contains(Base(quiet), BaseSignerSetPolicy.TargetV6(ChangePoint, Tip + 1)!);
+                }
+                finally { Globals.SeatSuspendedExitBlocks = priorExit; }
+
                 // A pending removal that would leave six is cancelled; one that leaves seven is not.
                 var tooMany = new BaseBridgeService.PendingRemoval(silent.Concat(outage.Take(1)).Select(Base).ToList(), Array.Empty<string>(), 1) { Nonce = 1 };
                 var enough = new BaseBridgeService.PendingRemoval(silent.Select(Base).ToList(), Array.Empty<string>(), 1) { Nonce = 1 };
