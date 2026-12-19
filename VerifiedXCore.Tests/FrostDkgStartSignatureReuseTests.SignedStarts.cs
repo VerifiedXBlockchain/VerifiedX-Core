@@ -31,9 +31,9 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>A web wallet's creation from the height: the owner's delegation and the coordinator's signature over the whole start.</summary>
-        private FrostDKGStartRequest DelegatedStart(string uid, V owner, FrostCoordinatorKey coordinator, string? delegatedUid = null)
+        private FrostDKGStartRequest DelegatedStart(string uid, V owner, FrostCoordinatorKey coordinator, string? delegatedUid = null, string? sessionId = null)
         {
-            var start = UnsignedStart(Guid.NewGuid().ToString(), uid, owner);
+            var start = UnsignedStart(sessionId ?? Guid.NewGuid().ToString(), uid, owner);
             start.Network = ConsensusMessageFormatter.NetworkName;
             start.CoordinatorAddress = coordinator.Address;
             start.DelegationSignature = SignedBy(owner, FrostDkgLeaderAuth.DelegationMessage(start.Network, delegatedUid ?? uid, coordinator.Address));
@@ -103,6 +103,95 @@ namespace VerifiedXCore.Tests
             Assert.Equal(HttpStatusCode.Forbidden, (await Round2(null)).Item1);
             Assert.Equal(HttpStatusCode.Forbidden, (await Round2(SignedBy(owner, FrostDkgLeaderAuth.ContentMessage("ROUND2", start.SessionId, "{}")))).Item1);
             Assert.NotEqual(HttpStatusCode.Forbidden, (await Round2(coordinator.Sign(FrostDkgLeaderAuth.ContentMessage("ROUND2", start.SessionId, "{}")))).Item1);
+        }
+
+        /// <summary>
+        /// From the liveness height a web wallet's delegated attempt is timed by its coordinator (and signed with the whole
+        /// start), the owner's signed time carried beside it: an attempt is aged on its own time, so attempts stalled one after
+        /// another no longer use up what the owner signed for. A start aged on its own time is still refused, as is one whose
+        /// owner's time was changed (the owner's signature and the coordinator's both cover it).
+        /// </summary>
+        [Fact]
+        public async Task FromTheLivenessHeight_ADelegatedAttempt_IsAgedOnItsCoordinatorsTime()
+        {
+            var client = await Participant();
+            using var gate = new SignedStartsFrom(Globals.LastBlock.Height + 1);
+            var priorLiveness = Globals.CeremonyLivenessHeight;
+            Globals.CeremonyLivenessHeight = Globals.LastBlock.Height + 1;
+            try
+            {
+                var owner = Holder;
+                var ownerTime = TimeUtil.GetTime() - 2_000;
+                FrostDKGStartRequest Start(long? ownerTimestamp, long timestamp, long? claimedOwnerTimestamp = null)
+                {
+                    var uid = VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.NewContractUid();
+                    var coordinator = FrostCoordinatorKeys.NewFor(uid);
+                    var start = UnsignedStart(Guid.NewGuid().ToString(), uid, owner, timestamp: ownerTimestamp ?? timestamp);
+                    start.Timestamp = timestamp;
+                    start.OwnerTimestamp = claimedOwnerTimestamp ?? ownerTimestamp;
+                    start.Network = ConsensusMessageFormatter.NetworkName;
+                    start.CoordinatorAddress = coordinator.Address;
+                    start.DelegationSignature = SignedBy(owner, FrostDkgLeaderAuth.DelegationMessage(start.Network, uid, coordinator.Address));
+                    start.BodySignature = coordinator.Sign(FrostDkgLeaderAuth.StartMessage(FrostDkgLeaderAuth.StartBodyHash(start)));
+                    return start;
+                }
+
+                var (status, body) = await Post(client, Start(ownerTime, TimeUtil.GetTime()));
+                Assert.True(status == HttpStatusCode.OK, body);
+                Assert.NotEqual(HttpStatusCode.OK, (await Post(client, Start(ownerTime, ownerTime))).Status);      // aged on its own time
+                Assert.NotEqual(HttpStatusCode.OK, (await Post(client, Start(null, ownerTime))).Status);           // the old form: the owner's time
+                Assert.NotEqual(HttpStatusCode.OK, (await Post(client, Start(ownerTime, TimeUtil.GetTime(), ownerTime + 1))).Status); // the owner's time changed
+            }
+            finally { Globals.CeremonyLivenessHeight = priorLiveness; }
+        }
+
+        /// <summary>
+        /// The session ids the raw creation route gives a web wallet are its owner's from the height: another leader's signed
+        /// start under one, reaching a participant first, is refused there and does not keep the id, and the owner's start
+        /// is then taken. An untagged id, as the route gave before, was taken by whichever signed start came first.
+        /// </summary>
+        [Fact]
+        public async Task AWebWalletsSessionId_IsItsOwners_FromTheHeight_SoAnotherLeaderCannotOpenItFirst()
+        {
+            var client = await Participant();
+            using var gate = new SignedStartsFrom(Globals.LastBlock.Height + 1);
+            var owner = Holder;
+
+            var sessionId = VerifiedXCore.Bitcoin.Controllers.VBTCController.RawCeremonySessionId(owner.Address, Globals.LastBlock.Height + 1);
+            Assert.True(FrostDkgLeaderAuth.IsTagged(sessionId));
+            Assert.StartsWith(FrostDkgLeaderAuth.LeaderTag(owner.Address) + ":", sessionId);
+            Assert.False(FrostDkgLeaderAuth.IsTagged(VerifiedXCore.Bitcoin.Controllers.VBTCController.RawCeremonySessionId(owner.Address, Globals.LastBlock.Height)));
+
+            V other = Leader;
+            FrostDKGStartRequest StartUnder(string id) // another funded leader's own start, signed in full, under the wallet's id
+            {
+                var t = TimeUtil.GetTime();
+                var start = new FrostDKGStartRequest
+                {
+                    SessionId = id, SmartContractUID = VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.NewContractUid(), LeaderAddress = other.Address, Timestamp = t,
+                    LeaderSignature = SignedBy(other, $"{id}.{other.Address}.{t}"), Network = ConsensusMessageFormatter.NetworkName,
+                    ParticipantAddresses = Signers.Select(s => s.Address).ToList(), RequiredThreshold = 51,
+                };
+                start.BodySignature = SignedBy(other, FrostDkgLeaderAuth.StartMessage(FrostDkgLeaderAuth.StartBodyHash(start)));
+                return start;
+            }
+            FrostDKGStartRequest Owners(string id)
+            {
+                var uid = VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.NewContractUid();
+                return DelegatedStart(uid, owner, FrostCoordinatorKeys.NewFor(uid)!, sessionId: id);
+            }
+
+            var (firstStatus, firstBody) = await Post(client, StartUnder(sessionId));
+            Assert.Equal(HttpStatusCode.Forbidden, firstStatus);
+            Assert.Contains("belongs to another leader", firstBody);
+            Assert.False(FrostSessionStorage.DKGSessions.ContainsKey(sessionId));
+            var (status, body) = await Post(client, Owners(sessionId));
+            Assert.True(status == HttpStatusCode.OK, body);
+
+            // An untagged id opened first by another leader's signed start is refused to the owner: why the route tags them.
+            var untagged = Guid.NewGuid().ToString();
+            Assert.True((await Post(client, StartUnder(untagged))).Status == HttpStatusCode.OK);
+            Assert.NotEqual(HttpStatusCode.OK, (await Post(client, Owners(untagged))).Status);
         }
 
         [Fact]

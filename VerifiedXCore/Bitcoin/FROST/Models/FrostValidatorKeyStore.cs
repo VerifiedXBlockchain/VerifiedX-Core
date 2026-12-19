@@ -475,6 +475,46 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         }
 
         /// <summary>
+        /// The records whose share was made before <paramref name="createdBefore"/> (unix seconds): the id each is filed
+        /// under and its group key, read without opening any share.
+        /// </summary>
+        internal static List<(string Uid, string GroupKey)> FiledBefore(long createdBefore)
+        {
+            try
+            {
+                return GetDb().Query().Where(x => x.CreatedTimestamp < createdBefore)
+                    .Select(x => new { x.SmartContractUID, x.GroupPublicKey }).ToList()
+                    .Select(r => (r.SmartContractUID ?? "", r.GroupPublicKey ?? "")).ToList();
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"Failed to list old FROST key records: {ex.Message}", "FrostValidatorKeyStore.FiledBefore");
+                return new List<(string, string)>();
+            }
+        }
+
+        /// <summary>How many records the store holds (-1 when it cannot be read): read from the collection's count, not its records.</summary>
+        internal static int RecordCount()
+        {
+            try { return GetDb().Count(); }
+            catch { return -1; }
+        }
+
+        /// <summary>The records filed under <paramref name="smartContractUID"/>, opened, oldest first; only those records are read.</summary>
+        internal static List<FrostValidatorKeyStore> KeyPackagesFiledUnder(string smartContractUID)
+        {
+            try
+            {
+                return FiledUnder(smartContractUID).ToList().Select(r => Opened(r)!).ToList();
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"Failed to get FROST key packages of {smartContractUID}: {ex.Message}", "FrostValidatorKeyStore.KeyPackagesFiledUnder");
+                return new List<FrostValidatorKeyStore>();
+            }
+        }
+
+        /// <summary>
         /// The records added after record <paramref name="afterId"/>, oldest first: the id each is filed under and when its
         /// share was made, read without opening any share. Found through the records' own ids, so a caller that follows
         /// the store reads each record once, when it is new, and not every record held each time.

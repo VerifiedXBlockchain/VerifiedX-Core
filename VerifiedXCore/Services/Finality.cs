@@ -158,6 +158,24 @@ namespace VerifiedXCore.Services
             return FinalityVote.EpochOf(height) - final.Epoch >= Globals.FinalityOutageEpochs ? final.Epoch : null;
         }
 
+        /// <summary>
+        /// The oldest target epoch of a vote some rule can still read after checkpoint <paramref name="checkpoint"/>: one in
+        /// the epochs kept for counting, or one after the last final checkpoint (the outage readers, VotedSince and
+        /// SomeVoteCountedSince, read those however old). Below it a vote is read by nothing. Both bounds only rise.
+        /// </summary>
+        public static long LiveVoteFloor(long checkpoint, LiteDatabase? db = null)
+        {
+            var kept = FinalityVote.EpochOf(checkpoint) - Globals.FinalityVoteKeepEpochs;
+            var afterFinal = (LastFinal(db)?.Epoch ?? -1) + 1;
+            return Math.Min(kept, afterFinal);
+        }
+
+        /// <summary>
+        /// Deletes the votes no rule reads any more (<see cref="LiveVoteFloor"/>). Not a rule: from CommitmentFormatV3Height the
+        /// commitment hashes live votes only, so whether a node still holds the others changes nothing another node sees.
+        /// </summary>
+        internal static void PruneVotesBelow(long floor, LiteDatabase? db = null) => Votes(db).DeleteMany(x => x.TargetEpoch < floor);
+
         /// <summary>Whether any counted vote targets a checkpoint after <paramref name="epoch"/>: some seat is voting.</summary>
         public static bool SomeVoteCountedSince(long epoch, LiteDatabase? db = null) =>
             Votes(db).Exists(x => x.TargetEpoch > epoch && x.Counted);

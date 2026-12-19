@@ -521,6 +521,12 @@ namespace VerifiedXCore.Utilities
         /// </summary>
         internal static string? WhyNotIncremental(IEnumerable<Block> blocksToRemove, long targetHeight)
         {
+            // Once finality is configured the state is committed at every checkpoint, field by field. Undoing balances and
+            // nonces leaves rows the removed blocks inserted, recipients clamped at zero and their write stamps, which a
+            // replay of the same blocks does not hold: the node's commitment then differs from the network's and it stops
+            // signing and applying. A snapshot restore and replay gives exactly the replayed state.
+            if (Globals.FinalityVoteHeight != long.MaxValue)
+                return "Finality is configured: the state is committed, so a rollback restores and replays rather than undoing balances.";
             foreach (var block in blocksToRemove)
                 foreach (var tx in block.Transactions)
                     if (!CanIncrementallyReverse(tx))
@@ -776,6 +782,7 @@ namespace VerifiedXCore.Utilities
                 {
                     DbContext.DB_VBTCWithdrawalRequests.GetCollection(DbContext.RSRV_VBTC_WITHDRAWAL_REQUESTS).DeleteAll();
                     DbContext.DB_VBTCWithdrawalRequests.GetCollection(VBTCBridgeLockState.CollectionName).DeleteAll();
+                    VBTCBridgeLockState.NoteChanged(); // what is read from the locks is read again
                     DbContext.DB_VBTCWithdrawalRequests.GetCollection(VBTCBridgeBtcExitState.CollectionName).DeleteAll();
                     // Consumed Base burns are chain-derived too. Left in place, a full replay would find
                     // every post-gate pool unlock "already consumed" and credit nothing (state divergence).

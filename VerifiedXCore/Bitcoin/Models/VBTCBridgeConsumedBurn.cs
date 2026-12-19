@@ -19,6 +19,8 @@ namespace VerifiedXCore.Bitcoin.Models
         public string VfxTxHash { get; set; } = string.Empty;
         public long BlockHeight { get; set; }
         public long Timestamp { get; set; }
+        /// <summary>The block that last wrote the row (StateWriteContext.StampHeight): the snapshot copies the rows changed since a slot's height.</summary>
+        public long LastModifiedHeight { get; set; }
 
         public const string CollectionName = "rsrv_vbtc_bridge_consumed_burns";
 
@@ -108,7 +110,8 @@ namespace VerifiedXCore.Bitcoin.Models
                     TxType = txType,
                     VfxTxHash = vfxTxHash ?? string.Empty,
                     BlockHeight = blockHeight,
-                    Timestamp = TimeUtil.GetTime()
+                    Timestamp = TimeUtil.GetTime(),
+                    LastModifiedHeight = StateWriteContext.StampHeight,
                 });
                 return true;
             }

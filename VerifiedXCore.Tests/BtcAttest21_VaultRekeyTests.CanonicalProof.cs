@@ -95,5 +95,42 @@ namespace VerifiedXCore.Tests
             }
             finally { Globals.CanonicalReadsHeight = prior; }
         }
+
+        /// <summary>
+        /// One participant answers with its attestation in the other form of s (the same signature). The proof the ceremony
+        /// builds writes it as the chain takes it, so the re-key installs; the leader's own check refuses a proof that is not
+        /// in that form, as block validation does, rather than sending a re-key every node refuses with nobody named.
+        /// </summary>
+        [Fact]
+        public async Task AParticipantsReSpelledAttestation_IsWrittenAsTheChainTakesIt_AndTheReKeyInstalls()
+        {
+            var prior = Globals.CanonicalReadsHeight;
+            try
+            {
+                await Start();
+                var vault = await CreateVault(H1 + 1, keyHolders: Signers);
+                await Deposit(vault.Script, 200_000);
+                var stillHere = Signers.Take(3).ToList();
+                await ToNextEpoch(stillHere, leaving: Signers.Skip(3));
+                var ceremony = Ceremony(vault.Uid, stillHere, 2, Signers[0].Address);
+                var parsed = FrostDkgAttestation.ParseProof(ceremony.Proof)!;
+                var sig = VerifiedXCore.EllipticCurve.Signature.fromBase64(parsed.Attestations[0].Signature.Split('.')[0]);
+                parsed.Attestations[0].Signature = new VerifiedXCore.EllipticCurve.Signature(sig.r, VerifiedXCore.EllipticCurve.Curves.secp256k1.N - sig.s).toBase64()
+                    + "." + parsed.Attestations[0].Signature.Split('.')[1];
+                var asReceived = FrostDkgAttestation.Encode(parsed);
+
+                var built = FrostDkgAttestation.BuildProof(parsed.ContractUID, parsed.GroupPublicKey, parsed.TaprootAddress, parsed.Owner, parsed.Threshold,
+                    parsed.Participants, parsed.Attestations, parsed.PublicKeyPackageHash);
+                Assert.Equal(ceremony.Proof, built);
+                Assert.Null(FrostDkgAttestation.RekeyProofSpellingRefusal(FrostDkgAttestation.ParseProof(built)!, built));
+
+                Globals.CanonicalReadsHeight = Tip + 1;
+                Assert.Contains("canonical form", FrostDkgAttestation.CeremonyResultError(parsed.ContractUID, parsed.GroupPublicKey, parsed.TaprootAddress, asReceived,
+                    parsed.Participants, false, parsed.Owner, rekeyOf: vault.Uid) ?? "");
+                var (ok, why) = await Verify(RekeyTx(vault.Uid, built), Tip + 1);
+                Assert.True(ok, why);
+            }
+            finally { Globals.CanonicalReadsHeight = prior; }
+        }
     }
 }

@@ -174,6 +174,10 @@ namespace VerifiedXCore
             Globals.AttestationOutageSuspendHeight = Globals.IsTestNet ? Globals.AttestationOutageSuspendTestnetHeight : Globals.AttestationOutageSuspendHeight;
             Globals.CsReportV3RulesHeight = Globals.IsTestNet ? Globals.CsReportV3RulesTestnetHeight : Globals.CsReportV3RulesHeight;
             Globals.StalledReportEvidenceHeight = Globals.IsTestNet ? Globals.StalledReportEvidenceTestnetHeight : Globals.StalledReportEvidenceHeight;
+            Globals.CommitmentFormatV3Height = Globals.IsTestNet ? Globals.CommitmentFormatV3TestnetHeight : Globals.CommitmentFormatV3Height;
+            Globals.BaseListReferenceRuleHeight = Globals.IsTestNet ? Globals.BaseListReferenceRuleTestnetHeight : Globals.BaseListReferenceRuleHeight;
+            Globals.CeremonyLivenessHeight = Globals.IsTestNet ? Globals.CeremonyLivenessTestnetHeight : Globals.CeremonyLivenessHeight;
+            Globals.BridgeGiveBackMinimumHeight = Globals.IsTestNet ? Globals.BridgeGiveBackMinimumTestnetHeight : Globals.BridgeGiveBackMinimumHeight;
             Globals.SweepAndStepAgreeHeight = Globals.IsTestNet ? Globals.SweepAndStepAgreeTestnetHeight : Globals.SweepAndStepAgreeHeight;
             Globals.BtcOwnNodeRequiredHeight = Globals.IsTestNet ? Globals.BtcOwnNodeRequiredTestnetHeight : Globals.BtcOwnNodeRequiredHeight;
             Globals.SaleEntriesPaymentsOnlyHeight = Globals.IsTestNet ? Globals.SaleEntriesPaymentsOnlyTestnetHeight : Globals.SaleEntriesPaymentsOnlyHeight;
@@ -184,6 +188,8 @@ namespace VerifiedXCore
             Globals.NftPurchaseKeyCapHeight = Globals.IsTestNet ? Globals.NftPurchaseKeyCapTestnetHeight : Globals.NftPurchaseKeyCapHeight;
             Globals.WithdrawalGateBlockHeightHeight = Globals.IsTestNet ? Globals.WithdrawalGateBlockHeightTestnetHeight : Globals.WithdrawalGateBlockHeightHeight;
             Globals.CommitmentDefaultFieldsHeight = Globals.IsTestNet ? Globals.CommitmentDefaultFieldsTestnetHeight : Globals.CommitmentDefaultFieldsHeight;
+            Globals.BridgeLockIdClaimHeight = Globals.IsTestNet ? Globals.BridgeLockIdClaimTestnetHeight : Globals.BridgeLockIdClaimHeight;
+            Globals.TransferInputsCapHeight = Globals.IsTestNet ? Globals.TransferInputsCapTestnetHeight : Globals.TransferInputsCapHeight;
             // END v2 testnet
             // The draw's and finality's clocks: the same on mainnet and the live testnet, whatever a custom testnet set before.
             Globals.CommitteeSeedLagBitcoinBlocks = Globals.CommitteeSeedLagStandardBitcoinBlocks;
@@ -263,6 +269,7 @@ namespace VerifiedXCore
             Globals.FinalitySlashBurnHeight = Math.Max(Globals.FinalitySlashBurnHeight, Math.Max(Globals.FinalityVoteHeight, Globals.SlashBurnHeight));
             Globals.FinalitySlashBurnHeight = Math.Max(Globals.FinalitySlashBurnHeight, Globals.SlashEjectionCapHeight);
             Globals.BaseBridgeV6Height = Math.Max(Globals.BaseBridgeV6Height, Globals.SeatRolesHeight);
+            Globals.BaseListReferenceRuleHeight = Math.Max(Globals.BaseListReferenceRuleHeight, Globals.BaseBridgeV6Height);
             // A correction or resume list this node cannot apply as every node does (a malformed entry, one at or below the
             // burn height) stops it here, as unreadable chain epochs do.
             Services.SlashCorrections.Validate(Globals.SlashCorrections, Globals.SlashBurnHeight);
@@ -664,6 +671,10 @@ namespace VerifiedXCore
             Globals.AttestationOutageSuspendHeight = CustomTestNetSecondCheckRulesHeight;
             Globals.CsReportV3RulesHeight = CustomTestNetReportV3RulesHeight;
             Globals.StalledReportEvidenceHeight = CustomTestNetReportV3RulesHeight;
+            Globals.CommitmentFormatV3Height = CustomTestNetReportV3RulesHeight;
+            Globals.BaseListReferenceRuleHeight = CustomTestNetReportV3RulesHeight;
+            Globals.CeremonyLivenessHeight = CustomTestNetReportV3RulesHeight;
+            Globals.BridgeGiveBackMinimumHeight = CustomTestNetReportV3RulesHeight;
             Globals.SweepAndStepAgreeHeight = CustomTestNetSecondCheckRulesHeight;
             Globals.SaleEntriesPaymentsOnlyHeight = CustomTestNetSecondCheckRulesHeight;
             Globals.RewriteRuleTypesHeight = CustomTestNetSecondCheckRulesHeight;
@@ -673,6 +684,8 @@ namespace VerifiedXCore
             Globals.NftPurchaseKeyCapHeight = CustomTestNetSecondCheckRulesHeight;
             Globals.WithdrawalGateBlockHeightHeight = CustomTestNetSecondCheckRulesHeight;
             Globals.CommitmentDefaultFieldsHeight = CustomTestNetSecondCheckRulesHeight;
+            Globals.BridgeLockIdClaimHeight = CustomTestNetReportV3RulesHeight;
+            Globals.TransferInputsCapHeight = CustomTestNetReportV3RulesHeight;
             // END v2 marigold
             Globals.BaseBridgeV6Height = CustomTestNetBaseBridgeV6Height;
             Globals.SeatAgeBlocks = CustomTestNetSeatAgeBlocks;

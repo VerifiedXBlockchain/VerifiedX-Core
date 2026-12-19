@@ -422,20 +422,25 @@ namespace VerifiedXCore.Tests
 
         // ── Rollback ────────────────────────────────────────────────────────────────────────────────
 
-        /// <summary>At a record-only height the evidence block is undone in place, and taken again records the same row and digest entry.</summary>
+        /// <summary>
+        /// At a record-only height the evidence block is undone by a restore and replay (with finality configured no block is
+        /// undone one transaction at a time), and taken again records the same row and digest entry.
+        /// </summary>
         [Fact]
-        public async Task ARecordOnlyEvidenceBlock_IsUndoneByTheFastRollback_AndItsReplayRecordsTheSame()
+        public async Task ARecordOnlyEvidenceBlock_IsUndoneByARestore_AndItsReplayRecordsTheSame()
         {
             await StartFinality(4);
             await AdvanceThrough(At(F + 3));
             if ((Tip + 1) % 2 == 1) await Advance(1); // a block after a checkpoint writes its commitment: undone only by a restore
             var below = Tip;
+            StateTreiStatusService.SetSynced(Tip);
+            await StateSnapshotService.UpdateCycleAsync(below, Globals.LastBlock.Hash);   // the slot the rollback restores
             var carrying = Next(Sent(Signers[0], DoubleVote(_voter, F, F + 1)), Sent(Signers[2], SurroundVote(_voter, (F, F + 3), (F + 1, F + 2))));
             Assert.True(await Take(carrying));
             var recorded = Image();
             var digest = JsonConvert.SerializeObject(SlashDigest.AllEntries());
             Assert.Equal(2, SlashingEvidence.AllRows().Count);
-            Assert.Null(BlockRollbackUtility.WhyNotIncremental(new[] { carrying }, below));
+            Assert.Contains("Finality is configured", BlockRollbackUtility.WhyNotIncremental(new[] { carrying }, below) ?? "");
 
             Assert.True(await BlockRollbackUtility.RollbackBlocksFast(1));
             Assert.Equal(below, Tip);

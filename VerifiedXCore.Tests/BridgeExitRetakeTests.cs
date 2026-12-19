@@ -169,7 +169,7 @@ namespace VerifiedXCore.Tests
         // ── (2) burns that are not handed back ───────────────────────────────────────────────────────────────
 
         [Fact]
-        public void ARedeemedBurn_ABurnWithAnExitOpenOnChain_ARefundedBurn_AndAnOldOne_AreNotHandedBack()
+        public void ARedeemedBurn_ABurnWithAnExitOpenOnChain_AndARefundedBurn_AreNotHandedBack_ButAnOldUnpaidOneIs()
         {
             var state = new BridgeExitSyncState();
             var redeemed = Open(state, 10);
@@ -196,13 +196,15 @@ namespace VerifiedXCore.Tests
 
             var retaken = BaseBridgeExitWatchService.CheckOpenBurns(state, Latest, TimeUtil.GetTime());
 
-            Assert.Equal(new[] { exitFailed, open }, retaken);
-            foreach (var burn in new[] { redeemed, exitOpen, refunded, tooOld })
+            // Oldest first: the burn more than a day old that the chain has neither paid nor refunded is not forgotten.
+            Assert.Equal(new[] { tooOld, exitFailed, open }, retaken);
+            foreach (var burn in new[] { redeemed, exitOpen, refunded })
                 Assert.Null(ProcessedBurnForTests(burn));
             Assert.Equal(BurnExitStatus.InConsensus, ProcessedBurnForTests(stillHeld)!.Status); // its round is left to run
             Assert.DoesNotContain(redeemed, state.OpenBurns.Select(b => b.BurnId));
             Assert.DoesNotContain(exitOpen, state.OpenBurns.Select(b => b.BurnId));
-            Assert.DoesNotContain(tooOld, state.OpenBurns.Select(b => b.BurnId));
+            Assert.Contains(tooOld, state.OpenBurns.Select(b => b.BurnId));
+            HandedBack(tooOld);
             HandedBack(exitFailed);
             HandedBack(open);
         }

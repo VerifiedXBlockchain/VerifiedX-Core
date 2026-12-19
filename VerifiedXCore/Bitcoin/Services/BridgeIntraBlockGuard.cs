@@ -23,6 +23,10 @@ namespace VerifiedXCore.Bitcoin.Services
             public long LockedSats { get; set; }
             /// <summary>The Bitcoin locked for vBTC.b in committed state, read once for the block (BridgeLockCeiling.LockedSats).</summary>
             public long? CommittedLockedSats { get; set; }
+            /// <summary>The ids the block's earlier bridge locks are stored under, from Globals.BridgeLockIdClaimHeight, without
+            /// regard to case: the store finds a lock whatever the case of its id (a lock's id is ASCII letters, digits, '-'
+            /// and '_' from the path-audit rules), and a rule of the chain does not read a node's own collation.</summary>
+            public HashSet<string> NewLockIds { get; } = new(StringComparer.OrdinalIgnoreCase);
             /// <summary>What each registered transaction claimed, by its hash, so a producer can give a replaced one's claims back.</summary>
             public Dictionary<string, Claims> ByTx { get; } = new(StringComparer.Ordinal);
         }
@@ -34,6 +38,7 @@ namespace VerifiedXCore.Bitcoin.Services
             public List<string> LockIds { get; } = new();
             public List<string> ClosedExits { get; } = new();
             public long LockedSats { get; set; }
+            public List<string> NewLockIds { get; } = new();
         }
 
         private static Claims ClaimsOf(State state, Transaction tx)
@@ -54,8 +59,12 @@ namespace VerifiedXCore.Bitcoin.Services
             foreach (var b in c.Burns) state.BurnHashes.Remove(b);
             foreach (var id in c.LockIds) state.LockIds.Remove(id);
             foreach (var e in c.ClosedExits) state.ClosedExits.Remove(e);
+            foreach (var id in c.NewLockIds) state.NewLockIds.Remove(id);
             state.LockedSats -= c.LockedSats;
         }
+
+        /// <summary>The reason a second bridge lock of one id in a block is refused (a producer's fault, not this node's state).</summary>
+        public const string LockIdClaimedPrefix = "Bridge lock id already taken within this block";
 
         /// <summary>The reason a second failure of one exit in a block is refused (a producer's fault, not this node's state).</summary>
         public const string ExitAlreadyFailedPrefix = "Bridge exit already failed within this block";
@@ -91,18 +100,39 @@ namespace VerifiedXCore.Bitcoin.Services
             try { jobj = at >= Globals.CanonicalReadsHeight ? ConsensusData.ParseObjectNoDates(tx.Data) : JObject.Parse(tx.Data); }
             catch { return (true, ""); }
 
-            // Bridge locks claim nothing but room under the ceiling: the block's locks together stay under it
-            // (BridgeLockCeiling, from Globals.SeatRolesHeight). Below that height a lock passes as before.
+            // Bridge locks claim room under the ceiling: the block's locks together stay under it (BridgeLockCeiling, from
+            // Globals.SeatRolesHeight). From Globals.BridgeLockIdClaimHeight they also claim the id they are stored under,
+            // whatever its case: the second lock of an id in one block passed VerifyTX, which reads only stored locks,
+            // and its apply then stored and debited nothing. Below both heights a lock passes as before.
             if (tx.TransactionType == TransactionType.VBTC_V2_BRIDGE_LOCK)
             {
-                if (!BridgeLockCeiling.Active(at)) return (true, "");
-                long sats;
-                try { sats = jobj["AmountSats"]?.ToObject<long?>() ?? 0; }
-                catch (Exception ex) when (ex is FormatException or InvalidCastException or OverflowException or ArgumentException or Newtonsoft.Json.JsonException) { return (true, ""); }
-                state.CommittedLockedSats ??= BridgeLockCeiling.LockedSats();
-                if (BridgeLockCeiling.Refusal(sats, at, state.LockedSats, state.CommittedLockedSats) is { } over) return (false, over);
-                state.LockedSats += Math.Max(0L, sats);
-                ClaimsOf(state, tx).LockedSats += Math.Max(0L, sats);
+                string? lockId = null;
+                if (at >= Globals.BridgeLockIdClaimHeight)
+                {
+                    try { lockId = jobj["LockId"]?.ToObject<string?>()?.Trim(); }
+                    catch (Exception ex) when (ex is FormatException or InvalidCastException or ArgumentException or Newtonsoft.Json.JsonException) { lockId = null; }
+                    if (string.IsNullOrEmpty(lockId)) lockId = null; // refused by the lock's own rules
+                    else if (state.NewLockIds.Contains(lockId))
+                        return (false, $"{LockIdClaimedPrefix}: lock id {lockId} is taken by an earlier bridge lock of the block.");
+                }
+                long sats = 0;
+                if (BridgeLockCeiling.Active(at))
+                {
+                    try { sats = jobj["AmountSats"]?.ToObject<long?>() ?? 0; }
+                    catch (Exception ex) when (ex is FormatException or InvalidCastException or OverflowException or ArgumentException or Newtonsoft.Json.JsonException) { sats = -1; }
+                    if (sats >= 0)
+                    {
+                        state.CommittedLockedSats ??= BridgeLockCeiling.LockedSats();
+                        if (BridgeLockCeiling.Refusal(sats, at, state.LockedSats, state.CommittedLockedSats) is { } over) return (false, over);
+                        state.LockedSats += Math.Max(0L, sats);
+                        ClaimsOf(state, tx).LockedSats += Math.Max(0L, sats);
+                    }
+                }
+                if (lockId != null)
+                {
+                    state.NewLockIds.Add(lockId);
+                    ClaimsOf(state, tx).NewLockIds.Add(lockId);
+                }
                 return (true, "");
             }
 
@@ -216,6 +246,25 @@ namespace VerifiedXCore.Bitcoin.Services
             if (jobj["Allocations"] is not JArray allocs) return false;
             try { allocs.ToObject<List<VerifiedXCore.Bitcoin.Models.PoolUnlockAllocation>>(); return false; }
             catch { return true; }
+        }
+
+        /// <summary>
+        /// Node-local (the mempool and the block builder): why <paramref name="tx"/> can never be in a block at
+        /// <paramref name="height"/> (by default the next) because of its own Allocations array, which <see cref="TryRegister"/>
+        /// refuses whatever else the block holds; null otherwise. A bridge refund or unlock does not read Allocations, so its
+        /// own rules let such a transaction into the pool, where it waited unmined and was checked again for every block.
+        /// </summary>
+        public static string? UnreadableAllocationsRefusal(Transaction tx, long? height = null)
+        {
+            if (tx == null || !AppliesTo(tx.TransactionType) || string.IsNullOrWhiteSpace(tx.Data)) return null;
+            if (tx.TransactionType is TransactionType.VBTC_V2_BRIDGE_LOCK or TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_COMPLETE
+                or TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_FAIL) return null; // TryRegister reads no Allocations for these
+            // Below the height the rule is not TryRegister's (its older reader throws on such an array instead).
+            if ((height ?? ((Globals.LastBlock?.Height ?? -1) + 1)) < Globals.BridgeAllocationsDrawnHeight) return null;
+            // Judged by TryRegister itself, against a block that claims nothing yet: for these types that refuses only a
+            // transaction's own content, so the pool and the block read Data the same way.
+            var (ok, reason) = TryRegister(tx, new State(), height);
+            return !ok && reason.StartsWith(UnreadableAllocationsPrefix, StringComparison.Ordinal) ? reason : null;
         }
 
         /// <summary>A lock id as the lock look-up matches it: trimmed, any case.</summary>

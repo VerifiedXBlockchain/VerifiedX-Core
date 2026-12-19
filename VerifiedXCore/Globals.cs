@@ -1708,6 +1708,42 @@ namespace VerifiedXCore
         public static long StalledReportEvidenceHeight = long.MaxValue;
         public const long StalledReportEvidenceTestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this checkpoint the finality commitment hashes chain state only: an account row's StateRoot (the root of the
+        /// copy of the last block that wrote it on this node, which a relayer can edit outside the block hash and repair
+        /// paths stamp differently) is left out, and the first checkpoint from the height chains from nothing.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long CommitmentFormatV3Height = long.MaxValue;
+        public const long CommitmentFormatV3TestnetHeight = long.MaxValue;
+        /// <summary>
+        /// From this change point the V6 Base list's target is P (and the seats an outage suspended, still in the reference),
+        /// never a seat that has left: the hold covers the time its removal takes, not a place on the target. A change never
+        /// leaves fewer than two thirds of the reference on the contract, and a change that leaves newcomers out is signed only
+        /// after asking them. Below it the target also kept every departed seat whose bond held and every S3C leaver, so a
+        /// coalition under a third of P could hold the contract's veto. A signing rule every Base signer must apply alike, not
+        /// a rule of the VFX chain. Unset (long.MaxValue) on mainnet and testnet. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long BaseListReferenceRuleHeight = long.MaxValue;
+        public const long BaseListReferenceRuleTestnetHeight = long.MaxValue;
+        /// <summary>
+        /// From this height public key ceremonies keep going when a minority stays out: a web wallet's delegated coordinator
+        /// times each attempt itself (the owner's time carried beside it); a suspended seat's exit clock is not restarted by a
+        /// heartbeat; a re-key's 80% step needs only a strictly better key; and an S3C key's exited holder counts while its
+        /// bond holds. Unset (long.MaxValue) on mainnet and testnet. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long CeremonyLivenessHeight = long.MaxValue;
+        public const long CeremonyLivenessTestnetHeight = long.MaxValue;
+        /// <summary>
+        /// From this height a bridge lock on a watched vault is not reopened below the vault's smallest position
+        /// (BtcVaultLedger.MinPositionBtc) when an exit gives back what it drew (VBTCBridgeLockState.RestoreUnlock): what
+        /// would leave it with at least a satoshi and less than that is given back to another open lock of the vault that
+        /// had at least as much drawn, so the pool holds it and no owner is kept on the vault's ledger by a remainder no
+        /// draw may leave. Below it the lock is reopened with any remainder, as before.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long BridgeGiveBackMinimumHeight = long.MaxValue;
+        public const long BridgeGiveBackMinimumTestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this block a Bitcoin report signer without a working own Bitcoin node (BtcNodeRpc) asks nobody which blocks are
         /// valid and signs no report (Bitcoin.Attestation.Net.BtcOwnNode); before it, it is warned and asks the public explorers.
         /// Signer behaviour, not a rule of the chain: no block or transaction means anything else from it. A height so that every
@@ -1803,6 +1839,27 @@ namespace VerifiedXCore
         public static long CommitmentDefaultFieldsHeight = long.MaxValue;
         public const long CommitmentDefaultFieldsTestnetHeight = FinalityVoteTestnetHeight;
         // END ChainSecurity v2 report rules
+
+        /// <summary>
+        /// From this height the bridge locks of one block name distinct lock ids, compared as the lock store compares them
+        /// (BridgeIntraBlockGuard): a lock is stored under its id, and VerifyTX refuses an id only once a block has stored it,
+        /// so two locks of one id in one block both passed, and the second was applied as a success that stored and debited
+        /// nothing. Below it a block's locks are judged one by one as before. A node without the rule accepts a block with two
+        /// such locks that a node with it refuses, so every producer upgrades before the height is set.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it.
+        /// </summary>
+        public static long BridgeLockIdClaimHeight = long.MaxValue;
+        public const long BridgeLockIdClaimTestnetHeight = long.MaxValue;
+        /// <summary>
+        /// From this height a VBTC_V2_TRANSFER carries at most VBTCService.MaxMultiTransferInputs entries in its "Inputs",
+        /// whatever its function (TransactionValidatorService.EntryLimitRefusal): the holder limit reads the inputs of a
+        /// single-contract transfer too and looks up the vault of each, and only the multi-contract function was capped.
+        /// A single-contract transfer the wallet builds carries none. A node without the rule accepts a block with such a
+        /// transfer that a node with it refuses, so every producer upgrades before the height is set.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it.
+        /// </summary>
+        public static long TransferInputsCapHeight = long.MaxValue;
+        public const long TransferInputsCapTestnetHeight = long.MaxValue;
 
         /// <summary>Blocks between checkpoints: about ten minutes, so a withdrawal waits 13 to 23 minutes for its request to be final.</summary>
         public static long FinalityEpochBlocks = FinalityEpochStandardBlocks;

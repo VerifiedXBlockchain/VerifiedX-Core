@@ -409,7 +409,8 @@ namespace VerifiedXCore.Data
                         ValidatorAnswer = valAnswer
                     };
                     // From the VRF height: the producer's proof over its height's seed and the chain's mix, both hashed.
-                    if (!BlockVrf.Attach(block, Globals.LastBlock, AccountData.GetSingleAccount(Globals.ValidatorAddress)?.GetKey ?? ""))
+                    var vrfKey = KeyParsing.SigningKeyBytesFromStored(AccountData.GetSingleAccount(Globals.ValidatorAddress)?.GetKey);
+                    if (!BlockVrf.Attach(block, Globals.LastBlock, vrfKey == null ? "" : Convert.ToHexString(vrfKey)))
                     {
                         ErrorLogUtility.LogError("No VRF proof could be made for this block: its seed or the previous block's mix is not known.", "BlockchainData.CraftBlock_V5()");
                         return null;
@@ -531,7 +532,8 @@ namespace VerifiedXCore.Data
                         ValidatorAnswer = valAnswer
                     };
                     // From the VRF height: the producer's proof over its height's seed and the chain's mix, both hashed.
-                    if (!BlockVrf.Attach(block, Globals.LastBlock, AccountData.GetSingleAccount(Globals.ValidatorAddress)?.GetKey ?? ""))
+                    var vrfKey = KeyParsing.SigningKeyBytesFromStored(AccountData.GetSingleAccount(Globals.ValidatorAddress)?.GetKey);
+                    if (!BlockVrf.Attach(block, Globals.LastBlock, vrfKey == null ? "" : Convert.ToHexString(vrfKey)))
                     {
                         ErrorLogUtility.LogError("No VRF proof could be made for this block: its seed or the previous block's mix is not known.", "BlockchainData.CraftBlock_V5()");
                         return null;
