@@ -3312,6 +3312,14 @@ namespace VerifiedXCore.Bitcoin.Services
         /// For a wallet that signs elsewhere (VBTCController.ExecuteS3CVaultMoveRaw): the owner's signed start, share
         /// distribution and delegation of this ceremony (UID <paramref name="keyUid"/>) to this node's single-use coordinator key.
         /// </param>
+        /// <summary>
+        /// A move's ceremony runs with exactly the <paramref name="named"/> S3C validators its request names, or not at all: the
+        /// chain takes its key only from that set. A participant that failed a recent ceremony is kept rather than left out, and
+        /// an attempt that loses one ends the run with this reason instead of running again with fewer.
+        /// </summary>
+        internal static string? S3CMoveShortfall(int named, int participants) =>
+            participants == named ? null : $"A move is made by exactly the {named} S3C validators its request names.";
+
         public static async Task<(bool, string)> LeadS3CVaultMove(string scUID, string ownerAddress,
             VerifiedXCore.Bitcoin.FROST.Models.PreSignedLeaderAuth? preSigned = null, string? keyUid = null)
         {
@@ -3339,7 +3347,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.RekeyThresholdPercent, // an S3C key signs at the re-key share, pair rule or not
                     preSignedAuths: preSigned == null ? null : new List<VerifiedXCore.Bitcoin.FROST.Models.PreSignedLeaderAuth> { preSigned },
                     // Exactly the named set or nothing: a remembered failure or a rerun must not leave one out.
-                    participantShortfall: n => n == named.Count ? null : $"A move is made by exactly the {named.Count} S3C validators its request names.",
+                    participantShortfall: n => S3CMoveShortfall(named.Count, n),
                     rekeyOf: scUID, newContractUid: () => Attestation.BtcVaultKeys.NewKeyUid(key, ownerAddress));
                 var result = run.Result;
                 if (result == null || string.IsNullOrEmpty(run.ContractUID)) return (false, run.Error ?? "the key ceremony did not complete");

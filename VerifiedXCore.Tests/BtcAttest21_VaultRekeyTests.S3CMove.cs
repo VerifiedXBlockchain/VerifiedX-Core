@@ -9,6 +9,9 @@ using VerifiedXCore.Bitcoin.Services;
 using VerifiedXCore.Data;
 using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
+using VerifiedXCore.Bitcoin.Models;
+using VerifiedXCore.Services;
+using VerifiedXCore.Utilities;
 using Xunit;
 using VfxBlock = VerifiedXCore.Models.Block;
 using VfxTx = VerifiedXCore.Models.Transaction;
@@ -304,6 +307,13 @@ namespace VerifiedXCore.Tests
                     .Select(k => new { k.ScriptHex, k.Generation, k.RetiredAtVfxHeight, k.MoveRequestedAtVfxHeight, k.MoveTo, k.MovedToBefore, k.EligibleWhenDue, k.Holders, k.KeyUID }));
                 var live = (Keys(), string.Join(",", SweepsFrom(vault, before.ScriptHex)));
 
+                // A snapshot's copy of the rows, put back over wiped state: the same keys, eligibility and sweep.
+                await StateSnapshotService.UpdateCycleAsync(Tip);
+                var slot = StateSnapshotService.GetSlots().Single(x => x.Height == Tip);
+                VerifiedXCore.Utilities.BlockRollbackUtility.WipeChainDerivedState();
+                Assert.True(StateSnapshotService.RestoreSlotToLive(slot.SlotId));
+                Assert.True(live == (Keys(), string.Join(",", SweepsFrom(vault, before.ScriptHex))), "after a snapshot restore");
+
                 var blocks = AppliedBlocks.ToList();
                 VerifiedXCore.Utilities.BlockRollbackUtility.WipeChainDerivedState();
                 SeedAccounts();
@@ -443,6 +453,44 @@ namespace VerifiedXCore.Tests
             finally { (Globals.S3CVaultMoveHeight, Globals.VaultKeyPairHeight) = prior; }
         }
 
+        /// <summary>
+        /// A move's ceremony keeps a named validator that failed a recent ceremony (the chain takes the key only from the whole
+        /// set), and an attempt that loses one ends the run with the move's reason instead of running again with fewer. Driven
+        /// through the ceremony runner with the move's own participation rule.
+        /// </summary>
+        [Fact]
+        public async Task AMovesCeremony_KeepsARememberedFailure_AndStopsRatherThanRunWithFewer()
+        {
+            var priorLibrary = Globals.FrostFFIAvailable;
+            var named = _bigPool.Select(p => new VBTCValidator { ValidatorAddress = p.Address, IPAddress = "10.0.0.1" }).ToList();
+            var seen = new List<List<string>>();
+            try
+            {
+                Globals.FrostFFIAvailable = true;
+                FrostMPCService.RecentDkgFailures[named[0].ValidatorAddress] = (TimeUtil.GetTime() + 600, "failed a ceremony before");
+                FrostMPCService.AttemptRunnerForTests = (uid, session, participants, auth) =>
+                {
+                    seen.Add(participants.Select(p => p.ValidatorAddress).ToList());
+                    var attempt = new FrostMPCService.DkgAttempt { Error = "one did not finish" };
+                    attempt.Failed[participants[1].ValidatorAddress] = "did not finish the key ceremony";
+                    return Task.FromResult(attempt);
+                };
+
+                var run = await FrostMPCService.CoordinateDKGCeremony("move-key", Minter.Address, named, FrostDkgAttestation.RekeyThresholdPercent,
+                    participantShortfall: n => VBTCService.S3CMoveShortfall(named.Count, n), rekeyOf: "vault");
+
+                Assert.Equal(named.Select(v => v.ValidatorAddress), Assert.Single(seen));     // all five, the remembered one too; one attempt
+                Assert.Null(run.Result);
+                Assert.Contains($"exactly the {named.Count} S3C validators", run.Error);
+            }
+            finally
+            {
+                Globals.FrostFFIAvailable = priorLibrary;
+                FrostMPCService.AttemptRunnerForTests = null;
+                FrostMPCService.RecentDkgFailures.Clear();
+            }
+        }
+
         /// <summary>A block producer keeps one of a move request and a re-key of the same vault, as block validation does.</summary>
         [Fact]
         public async Task TheProducer_KeepsOneOfAMoveRequestAndARekeyOfOneVault()
@@ -456,8 +504,10 @@ namespace VerifiedXCore.Tests
                 var again = MoveBy(Minter, vault, _otherPool.Select(p => p.Address));
                 var rekey = RekeyTx(vault, S3C(vault, _pool, FrostDkgAttestation.RekeyThreshold(3), Minter.Address).Proof);
 
-                var kept = BtcAttestBlockRules.KeepOnePerBlock(new List<VfxTx> { again, rekey });
+                // Through the proposal's closing passes, as the producer runs them on its approved transactions.
+                var kept = VerifiedXCore.Data.TransactionData.ClosingPasses(new List<VfxTx> { again, rekey });
                 Assert.Single(kept);
+                Assert.Single(VerifiedXCore.Data.TransactionData.ClosingPasses(new List<VfxTx> { rekey, again }));
             }
             finally { Globals.S3CVaultMoveHeight = prior; }
         }
