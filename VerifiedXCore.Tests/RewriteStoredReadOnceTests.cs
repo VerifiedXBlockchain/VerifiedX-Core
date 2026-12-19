@@ -254,13 +254,17 @@ namespace VerifiedXCore.Tests
             }
         }
 
-        /// <summary>Code that reads the clock may answer differently later, so its features are read every time, as before.</summary>
+        /// <summary>
+        /// Code that calls something outside it besides the clock (a random number here) may answer differently on another
+        /// node or later, so its features are read every time, as before. (Code whose one outside call is the clock is kept
+        /// per clock: AClockOnlyBody_IsReadOncePerTipAtAdmission_AndOncePerBlockClockInABlock.)
+        /// </summary>
         [Fact]
         public async Task AStoredBodyThatIsNotTimeless_IsReadEachTime()
         {
             var uid = NewUid();
             var source = NEW29_ContractCodeTests.Source(Evolving(uid, "first")).Replace("\r\n", "\n");
-            var stored = Stored(uid, NEW29_ContractCodeTests.Body(source + "\nfunction Clock() : bool {\n return dateProc(\"1\")\n}\n"));
+            var stored = Stored(uid, NEW29_ContractCodeTests.Body(source + "\nfunction Roll() : int {\n return rand(5)\n}\n"));
             Assert.False(LedgerIntegrityRules.ContractCodeIsTimeless(stored));
             TipAtGate();
 
@@ -483,21 +487,64 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public void TheKeptAnswersAreBounded()
+        public void TheKeptAnswersAreBounded_InTwoGenerations()
         {
             LedgerIntegrityRules.MaxStoredFeatureReads = 2;
-            var calls = Enumerable.Range(0, 3).Select(_ =>
+            var calls = Enumerable.Range(0, 5).Select(_ =>
             {
                 var uid = NewUid();
                 return (Body: Stored(uid, Evolving(uid, "first")), Update: Call("Update()", uid, "", _owner, _owner.Address));
             }).ToList();
             foreach (var call in calls)
                 Assert.StartsWith(RoyaltyRefusal, LedgerIntegrityRules.RoyaltyUnchangedByRewrite(call.Update, Gate - 1));
-            // The third answer started the record again: the first is read again, the third is still kept.
+            // Two generations of two: the first two were dropped when the fifth came in, the third and fourth are still kept.
             Assert.StartsWith(RoyaltyRefusal, LedgerIntegrityRules.RoyaltyUnchangedByRewrite(calls[0].Update, Gate - 1));
             Assert.StartsWith(RoyaltyRefusal, LedgerIntegrityRules.RoyaltyUnchangedByRewrite(calls[2].Update, Gate - 1));
             Assert.Equal(2, Reads(calls[0].Body));
             Assert.Equal(1, Reads(calls[2].Body));
+        }
+
+        /// <summary>A body's timeless verdict is worked out from its text once, whoever asks: a parse, not one per call.</summary>
+        [Fact]
+        public void ATimelessVerdict_IsParsedOncePerBody()
+        {
+            var uid = NewUid();
+            var body = Evolving(uid, "verdict " + uid);
+            var before = LedgerIntegrityRules.TimelessParses;
+            for (var i = 0; i < 5; i++) Assert.False(LedgerIntegrityRules.ContractCodeIsTimeless(body));
+            Assert.False(LedgerIntegrityRules.ContractCodeIsTimeless(body, LedgerIntegrityRules.BodyDigest(body)));
+            Assert.Equal(1, LedgerIntegrityRules.TimelessParses - before);
+        }
+
+        /// <summary>
+        /// A body whose one outside call is the clock is read once per tip at admission and once per block clock in a block:
+        /// its features are the same for the same clock. Two blocks with different times each read it.
+        /// </summary>
+        [Fact]
+        public async Task AClockOnlyBody_IsReadOncePerTipAtAdmission_AndOncePerBlockClockInABlock()
+        {
+            var uid = NewUid();
+            var source = NEW29_ContractCodeTests.Source(Evolving(uid, "clock")).Replace("\r\n", "\n");
+            var body = Stored(uid, NEW29_ContractCodeTests.Body(source + "\nfunction Clock() : bool\n{\n   return dateProc(\"1\")\n}\n"));
+            Assert.False(LedgerIntegrityRules.ContractCodeIsTimeless(body));
+            TipAtGate();
+            for (var i = 0; i < 5; i++)
+            {
+                var (ok, why) = await Admit(Call("Update()", uid, "", _owner, _owner.Address));
+                Assert.False(ok);
+                Assert.StartsWith(RoyaltyRefusal, why);
+            }
+            Assert.Equal(1, Reads(body));
+
+            var update = Call("Update()", uid, "", _owner, _owner.Address);
+            var t = TimeUtil.GetTime();
+            foreach (var time in new[] { t, t, t + 600 })
+            {
+                var (ok, why) = await TransactionValidatorService.VerifyTX(update, blockVerify: true, blockHeight: Gate, blockTimestamp: time);
+                Assert.False(ok);
+                Assert.StartsWith(RoyaltyRefusal, why);
+            }
+            Assert.Equal(3, Reads(body));                                                  // the tip's read, then one per block time
         }
     }
 }
