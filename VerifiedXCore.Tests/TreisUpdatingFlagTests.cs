@@ -179,6 +179,42 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A step whose own catch answers for a stored row that no longer decodes (as a rule's catch-all does) does not hide it:
+        /// the fault is noted where it is thrown, so a judgement watching for this node's faults (VerifyTX) reaches no verdict
+        /// and the block's apply is incomplete. A data fault swallowed the same way is still nobody's.
+        /// </summary>
+        [Fact]
+        public async Task AStoreDecodeFailureACatchSwallows_IsStillAFaultOfThisNode()
+        {
+            DbContext.DB_SmartContractStateTrei.GetCollection(DbContext.RSRV_SCSTATE_TREI)
+                .Insert(new LiteDB.BsonDocument { ["SmartContractUID"] = "swallowed:uid", ["Nonce"] = "not a number" });
+            static void ReadAndSwallow() { try { SmartContractStateTrei.GetSmartContractState("swallowed:uid"); } catch (Exception) { } }
+            static void DataFaultSwallowed() { try { throw new FormatException("what the transaction says"); } catch (Exception) { } }
+
+            using (var watch = NodeStateFaultException.Watching())
+            {
+                DataFaultSwallowed();
+                Assert.Null(watch.Seen);
+                ReadAndSwallow();
+                Assert.NotNull(watch.Seen);
+            }
+
+            var prior = StateData.BlockStartFailedAtHeight;
+            try
+            {
+                StateData.TxApplyForTests = _ => DataFaultSwallowed();
+                Assert.True(await StateData.UpdateTreis(new Block { Height = 12, StateRoot = "sr", Transactions = new List<Transaction> { new Transaction { Hash = "t12", FromAddress = "xA", ToAddress = "xB", Amount = 1M } } }));
+                StateData.TxApplyForTests = _ => ReadAndSwallow();
+                Assert.False(await StateData.UpdateTreis(new Block { Height = 13, StateRoot = "sr", Transactions = new List<Transaction> { new Transaction { Hash = "t13", FromAddress = "xA", ToAddress = "xB", Amount = 1M } } }));
+            }
+            finally
+            {
+                StateData.TxApplyForTests = null;
+                StateData.BlockStartFailedAtHeight = prior;
+            }
+        }
+
+        /// <summary>
         /// A write the *Safe wrappers swallow inside a block's apply: on a collection of the state and from this node's
         /// storage it makes the apply incomplete; a throw the transaction's data could cause, or one on a collection that
         /// is not state, changes nothing.

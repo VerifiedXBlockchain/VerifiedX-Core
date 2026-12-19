@@ -243,9 +243,16 @@ namespace VerifiedXCore.Data
         /// </summary>
         internal static bool IsStoreDecodeFailure(Exception e)
         {
+            try { return IsStoreDecodeFailure(new System.Diagnostics.StackTrace(e, false)); }
+            catch (Exception) { return false; }
+        }
+
+        /// <summary>Whether a stack passes through LiteDB's mapper reading a stored document back into a class.</summary>
+        internal static bool IsStoreDecodeFailure(System.Diagnostics.StackTrace trace)
+        {
             try
             {
-                foreach (var frame in new System.Diagnostics.StackTrace(e, false).GetFrames() ?? Array.Empty<System.Diagnostics.StackFrame>())
+                foreach (var frame in trace.GetFrames() ?? Array.Empty<System.Diagnostics.StackFrame>())
                     if (frame.GetMethod() is { } method && method.DeclaringType == typeof(LiteDB.BsonMapper)
                         && (method.Name == nameof(LiteDB.BsonMapper.Deserialize) || method.Name == nameof(LiteDB.BsonMapper.ToObject)))
                         return true;
@@ -579,6 +586,9 @@ namespace VerifiedXCore.Data
 
             foreach(var tx in txList)
             {
+                // A fault of this node met while the transaction applies, even one a step's own catch answered for (a stored
+                // row that no longer decodes): the transaction did not apply in full here.
+                using var txFaults = NodeStateFaultException.Watching();
                 try
                 {
                     TxApplyForTests?.Invoke(tx);
@@ -1188,6 +1198,7 @@ namespace VerifiedXCore.Data
                     if (tx.TransactionType == TransactionType.VBTC_V2_BTC_STALLED_REPORT)
                         VerifiedXCore.Bitcoin.Attestation.BtcReportOutage.Apply(tx, block.Height);
 
+                    if (txFaults.Seen is { } swallowed) throw swallowed;
                     txTreiUpdateSuccessCount += 1;
                 }
                 catch(Exception ex)
