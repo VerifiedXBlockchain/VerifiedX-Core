@@ -1809,10 +1809,11 @@ namespace VerifiedXCore
         public static long MaxBlockContractReadWork = 12_000_000;
         /// <summary>
         /// From this height a bridge lock on a watched vault is not reopened below the vault's smallest position
-        /// (BtcVaultLedger.MinPositionBtc) when an exit gives back what it drew (VBTCBridgeLockState.RestoreUnlock): what
-        /// would leave it with at least a satoshi and less than that is given back to another open lock of the vault that
-        /// had at least as much drawn, so the pool holds it and no owner is kept on the vault's ledger by a remainder no
-        /// draw may leave. Below it the lock is reopened with any remainder, as before.
+        /// (BtcVaultLedger.MinPositionBtc) one per give-back when an exit gives back what it drew (VBTCBridgeLockState.RestoreUnlocks):
+        /// an exit's give-backs on a vault that would each leave their lock with at least a satoshi and less than that are added
+        /// up and given to locks of the vault in turn, each up to what it has drawn, so at most one lock per exit and vault is
+        /// left below the minimum; and a give-back that finds less drawn on its lock than it returns passes the rest to the
+        /// vault's other locks instead of being clamped at zero. Below it each lock is reopened with its own remainder, as before.
         /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
         /// </summary>
         public static long BridgeGiveBackMinimumHeight = long.MaxValue;
@@ -1958,6 +1959,19 @@ namespace VerifiedXCore
         /// </summary>
         public static long PrivateTxEntryLimitsHeight = long.MaxValue;
         public const long PrivateTxEntryLimitsTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height a block's transaction that is neither private nor an attestation names no more contracts in its
+        /// Data than its kind does when a wallet or caster makes it (TransactionValidatorService.ContractsNamedRefusal),
+        /// counted whatever the value of each contract field, before any is looked up (TransactionValidatorService.VerifyTX):
+        /// the exactness rule (LedgerIntegrityRules.ContractUids) looks up each one before the sender's nonce and balance are
+        /// checked. Admission, raw submission and the block builder judge the count at every height (choices of this node). A
+        /// node without the rule accepts a block with such a transaction that a node with it refuses, so every producer
+        /// upgrades before the height is set.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it.
+        /// </summary>
+        public static long TransparentContractsNamedHeight = long.MaxValue;
+        public const long TransparentContractsNamedTestnetHeight = long.MaxValue;
 
         /// <summary>Blocks between checkpoints: about ten minutes, so a withdrawal waits 13 to 23 minutes for its request to be final.</summary>
         public static long FinalityEpochBlocks = FinalityEpochStandardBlocks;

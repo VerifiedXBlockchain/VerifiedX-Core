@@ -172,6 +172,9 @@ namespace VerifiedXCore.Services
             // so a restore refuses the block the same way; what changes the verdict is a newer record, which is asked for.
             if (Bitcoin.Services.BridgeCasterConsensus.IsCommitteeRefusalApartFromState(reason))
                 return false;
+            // Too many contracts named: read from the transaction alone, refused the same on every node.
+            if (reason.StartsWith(TransactionValidatorService.ContractsNamedPrefix, StringComparison.Ordinal))
+                return false;
             return true;
         }
 

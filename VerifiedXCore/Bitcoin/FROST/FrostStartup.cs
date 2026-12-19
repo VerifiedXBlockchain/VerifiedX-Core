@@ -68,6 +68,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                         // Whether this validator has its own validating Bitcoin node (None, Unusable, Working; NotStarted before it
                         // follows Bitcoin): what is counted before a release requires one of every report signer. No address.
                         BtcOwnNode = VerifiedXCore.Bitcoin.Attestation.Net.BtcLightClient.Current?.OwnNodeState.ToString() ?? "NotStarted",
+                        // It takes a web wallet's start delegated to a coordinator key below the signed-start height.
+                        DelegatedStarts = true,
                         Timestamp = TimeUtil.GetTime()
                     }, Formatting.Indented);
                     await context.Response.WriteAsync(response);
@@ -821,7 +823,12 @@ namespace VerifiedXCore.Bitcoin.FROST
                             {
                                 // A copy without the leader's full signature may have opened it: the signed one makes it the
                                 // leader's (its Round 2 set and shares then come from the leader only).
-                                if (leaderSignedStart) { alreadyOpen.LeaderSigned = true; alreadyOpen.ContentSigner = contentSigner; }
+                                if (leaderSignedStart && !FrostSessionStorage.MakeLeaderSigned(alreadyOpen, contentSigner, TimeUtil.GetTime()))
+                                {
+                                    context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+                                    await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = LeaderPlacesFullReason }));
+                                    return;
+                                }
                                 context.Response.StatusCode = StatusCodes.Status200OK;
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new
                                 {
@@ -1077,15 +1084,19 @@ namespace VerifiedXCore.Bitcoin.FROST
                             {
                                 // A copy with other content, unsigned and under this leader, that got here first: the signed start,
                                 // every check passed, takes its place.
+                                // Its leader's and its network's places are counted again with it, as for a start kept fresh below,
+                                // in one step with the swap and the room's settlement.
+                                var overLeaderPlaces = false;
                                 var replaced = leaderSignedStart
-                                    ? FrostSessionStorage.ReplaceWithSignedStart(session, startBodyHash, kept => SettleDkgPlace(dkgPlaceTaken, kept, request.LeaderAddress))
+                                    ? FrostSessionStorage.ReplaceWithSignedStart(session, startBodyHash, kept => SettleDkgPlace(dkgPlaceTaken, kept, request.LeaderAddress), dkgNow, out overLeaderPlaces)
                                     : null;
                                 if (replaced != null)
                                 {
                                     if (replaced == false)
                                     {
                                         context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
-                                        await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = string.IsNullOrEmpty(request.RekeyOf) ? FrostSessionStorage.DkgRoomFullReason : FrostSessionStorage.RekeyRoomFullReason }));
+                                        await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = overLeaderPlaces ? LeaderPlacesFullReason
+                                            : string.IsNullOrEmpty(request.RekeyOf) ? FrostSessionStorage.DkgRoomFullReason : FrostSessionStorage.RekeyRoomFullReason }));
                                         return;
                                     }
 
@@ -1100,7 +1111,12 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 // The same start, a copy of which got here a moment earlier: answered as accepted.
                                 if (FrostSessionStorage.DKGSessions.TryGetValue(request.SessionId, out var raced) && raced.StartBodyHash == startBodyHash && !raced.IsAborted)
                                 {
-                                    if (leaderSignedStart) raced.LeaderSigned = true;
+                                    if (leaderSignedStart && !FrostSessionStorage.MakeLeaderSigned(raced, contentSigner, TimeUtil.GetTime()))
+                                    {
+                                        context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+                                        await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = LeaderPlacesFullReason }));
+                                        return;
+                                    }
                                     context.Response.StatusCode = StatusCodes.Status200OK;
                                     await context.Response.WriteAsync(JsonConvert.SerializeObject(new
                                     {
@@ -1127,6 +1143,14 @@ namespace VerifiedXCore.Bitcoin.FROST
                                     Success = false,
                                     Message = "This leader runs a ceremony for this UID that it signed in full; a start for it without that signature is not the leader's."
                                 }));
+                                return;
+                            }
+
+                            // Its leader's and its network's places, counted again now that it holds one (starts at once).
+                            if (!FrostSessionStorage.SettleLeaderPlaces(session, dkgNow))
+                            {
+                                context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = LeaderPlacesFullReason }));
                                 return;
                             }
 
@@ -1801,7 +1825,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 var myKeySingle = FrostShareCrypto.LocalValidatorPrivateKey();
                                 if (myIdSingle != null && myKeySingle != null
                                     && FrostShareCrypto.TryOpen(share.EncryptedShare, myKeySingle, share.SessionId, myIdSingle, out var openedSingle))
-                                    session.ReceivedSharesJson.TryAdd(share.FromValidatorAddress, openedSingle);
+                                    FrostSessionStorage.TakeDkgShare(session, share.FromValidatorAddress, openedSingle);
                                 else
                                     LogUtility.Log($"[FROST] Refused a DKG share from {share.FromValidatorAddress} that is not sealed to this validator", "FrostStartup.DKGShare");
                             }
@@ -4658,8 +4682,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                             LogUtility.Log($"[FROST] Share from {senderAddr} does not match its Round 1 commitment.", "FrostStartup.DKGSharesBatch");
                             continue;
                         }
-                        session.ReceivedSharesJson.TryAdd(senderAddr, shareForMe);
-                        sharesExtracted++;
+                        if (FrostSessionStorage.TakeDkgShare(session, senderAddr, shareForMe)) sharesExtracted++;
                     }
                     else
                     {
@@ -4805,6 +4828,9 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// Settles the place a kept start took in a full room of creations or re-keys (FrostSessionStorage.SettleDkgPlace) and
         /// says so. False when there was none to take after all: the start's session is given up and the start refused.
         /// </summary>
+        /// <summary>The refusal of a start whose leader or network holds as many places as its cap, counted once it is kept.</summary>
+        internal const string LeaderPlacesFullReason = "Too many open DKG sessions for this leader or its network. Finish or abandon them first.";
+
         private static bool SettleDkgPlace(DKGSession? chosen, DKGSession kept, string leaderAddress)
         {
             var settled = FrostSessionStorage.SettleDkgPlace(chosen, kept, TimeUtil.GetTime(), out var gaveUp);
