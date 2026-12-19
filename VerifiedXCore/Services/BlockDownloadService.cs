@@ -253,6 +253,12 @@ namespace VerifiedXCore.Services
         /// </summary>
         public const int MAX_TIP_REFETCHES_WITHOUT_PROGRESS = 25;
 
+        /// <summary>
+        /// How long the staged blocks may stay over <see cref="MaxDownloadBuffer"/> before the peer holding the lowest
+        /// pending request is dropped and the run ends. Test seam.
+        /// </summary>
+        internal static long StaleBufferWaitSeconds = 30;
+
         /// <summary>Ask any running download loop to yield at its next iteration.</summary>
         public static void RequestAbort() => _abortRequested = true;
 
@@ -434,15 +440,17 @@ namespace VerifiedXCore.Services
                                 var DownloadBuffer = BlockStaging.StagedBytes();
                                 if (DownloadBuffer > MaxDownloadBuffer)
                                 {
-                                    if (TimeUtil.GetTime() - coolDownTime > 30 && taskDict.Keys.Any())
+                                    if (TimeUtil.GetTime() - coolDownTime > StaleBufferWaitSeconds && taskDict.Keys.Any())
                                     {
                                         var staleHeight = taskDict.Keys.Min();
                                         var staleTask = taskDict[staleHeight];
                                         if (Globals.Nodes.TryRemove(staleTask.ipAddress, out var staleNode) && staleNode.Connection != null)
                                             _ = staleNode.Connection.DisposeAsync();
                                         taskDict.TryRemove(staleHeight, out _);
-                                        heightToDownload = Math.Min(heightToDownload, staleHeight);
-                                        coolDownTime = TimeUtil.GetTime();
+                                        // One such drop ends this run, as it always did (disposing the running task here
+                                        // threw): it is never repeated within a run.
+                                        exitRequested = true;
+                                        break;
                                     }
                                 }
                                 else

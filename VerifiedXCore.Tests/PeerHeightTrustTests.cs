@@ -474,6 +474,66 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task With_the_staged_blocks_over_the_buffer_one_pending_requests_peer_is_dropped_and_the_run_ends()
+        {
+            const long tip = 5_000;
+            var priorNodes = Globals.Nodes.ToArray();
+            var priorTip = Globals.LastBlock;
+            var priorMax = P2PClient.MaxHeight();
+            var priorSynced = Globals.IsChainSynced;
+            var priorWait = BlockDownloadService.StaleBufferWaitSeconds;
+            BlockPeerHub.Asked.Clear();
+            BlockPeerHub.AnsweredAtOnce = tip + 1;
+            BlockPeerHub.Held = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            var (host, connect, connections) = BlockPeers();
+            try
+            {
+                // Blocks far above the tip, staged as downloads are, holding more than the buffer: about 10 MB each.
+                BlockDownloadService.BlockDict.Clear();
+                for (var i = 0; i < 6; i++)
+                    Assert.True(BlockStaging.Stage(new Block { Height = tip + 50 + i, Hash = $"big-{i}", PrevHash = "0", ChainRefId = "x",
+                        ValidatorAnswer = new string('p', 10_000_000), Transactions = new List<Transaction>() }, "10.0.0.9"));
+                Assert.True(BlockStaging.StagedBytes() > BlockDownloadService.MaxDownloadBuffer);
+
+                // Two peers at different heights: the tip's next block goes to one and is answered (refused) at once, the
+                // block after it to the other and stays pending.
+                var a = await connect("10.0.0.1", tip + 60);
+                var b = await connect("10.0.0.2", tip + 61);
+                Globals.Nodes.Clear();
+                Globals.Nodes[a.NodeIP] = a;
+                Globals.Nodes[b.NodeIP] = b;
+                Globals.LastBlock = new Block { Height = tip, Hash = "tip" };
+                Globals.IsChainSynced = false;
+                P2PClient.UpdateMaxHeight(tip + 61);
+                BlockDownloadService.StaleBufferWaitSeconds = -1; // over the buffer for as long as it takes
+
+                await BlockDownloadService.GetAllBlocks().WaitAsync(TimeSpan.FromSeconds(30));
+
+                // The peer of the one pending request was dropped, once, and the run ended: nothing more was asked.
+                Assert.Equal(new[] { ("10.0.0.1", tip + 1), ("10.0.0.2", tip + 2) }, BlockPeerHub.Asked.OrderBy(x => x.Height).ToArray());
+                Assert.Equal(new[] { "10.0.0.1" }, Globals.Nodes.Keys.ToArray());
+                Assert.True(SpinWait.SpinUntil(() => b.Connection.State != HubConnectionState.Connected, TimeSpan.FromSeconds(5)));
+                await Task.Delay(300);
+                Assert.Equal(2, BlockPeerHub.Asked.Count);
+            }
+            finally
+            {
+                BlockDownloadService.StaleBufferWaitSeconds = priorWait;
+                BlockPeerHub.Held.TrySetResult();
+                foreach (var connection in connections) await connection.DisposeAsync();
+                await host.StopAsync(TimeSpan.FromSeconds(2));
+                host.Dispose();
+                BlockDownloadService.BlockDict.Clear();
+                await BlockValidatorService.ValidateBlocks(true);
+                Globals.Nodes.Clear();
+                foreach (var (ip, node) in priorNodes) Globals.Nodes[ip] = node;
+                Globals.LastBlock = priorTip;
+                Globals.IsChainSynced = priorSynced;
+                P2PClient.UpdateMaxHeight(priorMax);
+            }
+        }
+
+        [Fact]
         public async Task An_operators_ban_on_a_validator_IP_says_it_did_nothing()
         {
             const string validatorIp = "198.51.100.77";
