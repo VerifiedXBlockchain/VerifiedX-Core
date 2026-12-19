@@ -1142,11 +1142,11 @@ namespace VerifiedXCore.Utilities
             {
                 block.Version, block.PrevHash, block.Timestamp, block.Validator, block.TotalValidators, block.ValidatorAnswer, block.ChainRefId,
                 block.VrfProof, block.VrfMix,
-                block.MembershipRun?.Select(r => r == null ? null : new object?[]
-                {
-                    r.RecordSeq, r.RecordHash, r.Signatures?.Select(s => s == null ? null : new[] { s.SignerAddress, s.Signature }).ToList(),
-                }).ToList(),
             }));
+            // Each carried membership record whole, its body too: the block hash covers a record's sequence, hash and
+            // signatures only, and the contents check judges its body, so a copy with another body under the same hash is
+            // another copy.
+            text.Append(JsonConvert.SerializeObject(block.MembershipRun));
             foreach (var t in block.Transactions ?? new List<Transaction>())
                 text.Append(JsonConvert.SerializeObject(new object?[]
                 {

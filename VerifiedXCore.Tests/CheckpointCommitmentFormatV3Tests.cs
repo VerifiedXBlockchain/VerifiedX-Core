@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using VerifiedXCore.Bitcoin.Attestation;
 using VerifiedXCore.Data;
 using VerifiedXCore.Models;
@@ -114,6 +116,55 @@ namespace VerifiedXCore.Tests
             Assert.Null(Votes().FindById($"{epoch - 30}|xV"));
             Assert.NotNull(Votes().FindById($"{epoch - 10}|xV"));
             Assert.True(Finality.VotedSince("xV", epoch - 20));
+        }
+
+        /// <summary>
+        /// A vote pruned on the node goes from its snapshot slots as each is next updated: a slot no longer keeps every vote ever
+        /// carried, and a restore does not bring them back.
+        /// </summary>
+        [Fact]
+        public async System.Threading.Tasks.Task APrunedVote_LeavesTheSnapshotSlotsToo()
+        {
+            Vote(10);
+            Vote(70);
+            for (var i = 1; i <= SnapshotManifest.SlotCount; i++)
+            {
+                StateTreiStatusService.SetSynced(i * 10);
+                await StateSnapshotService.UpdateCycleAsync(i * 10, $"h{i * 10}");
+            }
+            bool InAnySlot(string id) => Enumerable.Range(1, SnapshotManifest.SlotCount)
+                .Any(i => DbContext.DB_Snapshot.GetCollection($"s{i}_fnvotes").FindById(id) != null);
+            Assert.True(InAnySlot("10|xV"));
+
+            Finality.PruneVotesBelow(50);
+            for (var i = SnapshotManifest.SlotCount + 1; i <= 2 * SnapshotManifest.SlotCount; i++)
+            {
+                StateTreiStatusService.SetSynced(i * 10);
+                await StateSnapshotService.UpdateCycleAsync(i * 10, $"h{i * 10}");
+            }
+            Assert.False(InAnySlot("10|xV"));
+            Assert.True(InAnySlot("70|xV"));
+        }
+
+        /// <summary>
+        /// A copy whose carried membership record has another body under the same sequence, hash and signatures is another copy:
+        /// refused for that body, it counts against nobody, since its producer served the other one.
+        /// </summary>
+        [Fact]
+        public void ACopyWhoseMembershipRecordBodyDiffers_IsAnotherCopy()
+        {
+            CasterMembershipRecord Record(string caster) => new()
+            {
+                RecordSeq = 3, RecordHash = "the-same-hash", Casters = new List<CasterInfo> { new() { Address = caster, PeerIP = "10.0.0.1", PublicKey = "04ab" } },
+                Signatures = new List<RecordSignature> { new() { SignerAddress = "xS", Signature = "sig" } },
+            };
+            Block Copy(string caster) => new() { Height = 50, Hash = "block-hash", MerkleRoot = "root", Transactions = new List<Transaction>(), MembershipRun = new List<CasterMembershipRecord> { Record(caster) } };
+            var served = Copy("xHonest");
+            var relayed = Copy("xSwapped");
+            Assert.NotEqual(VerifiedXCore.Utilities.ProofUtility.CopyFingerprint(served), VerifiedXCore.Utilities.ProofUtility.CopyFingerprint(relayed));
+            VerifiedXCore.Utilities.ProofUtility.NoteServedByProducer(served);
+            Assert.False(VerifiedXCore.Utilities.ProofUtility.WasServedByItsProducer(relayed.Hash, relayed.Height, VerifiedXCore.Utilities.ProofUtility.CopyFingerprint(relayed)));
+            Assert.True(VerifiedXCore.Utilities.ProofUtility.WasServedByItsProducer(served.Hash, served.Height, VerifiedXCore.Utilities.ProofUtility.CopyFingerprint(served)));
         }
     }
 }
