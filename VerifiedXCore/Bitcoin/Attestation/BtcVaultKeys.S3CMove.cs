@@ -48,7 +48,43 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             var set = FrostDkgAttestation.Canonical(participants);
             if (key.MoveTo != null && set.SequenceEqual(key.MoveTo, StringComparer.Ordinal)) return true;
-            return anyNamedBefore && key.MovedToBefore != null && key.MovedToBefore.Contains(string.Join(",", set), StringComparer.Ordinal);
+            var joined = string.Join(",", set);
+            return anyNamedBefore && key.MovedToBefore != null && key.MovedToBefore.Any(e => SetOf(e) == joined);
+        }
+
+        /// <summary>
+        /// Whether <paramref name="owner"/> named <paramref name="participants"/> for the move of <paramref name="key"/>: the
+        /// set named last by the owner that named it, or with <paramref name="anyNamedBefore"/> one it named before. A key made
+        /// on another branch names in its proof the owner that led its ceremony, which is the owner that named its set, also
+        /// after the vault has changed hands since.
+        /// </summary>
+        public static bool MoveNamedBy(VaultDepositScriptRow key, IEnumerable<string>? participants, string? owner, bool anyNamedBefore)
+        {
+            if (string.IsNullOrEmpty(owner)) return false;
+            var set = FrostDkgAttestation.Canonical(participants);
+            if (key.MoveTo != null && set.SequenceEqual(key.MoveTo, StringComparer.Ordinal) && string.Equals(key.MoveRequestedBy, owner, StringComparison.Ordinal))
+                return true;
+            return anyNamedBefore && key.MovedToBefore != null && key.MovedToBefore.Contains(SetEntry(owner, set), StringComparer.Ordinal);
+        }
+
+        /// <summary>An entry of <see cref="VaultDepositScriptRow.MovedToBefore"/>: the owner that named the set, '|', the set.</summary>
+        private static string SetEntry(string? owner, IEnumerable<string> set) => $"{owner}|{string.Join(",", set)}";
+
+        /// <summary>The set of an entry of <see cref="VaultDepositScriptRow.MovedToBefore"/>.</summary>
+        private static string SetOf(string entry) => entry[(entry.IndexOf('|') + 1)..];
+
+        /// <summary>
+        /// Whether a re-key held to be sent again (SignedRequestCarry) is waiting for its move: its vault's move is still open,
+        /// and its key was made by a set named for that move before the set named last. The chain takes such a key only once
+        /// the key it replaces is retired (a key from another branch, BtcVaultKeys.SiblingTarget), which may be later than a held
+        /// request is otherwise kept: given up then, the Bitcoin paid to its key on the other branch would wait for an operator.
+        /// </summary>
+        public static bool HeldForItsMove(BtcRekey rekey, LiteDatabase? db = null)
+        {
+            var key = BtcAttestStore.ScriptRowForVault(rekey.ContractUID, db);
+            if (key == null || !(key.MoveRequestedAtVfxHeight > 0) || key.RetiredAtVfxHeight > 0) return false;
+            var proof = FrostDkgAttestation.ParseProof(rekey.DKGProof);
+            return proof != null && MoveNamed(key, proof.Participants, anyNamedBefore: true) && !MoveNamed(key, proof.Participants, anyNamedBefore: false);
         }
 
         /// <summary>The vault a move request names, or null when its data is not one.</summary>
@@ -119,9 +155,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var key = BtcAttestStore.ScriptRowForVault(uid, db)!;
             var alreadyOpen = key.MoveRequestedAtVfxHeight > 0;
             // A set named before and replaced stays authorised for a key it made on another branch (MoveNamed).
-            if (key.MoveTo != null && !to.SequenceEqual(key.MoveTo, StringComparer.Ordinal))
+            if (key.MoveTo != null && !(to.SequenceEqual(key.MoveTo, StringComparer.Ordinal) && string.Equals(key.MoveRequestedBy, tx.FromAddress, StringComparison.Ordinal)))
             {
-                var before = string.Join(",", key.MoveTo);
+                var before = SetEntry(key.MoveRequestedBy, key.MoveTo);
                 key.MovedToBefore ??= new List<string>();
                 key.MovedToBefore.Remove(before);
                 key.MovedToBefore.Add(before);                                   // the most recent last

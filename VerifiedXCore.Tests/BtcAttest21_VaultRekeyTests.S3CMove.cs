@@ -360,7 +360,7 @@ namespace VerifiedXCore.Tests
                 // The owner replaces the set with another before any key is made: the first set stays authorised for a key
                 // it made on another branch, the second is the only one for this branch's next key.
                 await Apply(Tip + 1, MoveBy(Minter, vault));
-                Assert.Equal(new[] { string.Join(",", FrostDkgAttestation.Canonical(_otherPool.Select(p => p.Address))) }, BtcAttestStore.ScriptRowForVault(vault)!.MovedToBefore);
+                Assert.Equal(new[] { $"{Minter.Address}|" + string.Join(",", FrostDkgAttestation.Canonical(_otherPool.Select(p => p.Address))) }, BtcAttestStore.ScriptRowForVault(vault)!.MovedToBefore);
                 var moved = BtcAttestStore.ScriptRowForVault(vault)!;
                 var threshold = FrostDkgAttestation.RekeyThreshold(3);
                 await Apply(Tip + 1, RekeyTx(vault, S3C(vault, _pool, threshold, Minter.Address).Proof));
@@ -377,6 +377,126 @@ namespace VerifiedXCore.Tests
                 Assert.True(sibling.RetiredAtVfxHeight > 0);
             }
             finally { (Globals.S3CVaultMoveHeight, Globals.SiblingKeyHeight, Globals.ReplacedKeyCoinsHeight) = prior; }
+        }
+
+        /// <summary>An S3C vault whose owner named <see cref="_otherPool"/> first, then <see cref="_pool"/> (the move still open).</summary>
+        private async Task<string> MoveNamedTwice()
+        {
+            var vault = await S3CVaultAndANewPool();
+            Globals.S3CVaultMoveHeight = Tip + 1;
+            Globals.SiblingKeyHeight = 1;
+            Globals.ReplacedKeyCoinsHeight = 1;
+            await Apply(Tip + 1, MoveBy(Minter, vault, _otherPool.Select(p => p.Address)));
+            await Apply(Tip + 1, MoveBy(Minter, vault));
+            return vault;
+        }
+
+        /// <summary>
+        /// A key made on another branch by a set the vault's earlier owner named is recorded after the vault changes hands,
+        /// naming that owner (what is paid to it is swept to the vault's current key, its new owner's); naming another owner,
+        /// one that never named the set, it is refused.
+        /// </summary>
+        [Fact]
+        public async Task AMovesKeyFromAnotherBranch_IsRecordedAfterTheVaultChangesHands_NamingTheOwnerThatNamedItsSet()
+        {
+            var prior = (Globals.S3CVaultMoveHeight, Globals.SiblingKeyHeight, Globals.ReplacedKeyCoinsHeight);
+            try
+            {
+                var vault = await MoveNamedTwice();
+                var moved = BtcAttestStore.ScriptRowForVault(vault)!;
+                var threshold = FrostDkgAttestation.RekeyThreshold(3);
+                await Apply(Tip + 1, RekeyTx(vault, S3C(vault, _pool, threshold, Minter.Address).Proof));   // the set named last finishes it
+                var replacedKey = BtcAttestStore.ScriptRow(moved.ScriptHex)!;
+                Assert.True(replacedKey.RetiredAtVfxHeight > 0);
+
+                var newOwner = Signers[1];
+                var state = SmartContractStateTrei.GetSmartContractState(vault)!;
+                state.OwnerAddress = newOwner.Address;                                                       // the vault changes hands
+                SmartContractStateTrei.GetSCST().Update(state);
+
+                await Refused(RekeyTx(vault, CeremonyFor(replacedKey, vault, _otherPool, threshold, newOwner.Address).Proof), "names the owner that named its set");
+                var other = RekeyTx(vault, CeremonyFor(replacedKey, vault, _otherPool, threshold, Minter.Address).Proof);
+                var (ok, why) = await Verify(other, Tip + 1);
+                Assert.True(ok, why);
+                await Apply(Tip + 1, other);
+                var sibling = Assert.Single(BtcAttestStore.ScriptRowsForVault(vault), k => k.SiblingOfScriptHex == replacedKey.ScriptHex);
+                Assert.True(sibling.RetiredAtVfxHeight > 0);
+            }
+            finally { (Globals.S3CVaultMoveHeight, Globals.SiblingKeyHeight, Globals.ReplacedKeyCoinsHeight) = prior; }
+        }
+
+        /// <summary>
+        /// Each set named for a move has its own room for keys from other branches: a set the owner replaced fills only its
+        /// own, and a key the set named last made on another branch is still recorded after it.
+        /// </summary>
+        [Fact]
+        public async Task AReplacedSetFillsOnlyItsOwnRoomForKeysFromOtherBranches()
+        {
+            var prior = (Globals.S3CVaultMoveHeight, Globals.SiblingKeyHeight, Globals.ReplacedKeyCoinsHeight);
+            try
+            {
+                var vault = await MoveNamedTwice();
+                var moved = BtcAttestStore.ScriptRowForVault(vault)!;
+                var threshold = FrostDkgAttestation.RekeyThreshold(3);
+                await Apply(Tip + 1, RekeyTx(vault, S3C(vault, _pool, threshold, Minter.Address).Proof));
+                var replacedKey = BtcAttestStore.ScriptRow(moved.ScriptHex)!;
+
+                for (var i = 0; i < BtcVaultKeys.MaxSiblingsPerKey; i++)
+                    await Apply(Tip + 1, RekeyTx(vault, CeremonyFor(replacedKey, vault, _otherPool, threshold, Minter.Address).Proof));
+                await Refused(RekeyTx(vault, CeremonyFor(replacedKey, vault, _otherPool, threshold, Minter.Address).Proof), "by this set");
+
+                var last = RekeyTx(vault, CeremonyFor(replacedKey, vault, _pool, threshold, Minter.Address).Proof);
+                var (ok, why) = await Verify(last, Tip + 1);
+                Assert.True(ok, why);
+                await Apply(Tip + 1, last);
+                Assert.Equal(BtcVaultKeys.MaxSiblingsPerKey + 1, BtcAttestStore.ScriptRowsForVault(vault).Count(k => k.SiblingOfScriptHex == replacedKey.ScriptHex));
+            }
+            finally { (Globals.S3CVaultMoveHeight, Globals.SiblingKeyHeight, Globals.ReplacedKeyCoinsHeight) = prior; }
+        }
+
+        /// <summary>
+        /// A held re-key whose key a set named before the last made waits for its move past the usual hold (the chain takes it
+        /// only once the key it replaces is retired), and is recorded once the set named last finishes the move.
+        /// </summary>
+        [Fact]
+        public async Task AHeldKeyOfASetNamedBefore_WaitsForItsMove_PastTheUsualHold_AndIsRecordedOnceTheMoveFinishes()
+        {
+            var prior = (Globals.S3CVaultMoveHeight, Globals.SiblingKeyHeight, Globals.ReplacedKeyCoinsHeight, Globals.ValidatorAddress, SignedRequestCarry.AtNetworkHeight, SignedRequestCarry.Broadcast);
+            try
+            {
+                var vault = await MoveNamedTwice();
+                var threshold = FrostDkgAttestation.RekeyThreshold(3);
+                var earlier = RekeyTx(vault, S3C(vault, _otherPool, threshold, Minter.Address).Proof);   // made by the set named first
+                Assert.True(BtcRekey.TryParse(earlier.Data, out var parsed, out _));
+                Assert.True(BtcVaultKeys.HeldForItsMove(parsed!));
+                Assert.False(BtcVaultKeys.HeldForItsMove(BtcRekey.TryParse(RekeyTx(vault, S3C(vault, _pool, threshold, Minter.Address).Proof).Data, out var lastSet, out _) ? lastSet! : parsed!));
+
+                Globals.ValidatorAddress = Signers[0].Address;
+                SignedRequestCarry.AtNetworkHeight = () => true;
+                SignedRequestCarry.Broadcast = _ => Task.CompletedTask;
+                Assert.Equal(1, SignedRequestCarry.Hold(new[] { new VfxBlock { Height = Tip, Hash = "removed", Transactions = new List<VfxTx> { earlier } } }));
+                var carried = DbContext.DB_vBTC.GetCollection<SignedRequestCarry.Carried>(SignedRequestCarry.CollectionName);
+                var row = carried.FindAll().Single();
+                row.HeldAt -= SignedRequestCarry.GiveUpSeconds + 60;                                         // held longer than the usual hold
+                carried.Update(row);
+
+                Assert.Empty(await SignedRequestCarry.ResubmitDueAsync());
+                Assert.Single(SignedRequestCarry.Held());                                                    // kept: its move is still open
+
+                await Apply(Tip + 1, RekeyTx(vault, S3C(vault, _pool, threshold, Minter.Address).Proof));   // the set named last finishes it
+                var put = Assert.Single(await SignedRequestCarry.ResubmitDueAsync());
+                var pooled = TransactionData.GetPool().FindOne(x => x.Hash == put);
+                await Apply(Tip + 1, pooled);
+                Assert.Contains(BtcAttestStore.ScriptRowsForVault(vault), k => k.SiblingOfScriptHex != null);
+                await SignedRequestCarry.ResubmitDueAsync();
+                Assert.Empty(SignedRequestCarry.Held());
+            }
+            finally
+            {
+                (Globals.S3CVaultMoveHeight, Globals.SiblingKeyHeight, Globals.ReplacedKeyCoinsHeight, Globals.ValidatorAddress, SignedRequestCarry.AtNetworkHeight, SignedRequestCarry.Broadcast) = prior;
+                TransactionData.GetPool().DeleteAll();
+                DbContext.DB_vBTC.GetCollection<SignedRequestCarry.Carried>(SignedRequestCarry.CollectionName).DeleteAll();
+            }
         }
 
         /// <summary>A move request and a re-key of one vault never share a block: the first would change what the second was judged on.</summary>
@@ -533,6 +653,8 @@ namespace VerifiedXCore.Tests
                 var threshold = FrostDkgAttestation.RekeyThreshold(3);
 
                 await Refused(RekeyTx(vault, S3C(vault, _otherPool, threshold, newOwner.Address).Proof), "opened by an earlier owner");
+                // Its participants refuse such a ceremony too: a key it made would be refused.
+                Assert.Contains("opened by an earlier owner", BtcVaultKeys.RekeyCeremonyRefusal(vault, FrostDkgAttestation.RekeyThresholdPercent, _otherPool.Select(p => p.Address).ToList()));
                 var (ok, why) = await Verify(MoveBy(newOwner, vault), Tip + 1);              // its own move
                 Assert.True(ok, why);
                 await Apply(Tip + 1, MoveBy(newOwner, vault));
@@ -568,8 +690,8 @@ namespace VerifiedXCore.Tests
                 }
                 var key = BtcAttestStore.ScriptRowForVault(vault)!;
                 Assert.Equal(BtcVaultKeys.MaxMoveSetsKept, key.MovedToBefore!.Count);
-                Assert.Equal(string.Join(",", sets[^2]), key.MovedToBefore.Last());       // the most recent earlier set last
-                Assert.DoesNotContain(string.Join(",", sets[0]), key.MovedToBefore);     // the oldest given up
+                Assert.Equal($"{Minter.Address}|" + string.Join(",", sets[^2]), key.MovedToBefore.Last());       // the most recent earlier set last, with who named it
+                Assert.DoesNotContain($"{Minter.Address}|" + string.Join(",", sets[0]), key.MovedToBefore);     // the oldest given up
                 // Naming an earlier set again is taken.
                 var (again, againWhy) = await Verify(MoveBy(Minter, vault, sets[^3]), Tip + 1);
                 Assert.True(again, againWhy);

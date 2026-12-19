@@ -78,8 +78,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>The S3C validators the owner's move request names to hold the new key (canonical order). Null unless asked.</summary>
         public List<string>? MoveTo { get; set; }
         /// <summary>
-        /// The sets an owner named for this move before the one it names now, each as its canonical addresses joined with ','
-        /// (BtcVaultKeys.MoveNamed): a key one of them made on another branch is still recorded and swept. Null unless replaced.
+        /// The sets named for this move before the one named now, each as the owner that named it, '|', and its canonical
+        /// addresses joined with ',' (BtcVaultKeys.MoveNamed): a key one of them made on another branch, naming that owner, is
+        /// still recorded and swept, after the vault changes hands too. Null unless replaced.
         /// </summary>
         public List<string>? MovedToBefore { get; set; }
         /// <summary>

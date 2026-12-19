@@ -926,14 +926,20 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // A move's key made on another branch is taken like any re-key's (recorded retired, its coins swept to the current
             // key), under the same rule: the set its owner named for that move.
             if (s3c && !MoveActive(vfxHeight)) return "an S3C vault's key is not replaced by the chain";
-            // A public key's keys from other branches are uncapped from ReplacedKeyCoinsHeight: each needs two thirds of the
-            // seats. An S3C set may be three validators: its keys from another branch stay within the cap, or a set named once
-            // could add a watched row each block for good.
-            if (s3c && siblingOf != null && BtcAttestStore.ScriptRowsForVault(rekey.ContractUID, db).Count(k => k.SiblingOfScriptHex == siblingOf.ScriptHex) >= MaxSiblingsPerKey)
-                return $"vault {rekey.ContractUID} already records {MaxSiblingsPerKey} keys made on other branches for its key of generation {siblingOf.Generation}";
-
             var proof = FrostDkgAttestation.ParseProof(rekey.DKGProof);
             if (proof == null) return "the re-key carries no key ceremony proof";
+            // A public key's keys from other branches are uncapped from ReplacedKeyCoinsHeight: each needs two thirds of the
+            // seats. An S3C set may be three validators: its keys from another branch stay within a cap, or a set named once
+            // could add a watched row each block for good. The cap is each named set's own: a set the owner replaced (one it no
+            // longer trusts) fills only its own, never the room of a key the set named last, or an earlier one, made there.
+            // At most (MaxMoveSetsKept + 1) sets are named for a key, so its rows stay bounded.
+            if (s3c && siblingOf != null)
+            {
+                var set = FrostDkgAttestation.Canonical(proof.Participants);
+                if (BtcAttestStore.ScriptRowsForVault(rekey.ContractUID, db).Count(k => k.SiblingOfScriptHex == siblingOf.ScriptHex
+                        && FrostDkgAttestation.Canonical(k.Holders).SequenceEqual(set, StringComparer.Ordinal)) >= MaxSiblingsPerKey)
+                    return $"vault {rekey.ContractUID} already records {MaxSiblingsPerKey} keys made on other branches by this set for its key of generation {siblingOf.Generation}";
+            }
             // Its owner asked for it, naming the S3C validators to hold it, and led the ceremony among exactly those: the
             // owner's name in the proof is only text its participants sign, so the set the owner signed for is what binds it.
             // The key's replacement here is made by the set named last; a key made on another branch, by any set the owner
@@ -945,8 +951,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // swept to the vault's current key: recording it pays none of its holders.)
             if (s3c && siblingOf == null && !string.Equals(replaced.MoveRequestedBy, vault.OwnerAddress, StringComparison.Ordinal))
                 return "This move was opened by an earlier owner of the vault; its owner now opens its own.";
-            if (s3c && !string.Equals(proof.Owner, vault.OwnerAddress, StringComparison.Ordinal))
+            if (s3c && siblingOf == null && !string.Equals(proof.Owner, vault.OwnerAddress, StringComparison.Ordinal))
                 return "An S3C vault's new key is made in a ceremony its owner leads.";
+            // A key made on another branch names the owner that named its set and led its ceremony there, which may be an
+            // earlier owner of the vault: what is paid to it is swept to the vault's current key, its current owner's.
+            if (s3c && siblingOf != null && !MoveNamedBy(replaced, proof.Participants, proof.Owner, anyNamedBefore: true))
+                return "An S3C vault's key made on another branch names the owner that named its set for the move.";
             // One text per proof, so a pending re-key cannot be copied with its proof re-spelled or padded under another hash:
             // the text the proof parses to, no key-possession terms (a re-key's ceremony writes none, and nothing reads them),
             // the attestations in the participants' order, each signature as the node writes it.
@@ -1155,6 +1165,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 rekeyPercent = FrostDkgAttestation.RekeyThresholdPercent;
                 if (!(key.MoveRequestedAtVfxHeight > 0) || !MoveNamed(key, participants, anyNamedBefore: false))
                     return "an S3C vault's move is made by exactly the S3C validators its owner named";
+                // A move an earlier owner opened is not finished for the vault's owner now: a key made by it is refused.
+                if (!string.Equals(key.MoveRequestedBy, vault.OwnerAddress, StringComparison.Ordinal))
+                    return "this move was opened by an earlier owner of the vault; its owner now opens its own";
             }
             if (requiredThresholdPercent != rekeyPercent)
                 return $"a re-key's ceremony uses a threshold of {rekeyPercent}%";
