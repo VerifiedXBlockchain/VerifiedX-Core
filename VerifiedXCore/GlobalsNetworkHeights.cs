@@ -201,6 +201,7 @@ namespace VerifiedXCore
             Globals.ShieldContractsNamedHeight = Globals.IsTestNet ? Globals.ShieldContractsNamedTestnetHeight : Globals.ShieldContractsNamedHeight;
             Globals.PrivateTxEntryLimitsHeight = Globals.IsTestNet ? Globals.PrivateTxEntryLimitsTestnetHeight : Globals.PrivateTxEntryLimitsHeight;
             Globals.TransparentContractsNamedHeight = Globals.IsTestNet ? Globals.TransparentContractsNamedTestnetHeight : Globals.TransparentContractsNamedHeight;
+            Globals.TypeDefinedFieldsHeight = Globals.IsTestNet ? Globals.TypeDefinedFieldsTestnetHeight : Globals.TypeDefinedFieldsHeight;
             // END v2 testnet
             // The draw's and finality's clocks: the same on mainnet and the live testnet, whatever a custom testnet set before.
             Globals.CommitteeSeedLagBitcoinBlocks = Globals.CommitteeSeedLagStandardBitcoinBlocks;
@@ -713,6 +714,7 @@ namespace VerifiedXCore
             Globals.ShieldContractsNamedHeight = CustomTestNetReportV3RulesHeight;
             Globals.PrivateTxEntryLimitsHeight = CustomTestNetReportV3RulesHeight;
             Globals.TransparentContractsNamedHeight = CustomTestNetReportV3RulesHeight;
+            Globals.TypeDefinedFieldsHeight = CustomTestNetReportV3RulesHeight;
             // END v2 marigold
             Globals.BaseBridgeV6Height = CustomTestNetBaseBridgeV6Height;
             Globals.SeatAgeBlocks = CustomTestNetSeatAgeBlocks;

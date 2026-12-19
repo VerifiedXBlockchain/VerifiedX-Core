@@ -551,7 +551,14 @@ namespace VerifiedXCore.Services
                 return (false, vaultInTransitError);
 
             if (PrivateTransactionTypes.IsPrivateTransaction(txRequest.TransactionType))
-                return await PrivateTransactionValidatorService.VerifyPrivateTX(txRequest, blockDownloads, blockVerify, twSkipVerify, processedNonces, skipPrivatePlonkProofVerification, blockHeight, blockTimestamp);
+            {
+                var privateVerdict = await PrivateTransactionValidatorService.VerifyPrivateTX(txRequest, blockDownloads, blockVerify, twSkipVerify, processedNonces, skipPrivatePlonkProofVerification, blockHeight, blockTimestamp);
+                // Log-only, for one that passed every check: the fields its payload does not define (once per transaction,
+                // names only). Refuses nothing.
+                if (privateVerdict.Item1)
+                    PrivateTxUnknownFields.Note(txRequest);
+                return privateVerdict;
+            }
 
             // Bitcoin attestation: sender-less transactions with their own rules, judged from chain state alone. Block
             // validation passes the block's height; admission the height the transaction would be mined at.
@@ -895,14 +902,14 @@ namespace VerifiedXCore.Services
             // decompiled - run in the Trillium interpreter - by the binding checks below. Check the signature first, so a
             // transaction nobody signed (naming any funded address) never reaches the interpreter. The hash check above
             // already binds the signed hash to this content. The same signature check still ends VerifyTX.
-            if (LedgerIntegrityRules.CreatedContractUid(txRequest) != null)
+            if (LedgerIntegrityRules.CreatedContractUid(txRequest, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1)) != null)
             {
                 var creationSignatureError = senderChecks.SignatureError(txRequest);
                 if (creationSignatureError != null)
                     return (txResult, creationSignatureError);
 
                 // Nothing is created under the UID of a vault the chain watches or ever watched.
-                var watchedUidError = LedgerIntegrityRules.CreatedUidWasNeverWatched(txRequest);
+                var watchedUidError = LedgerIntegrityRules.CreatedUidWasNeverWatched(txRequest, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1));
                 if (watchedUidError != null)
                     return (txResult, watchedUidError);
 

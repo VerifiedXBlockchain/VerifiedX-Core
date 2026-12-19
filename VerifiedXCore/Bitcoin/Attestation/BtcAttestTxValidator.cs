@@ -746,7 +746,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             foreach (var tx in approved)
             {
                 // Reports, rewinds and re-keys share one system name and carry no nonce: one held back says nothing of the others.
-                var hasSender = !string.IsNullOrEmpty(tx.FromAddress) && !BtcAttestTx.IsAttestationType(tx.TransactionType);
+                // Nor do private transactions (Privacy.PrivateTransactionTypes.CutSender).
+                var hasSender = !string.IsNullOrEmpty(Privacy.PrivateTransactionTypes.CutSender(tx)) && !BtcAttestTx.IsAttestationType(tx.TransactionType);
                 if (hasSender && blockedSenders.Contains(tx.FromAddress)) continue;
                 if (TryRegister(tx, state).Ok) result.Add(tx);
                 else if (hasSender) blockedSenders.Add(tx.FromAddress);

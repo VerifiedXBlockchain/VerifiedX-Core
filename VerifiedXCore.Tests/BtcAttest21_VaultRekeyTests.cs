@@ -1354,7 +1354,7 @@ namespace VerifiedXCore.Tests
                 TransactionType = TransactionType.VBTC_V2_CONTRACT_CREATE, FromAddress = Minter.Address, ToAddress = Minter.Address,
                 Data = JsonConvert.SerializeObject(new[] { new { Function = "Mint()", ContractUID = fixedUid, Data = "x" } }),
             };
-            Assert.Contains("fixed for vault", LedgerIntegrityRules.CreatedUidWasNeverWatched(squat));
+            Assert.Contains("fixed for vault", LedgerIntegrityRules.CreatedUidWasNeverWatched(squat, Tip + 1));
             Assert.Null(BtcVaultKeys.DueKeyClaiming(FrostDkgAttestation.NewContractUid()));
 
             // A re-key under any other UID is refused; under the fixed one it is the vault's new key.
@@ -1942,7 +1942,7 @@ namespace VerifiedXCore.Tests
                 TransactionType = TransactionType.NFT_MINT, FromAddress = Minter.Address, ToAddress = Minter.Address,
                 Data = JsonConvert.SerializeObject(new[] { new { Function = "Mint()", ContractUID = ceremony.KeyUid, Data = "x" } }),
             };
-            Assert.Contains("is a vault key's", LedgerIntegrityRules.CreatedUidWasNeverWatched(create));
+            Assert.Contains("is a vault key's", LedgerIntegrityRules.CreatedUidWasNeverWatched(create, Tip + 1));
         }
 
         /// <summary>
