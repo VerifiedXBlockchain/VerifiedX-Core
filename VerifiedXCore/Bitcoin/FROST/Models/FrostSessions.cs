@@ -378,6 +378,43 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// </summary>
         public const int MAX_REKEY_DKG_SESSIONS = 100;
 
+        /// <summary>
+        /// How many re-keys may be under way here: <see cref="MAX_REKEY_DKG_SESSIONS"/>, or two places for every key due for
+        /// replacement when more are due. A re-key starts only for a due key, and the turn holder of a due key takes the
+        /// place of a ceremony led out of turn (<see cref="RekeyPlaceToTake"/>), so with a place for each due key's turn
+        /// holder and its retry, seats holding the turns of some due keys can no longer keep every other due key out of the
+        /// room; each holds only its own keys' places, which refusing to take part would hold up anyway.
+        /// </summary>
+        public static int RekeyRoomSize() => Math.Max(MAX_REKEY_DKG_SESSIONS, MAX_REKEY_DKG_SESSIONS_PER_LEADER * DueKeysNow());
+
+        /// <summary>Tests only: how many keys are due, in place of the store.</summary>
+        internal static Func<int>? DueKeysForTests;
+        private static readonly object DueKeysGate = new();
+        private static (long Tip, int Count)? _dueKeys;
+
+        /// <summary>How many vault keys are due for replacement, read once per block.</summary>
+        private static int DueKeysNow()
+        {
+            if (DueKeysForTests != null) return DueKeysForTests();
+            var tip = Globals.LastBlock?.Height ?? 0;
+            lock (DueKeysGate)
+            {
+                if (_dueKeys is { } known && known.Tip == tip) return known.Count;
+                var count = 0;
+                try
+                {
+                    count = VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Db?.GetCollection<VerifiedXCore.Bitcoin.Attestation.VaultDepositScriptRow>(VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Scripts)
+                        .Count(x => x.RetiredAtVfxHeight == 0 && x.RekeyDueSinceVfxHeight > 0) ?? 0;
+                }
+                catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"The due keys could not be counted: {ex.Message}", "FrostSessionStorage.DueKeysNow"); }
+                _dueKeys = (tip, count);
+                return count;
+            }
+        }
+
+        /// <summary>Tests only.</summary>
+        internal static void ForgetDueKeys() { lock (DueKeysGate) _dueKeys = null; }
+
         /// <summary>The refusal when every re-key's place is taken and the start's leader does not hold its vault's turn.</summary>
         public const string RekeyRoomFullReason = "Maximum concurrent re-key ceremonies reached. Try again later.";
 
@@ -586,7 +623,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 return "This ceremony start is not recent. Sign a new one.";
             var rekey = !string.IsNullOrEmpty(rekeyOf);
             var underWay = sessions.Where(s => DkgIsUnderWay(s, nowSeconds) && string.IsNullOrEmpty(s.RekeyOf) != rekey).ToList();
-            if (countRoom && underWay.Count >= (rekey ? MAX_REKEY_DKG_SESSIONS : MAX_DKG_SESSIONS))
+            if (countRoom && underWay.Count >= (rekey ? RekeyRoomSize() : MAX_DKG_SESSIONS))
                 return rekey ? RekeyRoomFullReason : DkgRoomFullReason;
             if (string.IsNullOrEmpty(leaderAddress)) return null;
             if (!replacesHeld && DkgStartWasSeen(sessionId))
@@ -734,7 +771,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             {
                 var rekey = !string.IsNullOrEmpty(kept.RekeyOf);
                 if (DKGSessions.Values.Count(s => DkgIsUnderWay(s, nowSeconds) && string.IsNullOrEmpty(s.RekeyOf) != rekey)
-                    <= (rekey ? MAX_REKEY_DKG_SESSIONS : MAX_DKG_SESSIONS)) return true;
+                    <= (rekey ? RekeyRoomSize() : MAX_DKG_SESSIONS)) return true;
                 var others = DKGSessions.Values.Where(s => !ReferenceEquals(s, kept));
                 // A creation is given up only while it has not received its shares (EvictDkg, under its step lock); one that
                 // has by now leaves the next lowest, chosen again, to give its place.
