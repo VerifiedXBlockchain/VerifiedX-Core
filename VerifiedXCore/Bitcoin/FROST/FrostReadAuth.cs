@@ -153,15 +153,17 @@ namespace VerifiedXCore.Bitcoin.FROST
 
         /// <summary>
         /// Whether this exact read (message and signature) was found signed before, while its time is good: a read sent
-        /// again (the session's own retries, or a copy of one) costs no second check.
+        /// again (the session's own retries, or a copy of one) costs no second check. A signing start's signature, found
+        /// signed before its body is read (<see cref="FrostSigningPreAuth"/>), is remembered here too, with its own
+        /// <paramref name="skew"/>.
         /// </summary>
-        private static bool WasVerified(string message, string signature, long now)
+        internal static bool WasVerified(string message, string signature, long now, long skew = MaxSkewSeconds)
         {
             lock (_verified)
-                return _verified.TryGetValue(message + "|" + signature, out var signedAt) && signedAt >= now - MaxSkewSeconds && signedAt <= now + MaxSkewSeconds;
+                return _verified.TryGetValue(message + "|" + signature, out var signedAt) && signedAt >= now - skew && signedAt <= now + skew;
         }
 
-        private static void RememberVerified(string message, string signature, long signedAt, long now)
+        internal static void RememberVerified(string message, string signature, long signedAt, long now)
         {
             lock (_verified)
             {
