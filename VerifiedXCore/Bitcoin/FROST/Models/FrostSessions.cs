@@ -457,8 +457,18 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// </summary>
         public static bool EvictDkg(DKGSession s)
         {
-            lock (s.StageGate)
-                return s.Stage < DkgStage.SharesIn && s.ReceivedSharesJson.Count < s.ParticipantAddresses.Count - 1 && AbortDkg(s);
+            lock (s.StageGate) return !HoldsItsShares(s) && AbortDkg(s);
+        }
+
+        /// <summary>
+        /// Whether a creation has received its shares here: marked so, or holding a share from every other participant (the
+        /// share handlers' own test) though not yet marked. Such a ceremony is never given up for a newcomer, nor chosen to be.
+        /// </summary>
+        public static bool HoldsItsShares(DKGSession s)
+        {
+            if (s.Stage >= DkgStage.SharesIn) return true;
+            var others = (s.ParticipantAddresses?.Count ?? 0) - 1;
+            return others > 0 && s.ReceivedSharesJson.Count >= others; // a session with no other participant holds nothing
         }
 
         /// <summary>
@@ -717,7 +727,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             static bool Above((decimal Ticket, decimal Balance) a, (decimal Ticket, decimal Balance) b) =>
                 a.Ticket > b.Ticket || (a.Ticket == b.Ticket && a.Balance > b.Balance);
             var mine = Each(leaderAddress, (held.TryGetValue(leaderAddress, out var own) ? own : 0) + 1);
-            var lowest = places.Where(s => !string.Equals(s.LeaderAddress, leaderAddress, StringComparison.Ordinal) && s.Stage < DkgStage.SharesIn)
+            var lowest = places.Where(s => !string.Equals(s.LeaderAddress, leaderAddress, StringComparison.Ordinal) && !HoldsItsShares(s))
                 .Select(s => (Session: s, Each: Each(s.LeaderAddress ?? "", held[s.LeaderAddress ?? ""])))
                 .OrderBy(x => x.Each.Ticket).ThenBy(x => x.Each.Balance).ThenBy(x => x.Session.Stage).ThenByDescending(x => x.Session.StartTimestamp).ThenBy(x => x.Session.SessionId, StringComparer.Ordinal)
                 .FirstOrDefault();
@@ -872,10 +882,19 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 var victim = DkgIsUnderWay(chosen, nowSeconds) ? chosen
                     : rekey ? RekeyPlaceToTake(others, nowSeconds) : DkgPlaceToTake(others, nowSeconds, kept.LeaderAddress);
                 if (GiveUp(victim)) { gaveUp = victim; return true; }
+                // A creation refused (its shares came after it was chosen): the next lowest is chosen, again and again, until
+                // one gives its place or none ranks below the kept start. Each refused one holds its shares, so is not chosen
+                // twice; the room's size bounds the search.
                 if (!rekey && victim != null)
                 {
-                    var next = DkgPlaceToTake(DKGSessions.Values.Where(s => !ReferenceEquals(s, kept) && !ReferenceEquals(s, victim)), nowSeconds, kept.LeaderAddress);
-                    if (GiveUp(next)) { gaveUp = next; return true; }
+                    var refused = new HashSet<DKGSession> { victim };
+                    for (var tries = 0; tries < MAX_DKG_SESSIONS; tries++)
+                    {
+                        var next = DkgPlaceToTake(DKGSessions.Values.Where(s => !ReferenceEquals(s, kept) && !refused.Contains(s)), nowSeconds, kept.LeaderAddress);
+                        if (next == null) break;
+                        if (GiveUp(next)) { gaveUp = next; return true; }
+                        refused.Add(next);
+                    }
                 }
                 AbortDkg(kept);
                 DKGSessions.TryRemove(new KeyValuePair<string, DKGSession>(kept.SessionId, kept));

@@ -131,6 +131,42 @@ namespace VerifiedXCore.Tests
             Assert.Equal(FrostSessionStorage.MAX_DKG_SESSIONS, UnderWay());
         }
 
+        /// <summary>
+        /// A creation holding a share from every other participant, not yet marked, is not chosen to give its place: several
+        /// such (share handlers paused between taking the last share and marking the step) never leave a newcomer refused
+        /// while a lower-ranked creation could give its place.
+        /// </summary>
+        [Fact]
+        public void CreationsHoldingEveryShare_AreNotChosen_AndTheNextThatCanGiveItsPlaceDoes()
+        {
+            var lowest = FullRoomAndItsLowest(out var kept);
+            var now = TimeUtil.GetTime();
+            var holding = new List<DKGSession>();
+            var candidate = lowest;
+            for (var i = 0; i < 3 && candidate != null; i++)
+            {
+                foreach (var dealer in candidate.ParticipantAddresses.Skip(1)) FrostSessionStorage.TakeDkgShare(candidate, dealer, "share");
+                holding.Add(candidate);
+                candidate = FrostSessionStorage.DkgPlaceToTake(FrostSessionStorage.DKGSessions.Values.Where(s => !ReferenceEquals(s, kept)), now, kept.LeaderAddress);
+                Assert.DoesNotContain(candidate, holding);                                         // never one that holds its shares
+            }
+
+            // Chosen before their shares came, they refuse; the search goes on to one that gives its place.
+            Assert.True(FrostSessionStorage.SettleDkgPlace(lowest, kept, now, out var gaveUp));
+            Assert.NotNull(gaveUp);
+            Assert.DoesNotContain(gaveUp, holding);
+            Assert.All(holding, h => Assert.False(h.IsAborted));
+            Assert.Equal(FrostSessionStorage.MAX_DKG_SESSIONS, UnderWay());
+        }
+
+        /// <summary>A session naming no other participant holds no shares: it gives its place like any other.</summary>
+        [Fact]
+        public void ASessionWithNoOtherParticipant_DoesNotHoldItsShares()
+        {
+            Assert.False(FrostSessionStorage.HoldsItsShares(new DKGSession { ParticipantAddresses = new List<string> { "xOnly" } }));
+            Assert.False(FrostSessionStorage.HoldsItsShares(new DKGSession()));
+        }
+
         /// <summary>A ceremony given up takes no share after it: what it held was cleared, and it will not finish.</summary>
         [Fact]
         public void ACeremonyGivenUp_TakesNoShareAfterIt()
