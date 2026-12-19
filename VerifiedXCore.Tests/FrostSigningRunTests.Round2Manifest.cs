@@ -204,9 +204,10 @@ namespace VerifiedXCore.Tests
         [Fact]
         public async Task AManifestStillHangingWhenTheRoundIsCut_LeavesTheWholeSetTimeToAnswer()
         {
-            var prior = (FrostRound2Delivery.SigningManifestThresholdBytes, FrostMPCService.SigningRound2Grace);
+            var prior = (FrostRound2Delivery.SigningManifestThresholdBytes, FrostMPCService.SigningRound2Grace, FrostMPCService.SigningGrace);
             FrostRound2Delivery.SigningManifestThresholdBytes = 1;
             FrostMPCService.SigningRound2Grace = TimeSpan.FromSeconds(1);
+            FrostMPCService.SigningGrace = TimeSpan.FromMilliseconds(200); // shorter than the wait before its whole set
             try
             {
                 var handler = new SecondManifestHangs();
@@ -219,9 +220,11 @@ namespace VerifiedXCore.Tests
                 Assert.Contains(handler.Round2, r => r.Holder == hung && !r.Manifest);       // its whole set was posted
                 Assert.NotEqual(FrostCeremonyFailureCode.Round2SharesWithheld, outcome.FailureCode);
                 Assert.Empty(outcome.Withholders ?? new List<string>());
+                // Late only for its own time after its whole set was posted, never for the manifest exchange before it.
+                Assert.DoesNotContain(hung, outcome.LateHolders);
                 Assert.True(clock.Elapsed < TimeSpan.FromSeconds(15), clock.Elapsed.ToString());
             }
-            finally { (FrostRound2Delivery.SigningManifestThresholdBytes, FrostMPCService.SigningRound2Grace) = prior; }
+            finally { (FrostRound2Delivery.SigningManifestThresholdBytes, FrostMPCService.SigningRound2Grace, FrostMPCService.SigningGrace) = prior; }
         }
 
         [Fact]

@@ -772,7 +772,7 @@ namespace VerifiedXCore.Bitcoin.Services
         }
 
         /// <summary>The part of a key ceremony's Round 2 time a manifest exchange gets before the whole set is posted instead.</summary>
-        internal static TimeSpan ManifestShareOfDkgRound2 = TimeSpan.FromSeconds(30);
+        internal static TimeSpan ManifestShareOfDkgRound2 = TimeSpan.FromSeconds(20); // with the whole set's 90 s, under the session's 120 s without progress
 
         /// <summary>A Round 2 answer: a few fields, the shares one text as long as a dealer's entry may be.</summary>
         private static readonly VerifiedXCore.Utilities.JsonShape Round2AnswerShape = new(MaxDepth: 4, MaxItems: 64, MaxContainers: 8,
@@ -2070,16 +2070,23 @@ namespace VerifiedXCore.Bitcoin.Services
                 using var round2 = CancellationTokenSource.CreateLinkedTokenSource(cancel);
                 round2.CancelAfter(SigningRound2Window);
                 // The manifest exchanges' part of the round: at most half its window, and once the round is cut to its grace,
-                // half of that. However the round runs, the whole set always has the other half to be posted in.
+                // half of that (never longer). However the round runs, the whole set has at least the rest to be posted in.
                 using var manifestPhase = CancellationTokenSource.CreateLinkedTokenSource(round2.Token);
                 manifestPhase.CancelAfter(SigningRound2Window / 2);
                 var half = (validators.Count + 1) / 2;
+                // When each signer was sent what it answered: its whole set, its manifest, or that manifest again. A signer is
+                // late only for its own time after that: what the leader took before giving it what it answers (a manifest
+                // exchange that failed, then the whole set) is never counted against it.
+                var askedAt = new System.Collections.Concurrent.ConcurrentDictionary<string, TimeSpan>(StringComparer.Ordinal);
                 void NameLate()
                 {
                     if (late == null || halfAt is not { } halfway) return;
                     lock (shares)
                         foreach (var (holder, at) in sharedAt)
-                            if (at - halfway > SigningGrace) late.Add(holder);
+                        {
+                            var from = askedAt.TryGetValue(holder, out var asked) && asked > halfway ? asked : halfway;
+                            if (at - from > SigningGrace) late.Add(holder);
+                        }
                 }
                 var graceRuns = false;
                 void ShareTaken() // called holding the lock on shares
@@ -2090,7 +2097,8 @@ namespace VerifiedXCore.Bitcoin.Services
                     graceRuns = true;
                     if (SigningRound2Window - began.Elapsed <= SigningRound2Grace) return; // the window ends sooner
                     try { round2.CancelAfter(SigningRound2Grace); } catch (ObjectDisposedException) { }
-                    try { if (!manifestPhase.IsCancellationRequested) manifestPhase.CancelAfter(SigningRound2Grace / 2); } catch (ObjectDisposedException) { }
+                    // Only ever shortened: the phase never runs past half the window.
+                    try { if (!manifestPhase.IsCancellationRequested && began.Elapsed + SigningRound2Grace / 2 < SigningRound2Window / 2) manifestPhase.CancelAfter(SigningRound2Grace / 2); } catch (ObjectDisposedException) { }
                 }
                 var postTasks = validators.Select(async validator =>
                 {
@@ -2121,6 +2129,7 @@ namespace VerifiedXCore.Bitcoin.Services
                                 using var manifestDeadline = CancellationTokenSource.CreateLinkedTokenSource(postDeadline.Token, manifestPhase.Token);
                                 manifestDeadline.CancelAfter(ManifestShareOfRound2);
                                 using var manifestReq = Make(manifestPayload!, manifestSignature, true);
+                                askedAt[validator.ValidatorAddress] = began.Elapsed;
                                 response = await _httpClient.SendAsync(manifestReq, manifestDeadline.Token);
                                 // Once, the manifest again carrying what this signer could not get from the others.
                                 if (response.StatusCode == System.Net.HttpStatusCode.Conflict
@@ -2128,6 +2137,7 @@ namespace VerifiedXCore.Bitcoin.Services
                                 {
                                     var again = VerifiedXCore.Bitcoin.FROST.FrostRound2Delivery.Build(nonces, carriedByLeader.Concat(needed));
                                     using var againReq = Make(again, LocalLeaderSignature(leaderAddress, FrostDkgLeaderAuth.SigningRound2ManifestMessage(sessionId, again)), true);
+                                    askedAt[validator.ValidatorAddress] = began.Elapsed;
                                     response = await _httpClient.SendAsync(againReq, manifestDeadline.Token);
                                 }
                             }
@@ -2138,6 +2148,7 @@ namespace VerifiedXCore.Bitcoin.Services
                         if (response == null)
                         {
                             using var wholeReq = Make(noncePayload, round2BodySignature, false);
+                            askedAt[validator.ValidatorAddress] = began.Elapsed;
                             response = await _httpClient.SendAsync(wholeReq, postDeadline.Token);
                         }
                         
