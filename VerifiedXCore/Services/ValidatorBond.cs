@@ -288,6 +288,30 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>Every bond row (the seeding marker left out), for read-only figures.</summary>
+        /// <summary>
+        /// The highest block any bond row was last written at, how many rows there are, and a count of the writes to them: it
+        /// moves whenever a row is written, added, taken away or put back, and when the rows are replaced from outside this
+        /// class (a snapshot slot copied back, the tables wiped, the databases' open writes rolled back; all move
+        /// BtcAttestStore.ScriptsVersion). Rows replaced by others written at the same height move it too. For a node-local
+        /// reader that keeps something worked out from every row.
+        /// </summary>
+        internal static (long Height, int Count, long Writes) WriteMark(LiteDatabase? db = null)
+        {
+            // Read before the rows: a write after this read moves the next mark.
+            var writes = Interlocked.Read(ref _writes) + VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.ScriptsVersion;
+            if (db == null && Db == null) return (-1, 0, writes);
+            try
+            {
+                var rows = Rows(db);
+                var count = rows.Count();
+                return (count == 0 ? -1 : rows.Max(x => x.LastModifiedHeight), count, writes);
+            }
+            catch { return (long.MinValue, -1, writes); }
+        }
+
+        private static long _writes;
+        private static void NoteWritten() => Interlocked.Increment(ref _writes);
+
         public static IEnumerable<ValidatorBondRow> AllRows(LiteDatabase? db = null) =>
             (db == null && Db == null) ? Enumerable.Empty<ValidatorBondRow>() : Rows(db).FindAll().Where(r => r.Address != SeededMarker);
 
@@ -295,6 +319,7 @@ namespace VerifiedXCore.Services
         {
             row.LastModifiedHeight = StateWriteContext.StampHeight;
             Rows(db).Upsert(row);
+            NoteWritten();
         }
 
         /// <summary>
@@ -499,6 +524,7 @@ namespace VerifiedXCore.Services
             row.CorrectedSlashes = prior.CorrectedSlashCount is int count ? row.CorrectedSlashes?.Take(count).ToList() : null;
             row.LastModifiedHeight = prior.ModifiedHeight;
             Rows(db).Upsert(row);
+            NoteWritten();
         }
 
         /// <summary>
@@ -528,7 +554,7 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>A correction that did not complete: the bond row goes back as it was, field for field.</summary>
-        internal static void PutBack(ValidatorBondRow prior, LiteDatabase? db) => Rows(db).Upsert(prior);
+        internal static void PutBack(ValidatorBondRow prior, LiteDatabase? db) { Rows(db).Upsert(prior); NoteWritten(); }
 
         private static ValidatorBondRow Copy(ValidatorBondRow row) => new()
         {

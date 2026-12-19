@@ -93,11 +93,17 @@ namespace VerifiedXCore.Bitcoin.Services
             {
                 if (tx.TransactionType != TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT && tx.TransactionType != TransactionType.VBTC_V2_VALIDATOR_REGISTER) continue;
                 if (string.IsNullOrEmpty(tx.FromAddress) || !addresses.Contains(tx.FromAddress)) continue;
-                JToken? field;
-                try { field = VerifiedXCore.Utilities.ConsensusData.ParseObjectNoDates(tx.Data, height)[OperatorField]; }
-                catch { continue; }
-                if (field == null) continue;                                    // an older build: the last declaration stands
-                var name = field.Type == JTokenType.String ? OperatorName(field.Value<string>()) : null;
+                // Read once per kept transaction (VBTCValidatorRegistry.ReadOnce): (false, _) when it declares nothing.
+                var asText = height >= Globals.DataDatesAsTextHeight;
+                var (declares, name) = VBTCValidatorRegistry.ReadOnce(tx, asText ? "operator-text" : "operator", () =>
+                {
+                    JToken? field;
+                    try { field = VerifiedXCore.Utilities.ConsensusData.ParseObjectNoDates(tx.Data, height)[OperatorField]; }
+                    catch { return (false, (string?)null); }
+                    if (field == null) return (false, (string?)null);          // an older build: the last declaration stands
+                    return (true, field.Type == JTokenType.String ? OperatorName(field.Value<string>()) : null);
+                });
+                if (!declares) continue;
                 latest[tx.FromAddress] = name == null ? null
                     : new OperatorDeclaration { Address = tx.FromAddress, Operator = name, TransactionHash = tx.Hash ?? "", Height = height };
             }

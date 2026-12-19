@@ -2420,6 +2420,8 @@ namespace VerifiedXCore.Services
             public readonly HashSet<string> TokenVotes = new(StringComparer.Ordinal);
             /// <summary>The token contracts a block's TokenMint() calls mint.</summary>
             public readonly HashSet<string> TokenMints = new(StringComparer.OrdinalIgnoreCase);
+            /// <summary>The senders of a block's registrations and heartbeats.</summary>
+            public readonly HashSet<string> ValidatorSenders = new(StringComparer.Ordinal);
         }
 
         private static readonly System.Text.RegularExpressions.Regex AdnrNameGrammar =
@@ -2550,6 +2552,8 @@ namespace VerifiedXCore.Services
 
         public const string TokenMintedTwiceInBlock = "A block carries one TokenMint() per token contract";
 
+        public const string ValidatorTxTwiceInBlock = "A block carries one registration or heartbeat per sender";
+
         public const string TokenVotedTwiceInBlock = "A block carries one token vote per holder and topic";
 
         /// <summary>
@@ -2582,6 +2586,12 @@ namespace VerifiedXCore.Services
         /// </summary>
         public static string? RegisterNftStepInBlock(Transaction tx, NftStepState state, long height)
         {
+            // From CsReportV3RulesHeight one registration or heartbeat per sender in a block: each is judged against the
+            // blocks before it (TransactionValidatorService.ValidatorTxRateRefusal), so a block could carry any number from
+            // one address, each rewriting the epoch's signer-set row.
+            if (height >= Globals.CsReportV3RulesHeight
+                && (tx.TransactionType == TransactionType.VBTC_V2_VALIDATOR_REGISTER || tx.TransactionType == TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT))
+                return state.ValidatorSenders.Add(tx.FromAddress ?? "") ? null : $"{ValidatorTxTwiceInBlock}: {tx.FromAddress}";
             // From VoteTopicRulesHeight one TokenVoteTopicCast() per (holder, topic) in a block: each was judged against
             // the votes stored before the block, and the apply counts every one, so two raised the tally by two while one
             // vote row was kept.
