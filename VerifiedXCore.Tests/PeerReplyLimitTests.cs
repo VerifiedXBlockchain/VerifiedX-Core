@@ -182,6 +182,70 @@ namespace VerifiedXCore.Tests
             Assert.Null(await P2PClient.GetBlock(51, new NodeInfo { Connection = connection, NodeIP = "127.0.0.1" }));
         }
 
+        /// <summary>A block as a hub writes it, its membership record replacing <paramref name="entries"/> electors named "".</summary>
+        private static string BlockReplacingText(long height, int entries) =>
+            "{\"height\":" + height + ",\"hash\":\"h\",\"transactions\":[{}],\"membershipRecord\":{\"replaced\":["
+            + string.Join(",", Enumerable.Repeat("\"\"", entries)) + "]}}";
+
+        /// <summary>A block as a hub writes it, with <paramref name="records"/> run records, each replacing <paramref name="entries"/> electors named "".</summary>
+        private static string BlockRunReplacingText(long height, int records, int entries) =>
+            "{\"height\":" + height + ",\"hash\":\"h\",\"transactions\":[{}],\"membershipRun\":["
+            + string.Join(",", Enumerable.Repeat("{\"replaced\":[" + string.Join(",", Enumerable.Repeat("\"\"", entries)) + "]}", records)) + "]}";
+
+        [Fact]
+        public async Task BlockRequest_AnsweredWithMoreTextsThanABlockCanHold_GivesNoBlock_AndEndsTheConnection()
+        {
+            await using var connection = await Connect();
+            var closed = new TaskCompletionSource<Exception?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            connection.Closed += error => { closed.TrySetResult(error); return Task.CompletedTask; };
+            // Three bytes a text, no object or list past its bound, and no record past its own: the answer is a fraction
+            // of the largest message.
+            var each = PeerReplyLimits.MaxReplacedEntries;
+            var records = PeerReplyLimits.Replies.MaxValues / each + 1;
+            Assert.True(records <= PeerReplyLimits.MaxMembershipRunRecords);
+            PeerHub.Answers[70] = BlockRunReplacingText(71, records, each);
+            Assert.True(PeerHub.Answers[70].Length < PeerReplyLimits.MaxMessageBytes / 2);
+
+            Assert.Null(await P2PClient.GetBlock(71, new NodeInfo { Connection = connection, NodeIP = "127.0.0.1" }));
+
+            Assert.IsType<InvalidDataException>(await closed.Task.WaitAsync(TimeSpan.FromSeconds(10)));
+        }
+
+        [Fact]
+        public async Task BlockRequest_AnsweredWithAsManyTextsAsABlockCanHold_ReturnsTheBlock()
+        {
+            await using var connection = await Connect();
+            // Within the bound: the block's own height and hash, and the message's few, are the rest of it.
+            var each = PeerReplyLimits.MaxReplacedEntries;
+            var records = (PeerReplyLimits.MaxBlockValues - 4) / each;
+            PeerHub.Answers[80] = BlockRunReplacingText(81, records, each);
+
+            var block = await P2PClient.GetBlock(81, new NodeInfo { Connection = connection, NodeIP = "127.0.0.1" });
+
+            Assert.Equal(records, block?.MembershipRun?.Count);
+            Assert.All(block!.MembershipRun!, record => Assert.Equal(each, record.Replaced.Count));
+            Assert.Equal(HubConnectionState.Connected, connection.State);
+        }
+
+        [Fact]
+        public async Task BlockRequest_AnsweredWithARecordReplacingMoreElectorsThanItsBound_GivesNoBlock()
+        {
+            await using var connection = await Connect();
+            PeerHub.Answers[90] = BlockReplacingText(91, PeerReplyLimits.MaxReplacedEntries + 1);
+            Assert.Null(await P2PClient.GetBlock(91, new NodeInfo { Connection = connection, NodeIP = "127.0.0.1" }));
+        }
+
+        [Fact]
+        public async Task BlockRequest_AnsweredWithARecordReplacingAsManyElectorsAsItsBound_ReturnsTheBlock()
+        {
+            await using var connection = await Connect();
+            PeerHub.Answers[100] = BlockReplacingText(101, PeerReplyLimits.MaxReplacedEntries);
+
+            var block = await P2PClient.GetBlock(101, new NodeInfo { Connection = connection, NodeIP = "127.0.0.1" });
+
+            Assert.Equal(PeerReplyLimits.MaxReplacedEntries, block?.MembershipRecord?.Replaced.Count);
+        }
+
         [Fact]
         public async Task BlockRequest_AnsweredWithAsManyObjectsAsABlockCanHold_ReturnsTheBlock()
         {

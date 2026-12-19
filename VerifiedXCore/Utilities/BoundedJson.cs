@@ -22,7 +22,8 @@ namespace VerifiedXCore.Utilities
     /// <param name="MaxContainers">How many objects and lists the whole text may hold.</param>
     /// <param name="MaxStringBytes">How long a text value may be, in bytes as written, where nothing narrower applies.</param>
     /// <param name="ObjectRoot">Whether the text must be one object, as a request whose route reads named fields is.</param>
-    public sealed record JsonShape(int MaxDepth, int MaxItems, int MaxContainers, int MaxStringBytes, bool ObjectRoot = false);
+    /// <param name="MaxValues">How many texts, numbers, true, false and null the whole text may hold.</param>
+    public sealed record JsonShape(int MaxDepth, int MaxItems, int MaxContainers, int MaxStringBytes, bool ObjectRoot = false, int MaxValues = int.MaxValue);
 
     /// <summary>What the length of a list in a request model is bounded by.</summary>
     public enum ListSize
@@ -155,6 +156,7 @@ namespace VerifiedXCore.Utilities
             var frames = new Frame[shape.MaxDepth + 1];
             var depth = 0;
             var containers = 0;
+            var values = 0;
             var next = Expectation.ForRoot(model, shape);
             try
             {
@@ -201,6 +203,9 @@ namespace VerifiedXCore.Utilities
                             if (Written(ref reader) > MaxNumberBytes) return $"a number is longer than {MaxNumberBytes} characters";
                             break;
                     }
+                    if (reader.TokenType is JsonTokenType.String or JsonTokenType.Number or JsonTokenType.True or JsonTokenType.False or JsonTokenType.Null
+                        && ++values > shape.MaxValues)
+                        return $"the text holds more than {shape.MaxValues} texts, numbers and other values";
                 }
                 return null;
             }

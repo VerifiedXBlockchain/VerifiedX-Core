@@ -28,7 +28,7 @@ namespace VerifiedXCore.Tests
             var source = HubSource(hub);
             var verify = source.IndexOf("SignatureService.VerifySignature(address, SignedMessage, signature)", StringComparison.Ordinal);
             var balance = source.IndexOf("stateAddress.Balance < ValidatorService.ValidatorRequiredAmount()", StringComparison.Ordinal);
-            var register = source.IndexOf($"Globals.{registry}[peerIP] = Context;", StringComparison.Ordinal);
+            var register = source.IndexOf($"ReplaceOnAddress(Globals.{registry}, peerIP, Context)", StringComparison.Ordinal);
 
             Assert.True(verify > 0 && balance > 0 && register > 0);
             Assert.True(register > verify && register > balance); // after the signature and the balance checks

@@ -352,7 +352,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 var baseAddress = jobj["BaseAddress"]?.ToObject<string>() ?? "";
                 var registrationBlockHeight = jobj["RegistrationBlockHeight"]?.ToObject<long>() ?? blockHeight;
                 var signature = jobj["Signature"]?.ToObject<string>();
-                var isS3C = jobj["IsS3C"]?.ToObject<bool?>();   // §3.4: null when absent → must NOT downgrade
+                // §3.4: null when absent → must NOT downgrade. From the rule a JSON boolean only (as the seats read it).
+                var isS3C = blockHeight >= Globals.CsReportV3RulesHeight ? VerifiedXCore.Utilities.ConsensusData.StrictBool(jobj["IsS3C"]) : jobj["IsS3C"]?.ToObject<bool?>();
 
                 // Use explicit BaseAddress from TX data; fall back to derivation from public key
                 if (string.IsNullOrEmpty(baseAddress))
@@ -408,7 +409,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 var ipAddress = jobj["IPAddress"]?.ToObject<string>();
                 var frostPublicKey = jobj["FrostPublicKey"]?.ToObject<string>();
                 var baseAddress = jobj["BaseAddress"]?.ToObject<string>() ?? "";
-                var isS3C = jobj["IsS3C"]?.ToObject<bool?>();   // §3.4: null when absent → must NOT downgrade
+                // §3.4: null when absent → must NOT downgrade. From the rule a JSON boolean only (as the seats read it).
+                var isS3C = blockHeight >= Globals.CsReportV3RulesHeight ? VerifiedXCore.Utilities.ConsensusData.StrictBool(jobj["IsS3C"]) : jobj["IsS3C"]?.ToObject<bool?>();
 
                 // Use explicit BaseAddress from TX data; fall back to derivation from public key
                 if (string.IsNullOrEmpty(baseAddress))
