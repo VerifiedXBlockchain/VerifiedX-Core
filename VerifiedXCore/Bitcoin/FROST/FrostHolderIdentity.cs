@@ -139,17 +139,16 @@ namespace VerifiedXCore.Bitcoin.FROST
         public static bool HoldsLiveKey(string? address) => !string.IsNullOrEmpty(address) && LiveHolders().Contains(address);
 
         /// <summary>
-        /// Whether this node holds a share it can still be asked to sign with as a key holder: one filed under the
-        /// address it is a holder as, of a recorded key that still holds coins. With an encrypted wallet the share is
-        /// sealed under the wallet password and opens only while the password is in memory, so a node that no longer
-        /// validates keeps the password for as long as this holds, as a validator keeps it. Once none of its keys holds
-        /// coins there is nothing to sign for, and its wallet locks again like any other. With <paramref name="fresh"/>
-        /// the keys' coins are read now.
+        /// Whether this node holds a share it can be asked to sign with as a key holder: one filed under the address it is
+        /// a holder as, of a recorded vault key, current or retired, whether or not the key holds coins now. Bitcoin can be
+        /// paid to a key's address at any time, even after its sweep, and only its holders can move it. With an encrypted
+        /// wallet the share is sealed under the wallet password and opens only while the password is in memory, so a node
+        /// that no longer validates keeps the password for as long as this holds, as a validator keeps it.
         /// </summary>
-        public static bool HoldsAShareToSignWith(bool fresh = false)
+        public static bool HoldsAShareToSignWith()
         {
             var me = Current;
-            return !string.IsNullOrEmpty(me) && LiveHolders(fresh).Contains(me) && FrostValidatorKeyStore.Filings().Any(f => string.Equals(f.ValidatorAddress, me, StringComparison.Ordinal));
+            return !string.IsNullOrEmpty(me) && RecordedHolders().Contains(me) && FrostValidatorKeyStore.Filings().Any(f => string.Equals(f.ValidatorAddress, me, StringComparison.Ordinal));
         }
 
         /// <summary>Tests only: forgets what is in memory (as a restart does); with <paramref name="onDisk"/>, the stopped address too.</summary>

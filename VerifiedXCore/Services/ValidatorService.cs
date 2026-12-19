@@ -1875,7 +1875,8 @@ namespace VerifiedXCore.Services
                     else
                         P2PValidatorClient.UpdateMaxHeight(maxHeight);
 
-                    var MaxHeight = P2PValidatorClient.MaxHeight();
+                    // As Program.BlockHeightCheck: lag against a height at least two peers report.
+                    var MaxHeight = Math.Max(Globals.LastBlock.Height, P2PClient.NetworkHeight(Globals.ValidatorNodes.Values.Select(x => x.NodeHeight)));
 
                     foreach (var node in Globals.ValidatorNodes.Values)
                     {

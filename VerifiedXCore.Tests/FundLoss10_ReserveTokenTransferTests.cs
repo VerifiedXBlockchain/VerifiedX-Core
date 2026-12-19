@@ -4,6 +4,7 @@ using System.Threading.Tasks;
 using Newtonsoft.Json;
 using VerifiedXCore;
 using VerifiedXCore.Data;
+using VerifiedXCore.Extensions;
 using VerifiedXCore.EllipticCurve;
 using VerifiedXCore.Models;
 using VerifiedXCore.Services;
@@ -53,6 +54,9 @@ namespace VerifiedXCore.Tests
             _normalKey = new PrivateKey("secp256k1");
             _normalPub = "04" + Convert.ToHexString(_normalKey.publicKey().toString()).ToLowerInvariant();
             _normal = AccountData.GetHumanAddress(_normalPub);
+            // Senders with accounts: a sender without one is refused for that before the rules here.
+            StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = _reserve, Balance = 1M, Nonce = 0 });
+            StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = _normal, Balance = 1M, Nonce = 0 });
         }
 
         public void Dispose()

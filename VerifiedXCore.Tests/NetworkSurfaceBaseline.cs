@@ -56,7 +56,6 @@ namespace VerifiedXCore.Tests
             "P2PValidatorServer.GetWalletVersionVal",
             "P2PValidatorServer.GetWinningProofList",
             "P2PValidatorServer.ReceiveBlockVal",
-            "P2PValidatorServer.ReceiveQueueBlockVal",
             "P2PValidatorServer.SendActiveVals",
             "P2PValidatorServer.SendBlockHeightForVals",
             "P2PValidatorServer.SendBlockVal",

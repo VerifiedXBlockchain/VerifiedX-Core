@@ -186,6 +186,8 @@ namespace VerifiedXCore
             Globals.NftPurchaseKeyCapHeight = Globals.IsTestNet ? Globals.NftPurchaseKeyCapTestnetHeight : Globals.NftPurchaseKeyCapHeight;
             Globals.WithdrawalGateBlockHeightHeight = Globals.IsTestNet ? Globals.WithdrawalGateBlockHeightTestnetHeight : Globals.WithdrawalGateBlockHeightHeight;
             Globals.CommitmentDefaultFieldsHeight = Globals.IsTestNet ? Globals.CommitmentDefaultFieldsTestnetHeight : Globals.CommitmentDefaultFieldsHeight;
+            Globals.BridgeLockIdClaimHeight = Globals.IsTestNet ? Globals.BridgeLockIdClaimTestnetHeight : Globals.BridgeLockIdClaimHeight;
+            Globals.TransferInputsCapHeight = Globals.IsTestNet ? Globals.TransferInputsCapTestnetHeight : Globals.TransferInputsCapHeight;
             // END v2 testnet
             // The draw's and finality's clocks: the same on mainnet and the live testnet, whatever a custom testnet set before.
             Globals.CommitteeSeedLagBitcoinBlocks = Globals.CommitteeSeedLagStandardBitcoinBlocks;
@@ -678,6 +680,8 @@ namespace VerifiedXCore
             Globals.NftPurchaseKeyCapHeight = CustomTestNetSecondCheckRulesHeight;
             Globals.WithdrawalGateBlockHeightHeight = CustomTestNetSecondCheckRulesHeight;
             Globals.CommitmentDefaultFieldsHeight = CustomTestNetSecondCheckRulesHeight;
+            Globals.BridgeLockIdClaimHeight = CustomTestNetReportV3RulesHeight;
+            Globals.TransferInputsCapHeight = CustomTestNetReportV3RulesHeight;
             // END v2 marigold
             Globals.BaseBridgeV6Height = CustomTestNetBaseBridgeV6Height;
             Globals.SeatAgeBlocks = CustomTestNetSeatAgeBlocks;

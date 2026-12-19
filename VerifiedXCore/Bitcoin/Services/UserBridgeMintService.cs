@@ -131,11 +131,13 @@ namespace VerifiedXCore.Bitcoin.Services
 
             // Step 1: Wait for VFX lock to be included in a block
             LogUtility.Log($"[UserBridgeMint] Waiting for VFX lock confirmation: {lockId}", "UserBridgeMintService");
-            var confirmed = await VBTCService.WaitForBridgeLockInStateAsync(lockId, 180_000);
+            var confirmed = await VBTCService.WaitForBridgeLockInStateAsync(lockId, ownerAddress, 180_000);
             if (!confirmed)
             {
                 BridgeLockRecord.UpdateStatus(lockId, BridgeLockStatus.Failed,
-                    errorMessage: "VFX lock not confirmed within timeout (180s).");
+                    errorMessage: VBTCBridgeLockState.GetByLockId(lockId) is { } heldByAnother && !VBTCService.IsOwnersLock(heldByAnother, ownerAddress)
+                        ? "VFX lock not confirmed: its lock id is held by another address's lock. Lock again under a new id."
+                        : "VFX lock not confirmed within timeout (180s).");
                 LogUtility.Log($"[UserBridgeMint] VFX lock timeout: {lockId}", "UserBridgeMintService");
                 return;
             }
