@@ -382,7 +382,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         {
                             answered = true;
                             if (shown.IsRelease) CloseReleased(row, shown, report, vfxHeight, db);
-                            else Settle(row, spend.Txid, report, vfxHeight, db);
+                            else Settle(row, spend.Txid, report, vfxHeight, db, byUnfixedPayment: shown.ByUnfixedPayment == true);
                             continue;
                         }
                         // Not one of its transactions, but it pays this holder what it is owed: the transaction its signers
@@ -454,7 +454,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         // transaction too opens it again (from ShownPaymentHoldsItsCoinsHeight; before it, it stayed settled).
                         if (vfxHeight >= Globals.ShownPaymentHoldsItsCoinsHeight)
                             HoldItsPaymentsCoins(row, spend.Txid, pin.Inputs, db);
-                        Settle(row, spend.Txid, report, vfxHeight, db);
+                        Settle(row, spend.Txid, report, vfxHeight, db, byUnfixedPayment: pin.ByUnfixedPayment == true);
                         continue;
                     }
                     // Not unowed, from SharedCoinReplacementHeight: a transaction that settled another withdrawal (after a takeover

@@ -275,6 +275,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 Txid = txid, TxHex = txHex, Inputs = inputs, DestinationSats = paid.Sats, ChangeSats = change, FeeSats = inputSats - outputs.Sum(o => o.Sats),
                 FeeRate = row.FeeRate, PinnedAtVfxHeight = vfxHeight,
+                // So that a settlement by it again (after a rewind) adds no sweep-rate sample either.
+                ByUnfixedPayment = vfxHeight >= Globals.VaultAccountingV3Height ? true : null,
             });
             var wasWaiting = row.State == VaultWithdrawalState.Waiting;
             HoldItsPaymentsCoins(row, txid, inputs, db);

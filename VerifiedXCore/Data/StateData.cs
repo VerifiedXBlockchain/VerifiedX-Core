@@ -1402,6 +1402,16 @@ namespace VerifiedXCore.Data
                                     await TransactionData.UpdateTxStatusForAllByHash(rtx.Hash, TransactionStatus.Failed);
                                     continue;
                                 }
+                                // From VaultAccountingV3Height a watched vault holding more young deposits than the usual depth
+                                // covers waits, still pending, until they are buried: it was checked when the reserve sent it,
+                                // and deposits since then would otherwise pass to the recipient young. Not called back, so a
+                                // deposit by anyone else only delays it (and is the vault's); its sender can call it back.
+                                if (scStateTreiRec != null && asOf != null && asOf.Height + 1 >= Globals.VaultAccountingV3Height
+                                    && Services.LedgerIntegrityRules.YoungCoinsHoldBackAChangeOfHands(scStateTreiRec.SmartContractUID) is long young)
+                                {
+                                    LogUtility.Log($"UpdateTreiFromReserve: transfer {rtx.Hash} of vault {scUID} waits: it holds {young} sats of deposits not yet buried as deep as their value asks.", "StateData.UpdateTreiFromReserve()");
+                                    continue;
+                                }
                                 if (scStateTreiRec != null)
                                 {
                                     

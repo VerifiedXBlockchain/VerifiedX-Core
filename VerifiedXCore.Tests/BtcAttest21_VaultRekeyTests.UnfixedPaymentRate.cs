@@ -42,6 +42,15 @@ namespace VerifiedXCore.Tests
                 var samples = VaultFigures.SweepRateRing()!.Samples;
                 if (rule) Assert.Empty(samples);
                 else Assert.Equal(80, Assert.Single(samples).Rate);
+                if (!rule) return;
+
+                // Bitcoin drops its block and confirms it again: still no sample, as the pin keeps how it was paid.
+                var shared = _btc.Tip - BtcAttestRules.Depth - 1;
+                await Reorganise(shared);
+                Assert.NotEqual(VaultWithdrawalState.Settled, Row(request, vault.Uid).State);
+                await Report(_btc.Mine(other));
+                Assert.Equal(VaultWithdrawalState.Settled, Row(request, vault.Uid).State);
+                Assert.Empty(VaultFigures.SweepRateRing()!.Samples);
             }
             finally { (Globals.SweepRateRingHeight, Globals.VaultAccountingV3Height, Globals.VreeActivationHeight) = prior; }
         }
