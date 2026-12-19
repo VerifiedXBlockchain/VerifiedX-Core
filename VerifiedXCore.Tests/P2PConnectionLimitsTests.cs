@@ -219,6 +219,23 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public void A_connection_admitted_while_its_address_is_banned_is_refused_or_closed_by_the_ban()
+        {
+            // The ban is recorded and its connections closed between the address being read and the place being taken:
+            // the check under the gate sees the ban, so the connection does not get a place that the ban missed.
+            P2PConnectionLimits? limits = null;
+            limits = new P2PConnectionLimits(perSource: 8, perIPv6Site: 32, total: 100, knownTotal: 100, isKnown: address =>
+            {
+                Globals.BannedIPs[address] = new VerifiedXCore.Models.Peers { PeerIP = address, IsBanned = true };
+                limits!.CloseAll(address);
+                return false;
+            });
+
+            Assert.Null(limits.TryAdmit(IPAddress.Parse("203.0.113.20")));
+            Assert.Equal(0, limits.HeldCount());
+        }
+
+        [Fact]
         public void A_banned_address_gets_no_connection()
         {
             var limits = new P2PConnectionLimits(perSource: 8, perIPv6Site: 32, total: 100, knownTotal: 100);
@@ -255,6 +272,53 @@ namespace VerifiedXCore.Tests
                 foreach (var client in clients) client.Dispose();
                 await host.StopAsync(TimeSpan.FromSeconds(2));
             }
+        }
+
+        private static Microsoft.AspNetCore.SignalR.HubCallerContext Caller(string id)
+        {
+            var context = new Moq.Mock<Microsoft.AspNetCore.SignalR.HubCallerContext>();
+            context.Setup(x => x.ConnectionId).Returns(id);
+            return context.Object;
+        }
+
+        [Fact]
+        public void Replacing_an_address_entry_returns_the_one_it_replaced()
+        {
+            var registry = new System.Collections.Concurrent.ConcurrentDictionary<string, Microsoft.AspNetCore.SignalR.HubCallerContext>();
+            var a = Caller("a");
+            var b = Caller("b");
+            var c = Caller("c");
+
+            Assert.Null(P2PServer.ReplaceOnAddress(registry, "198.51.100.5", a));
+            // Two that read the address's entry at the same moment each replace a different one: a, then b.
+            Assert.Same(a, P2PServer.ReplaceOnAddress(registry, "198.51.100.5", b));
+            Assert.Same(b, P2PServer.ReplaceOnAddress(registry, "198.51.100.5", c));
+            Assert.Same(c, registry["198.51.100.5"]);
+            // The entry itself again replaces nothing.
+            Assert.Null(P2PServer.ReplaceOnAddress(registry, "198.51.100.5", c));
+        }
+
+        [Fact]
+        public async Task Connections_from_one_address_arriving_together_leave_one_open_and_the_rest_replaced()
+        {
+            var registry = new System.Collections.Concurrent.ConcurrentDictionary<string, Microsoft.AspNetCore.SignalR.HubCallerContext>();
+            var callers = Enumerable.Range(0, 2_000).Select(i => Caller(i.ToString())).ToList();
+            var replaced = new System.Collections.Concurrent.ConcurrentBag<Microsoft.AspNetCore.SignalR.HubCallerContext>();
+            using var start = new ManualResetEventSlim(false);
+
+            var tasks = callers.Select(caller => Task.Run(() =>
+            {
+                start.Wait();
+                if (P2PServer.ReplaceOnAddress(registry, "198.51.100.6", caller) is { } prior) replaced.Add(prior);
+            })).ToList();
+            start.Set();
+            await Task.WhenAll(tasks);
+
+            // Every connection but the one that holds the entry was replaced, each exactly once: none stays open untracked.
+            var kept = registry["198.51.100.6"];
+            Assert.Equal(callers.Count - 1, replaced.Count);
+            Assert.Equal(callers.Count - 1, replaced.Distinct().Count());
+            Assert.DoesNotContain(kept, replaced);
         }
 
         private static HubConnection Hub(int port) => new HubConnectionBuilder()

@@ -41,9 +41,8 @@ namespace VerifiedXCore.P2P
                 return;
             }
 
-            // The address's earlier connection is read before this one takes its entry, and closed below.
-            var previousOnIp = Globals.P2PPeerDict.TryGetValue(peerIP, out var prior) ? prior : null;
-            Globals.P2PPeerDict[peerIP] = Context;
+            // This connection takes the address's entry in one operation; the one it replaced is closed below.
+            var previousOnIp = ReplaceOnAddress(Globals.P2PPeerDict, peerIP, Context);
 
             //Save Peer here
             var peers = Peers.GetAll();
@@ -87,6 +86,26 @@ namespace VerifiedXCore.P2P
         }
 
         #endregion
+
+        /// <summary>
+        /// Makes <paramref name="context"/> the entry for <paramref name="address"/> in <paramref name="registry"/> in one
+        /// operation and returns the entry it replaced (null when there was none), which the caller closes. Two
+        /// connections from one address arriving together each replace a different entry, so every one that is replaced
+        /// is closed and only the last one stays.
+        /// </summary>
+        internal static HubCallerContext? ReplaceOnAddress(ConcurrentDictionary<string, HubCallerContext> registry, string address, HubCallerContext context)
+        {
+            while (true)
+            {
+                if (registry.TryGetValue(address, out var prior))
+                {
+                    if (ReferenceEquals(prior, context)) return null;
+                    if (registry.TryUpdate(address, context, prior)) return prior;
+                }
+                else if (registry.TryAdd(address, context))
+                    return null;
+            }
+        }
 
         #region GetConnectedPeerCount
         public static int GetConnectedPeerCount()

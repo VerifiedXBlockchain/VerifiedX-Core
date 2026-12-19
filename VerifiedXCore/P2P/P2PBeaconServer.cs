@@ -27,12 +27,13 @@ namespace VerifiedXCore.P2P
             var peerIP = GetIP(Context);
             SCLogUtility.Log($"IP Found: {peerIP}", "CustomLogging");
             await Task.Delay(10);
-            if (Globals.BeaconPeerDict.TryGetValue(peerIP, out var context) && context.ConnectionId != Context.ConnectionId)
-                context.Abort();
+            // This connection takes the address's entry in one operation and closes the one it replaced.
+            var replaced = P2PServer.ReplaceOnAddress(Globals.BeaconPeerDict, peerIP, Context);
+            if (replaced != null && replaced.ConnectionId != Context.ConnectionId)
+                replaced.Abort();
 
             SCLogUtility.Log($"Beyond Context", "CustomLogging");
             await Task.Delay(10);
-            Globals.BeaconPeerDict[peerIP] = Context;
 
             var httpContext = Context.GetHttpContext();
             if (httpContext != null)

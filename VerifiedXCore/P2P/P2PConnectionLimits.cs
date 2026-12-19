@@ -117,13 +117,15 @@ namespace VerifiedXCore.P2P
         {
             var address = RemoteIp.Text(remote);
             if (address == null) return null;
-            if (Globals.BannedIPs?.ContainsKey(address) == true) return null;
             var source = RemoteIp.Group(remote, v4Bits: 32, v6Bits: 64)!;
             var site = remote!.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6 && !remote.IsIPv4MappedToIPv6
                 ? RemoteIp.Group(remote, v6Bits: 48) : null;
             var budget = _isKnown(address) ? _known : _others;
             lock (_gate)
             {
+                // Read under the gate CloseAll takes: a ban recorded before this is seen here, and a connection admitted
+                // before it is in the list CloseAll closes.
+                if (Globals.BannedIPs?.ContainsKey(address) == true) return null;
                 if (budget.Held >= budget.Total) return null;
                 _bySource.TryGetValue(source, out var places);
                 if (places?.Count >= _perSource) return null;
