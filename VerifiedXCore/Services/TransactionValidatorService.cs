@@ -438,10 +438,11 @@ namespace VerifiedXCore.Services
                     return (txResult, senderSignatureError);
                 if (EntryLimitRefusal(txRequest, dataReaderHeight) is { } entryLimitRefusal)
                     return (txResult, entryLimitRefusal);
-                // ... and its sender has an account: the balance check below refuses a sender without one in the same words,
-                // and every transaction of this branch reaches it, so only the order of refusals changes. A fresh key's
-                // transaction no longer has the contracts and vaults its data names looked up first.
-                if (txRequest.TransactionType != TransactionType.TKNZ_WD_ARB && StateData.GetSpecificAccountStateTrei(txRequest.FromAddress) == null)
+                // ... and, when it carries data, its sender has an account: the balance check below refuses a sender without
+                // one in the same words, and every transaction of this branch reaches it, so only the order of refusals
+                // changes. A fresh key's transaction no longer has the contracts and vaults its data names looked up first.
+                if (!string.IsNullOrEmpty(txRequest.Data) && txRequest.TransactionType != TransactionType.TKNZ_WD_ARB
+                    && StateData.GetSpecificAccountStateTrei(txRequest.FromAddress) == null)
                     return (txResult, NewAccountNoBalanceReason);
             }
 
@@ -5251,7 +5252,8 @@ namespace VerifiedXCore.Services
                 var function = LedgerIntegrityRules.DispatchedCall(tx.Data).Function;
                 if (tx.TransactionType != TransactionType.VBTC_V2_TRANSFER && function != "TransferVBTCV2()" && function != Bitcoin.Services.VBTCService.MultiTransferFunction)
                     return null;
-                var token = JToken.Parse(tx.Data);
+                // Read with the strict reader; data it refuses is left to the transaction's own rules.
+                var token = ConsensusData.Read(tx.Data);
                 var obj = token is JArray array ? array.FirstOrDefault() as JObject : token as JObject;
                 return obj?["Inputs"] as JArray;
             }
