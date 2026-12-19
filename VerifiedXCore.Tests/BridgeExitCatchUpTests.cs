@@ -701,7 +701,7 @@ namespace VerifiedXCore.Tests
                     Assert.Contains($"{BaseBridgeExitWatchService.RestartRewindBlocks - 1:N0} blocks behind the head", started);
                     var finished = Assert.Single(lines, l => l.Contains("Catch-up finished"));
                     Assert.Contains($"blocks {from} to {c} read again in", finished);
-                    Assert.Contains("1 burn(s) found", finished);
+                    Assert.Contains("1 burn(s) handed on", finished);
                     Assert.Equal(2, lines.Count);
                 }
             }
@@ -749,7 +749,7 @@ namespace VerifiedXCore.Tests
                 lock (lines)
                 {
                     var finished = Assert.Single(lines, l => l.Contains("Catch-up finished"));
-                    Assert.Contains("1 burn(s) found", finished);
+                    Assert.Contains("1 burn(s) handed on", finished);
                     Assert.Single(lines, l => l.Contains("Catch-up started"));
                 }
             }

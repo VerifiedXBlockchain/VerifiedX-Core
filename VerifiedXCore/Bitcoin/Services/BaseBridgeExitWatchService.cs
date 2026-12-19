@@ -498,11 +498,12 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (read != null)
                 {
                     bool readNotHandedOn;
-                    (_, handlingFailed, readNotHandedOn) = HandOnBurns(state, read);
+                    int handedOn;
+                    (handedOn, handlingFailed, readNotHandedOn) = HandOnBurns(state, read);
                     notHandedOn |= readNotHandedOn;
-                    // Every burn handed on counts, also from a read that did not pass the range (one provider served it).
-                    foreach (var id in read.Vfx.Select(b => b.BurnId).Concat(read.Btc.Select(b => b.BurnId)))
-                        if (_catchUpBurnIds.Count < MaxCatchUpBurnsCounted) _catchUpBurnIds.Add(id);
+                    // Every burn handed on counts, also from a read that did not pass the range (one provider served it); one
+                    // handed on already is not handed on again (BurnExitConsensusService.IsAlreadyProcessed), so not counted again.
+                    _catchUpBurns += handedOn;
                 }
                 if ((recent ? state.CatchUpRecentToBlock : state.CatchUpToBlock) != to
                     || (recent ? state.CatchUpRecentFromBlock : state.CatchUpFromBlock) is not { } lowest)
@@ -551,10 +552,10 @@ namespace VerifiedXCore.Bitcoin.Services
                     if (!_leftOutPartReading) _leftOutRereadAt = LeftOutClock(); // the next read of the whole left-out range waits from here (ConsumeLeftOut)
                     _leftOutPartReading = false;
                     LogCatchUp(_catchUpLogged
-                        ? $"[BaseBridgeExit] Catch-up finished: Base blocks {_catchUpLowest} to {_catchUpHighest} read again in {_catchUpWatch.Elapsed.TotalSeconds:N0} s, {_catchUpBurnIds.Count}{(_catchUpBurnIds.Count >= MaxCatchUpBurnsCounted ? "+" : "")} burn(s) found."
+                        ? $"[BaseBridgeExit] Catch-up finished: Base blocks {_catchUpLowest} to {_catchUpHighest} read again in {_catchUpWatch.Elapsed.TotalSeconds:N0} s, {_catchUpBurns} burn(s) handed on."
                         : $"[BaseBridgeExit] Catch-up finished: Base has been read again down to block {lowest}.");
                     _catchUpLogged = false;
-                    _catchUpBurnIds.Clear();
+                    _catchUpBurns = 0;
                 }
                 SaveCursorFromPoll(state);
                 return state.CatchUpFromBlock != null ? CatchUpStep.Moved : CatchUpStep.Done;
@@ -567,13 +568,16 @@ namespace VerifiedXCore.Bitcoin.Services
         private static bool _catchUpLogged;
         private static long _catchUpLowest;
         private static long _catchUpHighest;
-        /// <summary>The burns the catch-up has found, each once, up to <see cref="MaxCatchUpBurnsCounted"/> (the line then says so).</summary>
-        private static readonly HashSet<string> _catchUpBurnIds = new(StringComparer.Ordinal);
-        internal const int MaxCatchUpBurnsCounted = 100_000;
+        /// <summary>The burns the catch-up has handed on to the casters' consensus (a count: no burn's fields are kept).</summary>
+        private static int _catchUpBurns;
         private static System.Diagnostics.Stopwatch _catchUpWatch = new();
 
         /// <summary>Tests only: each catch-up line as it is logged.</summary>
         internal static Action<string>? CatchUpLoggedForTests;
+
+        /// <summary>A field a provider served, as a log line shows it: no longer than a burn alert carries.</summary>
+        private static string LogField(string? value) =>
+            value == null ? "" : value.Length <= BurnExitConsensusService.MaxAlertFieldLength ? value : value[..BurnExitConsensusService.MaxAlertFieldLength] + "...";
 
         private static void LogCatchUp(string message)
         {
@@ -594,7 +598,7 @@ namespace VerifiedXCore.Bitcoin.Services
             }
             _catchUpLogged = true;
             (_catchUpLowest, _catchUpHighest) = (lowest, highest);
-            _catchUpBurnIds.Clear();
+            _catchUpBurns = 0;
             _catchUpWatch = System.Diagnostics.Stopwatch.StartNew();
             var back = Math.Max(0, head - lowest);
             LogCatchUp($"[BaseBridgeExit] Catch-up started: reading Base blocks {lowest} to {highest} again in the background, {back:N0} blocks behind the head (about {back / 18_000.0:N1} h of Base at 200 ms blocks).");
@@ -614,7 +618,7 @@ namespace VerifiedXCore.Bitcoin.Services
             finally { PollGate.Release(); }
             _catchUp.Wait(TimeSpan.FromSeconds(60));
             _catchUpLogged = false;
-            _catchUpBurnIds.Clear();
+            _catchUpBurns = 0;
         }
 
         /// <summary>The hash of <paramref name="block"/> as BaseRpc.RequiredAgreement of <paramref name="providers"/> give it alike; null when fewer do.</summary>
@@ -1494,7 +1498,7 @@ namespace VerifiedXCore.Bitcoin.Services
 
                         var amountDecimal = (decimal)amount / 100_000_000M;
 
-                        LogUtility.Log($"[BaseBridgeExit] Detected VfxExitBurned (V3 pool): {txHash}, amount={amountDecimal}, vfxDest={vfxDest}",
+                        LogUtility.Log($"[BaseBridgeExit] Detected VfxExitBurned (V3 pool): {LogField(txHash)}, amount={amountDecimal}, vfxDest={vfxDest}",
                             "BaseBridgeExitWatchService.PollOnceInternal");
 
                         if (Globals.IsBlockCaster)
@@ -1551,7 +1555,7 @@ namespace VerifiedXCore.Bitcoin.Services
 
                     var amountDecimal = (decimal)amount / 100_000_000M;
 
-                    LogUtility.Log($"[BaseBridgeExit] Detected BTCExitBurned: {txHash}, amount={amountDecimal}, dest={btcDest}",
+                    LogUtility.Log($"[BaseBridgeExit] Detected BTCExitBurned: {LogField(txHash)}, amount={amountDecimal}, dest={btcDest}",
                         "BaseBridgeExitWatchService.PollOnceInternal");
 
                     // Feed into BurnExitConsensusService for caster consensus + FROST
