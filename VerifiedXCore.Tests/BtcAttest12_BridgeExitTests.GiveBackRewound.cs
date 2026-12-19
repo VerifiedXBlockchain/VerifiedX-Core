@@ -227,5 +227,76 @@ namespace VerifiedXCore.Tests
                 Globals.BridgeGiveBackMinimumHeight = _priorGiveBackMinimum;
             }
         }
+
+        /// <summary>
+        /// A rewind deeper than the window. Exit X is paid by Bitcoin and Bitcoin is reported well past the rewind window
+        /// (BtcAttestRules.RewindWindowBlocks, set here to 20 blocks: a rewind deeper than the real 500 would need more than
+        /// the 500 headers a rewind may carry, BtcReportVerifier.VerifyRewind). X's lock then counts as one no exit can give
+        /// back on, and another exit's small give-back is placed on it. A rewind deeper than the window unsettles X, a spend
+        /// voids it, and X fails, giving back all it drew there: its lock has that much less drawn, and passes on what it took
+        /// in (VBTCBridgeLockState.MovedInSats). The vault's locks hold all that was locked less the pool unlock.
+        /// </summary>
+        [Fact]
+        public async Task AGiveBackPlacedOnAPaidExitsLockPastTheWindow_IsPassedOn_WhenADeeperRewindUndoesThatPayment()
+        {
+            var prior = (Globals.ExitPartTakeoverHeight, Globals.BridgeVoidKeepsLocksHeight, Globals.BridgeAllocationsDrawnHeight, Globals.VaultRemainderMinimumHeight);
+            BtcAttestRules.ExitReopenBurialBlocksOverride = 2;
+            BtcAttestRules.RewindWindowBlocksOverride = 20;
+            try
+            {
+                Globals.ExitPartTakeoverHeight = 1;
+                Globals.BridgeVoidKeepsLocksHeight = 1;
+                Globals.BridgeAllocationsDrawnHeight = 1;
+                Globals.VaultRemainderMinimumHeight = 1;
+                await Start();
+                var vault = await CreateVault(H1 + 1);
+                var witness = await CreateVault(H1 + 2);
+                var coin = await Deposit(vault.Script, 1_000_000);
+                var paidLock = await Lock(vault.Uid, 0.004M);
+                var small = await Lock(vault.Uid, 0.0006M);
+                var locked = VaultLocksHold(vault.Uid);
+
+                var paid = NewBurn();
+                await Mine(Exit(paid, BtcDest, (paidLock, vault.Uid, 0.002M)));
+                var beforePaid = _btc.Tip;
+                await SignAndConfirm(Part(paid, vault.Uid).Pins[0]);
+                Assert.Equal(VaultWithdrawalState.Settled, Part(paid, vault.Uid).State);
+                await Mine(Request(vault.Uid, 0.001M)); // holds the change coin, so the next exit is never pinned
+                await PastTheRewindWindow(witness.Script);                           // Bitcoin reported past the window
+                Assert.True(BtcAttestStore.GetMeta()!.TipHeight - beforePaid > BtcAttestRules.RewindWindowBlocks);
+
+                var expiring = NewBurn();
+                await Apply(Tip + 1, Exit(expiring, BtcDest, (small, vault.Uid, 0.00005M)));
+                var expiringMined = Tip;
+                await Apply(Tip + 1, PoolUnlock(vault.Uid, (small, 0.00055M)));
+                Globals.BridgeGiveBackMinimumHeight = expiringMined + 1;
+                await Apply(expiringMined + VBTCWithdrawalRequest.EXPIRY_BLOCKS + 1);
+                Assert.StartsWith("FAILED:expired@", Record(expiring).BtcTxHash);
+                var onPaid = VBTCBridgeLockState.GetByLockId(paidLock)!;
+                Assert.Equal(0.002M - 0.00005M, onPaid.UnlockedAmount);                        // placed on the paid exit's lock
+                Assert.Equal(5_000, onPaid.MovedInSats);
+                Assert.Equal(locked - 0.002M - 0.00055M, VaultLocksHold(vault.Uid));
+
+                // A rewind deeper than the window drops X's payment; a spend voids X, which then fails.
+                await Reorganise(beforePaid);
+                Assert.Equal(VaultWithdrawalState.Pinned, Part(paid, vault.Uid).State);
+                await Report(_btc.Mine(Pay(new[] { new OutPoint(coin.GetHash(), 0) }, (Elsewhere(), 990_000))));
+                await Deposit(witness.Script, 100_000);
+                await Deposit(witness.Script, 100_000);
+                await Apply(Tip + 1);
+                Assert.StartsWith("FAILED:", Record(paid).BtcTxHash);
+
+                Assert.Equal(locked - 0.00055M, VaultLocksHold(vault.Uid));                    // nothing lost: only the pool unlock left
+                Assert.Equal(0M, VBTCBridgeLockState.GetByLockId(paidLock)!.UnlockedAmount);
+                Assert.Equal(0, VBTCBridgeLockState.GetByLockId(paidLock)!.MovedInSats);
+                Assert.True(OpenLocksBelowTheMinimum(vault.Uid) <= 1);
+            }
+            finally
+            {
+                (Globals.ExitPartTakeoverHeight, Globals.BridgeVoidKeepsLocksHeight, Globals.BridgeAllocationsDrawnHeight, Globals.VaultRemainderMinimumHeight) = prior;
+                BtcAttestRules.RewindWindowBlocksOverride = null;
+                Globals.BridgeGiveBackMinimumHeight = _priorGiveBackMinimum;
+            }
+        }
     }
 }

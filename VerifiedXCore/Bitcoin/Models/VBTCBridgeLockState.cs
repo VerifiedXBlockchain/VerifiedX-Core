@@ -315,14 +315,23 @@ namespace VerifiedXCore.Bitcoin.Models
                     && onVault.Sum(i => held[i].Sats) - Math.Max(0, outstanding) is var over && over > 0)
                 {
                     ErrorLogUtility.LogError($"Bridge give-back at {height} on vault {vault}: {over} sats more than the exit still has drawn there; clamped.", "VBTCBridgeLockState.RestoreUnlocks");
-                    foreach (var i in Enumerable.Reverse(onVault))
+                    // Off the give-backs whose locks have less drawn than they return first (where a count went wrong), then
+                    // off the last ones.
+                    long ShortOn(int i)
                     {
-                        if (over <= 0) break;
-                        var (lockId, amount, sats) = held[i];
-                        var cut = Math.Min(over, sats);
-                        held[i] = (lockId, sats - cut == 0 ? 0M : amount - cut / Attestation.BtcAttestBalance.SatsPerBtc, sats - cut);
-                        over -= cut;
+                        var (lockId, _, sats) = held[i]; // a plain local: LiteDB's query reader cannot read an indexer
+                        return col.FindOne(x => x.LockId == lockId) is { } r ? Math.Max(0, sats - RoomOf(r)) : sats;
                     }
+                    foreach (var shortFirst in new[] { true, false })
+                        foreach (var i in Enumerable.Reverse(onVault).ToList())
+                        {
+                            if (over <= 0) break;
+                            var (lockId, amount, sats) = held[i];
+                            var cut = Math.Min(over, shortFirst ? ShortOn(i) : sats);
+                            if (cut <= 0) continue;
+                            held[i] = (lockId, sats - cut == 0 ? 0M : amount - cut / Attestation.BtcAttestBalance.SatsPerBtc, sats - cut);
+                            over -= cut;
+                        }
                 }
                 if (PlaceOnVault(col, vault, onVault.Where(i => held[i].Sats > 0).ToList(), held, height, alsoNotGivenOthers, allOrNothing) is { } placed)
                 {
@@ -468,26 +477,6 @@ namespace VerifiedXCore.Bitcoin.Models
             rec.UnlockedAmountSats = Math.Max(0, rec.UnlockedAmountSats - sats);
             rec.IsUnlocked = false;
             return Write(col, rec);
-        }
-
-        /// <summary>
-        /// The locks of <paramref name="vault"/> that may take a pass's give-backs too small to reopen their own locks
-        /// (<paramref name="own"/>), in the order they take them: those with something drawn that no exit able to give back
-        /// on them has drawn on (<see cref="DrawnByReversibleExits"/>), so nothing given back later can find one drawn by
-        /// less than it gives back. The vault's other open locks first, which stay open, by lock id; then the pass's own
-        /// locks, which reopen, by lock id.
-        /// </summary>
-        private static List<VBTCBridgeLockState> TakersOf(IReadOnlyCollection<VBTCBridgeLockState> open, IReadOnlyCollection<VBTCBridgeLockState> own, string vault, long height,
-            IReadOnlyCollection<string>? alsoNotGivenOthers)
-        {
-            static bool HasDrawn(VBTCBridgeLockState x) => !x.IsBlacklisted && RoomOf(x) > 0;
-            var ownIds = own.Select(x => x.LockId).ToHashSet(StringComparer.Ordinal);
-            var others = open.Where(x => !ownIds.Contains(x.LockId) && HasDrawn(x)).OrderBy(x => x.LockId, StringComparer.Ordinal).ToList();
-            var owned = own.Where(HasDrawn).OrderBy(x => x.LockId, StringComparer.Ordinal).ToList();
-            if (others.Count == 0 && owned.Count == 0) return others;
-            var drawn = DrawnByReversibleExits(vault, height);
-            if (alsoNotGivenOthers != null) drawn.UnionWith(alsoNotGivenOthers);
-            return others.Concat(owned).Where(x => !drawn.Contains(x.LockId)).ToList();
         }
 
         /// <summary>

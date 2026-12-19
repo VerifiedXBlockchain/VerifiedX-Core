@@ -83,10 +83,13 @@ namespace VerifiedXCore.Tests
         /// the part's payment and the part is refunded by rule, it asks to give back all it drew there: more than it still has
         /// drawn by the share. What one exit gives back on a vault is held to what it drew there less what it gave back
         /// (BtcWithdrawals.OutstandingOnVaults): the surplus is clamped, the vault's lock total rises by what the part still
-        /// had drawn and no more, and nothing is spread to the vault's other locks.
+        /// had drawn and no more, and nothing is spread to the vault's other locks. With the part on two locks the surplus comes
+        /// off the last of them.
         /// </summary>
-        [Fact]
-        public async Task AGiveBackBeyondWhatItsLockHolds_NotRecordedAsMovedIn_IsClamped_NotSpreadToOtherLocks()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AGiveBackBeyondWhatItsLockHolds_NotRecordedAsMovedIn_IsClamped_NotSpreadToOtherLocks(bool onTwoLocks)
         {
             var priorShortfall = Globals.VaultShortfallSharedFromStartHeight;
             var priorGivenBack = Globals.ExitShareGivenBackHeight;
@@ -113,13 +116,15 @@ namespace VerifiedXCore.Tests
                 var droppedAt = _btc.Mine(dropped);
                 await Report(droppedAt);
                 await Mine(Transfer(shortVault.Uid, 0.0015M));
-                var shortLock = await Lock(shortVault.Uid, 0.001M);
+                var shortLocks = onTwoLocks
+                    ? new[] { await Lock(shortVault.Uid, 0.0005M), await Lock(shortVault.Uid, 0.0005M) }
+                    : new[] { await Lock(shortVault.Uid, 0.001M) };
                 var other = await Lock(shortVault.Uid, 0.0005M);
                 await Apply(Tip + 1, PoolUnlock(shortVault.Uid, (other, 0.0002M)));  // open, 0.0002 drawn by a pool unlock
                 await Reorganise(droppedAt - 1);
 
                 var burn = NewBurn();
-                await Mine(ExitWithBurner(burn, (paidLock, paid.Uid, 0.004M), (shortLock, shortVault.Uid, 0.001M)));
+                await Mine(ExitWithBurner(burn, shortLocks.Select(l => (l, shortVault.Uid, 0.001M / shortLocks.Length)).Prepend((paidLock, paid.Uid, 0.004M)).ToArray()));
                 await SignAndConfirm(Part(burn, paid.Uid).Pins[0]);
                 var settledAt = _btc.Mine(NBitcoin.Transaction.Parse(Part(burn, shortVault.Uid).Pins[0].TxHex, NBitcoin.Network.Main));
                 await Report(settledAt);
@@ -131,7 +136,7 @@ namespace VerifiedXCore.Tests
                 await AdvanceTo(Looks(Tip + 1));
                 Assert.True(Part(burn, shortVault.Uid).ShareReturnedAtVfxHeight > 0);
                 Assert.Equal(0, BtcWithdrawals.ShareGivenBackSats(Part(burn, shortVault.Uid)));  // no record
-                Assert.Equal(100_000 - share, VBTCBridgeLockState.GetByLockId(shortLock)!.UnlockedAmountSats);
+                Assert.Equal(100_000 - share, shortLocks.Sum(l => VBTCBridgeLockState.GetByLockId(l)!.UnlockedAmountSats));
 
                 await Reorganise(settledAt - 1);
                 await Report(_btc.Mine(Pay(new[] { new NBitcoin.OutPoint(held, 0) }, (Elsewhere(), 199_000))));
@@ -139,7 +144,7 @@ namespace VerifiedXCore.Tests
                 await PastTheBurialAndTheWait();
                 Assert.Equal(VaultWithdrawalState.Void, Part(burn, shortVault.Uid).State);
 
-                Assert.Equal(0, VBTCBridgeLockState.GetByLockId(shortLock)!.UnlockedAmountSats);  // given back, the surplus clamped
+                Assert.All(shortLocks, l => Assert.Equal(0, VBTCBridgeLockState.GetByLockId(l)!.UnlockedAmountSats)); // given back, the surplus clamped
                 Assert.Equal(20_000, VBTCBridgeLockState.GetByLockId(other)!.UnlockedAmountSats); // nothing spread here
                 // The vault's locks gained what the part still had drawn, not the share counted twice.
                 Assert.Equal(holdBefore + (100_000 - share) / 100_000_000M, VaultLocksHold(shortVault.Uid));
