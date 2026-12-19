@@ -1716,6 +1716,16 @@ namespace VerifiedXCore
         public static long CommitmentFormatV3Height = long.MaxValue;
         public const long CommitmentFormatV3TestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this change point the V6 Base list's target is P (and the seats an outage suspended, still in the reference),
+        /// never a seat that has left: the hold covers the time its removal takes, not a place on the target. A change never
+        /// leaves fewer than two thirds of the reference on the contract, and a change that leaves newcomers out is signed only
+        /// after asking them. Below it the target also kept every departed seat whose bond held and every S3C leaver, so a
+        /// coalition under a third of P could hold the contract's veto. A signing rule every Base signer must apply alike, not
+        /// a rule of the VFX chain. Unset (long.MaxValue) on mainnet and testnet. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long BaseListReferenceRuleHeight = long.MaxValue;
+        public const long BaseListReferenceRuleTestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this block a Bitcoin report signer without a working own Bitcoin node (BtcNodeRpc) asks nobody which blocks are
         /// valid and signs no report (Bitcoin.Attestation.Net.BtcOwnNode); before it, it is warned and asks the public explorers.
         /// Signer behaviour, not a rule of the chain: no block or transaction means anything else from it. A height so that every

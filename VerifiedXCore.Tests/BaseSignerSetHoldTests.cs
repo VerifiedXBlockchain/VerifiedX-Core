@@ -113,5 +113,38 @@ namespace VerifiedXCore.Tests
             Assert.False(BaseSignerSetPolicy.SeatContactsV6(Tip).ContainsKey(held.Address));
             Assert.Equal(p.Select(Base).OrderBy(a => a, StringComparer.Ordinal), BaseSignerSetPolicy.TargetV6(ChangePoint, Tip + 1)!);
         }
+
+        /// <summary>
+        /// From the Base list rule the target is P: a seat that left, by an exit whose bond still holds or by turning S3C (whose
+        /// bond never records an exit), is off it at its exit point. Counted on the list, departed addresses gave a coalition
+        /// under a third of P the contract's veto. Below the rule both stay, as before.
+        /// </summary>
+        [Fact]
+        public void FromTheRule_ADepartedOrS3CSeat_IsOffTheTarget()
+        {
+            var prior = Globals.BaseListReferenceRuleHeight;
+            try
+            {
+                var p = Enumerable.Range(0, 10).Select(_ => NewSeat()).ToList();
+                var (held, s3c) = (NewSeat(), NewSeat());
+                DbContext.DB_BtcAttest.GetCollection<SeatSetRow>(ValidatorSeats.SetsCollection)
+                    .Upsert(new SeatSetRow { ChangePointHeight = ChangePoint, Members = p.Select(s => s.Address).OrderBy(a => a, StringComparer.Ordinal).ToList(), Reference = 12 });
+                LeftAt(held, ChangePoint - 100);
+                DbContext.DB_BtcAttest.GetCollection<ValidatorSeatRow>(ValidatorSeats.Collection)
+                    .Upsert(new ValidatorSeatRow { Address = s3c.Address, State = SeatState.Out, ExitPointHeight = ChangePoint - 100, IsS3C = true });
+                DbContext.DB_BtcAttest.GetCollection<ValidatorBondRow>(ValidatorBond.Collection)
+                    .Upsert(new ValidatorBondRow { Address = s3c.Address, BondedAtHeight = 1, FundedSinceHeight = 1 });
+                Heartbeats(Tip - 50, p.Append(held).Append(s3c));
+
+                Globals.BaseListReferenceRuleHeight = long.MaxValue;
+                var before = BaseSignerSetPolicy.TargetV6(ChangePoint, Tip + 1)!;
+                Assert.Contains(Base(held), before);
+                Assert.Contains(Base(s3c), before);
+
+                Globals.BaseListReferenceRuleHeight = ChangePoint;
+                Assert.Equal(p.Select(Base).OrderBy(a => a, StringComparer.Ordinal), BaseSignerSetPolicy.TargetV6(ChangePoint, Tip + 1)!);
+            }
+            finally { Globals.BaseListReferenceRuleHeight = prior; }
+        }
     }
 }
