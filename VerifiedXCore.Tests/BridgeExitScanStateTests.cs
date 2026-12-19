@@ -193,8 +193,11 @@ namespace VerifiedXCore.Tests
             BaseBridgeExitWatchService.ResetSpanForTests();
             Records.TryRemove(real, out _);
 
-            Assert.Equal(1, await PollUntil(x + 100_000, maxPolls: 40));
+            // The cursor stays at the head; the catch-up reader reads back to the burn beside the polls.
+            Assert.Equal(0, await PollUntil(x + 100_000, maxPolls: 40));
+            await CatchUp();
             Assert.NotNull(ProcessedBurnForTests(real));
+            Assert.Equal(x + 100_000, Cursor.LastScannedBlock);
         }
 
         /// <summary>
@@ -220,10 +223,11 @@ namespace VerifiedXCore.Tests
             Assert.Equal((cursor - age - 5_000, cursor - 200_000), (state.LeftOutFromBlock, state.LeftOutToBlock));
 
             // The restart reads back to the oldest left out, past the age, and forgets the range: reading it sets it again
-            // for the burns still left out.
+            // for the burns still left out. The catch-up reader reads it; the cursor stays.
             BaseBridgeExitWatchService.ResetRewindForTests();
             BaseBridgeExitWatchService.ConsumeRewind(state, handling: true);
-            Assert.Equal(cursor - age - 5_001, state.LastScannedBlock);
+            Assert.Equal(cursor, state.LastScannedBlock);
+            Assert.Equal((cursor - age - 5_000, cursor), (state.CatchUpFromBlock, state.CatchUpToBlock));
             Assert.Null(state.LeftOutFromBlock);
             Assert.Null(state.LeftOutToBlock);
             BaseBridgeExitWatchService.NoteOpenBurn(state, Burn(), cursor - 200_000);
@@ -252,7 +256,8 @@ namespace VerifiedXCore.Tests
             // A restart reads the stretch only: the kept fields hand the burn back (RetakeOpenBurns).
             BaseBridgeExitWatchService.ResetRewindForTests();
             BaseBridgeExitWatchService.ConsumeRewind(state, handling: true);
-            Assert.Equal(cursor - BaseBridgeExitWatchService.RestartRewindBlocks, state.LastScannedBlock);
+            Assert.Equal(cursor - BaseBridgeExitWatchService.RestartRewindBlocks + 1, state.CatchUpFromBlock);
+            Assert.Equal(cursor, state.LastScannedBlock);
             Assert.True(Assert.Single(state.OpenBurns).CanBeRetaken);
 
             // A burn kept without its fields (before they were kept) is read again however old.
@@ -260,7 +265,8 @@ namespace VerifiedXCore.Tests
             state.OpenBurns.Add(new OpenBridgeBurn { BurnId = Burn(), BaseBlock = 90_000 });
             BaseBridgeExitWatchService.ResetRewindForTests();
             BaseBridgeExitWatchService.ConsumeRewind(state, handling: true);
-            Assert.Equal(89_999, state.LastScannedBlock);
+            Assert.Equal(90_000, state.CatchUpFromBlock);
+            Assert.Equal(cursor, state.LastScannedBlock);
             Assert.Equal(2, state.OpenBurns.Count);
             BaseBridgeExitWatchService.ResetRewindForTests();
         }
@@ -286,10 +292,14 @@ namespace VerifiedXCore.Tests
             using var reading = new ManualResetEventSlim(false);
             using var release = new ManualResetEventSlim(false);
             var heldRange = FakeBaseRpc.Hex(cursor + 10);
+            var lowest = long.MaxValue;
             foreach (var p in all)
                 p.On = (method, args) =>
                 {
-                    if (method == "eth_getLogs" && string.Equals(args[0]!["toBlock"]!.ToString(), heldRange, StringComparison.OrdinalIgnoreCase))
+                    if (method != "eth_getLogs") return null;
+                    var from = Convert.ToInt64(args[0]!["fromBlock"]!.ToString(), 16);
+                    lock (all) lowest = Math.Min(lowest, from);
+                    if (string.Equals(args[0]!["toBlock"]!.ToString(), heldRange, StringComparison.OrdinalIgnoreCase))
                     {
                         reading.Set();
                         release.Wait(TimeSpan.FromSeconds(15));
@@ -307,8 +317,12 @@ namespace VerifiedXCore.Tests
             await scheduled;
             await byHand;
 
+            // The look-back is kept for the catch-up reader, which reads it beside the polls; the cursor stays at the head.
             var lookBack = cursor - BaseBridgeExitWatchService.RestartRewindBlocks;
-            Assert.InRange(Cursor.LastScannedBlock, lookBack, cursor - 1);
+            Assert.Equal(cursor + 10, Cursor.LastScannedBlock);
+            Assert.NotNull(Cursor.CatchUpFromBlock);
+            await CatchUp();
+            lock (all) Assert.InRange(lowest, 0, lookBack + 1);
         }
     }
 }
