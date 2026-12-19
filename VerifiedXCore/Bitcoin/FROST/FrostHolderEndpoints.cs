@@ -292,7 +292,7 @@ namespace VerifiedXCore.Bitcoin.FROST
         internal static async Task<int> AnnounceAsync(string me, List<VBTCValidator> peers)
         {
             if (!FrostHolderIdentity.RecordedHolders().Contains(me)) return 0;
-            if (!Models.FrostValidatorKeyStore.Filings().Any(f => string.Equals(f.ValidatorAddress, me, StringComparison.Ordinal))) return 0;
+            if (!FrostHolderIdentity.FiledAddresses().Contains(me, StringComparer.Ordinal)) return 0;
             for (var attempt = 0; ; attempt++)
             {
                 var ip = _myAddress ?? "";

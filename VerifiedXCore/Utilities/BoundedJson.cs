@@ -491,14 +491,21 @@ namespace VerifiedXCore.Utilities
 
             private readonly long _perSource;
             private readonly long _total;
+            private readonly bool _firstPlaceBeyondTotal;
             private readonly object _gate = new();
             private readonly Dictionary<string, long> _bySource = new(StringComparer.Ordinal);
             private long _all;
 
-            public BodiesInProgress(long perSource, long total)
+            /// <param name="firstPlaceBeyondTotal">
+            /// Whether a source that holds nothing is given its first body even when the host's total is used: for a room
+            /// whose sources are a bounded set the caller has checked (signed validators), so that no set of them can hold
+            /// every place and keep another out. The total then bounds only what sources hold beyond their first body.
+            /// </param>
+            public BodiesInProgress(long perSource, long total, bool firstPlaceBeyondTotal = false)
             {
                 _perSource = perSource;
                 _total = total;
+                _firstPlaceBeyondTotal = firstPlaceBeyondTotal;
             }
 
             /// <summary>What this host holds now, for tests and diagnostics.</summary>
@@ -513,7 +520,8 @@ namespace VerifiedXCore.Utilities
                 lock (_gate)
                 {
                     _bySource.TryGetValue(source, out var ofSource);
-                    if (ofSource + bytes > _perSource || _all + bytes > _total) return new Place(this, source, 0, granted: false);
+                    var beyondTotal = _firstPlaceBeyondTotal && ofSource == 0;
+                    if (ofSource + bytes > _perSource || (_all + bytes > _total && !beyondTotal)) return new Place(this, source, 0, granted: false);
                     _bySource[source] = ofSource + bytes;
                     _all += bytes;
                     return new Place(this, source, bytes, granted: true);

@@ -106,16 +106,52 @@ namespace VerifiedXCore.Tests
             && (first is JArray any ? any.Any(t => string.Equals(t.ToString(), BtcExitTopic, StringComparison.OrdinalIgnoreCase))
                 : string.Equals(first.ToString(), BtcExitTopic, StringComparison.OrdinalIgnoreCase));
 
-        /// <summary>The providers refuse the burn logs of any range holding <paramref name="block"/> while <paramref name="refusing"/> says so, and answer every other query.</summary>
-        private static void RefuseLogsOf(IEnumerable<FakeBaseRpc> providers, long block, Func<bool> refusing)
+        /// <summary>
+        /// The providers refuse the burn logs of any range holding <paramref name="block"/>, and the receipts of its
+        /// transactions, while <paramref name="refusing"/> says so (with <paramref name="receiptsToo"/>), and answer every other query.
+        /// </summary>
+        private static void RefuseLogsOf(IEnumerable<FakeBaseRpc> providers, long block, Func<bool> refusing, bool receiptsToo = true)
         {
             foreach (var p in providers)
                 p.On = (method, args) =>
                 {
                     if (method == "eth_getLogs" && refusing() && Covers(args, block) && ((JObject)args[0]!)["topics"] != null)
                         throw new InvalidOperationException("the provider cannot answer this query");
+                    if (receiptsToo && method == "eth_getTransactionReceipt" && refusing() && p.Receipts.TryGetValue(args[0]!.ToString(), out var receipt)
+                        && Convert.ToInt64(receipt["blockNumber"]!.ToString(), 16) == block)
+                        throw new InvalidOperationException("the provider cannot answer this query");
                     return null;
                 };
+        }
+
+        /// <summary>
+        /// Every provider refuses the logs of a block holding a burn, as one with more logs than a provider answers at once
+        /// is refused, while they serve its transactions' receipts. The cursor reads on past the block and keeps it; read
+        /// again, its burn is read from the receipts, taken and kept, and the block is cleared, though no provider ever
+        /// serves its logs.
+        /// </summary>
+        [Fact]
+        public async Task ABlockWhoseLogsEveryProviderRefuses_IsReadFromItsReceipts_WhenReadAgain()
+        {
+            const long b = 3_500_000;
+            var all = Providers(2);
+            all.At(b + 20);
+            var state = Cursor;
+            state.LastScannedBlock = b - 1;
+            BridgeExitSyncState.Save(state);
+            var stuck = Burn();
+            var later = Burn();
+            all.AddBurn(stuck, Contract, vfxExit: false, 400_000, BtcDestination, blockNumber: b + 5);
+            all.AddBurn(later, Contract, vfxExit: false, 400_000, BtcDestination, blockNumber: b + 12);
+            RefuseLogsOf(all, b + 5, () => true, receiptsToo: false);
+
+            await PollUntil(b + 20, maxPolls: 120);
+            Assert.True(Taken(later));
+            await Poll(2);
+            Assert.True(Taken(stuck));
+            Assert.Empty(Cursor.UnreadBlocks);
+            Assert.Equal(b + 5, Cursor.OpenBurns.Single(o => o.BurnId == stuck).BaseBlock);
+            Assert.True(all.All(p => p.CallsTo("eth_getTransactionReceipt") > 0));
         }
 
         // ── A block the providers cannot serve ────────────────────────────────────────────────────────────────
@@ -342,9 +378,9 @@ namespace VerifiedXCore.Tests
         /// 135 Bitcoin-exit burns with 129,028-character destinations and one real burn, all in one Base block, and a real
         /// burn a few blocks later. With the longer answer a one-block read takes, the cursor narrows to the block and
         /// reads it. While a provider's answer for one block is held to <see cref="BaseRpc.MaxAnswerBytes"/>, the block
-        /// cannot be read at any span: the cursor reads on past it, the later burn is taken, and the block is read again
-        /// once the longer answer is taken. Either way the real burn is read and kept for a restart, and the over-long
-        /// ones are not kept.
+        /// cannot be read at any span, nor from its receipts, which together are as long: the cursor reads on past it, the
+        /// later burn is taken, and the block is read again once the longer answer is taken. Either way the real burn is read and kept for a restart, and
+        /// the over-long ones are not kept.
         /// </summary>
         [Theory]
         [InlineData(false)]
@@ -370,6 +406,7 @@ namespace VerifiedXCore.Tests
 
             if (oneBlockAnswerHeldToTheUsualLength)
             {
+                // Its receipts together are as long as its logs: read again from them, the block is no more read than by them.
                 BaseRpc.MaxOneBlockAnswerBytes = BaseRpc.MaxAnswerBytes;
                 await PollUntil(b + 10, maxPolls: 100);
                 Assert.True(Taken(later));

@@ -474,6 +474,27 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             }
         }
 
+        /// <summary>How many records the store holds (-1 when it cannot be read): read from the collection's count, not its records.</summary>
+        internal static int RecordCount()
+        {
+            try { return GetDb().Count(); }
+            catch { return -1; }
+        }
+
+        /// <summary>The records filed under <paramref name="smartContractUID"/>, opened, oldest first; only those records are read.</summary>
+        internal static List<FrostValidatorKeyStore> KeyPackagesFiledUnder(string smartContractUID)
+        {
+            try
+            {
+                return FiledUnder(smartContractUID).ToList().Select(r => Opened(r)!).ToList();
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"Failed to get FROST key packages of {smartContractUID}: {ex.Message}", "FrostValidatorKeyStore.KeyPackagesFiledUnder");
+                return new List<FrostValidatorKeyStore>();
+            }
+        }
+
         /// <summary>
         /// The records added after record <paramref name="afterId"/>, oldest first: the id each is filed under and when its
         /// share was made, read without opening any share. Found through the records' own ids, so a caller that follows

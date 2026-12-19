@@ -333,6 +333,54 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        /// <summary>
+        /// The six-hourly re-broadcast sends the shares of vaults on chain and of the last day's ceremonies. Records of older
+        /// ceremonies never minted stay on disk but are neither opened nor sent, however many of them are held.
+        /// </summary>
+        [Fact]
+        public Task A_rebroadcast_sends_the_shares_of_vaults_on_chain_and_of_the_last_days_ceremonies_only() => FollowingShares(async () =>
+        {
+            var now = TimeUtil.GetTime();
+            for (var i = 0; i < 40; i++) Filed($"never-minted:{i}", now - FrostKeyBackupService.AwaitVaultSeconds - 3600 - i);
+            Filed("made-an-hour-ago:1", now - 3600);
+            Filed("minted-long-ago:1", now - 30 * 24 * 3600);
+            Mint("minted-long-ago:1", _me, HolderA, HolderB);
+
+            Assert.Equal(new[] { "made-an-hour-ago:1", "minted-long-ago:1" }, FrostKeyBackupService.RebroadcastIds(now).OrderBy(u => u, StringComparer.Ordinal));
+            Assert.Equal(42, FrostValidatorKeyStore.RecordsAfter(0).Count); // nothing is deleted
+
+            lock (_peers.Stored) _peers.Stored.Clear();
+            Assert.Equal(2, await FrostKeyBackupService.RebroadcastOnceAsync(now));
+            Assert.Contains(HolderA, _peers.SentTo());
+            Assert.Contains(HolderB, _peers.SentTo());
+        });
+
+        /// <summary>
+        /// A key holder that has stopped validating is found from its shares' filings without reading all of them on every
+        /// use (they are read again once a share is added; BtcAttest21_VaultRekeyTests' exited-holder cases keep what it finds).
+        /// </summary>
+        [Fact]
+        public void A_holder_that_stopped_validating_is_found_without_reading_every_filing_each_time()
+        {
+            var priorValidator = Globals.ValidatorAddress;
+            try
+            {
+                Globals.ValidatorAddress = "";
+                var now = TimeUtil.GetTime();
+                for (var i = 0; i < 400; i++) Filed($"never-minted:{i}", now - FrostKeyBackupService.AwaitVaultSeconds - 3600 - i);
+                var first = FrostHolderIdentity.Current;
+                var before = GC.GetAllocatedBytesForCurrentThread();
+                for (var i = 0; i < 20; i++) Assert.Equal(first, FrostHolderIdentity.Current);
+                var perUse = (GC.GetAllocatedBytesForCurrentThread() - before) / 20;
+                var filingsRead = GC.GetAllocatedBytesForCurrentThread();
+                FrostValidatorKeyStore.Filings();
+                filingsRead = GC.GetAllocatedBytesForCurrentThread() - filingsRead;
+                Assert.True(perUse * 4 < filingsRead, $"a use allocated {perUse} bytes; reading the filings {filingsRead}");
+
+            }
+            finally { Globals.ValidatorAddress = priorValidator!; }
+        }
+
         [Fact]
         public Task A_look_follows_the_shares_of_the_last_days_ceremonies_however_many_older_ones_are_held() => FollowingShares(async () =>
         {

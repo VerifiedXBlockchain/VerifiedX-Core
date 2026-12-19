@@ -413,6 +413,216 @@ namespace VerifiedXCore.Bitcoin.Services
             }));
 
         /// <summary>
+        /// <see cref="AuthorizingEachAsync{T}(IEnumerable{string}, Func{Web3, Task{T}}, long?)"/>, with each provider's URL
+        /// given to <paramref name="read"/> beside its client (whose answers are held to <see cref="MaxAnswerBytes"/>), for a
+        /// read that also makes calls of its own to the provider (<see cref="StreamedLogsAsync"/>).
+        /// </summary>
+        public static async Task<IReadOnlyList<BaseProviderRead<T>>> AuthorizingEachAsync<T>(IEnumerable<string> providers, Func<string, Web3, Task<T>> read) =>
+            await Task.WhenAll(providers.Select(async url =>
+            {
+                try
+                {
+                    var (check, reason) = await CheckChainAsync(url);
+                    if (check != BaseProviderCheck.OnBase) return new BaseProviderRead<T>(url, false, default, true, reason);
+                    return new BaseProviderRead<T>(url, true, await read(url, Client(url)), false, "");
+                }
+                catch (BaseProviderException ex) { return new BaseProviderRead<T>(url, false, default, true, ex.Message); }
+                catch (Exception ex) { return new BaseProviderRead<T>(url, false, default, false, ex.Message); }
+            }));
+
+        /// <summary>
+        /// The logs eth_getLogs answers for <paramref name="filter"/>, each handed to <paramref name="each"/> as it is read
+        /// from the provider and only what that returns kept (null: nothing), up to <paramref name="maxAnswerBytes"/> (a
+        /// longer answer fails the call) and within <see cref="RpcTimeout"/>. The RPC library holds a whole answer, parses
+        /// it into a tree of tokens and only then makes the logs, so one provider's answer of the longest a one-block read
+        /// takes held over a gigabyte on every node that asked it. Read this way a log's text is held only until
+        /// <paramref name="each"/> has taken what it needs from it.
+        /// </summary>
+        public static async Task<List<T>> StreamedLogsAsync<T>(string url, NewFilterInput filter, long maxAnswerBytes, Func<FilterLog, T?> each) where T : class =>
+            (await StreamedCallAsync(url, "eth_getLogs", Newtonsoft.Json.Linq.JObject.FromObject(filter, Serializer), maxAnswerBytes,
+                (reader, cancel) => LogsOfAsync(reader, each, cancel))).Value;
+
+        /// <summary>The logs eth_getLogs answers for <paramref name="filter"/>, as <see cref="StreamedLogsAsync{T}"/> reads them, each kept whole.</summary>
+        public static async Task<FilterLog[]> StreamedLogsAsync(string url, NewFilterInput filter, long maxAnswerBytes) =>
+            (await StreamedLogsAsync(url, filter, maxAnswerBytes, log => log)).ToArray();
+
+        /// <summary>
+        /// The logs of a transaction's receipt, read as <see cref="StreamedLogsAsync{T}"/> reads logs (the receipt's other
+        /// fields are passed over unread), with the length of the answer. Throws when the provider holds no receipt for it.
+        /// </summary>
+        public static async Task<(List<T> Logs, long Bytes)> StreamedReceiptLogsAsync<T>(string url, string txHash, long maxAnswerBytes, Func<FilterLog, T?> each) where T : class =>
+            await StreamedCallAsync(url, "eth_getTransactionReceipt", new Newtonsoft.Json.Linq.JValue(txHash), maxAnswerBytes, async (reader, cancel) =>
+            {
+                if (reader.TokenType == Newtonsoft.Json.JsonToken.Null) throw new BaseProviderException($"the provider holds no receipt of {txHash}");
+                if (reader.TokenType != Newtonsoft.Json.JsonToken.StartObject) throw new FormatException("The provider's receipt is not an object.");
+                var logs = new List<T>();
+                while (await reader.ReadAsync(cancel).ConfigureAwait(false) && reader.TokenType == Newtonsoft.Json.JsonToken.PropertyName)
+                {
+                    var name = (string)reader.Value!;
+                    if (!await reader.ReadAsync(cancel).ConfigureAwait(false)) break;
+                    if (name == "logs") logs = await LogsOfAsync(reader, each, cancel).ConfigureAwait(false);
+                    else await reader.SkipAsync(cancel).ConfigureAwait(false);
+                }
+                return logs;
+            });
+
+        /// <summary>
+        /// One JSON-RPC call whose answer is read as it arrives, up to <paramref name="maxAnswerBytes"/> and within
+        /// <see cref="RpcTimeout"/> (its body as well as its headers: a provider that sends a byte now and then does not
+        /// hold the read), its result read token by token by <paramref name="readResult"/>; the length read with it.
+        /// Nothing of an error answer but its code and message is kept.
+        /// </summary>
+        private static async Task<(TResult Value, long Bytes)> StreamedCallAsync<TResult>(string url, string method, Newtonsoft.Json.Linq.JToken parameter, long maxAnswerBytes,
+            Func<Newtonsoft.Json.JsonTextReader, CancellationToken, Task<TResult>> readResult)
+        {
+            var request = new Newtonsoft.Json.Linq.JObject
+            {
+                ["jsonrpc"] = "2.0", ["id"] = 1, ["method"] = method, ["params"] = new Newtonsoft.Json.Linq.JArray(parameter),
+            };
+            var uri = new Uri(url);
+            using var client = VerifiedXCore.Utilities.NodeHttp.NewBaseProviderClient(maxAnswerBytes);
+            using var content = new StringContent(request.ToString(Newtonsoft.Json.Formatting.None), System.Text.Encoding.UTF8, "application/json");
+            using var post = new HttpRequestMessage(HttpMethod.Post, uri) { Content = content };
+            if (!string.IsNullOrEmpty(uri.UserInfo)) // credentials in the provider's URL, as the RPC library sends them
+                post.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Basic",
+                    Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(Uri.UnescapeDataString(uri.UserInfo))));
+            using var deadline = new CancellationTokenSource(RpcTimeout);
+            var cancel = deadline.Token;
+            using var response = await client.SendAsync(post, HttpCompletionOption.ResponseHeadersRead, cancel).ConfigureAwait(false);
+            response.EnsureSuccessStatusCode();
+            if (response.Content.Headers.ContentLength is { } announced && announced > maxAnswerBytes)
+                throw new HttpRequestException($"The provider's answer is {announced} bytes, more than the {maxAnswerBytes} read.");
+            using var stream = new HeldTo(await response.Content.ReadAsStreamAsync(cancel).ConfigureAwait(false), maxAnswerBytes);
+            using var text = new StreamReader(stream, System.Text.Encoding.UTF8);
+            using var reader = new Newtonsoft.Json.JsonTextReader(text)
+            {
+                MaxDepth = 64, DateParseHandling = Newtonsoft.Json.DateParseHandling.None, FloatParseHandling = Newtonsoft.Json.FloatParseHandling.Decimal,
+            };
+            if (!await reader.ReadAsync(cancel).ConfigureAwait(false) || reader.TokenType != Newtonsoft.Json.JsonToken.StartObject) throw new FormatException("The provider's answer is not a JSON-RPC answer.");
+            while (await reader.ReadAsync(cancel).ConfigureAwait(false) && reader.TokenType == Newtonsoft.Json.JsonToken.PropertyName)
+            {
+                var name = (string)reader.Value!;
+                if (!await reader.ReadAsync(cancel).ConfigureAwait(false)) break;
+                if (name == "result") return (await readResult(reader, cancel).ConfigureAwait(false), stream.Position);
+                if (name == "error") throw await ErrorOfAsync(reader, cancel).ConfigureAwait(false);
+                await reader.SkipAsync(cancel).ConfigureAwait(false);
+            }
+            throw new FormatException("The provider's answer holds no result.");
+        }
+
+        /// <summary>A JSON-RPC error answer's code and message (the message cut short), its other members passed over unread.</summary>
+        private static async Task<Exception> ErrorOfAsync(Newtonsoft.Json.JsonTextReader reader, CancellationToken cancel)
+        {
+            var code = 0;
+            var message = "";
+            if (reader.TokenType == Newtonsoft.Json.JsonToken.StartObject)
+                while (await reader.ReadAsync(cancel).ConfigureAwait(false) && reader.TokenType == Newtonsoft.Json.JsonToken.PropertyName)
+                {
+                    var name = (string)reader.Value!;
+                    if (!await reader.ReadAsync(cancel).ConfigureAwait(false)) break;
+                    if (name == "code" && reader.TokenType == Newtonsoft.Json.JsonToken.Integer && reader.Value is long c && c >= int.MinValue && c <= int.MaxValue) code = (int)c;
+                    else if (name == "message" && reader.TokenType == Newtonsoft.Json.JsonToken.String) { var m = (string)reader.Value!; message = m.Length > 512 ? m[..512] : m; }
+                    else await reader.SkipAsync(cancel).ConfigureAwait(false);
+                }
+            else await reader.SkipAsync(cancel).ConfigureAwait(false);
+            return new Nethereum.JsonRpc.Client.RpcResponseException(new Nethereum.JsonRpc.Client.RpcError(code, message));
+        }
+
+        /// <summary>A list of logs (null as none), each read by <see cref="LogOfAsync"/> and handed to <paramref name="each"/>.</summary>
+        private static async Task<List<T>> LogsOfAsync<T>(Newtonsoft.Json.JsonTextReader reader, Func<FilterLog, T?> each, CancellationToken cancel) where T : class
+        {
+            var kept = new List<T>();
+            if (reader.TokenType == Newtonsoft.Json.JsonToken.Null) return kept;
+            if (reader.TokenType != Newtonsoft.Json.JsonToken.StartArray) throw new FormatException("The provider's logs are not a list.");
+            while (await reader.ReadAsync(cancel).ConfigureAwait(false) && reader.TokenType != Newtonsoft.Json.JsonToken.EndArray)
+                if (each(await LogOfAsync(reader, cancel).ConfigureAwait(false)) is { } item) kept.Add(item);
+            return kept;
+        }
+
+        private static readonly Newtonsoft.Json.JsonSerializer Serializer =
+            Newtonsoft.Json.JsonSerializer.Create(Nethereum.JsonRpc.Client.DefaultJsonSerializerSettingsFactory.BuildDefaultJsonSerializerSettings());
+
+        /// <summary>
+        /// One log of an answer, read field by field: each field a log has is a text (its topics a list of texts, "removed"
+        /// a boolean); one of those sent as anything else is no log, and the answer is refused rather than read into a
+        /// tree. Fields a log does not have are passed over unread.
+        /// </summary>
+        private static async Task<FilterLog> LogOfAsync(Newtonsoft.Json.JsonTextReader reader, CancellationToken cancel)
+        {
+            if (reader.TokenType != Newtonsoft.Json.JsonToken.StartObject) throw new FormatException("The provider served a log that is not an object.");
+            var log = new FilterLog();
+            while (await reader.ReadAsync(cancel).ConfigureAwait(false) && reader.TokenType == Newtonsoft.Json.JsonToken.PropertyName)
+            {
+                var name = (string)reader.Value!;
+                if (!await reader.ReadAsync(cancel).ConfigureAwait(false)) break;
+                if (name == "topics")
+                {
+                    if (reader.TokenType == Newtonsoft.Json.JsonToken.Null) continue;
+                    if (reader.TokenType != Newtonsoft.Json.JsonToken.StartArray) throw new FormatException("The provider served a log whose topics are not a list.");
+                    var topics = new List<object>();
+                    while (await reader.ReadAsync(cancel).ConfigureAwait(false) && reader.TokenType != Newtonsoft.Json.JsonToken.EndArray)
+                        topics.Add(reader.TokenType == Newtonsoft.Json.JsonToken.String ? (string)reader.Value! : throw new FormatException("The provider served a topic that is not a text."));
+                    log.Topics = topics.ToArray();
+                    continue;
+                }
+                if (name == "removed")
+                {
+                    if (reader.TokenType == Newtonsoft.Json.JsonToken.Boolean) log.Removed = (bool)reader.Value!;
+                    else await reader.SkipAsync(cancel).ConfigureAwait(false);
+                    continue;
+                }
+                if (name is not ("address" or "blockHash" or "blockNumber" or "data" or "logIndex" or "transactionHash" or "transactionIndex" or "type"))
+                {
+                    await reader.SkipAsync(cancel).ConfigureAwait(false);
+                    continue;
+                }
+                if (reader.TokenType == Newtonsoft.Json.JsonToken.Null) continue;
+                if (reader.TokenType != Newtonsoft.Json.JsonToken.String) throw new FormatException($"The provider served a log whose {name} is not a text.");
+                var value = (string)reader.Value!;
+                switch (name)
+                {
+                    case "address": log.Address = value; break;
+                    case "blockHash": log.BlockHash = value; break;
+                    case "blockNumber": log.BlockNumber = new Nethereum.Hex.HexTypes.HexBigInteger(value); break;
+                    case "data": log.Data = value; break;
+                    case "logIndex": log.LogIndex = new Nethereum.Hex.HexTypes.HexBigInteger(value); break;
+                    case "transactionHash": log.TransactionHash = value; break;
+                    case "transactionIndex": log.TransactionIndex = new Nethereum.Hex.HexTypes.HexBigInteger(value); break;
+                    case "type": log.Type = value; break;
+                }
+            }
+            return log;
+        }
+
+        /// <summary>A stream read no further than a limit: a read past it fails, as an answer longer than a client takes does.</summary>
+        private sealed class HeldTo : Stream
+        {
+            private readonly Stream _inner;
+            private readonly long _limit;
+            private long _read;
+            public HeldTo(Stream inner, long limit) { _inner = inner; _limit = limit; }
+            private int Count(int n)
+            {
+                _read += n;
+                if (_read > _limit) throw new HttpRequestException($"The provider's answer is longer than the {_limit} bytes read.");
+                return n;
+            }
+            public override int Read(byte[] buffer, int offset, int count) => Count(_inner.Read(buffer, offset, count));
+            public override async Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken token) => Count(await _inner.ReadAsync(buffer, offset, count, token).ConfigureAwait(false));
+            public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken token = default) => Count(await _inner.ReadAsync(buffer, token).ConfigureAwait(false));
+            protected override void Dispose(bool disposing) { if (disposing) _inner.Dispose(); base.Dispose(disposing); }
+            public override bool CanRead => true;
+            public override bool CanSeek => false;
+            public override bool CanWrite => false;
+            public override long Length => throw new NotSupportedException();
+            public override long Position { get => _read; set => throw new NotSupportedException(); }
+            public override void Flush() { }
+            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+            public override void SetLength(long value) => throw new NotSupportedException();
+            public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        }
+
+        /// <summary>
         /// An authorizing read of contract state asked of one provider the caller names (a caller that walks the
         /// providers itself). <paramref name="read"/> is given the block to read at: that provider's finalized block,
         /// one block for every call of the read. Throws when the provider is not on Base or names no finalized block,

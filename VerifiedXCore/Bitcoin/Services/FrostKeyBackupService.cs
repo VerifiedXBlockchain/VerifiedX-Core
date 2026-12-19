@@ -1174,34 +1174,7 @@ namespace VerifiedXCore.Bitcoin.Services
             {
                 try
                 {
-                    var me = VerifiedXCore.Bitcoin.FROST.FrostHolderIdentity.Current; // a holder that has stopped validating keeps its backups current
-                    if (Globals.IsFrostValidator && !string.IsNullOrEmpty(me))
-                    {
-                        var allKeys = FrostValidatorKeyStore.GetAllKeyPackages();
-                        if (allKeys.Count > 0)
-                        {
-                            var validators = VBTCValidatorRegistry.GetActiveValidators();
-                            if (validators != null && validators.Count > 1)
-                            {
-                                LogUtility.Log($"[FROST Backup] Periodic re-broadcast: {allKeys.Count} key packages to {validators.Count} peers",
-                                    "FrostKeyBackupService.PeriodicRebroadcastLoop");
-
-                                foreach (var keyStore in allKeys)
-                                {
-                                    var (success, skip, fail) = await SmartBroadcastBackupToValidators(
-                                        me, keyStore.SmartContractUID, keyStore, validators);
-
-                                    if (success > 0 || fail > 0)
-                                    {
-                                        LogUtility.Log($"[FROST Backup] Re-broadcast for {keyStore.SmartContractUID}: {success} new, {skip} already had, {fail} failed",
-                                            "FrostKeyBackupService.PeriodicRebroadcastLoop");
-                                    }
-
-                                    await Task.Delay(1000); // 1s between contracts to avoid flooding
-                                }
-                            }
-                        }
-                    }
+                    await RebroadcastOnceAsync(delayBetweenContracts: TimeSpan.FromSeconds(1)); // 1s between contracts to avoid flooding
                 }
                 catch (Exception ex)
                 {
@@ -1211,6 +1184,49 @@ namespace VerifiedXCore.Bitcoin.Services
 
                 await Task.Delay(TimeSpan.FromHours(6));
             }
+        }
+
+        /// <summary>
+        /// The ids whose shares a re-broadcast sends: those whose vault is on chain, and those of ceremonies made within
+        /// <see cref="AwaitVaultSeconds"/>, whose vault may yet be minted. A ceremony's vault is minted soon after it or
+        /// never: the records of older ones that never were stay on disk, but are not opened or sent every six hours, so
+        /// ceremonies that are led and abandoned no longer add to every re-broadcast. Read without opening any share.
+        /// </summary>
+        internal static List<string> RebroadcastIds(long nowSeconds) =>
+            FrostValidatorKeyStore.RecordsAfter(0)
+                .Where(r => nowSeconds - r.CreatedTimestamp <= AwaitVaultSeconds || !NotOnChainYet(r.Uid))
+                .Select(r => r.Uid).Distinct(StringComparer.Ordinal).ToList();
+
+        /// <summary>One re-broadcast (<see cref="PeriodicRebroadcastLoop"/>): each share of <see cref="RebroadcastIds"/> to its peers. Returns the shares sent.</summary>
+        internal static async Task<int> RebroadcastOnceAsync(long? nowSeconds = null, TimeSpan? delayBetweenContracts = null)
+        {
+            var me = VerifiedXCore.Bitcoin.FROST.FrostHolderIdentity.Current; // a holder that has stopped validating keeps its backups current
+            if (!Globals.IsFrostValidator || string.IsNullOrEmpty(me)) return 0;
+            var ids = RebroadcastIds(nowSeconds ?? TimeUtil.GetTime());
+            if (ids.Count == 0) return 0;
+            var validators = VBTCValidatorRegistry.GetActiveValidators();
+            if (validators == null || validators.Count <= 1) return 0;
+            LogUtility.Log($"[FROST Backup] Periodic re-broadcast: key packages of {ids.Count} contracts to {validators.Count} peers",
+                "FrostKeyBackupService.PeriodicRebroadcastLoop");
+
+            var sent = 0;
+            foreach (var uid in ids)
+            {
+                foreach (var keyStore in FrostValidatorKeyStore.KeyPackagesFiledUnder(uid))
+                {
+                    var (success, skip, fail) = await SmartBroadcastBackupToValidators(
+                        me, keyStore.SmartContractUID, keyStore, validators);
+                    sent++;
+
+                    if (success > 0 || fail > 0)
+                    {
+                        LogUtility.Log($"[FROST Backup] Re-broadcast for {keyStore.SmartContractUID}: {success} new, {skip} already had, {fail} failed",
+                            "FrostKeyBackupService.PeriodicRebroadcastLoop");
+                    }
+                }
+                if (delayBetweenContracts is { } delay) await Task.Delay(delay);
+            }
+            return sent;
         }
 
         /// <summary>How often a key's backup is checked for a vault that has come on chain (<see cref="SendBackupsOfVaultsNowOnChainAsync"/>).</summary>

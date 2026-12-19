@@ -1594,10 +1594,18 @@ namespace VerifiedXCore.Tests
             BaseBridgeExitWatchService.ConsumeRewind(reloaded, handling: true);
             Assert.Equal(cursor - 36_000, reloaded.LastScannedBlock);
 
-            // A redeemed burn, or one older than a day of Base blocks, is not kept.
+            // A redeemed burn is not kept. One older than a day of Base blocks is kept while the chain has neither paid
+            // nor refunded it, and dropped once it has refunded it.
             BaseBridgeExitWatchService.NoteOpenBurn(reloaded, redeemed, cursor);
             Assert.Empty(reloaded.OpenBurns);
             BaseBridgeExitWatchService.NoteOpenBurn(reloaded, old, cursor - BaseBridgeExitWatchService.MaxOpenBurnAgeBlocks - 1);
+            BaseBridgeExitWatchService.PruneOpenBurns(reloaded, latest: cursor);
+            Assert.Equal(new[] { old }, reloaded.OpenBurns.Select(b => b.BurnId));
+            Assert.True(VBTCBridgeRefundState.TryInsert(new VBTCBridgeRefundState
+            {
+                RefundId = old, BaseBurnTxHash = old, BaseBurner = "0x00000000000000000000000000000000000000b1", AmountSats = 100_000,
+                Reason = VBTCBridgeRefundState.BelowSmallestExitReason, VfxTxHash = "refund-tx", VfxHeight = Tip,
+            }));
             BaseBridgeExitWatchService.PruneOpenBurns(reloaded, latest: cursor);
             Assert.Empty(reloaded.OpenBurns);
             BaseBridgeExitWatchService.ResetRewindForTests();

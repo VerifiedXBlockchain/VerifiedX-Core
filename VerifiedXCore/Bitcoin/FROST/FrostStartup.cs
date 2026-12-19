@@ -4414,7 +4414,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                 // Only participants deal shares: any other name is neither read nor reported (each report is signed).
                 if (!session.ParticipantAddresses.Contains(senderAddr)) continue;
 
-                var senderSharesStr = VerifiedXCore.Utilities.BoundedJson.TextOf(kvp.Value, FrostDkgBlame.MaxDealerEntryLength);
+                // A dealer's entry is its shares' JSON as a string; one sent as anything else is not written out, and cannot be opened.
+                var senderSharesStr = kvp.Value?.Type == Newtonsoft.Json.Linq.JTokenType.String ? (string?)kvp.Value : null;
                 if (string.IsNullOrEmpty(senderSharesStr))
                 {
                     if (session.ParticipantAddresses.Contains(senderAddr)) accusations[senderAddr] = FrostDkgBlame.AccusationUnopenable;
@@ -4764,8 +4765,9 @@ namespace VerifiedXCore.Bitcoin.FROST
             {
                 // Only participants deal shares, and an entry is read only within the size a dealer's can be.
                 if (!participants.Contains(entry.Name)) continue;
-                // An entry sent as a list is written out no further than an entry may be long.
-                var entryText = VerifiedXCore.Utilities.BoundedJson.TextOf(entry.Value, FrostDkgBlame.MaxDealerEntryLength);
+                // A dealer's entry is its shares' JSON as a string: one sent as anything else is not written out to be read.
+                if (entry.Value.Type != Newtonsoft.Json.Linq.JTokenType.String) continue;
+                var entryText = (string?)entry.Value;
                 if ((entryText?.Length ?? 0) > FrostDkgBlame.MaxDealerEntryLength) continue;
                 try
                 {
