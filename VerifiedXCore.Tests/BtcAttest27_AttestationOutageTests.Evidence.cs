@@ -264,5 +264,38 @@ namespace VerifiedXCore.Tests
                 var otherBlock = Stalled(ReportOf(later), Honest);                           // says the first block was empty: another covering
                 Assert.Null(BtcAttestTxValidator.FirstCopyRefusal(otherBlock));
             });
+
+        private static List<Models.Transaction> BlockLane(params Models.Transaction[] pool)
+        {
+            foreach (var tx in pool) tx.TransactionRating = Models.TransactionRating.A;
+            return BtcAttestBlockRules.KeepOnePerBlock(VerifiedXCore.Utilities.MempoolSizeUtility.SizeMempoolDown(pool.ToList()))
+                .Where(t => BtcAttestTx.IsAttestationType(t.TransactionType)).ToList();
+        }
+
+        /// <summary>
+        /// A block takes a waiting report or rewind ahead of any stalled report, however the stalled one is timed; between two
+        /// stalled reports it takes the one bringing more signers with no credit yet; a lone stalled report is still taken.
+        /// </summary>
+        [Fact]
+        public async Task ABlockTakesTheQuorumReportFirst_AndAmongStalledOnesTheOneBringingMoreSigners() =>
+            await WithEvidenceRule(H1, async () =>
+            {
+                await Start();
+                var vault = await CreateVault(H1 + 1);
+                var at = DepositedTwice(vault.Script);
+
+                var quorum = Signed(ReportOf(at), _seats.Take(5));
+                var squat = ReportOf(at);
+                squat.Events.RemoveAt(1);
+                squat.Signatures = _seats.Skip(5).Select(v => Sign(v, squat)).ToList();
+                var backdated = BtcAttestTxValidator.Create(Models.TransactionType.VBTC_V2_BTC_STALLED_REPORT, squat.ToCanonicalJson(), quorum.Timestamp - 120);
+                Assert.Equal(quorum.Hash, Assert.Single(BlockLane(backdated, quorum)).Hash);
+
+                var honest = ReportOf(at);
+                honest.Signatures = Honest.Select(v => Sign(v, honest)).ToList();
+                var later = BtcAttestTxValidator.Create(Models.TransactionType.VBTC_V2_BTC_STALLED_REPORT, honest.ToCanonicalJson(), backdated.Timestamp + 60);
+                Assert.Equal(later.Hash, Assert.Single(BlockLane(backdated, later)).Hash);
+                Assert.Equal(backdated.Hash, Assert.Single(BlockLane(backdated)).Hash);
+            });
     }
 }
