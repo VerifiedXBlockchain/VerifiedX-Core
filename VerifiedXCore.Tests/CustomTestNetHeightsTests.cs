@@ -25,6 +25,7 @@ namespace VerifiedXCore.Tests
             nameof(Globals.TXHeightRule4),                        // the nonce rule, dark on every network
             nameof(Globals.ShieldedSupplyCorrectionsThroughHeight), // mainnet history
             nameof(Globals.BtcOwnNodeRequiredHeight),             // signer behaviour (own Bitcoin node), not a rule of the chain; set per release
+            nameof(Globals.MajorVerHeight),                       // which peers mainnet connects to before its V2 release, not a rule of the chain
             nameof(Globals.BitcoinCheckpointHeightMainnet),       // Bitcoin heights
             nameof(Globals.BitcoinCheckpointHeightTestnet),
             nameof(Globals.CertEnforceHeight),                    // armed by the genesis membership record
@@ -1088,10 +1089,21 @@ namespace VerifiedXCore.Tests
             Globals.ApplyNetworkHeights();
             Assert.Equal(0, Globals.SlashableMessageV2MajorVer);
             var h1 = Math.Min(Globals.BitcoinAttestationRecordHeight, Globals.ValidatorBondHeight);
-            Assert.Equal(Math.Min(Globals.MajorVer, Globals.PriorMajorVer), Globals.MinimumPeerMajorVersion(h1 - 1));
-            Assert.Equal(Globals.MajorVer, Globals.MinimumPeerMajorVersion(h1));
-            Globals.SlashableMessageV2Height = h1 + 1_000;
-            Assert.Equal(Globals.MajorVer, Globals.MinimumPeerMajorVersion(h1 + 2_000));
+            var priorMajorVerHeight = Globals.MajorVerHeight;
+            try
+            {
+                // Mainnet's height for this release unset (as shipped): the earlier release's peers, past H1 too.
+                Globals.MajorVerHeight = long.MaxValue;
+                Assert.Equal(Math.Min(Globals.MajorVer, Globals.PriorMajorVer), Globals.MinimumPeerMajorVersion(h1 - 1));
+                Assert.Equal(Math.Min(Globals.MajorVer, Globals.PriorMajorVer), Globals.MinimumPeerMajorVersion(h1));
+                // Set: the gate is as before from it.
+                Globals.MajorVerHeight = h1;
+                Assert.Equal(Math.Min(Globals.MajorVer, Globals.PriorMajorVer), Globals.MinimumPeerMajorVersion(h1 - 1));
+                Assert.Equal(Globals.MajorVer, Globals.MinimumPeerMajorVersion(h1));
+                Globals.SlashableMessageV2Height = h1 + 1_000;
+                Assert.Equal(Globals.MajorVer, Globals.MinimumPeerMajorVersion(h1 + 2_000));
+            }
+            finally { Globals.MajorVerHeight = priorMajorVerHeight; }
         }
 
         /// <summary>
@@ -1134,9 +1146,17 @@ namespace VerifiedXCore.Tests
             Globals.MajorVer = priorMajor + 1;
             Globals.SlashableMessageV2MajorVer = priorMajor + 1;
             Globals.SlashableMessageV2Height = long.MaxValue;
-
-            Assert.Equal(priorMajor + 1, Globals.MinimumPeerMajorVersion(h1));
-            Assert.Equal(priorMajor + 1, Globals.MinimumPeerMajorVersion(h1 + 1_000_000));
+            var priorMajorVerHeight = Globals.MajorVerHeight;
+            try
+            {
+                // Without the V2 height the network's own height for this release decides, as on mainnet.
+                Globals.MajorVerHeight = h1;
+                Assert.Equal(priorMajor + 1, Globals.MinimumPeerMajorVersion(h1));
+                Assert.Equal(priorMajor + 1, Globals.MinimumPeerMajorVersion(h1 + 1_000_000));
+                Globals.MajorVerHeight = long.MaxValue;
+                Assert.Equal(Globals.PriorMajorVer, Globals.MinimumPeerMajorVersion(h1 + 1_000_000));
+            }
+            finally { Globals.MajorVerHeight = priorMajorVerHeight; Globals.MajorVer = priorMajor; }
         }
 
         /// <summary>

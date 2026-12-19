@@ -2237,6 +2237,14 @@ namespace VerifiedXCore
         public const int PriorMajorVer = 8;
 
         /// <summary>
+        /// On a network without <see cref="SlashableMessageV2Height"/> (mainnet until its V2 release), the height from which
+        /// peers must run <see cref="MajorVer"/>; below it a peer on <see cref="PriorMajorVer"/> is still accepted, so the
+        /// network can take this release one node at a time. Mainnet's is set on release day, from its tip; the networks
+        /// with the V2 height are gated by it instead (<see cref="MinimumPeerMajorVersion"/>).
+        /// </summary>
+        public static long MajorVerHeight = long.MaxValue;
+
+        /// <summary>
         /// The lowest major version a peer may run at <paramref name="height"/>. A node on <see cref="MajorVer"/> used to
         /// refuse every peer on a lower major version at once, which cut a newly upgraded node off from a network still
         /// on the previous release and made a one-node-at-a-time upgrade impossible. The two releases agree on every
@@ -2246,8 +2254,10 @@ namespace VerifiedXCore
         public static int MinimumPeerMajorVersion(long height)
         {
             var required = height >= Math.Min(BitcoinAttestationRecordHeight, ValidatorBondHeight) ? MajorVer : Math.Min(MajorVer, PriorMajorVer); // the bonds start one block before H1: the two releases part there
-            // Per network: a release that sets the V2 height on one network leaves another's gate as it was.
-            if (SlashableMessageV2MajorVer <= 0 || SlashableMessageV2Height == long.MaxValue) return required;
+            // Per network: a release that sets the V2 height on one network leaves another's gate as it was. A network
+            // without it takes this release's peers from MajorVerHeight, and the previous release's until then.
+            if (SlashableMessageV2MajorVer <= 0 || SlashableMessageV2Height == long.MaxValue)
+                return height >= MajorVerHeight ? required : Math.Min(required, PriorMajorVer);
             // Two builds of one major version would disagree on the V2 messages, so the release that sets
             // SlashableMessageV2Height raises the major version: its peers are on it from that height, and on the one
             // before it below that height, so the network can upgrade one node at a time.
