@@ -295,7 +295,9 @@ namespace VerifiedXCore.Services
                 var dropped = 0;
                 lock (ElectionLock)
                 {
-                    foreach (var row in elections.Find(x => x.EffectiveFromHeight < tip && !x.Judged).ToList())
+                    // Judged is read here, not in the query: a row an earlier version kept has no such field, which a query reads as
+                    // null and never as false.
+                    foreach (var row in elections.Find(x => x.EffectiveFromHeight < tip).ToList().Where(x => !x.Judged))
                     {
                         if (row.Ratified) continue;
                         CasterMembershipRecord? record;

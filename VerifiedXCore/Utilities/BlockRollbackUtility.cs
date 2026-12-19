@@ -458,6 +458,7 @@ namespace VerifiedXCore.Utilities
                 // Fall back to genesis state
                 Globals.LastBlock = new Block { Height = -1 };
             }
+            VreeElection.ForgetArrivalsAbove(Globals.LastBlock.Height);
 
             var queueKeysToRemove = Globals.NetworkBlockQueue.Keys.Where(k => k > targetHeight).ToList();
             var removedQueueCount = 0;

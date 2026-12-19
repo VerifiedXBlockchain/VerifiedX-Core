@@ -1226,7 +1226,10 @@ namespace VerifiedXCore.Services
         /// stamped their blocks early. With no stall it is three block gaps, and a producer may stamp at most
         /// BlockValidatorService.FutureBlockAllowanceSeconds ahead of the clock, far below <see cref="ElectSeconds"/>: no block
         /// time opens a rung for a block the chain moved through. A stall also reads as opening the epochs of the blocks next to
-        /// it whose next two blocks reach past it (at most two on each side), with the rungs its length opened.</para>
+        /// it whose next two blocks reach past it (at most two on each side), with the rungs its length opened. The stand is
+        /// also read as this node saw it: from when it took E - 1 as its tip to when it took E (<see cref="NoteArrival"/>,
+        /// synced, within the window, kept across restarts); the longer reading counts, so producers that stamp the blocks
+        /// after a stall at its start hide it only from a node that was not following the chain through it.</para>
         /// <para>Not refused: a record this node holds or its own block at E carries, and rung 0 of a rotation, which opens
         /// at the lapse with no stall. Refused: a record above the next block (this node does not hold the block its stall is
         /// at), and one whose blocks this node does not hold (it cannot be judged here, as <see cref="OwnChainCarries"/> cannot).</para>
@@ -1279,12 +1282,60 @@ namespace VerifiedXCore.Services
                 : effective < tip.Height ? (BlockAt(effective + 1)?.Timestamp is { } next
                     ? Math.Max(next, effective + 1 < tip.Height ? BlockAt(effective + 2)?.Timestamp ?? next : next) : null)
                 : Globals.LastBlockAddedHeight == tip.Height && Globals.IsChainSynced ? Math.Max(carrier.Timestamp, Globals.LastBlockAddedTimestamp) : carrier.Timestamp;
-            if (stalled == null || arrived == null) return $"this node does not hold the blocks at {effective - 1} to {effective + 1}";
-            stood = arrived.Value - stalled.Timestamp;
+            // What this node saw itself, whatever the blocks are stamped: how long it held E - 1 as its tip before E came.
+            long? seen = ArrivalAt(effective - 1) is { } tookStall && ArrivalAt(effective) is { } tookNext ? tookNext - tookStall : null;
+            if ((stalled == null || arrived == null) && seen == null) return $"this node does not hold the blocks at {effective - 1} to {effective + 1}";
+            stood = Math.Max(stalled != null && arrived != null ? arrived.Value - stalled.Timestamp : 0, seen ?? 0);
             if (stood < ElectSeconds) return $"the chain did not stall at {effective - 1}: it stood {stood}s there, and an election opens at {ElectSeconds}s";
             var open = ClockRungAt(stood, rotation);
             openRung = open + 1;
             return r.Rung > open + 1 ? $"rung {r.Rung} never opened at {effective - 1}: the chain stood {stood}s there, which opens rung {open}" : null;
+        }
+
+        // ── When this node took each block ──────────────────────────────────────────────────────
+
+        /// <summary>When this node took each block it holds as its tip, synced, inside the evidence window: node-local, kept across restarts.</summary>
+        public const string ArrivalCollection = "vree_block_arrivals";
+
+        public sealed class BlockArrival
+        {
+            /// <summary>The block's height.</summary>
+            [LiteDB.BsonId] public long Id { get; set; }
+            /// <summary>This node's clock as it stored the block.</summary>
+            public long At { get; set; }
+        }
+
+        private static LiteDB.ILiteCollection<BlockArrival>? Arrivals() => DbContext.DB_Config?.GetCollection<BlockArrival>(ArrivalCollection);
+
+        /// <summary>
+        /// A block was stored as the tip (BlockchainData.AddBlock). Only on a synced node: one downloading takes blocks as they
+        /// come, and a pause in its download is no stall. At most the evidence window is kept.
+        /// </summary>
+        internal static void NoteArrival(long height, long at)
+        {
+            if (!Globals.IsChainSynced || height < 0) return;
+            try
+            {
+                var arrivals = Arrivals();
+                if (arrivals == null) return;
+                arrivals.Upsert(new BlockArrival { Id = height, At = at });
+                if (height % 64 == 0) arrivals.DeleteMany(x => x.Id < height - SlashingEvidence.WindowBlocks - 2);
+            }
+            catch (Exception ex) { ErrorLogUtility.LogError($"Noting when block {height} came: {ex.Message}", "VreeElection.NoteArrival()"); }
+        }
+
+        /// <summary>The tip moved down (a rollback or restore): the times of the blocks above it are of blocks no longer held.</summary>
+        internal static void ForgetArrivalsAbove(long height)
+        {
+            try { Arrivals()?.DeleteMany(x => x.Id > height); }
+            catch (Exception ex) { ErrorLogUtility.LogError($"Forgetting when blocks above {height} came: {ex.Message}", "VreeElection.ForgetArrivalsAbove()"); }
+        }
+
+        /// <summary>When this node took the block at <paramref name="height"/> as its tip, if it noted it.</summary>
+        internal static long? ArrivalAt(long height)
+        {
+            try { return Arrivals()?.FindById(height)?.At; }
+            catch (Exception ex) { ErrorLogUtility.LogError($"Reading when block {height} came: {ex.Message}", "VreeElection.ArrivalAt()"); return null; }
         }
 
         /// <summary>
@@ -1299,7 +1350,7 @@ namespace VerifiedXCore.Services
         public static string? IncomingRefusal(CasterMembershipRecord? r)
         {
             if (r == null || !IsElectionRecord(r) || (r.Signatures?.Count ?? 0) >= MinElectors || r.EffectiveFromHeight > (Globals.LastBlock?.Height ?? -1) + 1) return null;
-            if (r.Signatures!.Any(s => EvidenceWatcher.HoldsElectionText(s?.SignerAddress, r.EpochHash, r.Rung))) return null;
+            if (r.Signatures?.Any(s => EvidenceWatcher.HoldsElectionText(s?.SignerAddress, r.EpochHash, r.Rung)) == true) return null;
             return NeverOpenedRefusal(r);
         }
 

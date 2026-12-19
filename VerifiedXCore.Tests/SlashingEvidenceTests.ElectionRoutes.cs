@@ -259,6 +259,73 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The producers of the three blocks after a stall stamp them all at the stall block's time, as block validity allows,
+        /// so the blocks read no stall. This node was following the chain through it: it took the stall block two hours before
+        /// the next. Both of an elector's texts for the stall's rung come only afterwards, through the probe route: the first is
+        /// kept, as this node saw the stall itself, and the second pairs.
+        /// </summary>
+        [Fact]
+        public async Task AStallTheBlocksHide_IsReadFromWhenThisNodeTookThem()
+        {
+            var restore = SchemeTwo();
+            try
+            {
+                await StartTheChain(3);
+                var start = Tip;
+                await Craft(Ordinary(16), ending: 30);
+                var stall = Tip;
+                VreeElection.NoteArrival(stall, TimeUtil.GetTime() - StoodSeconds);   // as this node took it, two hours before the next
+                foreach (var gap in new[] { 0L, 0L, 0L, 1L, 1L }) _datedAfterParent.Enqueue(gap);
+                await Advance(5);
+                Assert.Equal(BlockchainData.GetBlockByHeight(stall)!.Timestamp, BlockchainData.GetBlockByHeight(stall + 3)!.Timestamp);
+                EvidenceWatcher.ForgetForTests();
+                ElectionsFrom(start + 10);
+                var culprit = Signers[1];
+                await AsValidator(Signers[0], async () =>
+                {
+                    Assert.Null(VreeElection.NeverOpenedRefusal(Passing(stall + 1, 1, 0)));
+                    await Probe(SignedBy(Passing(stall + 1, 1, 0), culprit));
+                    Assert.Equal(1, ElectionTextsOf(culprit));
+                    await Probe(SignedBy(Passing(stall + 1, 1, 1), culprit));
+                });
+                PairOf(culprit, stall, 1);
+            }
+            finally { restore(); }
+        }
+
+        /// <summary>
+        /// A record whose signature list is missing (JSON null) is refused on the announce route like any lone text for a block
+        /// the chain moved through, and in a membership pull it is left out without the rest of the peer's answer.
+        /// </summary>
+        [Fact]
+        public async Task ARecordWithNoSignatureList_IsRefusedOnTheRoutes_WithoutDroppingTheRest()
+        {
+            var priorFetch = CasterDiscoveryService.FetchMembershipResponse;
+            try
+            {
+                await StartTheChain(3);
+                var start = Tip;
+                await Craft(Ordinary(16).Concat(Stall).Concat(Ordinary(4)));
+                EvidenceWatcher.ForgetForTests();
+                var stall = Tip - 6;
+                ElectionsFrom(start + 10);
+                var pulled = Signers[2];
+                await AsValidator(Signers[0], async () =>
+                {
+                    var unsigned = RungOf(stall + 3, 0);
+                    unsigned.Signatures = null!;
+                    Assert.Contains($"did not stall at {stall + 2}", Assert.IsType<ConflictObjectResult>(Route().AnnounceMembershipRecord(unsigned).Result).Value as string);
+
+                    var served = new List<CasterMembershipRecord> { unsigned, SignedBy(RungOf(stall + 1, 0), pulled) };
+                    CasterDiscoveryService.FetchMembershipResponse = (_, _) => Task.FromResult<MembershipRecordResponse?>(new MembershipRecordResponse { HeadSeq = served.Max(r => r.RecordSeq), Records = served });
+                    await CasterDiscoveryService.FetchAndAdoptMembershipAsync(new List<string> { "10.0.0.7" }, reconcileWhenUnchanged: false);
+                    Assert.Equal(1, ElectionTextsOf(pulled));
+                });
+            }
+            finally { CasterDiscoveryService.FetchMembershipResponse = priorFetch; }
+        }
+
+        /// <summary>
         /// For the block at the tip, the stand is read up to when this process took it. A node that restarted holds no such
         /// time (the one it has is its start): a lone text for the block before the tip is then read up to the tip's own time,
         /// and a chain that moved on there in a second is no stall, however long the node was down. Once this process has
@@ -295,8 +362,11 @@ namespace VerifiedXCore.Tests
                     Assert.Equal(1, ElectionTextsOf(second));
 
                     // A rollback moves the tip to a block taken at a time no longer known: read as after a restart.
+                    var rolledBack = Tip;
+                    Assert.NotNull(VreeElection.ArrivalAt(rolledBack));
                     Assert.True(await BlockRollbackUtility.RollbackBlocksFast(1));
                     Assert.Equal(-1, Globals.LastBlockAddedHeight);
+                    Assert.Null(VreeElection.ArrivalAt(rolledBack));
                     Assert.Contains($"did not stall at {Tip - 1}", VreeElection.NeverOpenedRefusal(RungOf(Tip, 0)));
                 });
             }
@@ -712,7 +782,8 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// A store an earlier version filled: one elector's 4,096 lone texts for a block the chain moved through without a stall.
         /// When the store opens after the upgrade they are dropped, as they would not be kept now, and another elector's two
-        /// texts for the epoch that opened make a pair. A text of a record that ratified, and one for the tip's block, are left.
+        /// texts for the epoch that opened make a pair. A text for the tip's block is left. The rows are written as that version
+        /// wrote them, without the fields this one adds.
         /// </summary>
         [Fact]
         public async Task AStoreFilledByAnEarlierVersion_IsReconciledWhenItOpens()
@@ -730,38 +801,26 @@ namespace VerifiedXCore.Tests
                 var moved = stall - 2;
                 var epoch = EpochOf(moved);
                 var prev = MembershipChain.ChainBefore(moved)!.Last();
-                var store = DbContext.DB_Config.GetCollection<EvidenceWatcher.WatchedElection>(EvidenceWatcher.ElectionCollection);
-                store.InsertBulk(Enumerable.Range(0, EvidenceWatcher.MaxElectionTexts).Select(rung =>
+                // Rows as the earlier version wrote them: none of the fields this version adds (Judged, Epoch, EpochCap, Ratified).
+                LiteDB.BsonDocument OldRow(V by, long effective, int rung, CasterMembershipRecord r) => new()
                 {
-                    var r = epoch.Build(prev, rung, moved);
-                    return new EvidenceWatcher.WatchedElection
-                    {
-                        Key = SlashingEvidence.OffenceKey(filler.Address, SlashingEvidence.ElectionKind, ConsensusMessageFormatter.NormalizeHash(r.EpochHash), rung),
-                        Signer = filler.Address, EffectiveFromHeight = moved, Record = JsonConvert.SerializeObject(r), Rung = rung,
-                        Signature = SignedBy(r, filler).Signatures[0].Signature, Payload = CasterMembershipStore.CanonicalPayload(r),
-                    };
-                }));
+                    ["_id"] = SlashingEvidence.OffenceKey(by.Address, SlashingEvidence.ElectionKind, ConsensusMessageFormatter.NormalizeHash(r.EpochHash), rung),
+                    ["Signer"] = by.Address, ["EffectiveFromHeight"] = effective, ["Record"] = JsonConvert.SerializeObject(r), ["Rung"] = rung,
+                    ["Signature"] = SignedBy(r, by).Signatures[0].Signature, ["Payload"] = CasterMembershipStore.CanonicalPayload(r),
+                };
+                var store = DbContext.DB_Config.GetCollection(EvidenceWatcher.ElectionCollection);
+                store.InsertBulk(Enumerable.Range(0, EvidenceWatcher.MaxElectionTexts).Select(rung => OldRow(filler, moved, rung, epoch.Build(prev, rung, moved))));
                 Assert.Equal(EvidenceWatcher.MaxElectionTexts, ElectionTextsOf(filler));
-                EvidenceWatcher.WatchedElection Row(V by, long effective, bool ratified)
-                {
-                    var r = EpochOf(effective).Build(MembershipChain.ChainBefore(effective)!.Last(), 0, effective);
-                    return new EvidenceWatcher.WatchedElection
-                    {
-                        Key = SlashingEvidence.OffenceKey(by.Address, SlashingEvidence.ElectionKind, ConsensusMessageFormatter.NormalizeHash(r.EpochHash), 0),
-                        Signer = by.Address, EffectiveFromHeight = effective, Record = JsonConvert.SerializeObject(r), Rung = 0, Ratified = ratified,
-                        Signature = SignedBy(r, by).Signatures[0].Signature, Payload = CasterMembershipStore.CanonicalPayload(r),
-                    };
-                }
-                var (ratifiedSigner, tipSigner) = (Signers[3], Casters[3]);
-                store.Insert(Row(ratifiedSigner, moved, ratified: true));
-                store.Insert(Row(tipSigner, Tip, ratified: false));
+                Assert.All(store.FindAll().Take(3), d => Assert.False(d.ContainsKey("Judged") || d.ContainsKey("Epoch") || d.ContainsKey("Ratified")));
+                var tipSigner = Casters[3];
+                store.Insert(OldRow(tipSigner, Tip, 0, EpochOf(Tip).Build(MembershipChain.ChainBefore(Tip)!.Last(), 0, Tip)));
                 EvidenceWatcher.ForgetForTests();   // as a restart onto the new version
 
                 await AsValidator(Signers[0], async () =>
                 {
                     await Probe(SignedBy(Passing(stall + 1, 1, 0), culprit));
                     Assert.Equal(0, ElectionTextsOf(filler));
-                    Assert.Equal((1, 1), (ElectionTextsOf(ratifiedSigner), ElectionTextsOf(tipSigner)));
+                    Assert.Equal(1, ElectionTextsOf(tipSigner));
                     await Probe(SignedBy(Passing(stall + 1, 1, 1), culprit));
                 });
                 PairOf(culprit, stall, 1);
