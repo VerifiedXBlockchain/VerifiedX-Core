@@ -4814,12 +4814,14 @@ namespace VerifiedXCore.Data
                         .Select(a => a.LockId).ToHashSet(StringComparer.Ordinal);
                     givenBack = failedAllocations.Where(a => a != null && drawn.Contains(a.LockId)).ToList();
                 }
+                var exitDrew = VBTCBridgeLockState.LocksDrawnBy(VBTCBridgeBtcExitState.GetByBurnTxHash(baseBurnTxHash.Trim()), blockHeight);
+                exitDrew.UnionWith(givenBack.Where(a => a != null && !string.IsNullOrEmpty(a.LockId)).Select(a => a.LockId));
                 foreach (var alloc in givenBack)
                 {
                     long allocSats = (long)(alloc.UnlockAmount * 100_000_000M);
                     if (blockHeight >= Globals.BridgeFailKeepsLocksHeight)
                     {
-                        if (!VBTCBridgeLockState.RestoreUnlock(alloc.LockId, alloc.UnlockAmount, allocSats))
+                        if (!VBTCBridgeLockState.RestoreUnlock(alloc.LockId, alloc.UnlockAmount, allocSats, blockHeight, exitDrew))
                             ErrorLogUtility.LogError($"ApplyVBTCBridgeExitToBTCFail: failed to restore lock {alloc.LockId}", "StateData.ApplyVBTCBridgeExitToBTCFail()");
                         continue;
                     }

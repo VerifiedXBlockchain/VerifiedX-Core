@@ -152,12 +152,32 @@ namespace VerifiedXCore.Tests
             Assert.True(allocated < 8L * FrostDkgBlame.MaxDealerEntryLength, $"allocated {allocated} bytes");
             Assert.True(nested["xDealerA"]!.ToString().Length > 8 * FrostDkgBlame.MaxDealerEntryLength);
 
-            // A dealer's entry as the leader relays it (a text), and one sent as an object, are opened as before.
+            // A dealer's entry as the leader relays it (a text) is opened as before.
             var asText = new JObject { ["xDealerA"] = "{\"id-1\":\"sealed-share\"}" };
             Assert.True(FrostStartup.BatchCarriesShareFor(asText, "id-1", participants));
             Assert.False(FrostStartup.BatchCarriesShareFor(asText, "id-2", participants));
+        }
+
+        /// <summary>
+        /// A leader relays each dealer's shares as the text the dealer made. An entry sent as an object, however well it
+        /// reads as a dealer's shares and however much shorter than an entry may be, is passed over without being written
+        /// out to be read again.
+        /// </summary>
+        [Fact]
+        public void AShareBatchEntrySentAsAnObject_IsPassedOver_WithoutBeingWrittenOut()
+        {
+            var participants = new List<string> { "xDealerA", "xDealerB" };
             var asObject = new JObject { ["xDealerB"] = new JObject { ["id-1"] = "sealed-share" } };
-            Assert.True(FrostStartup.BatchCarriesShareFor(asObject, "id-1", participants));
+            Assert.False(FrostStartup.BatchCarriesShareFor(asObject, "id-1", participants));
+
+            // Many short keys: written out indented, just within the longest entry a recipient opens.
+            var wide = new JObject();
+            for (var i = 0; wide.ToString().Length < FrostDkgBlame.MaxDealerEntryLength - 64; i++) wide[$"k{i}"] = new JArray(new JArray(), new JArray());
+            Assert.True(wide.ToString().Length <= FrostDkgBlame.MaxDealerEntryLength);
+            var batch = new JObject { ["xDealerA"] = wide, ["xDealerB"] = "{\"id-1\":\"sealed-share\"}" };
+            Assert.True(FrostStartup.BatchCarriesShareFor(batch, "id-1", participants)); // the text entry still carries the share
+            var allocated = Allocated(() => FrostStartup.BatchCarriesShareFor(batch, "id-1", participants));
+            Assert.True(allocated < 64 * 1024, $"allocated {allocated} bytes");
         }
 
         /// <summary>A signer's answer whose signature is nested lists is no signature, and is not written out whole to find that out.</summary>
