@@ -1078,9 +1078,14 @@ namespace VerifiedXCore.Bitcoin.Services
                     LogUtility.Log($"[BurnExitConsensus] NOT participating for {baseBurnTxHash}: {evidenceReason}", "BurnExitConsensusService");
                     // The watch found the burn final on Base while this round read it: due again at once, not after the
                     // backoff meant for an unreachable Base (IsAlreadyProcessed leaves a round's record to the round).
-                    var foundMeanwhile = !foundOnBaseBefore && record.FoundOnBase;
-                    if (evidenceTransient) record.NextAttemptAt = foundMeanwhile ? 0 : TimeUtil.GetTime() + EVIDENCE_RETRY_BACKOFF_SECONDS;
-                    record.Status = evidenceTransient ? BurnExitStatus.Pending : BurnExitStatus.Failed;
+                    // Under the lock IsAlreadyProcessed takes: it finds the burn either before this, and the record is due
+                    // here, or after, and it finds the record pending and makes it due itself.
+                    lock (record.Sync)
+                    {
+                        var foundMeanwhile = !foundOnBaseBefore && record.FoundOnBase;
+                        if (evidenceTransient) record.NextAttemptAt = foundMeanwhile ? 0 : TimeUtil.GetTime() + EVIDENCE_RETRY_BACKOFF_SECONDS;
+                        record.Status = evidenceTransient ? BurnExitStatus.Pending : BurnExitStatus.Failed;
+                    }
                     return;
                 }
             }
