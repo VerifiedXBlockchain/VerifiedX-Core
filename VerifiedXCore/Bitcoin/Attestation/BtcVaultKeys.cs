@@ -72,7 +72,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
     /// Nothing here is decided by an appointed node: who holds a key, when it is due and what the new key must satisfy
     /// are read from the chain, and the leader of a ceremony chooses nothing.
     /// </summary>
-    public static class BtcVaultKeys
+    public static partial class BtcVaultKeys
     {
         // ── Which key ────────────────────────────────────────────────────────────────
 
@@ -312,6 +312,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     || (rooms == null && AbovePair(key, holders.Count, threshold, vfxHeight))
                     || (rooms != null && rooms.Due(key, holders, threshold, stagger));
                 if (!due && key.RekeyDueSinceVfxHeight > 0 && healthy < holders.Count) due = true; // once due, due until replaced
+                if (!due && key.MoveRequestedAtVfxHeight > 0 && key.RekeyDueSinceVfxHeight > 0) due = true; // its owner asked to move it
                 var dueSince = due ? (key.RekeyDueSinceVfxHeight > 0 ? key.RekeyDueSinceVfxHeight : vfxHeight) : 0;
                 // The time of the block it falls due in, kept from the height (the block being applied: its time is known
                 // to every node, which the block store's copy of it is not).
@@ -918,11 +919,21 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 return $"vault {rekey.ContractUID} already records {MaxSiblingsPerKey} keys made on other branches for its key of generation {siblingOf.Generation}";
             var vault = VBTCChainView.GetVault(rekey.ContractUID);
             if (vault == null) return $"vault {rekey.ContractUID} is not in state";
-            // A pool's own validators hold an S3C vault's key: whom to move it to is its owner's matter, not a rule's.
-            if (vault.Feature.IsS3C) return "an S3C vault's key is not replaced by the chain";
+            // A pool's own validators hold an S3C vault's key: whom to move it to is its owner's matter, not a rule's. From the
+            // move height its owner moves it (a move request makes the key due, BtcVaultKeys.S3CMove): the re-key is judged
+            // as any other, as an S3C ceremony its owner led. A key made on another branch is not taken for an S3C vault.
+            var s3c = vault.Feature.IsS3C;
+            if (s3c && (!MoveActive(vfxHeight) || siblingOf != null)) return "an S3C vault's key is not replaced by the chain";
 
             var proof = FrostDkgAttestation.ParseProof(rekey.DKGProof);
             if (proof == null) return "the re-key carries no key ceremony proof";
+            // Its owner asked for it, naming the S3C validators to hold it, and led the ceremony among exactly those: the
+            // owner's name in the proof is only text its participants sign, so the set the owner signed for is what binds it.
+            if (s3c && (!(replaced.MoveRequestedAtVfxHeight > 0) || replaced.MoveTo == null
+                    || !FrostDkgAttestation.Canonical(proof.Participants).SequenceEqual(replaced.MoveTo, StringComparer.Ordinal)))
+                return "An S3C vault's new key is held by exactly the S3C validators its owner's move request names.";
+            if (s3c && !string.Equals(proof.Owner, vault.OwnerAddress, StringComparison.Ordinal))
+                return "An S3C vault's new key is made in a ceremony its owner leads.";
             // One text per proof, so a pending re-key cannot be copied with its proof re-spelled or padded under another hash:
             // the text the proof parses to, no key-possession terms (a re-key's ceremony writes none, and nothing reads them),
             // the attestations in the participants' order, each signature as the node writes it.
@@ -967,7 +978,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var feature = new VerifiedXCore.Models.SmartContracts.TokenizationV2Feature
             {
                 DepositAddress = proof.TaprootAddress ?? "", FrostGroupPublicKey = proof.GroupPublicKey ?? "", DKGProof = rekey.DKGProof,
-                ValidatorAddressesSnapshot = proof.Participants ?? new List<string>(), IsS3C = false,
+                ValidatorAddressesSnapshot = proof.Participants ?? new List<string>(), IsS3C = s3c,
             };
             // ... except that the attestations name this vault (a creation's proof, or another vault's, is not this re-key's),
             // the threshold is the one every re-key uses, and two thirds of the eligible validators suffice.
@@ -984,9 +995,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // it has been due is counted to this block, for a key made on another branch too.
             // From Globals.SweepAndStepAgreeHeight only when the new key leaves the vault better off (RekeySteppedDown). A sibling is
             // judged as before: refusing it would leave the Bitcoin paid to its key on the other branch with no way back.
-            var steppedDown = siblingOf != null
+            var steppedDown = !s3c && (siblingOf != null
                 ? FrostDkgAttestation.RekeyStepsDown(vfxHeight, replaced.RekeyDueSinceVfxHeight)
-                : RekeySteppedDown(replaced, proof.Participants ?? new List<string>(), vfxHeight, db);
+                : RekeySteppedDown(replaced, proof.Participants ?? new List<string>(), vfxHeight, db));
             var ceremonyError = FrostDkgAttestation.Validate(feature, keyUid, proof.Owner ?? "",
                 () => eligibleBefore
                     ? VerifiedXCore.Services.ValidatorBond.CeremonyEligibleBefore(VBTCValidatorRegistry.GetActiveValidatorsAt(vfxHeight - 1), vfxHeight)
@@ -1117,7 +1128,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var key = BtcAttestStore.ScriptRowForVault(vaultUid);
             if (key == null || !string.Equals(key.SmartContractUID, vaultUid, StringComparison.Ordinal)) return $"no vault {vaultUid} is watched";
             if (key.RekeyDueSinceVfxHeight <= 0) return $"vault {vaultUid}'s key is not due for replacement";
-            if (VBTCChainView.GetVault(vaultUid)?.Feature.IsS3C != false) return "an S3C vault's key is not replaced by the chain";
+            var vault = VBTCChainView.GetVault(vaultUid);
+            if (vault == null || (vault.Feature.IsS3C && !MoveActive((Globals.LastBlock?.Height ?? -1) + 1))) return "an S3C vault's key is not replaced by the chain";
             if (requiredThresholdPercent != rekeyPercent)
                 return $"a re-key's ceremony uses a threshold of {rekeyPercent}%";
             return null;

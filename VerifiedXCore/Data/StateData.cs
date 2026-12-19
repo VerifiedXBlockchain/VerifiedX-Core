@@ -1087,6 +1087,12 @@ namespace VerifiedXCore.Data
                             VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ApplyFeeBump(tx, tx.Height);
                         }
 
+                        // An S3C vault's owner opens the move of its key (BtcVaultKeys.S3CMove).
+                        if (tx.TransactionType == TransactionType.VBTC_V2_S3C_VAULT_MOVE)
+                        {
+                            VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.ApplyMoveRequest(tx, tx.Height, block.Timestamp);
+                        }
+
                         // FIND-018 Fix: vBTC V2 Withdrawal Cancellation/Vote governance handlers
                         if (tx.TransactionType == TransactionType.VBTC_V2_WITHDRAWAL_CANCEL)
                         {

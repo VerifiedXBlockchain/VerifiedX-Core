@@ -1790,6 +1790,16 @@ namespace VerifiedXCore
         public static long BlockHashV2Height = long.MaxValue;
         public const long BlockHashV2TestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this height the owner of an S3C vault may move its key to S3C validators of its choosing: a signed move
+        /// request (VBTC_V2_S3C_VAULT_MOVE, refused while a withdrawal of the vault is pinned) makes the key due, the owner
+        /// leads the key ceremony, the chain records the new key as it records any re-key, and the old key's holders sweep
+        /// its coins to it (BtcVaultKeys.MoveRequestRefusal, Refusal). Below it an S3C vault's key is never replaced, so a
+        /// retiring pool left its vault with no way out once the pool's bonds released. Unset (long.MaxValue) on mainnet
+        /// and testnet; on a restarted mainnet its genesis. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long S3CVaultMoveHeight = long.MaxValue;
+        public const long S3CVaultMoveTestnetHeight = long.MaxValue;
+        /// <summary>
         /// The membership anchor record itself, as JSON, shipped in the release beside its hash
         /// (<see cref="MembershipAnchorRecordHash"/>): every producer can carry it (MembershipChain.AttachPending), so the
         /// chain's start can be required at its height (<see cref="ReportV3RemainderRulesHeight"/>). Empty when not shipped:

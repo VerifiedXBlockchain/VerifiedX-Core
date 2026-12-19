@@ -85,6 +85,7 @@ namespace VerifiedXCore.Services
                     tx.TransactionType == TransactionType.VBTC_V2_WITHDRAWAL_COMPLETE ||
                     tx.TransactionType == TransactionType.VBTC_V2_WITHDRAWAL_CANCEL ||
                     tx.TransactionType == TransactionType.VBTC_V2_COIN_PIN ||
+                    tx.TransactionType == TransactionType.VBTC_V2_S3C_VAULT_MOVE ||
                     tx.TransactionType == TransactionType.VALIDATOR_EVIDENCE ||
                     tx.TransactionType == TransactionType.VBTC_V2_WITHDRAWAL_VOTE ||
                     tx.TransactionType == TransactionType.VBTC_V2_BRIDGE_LOCK ||

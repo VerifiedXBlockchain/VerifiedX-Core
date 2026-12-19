@@ -177,6 +177,7 @@ namespace VerifiedXCore.Models
         FINALITY_VOTES = 51, // Sender-less: seats' finality votes, counted in chain state (Services.Finality, Globals.FinalityVoteHeight)
         VALIDATOR_EVIDENCE = 49, // Any account records two conflicting signatures by one validator key (Services.SlashingEvidence, Globals.EvidenceRecordHeight)
         VBTC_V2_BTC_STALLED_REPORT = 52, // Sender-less: a valid Bitcoin report short of its quorum, recorded as evidence of an attestation outage (BtcReportOutage, Globals.AttestationOutageSuspendHeight)
+        VBTC_V2_S3C_VAULT_MOVE = 53, // An S3C vault's owner opens the move of its key to S3C validators of its choosing (BtcVaultKeys.MoveRequestRefusal, Globals.S3CVaultMoveHeight)
     }
 
     public enum ReserveTransactionType

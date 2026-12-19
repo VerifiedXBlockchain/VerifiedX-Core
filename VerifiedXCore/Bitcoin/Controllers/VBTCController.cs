@@ -3862,6 +3862,97 @@ namespace VerifiedXCore.Bitcoin.Controllers
 
         #endregion
 
+        #region S3C vault move (Attestation.BtcVaultKeys.S3CMove)
+
+        /// <summary>
+        /// Open the move of an S3C vault's key, signed by its owner's account on this node: the key is due from the block the
+        /// request is mined in. Refused while a withdrawal of the vault is pinned. Then call LeadS3CVaultMove. A web wallet
+        /// uses GetRawS3CVaultMoveTxData / SendRawS3CVaultMoveTx.
+        /// </summary>
+        [HttpPost("RequestS3CVaultMove")]
+        [ProducesResponseType(typeof(object), StatusCodes.Status200OK)]
+        public async Task<string> RequestS3CVaultMove([FromBody] VBTCS3CVaultMovePayload payload)
+        {
+            if (payload == null || string.IsNullOrEmpty(payload.SmartContractUID) || string.IsNullOrEmpty(payload.OwnerAddress))
+                return JsonConvert.SerializeObject(new { Success = false, Message = "SmartContractUID and OwnerAddress are required" });
+            var (ok, result) = await Services.VBTCService.RequestS3CVaultMove(payload.SmartContractUID, payload.OwnerAddress, MoveTargets(payload));
+            return JsonConvert.SerializeObject(ok ? new { Success = true, Message = "Move request broadcast. Once it is mined, call LeadS3CVaultMove.", Hash = result } : new { Success = false, Message = result, Hash = (string?)null });
+        }
+
+        /// <summary>
+        /// Lead the key ceremony that moves an S3C vault whose move is open, as its owner on this node, among the S3C
+        /// validators this node is configured with, and submit the re-key. Once the chain records the new key, the old key's
+        /// holders sweep its coins to it; if too few of them remain to sign, no sweep can be signed and the coins stay.
+        /// </summary>
+        [HttpPost("LeadS3CVaultMove")]
+        [ProducesResponseType(typeof(object), StatusCodes.Status200OK)]
+        public async Task<string> LeadS3CVaultMove([FromBody] VBTCS3CVaultMovePayload payload)
+        {
+            if (payload == null || string.IsNullOrEmpty(payload.SmartContractUID) || string.IsNullOrEmpty(payload.OwnerAddress))
+                return JsonConvert.SerializeObject(new { Success = false, Message = "SmartContractUID and OwnerAddress are required" });
+            var (ok, result) = await Services.VBTCService.LeadS3CVaultMove(payload.SmartContractUID, payload.OwnerAddress);
+            return JsonConvert.SerializeObject(ok ? new { Success = true, Message = "Re-key submitted: the vault's new key is recorded when it is mined.", Hash = result } : new { Success = false, Message = result, Hash = (string?)null });
+        }
+
+        /// <summary>The S3C validators a move names: the payload's, or this node's configured S3C pool.</summary>
+        private static List<string> MoveTargets(VBTCS3CVaultMovePayload payload) =>
+            payload.To is { Count: > 0 } to ? to : Services.S3CService.GetValidatorsForCeremony().Select(v => v.ValidatorAddress).ToList();
+
+        /// <summary>Build an unsigned move request of an S3C vault for offline signing by its owner. Submit with SendRawS3CVaultMoveTx.</summary>
+        [HttpPost("GetRawS3CVaultMoveTxData")]
+        [ProducesResponseType(typeof(object), StatusCodes.Status200OK)]
+        public string GetRawS3CVaultMoveTxData([FromBody] VBTCS3CVaultMovePayload payload)
+        {
+            try
+            {
+                if (payload == null || string.IsNullOrEmpty(payload.SmartContractUID) || string.IsNullOrEmpty(payload.OwnerAddress))
+                    return JsonConvert.SerializeObject(new { Success = false, Message = "SmartContractUID and OwnerAddress are required" });
+                var tx = Services.VBTCService.BuildS3CVaultMoveTx(payload.SmartContractUID, payload.OwnerAddress, MoveTargets(payload));
+                // Before the wallet signs: the same rule block validation applies.
+                if (VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.MoveRequestRefusal(tx, (Globals.LastBlock?.Height ?? 0) + 1) is { } refusal)
+                    return JsonConvert.SerializeObject(new { Success = false, Message = refusal });
+                _pendingRawVbtcTxs[tx.Hash] = tx;
+                return JsonConvert.SerializeObject(new
+                {
+                    Success = true, Hash = tx.Hash, Timestamp = tx.Timestamp, FromAddress = tx.FromAddress, ToAddress = tx.ToAddress, Amount = tx.Amount,
+                    Fee = tx.Fee, Nonce = tx.Nonce, TransactionType = tx.TransactionType.ToString(), TransactionTypeId = (int)tx.TransactionType, Data = tx.Data,
+                    Message = "Sign the Hash field and submit via SendRawS3CVaultMoveTx."
+                });
+            }
+            catch (Exception ex) { return JsonConvert.SerializeObject(new { Success = false, Message = $"Error: {ApiErrorText.For(ex)}" }); }
+        }
+
+        /// <summary>Submit a move request built by GetRawS3CVaultMoveTxData and signed by the vault's owner.</summary>
+        [HttpPost("SendRawS3CVaultMoveTx")]
+        [ProducesResponseType(typeof(object), StatusCodes.Status200OK)]
+        public async Task<string> SendRawS3CVaultMoveTx([FromBody] RawVBTCTxSubmission body)
+        {
+            try
+            {
+                if (body == null || string.IsNullOrWhiteSpace(body.Hash) || string.IsNullOrWhiteSpace(body.Signature))
+                    return JsonConvert.SerializeObject(new { Success = false, Message = "Hash and Signature are required" });
+                if (!_pendingRawVbtcTxs.TryGetValue(body.Hash, out var pendingTx))
+                    return JsonConvert.SerializeObject(new { Success = false, Message = $"No pending transaction found for hash {body.Hash}. Call GetRawS3CVaultMoveTxData first." });
+                if (pendingTx.TransactionType != TransactionType.VBTC_V2_S3C_VAULT_MOVE)
+                    return JsonConvert.SerializeObject(new { Success = false, Message = $"Invalid TX type: {pendingTx.TransactionType}" });
+                pendingTx.Signature = body.Signature;
+                var (valid, reason) = await TransactionValidatorService.VerifyTX(pendingTx);
+                if (!valid)
+                    return JsonConvert.SerializeObject(new { Success = false, Message = $"Transaction verification failed: {reason}" });
+                var waitingOverspend = TransactionData.PendingOverspendReason(pendingTx);
+                if (waitingOverspend != null)
+                    return JsonConvert.SerializeObject(new { Success = false, Message = $"Not broadcast: together with this address's transactions still waiting to be mined it would overspend ({waitingOverspend}). Submit it again once they are mined." });
+                if (!_pendingRawVbtcTxs.TryRemove(body.Hash, out _))
+                    return JsonConvert.SerializeObject(new { Success = false, Message = $"Transaction {body.Hash} was already submitted." });
+                if (await TransactionData.SubmitOwnTransaction(pendingTx, pendingTx.FromAddress, pendingTx.Fee + pendingTx.Amount) is { } notTaken)
+                    return JsonConvert.SerializeObject(new { Success = false, Message = notTaken });
+                return JsonConvert.SerializeObject(new { Success = true, Hash = pendingTx.Hash, Message = "Move request broadcast. Once it is mined, the owner leads the key ceremony (LeadS3CVaultMove on a node holding its key)." });
+            }
+            catch (Exception ex) { return JsonConvert.SerializeObject(new { Success = false, Message = $"Error: {ApiErrorText.For(ex)}" }); }
+        }
+
+        #endregion
+
         #region Withdrawal Fee Bump Raw TX (vaults the chain watches)
 
         /// <summary>
@@ -6373,6 +6464,15 @@ namespace VerifiedXCore.Bitcoin.Controllers
     // Raw Withdrawal Cancel TX Payload
 
     /// <summary>A requester raises the Bitcoin fee of its pinned withdrawal (vaults the chain watches).</summary>
+    public class VBTCS3CVaultMovePayload
+    {
+        public string SmartContractUID { get; set; } = "";
+        /// <summary>The vault's owner: it signs the move request and leads the key ceremony.</summary>
+        public string OwnerAddress { get; set; } = "";
+        /// <summary>The S3C validators to hold the new key. Empty: this node's configured S3C pool.</summary>
+        public List<string>? To { get; set; }
+    }
+
     public class VBTCWithdrawalFeeBumpPayload
     {
         public string SmartContractUID { get; set; } = "";

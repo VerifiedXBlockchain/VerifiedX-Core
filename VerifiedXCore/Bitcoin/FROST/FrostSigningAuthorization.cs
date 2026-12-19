@@ -983,13 +983,13 @@ namespace VerifiedXCore.Bitcoin.FROST
         }
 
         /// <summary>
-        /// An S3C vault's own key (generation 0); a re-key's key is judged as a public vault's. Every watched vault has a key
-        /// row, S3C ones included, so the row alone does not tell a re-key from a vault's own key: its generation does.
+        /// A key of an S3C vault: its own first key, or one its owner moved it to (BtcVaultKeys.S3CMove), whose holders are S3C
+        /// validators. A public vault's keys, its re-keys included, are public. Below the move height no S3C vault has a key
+        /// past its first, so this is what generation 0 alone said before.
         /// </summary>
         private static bool IsS3CKey(string keyUid)
         {
             var row = Attestation.BtcVaultKeys.KeyRow(keyUid);
-            if (row != null && row.Generation > 0) return false;
             return Services.VBTCChainView.GetVault(row?.SmartContractUID ?? keyUid)?.Feature?.IsS3C == true;
         }
     }

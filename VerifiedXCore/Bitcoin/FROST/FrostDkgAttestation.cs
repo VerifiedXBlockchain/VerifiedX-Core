@@ -538,10 +538,14 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// were found in (<see cref="EligibleAtTip"/>). Judged where the contract check is: for a re-key, and for a
         /// creation once its contract must carry attestations.
         /// </summary>
-        public static string? ParticipantClassRefusal(IEnumerable<VBTCValidator> eligible, IReadOnlyCollection<string> participants, bool rekey)
+        public static string? ParticipantClassRefusal(IEnumerable<VBTCValidator> eligible, IReadOnlyCollection<string> participants, bool rekey, bool s3cVault = false)
         {
             if (!rekey && !RequiredForNextBlock) return null;
             var s3c = new HashSet<string>(eligible.Where(v => v.IsS3C).Select(v => v.ValidatorAddress), StringComparer.Ordinal);
+            // An S3C vault's move (BtcVaultKeys.S3CMove): of S3C validators only, as the chain judges it.
+            if (rekey && s3cVault)
+                return participants.FirstOrDefault(p => !s3c.Contains(p)) is { } publicOne
+                    ? $"Participant {publicOne} is not an S3C validator: an S3C vault's key is moved to S3C validators only." : null;
             var named = participants.Where(s3c.Contains).ToList();
             if (named.Count == 0) return null;
             if (rekey) return $"Participant {named[0]} is an S3C validator: a re-key's ceremony is of public validators only.";

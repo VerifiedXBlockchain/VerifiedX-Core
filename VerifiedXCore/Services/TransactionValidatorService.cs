@@ -550,6 +550,12 @@ namespace VerifiedXCore.Services
             if (txRequest.TransactionType == TransactionType.VBTC_V2_COIN_PIN
                 && !VerifiedXCore.Bitcoin.Attestation.BtcAttestRules.Recording(blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1)))
                 return (false, "A withdrawal's fee is raised only from the Bitcoin attestation's recording height.");
+            // An S3C vault's move request (type 53) is new with its height: refused before it, recording or not, so no build
+            // takes one that an older build refuses.
+            if (txRequest.TransactionType == TransactionType.VBTC_V2_S3C_VAULT_MOVE
+                && (!VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.MoveActive(blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1))
+                    || !VerifiedXCore.Bitcoin.Attestation.BtcAttestRules.Recording(blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1))))
+                return (false, "An S3C vault is moved by its owner only from the S3C vault move height.");
 
             // A bridge exit is checked against the bridge's locks and exits below only once its sender signed it: the same
             // hash and signature checks every transaction passes further down, so only the order of refusals changes.

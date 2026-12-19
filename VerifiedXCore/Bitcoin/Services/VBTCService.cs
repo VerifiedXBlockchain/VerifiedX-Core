@@ -3259,6 +3259,89 @@ namespace VerifiedXCore.Bitcoin.Services
             }
         }
 
+        #region S3C vault move (Attestation.BtcVaultKeys.S3CMove)
+
+        /// <summary>
+        /// The unsigned move request of an S3C vault (VBTC_V2_S3C_VAULT_MOVE), from its owner. Shared by the wallet route,
+        /// which signs it with a key this node holds, and by the raw route, whose caller signs the hash.
+        /// </summary>
+        public static Transaction BuildS3CVaultMoveTx(string scUID, string ownerAddress, IEnumerable<string> to)
+        {
+            var tx = new Transaction
+            {
+                Timestamp = TimeUtil.GetTime(),
+                FromAddress = ownerAddress,
+                ToAddress = ownerAddress,
+                Amount = 0.0M,
+                Fee = 0.0M,
+                Nonce = AccountStateTrei.GetNextNonce(ownerAddress),
+                TransactionType = TransactionType.VBTC_V2_S3C_VAULT_MOVE,
+                Data = Attestation.BtcVaultKeys.MoveData(scUID, to),
+            };
+            tx.Fee = VerifiedXCore.Services.FeeCalcService.CalculateTXFee(tx);
+            tx.Build();
+            return tx;
+        }
+
+        /// <summary>Opens the move of an S3C vault's key, signed by its owner's account on this node.</summary>
+        public static async Task<(bool, string)> RequestS3CVaultMove(string scUID, string ownerAddress, IEnumerable<string> to)
+        {
+            try
+            {
+                var account = AccountData.GetSingleAccount(ownerAddress);
+                if (account?.GetPrivKey is not { } privateKey) return (false, $"This node does not hold the key for {ownerAddress}.");
+                var tx = BuildS3CVaultMoveTx(scUID, ownerAddress, to);
+                var signature = VerifiedXCore.Services.SignatureService.CreateSignature(tx.Hash, privateKey, account.PublicKey);
+                if (signature == "ERROR") return (false, $"TX Signature Failed. SCUID: {scUID}");
+                tx.Signature = signature;
+                var (ok, why) = await TransactionValidatorService.VerifyTX(tx);
+                if (!ok) return (false, why);
+                if (await TransactionData.SubmitOwnTransaction(tx, ownerAddress, tx.Fee + tx.Amount) is { } notTaken) return (false, notTaken);
+                SCLogUtility.Log($"S3C vault move requested. SCUID: {scUID}, owner: {ownerAddress}, TxHash: {tx.Hash}", "VBTCService.RequestS3CVaultMove()");
+                return (true, tx.Hash);
+            }
+            catch (Exception ex) { return (false, $"Error: {ApiErrorText.For(ex)}"); }
+        }
+
+        /// <summary>
+        /// Leads the key ceremony that moves an S3C vault whose move is open, as its owner, among the S3C validators this node
+        /// is configured with (S3C pool), and submits the re-key the chain then records. The old key's holders sweep its coins
+        /// to the new key once it is recorded; if too few of them are left to sign, nothing can move them.
+        /// </summary>
+        public static async Task<(bool, string)> LeadS3CVaultMove(string scUID, string ownerAddress)
+        {
+            try
+            {
+                if (AccountData.GetSingleAccount(ownerAddress)?.GetPrivKey == null) return (false, $"This node does not hold the key for {ownerAddress}.");
+                var vault = VBTCChainView.GetVault(scUID);
+                if (vault == null || !vault.Feature.IsS3C) return (false, $"{scUID} is not an S3C vault in state.");
+                if (!string.Equals(vault.OwnerAddress, ownerAddress, StringComparison.Ordinal)) return (false, "Only the vault's owner moves its key.");
+                var key = Attestation.BtcAttestStore.ScriptRowForVault(scUID);
+                if (key == null || !(key.MoveRequestedAtVfxHeight > 0) || key.RekeyDueSinceVfxHeight <= 0)
+                    return (false, "No move of this vault is open: send its move request first and wait until it is mined.");
+                var tip = Globals.LastBlock?.Height ?? 0;
+                // Exactly the S3C validators the move request named, where the registry has them.
+                var named = new HashSet<string>(key.MoveTo ?? new List<string>(), StringComparer.Ordinal);
+                var validators = await FrostMPCService.ProbeValidatorReachability(VBTCValidatorRegistry.GetActiveValidators().Where(v => named.Contains(v.ValidatorAddress)).ToList());
+                if (validators.Count != named.Count)
+                    return (false, $"{named.Count - validators.Count} of the {named.Count} S3C validators the move names cannot be reached; the ceremony needs all of them.");
+                var run = await FrostMPCService.CoordinateDKGCeremony(Attestation.BtcVaultKeys.NewKeyUid(key, ownerAddress), ownerAddress, validators,
+                    VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.RekeyThresholdPercentAt(tip + 1), rekeyOf: scUID, newContractUid: () => Attestation.BtcVaultKeys.NewKeyUid(key, ownerAddress));
+                var result = run.Result;
+                if (result == null || string.IsNullOrEmpty(run.ContractUID)) return (false, run.Error ?? "the key ceremony did not complete");
+                var resultError = VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.CeremonyResultError(run.ContractUID!, result.GroupPublicKey, result.TaprootAddress, result.DKGProof,
+                    result.ParticipantAddresses, true, ownerAddress, rekeyOf: scUID);
+                if (resultError != null) return (false, resultError);
+                var rekey = new Attestation.BtcRekey { ContractUID = scUID, DKGProof = result.DKGProof ?? "" };
+                var tx = Attestation.BtcAttestTxValidator.Create(TransactionType.VBTC_V2_VAULT_REKEY, rekey.ToCanonicalJson());
+                var (ok, why) = await Attestation.BtcReportService.SubmitAsync(tx);
+                return ok ? (true, tx.Hash) : (false, why);
+            }
+            catch (Exception ex) { return (false, $"Error: {ApiErrorText.For(ex)}"); }
+        }
+
+        #endregion
+
         #region Bridge Lock / Unlock Transactions
 
         /// <summary>
