@@ -472,7 +472,7 @@ namespace VerifiedXCore.Bitcoin.Services
             {
                 if (few == null) continue;
                 if (TooSmall(few).Count == 0) return few;
-                if (Rebalanced(few, MinOf, pool, keep) is { } lifted && TooSmall(lifted).Count == 0) return lifted;
+                if (RebalancedOrSplit(few, MinOf, pool, keep, height) is { } lifted && TooSmall(lifted).Count == 0) return lifted;
             }
             while (true)
             {
@@ -482,7 +482,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     if (candidate == null) continue;
                     first ??= candidate;
                     if (TooSmall(candidate).Count == 0) return candidate;
-                    if (Rebalanced(candidate, MinOf, pool, keep) is { } moved && TooSmall(moved).Count == 0) return moved;
+                    if (RebalancedOrSplit(candidate, MinOf, pool, keep, height) is { } moved && TooSmall(moved).Count == 0) return moved;
                 }
                 if (first == null) return null;
                 foreach (var vault in TooSmall(first)) leftOut.Add(vault); // each pass leaves out at least one more vault
@@ -547,7 +547,7 @@ namespace VerifiedXCore.Bitcoin.Services
             {
                 if (few == null) continue;
                 if (TooSmall(few).Count == 0) return few;
-                if (Rebalanced(few, MinPart, pool, keep) is { } lifted && TooSmall(lifted).Count == 0) return lifted;
+                if (RebalancedOrSplit(few, MinPart, pool, keep, height) is { } lifted && TooSmall(lifted).Count == 0) return lifted;
             }
             while (true)
             {
@@ -557,7 +557,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     if (candidate == null) continue;
                     first ??= candidate;
                     if (TooSmall(candidate).Count == 0) return candidate;
-                    if (Rebalanced(candidate, MinPart, pool, keep) is { } moved && TooSmall(moved).Count == 0) return moved;
+                    if (RebalancedOrSplit(candidate, MinPart, pool, keep, height) is { } moved && TooSmall(moved).Count == 0) return moved;
                 }
                 if (first == null) return null;
                 foreach (var vault in TooSmall(first)) leftOut.Add(vault);
@@ -578,6 +578,111 @@ namespace VerifiedXCore.Bitcoin.Services
         /// exactly the shortfall left a donor lock under the minimum and the plan was given up. In whole satoshis. Null when
         /// no such move is found, or the plan would not fit one transaction.
         /// </summary>
+        /// <summary>
+        /// <see cref="Rebalanced"/>, and from Globals.BridgeBurnOutcomeHeight under the lock minimum, when that move finds
+        /// nothing, an exact split of the plan's amount over its vaults (<see cref="ExactSplit"/>). Consensus from
+        /// Globals.UnplannableBurnRefundHeight and BridgeBurnOutcomeHeight (the refund rules read the plans): any change here
+        /// is gated.
+        /// </summary>
+        private static List<PoolUnlockAllocation>? RebalancedOrSplit(List<PoolUnlockAllocation> plan, Func<string, decimal> minOf, List<VBTCBridgeLockState> pool,
+            bool keepLockMinimum, long height) =>
+            Rebalanced(plan, minOf, pool, keepLockMinimum)
+            ?? (keepLockMinimum && height >= Globals.BridgeBurnOutcomeHeight ? ExactSplit(plan, minOf, pool) : null);
+
+        /// <summary>The most intervals a vault's, or the vaults', drawable totals are kept as: a fixed bound on the search.</summary>
+        private const int MaxSplitIntervals = 256;
+
+        /// <summary>
+        /// The plan's amount split over its vaults, in their order, each share at least the vault's minimum or none, every
+        /// watched lock drawn whole or left at least the smallest position. Moving a shortfall one way (<see cref="Rebalanced"/>)
+        /// missed splits that draw a short vault's lock whole and give a donor less (vaults of 35,000, 60,000 and 35,000 for
+        /// 95,186 with parts of at least 25,186: 35,000, 25,186 and 35,000). What a vault can be drawn exactly is a union of
+        /// intervals, by <see cref="KeepingLockMinimum"/>'s own rule: some watched locks whole (the 32 smallest at or below the
+        /// minimum and every one above it), the rest in part. The vaults' unions are combined and a share chosen for each,
+        /// the earlier vaults keeping the most; each vault's draws are then made by <see cref="KeepingLockMinimum"/>. In whole
+        /// satoshis, bounded by <see cref="MaxSplitIntervals"/>, deterministic. Null when no split is found.
+        /// </summary>
+        private static List<PoolUnlockAllocation>? ExactSplit(List<PoolUnlockAllocation> plan, Func<string, decimal> minOf, List<VBTCBridgeLockState> pool)
+        {
+            const decimal satsPerBtc = 100_000_000M;
+            var amountBtc = plan.Sum(a => a.UnlockAmount);
+            if (amountBtc <= 0M || amountBtc * satsPerBtc != Math.Floor(amountBtc * satsPerBtc)) return null;
+            var amount = (long)(amountBtc * satsPerBtc);
+            var minimum = (long)(Attestation.BtcVaultLedger.MinPositionBtc * satsPerBtc);
+            var vaults = plan.Select(a => a.SmartContractUID).Distinct(StringComparer.Ordinal).ToList();
+            var locksOf = new List<List<VBTCBridgeLockState>>();
+            var ranges = new List<List<(long Low, long High)>>();
+            foreach (var vault in vaults)
+            {
+                var watched = Attestation.BtcAttestBalance.IsAttestedVault(vault);
+                var locks = pool.Where(l => l.SmartContractUID == vault && Nameable(l.LockId) && NameableText(l.SmartContractUID))
+                    .GroupBy(l => l.LockId, StringComparer.Ordinal).Select(g => g.First())
+                    .Select(l => (Lock: l, Sats: (long)Math.Floor(l.RemainingAmount * satsPerBtc))).Where(l => l.Sats > 0).ToList();
+                locksOf.Add(locks.Select(l => l.Lock).ToList());
+                long InPart(long sats) => !watched ? sats : Math.Max(0L, sats - minimum);
+                var drawable = new List<(long, long)> { (0, locks.Sum(l => InPart(l.Sats))) };
+                if (watched)
+                {
+                    var wholeOptions = locks.Where(l => l.Sats > minimum)
+                        .Concat(locks.Where(l => l.Sats <= minimum).Take(MaxSmallLocksSearched)).ToList();
+                    foreach (var (_, sats) in wholeOptions)
+                        drawable = Merged(drawable.Concat(drawable.Select(r => (r.Item1 + sats, r.Item2 + sats - InPart(sats)))));
+                }
+                var least = (long)Math.Ceiling(minOf(vault) * satsPerBtc);
+                // A share is none, or at least the vault's minimum.
+                ranges.Add(Merged(drawable.Where(r => r.Item1 == 0).Select(_ => (0L, 0L))
+                    .Concat(drawable.Where(r => r.Item2 >= least).Select(r => (Math.Max(r.Item1, least), r.Item2)))));
+            }
+
+            // Totals reachable by the first k vaults.
+            var reach = new List<List<(long Low, long High)>> { new() { (0, 0) } };
+            for (var k = 0; k < vaults.Count; k++)
+                reach.Add(Merged(reach[k].SelectMany(a => ranges[k].Select(b => (a.Low + b.Low, Math.Min(a.High + b.High, amount))))
+                    .Where(r => r.Item1 <= amount)));
+            if (!reach[^1].Any(r => r.Low <= amount && amount <= r.High)) return null;
+
+            // From the last vault back, the least share that leaves the rest reachable: the earlier vaults keep the most.
+            var shares = new long[vaults.Count];
+            var left = amount;
+            for (var k = vaults.Count - 1; k >= 0; k--)
+            {
+                long? best = null;
+                foreach (var (low, high) in ranges[k])
+                    foreach (var (rLow, rHigh) in reach[k])
+                    {
+                        var from = Math.Max(low, left - rHigh);
+                        var to = Math.Min(high, left - rLow);
+                        if (from <= to && (best == null || from < best)) best = from;
+                    }
+                if (best == null) return null;
+                shares[k] = best.Value;
+                left -= best.Value;
+            }
+            if (left != 0) return null;
+
+            var split = new List<PoolUnlockAllocation>();
+            for (var k = 0; k < vaults.Count; k++)
+            {
+                if (shares[k] == 0) continue;
+                var vault = vaults[k];
+                if (KeepingLockMinimum(shares[k] / satsPerBtc, locksOf[k], null, passOverDust: false, v => Attestation.BtcAttestBalance.IsAttestedVault(v)) is not { } draws) return null;
+                split.AddRange(draws);
+            }
+            if (split.Sum(a => a.UnlockAmount) != amountBtc || LeavesLockRemainder(split, pool)) return null;
+            return PlanBytes(split) <= MaxPlanBytes ? split : null;
+
+            static List<(long Low, long High)> Merged(IEnumerable<(long Low, long High)> intervals)
+            {
+                var merged = new List<(long Low, long High)>();
+                foreach (var (low, high) in intervals.Where(r => r.Low <= r.High).OrderBy(r => r.Low).ThenBy(r => r.High))
+                {
+                    if (merged.Count > 0 && low <= merged[^1].High + 1) merged[^1] = (merged[^1].Low, Math.Max(merged[^1].High, high));
+                    else merged.Add((low, high));
+                }
+                return merged.Count <= MaxSplitIntervals ? merged : merged.Take(MaxSplitIntervals).ToList();
+            }
+        }
+
         private static List<PoolUnlockAllocation>? Rebalanced(List<PoolUnlockAllocation> plan, Func<string, decimal> minOf, List<VBTCBridgeLockState> pool, bool keepLockMinimum = false)
         {
             const decimal sat = 0.00000001M;
