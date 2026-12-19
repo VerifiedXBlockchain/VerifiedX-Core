@@ -79,6 +79,10 @@ namespace VerifiedXCore.Services
                 Height = checkpoint, Commitment = commitment, Previous = previous, Rows = rows,
                 LastModifiedHeight = StateWriteContext.StampHeight,
             });
+            // From the format that hashes live votes only, the others are read by nothing: they go, so the votes kept stay
+            // bounded by the seats and the epochs a rule reads, not by every vote ever carried.
+            if (checkpoint >= Globals.CommitmentFormatV3Height)
+                Finality.PruneVotesBelow(Finality.LiveVoteFloor(checkpoint, db), db);
         }
 
         /// <summary>The heights from which the commitment's format changed: a checkpoint chains only to one of its own format.</summary>
@@ -119,7 +123,12 @@ namespace VerifiedXCore.Services
                 var natural = NaturalKeys.TryGetValue(tag, out var field) ? field : null;
                 var defaults = checkpoint >= Globals.CommitmentDefaultFieldsHeight ? DefaultFields(tag, db) : null;
                 var omit = checkpoint >= Globals.CommitmentFormatV3Height && PathFields.TryGetValue(tag, out var fields) ? fields : null;
-                var all = db.GetCollection(coll).FindAll()
+                // From the same format, the finality votes some rule can still read (Finality.LiveVoteFloor), through the index on
+                // their target epoch: every vote ever carried made each checkpoint slower without bound.
+                var source = checkpoint >= Globals.CommitmentFormatV3Height && tag == "fnvotes"
+                    ? db.GetCollection(coll).Find(Query.GTE(nameof(FinalityVoteRow.TargetEpoch), Finality.LiveVoteFloor(checkpoint, db)))
+                    : db.GetCollection(coll).FindAll();
+                var all = source
                     .Select(doc => (Key: Canonical(natural == null ? doc["_id"] : doc[natural]), Row: CanonicalRow(doc, dropId: natural != null, defaults, omit)))
                     .OrderBy(r => r.Key, StringComparer.Ordinal);
                 Add(tag);

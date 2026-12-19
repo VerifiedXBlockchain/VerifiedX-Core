@@ -81,5 +81,39 @@ namespace VerifiedXCore.Tests
             CheckpointCommitment.OnBlockStart(new Block { Height = Gate + 11 });
             Assert.Equal(first.Commitment, CheckpointCommitment.At(Gate + 10)!.Previous);
         }
+
+        private static LiteDB.ILiteCollection<FinalityVoteRow> Votes() => DbContext.DB_BtcAttest.GetCollection<FinalityVoteRow>(Finality.VotesCollection);
+
+        private static void Vote(long target, string voter = "xV") =>
+            Votes().Upsert(new FinalityVoteRow { Id = $"{target}|{voter}", Voter = voter, SourceEpoch = target - 1, TargetEpoch = target, Counted = true });
+
+        /// <summary>
+        /// From the height the commitment hashes only the votes a rule can still read: those in the epochs kept for counting,
+        /// and those after the last final checkpoint. Two nodes that differ only in older votes commit alike; one more live vote
+        /// changes it. The older ones are then deleted, and a vote after the last final checkpoint stays however old.
+        /// </summary>
+        [Fact]
+        public void OnlyVotesARuleCanStillRead_AreCommitted_AndTheRestAreDropped()
+        {
+            var checkpoint = Gate + 100;                                   // epoch 74
+            var epoch = FinalityVote.EpochOf(checkpoint);
+            DbContext.DB_BtcAttest.GetCollection<FinalityCheckpointRow>(Finality.CheckpointsCollection)
+                .Insert(new FinalityCheckpointRow { Epoch = epoch - 20, Final = true, Justified = true });   // finality has stalled
+            Vote(epoch - 1);                                               // kept for counting
+            Vote(epoch - 10);                                              // after the last final checkpoint: an outage reader reads it
+            var withLive = CheckpointCommitment.Compute(checkpoint, "p");
+
+            Vote(epoch - 30);                                              // before the last final checkpoint and out of the kept epochs
+            Assert.Equal(withLive.Commitment, CheckpointCommitment.Compute(checkpoint, "p").Commitment);
+            Assert.Equal(withLive.Rows, CheckpointCommitment.Compute(checkpoint, "p").Rows);
+            Assert.NotEqual(withLive.Commitment, CheckpointCommitment.Compute(checkpoint - 100, "p").Commitment); // below the height: every vote
+            Vote(epoch - 2);
+            Assert.NotEqual(withLive.Commitment, CheckpointCommitment.Compute(checkpoint, "p").Commitment);
+
+            CheckpointCommitment.OnBlockStart(new Block { Height = checkpoint + 1 });
+            Assert.Null(Votes().FindById($"{epoch - 30}|xV"));
+            Assert.NotNull(Votes().FindById($"{epoch - 10}|xV"));
+            Assert.True(Finality.VotedSince("xV", epoch - 20));
+        }
     }
 }
