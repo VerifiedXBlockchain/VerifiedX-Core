@@ -1,5 +1,6 @@
 using VerifiedXCore.Controllers;
 using VerifiedXCore.Data;
+using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
 using VerifiedXCore.P2P;
 using VerifiedXCore.Services;
@@ -199,6 +200,19 @@ namespace VerifiedXCore.Tests
             /// <summary>When set, what each peer answers for a height instead (after <see cref="Delay"/>).</summary>
             public static Func<string, long, Block>? Answer;
             public static TimeSpan Delay;
+
+            /// <summary>When set, the blocks a peer's block list holds for a span (the list path, GetAllBlocksV2).</summary>
+            public static Func<string, long, long, List<Block>>? ListAnswer;
+
+            public long? SendBlockSpan(long start, long buffer) => ListAnswer == null ? null : start;
+
+            public string SendBlockList(long start, long end)
+            {
+                var peer = Microsoft.AspNetCore.SignalR.GetHttpContextExtensions.GetHttpContext(Context)!.Request.Query["peer"].ToString();
+                Asked.Enqueue((peer, start));
+                var blocks = ListAnswer?.Invoke(peer, start, end);
+                return blocks == null || blocks.Count == 0 ? "0" : Newtonsoft.Json.JsonConvert.SerializeObject(blocks).ToCompress();
+            }
 
             public async Task<Block> SendBlock(long previous)
             {
@@ -448,16 +462,18 @@ namespace VerifiedXCore.Tests
 
                 Assert.NotNull(block);
                 Assert.Equal(2_000_000, block.Size);
-                // Nothing counts before the block is judged.
+                // Each answer's time counts when it comes; no bytes before the block is judged.
                 Assert.Equal(0, node.TotalDataSent);
-                Assert.Equal(0, node.SendingBlockTime);
+                var time = node.SendingBlockTime;
+                Assert.True(time > 0);
 
-                // Accepted: its length as measured here; refused: its time only.
+                // Accepted: its length as measured here, and no more time; refused: nothing more.
                 P2PClient.JudgedDownload(block, node.NodeIP, accepted: true);
                 Assert.Equal(BlockStaging.LocalSize(block), node.TotalDataSent);
                 Assert.True(node.TotalDataSent < 10_000);
                 P2PClient.JudgedDownload(refused, node.NodeIP, accepted: false);
                 Assert.Equal(BlockStaging.LocalSize(block), node.TotalDataSent);
+                Assert.Equal(time, node.SendingBlockTime);
                 // Judged once.
                 P2PClient.JudgedDownload(block, node.NodeIP, accepted: true);
                 Assert.Equal(BlockStaging.LocalSize(block), node.TotalDataSent);

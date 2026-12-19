@@ -80,5 +80,175 @@ namespace VerifiedXCore.Tests
                 P2PClient.UpdateMaxHeight(priorMax);
             }
         }
+
+        /// <summary>
+        /// One round of the download loop for the tip's next block, with <paramref name="peers"/> as the node's peers,
+        /// the first of them asked first.
+        /// </summary>
+        private static async Task DownloadNextAsync(IReadOnlyList<NodeInfo> peers)
+        {
+            var tip = Tip;
+            foreach (var peer in peers) peer.NodeHeight = tip + 1;
+            if (peers.Count > 1)
+                do BlockDownloadService.PeerOrderSalt = System.Security.Cryptography.RandomNumberGenerator.GetBytes(16);
+                while (BlockDownloadService.CorroboratedSource(null!, peers, tip + 1).NodeIP != peers[0].NodeIP);
+            Globals.Nodes.Clear();
+            foreach (var peer in peers) Globals.Nodes[peer.NodeIP] = peer;
+            BlockDownloadService.BlockDict.Clear();
+            P2PClient.UpdateMaxHeight(tip + 1);
+            await BlockDownloadService.GetAllBlocks().WaitAsync(TimeSpan.FromSeconds(60));
+        }
+
+        /// <summary>The same block as <paramref name="block"/> one second later: valid, with another hash.</summary>
+        private VfxBlock OneSecondLater(VfxBlock block)
+        {
+            var later = Relayed(block);
+            later.Timestamp += 1;
+            later.Hash = later.GetBlockHash();
+            later.ValidatorSignature = SignatureService.CreateSignature(later.Hash, Producer.Key, Producer.Pub);
+            return later;
+        }
+
+        private sealed class Scene : IAsyncDisposable
+        {
+            private readonly KeyValuePair<string, NodeInfo>[] _priorNodes = Globals.Nodes.ToArray();
+            private readonly long _priorMax = P2PClient.MaxHeight();
+            private readonly byte[] _priorSalt = BlockDownloadService.PeerOrderSalt;
+            private readonly long _priorFloor = P2PClient.BandwidthSampleFloorMs;
+            private readonly bool _priorSynced = Globals.IsChainSynced;
+            private readonly bool _priorV2 = Globals.UseV2BlockDownload;
+            public readonly IWebHost Host;
+            public readonly Func<string, long, Task<NodeInfo>> Connect;
+            private readonly List<Microsoft.AspNetCore.SignalR.Client.HubConnection> _connections;
+
+            public Scene()
+            {
+                PeerHeightTrustTests.BlockPeerHub.Asked.Clear();
+                PeerHeightTrustTests.BlockPeerHub.Delay = TimeSpan.FromMilliseconds(20);
+                Globals.IsChainSynced = false;
+                (Host, Connect, _connections) = PeerHeightTrustTests.BlockPeers();
+            }
+
+            public async ValueTask DisposeAsync()
+            {
+                PeerHeightTrustTests.BlockPeerHub.Answer = null;
+                PeerHeightTrustTests.BlockPeerHub.ListAnswer = null;
+                PeerHeightTrustTests.BlockPeerHub.Delay = TimeSpan.Zero;
+                P2PClient.BandwidthSampleFloorMs = _priorFloor;
+                BlockDownloadService.PeerOrderSalt = _priorSalt;
+                Globals.IsChainSynced = _priorSynced;
+                Globals.UseV2BlockDownload = _priorV2;
+                foreach (var connection in _connections) await connection.DisposeAsync();
+                await Host.StopAsync(TimeSpan.FromSeconds(2));
+                Host.Dispose();
+                BlockDownloadService.BlockDict.Clear();
+                await BlockValidatorService.ValidateBlocks(true);
+                Globals.Nodes.Clear();
+                foreach (var (ip, node) in _priorNodes) Globals.Nodes[ip] = node;
+                P2PClient.UpdateMaxHeight(_priorMax);
+            }
+        }
+
+        [Fact]
+        public async Task A_peer_whose_answers_staging_refuses_builds_samples_and_is_dropped()
+        {
+            await Start();
+            await using var scene = new Scene();
+            // Every peer but the refused one answers with the next block, which this node accepts.
+            PeerHeightTrustTests.BlockPeerHub.Answer = (peer, height) => peer == "10.0.0.4"
+                ? new VfxBlock { Height = height, Hash = "", PrevHash = "0", ChainRefId = "test-chain", Transactions = new List<Transaction>() }
+                : Relayed(NextBlock(null, null));
+            var a = await scene.Connect("10.0.0.1", Tip + 1);
+            var b = await scene.Connect("10.0.0.2", Tip + 1);
+            var c = await scene.Connect("10.0.0.3", Tip + 1);
+            var refused = await scene.Connect("10.0.0.4", Tip + 1);
+
+            await DownloadNextAsync(new[] { a });
+            await DownloadNextAsync(new[] { b });
+            // Its answer is the right height but has no hash: staging takes nothing, and the block goes to the other peer.
+            var before = Tip;
+            await DownloadNextAsync(new[] { refused, c });
+            Assert.Equal(before + 1, Tip);
+            Assert.Contains(PeerHeightTrustTests.BlockPeerHub.Asked, x => x.Peer == "10.0.0.4");
+
+            Assert.True(refused.SendingBlockTime > 0);
+            Assert.Equal(0, refused.TotalDataSent);
+            Assert.All(new[] { a, b, c }, p => Assert.True(p.TotalDataSent > 0));
+
+            Globals.Nodes.Clear();
+            foreach (var peer in new[] { a, b, c, refused }) Globals.Nodes[peer.NodeIP] = peer;
+            P2PClient.BandwidthSampleFloorMs = 0;
+            await P2PClient.DropLowBandwidthPeers();
+            Assert.Equal(new[] { "10.0.0.1", "10.0.0.2", "10.0.0.3" }, Globals.Nodes.Keys.OrderBy(x => x, StringComparer.Ordinal));
+        }
+
+        [Fact]
+        public async Task An_honest_peer_whose_block_loses_to_a_competing_one_is_not_dropped_for_that_alone()
+        {
+            await Start();
+            await using var scene = new Scene();
+            VfxBlock? servedByB = null;
+            PeerHeightTrustTests.BlockPeerHub.Answer = (peer, height) => servedByB != null && peer == "10.0.0.2"
+                ? Relayed(servedByB)
+                : Relayed(NextBlock(null, null));
+            var a = await scene.Connect("10.0.0.1", Tip + 1);
+            var b = await scene.Connect("10.0.0.2", Tip + 1);
+            var c = await scene.Connect("10.0.0.3", Tip + 1);
+            foreach (var peer in new[] { a, b, c, a, b, c })
+                await DownloadNextAsync(new[] { peer });
+
+            // A competing valid block for the next height is already staged (as a block passed on by a caster would be),
+            // with the lower hash; the block B serves loses the fork choice to it.
+            var first = NextBlock(null, null);
+            var second = OneSecondLater(first);
+            var (winner, loser) = string.CompareOrdinal(first.Hash, second.Hash) < 0 ? (first, second) : (second, first);
+            Assert.True(BlockStaging.Stage(Relayed(winner), "10.0.0.9"));
+            servedByB = loser;
+            var bytesBefore = b.TotalDataSent;
+            var before = Tip;
+            Globals.Nodes.Clear();
+            Globals.Nodes[b.NodeIP] = b;
+            b.NodeHeight = Tip + 1;
+            P2PClient.UpdateMaxHeight(Tip + 1);
+            await BlockDownloadService.GetAllBlocks().WaitAsync(TimeSpan.FromSeconds(60));
+
+            Assert.Equal(before + 1, Tip);
+            Assert.Equal(winner.Hash, Globals.LastBlock.Hash);
+            Assert.Equal(bytesBefore, b.TotalDataSent); // the losing copy's bytes do not count, its time does
+
+            Globals.Nodes.Clear();
+            foreach (var peer in new[] { a, b, c }) Globals.Nodes[peer.NodeIP] = peer;
+            P2PClient.BandwidthSampleFloorMs = 0;
+            await P2PClient.DropLowBandwidthPeers();
+            Assert.True(Globals.Nodes.ContainsKey("10.0.0.2"));
+        }
+
+        [Fact]
+        public async Task On_the_block_list_path_each_answers_time_counts_and_its_blocks_bytes_only_once_accepted()
+        {
+            await Start();
+            await using var scene = new Scene();
+            VfxBlock? listed = null;
+            PeerHeightTrustTests.BlockPeerHub.ListAnswer = (peer, start, end) => peer == "10.0.0.1"
+                ? new List<Block> { Relayed(listed ??= NextBlock(null, null)) }
+                : new List<Block> { new VfxBlock { Height = start, Hash = $"padded-{Guid.NewGuid():N}", PrevHash = "0", ChainRefId = "test-chain",
+                    ValidatorAnswer = new string('p', 200_000), Transactions = new List<Transaction>() } };
+            var honest = await scene.Connect("10.0.0.1", Tip + 1);
+            var padder = await scene.Connect("10.0.0.2", Tip + 1);
+            Globals.Nodes.Clear();
+            Globals.Nodes[honest.NodeIP] = honest;
+            Globals.Nodes[padder.NodeIP] = padder;
+            P2PClient.UpdateMaxHeight(Tip + 1);
+            var before = Tip;
+            Globals.UseV2BlockDownload = true;
+
+            await BlockDownloadService.GetAllBlocksV2().WaitAsync(TimeSpan.FromSeconds(60));
+
+            Assert.Equal(before + 1, Tip);
+            Assert.Equal(listed!.Hash, Globals.LastBlock.Hash);
+            Assert.All(new[] { honest, padder }, p => Assert.True(p.SendingBlockTime > 0));
+            Assert.Equal(BlockStaging.LocalSize(Relayed(listed)), honest.TotalDataSent);
+            Assert.Equal(0, padder.TotalDataSent);
+        }
     }
 }

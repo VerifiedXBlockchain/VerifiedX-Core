@@ -795,7 +795,6 @@ namespace VerifiedXCore.P2P
         public static async Task<List<Block>?> GetBlockList((long, long) heightSpan, NodeInfo node) //base example
         {
             var startTime = DateTime.Now;
-            long blockSize = 0;
             List<Block>? served = null;
 
             try
@@ -841,15 +840,11 @@ namespace VerifiedXCore.P2P
                 Interlocked.Exchange(ref node.IsSendingBlock, 0);
                 if (node != null)
                 {
-                    var took = (long)(DateTime.Now - startTime).TotalMilliseconds;
+                    // The answer's time counts now, whatever came of it; a block's bytes only once it is accepted.
+                    node.SendingBlockTime += (long)(DateTime.Now - startTime).TotalMilliseconds;
                     if (served != null)
                         foreach (var block in served)
-                            NoteDownload(block, took / served.Count);
-                    else
-                    {
-                        node.TotalDataSent += blockSize;
-                        node.SendingBlockTime += took;
-                    }
+                            NoteDownload(block);
                 }
             }
 
@@ -865,36 +860,34 @@ namespace VerifiedXCore.P2P
         internal static int BlockRequestTimeoutMs = 10_000;
 
         /// <summary>
-        /// What a downloaded block cost its source: its length as measured here (a block's own Size is not in its hash,
-        /// so the peer sets it) and the milliseconds the answer took. Kept with the block object until the block is
-        /// judged (<see cref="JudgedDownload"/>), and gone with it if it never is.
+        /// The bytes of a downloaded block: its length as measured here (a block's own Size is not in its hash, so the
+        /// peer sets it). Kept with the block object until the block is judged (<see cref="JudgedDownload"/>), and gone
+        /// with it if it never is (refused by staging, or set aside for a competing block).
         /// </summary>
         private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Block, DownloadSample> _downloads = new();
 
         private sealed class DownloadSample
         {
             public long Bytes;
-            public long Milliseconds;
         }
 
-        private static void NoteDownload(Block block, long milliseconds)
+        private static void NoteDownload(Block block)
         {
             var received = BlockStaging.LocalSize(block);
-            _downloads.AddOrUpdate(block, new DownloadSample { Bytes = received == long.MaxValue ? 0 : received, Milliseconds = milliseconds });
+            _downloads.AddOrUpdate(block, new DownloadSample { Bytes = received == long.MaxValue ? 0 : received });
         }
 
         /// <summary>
-        /// Counts a downloaded block toward its source's bandwidth (<see cref="DropLowBandwidthPeers"/>) once it is judged:
-        /// an accepted block's bytes and time, a refused one's time only, as an empty answer counts. A block that did not
-        /// come from a download, or was judged already, changes nothing.
+        /// Counts a downloaded block's bytes toward its source's bandwidth (<see cref="DropLowBandwidthPeers"/>) when it is
+        /// accepted. The answer's time was counted when it came, so an answer whose block is refused, or never judged,
+        /// adds time and no bytes. A block that did not come from a download, or was judged already, changes nothing.
         /// </summary>
         public static void JudgedDownload(Block block, string? sourceIp, bool accepted)
         {
             if (block == null || !_downloads.TryGetValue(block, out var sample)) return;
             _downloads.Remove(block);
-            if (sourceIp == null || !Globals.Nodes.TryGetValue(sourceIp, out var node)) return;
-            node.SendingBlockTime += sample.Milliseconds;
-            if (accepted) node.TotalDataSent += sample.Bytes;
+            if (!accepted || sourceIp == null || !Globals.Nodes.TryGetValue(sourceIp, out var node)) return;
+            node.TotalDataSent += sample.Bytes;
         }
 
         public static async Task<Block> GetBlock(long height, NodeInfo node) //base example
@@ -903,7 +896,6 @@ namespace VerifiedXCore.P2P
             //    return null;
 
             var startTime = DateTime.Now;
-            long blockSize = 0;
             Block Block = null;
             try
             {
@@ -918,14 +910,11 @@ namespace VerifiedXCore.P2P
                 Interlocked.Exchange(ref node.IsSendingBlock, 0);
                 if (node != null)
                 {
+                    // The answer's time counts now, whatever came of it; the block's bytes only once it is accepted.
                     var took = (long)(DateTime.Now - startTime).TotalMilliseconds;
+                    node.SendingBlockTime += took;
                     if (Block != null && Block.Height == height)
-                        NoteDownload(Block, took);
-                    else
-                    {
-                        node.TotalDataSent += blockSize;
-                        node.SendingBlockTime += took;
-                    }
+                        NoteDownload(Block);
                     // An answer that took more than half the time allowed: the peer is passed over for a while (BlockDownloadService).
                     if (took > BlockRequestTimeoutMs / 2)
                         node.SlowAnswerUntil = TimeUtil.GetTime() + BlockDownloadService.NO_PROGRESS_EXIT_SECONDS;
