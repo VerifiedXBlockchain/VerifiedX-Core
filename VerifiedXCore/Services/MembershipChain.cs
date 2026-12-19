@@ -285,7 +285,7 @@ namespace VerifiedXCore.Services
             if (string.IsNullOrEmpty(json) || string.IsNullOrEmpty(Globals.MembershipAnchorRecordHash)) return null;
             try
             {
-                var record = Newtonsoft.Json.JsonConvert.DeserializeObject<CasterMembershipRecord>(json);
+                var record = BoundedJson.Parse(json, BoundedJson.ValidatorApi).ToObject<CasterMembershipRecord>();
                 return record != null && string.Equals(record.RecordHash, Globals.MembershipAnchorRecordHash, StringComparison.OrdinalIgnoreCase)
                     && CasterMembershipStore.ComputeRecordHash(record) == record.RecordHash ? record : null;
             }
