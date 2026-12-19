@@ -4647,8 +4647,9 @@ namespace VerifiedXCore.Nodes
             var (height, hash, producer) = (block.Height, block.Hash, block.Validator);
             // Only the copy the producer served this node: what it signs does not cover the transactions themselves, so a
             // copy that came through a peer may carry a fault the producer never made.
+            // The copy refused, not the copy agreed: a relayed copy with the same hash staged first may be the one judged.
             if (!triedAtTip || string.IsNullOrEmpty(producer) || !BlockValidatorService.WasRefusedForItsContents(height, hash)
-                || !ProofUtility.WasServedByItsProducer(block))
+                || !ProofUtility.WasServedByItsProducer(hash, height, BlockValidatorService.RefusedCopyFingerprint(height, hash)))
                 return false;
             ProofUtility.ExcludeProducerAtHeight(producer, height);
             CasterLogUtility.Log($"COMMIT-FAILED: h={height} producer {producer} left out of this height's election: its block was refused for a fault in its own contents.", "ROUND");

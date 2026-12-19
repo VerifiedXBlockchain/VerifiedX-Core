@@ -662,7 +662,7 @@ namespace VerifiedXCore.Services
         /// a cap): hash → height. Recent heights only. A copy whose transactions do not match the merkle root it carries is
         /// not one: the producer signs the root, not the transactions, so anyone passing the block on can make such a copy.
         /// </summary>
-        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> _refusedForItsContents = new(StringComparer.Ordinal);
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (long Height, string Fingerprint)> _refusedForItsContents = new(StringComparer.Ordinal);
         private const long RefusedForItsContentsKeptBlocks = 100;
         /// <summary>The longest hash noted: a block hash, SHA-256 written as hex.</summary>
         private const int MaxNotedHashLength = 64;
@@ -677,8 +677,10 @@ namespace VerifiedXCore.Services
             if (block.Height == 0 || string.IsNullOrEmpty(block.Hash) || block.PrevHash != Globals.LastBlock.Hash) return;
             // A block's hash is 64 hex characters: a longer one is no block's, and is not kept.
             if (block.Hash.Length > MaxNotedHashLength) return;
-            _refusedForItsContents[block.Hash] = block.Height;
-            foreach (var stale in _refusedForItsContents.Where(kv => kv.Value < block.Height - RefusedForItsContentsKeptBlocks).Select(kv => kv.Key).ToList())
+            // With the copy refused: every field its hash is made from is in what it carries, and copies with one hash can
+            // differ (a relayer can move text between fields the hash joins), so blame goes only with the copy judged.
+            _refusedForItsContents[block.Hash] = (block.Height, ProofUtility.CopyFingerprint(block));
+            foreach (var stale in _refusedForItsContents.Where(kv => kv.Value.Height < block.Height - RefusedForItsContentsKeptBlocks).Select(kv => kv.Key).ToList())
                 _refusedForItsContents.TryRemove(stale, out _);
         }
 
@@ -689,7 +691,11 @@ namespace VerifiedXCore.Services
         /// blocks checked meanwhile do not replace the answer.
         /// </summary>
         public static bool WasRefusedForItsContents(long height, string? hash) =>
-            !string.IsNullOrEmpty(hash) && _refusedForItsContents.TryGetValue(hash, out var at) && at == height;
+            !string.IsNullOrEmpty(hash) && _refusedForItsContents.TryGetValue(hash, out var at) && at.Height == height;
+
+        /// <summary>The fingerprint (<see cref="ProofUtility.CopyFingerprint"/>) of the copy of this block refused for its contents, or null.</summary>
+        public static string? RefusedCopyFingerprint(long height, string? hash) =>
+            !string.IsNullOrEmpty(hash) && _refusedForItsContents.TryGetValue(hash, out var at) && at.Height == height ? at.Fingerprint : null;
 
         /// <summary>Set by one validation of a block when it refused the block on the committee in this node's membership record.</summary>
         private sealed class CommitteeRefusal
