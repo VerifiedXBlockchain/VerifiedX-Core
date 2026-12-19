@@ -1012,13 +1012,11 @@ namespace VerifiedXCore.Services
             if (string.IsNullOrEmpty(body)) return (null, false);
             var bodyDigest = BodyDigest(body);
             // A body whose only outside call is the clock (dateProc) gives the same features for the same clock: in a block
-            // the block's time and the height it is handed; at admission this node's tip (an answer there is at most one
-            // block behind the clock, as admission and blocks already read different clocks). Kept by that clock too.
+            // the block's time and the height it is handed, and it is kept by that clock too. At admission the clock is this
+            // node's own, which moves between blocks, so such a body is read each time there, as before.
             var timeless = FeaturesAreTimeless(body, bodyDigest);
-            var clockOnly = !timeless && FeaturesAreClockOnly(body, bodyDigest);
-            var digest = !clockOnly ? bodyDigest
-                : ContractClock.IsSet ? $"{bodyDigest}|block|{ContractClock.BlockTime}|{ContractClock.HeightNow()}"
-                : $"{bodyDigest}|tip|{ContractClock.HeightNow()}";
+            var clockOnly = !timeless && ContractClock.IsSet && FeaturesAreClockOnly(body, bodyDigest);
+            var digest = !clockOnly ? bodyDigest : $"{bodyDigest}|block|{ContractClock.BlockTime}|{ContractClock.HeightNow()}";
             var budgeted = VerifiedXCore.Trillium.ContractReadScope.IsOpen;
             var runLimited = !(ContractClock.BlockHeight is long judged && judged < Globals.ContractRunLimitsHeight);
             if (_storedFeatureReads.TryGet(digest, out var kept)
