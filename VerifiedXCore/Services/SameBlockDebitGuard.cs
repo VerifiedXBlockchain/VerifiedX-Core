@@ -658,23 +658,65 @@ namespace VerifiedXCore.Services
         /// </summary>
         public static (bool Ok, string Reason) CheckAgainstPending(Transaction tx, IEnumerable<Transaction> pendingFromSameSender)
         {
-            try { return AgainstPending(tx, pendingFromSameSender); }
+            try { return AgainstPending(tx, pendingFromSameSender, whole: null); }
             catch (OverflowException) { return (false, $"{ReasonPrefix}: {tx?.FromAddress} debits more than a balance can hold."); }
         }
 
-        private static (bool Ok, string Reason) AgainstPending(Transaction tx, IEnumerable<Transaction> pendingFromSameSender)
+        /// <summary>
+        /// The same verdict as <see cref="CheckAgainstPending(Transaction, IEnumerable{Transaction})"/> over the sender's
+        /// pending transactions passed without their Data: <paramref name="whole"/> reads one whole (null when it is gone).
+        /// A pending transaction is read whole when it shares a debit with <paramref name="tx"/> and is judged with it, or to
+        /// learn whether it does: when its debits are read from its data (<see cref="DebitsReadData"/>), unless
+        /// <paramref name="tx"/> debits VFX alone and the pending one's VFX debit is not read from its data (only a sale's
+        /// is). The rest are passed over unread, as they are passed over when read whole. Node-local: the pool's check, so
+        /// its cost does not grow with what the sender's other waiting transactions carry.
+        /// </summary>
+        public static (bool Ok, string Reason) CheckAgainstPending(Transaction tx, IEnumerable<Transaction> pendingWithoutData, Func<Transaction, Transaction?> whole)
+        {
+            try { return AgainstPending(tx, pendingWithoutData, whole); }
+            catch (OverflowException) { return (false, $"{ReasonPrefix}: {tx?.FromAddress} debits more than a balance can hold."); }
+        }
+
+        /// <summary>
+        /// Whether <see cref="GetDebits"/> reads a transaction of <paramref name="type"/>'s Data: for any other type its debits
+        /// are read from its sender, amount, fee and type alone.
+        /// </summary>
+        internal static bool DebitsReadData(TransactionType type) =>
+            type is TransactionType.VBTC_V2_TRANSFER or TransactionType.VBTC_V2_WITHDRAWAL_REQUEST or TransactionType.VBTC_V2_PAYMENT_BOOKED
+                or TransactionType.VBTC_V2_BRIDGE_LOCK or TransactionType.VBTC_V2_SHIELD or TransactionType.NFT_SALE
+            || Privacy.PrivateTransactionTypes.IsZkAuthorizedPrivate(type)
+            || IsFunctionDispatchType(type);
+
+        private static (bool Ok, string Reason) AgainstPending(Transaction tx, IEnumerable<Transaction> pendingFromSameSender, Func<Transaction, Transaction?>? whole)
         {
             var debits = GetDebits(tx); // admission: judged at the tip + 1
             if (debits.Count == 0)
                 return (true, "");
             var state = State.ForPolicy();
             var keys = new HashSet<DebitKey>(debits.Select(d => Canonical(d.Key, state.CanonicalUids)));
-            foreach (var p in pendingFromSameSender.OrderBy(p => p.Nonce))
+            var vfxOnly = keys.All(k => k.Kind == LedgerKind.Native);
+            foreach (var listed in pendingFromSameSender.OrderBy(p => p.Nonce))
             {
-                if (p.Hash == tx.Hash)
+                if (listed.Hash == tx.Hash)
                     continue;
+                var p = listed;
+                var read = whole == null;
+                if (!read && DebitsReadData(p.TransactionType) && !(vfxOnly && p.TransactionType != TransactionType.NFT_SALE))
+                {
+                    if (whole!(p) is not { } wholeRow)
+                        continue;
+                    p = wholeRow;
+                    read = true;
+                }
                 if (!GetDebits(p, state.BlockHeight).Any(d => keys.Contains(Canonical(d.Key, state.CanonicalUids))))
                     continue;
+                if (!read)
+                {
+                    // Judged with this one: read whole, as the rest of the check reads more of it than its debits.
+                    if (whole!(p) is not { } wholeRow)
+                        continue;
+                    p = wholeRow;
+                }
                 // A pending transaction that itself no longer fits is left for the proposal to drop.
                 TryRegister(p, state);
             }

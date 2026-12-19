@@ -642,6 +642,85 @@ namespace VerifiedXCore.Tests
             await RefusedAfterHeaderReads(Shield(Minter, Naming(misspelt, 0)), InexactUid);
         }
 
+        [Fact]
+        public async Task AShieldFromAKeyWithNoAccount_IsRefusedForTheAccount_BeforeAnyContractItNamesIsLookedUp()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1);
+            var misspelt = vault.Uid.ToUpperInvariant();
+            var fresh = NewKey();
+
+            // Signed by its sender, a fresh key: refused in the words its own validator uses, and not one contract read.
+            var many = Shield(fresh, Naming(misspelt, 400));
+            Assert.True(many.Data!.Length <= Globals.MaxPrivateTxDataSize);
+            await RefusedWithoutHeaderReads(many, TransactionValidatorService.NewAccountNoBalanceReason);
+            // Its sender with an account: judged by the rule that looks the contracts up, as before.
+            await RefusedAfterHeaderReads(Shield(Minter, Naming(misspelt, 0)), InexactUid);
+        }
+
+        [Fact]
+        public async Task FromTheHeight_AShieldNamingMoreContractsThanItsCap_IsRefusedForTheCount_BeforeAnyIsLookedUp()
+        {
+            var prior = Globals.ShieldContractsNamedHeight;
+            try
+            {
+                await Start();
+                var vault = await CreateVault(H1 + 1);
+                var misspelt = vault.Uid.ToUpperInvariant();
+                var max = VerifiedXCore.Privacy.PrivateTransactionValidatorService.MaxContractsNamed;
+                var tooMany = VerifiedXCore.Privacy.PrivateTransactionValidatorService.TooManyShieldContractsNamedReason;
+                var atTheCap = Shield(Minter, Naming(misspelt, max - 1));
+                Assert.Equal(max, LedgerIntegrityRules.ReferencedContractUids(atTheCap).Count);
+                var overTheCap = Shield(Minter, Naming(misspelt, max));
+                Assert.Equal(max + 1, LedgerIntegrityRules.ReferencedContractUids(overTheCap).Count);
+                var hundreds = Shield(Minter, Naming(misspelt, 400));
+
+                // From the height: over the cap, refused for the count without one contract read; at the cap, judged as before.
+                Globals.ShieldContractsNamedHeight = Tip + 1;
+                await RefusedWithoutHeaderReads(overTheCap, tooMany);
+                await RefusedWithoutHeaderReads(hundreds, tooMany);
+                await RefusedAfterHeaderReads(atTheCap, InexactUid);
+
+                // Below it the count is not judged: each is refused, as before, after the contracts it names were read.
+                Globals.ShieldContractsNamedHeight = Tip + 2;
+                await RefusedAfterHeaderReads(overTheCap, InexactUid);
+                await RefusedAfterHeaderReads(hundreds, InexactUid);
+            }
+            finally { Globals.ShieldContractsNamedHeight = prior; }
+        }
+
+        [Fact]
+        public async Task FromTheHeight_AShieldCarryingMoreInputsThanATransferTakes_IsRefused_BeforeItsVaultsAreLookedUp()
+        {
+            var prior = Globals.TransferInputsCapHeight;
+            try
+            {
+                await Start();
+                await CreateVault(H1 + 1);
+                // A transfer's function and inputs carried by a shield: the holder limit reads them, as it reads a transfer's.
+                object Carrying(int inputs) => new
+                {
+                    Function = "TransferVBTCV2()",
+                    Inputs = Enumerable.Range(0, inputs).Select(i => new { SCUID = $"{i:x}:1", Amount = 0.00001M }).ToArray(),
+                };
+                var cap = $"carries at most {VBTCService.MaxMultiTransferInputs} inputs";
+                var over = Shield(Minter, Carrying(VBTCService.MaxMultiTransferInputs + 1));
+
+                Globals.TransferInputsCapHeight = Tip + 1;
+                await RefusedWithoutHeaderReads(over, cap);
+                var (_, atTheCapWhy) = await Verify(Shield(Minter, Carrying(VBTCService.MaxMultiTransferInputs)), Tip + 1);
+                Assert.DoesNotContain(cap, atTheCapWhy ?? "");
+
+                // Below the height it is not refused for its inputs.
+                Globals.TransferInputsCapHeight = Tip + 2;
+                var (_, belowWhy) = await Verify(over, Tip + 1);
+                Assert.DoesNotContain(cap, belowWhy ?? "");
+                var (_, admittedBelowWhy) = await TransactionValidatorService.VerifyTX(over);
+                Assert.DoesNotContain(cap, admittedBelowWhy ?? "");
+            }
+            finally { Globals.TransferInputsCapHeight = prior; }
+        }
+
         private static VfxTx PrivateTransfer(object data)
         {
             var tx = new VfxTx

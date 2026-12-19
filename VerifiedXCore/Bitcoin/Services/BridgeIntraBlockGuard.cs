@@ -267,6 +267,31 @@ namespace VerifiedXCore.Bitcoin.Services
             return !ok && reason.StartsWith(UnreadableAllocationsPrefix, StringComparison.Ordinal) ? reason : null;
         }
 
+        /// <summary>The reason the mempool refuses a bridge burn refund that names locks.</summary>
+        public const string RefundNamesLocksPrefix = "Bridge burn refund refused";
+
+        /// <summary>
+        /// Node-local (the mempool and the block builder): why <paramref name="tx"/>, a bridge burn refund, carries an
+        /// Allocations or LockId field, or null. A refund draws on no lock and its own rules read neither field, but
+        /// <see cref="TryRegister"/> claims the locks they name for the block, so a refund naming other holders' locks kept
+        /// the exits drawing on them out of its block. An honest refund carries neither. Read as TryRegister reads the data
+        /// at <paramref name="height"/> (by default the next block). What a block may carry is unchanged.
+        /// </summary>
+        public static string? RefundNamesLocksRefusal(Transaction tx, long? height = null)
+        {
+            if (tx?.TransactionType != TransactionType.VBTC_V2_BRIDGE_BURN_REFUND || string.IsNullOrWhiteSpace(tx.Data)) return null;
+            var at = height ?? ((Globals.LastBlock?.Height ?? -1) + 1);
+            JObject jobj;
+            try { jobj = at >= Globals.CanonicalReadsHeight ? ConsensusData.ParseObjectNoDates(tx.Data) : JObject.Parse(tx.Data); }
+            catch (Exception ex) when (ex is Newtonsoft.Json.JsonException or ArgumentException)
+            {
+                return null; // data the guard cannot read claims no lock there; the refund's own rules refuse it
+            }
+            return jobj.ContainsKey("Allocations") || jobj.ContainsKey("LockId")
+                ? $"{RefundNamesLocksPrefix}: a refund draws on no lock and carries no Allocations or LockId."
+                : null;
+        }
+
         /// <summary>A lock id as the lock look-up matches it: trimmed, any case.</summary>
         public static string NormalizeLockId(string? lockId) => (lockId ?? string.Empty).Trim().ToLowerInvariant();
 
