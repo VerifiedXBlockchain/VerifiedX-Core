@@ -1,4 +1,3 @@
-using System.Net;
 using Microsoft.AspNetCore.Http;
 using VerifiedXCore.Utilities;
 
@@ -11,8 +10,8 @@ namespace VerifiedXCore.Bitcoin.FROST
     /// <item>A place is taken (<see cref="TryReserve"/>) before a signature is checked and given back when it verifies
     /// (<see cref="Release"/>): only checks that fail stay counted, so an honest caller, whose signatures verify, never
     /// uses the budget up, and checks made at the same time never pass the counts between them.</item>
-    /// <item>A connection placed as a funded validator's (<see cref="FrostConnectionLimits"/>), the address a session was
-    /// started from (its leader's node) and the node's own loopback each have a count of their own, by address. Every
+    /// <item>A connection placed as a funded validator's (<see cref="FrostConnectionLimits"/>) and the address a session was
+    /// started from (its leader's node) each have a count of their own, by address. Every
     /// other caller is counted with its network (<see cref="RemoteIp.Group"/>), and all of them together in one count
     /// (<see cref="FailuresAMinuteFromOthers"/>), so more addresses do not buy more checks.</item>
     /// </list>
@@ -49,7 +48,6 @@ namespace VerifiedXCore.Bitcoin.FROST
             if (remote == null) return Uncounted;
             var text = RemoteIp.Text(remote);
             var own = context.Features.Get<FrostConnectionLimits.Place>()?.ValidatorAddress != null
-                || IPAddress.IsLoopback(remote)
                 || (!string.IsNullOrEmpty(startEndpoint)
                     && FrostSigningAuthorization.SameLeaderEndpoint(startEndpoint, FrostSigningAuthorization.NormalizeRemoteIp(remote)));
             return own ? new Source("own:" + text, Shared: false) : new Source("net:" + RemoteIp.Group(remote), Shared: true);
