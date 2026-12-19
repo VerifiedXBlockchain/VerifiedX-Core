@@ -1764,7 +1764,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 var myKeySingle = FrostShareCrypto.LocalValidatorPrivateKey();
                                 if (myIdSingle != null && myKeySingle != null
                                     && FrostShareCrypto.TryOpen(share.EncryptedShare, myKeySingle, share.SessionId, myIdSingle, out var openedSingle))
-                                    session.ReceivedSharesJson.TryAdd(share.FromValidatorAddress, openedSingle);
+                                    FrostSessionStorage.TakeDkgShare(session, share.FromValidatorAddress, openedSingle);
                                 else
                                     LogUtility.Log($"[FROST] Refused a DKG share from {share.FromValidatorAddress} that is not sealed to this validator", "FrostStartup.DKGShare");
                             }
@@ -4586,8 +4586,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                             LogUtility.Log($"[FROST] Share from {senderAddr} does not match its Round 1 commitment.", "FrostStartup.DKGSharesBatch");
                             continue;
                         }
-                        session.ReceivedSharesJson.TryAdd(senderAddr, shareForMe);
-                        sharesExtracted++;
+                        if (FrostSessionStorage.TakeDkgShare(session, senderAddr, shareForMe)) sharesExtracted++;
                     }
                     else
                     {

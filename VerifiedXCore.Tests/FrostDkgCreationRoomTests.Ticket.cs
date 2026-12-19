@@ -94,12 +94,7 @@ namespace VerifiedXCore.Tests
             Assert.Equal(FrostSessionStorage.MAX_DKG_SESSIONS, UnderWay());
         }
 
-        /// <summary>
-        /// The race itself: an eviction that has chosen a ceremony waits while a share batch holds that ceremony's step
-        /// lock and completes it; let go, it finds the ceremony has its shares and gives up the next lowest instead.
-        /// </summary>
-        [Fact]
-        public async Task AnEvictionWaitingOnAShareBatchThatCompletesTheCeremony_LeavesItsSharesAlone()
+        private DKGSession FullRoomAndItsLowest(out DKGSession kept)
         {
             FrostSessionStorage.DKGSessions.Clear();
             var now = TimeUtil.GetTime();
@@ -112,25 +107,73 @@ namespace VerifiedXCore.Tests
             var owner = NewKey();
             Holds(owner.Address, 1M);
             var chosen = FrostSessionStorage.DkgPlaceToTake(FrostSessionStorage.DKGSessions.Values, now, owner.Address)!;
-            var kept = Place(owner.Address, "10.9.0.0/24");
-            DKGSession? gaveUp = null;
-            Task<bool> settle;
+            kept = Place(owner.Address, "10.9.0.0/24");
+            return chosen;
+        }
 
-            lock (chosen.StageGate) // a share batch is moving the chosen ceremony on
-            {
-                settle = Task.Run(() => FrostSessionStorage.SettleDkgPlace(chosen, kept, now, out gaveUp));
-                System.Threading.Thread.Sleep(500);
-                Assert.False(settle.IsCompleted);   // the eviction waits on the ceremony's step lock
-                chosen.ReceivedSharesJson.TryAdd("xDealer", "share");
-                FrostSessionStorage.MarkDkgStage(chosen, FrostSessionStorage.DkgStage.SharesIn);
-            }
+        /// <summary>
+        /// Between taking a ceremony's last share and marking its step, the share handlers hold no lock: an eviction then
+        /// still finds it holding a share from every other participant, and gives up the next lowest instead.
+        /// </summary>
+        [Fact]
+        public void AnEvictionAfterTheLastShareIsTaken_ButBeforeItsStepIsMarked_LeavesItsSharesAlone()
+        {
+            var chosen = FullRoomAndItsLowest(out var kept);
+            foreach (var dealer in chosen.ParticipantAddresses.Skip(1))
+                Assert.True(FrostSessionStorage.TakeDkgShare(chosen, dealer, "share-of-" + dealer)); // as both share handlers take them
+            Assert.True(chosen.Stage < FrostSessionStorage.DkgStage.SharesIn);                       // not marked yet
 
-            Assert.True(await settle);
+            Assert.True(FrostSessionStorage.SettleDkgPlace(chosen, kept, TimeUtil.GetTime(), out var gaveUp));
             Assert.NotNull(gaveUp);
             Assert.NotSame(chosen, gaveUp);
             Assert.False(chosen.IsAborted);
-            Assert.Equal("share", chosen.ReceivedSharesJson["xDealer"]);
+            Assert.Equal(chosen.ParticipantAddresses.Count - 1, chosen.ReceivedSharesJson.Count);
             Assert.Equal(FrostSessionStorage.MAX_DKG_SESSIONS, UnderWay());
+        }
+
+        /// <summary>A ceremony given up takes no share after it: what it held was cleared, and it will not finish.</summary>
+        [Fact]
+        public void ACeremonyGivenUp_TakesNoShareAfterIt()
+        {
+            var chosen = FullRoomAndItsLowest(out _);
+            Assert.True(FrostSessionStorage.EvictDkg(chosen));
+            Assert.False(FrostSessionStorage.TakeDkgShare(chosen, chosen.ParticipantAddresses[1], "late share"));
+            Assert.Empty(chosen.ReceivedSharesJson);
+        }
+
+        /// <summary>
+        /// The race itself, through the calls production makes: the last shares taken by the share handlers while an
+        /// eviction settles the room. Either the eviction came first (the ceremony is given up and takes none of them) or the
+        /// shares did (the ceremony keeps every one, and the next lowest gives its place); never a ceremony given up after
+        /// it had its shares.
+        /// </summary>
+        [Fact]
+        public async Task SharesTakenWhileAnEvictionSettlesTheRoom_AreNeverThrownAway()
+        {
+            for (var round = 0; round < 50; round++)
+            {
+                var chosen = FullRoomAndItsLowest(out var kept);
+                var dealers = chosen.ParticipantAddresses.Skip(1).ToList();
+                foreach (var dealer in dealers.Skip(1)) FrostSessionStorage.TakeDkgShare(chosen, dealer, "share-of-" + dealer);
+                using var go = new System.Threading.ManualResetEventSlim(false);
+                var take = Task.Run(() => { go.Wait(); return FrostSessionStorage.TakeDkgShare(chosen, dealers[0], "last share"); });
+                var settle = Task.Run(() => { go.Wait(); return FrostSessionStorage.SettleDkgPlace(chosen, kept, TimeUtil.GetTime(), out _); });
+                go.Set();
+                var took = await take;
+                Assert.True(await settle);
+
+                if (chosen.IsAborted)
+                {
+                    Assert.False(took);
+                    Assert.Empty(chosen.ReceivedSharesJson);
+                }
+                else
+                {
+                    Assert.True(took);
+                    Assert.Equal(dealers.Count, chosen.ReceivedSharesJson.Count);
+                }
+                Assert.Equal(FrostSessionStorage.MAX_DKG_SESSIONS, UnderWay());
+            }
         }
 
         /// <summary>Through /frost/dkg/start: a room full of keys holding far more lets in an owner that spent a fee.</summary>

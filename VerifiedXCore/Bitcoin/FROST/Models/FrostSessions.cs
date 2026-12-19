@@ -450,12 +450,24 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         }
 
         /// <summary>
-        /// Gives up a creation for a newcomer's start, unless it has received its shares here (<see cref="DkgStage.SharesIn"/>):
-        /// judged and given up under the ceremony's own step lock, so a share batch that completes it meanwhile is never thrown away.
+        /// Gives up a creation for a newcomer's start, unless it has received its shares here: marked so
+        /// (<see cref="DkgStage.SharesIn"/>), or holding a share from every other participant though not yet marked. Judged
+        /// and given up under the ceremony's own step lock, the lock every share is taken under (<see cref="TakeDkgShare"/>),
+        /// so a share that completes it meanwhile is never thrown away.
         /// </summary>
         public static bool EvictDkg(DKGSession s)
         {
-            lock (s.StageGate) return s.Stage < DkgStage.SharesIn && AbortDkg(s);
+            lock (s.StageGate)
+                return s.Stage < DkgStage.SharesIn && s.ReceivedSharesJson.Count < s.ParticipantAddresses.Count - 1 && AbortDkg(s);
+        }
+
+        /// <summary>
+        /// Takes a dealer's share for this validator into a ceremony, under the ceremony's step lock: a ceremony already given
+        /// up takes none (what it held was cleared, and it will not finish), and an eviction judging it waits for the share.
+        /// </summary>
+        public static bool TakeDkgShare(DKGSession s, string dealer, string share)
+        {
+            lock (s.StageGate) return !s.IsAborted && s.ReceivedSharesJson.TryAdd(dealer, share);
         }
 
         /// <summary>
