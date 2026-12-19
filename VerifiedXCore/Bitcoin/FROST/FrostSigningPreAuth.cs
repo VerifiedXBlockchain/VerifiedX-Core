@@ -130,7 +130,7 @@ namespace VerifiedXCore.Bitcoin.FROST
 
             // A signature found signed before (the leader's retry, a copy) is not checked again, and takes no place.
             var message = $"{sessionId}.{leader}.{timestamp}";
-            var known = FrostReadAuth.WasVerified(message, signature, now, FrostSessionStorage.SIGNING_START_MAX_AGE_SECONDS);
+            var known = FrostReadAuth.WasVerified(leader, message, signature, now, FrostSessionStorage.SIGNING_START_MAX_AGE_SECONDS);
             FrostSignatureChecks.Reservation? reserved = null;
             if (!known && (reserved = FrostSignatureChecks.TryReserve(source)) == null) return Unverified;
             var mayLead = MayLead(leader, vault);
@@ -144,7 +144,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             if (!known && !VerifiedXCore.Services.SignatureService.VerifySignature(leader, message, signature))
                 return new Outcome(StatusCodes.Status403Forbidden, LeaderSignatureRefusal, null);
             if (reserved is { } place) FrostSignatureChecks.Release(place);
-            if (!known) FrostReadAuth.RememberVerified(message, signature, timestamp, now);
+            if (!known) FrostReadAuth.RememberVerified(leader, message, signature, timestamp, now);
 
             var reading = $"leader {leader}|start|{sessionId}|{network}";
             if (!TryRead(reading)) return Unverified;
