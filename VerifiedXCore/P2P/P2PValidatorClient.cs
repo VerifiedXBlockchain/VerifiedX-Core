@@ -377,8 +377,7 @@ namespace VerifiedXCore.P2P
                         options.Headers.Add("consver", Globals.ConsensusVersion.ToString());
                         options.Headers.Add("publicKey", account.PublicKey);
                         options.Headers.Add("nonce", nonce);
-                        // Try both WebSockets and LongPolling
-                        options.Transports = HttpTransportType.WebSockets | HttpTransportType.LongPolling;
+                        options.Transports = HubTransports.Allowed;
                         options.SkipNegotiation = false;
                         // Increase timeouts
                         options.CloseTimeout = TimeSpan.FromSeconds(15);
@@ -728,7 +727,7 @@ namespace VerifiedXCore.P2P
                         options.Headers.Add("consver", Globals.ConsensusVersion.ToString());
                         options.Headers.Add("publicKey", account.PublicKey);
                         options.Headers.Add("nonce", nonce);
-                        options.Transports = HttpTransportType.WebSockets | HttpTransportType.LongPolling;
+                        options.Transports = HubTransports.Allowed;
                         options.SkipNegotiation = false;
                         options.StayAtItsHost();
                     })

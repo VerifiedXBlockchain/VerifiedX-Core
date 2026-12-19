@@ -41,6 +41,26 @@ namespace VerifiedXCore.P2P
         /// <summary>The limits the running P2P port enforces.</summary>
         public static readonly P2PConnectionLimits Server = new(PerSource, PerIPv6Site, Total, KnownTotal, IsKnownValidatorOrCaster);
 
+        /// <summary>
+        /// Connections every source that is not a known validator or caster may hold together on the validator port.
+        /// That port held 100 connections in all before it had a guard, and each may hold a message of up to 8 MiB
+        /// (<see cref="StartupP2PValidator.HubReceiveBufferBytes"/>), so the 512 of the P2P port does not fit: outsiders
+        /// share what one IPv6 /48 may hold (<see cref="PerIPv6Site"/>).
+        /// </summary>
+        public const int ValidatorPortTotal = PerIPv6Site;
+        /// <summary>
+        /// Connections known validators and casters may hold together on the validator port, apart from
+        /// <see cref="ValidatorPortTotal"/>: the 100 the whole port held before.
+        /// </summary>
+        public const int ValidatorPortKnownTotal = 100;
+
+        /// <summary>
+        /// The limits the running validator port enforces. A banned address gets no connection there, whoever it is, as
+        /// the port's request pipeline already refused it (UseQuietCutOffBodies).
+        /// </summary>
+        public static readonly P2PConnectionLimits ValidatorPort = new(PerSource, PerIPv6Site, ValidatorPortTotal, ValidatorPortKnownTotal,
+            IsKnownValidatorOrCaster);
+
         private readonly int _perSource;
         private readonly int _perIPv6Site;
         private readonly Budget _others;
@@ -95,6 +115,22 @@ namespace VerifiedXCore.P2P
         }
 
         /// <summary>
+        /// The validator port's listener and limits (ValidatorService): HTTP/1.1 and HTTP/2 on <paramref name="port"/> on
+        /// every interface, where a connection is admitted by <paramref name="limits"/> before anything is read from it.
+        /// Kestrel's own ceilings sit above the budgets as on the P2P port.
+        /// </summary>
+        public static void ConfigureValidatorKestrel(KestrelServerOptions options, int port, P2PConnectionLimits limits)
+        {
+            options.Limits.MaxConcurrentConnections = ValidatorPortTotal + ValidatorPortKnownTotal + 64;
+            options.Limits.MaxConcurrentUpgradedConnections = ValidatorPortTotal + ValidatorPortKnownTotal;
+            options.ListenAnyIP(port, listen =>
+            {
+                listen.Protocols = HttpProtocols.Http1AndHttp2;
+                listen.Use(limits.Guard);
+            });
+        }
+
+        /// <summary>
         /// Kestrel connection middleware: a connection its source or the port has no room for, or one from a banned
         /// address, ends here before a byte of it is read; any other holds its place until it closes.
         /// </summary>
@@ -104,6 +140,8 @@ namespace VerifiedXCore.P2P
             {
                 var place = TryAdmit((connection.RemoteEndPoint as IPEndPoint)?.Address, connection);
                 if (place == null) return;
+                // A hub connection negotiated over this connection holds a place of these limits until its socket opens.
+                connection.Items[typeof(P2PConnectionLimits)] = this;
                 try { await next(connection); }
                 finally { Release(place); }
             };
