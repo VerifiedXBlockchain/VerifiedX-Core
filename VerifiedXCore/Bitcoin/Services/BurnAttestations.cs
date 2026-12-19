@@ -26,6 +26,8 @@ namespace VerifiedXCore.Bitcoin.Services
         public string TransactionHash { get; set; } = "";
         public long RecordedAtHeight { get; set; }
         public long LastModifiedHeight { get; set; }
+        /// <summary>From Globals.BaseBurnFloorHeight: the Base block of the burn, as the seats attested it. Null before it.</summary>
+        public long? BaseBlockNumber { get; set; }
     }
 
     /// <summary>
@@ -61,6 +63,11 @@ namespace VerifiedXCore.Bitcoin.Services
             /// <summary>The Base address that burned; empty when the exit does not name it.</summary>
             public string Burner { get; set; } = "";
             public long MinPayoutSats { get; set; }
+            /// <summary>
+            /// From Globals.BaseBurnFloorHeight: the Base block the burn is in, which each seat checks on its own read and the
+            /// chain holds to the floor (Globals.BaseBurnFloorBlock). Null before the height, and the message is V1's then.
+            /// </summary>
+            public long? BaseBlockNumber { get; set; }
         }
 
         public sealed class SeatSignature
@@ -77,8 +84,9 @@ namespace VerifiedXCore.Bitcoin.Services
         private static string Hash(string? h) => ConsensusMessageFormatter.NormalizeHash((h ?? "").Trim());
 
         /// <summary>The text a seat signs for <paramref name="c"/> as P at change point <paramref name="epoch"/>.</summary>
-        public static string Message(Claim c, long epoch) =>
-            $"VFX_BURN_ATTEST_V1|{ConsensusMessageFormatter.ChainId}|{epoch}|{Hash(c.BurnHash)}|{c.BurnType}|{c.AmountSats}|{c.Destination}|{(c.Burner ?? "").ToLowerInvariant()}|{c.MinPayoutSats}";
+        public static string Message(Claim c, long epoch) => c.BaseBlockNumber is long block
+            ? $"VFX_BURN_ATTEST_V2|{ConsensusMessageFormatter.ChainId}|{epoch}|{Hash(c.BurnHash)}|{c.BurnType}|{c.AmountSats}|{c.Destination}|{(c.Burner ?? "").ToLowerInvariant()}|{c.MinPayoutSats}|{block}"
+            : $"VFX_BURN_ATTEST_V1|{ConsensusMessageFormatter.ChainId}|{epoch}|{Hash(c.BurnHash)}|{c.BurnType}|{c.AmountSats}|{c.Destination}|{(c.Burner ?? "").ToLowerInvariant()}|{c.MinPayoutSats}";
 
         private static LiteDatabase Db => DbContext.DB_BtcAttest;
         private static ILiteCollection<BurnAttestationRow> Rows(LiteDatabase? db) => (db ?? Db).GetCollection<BurnAttestationRow>(Collection);
@@ -111,6 +119,7 @@ namespace VerifiedXCore.Bitcoin.Services
             {
                 BurnHash = S(o, "BurnHash") ?? "", BurnType = S(o, "BurnType") ?? "", AmountSats = L(o, "AmountSats") ?? 0,
                 Destination = S(o, "Destination") ?? "", Burner = S(o, "Burner") ?? "", MinPayoutSats = L(o, "MinPayoutSats") ?? 0,
+                BaseBlockNumber = o.ContainsKey("BaseBlockNumber") ? L(o, "BaseBlockNumber") ?? -1 : null,  // present and not an integer: no block
             };
             if (!o.TryGetValue("Signatures", StringComparison.Ordinal, out var sigTok) || sigTok is not JArray sigs) return null;
             var list = new List<SeatSignature>();
@@ -124,13 +133,22 @@ namespace VerifiedXCore.Bitcoin.Services
         }
 
         /// <summary>The canonical data of an attestation: the fields in one order, the signatures by signer.</summary>
-        public static string ToData(Claim c, long epoch, IEnumerable<SeatSignature> signatures) =>
-            JsonConvert.SerializeObject(new
-            {
-                BurnHash = Hash(c.BurnHash), c.BurnType, c.AmountSats, c.Destination, Burner = (c.Burner ?? "").ToLowerInvariant(), c.MinPayoutSats,
-                Epoch = epoch,
-                Signatures = signatures.OrderBy(s => s.Signer, StringComparer.Ordinal).Select(s => new { s.Signer, s.Signature }).ToList(),
-            });
+        public static string ToData(Claim c, long epoch, IEnumerable<SeatSignature> signatures)
+        {
+            var sigs = signatures.OrderBy(s => s.Signer, StringComparer.Ordinal).Select(s => new { s.Signer, s.Signature }).ToList();
+            // The Base block only when the claim names one (from Globals.BaseBurnFloorHeight): before it the data is V1's, byte for byte.
+            return c.BaseBlockNumber is long block
+                ? JsonConvert.SerializeObject(new
+                {
+                    BurnHash = Hash(c.BurnHash), c.BurnType, c.AmountSats, c.Destination, Burner = (c.Burner ?? "").ToLowerInvariant(), c.MinPayoutSats,
+                    BaseBlockNumber = block, Epoch = epoch, Signatures = sigs,
+                })
+                : JsonConvert.SerializeObject(new
+                {
+                    BurnHash = Hash(c.BurnHash), c.BurnType, c.AmountSats, c.Destination, Burner = (c.Burner ?? "").ToLowerInvariant(), c.MinPayoutSats,
+                    Epoch = epoch, Signatures = sigs,
+                });
+        }
 
         /// <summary>
         /// Why an attestation transaction mined at <paramref name="height"/> is refused, or null: from the roles height, a burn
@@ -155,6 +173,14 @@ namespace VerifiedXCore.Bitcoin.Services
             // can record another first: the burner always, a least payout only on an exit to Bitcoin.
             if (!BridgeBurnRefundRules.IsBurnerAddress(c.Burner)) return "A burn attestation names the burner as a Base address (\"0x\" and 40 lower-case hex digits).";
             if (c.BurnType != BtcExit && c.MinPayoutSats != 0) return "Only an exit to Bitcoin names a least payout.";
+            // From BaseBurnFloorHeight the seats attest the burn's Base block, and none below the floor: a chain restarted with no
+            // record of the burns paid before it would otherwise pay each again. Before it no block is named (V1).
+            if (height >= Globals.BaseBurnFloorHeight)
+            {
+                if (c.BaseBlockNumber is not long block || block < 0) return "From the burn floor's height an attestation names the burn's Base block.";
+                if (block < Globals.BaseBurnFloorBlock) return $"The burn is in Base block {block}, below the floor {Globals.BaseBurnFloorBlock}: it is not paid.";
+            }
+            else if (c.BaseBlockNumber != null) return "An attestation names a Base block only from the burn floor's height.";
             if (Row(c.BurnHash, c.BurnType, db) != null) return "This burn is already attested.";
             var set = ValidatorSeats.SetInForceAt(height, db);
             if (set == null || set.Members.Count == 0) return "No seats are in force to attest a burn.";
@@ -191,6 +217,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 Destination = a.Claim.Destination, Burner = (a.Claim.Burner ?? "").ToLowerInvariant(), MinPayoutSats = a.Claim.MinPayoutSats,
                 Epoch = a.Epoch, Signers = a.Signatures.Select(s => s.Signer).OrderBy(s => s, StringComparer.Ordinal).ToList(),
                 TransactionHash = tx.Hash ?? "", RecordedAtHeight = height, LastModifiedHeight = StateWriteContext.StampHeight,
+                BaseBlockNumber = height >= Globals.BaseBurnFloorHeight ? a.Claim.BaseBlockNumber : null,
             });
         }
 
@@ -416,6 +443,14 @@ namespace VerifiedXCore.Bitcoin.Services
             if (c.BurnType != Refund && !string.Equals(info.Destination?.Trim(), c.Destination, StringComparison.Ordinal)) return (null, "Base shows another destination");
             if (c.BurnType == BtcExit && info.MinPayoutSats != c.MinPayoutSats) return (null, "Base shows another least payout");
             if (!string.Equals(info.Burner, c.Burner, StringComparison.OrdinalIgnoreCase)) return (null, "Base shows another burner");
+            // From the burn floor's height the claim names the burn's Base block, as this seat's own read shows it, and no block
+            // below the floor is signed for.
+            if (next >= Globals.BaseBurnFloorHeight)
+            {
+                if (c.BaseBlockNumber != info.BlockNumber) return (null, $"Base shows the burn in block {info.BlockNumber}, not {c.BaseBlockNumber?.ToString() ?? "none"}");
+                if (info.BlockNumber < Globals.BaseBurnFloorBlock) return (null, $"the burn is in Base block {info.BlockNumber}, below the floor {Globals.BaseBurnFloorBlock}: it is not paid");
+            }
+            else if (c.BaseBlockNumber != null) return (null, "a Base block is named only from the burn floor's height");
 
             var signature = VerifiedXCore.Services.SignatureService.CreateSignature(Message(c, epoch), key, account.PublicKey);
             return signature == "ERROR" ? (null, "signing failed") : (new SeatSignature { Signer = me, Signature = signature }, null);
@@ -518,6 +553,20 @@ namespace VerifiedXCore.Bitcoin.Services
             var next = (Globals.LastBlock?.Height ?? 0) + 1;
             if (!Active(next) || Row(c.BurnHash, c.BurnType) != null) return null;
             if (BtcAttestTxValidator.BurnAttestationInMempool(c.BurnHash, c.BurnType)) return "the seats' attestation of the burn waits to be mined";
+            // From the burn floor's height the claim names the burn's Base block, from this node's own read; a burn below the
+            // floor is not asked for (no seat signs it, and it is not paid).
+            if (next >= Globals.BaseBurnFloorHeight && c.BaseBlockNumber == null)
+            {
+                var read = await BaseBridgeService.ReadBurnAsync(c.BurnHash, vfxExit: c.BurnType == PoolExit);
+                if (!read.Ok || read.Info == null) return $"the burn's Base block is not read yet: {read.Reason}";
+                if (read.Info.BlockNumber < Globals.BaseBurnFloorBlock)
+                    return $"the burn is in Base block {read.Info.BlockNumber}, below the floor {Globals.BaseBurnFloorBlock}: it is not paid";
+                c = new Claim
+                {
+                    BurnHash = c.BurnHash, BurnType = c.BurnType, AmountSats = c.AmountSats, Destination = c.Destination, Burner = c.Burner,
+                    MinPayoutSats = c.MinPayoutSats, BaseBlockNumber = read.Info.BlockNumber,
+                };
+            }
             var (data, tally) = await CollectAsync(c);
             if (data == null) return $"too few seats have attested the burn yet ({tally})";
             var (ok, why) = await BtcReportService.SubmitAsync(BtcAttestTxValidator.Create(TransactionType.VBTC_V2_BURN_ATTESTATION, data));
