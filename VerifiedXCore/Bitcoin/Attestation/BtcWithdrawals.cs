@@ -382,7 +382,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         {
                             answered = true;
                             if (shown.IsRelease) CloseReleased(row, shown, report, vfxHeight, db);
-                            else Settle(row, spend.Txid, report, vfxHeight, db);
+                            else Settle(row, spend.Txid, report, vfxHeight, db, byUnfixedPayment: shown.ByUnfixedPayment == true);
                             continue;
                         }
                         // Not one of its transactions, but it pays this holder what it is owed: the transaction its signers
@@ -454,7 +454,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         // transaction too opens it again (from ShownPaymentHoldsItsCoinsHeight; before it, it stayed settled).
                         if (vfxHeight >= Globals.ShownPaymentHoldsItsCoinsHeight)
                             HoldItsPaymentsCoins(row, spend.Txid, pin.Inputs, db);
-                        Settle(row, spend.Txid, report, vfxHeight, db);
+                        Settle(row, spend.Txid, report, vfxHeight, db, byUnfixedPayment: pin.ByUnfixedPayment == true);
                         continue;
                     }
                     // Not unowed, from SharedCoinReplacementHeight: a transaction that settled another withdrawal (after a takeover
@@ -655,7 +655,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             BtcAttestStore.SaveWithdrawal(row, db);
         }
 
-        private static void Settle(VaultWithdrawalRow row, string txid, Transaction report, long vfxHeight, LiteDatabase? db)
+        private static void Settle(VaultWithdrawalRow row, string txid, Transaction report, long vfxHeight, LiteDatabase? db, bool byUnfixedPayment = false)
         {
             // Its transaction paid an address of its own vault (a re-key gave the vault that address after the row was
             // fixed): the Bitcoin is still the vault's, and nothing was paid. Closed unpaid as a release is, its requester
@@ -710,7 +710,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
             request.CompletionTimestamp = report?.Timestamp;
             VBTCWithdrawalRequest.Save(request, true);
             if (!wasCompleted) VaultFigures.AddCompleted(row.SmartContractUID, request.Amount, db);
-            VaultFigures.OnWithdrawalPaid(row, db); // from Globals.SweepRateRingHeight: its rate joins the sweep rate's samples
+            // From Globals.SweepRateRingHeight its rate joins the sweep rate's samples. From VaultAccountingV3Height not for a
+            // payment by a transaction state did not fix for it: the rate on its row is the one requested, not anything
+            // Bitcoin was paid, so anyone paying one large withdrawal could raise every re-keyed vault's sweep rate.
+            if (byUnfixedPayment && vfxHeight >= Globals.VaultAccountingV3Height) VaultFigures.OnWithdrawalUnpaid(row, db); // and any sample it left goes
+            else VaultFigures.OnWithdrawalPaid(row, db);
             VBTCWithdrawalRequest.SaveCompletionRecord(request.TransactionHash, request.SmartContractUID, report?.Hash, report?.Timestamp); // the report is its completion
             NoteOnLocalRecord(request, completed: true);
             SCLogUtility.Log($"vBTC withdrawal {row.RequestHash} on {row.SmartContractUID} completed by Bitcoin transaction {txid} (reported in {report?.Hash}).", "BtcWithdrawals.Settle()");
