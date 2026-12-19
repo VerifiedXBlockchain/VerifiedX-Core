@@ -180,6 +180,7 @@ namespace VerifiedXCore
             Globals.ContractBlockReadBudgetHeight = Globals.IsTestNet ? Globals.ContractBlockReadBudgetTestnetHeight : Globals.ContractBlockReadBudgetHeight;
             Globals.VaultAccountingV3Height = Globals.IsTestNet ? Globals.VaultAccountingV3TestnetHeight : Globals.VaultAccountingV3Height;
             Globals.BridgeBurnOutcomeHeight = Globals.IsTestNet ? Globals.BridgeBurnOutcomeTestnetHeight : Globals.BridgeBurnOutcomeHeight;
+            Globals.BridgeGiveBackMinimumHeight = Globals.IsTestNet ? Globals.BridgeGiveBackMinimumTestnetHeight : Globals.BridgeGiveBackMinimumHeight;
             Globals.SweepAndStepAgreeHeight = Globals.IsTestNet ? Globals.SweepAndStepAgreeTestnetHeight : Globals.SweepAndStepAgreeHeight;
             Globals.BtcOwnNodeRequiredHeight = Globals.IsTestNet ? Globals.BtcOwnNodeRequiredTestnetHeight : Globals.BtcOwnNodeRequiredHeight;
             Globals.SaleEntriesPaymentsOnlyHeight = Globals.IsTestNet ? Globals.SaleEntriesPaymentsOnlyTestnetHeight : Globals.SaleEntriesPaymentsOnlyHeight;
@@ -680,6 +681,7 @@ namespace VerifiedXCore
             Globals.VaultAccountingV3Height = CustomTestNetReportV3RulesHeight;
             Globals.BridgeBurnOutcomeHeight = CustomTestNetReportV3RulesHeight;
             Globals.NoPlanRefundWaitBlocks = 600;                                // a shorter wait on the custom testnet
+            Globals.BridgeGiveBackMinimumHeight = CustomTestNetReportV3RulesHeight;
             Globals.SweepAndStepAgreeHeight = CustomTestNetSecondCheckRulesHeight;
             Globals.SaleEntriesPaymentsOnlyHeight = CustomTestNetSecondCheckRulesHeight;
             Globals.RewriteRuleTypesHeight = CustomTestNetSecondCheckRulesHeight;

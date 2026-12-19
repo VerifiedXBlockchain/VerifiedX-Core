@@ -112,7 +112,11 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>The most open burns kept for a restart to read again; one past it is left to <see cref="RestartRewindBlocks"/>.</summary>
         internal const int MaxOpenBurns = 1_000;
 
-        /// <summary>An open burn older than this (one day of Base blocks at 200 ms) is no longer read again after a restart.</summary>
+        /// <summary>
+        /// One day of Base blocks at 200 ms. An open burn older than this is kept until the chain redeems or refunds it, but
+        /// a restart no longer reads Base back to it when its saved fields let it be handed back without a read
+        /// (<see cref="RetakeOpenBurns"/>); it is dropped by age only once the chain has refunded it.
+        /// </summary>
         internal const long MaxOpenBurnAgeBlocks = 432_000;
 
         /// <summary>How often the open burns are checked against the chain while polling (a restart checks them at once).</summary>
@@ -417,11 +421,17 @@ namespace VerifiedXCore.Bitcoin.Services
             _cursorWhenNotHandling = null;
             PruneOpenBurns(state, state.LastScannedBlock); // what the chain redeemed since they were saved is not read again
             // The last stretch, and back to the oldest burn this node handed on that the chain has not redeemed: its work
-            // was in memory only, and the stretch alone missed it once it was older.
-            var oldestOpen = state.OpenBurns.Count > 0 ? state.OpenBurns.Min(b => b.BaseBlock) - 1 : long.MaxValue;
+            // was in memory only, and the stretch alone missed it once it was older. A burn older than a day whose fields
+            // were saved is handed back from them (RetakeOpenBurns), so Base is not read back that far for it; one saved
+            // without them is read again however old it is.
+            var reread = state.OpenBurns.Where(b => !b.CanBeRetaken || state.LastScannedBlock - b.BaseBlock <= MaxOpenBurnAgeBlocks).ToList();
+            var oldestOpen = reread.Count > 0 ? reread.Min(b => b.BaseBlock) - 1 : long.MaxValue;
             if (state.LeftOutFromBlock is { } leftOut) oldestOpen = Math.Min(oldestOpen, leftOut - 1); // handed on while the list was full
             var back = Math.Max(0, Math.Min(Math.Min(since, state.LastScannedBlock) - RestartRewindBlocks, oldestOpen));
             if (back >= state.LastScannedBlock) return;
+            // The burns left out of a full list are all read again from here: each still open and still left out sets the
+            // range again as it is read, so the range is never held by burns since redeemed.
+            if (state.LeftOutFromBlock is { } from && from > back) state.LeftOutFromBlock = state.LeftOutToBlock = null;
             LogUtility.Log($"[BaseBridgeExit] Now handling burns: reading Base again from block {back + 1} (cursor was {state.LastScannedBlock}).",
                 "BaseBridgeExitWatchService.PollOnceInternal");
             state.MoveTo(back);
@@ -453,6 +463,8 @@ namespace VerifiedXCore.Bitcoin.Services
             if (state.OpenBurns.Count >= MaxOpenBurns)
             {
                 // Not kept, but still read again after a restart: the burns that fill the list do not push it out of reach.
+                // One the chain has refunded is not.
+                if (Refunded(burnId)) return;
                 state.LeftOutFromBlock = Math.Min(state.LeftOutFromBlock ?? baseBlock, baseBlock);
                 state.LeftOutToBlock = Math.Max(state.LeftOutToBlock ?? baseBlock, baseBlock);
                 return;
@@ -466,28 +478,41 @@ namespace VerifiedXCore.Bitcoin.Services
 
         /// <summary>
         /// Drops the open burns the chain has redeemed (a pool unlock, or an exit that has not failed: a failed one may be
-        /// exited again), those older than <see cref="MaxOpenBurnAgeBlocks"/> behind Base block <paramref name="latest"/>,
-        /// and any kept with a field longer than a burn alert carries. The burns left out of a full list are read again
-        /// after a restart for as long as an open burn would be: from no further back than that age, and not at all once
-        /// the newest of them is older.
+        /// exited again), those older than <see cref="MaxOpenBurnAgeBlocks"/> behind Base block <paramref name="latest"/>
+        /// that the chain has refunded, and any kept with a field longer than a burn alert carries. No burn is dropped for
+        /// its age alone: one still unpaid stays until the chain pays or refunds it. The burns left out of a full list are
+        /// read again after a restart however old they are (<see cref="ConsumeRewind"/>).
         /// </summary>
         internal static void PruneOpenBurns(BridgeExitSyncState state, long latest)
         {
-            // From Globals.BridgeBurnOutcomeHeight a burn the seats attested an exit for is kept past its age until it is redeemed:
-            // one no plan can pay is refunded only once that attestation is NoPlanRefundWaitBlocks old, and dropped sooner it was
-            // never handed back to reach it. The list stays bounded by MaxOpenBurns.
-            var keepAttested = (Globals.LastBlock?.Height ?? 0) + 1 >= Globals.BridgeBurnOutcomeHeight;
-            state.OpenBurns.RemoveAll(b => (latest - b.BaseBlock > MaxOpenBurnAgeBlocks && !(keepAttested && ExitAttested(b.BurnId)))
-                || !FitsAnAlert(b.BurnId, b.Burner, b.Destination) || Redeemed(b.BurnId));
-            if (state.LeftOutToBlock is { } newest && latest - newest > MaxOpenBurnAgeBlocks)
-                state.LeftOutFromBlock = state.LeftOutToBlock = null;
-            else if (state.LeftOutFromBlock is { } oldest && latest - oldest > MaxOpenBurnAgeBlocks)
-                state.LeftOutFromBlock = latest - MaxOpenBurnAgeBlocks;
+            state.OpenBurns.RemoveAll(b => !FitsAnAlert(b.BurnId, b.Burner, b.Destination) || Redeemed(b.BurnId));
+            var old = state.OpenBurns.Where(b => latest - b.BaseBlock > MaxOpenBurnAgeBlocks).Select(b => b.BurnId).ToList();
+            if (old.Count == 0) return;
+            var refunded = RefundedAmong(old);
+            state.OpenBurns.RemoveAll(b => refunded.Contains(b.BurnId));
         }
 
-        /// <summary>Whether the seats attested an exit (to Bitcoin or to VFX) for the burn.</summary>
-        private static bool ExitAttested(string burnId) =>
-            BurnAttestations.Row(burnId, BurnAttestations.BtcExit) != null || BurnAttestations.Row(burnId, BurnAttestations.PoolExit) != null;
+        /// <summary>Which of <paramref name="burnIds"/> the chain has refunded, as VBTCBridgeRefundState.IsBurnRefunded judges each, with the refunds read once.</summary>
+        private static HashSet<string> RefundedAmong(IReadOnlyCollection<string> burnIds)
+        {
+            var refunded = new HashSet<string>(StringComparer.Ordinal);
+            try
+            {
+                var refunds = VBTCBridgeRefundState.GetCollection().FindAll()
+                    .Where(r => r.RefundId == r.BaseBurnTxHash).Select(r => VBTCBridgeConsumedBurn.Normalize(r.BaseBurnTxHash)).ToList();
+                foreach (var id in burnIds)
+                {
+                    var n = VBTCBridgeConsumedBurn.Normalize(id);
+                    if (n.Length > 0 && refunds.Any(r => VBTCBridgeConsumedBurn.Overlaps(r, n))) refunded.Add(id);
+                }
+            }
+            catch (Exception ex)
+            {
+                // Kept: read again rather than lost.
+                ErrorLogUtility.LogError($"[BaseBridgeExit] The refunds could not be read to check old open burns: {ex.Message}", "BaseBridgeExitWatchService.PruneOpenBurns");
+            }
+            return refunded;
+        }
 
         /// <summary>
         /// Whether a burn's id, burner and destination each fit in a burn alert (<see cref="BurnExitConsensusService.MaxAlertFieldLength"/>),
@@ -502,6 +527,13 @@ namespace VerifiedXCore.Bitcoin.Services
         private static bool Redeemed(string burnId)
         {
             try { return VBTCBridgeConsumedBurn.IsBurnUsedAnywhere(burnId); }
+            catch { return false; } // kept: read again rather than lost
+        }
+
+        /// <summary>Whether the chain has refunded the burn.</summary>
+        private static bool Refunded(string burnId)
+        {
+            try { return VBTCBridgeRefundState.IsBurnRefunded(burnId); }
             catch { return false; } // kept: read again rather than lost
         }
 
@@ -528,12 +560,65 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>Test seam: forget the burns handed back.</summary>
         internal static void ResetRetakesForTests() => Retakes.Clear();
 
+        /// <summary>The most transactions a block's burns are read from by their receipts: more than a Base block holds.</summary>
+        internal const int MaxReceiptsRead = 10_000;
+
+        /// <summary>How long reading a block's burns from its receipts may take in all, before the provider's read of it fails.</summary>
+        internal static TimeSpan ReceiptsReadLimit = TimeSpan.FromSeconds(60);
+
+        /// <summary>
+        /// The burns of Base block <paramref name="block"/> read from the receipts of its transactions, for a block kept to
+        /// be read again whose logs a provider will not serve in one answer: more logs than it answers at once, or an answer
+        /// longer than it sends. The receipts are read one after another, each made into logs field by field
+        /// (BaseRpc.StreamedReceiptLogsAsync), all of them together no longer than a one-block read's answer
+        /// (BaseRpc.MaxOneBlockAnswerBytes), and the block's answer and all of them within <see cref="ReceiptsReadLimit"/>;
+        /// only the bridge contract's logs are kept. Throws when the provider does not hold the block or one of its
+        /// receipts, when an answer is not whole, or when a limit is passed.
+        /// </summary>
+        internal static async Task<(List<Nethereum.Contracts.EventLog<VfxExitBurnedEventDTO>> Vfx, List<Nethereum.Contracts.EventLog<BTCExitBurnedEventDTO>> Btc)> BurnsFromReceiptsAsync(
+            string url, Web3 web3, long block, string? v3Contract, string btcExitContract)
+        {
+            // One time limit for the whole read, the block's own answer and every receipt's: each call's own limit is the
+            // part of it still left.
+            using var deadline = new CancellationTokenSource(ReceiptsReadLimit);
+            var (hashes, _) = await BaseRpc.StreamedBlockTransactionsAsync(url, block, BaseRpc.MaxAnswerBytes, deadline.Token);
+            if (hashes.Count > MaxReceiptsRead) throw new BaseProviderException($"the provider names {hashes.Count} transactions in Base block {block}");
+            var budget = BaseRpc.MaxOneBlockAnswerBytes;
+            var vfxHandler = string.IsNullOrEmpty(v3Contract) ? null : web3.Eth.GetEvent<VfxExitBurnedEventDTO>(v3Contract);
+            var btcHandler = web3.Eth.GetEvent<BTCExitBurnedEventDTO>(btcExitContract);
+            var vfx = new List<Nethereum.Contracts.EventLog<VfxExitBurnedEventDTO>>();
+            var btc = new List<Nethereum.Contracts.EventLog<BTCExitBurnedEventDTO>>();
+            foreach (var hash in hashes)
+            {
+                if (budget <= 0) throw new HttpRequestException($"the receipts of Base block {block} are longer than a one-block read takes");
+                // Both kinds may be one contract's: a log is read as whichever kind its signature names.
+                var (burns, bytes) = await BaseRpc.StreamedReceiptLogsAsync<object>(url, hash, budget, log =>
+                    (vfxHandler != null && string.Equals(log.Address, v3Contract, StringComparison.OrdinalIgnoreCase) ? BurnOf(vfxHandler, log) : null)
+                    ?? (object?)(string.Equals(log.Address, btcExitContract, StringComparison.OrdinalIgnoreCase) ? BurnOf(btcHandler, log) : null), deadline.Token);
+                budget -= bytes;
+                vfx.AddRange(burns.OfType<Nethereum.Contracts.EventLog<VfxExitBurnedEventDTO>>());
+                btc.AddRange(burns.OfType<Nethereum.Contracts.EventLog<BTCExitBurnedEventDTO>>());
+            }
+            return (vfx, btc);
+        }
+
+        /// <summary>
+        /// A log read as one burn event of <paramref name="handler"/>'s kind, or null when it is not one. The log's data is
+        /// let go once read into the event: nothing later reads it, and a block's logs are held as their events only.
+        /// </summary>
+        private static Nethereum.Contracts.EventLog<T>? BurnOf<T>(Nethereum.Contracts.Event<T> handler, FilterLog log) where T : IEventDTO, new()
+        {
+            var burn = handler.DecodeAllEventsForEvent(new[] { log }).FirstOrDefault();
+            if (burn?.Log != null) burn.Log.Data = null;
+            return burn;
+        }
+
         /// <summary>Whether this node is in a position to hand a burn to the casters' consensus, as its other bridge loops judge it.</summary>
         private static bool HandlesBurnsNow() =>
             Globals.IsBlockCaster && Globals.IsChainSynced && !Globals.IsResyncing && !Globals.StopAllTimers;
 
         /// <summary>
-        /// The periodic check of the open burns: drops those the chain has redeemed or that are too old
+        /// The periodic check of the open burns: drops those the chain has redeemed, or refunded more than a day ago
         /// (<see cref="PruneOpenBurns"/>), then hands back the rest that this node no longer holds a round for
         /// (<see cref="RetakeOpenBurns"/>). Returns the burns handed back.
         /// </summary>
@@ -561,7 +646,7 @@ namespace VerifiedXCore.Bitcoin.Services
         /// no pool liquidity or no lock its plan could draw, the exit transaction not built) is pruned about an hour later
         /// (BurnExitConsensusService.PruneExpiredRecords), and nothing took the burn up again until the node restarted
         /// and read Base back to it (<see cref="ConsumeRewind"/>). Called right after <see cref="PruneOpenBurns"/>, so
-        /// every burn left is one the chain has not redeemed and that is not too old; a burn the chain has refunded, or
+        /// every burn left is one the chain has not redeemed, however old; a burn the chain has refunded, or
         /// one this node still holds a record of (a round under way, an exit sent, a failure not yet pruned), is left
         /// alone. Each burn is handed back at most once a pass and waits <see cref="RetakeWaitSeconds"/> before the next,
         /// so one that keeps failing for a lasting reason does not loop. Only this node's caster is affected.
@@ -766,20 +851,31 @@ namespace VerifiedXCore.Bitcoin.Services
             var v2Contract = BaseBridgeService.ContractAddress; // also scan the V2 contract if configured
             var btcExitContract = !string.IsNullOrEmpty(v2Contract) ? v2Contract : contract;
             bool InRange(FilterLog? log) => log == null || (log.BlockNumber?.Value is { } n && n >= from && n <= to);
-            var reads = await BaseRpc.AuthorizingEachAsync(asked, async web3 =>
+            // One block's events are read whatever they come to (BaseRpc.MaxOneBlockAnswerBytes), made into logs field by
+            // field (BaseRpc.StreamedLogsAsync): every provider asked may answer that much, a dishonest one too, and an
+            // answer parsed into a tree of tokens took about twenty times its length. Wider ranges are held to the usual answer.
+            async Task<List<Nethereum.Contracts.EventLog<T>>> BurnsOf<T>(string url, Web3 web3, string address) where T : IEventDTO, new()
             {
-                var vfx = new List<Nethereum.Contracts.EventLog<VfxExitBurnedEventDTO>>();
-                if (!string.IsNullOrEmpty(v3Contract))
+                var handler = web3.Eth.GetEvent<T>(address);
+                var filter = handler.CreateFilterInput(new BlockParameter(new HexBigInteger(from)), new BlockParameter(new HexBigInteger(to)));
+                if (span != 1) return await handler.GetAllChangesAsync(filter);
+                return await BaseRpc.StreamedLogsAsync(url, filter, BaseRpc.MaxOneBlockAnswerBytes, log => BurnOf(handler, log));
+            }
+            var reads = await BaseRpc.AuthorizingEachAsync(asked, async (url, web3) =>
+            {
+                List<Nethereum.Contracts.EventLog<VfxExitBurnedEventDTO>> vfx;
+                List<Nethereum.Contracts.EventLog<BTCExitBurnedEventDTO>> btc;
+                try
                 {
-                    var vfxExitHandler = web3.Eth.GetEvent<VfxExitBurnedEventDTO>(v3Contract);
-                    vfx = await vfxExitHandler.GetAllChangesAsync(vfxExitHandler.CreateFilterInput(
-                        new BlockParameter(new HexBigInteger(from)),
-                        new BlockParameter(new HexBigInteger(to))));
+                    vfx = string.IsNullOrEmpty(v3Contract) ? new() : await BurnsOf<VfxExitBurnedEventDTO>(url, web3, v3Contract);
+                    btc = await BurnsOf<BTCExitBurnedEventDTO>(url, web3, btcExitContract);
                 }
-                var btcEventHandler = web3.Eth.GetEvent<BTCExitBurnedEventDTO>(btcExitContract);
-                var btc = await btcEventHandler.GetAllChangesAsync(btcEventHandler.CreateFilterInput(
-                    new BlockParameter(new HexBigInteger(from)),
-                    new BlockParameter(new HexBigInteger(to))));
+                catch (Exception ex) when (retrying && ex is not BaseProviderException)
+                {
+                    // A block read past unread, whose logs this provider will not serve (more logs than it answers at once,
+                    // or an answer longer than it sends): read from the receipts of its transactions instead.
+                    (vfx, btc) = await BurnsFromReceiptsAsync(url, web3, from, v3Contract, btcExitContract);
+                }
                 // The contract writes its own chain's id into every burn: a log that names another chain is not Base's,
                 // and this provider has not read the range.
                 if (vfx.Any(e => e.Event != null && !BaseRpc.IsExpectedChain(e.Event.ChainId))
@@ -797,7 +893,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (last == null || string.IsNullOrEmpty(last.BlockHash))
                     throw new BaseProviderException($"the provider does not hold Base block {to}");
                 return (Vfx: vfx, Btc: btc, Hash: last.BlockHash.ToLowerInvariant());
-            }, span == 1 ? BaseRpc.MaxOneBlockAnswerBytes : null); // one block's events are read whatever they come to
+            });
             // The block the range ended at, as BaseRpc.RequiredAgreement providers name it alike: only their reads count
             // toward passing the range.
             var endHash = reads.Where(r => r.Read).GroupBy(r => r.Value.Hash, StringComparer.Ordinal)

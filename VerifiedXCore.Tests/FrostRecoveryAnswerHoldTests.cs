@@ -406,6 +406,41 @@ namespace VerifiedXCore.Tests
             finally { await host.StopAsync(TimeSpan.FromSeconds(2)); }
         }
 
+        /// <summary>
+        /// Other validators holding every place of the node's room, as many as could fill it, each with its first and
+        /// second answer: a validator holding none is still answered, and each of the others gets no third.
+        /// </summary>
+        [Fact]
+        public async Task Validators_that_fill_the_nodes_room_do_not_keep_another_validators_recovery_out()
+        {
+            KeepBackups(1);
+            var answers = FrostPeerKeyBackup.AnswersInProgress;
+            using var server = new Microsoft.AspNetCore.TestHost.TestServer(new WebHostBuilder().UseStartup<FrostStartup>());
+            var client = server.CreateClient();
+            var held = new List<IDisposable>();
+            try
+            {
+                // Colluders take places until the room is full: the next colluder's second place is refused.
+                for (var i = 0; ; i++)
+                {
+                    var first = answers.Hold($"xColluder{i}", FrostPeerKeyBackup.AnswerBatchBytes, null);
+                    Assert.True(first.Granted);
+                    held.Add(first);
+                    var second = answers.Hold($"xColluder{i}", FrostPeerKeyBackup.AnswerBatchBytes, null);
+                    if (!second.Granted) break;
+                    held.Add(second);
+                    Assert.True(i < 1_000, "the room never filled");
+                }
+                Assert.True(held.Count >= 128L * 1024 * 1024 / FrostPeerKeyBackup.AnswerBatchBytes);
+
+                using var answer = await client.PostAsync("/frost/backup/recover", new StringContent(SignedOnce(), Encoding.UTF8, "application/json"));
+                var text = await answer.Content.ReadAsStringAsync();
+                Assert.True(answer.StatusCode == HttpStatusCode.OK, text);
+                Assert.Contains("vault-held:0", text);
+            }
+            finally { held.ForEach(place => place.Dispose()); }
+        }
+
         [Fact]
         public async Task A_requester_starts_a_bounded_number_of_answers_in_a_window_and_is_answered_again_in_the_next()
         {

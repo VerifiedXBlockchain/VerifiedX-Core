@@ -92,5 +92,151 @@ namespace VerifiedXCore.Tests
             }
             finally { BaseRpc.MaxAnswerBytes = prior; }
         }
+
+        /// <summary>A provider that answers every request with the same bytes, made before it is asked: what a read allocates is the reader's own.</summary>
+        private sealed class FixedAnswer : IDisposable
+        {
+            private readonly System.Net.Sockets.TcpListener _listener = new(System.Net.IPAddress.Loopback, 0);
+            private readonly byte[] _reply;
+            public string Url { get; }
+            public FixedAnswer(string body)
+            {
+                var bytes = System.Text.Encoding.UTF8.GetBytes(body);
+                var head = System.Text.Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {bytes.Length}\r\nConnection: close\r\n\r\n");
+                _reply = head.Concat(bytes).ToArray();
+                _listener.Start();
+                Url = $"http://127.0.0.1:{((System.Net.IPEndPoint)_listener.LocalEndpoint).Port}/";
+                _ = Task.Run(async () =>
+                {
+                    while (true)
+                    {
+                        System.Net.Sockets.TcpClient client;
+                        try { client = await _listener.AcceptTcpClientAsync(); } catch { return; }
+                        _ = Task.Run(async () =>
+                        {
+                            using (client)
+                            {
+                                try
+                                {
+                                    var stream = client.GetStream();
+                                    var buffer = new byte[64 * 1024];
+                                    await stream.ReadAsync(buffer); // the request is small and not looked at
+                                    await stream.WriteAsync(_reply);
+                                }
+                                catch { }
+                            }
+                        });
+                    }
+                });
+            }
+            public void Dispose() { try { _listener.Stop(); } catch { } }
+        }
+
+        private static string Answer(JToken result) => new JObject { ["jsonrpc"] = "2.0", ["id"] = 1, ["result"] = result }.ToString(Newtonsoft.Json.Formatting.None);
+
+        private static NewFilterInput OneBlock() => new()
+        {
+            FromBlock = new BlockParameter(new HexBigInteger(900)), ToBlock = new BlockParameter(new HexBigInteger(900)), Address = new[] { Contract },
+        };
+
+        /// <summary>
+        /// A one-block read's logs are read as they arrive and each is read into its burn at once, as the burn watch reads
+        /// them, its text let go: an answer of many long, well-formed burns costs a few times its length while it is read
+        /// and holds about its length after, where the RPC library held the whole answer, its tree of tokens and every
+        /// log's text at once.
+        /// </summary>
+        [Fact]
+        public async Task ALongOneBlockAnswer_IsReadAsItArrives_AndHoldsAboutItsLength()
+        {
+            var destination = "tb1q" + new string('q', 16 * 1024);
+            var body = Answer(new JArray(Enumerable.Range(0, 400).Select(i =>
+                FakeBaseRpc.BurnLog("0x" + i.ToString("x").PadLeft(64, '0'), Contract, vfxExit: false, 30_000, destination, VerifiedXCore.Globals.BaseEvmChainId))));
+            using var provider = new FixedAnswer(body);
+            var limit = 4L * body.Length;
+            var burns = new Nethereum.Web3.Web3(provider.Url).Eth.GetEvent<BaseBridgeExitWatchService.BTCExitBurnedEventDTO>(Contract);
+            Task<List<Nethereum.Contracts.EventLog<BaseBridgeExitWatchService.BTCExitBurnedEventDTO>>> Read() =>
+                BaseRpc.StreamedLogsAsync(provider.Url, OneBlock(), limit, log =>
+                {
+                    var burn = burns.DecodeAllEventsForEvent(new[] { log }).FirstOrDefault();
+                    if (burn?.Log != null) burn.Log.Data = null;
+                    return burn;
+                });
+
+            await Read(); // what a first call sets up once is not counted
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            var heldBefore = GC.GetTotalMemory(forceFullCollection: true);
+            var allocatedBefore = GC.GetTotalAllocatedBytes(precise: true);
+            var read = await Read();
+            var allocated = GC.GetTotalAllocatedBytes(precise: true) - allocatedBefore;
+            var held = GC.GetTotalMemory(forceFullCollection: true) - heldBefore;
+
+            Assert.Equal(400, read.Count);
+            Assert.Equal(destination, read[0].Event.BtcDestination);
+            Assert.True(allocated < 8L * body.Length, $"reading allocated {allocated:N0} bytes for an answer of {body.Length:N0}");
+            Assert.True(held < 3L * body.Length / 2, $"the burns read hold {held:N0} bytes for an answer of {body.Length:N0}");
+            GC.KeepAlive(read);
+        }
+
+        /// <summary>
+        /// A streamed read keeps the limits a read has: an answer longer than the limit fails, and so does a log with a
+        /// field that is not a text (a list or an object), which is refused rather than read into a tree.
+        /// </summary>
+        [Fact]
+        public async Task AStreamedRead_RefusesAnAnswerOverItsLimit_AndALogWithAFieldThatIsNoText()
+        {
+            var body = Answer(new JArray(Enumerable.Range(0, 8).Select(i => Log(16 * 1024))));
+            using (var provider = new FixedAnswer(body))
+            {
+                await Assert.ThrowsAnyAsync<Exception>(() => BaseRpc.StreamedLogsAsync(provider.Url, OneBlock(), body.Length / 2));
+                Assert.Equal(8, (await BaseRpc.StreamedLogsAsync(provider.Url, OneBlock(), body.Length)).Length);
+            }
+
+            var nested = Log(64);
+            nested["data"] = new JArray(Enumerable.Range(0, 1_000).Select(_ => new JArray(new JArray(), new JArray())));
+            using (var provider = new FixedAnswer(Answer(new JArray(nested))))
+                await Assert.ThrowsAsync<FormatException>(() => BaseRpc.StreamedLogsAsync(provider.Url, OneBlock(), 1024 * 1024));
+
+            var listedTopic = Log(64);
+            listedTopic["topics"] = new JArray { new JArray("0x" + new string('d', 64)) };
+            using (var provider = new FixedAnswer(Answer(new JArray(listedTopic))))
+                await Assert.ThrowsAsync<FormatException>(() => BaseRpc.StreamedLogsAsync(provider.Url, OneBlock(), 1024 * 1024));
+
+            using (var provider = new FixedAnswer(new JObject { ["jsonrpc"] = "2.0", ["id"] = 1, ["error"] = new JObject { ["code"] = -32005, ["message"] = "query returned more than 10000 results" } }.ToString()))
+                await Assert.ThrowsAsync<Nethereum.JsonRpc.Client.RpcResponseException>(() => BaseRpc.StreamedLogsAsync(provider.Url, OneBlock(), 1024 * 1024));
+        }
+
+        /// <summary>
+        /// A receipt read for its logs is a whole answer with its list of logs: an empty object, a receipt without the list,
+        /// an answer cut off in its logs or after them, or one that goes on past its end, are refused, not read as a receipt
+        /// with no logs. A whole receipt with no logs is read as one.
+        /// </summary>
+        [Fact]
+        public async Task AReceiptWithoutItsLogs_OrAnAnswerNotWhole_IsRefused_NotReadAsEmpty()
+        {
+            var receipt = FakeBaseRpc.Receipt("0x" + new string('c', 64), true, FakeBaseRpc.BurnLog("0x" + new string('c', 64), Contract, vfxExit: false, 30_000, "bc1qdest", VerifiedXCore.Globals.BaseEvmChainId));
+            var whole = Answer(receipt);
+            async Task<int> Read(string body)
+            {
+                using var provider = new FixedAnswer(body);
+                return (await BaseRpc.StreamedReceiptLogsAsync<FilterLog>(provider.Url, "0x" + new string('c', 64), 1024 * 1024, log => log)).Logs.Count;
+            }
+
+            Assert.Equal(1, await Read(whole));
+            var noLogs = (JObject)receipt.DeepClone();
+            noLogs["logs"] = new JArray();
+            Assert.Equal(0, await Read(Answer(noLogs)));
+
+            await Assert.ThrowsAsync<FormatException>(() => Read(Answer(new JObject())));
+            var withoutList = (JObject)receipt.DeepClone();
+            withoutList.Remove("logs");
+            await Assert.ThrowsAsync<FormatException>(() => Read(Answer(withoutList)));
+            var cutInLogs = whole[..(whole.IndexOf("\"logs\"", StringComparison.Ordinal) + 40)];
+            await Assert.ThrowsAnyAsync<Exception>(() => Read(cutInLogs));
+            var cutAfterLogs = whole[..(whole.Length - 2)];
+            await Assert.ThrowsAnyAsync<Exception>(() => Read(cutAfterLogs));
+            await Assert.ThrowsAnyAsync<Exception>(() => Read(whole + "{\"more\":1}"));
+            await Assert.ThrowsAsync<BaseProviderException>(() => Read(Answer(JValue.CreateNull())));
+        }
     }
 }

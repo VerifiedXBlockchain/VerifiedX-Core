@@ -196,7 +196,7 @@ namespace VerifiedXCore.Tests
                     return Result(id, new JObject
                     {
                         ["number"] = Hex(number), ["hash"] = HashAt(number), ["parentHash"] = number > 0 ? HashAt(number - 1) : "0x" + new string('0', 64),
-                        ["timestamp"] = Hex(1_700_000_000 + number * 2), ["transactions"] = new JArray(),
+                        ["timestamp"] = Hex(1_700_000_000 + number * 2), ["transactions"] = TransactionsOf(number),
                     });
                 case "eth_getTransactionReceipt":
                     return Result(id, Receipts.TryGetValue(args[0]!.ToString(), out var receipt) ? receipt : JValue.CreateNull());
@@ -226,6 +226,14 @@ namespace VerifiedXCore.Tests
                 default:
                     return Error(id, -32601, "method not found");
             }
+        }
+
+        /// <summary>The hashes of the transactions in block <paramref name="number"/>: those of the logs this provider serves in it.</summary>
+        private JArray TransactionsOf(long number)
+        {
+            lock (Logs)
+                return new JArray(Logs.Where(l => Convert.ToInt64(l["blockNumber"]!.ToString(), 16) == number)
+                    .Select(l => l["transactionHash"]!.ToString()).Distinct(StringComparer.OrdinalIgnoreCase).Cast<object>().ToArray());
         }
 
         public void Dispose()
