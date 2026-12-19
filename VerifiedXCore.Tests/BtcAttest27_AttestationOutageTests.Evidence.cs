@@ -297,5 +297,32 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(later.Hash, Assert.Single(BlockLane(backdated, later)).Hash);
                 Assert.Equal(backdated.Hash, Assert.Single(BlockLane(backdated)).Hash);
             });
+
+        /// <summary>
+        /// A seat suspended after a record was made adds its signature to that record: the signature is on chain since the
+        /// suspension, so the seat is no longer held back, though the record itself is older than the suspension.
+        /// </summary>
+        [Fact]
+        public async Task ASignatureAddedToAnOlderRecordAfterTheSuspension_EarnsTheSeatsReturn() =>
+            await WithEvidenceRule(H1, async () =>
+            {
+                await Start();
+                var vault = await CreateVault(H1 + 1);
+                var at = Deposited(vault.Script);
+                var report = ReportOf(at);
+                await Mine(Stalled(report, Honest));
+                await AdvanceTo(First);
+                var back = Withholders.First();
+                Assert.Equal(SeatState.Suspended, StateOf(back));
+                Assert.True(Epoch - report.SignerEpoch <= 1);                       // the report can still take signatures
+                Assert.True(BtcReportOutage.HeldBack(back.Address, First, Tip));
+
+                var again = ReportOf(at);
+                again.SignerEpoch = report.SignerEpoch;
+                Assert.Equal(report.Hash(), again.Hash());
+                await Mine(Stalled(again, new[] { back }));                          // the same report, its signature added
+                Assert.Contains(back.Address, Record(report.Hash())!.Signers);
+                Assert.False(BtcReportOutage.HeldBack(back.Address, First, Tip));
+            });
     }
 }

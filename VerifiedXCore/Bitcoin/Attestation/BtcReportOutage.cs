@@ -89,6 +89,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             /// the event touched a vault (its vaults' and keys' registration; 0 for a coin recorded before this state).
             /// </summary>
             public List<ProvenEvent> Proven { get; set; } = new();
+            /// <summary>The block each signer added to the record after it was made joined it (a later copy of the same report).</summary>
+            public Dictionary<string, long>? AddedAt { get; set; }
         }
 
         /// <summary>An event of a record carried as a whole transaction (<see cref="StalledReportRow.Proven"/>).</summary>
@@ -321,6 +323,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 var added = Fresh(report, meta, existing, vfxHeight, db);
                 existing.Signers = existing.Signers.Concat(added).Distinct(StringComparer.Ordinal).OrderBy(a => a, StringComparer.Ordinal).ToList();
+                // When each joined: a seat suspended after the record was made earns its return by a signature added since.
+                existing.AddedAt ??= new Dictionary<string, long>(StringComparer.Ordinal);
+                foreach (var a in added) existing.AddedAt[a] = vfxHeight;
                 existing.LastModifiedHeight = StateWriteContext.StampHeight;
                 col.Update(existing);
                 LogUtility.Log($"Stalled Bitcoin report {existing.Id}: {added.Count} more signature(s) at block {vfxHeight}.", "BtcReportOutage.Apply()");
@@ -511,6 +516,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var row = SuspendedRows(db).FindById(address);
             if (row == null || row.SuspendedAtHeight != suspendedAt || row.Earned) return false;
             if (Rows(db).Find(r => r.AtVfxHeight >= suspendedAt && !r.Incomplete).Any(r => r.Signers.Contains(address, StringComparer.Ordinal))) return false;
+            // A signature added to a record made before the suspension, at or after it.
+            if (Rows(db).Find(r => !r.Incomplete && r.AddedAt != null).ToList().Any(r => r.AddedAt!.TryGetValue(address, out var at) && at >= suspendedAt)) return false;
             if (EvidenceRule(height))
             {
                 // An endorsement under the report's own epoch: a complete recorded one's, or the epoch whose set records it mined.
