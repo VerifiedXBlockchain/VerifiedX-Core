@@ -1501,9 +1501,12 @@ namespace VerifiedXCore.P2P
                 Reference = beaconRef
             };
 
+            // Every name is checked before the beacon is asked; the contract's folder is made by the download that saves
+            // an asset in it, once the node's asset storage has room for it (BeaconClient.Receive_New).
             foreach (var asset in bdd.Assets)
             {
-                var path = NFTAssetFileUtility.CreateNFTAssetPath(asset, bdd.SmartContractUID);
+                if (!NFTAssetFileUtility.TryResolveAssetPath(asset, bdd.SmartContractUID, false, out _))
+                    throw new ArgumentException($"Unsafe NFT asset path refused. File: '{asset}', Contract: '{bdd.SmartContractUID}'");
             }
 
             foreach (var locator in locators)
