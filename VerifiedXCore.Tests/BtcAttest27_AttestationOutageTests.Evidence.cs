@@ -200,5 +200,29 @@ namespace VerifiedXCore.Tests
                 Assert.False(Record(honest.Hash())!.Incomplete);
                 Assert.Contains(Honest.First().Address, BtcReportOutage.At(Tip + Globals.AttestationOutageBlocks)!.TookPart);
             });
+
+        /// <summary>
+        /// An endorsement counts only under the record's own epoch, where it is a signature the report could carry: one filed
+        /// under a later epoch's set earns its seat nothing, though the old rule credited it.
+        /// </summary>
+        [Fact]
+        public async Task AnEndorsementUnderAnotherEpoch_EarnsNoCredit() =>
+            await WithEvidenceRule(H1, async () =>
+            {
+                await Start();
+                var vault = await CreateVault(H1 + 1);
+                var report = ReportOf(Deposited(vault.Script));
+                var epoch = report.SignerEpoch;
+                await Mine(Stalled(report, _seats.Take(3)));
+                await Apply(Tip + 1, Heartbeat(_seats[3], epoch, report.Hash()));          // under the report's epoch
+                await AdvanceTo(H1 + BtcAttestRules.EpochBlocks);
+                Assert.True(Epoch > epoch);
+                await Apply(Tip + 1, Heartbeat(_seats[4], Epoch, report.Hash()));          // under the next epoch's set
+                Assert.Contains(_seats[4].Address, BtcAttestStore.SignerSet(Epoch)!.Endorsements!.Keys);
+
+                var tookPart = BtcReportOutage.At(Tip + Globals.AttestationOutageBlocks)!.TookPart;
+                Assert.Contains(_seats[3].Address, tookPart);
+                Assert.DoesNotContain(_seats[4].Address, tookPart);
+            });
     }
 }

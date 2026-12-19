@@ -450,9 +450,24 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var complete = all.Where(r => !r.Incomplete).ToList();
             var hashes = complete.Select(r => r.Id).ToHashSet(StringComparer.Ordinal);
             foreach (var r in complete) tookPart.UnionWith(r.Signers);
+            if (EvidenceRule(height))
+            {
+                // An endorsement counts under the record's own epoch only: there it is a signature the report could carry.
+                foreach (var r in complete) tookPart.UnionWith(EndorsersUnder(r.Epoch, r.Id, since, db));
+                return new Outage(since, tookPart);
+            }
             foreach (var (address, entry) in EndorsementsFrom(since, height, db))
                 if (hashes.Contains(entry.ReportHash)) tookPart.Add(address);
             return new Outage(since, tookPart);
+        }
+
+        /// <summary>The addresses whose heartbeats endorsed <paramref name="reportHash"/> under <paramref name="epoch"/>'s set, from <paramref name="fromHeight"/>.</summary>
+        private static IEnumerable<string> EndorsersUnder(long epoch, string reportHash, long fromHeight, LiteDatabase? db)
+        {
+            var set = BtcAttestStore.SignerSet(epoch, db);
+            if (set?.Endorsements == null) yield break;
+            foreach (var (address, entries) in set.Endorsements)
+                if (entries.Any(e => e.ReportHash == reportHash && e.AtVfxHeight >= fromHeight)) yield return address;
         }
 
         /// <summary>The endorsements heartbeats carried from <paramref name="fromHeight"/> on, under the epochs since then.</summary>
@@ -489,6 +504,18 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var row = SuspendedRows(db).FindById(address);
             if (row == null || row.SuspendedAtHeight != suspendedAt || row.Earned) return false;
             if (Rows(db).Find(r => r.AtVfxHeight >= suspendedAt && !r.Incomplete).Any(r => r.Signers.Contains(address, StringComparer.Ordinal))) return false;
+            if (EvidenceRule(height))
+            {
+                // An endorsement under the report's own epoch: a complete recorded one's, or the epoch whose set records it mined.
+                if (Rows(db).Find(r => !r.Incomplete).ToList().Any(r => EndorsersUnder(r.Epoch, r.Id, suspendedAt, db).Contains(address, StringComparer.Ordinal))) return false;
+                for (var epoch = Math.Max(0, BtcAttestRules.EpochOf(suspendedAt) - 1); epoch <= BtcAttestRules.EpochOf(height); epoch++)
+                {
+                    var set = BtcAttestStore.SignerSet(epoch, db);
+                    if (set?.Endorsements == null || set.MinedReports == null || !set.Endorsements.TryGetValue(address, out var entries)) continue;
+                    if (entries.Any(e => e.AtVfxHeight >= suspendedAt && set.MinedReports.Contains(e.ReportHash, StringComparer.Ordinal))) return false;
+                }
+                return true;
+            }
             foreach (var (endorser, entry) in EndorsementsFrom(suspendedAt, height, db))
             {
                 if (endorser != address) continue;
