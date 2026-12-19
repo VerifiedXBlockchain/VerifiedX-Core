@@ -173,6 +173,7 @@ namespace VerifiedXCore
             Globals.MembershipUncarriedReplaceHeight = Globals.IsTestNet ? Globals.MembershipUncarriedReplaceTestnetHeight : Globals.MembershipUncarriedReplaceHeight;
             Globals.AttestationOutageSuspendHeight = Globals.IsTestNet ? Globals.AttestationOutageSuspendTestnetHeight : Globals.AttestationOutageSuspendHeight;
             Globals.CsReportV3RulesHeight = Globals.IsTestNet ? Globals.CsReportV3RulesTestnetHeight : Globals.CsReportV3RulesHeight;
+            Globals.StalledReportEvidenceHeight = Globals.IsTestNet ? Globals.StalledReportEvidenceTestnetHeight : Globals.StalledReportEvidenceHeight;
             Globals.SweepAndStepAgreeHeight = Globals.IsTestNet ? Globals.SweepAndStepAgreeTestnetHeight : Globals.SweepAndStepAgreeHeight;
             Globals.BtcOwnNodeRequiredHeight = Globals.IsTestNet ? Globals.BtcOwnNodeRequiredTestnetHeight : Globals.BtcOwnNodeRequiredHeight;
             Globals.SaleEntriesPaymentsOnlyHeight = Globals.IsTestNet ? Globals.SaleEntriesPaymentsOnlyTestnetHeight : Globals.SaleEntriesPaymentsOnlyHeight;
@@ -664,6 +665,7 @@ namespace VerifiedXCore
             Globals.MembershipUncarriedReplaceHeight = CustomTestNetSecondCheckRulesHeight;
             Globals.AttestationOutageSuspendHeight = CustomTestNetSecondCheckRulesHeight;
             Globals.CsReportV3RulesHeight = CustomTestNetReportV3RulesHeight;
+            Globals.StalledReportEvidenceHeight = CustomTestNetReportV3RulesHeight;
             Globals.SweepAndStepAgreeHeight = CustomTestNetSecondCheckRulesHeight;
             Globals.SaleEntriesPaymentsOnlyHeight = CustomTestNetSecondCheckRulesHeight;
             Globals.RewriteRuleTypesHeight = CustomTestNetSecondCheckRulesHeight;

@@ -1698,6 +1698,16 @@ namespace VerifiedXCore
         public static long CsReportV3RulesHeight = long.MaxValue;
         public const long CsReportV3RulesTestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this height a Bitcoin report's Merkle proof siblings are lowercase hex only, and the stalled-report outage rule
+        /// (BtcReportOutage) records every distinct stalled report that brings a signer with no credit yet, marks a record
+        /// incomplete by evidence the verifier read from whole transactions in the same block or in its done range (judged
+        /// against the vaults watched when the record was made), and credits endorsements under the record's own epoch only.
+        /// Below it one record per covering was kept and the first one recorded refused every later one.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long StalledReportEvidenceHeight = long.MaxValue;
+        public const long StalledReportEvidenceTestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this block a Bitcoin report signer without a working own Bitcoin node (BtcNodeRpc) asks nobody which blocks are
         /// valid and signs no report (Bitcoin.Attestation.Net.BtcOwnNode); before it, it is warned and asks the public explorers.
         /// Signer behaviour, not a rule of the chain: no block or transaction means anything else from it. A height so that every
