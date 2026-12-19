@@ -1436,6 +1436,9 @@ namespace VerifiedXCore.Services
             var readLimits = !inBlock || height >= Globals.ContractReadLimitsHeight;
             if (readLimits) alsoRefused = alsoRefused.Concat(UncountedBuiltins).ToArray();
             using var budget = readLimits ? VerifiedXCore.Trillium.ContractReadBudget.Begin() : null;
+            // What the budget counted, added to the block's carried-body read work as the judgment ends, however it ends
+            // (disposed before the budget is). Read nowhere else: only these reads are counted (ContractReadWork).
+            using var counted = new CountsReadWork(budget);
             // Every spelling of the key the code that runs the body reads: always at admission, in a block from
             // ContractBodyKeySpellingHeight. Below it a block's bodies are found as they always were.
             var everySpelling = !inBlock || height >= Globals.ContractBodyKeySpellingHeight;
@@ -1533,6 +1536,19 @@ namespace VerifiedXCore.Services
                 }
             }
             return null;
+        }
+
+        /// <summary>Adds what a carried-body read's budget counted to the open ContractReadWork scopes when disposed.</summary>
+        private readonly struct CountsReadWork : IDisposable
+        {
+            private readonly VerifiedXCore.Trillium.ContractReadBudget? _budget;
+            public CountsReadWork(VerifiedXCore.Trillium.ContractReadBudget? budget) => _budget = budget;
+            public void Dispose()
+            {
+                if (_budget == null) return;
+                var spent = _budget.Spent;
+                VerifiedXCore.Trillium.ContractReadWork.Note(VerifiedXCore.Trillium.ContractReadWork.UnitsOf(spent.CompileWork, spent.CallWork, spent.Steps));
+            }
         }
 
         /// <summary>
@@ -2442,6 +2458,55 @@ namespace VerifiedXCore.Services
                     && (MempoolSizeUtility.InPriorityLane(tx) ? laneLeft-- > 0 : othersLeft-- > 0);
                 if (take) kept.Add(tx);
                 else if (sender != null) cutSenders.Add(sender);
+            }
+            return kept;
+        }
+
+        public const string CarriedReadOverBudget = "The contract code the block's transactions carry costs more to read than a block may";
+
+        /// <summary>
+        /// From <see cref="Globals.ContractBlockReadBudgetHeight"/>: why carried-body read work of <paramref name="units"/>
+        /// (one transaction's, or a block's so far) is more than a block at <paramref name="height"/> may hold; null when it is not.
+        /// </summary>
+        public static string? CarriedReadOverBlockBudget(long units, long height) =>
+            height >= Globals.ContractBlockReadBudgetHeight && units > Globals.MaxBlockContractReadWork
+                ? $"{CarriedReadOverBudget}: {units} units, at most {Globals.MaxBlockContractReadWork}."
+                : null;
+
+        /// <summary>
+        /// The producer's choice of a block's transactions after <see cref="WithinTransactionCap"/>: from
+        /// <see cref="Globals.ContractBlockReadBudgetHeight"/> those carrying contract bodies are taken in order while the
+        /// read work they carry stays within nine tenths of <see cref="Globals.MaxBlockContractReadWork"/>, each read as the
+        /// block will judge it (its clock, the block's height). A sender with one left out has its later ones left out too,
+        /// so no nonce gap is left; what is left out stays in the pool for a later block. The tenth spare covers the block's
+        /// clock being a moment later than the one read here.
+        /// </summary>
+        public static List<Transaction> WithinContractReadBudget(List<Transaction> chosen, long height, long? blockTimestamp = null)
+        {
+            if (height < Globals.ContractBlockReadBudgetHeight) return chosen;
+            var room = Globals.MaxBlockContractReadWork / 10 * 9;
+            long used = 0;
+            var cutSenders = new HashSet<string>(StringComparer.Ordinal);
+            var kept = new List<Transaction>();
+            using var clock = ContractClock.ForBlock(blockTimestamp ?? VerifiedXCore.Utilities.TimeUtil.GetTime(), height);
+            foreach (var tx in chosen)
+            {
+                var sender = VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType) ? null : tx.FromAddress ?? "";
+                if (sender != null && cutSenders.Contains(sender)) continue;
+                long units = 0;
+                if (tx.Data != null && tx.Data.Contains("\"Data\"", StringComparison.Ordinal))
+                {
+                    using var work = VerifiedXCore.Trillium.ContractReadWork.Begin();
+                    ContractBodyAllowed(tx, height, inBlock: true);
+                    units = work.Units;
+                }
+                if (units > 0 && used + units > room)
+                {
+                    if (sender != null) cutSenders.Add(sender);
+                    continue;
+                }
+                used += units;
+                kept.Add(tx);
             }
             return kept;
         }

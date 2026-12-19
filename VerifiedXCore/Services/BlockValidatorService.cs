@@ -781,6 +781,9 @@ namespace VerifiedXCore.Services
             using var nodeFaults = NodeStateFaultException.Watching();
             // A vault's figures, read once per vault for the block's transactions (VaultFigureReads), not once per transaction.
             using var vaultFigures = VerifiedXCore.Bitcoin.Attestation.VaultFigureReads.Open();
+            // The read work of the contract bodies the block's transactions carry, summed as each is judged (from
+            // ContractBlockReadBudgetHeight a block holds at most Globals.MaxBlockContractReadWork).
+            using var blockReadWork = VerifiedXCore.Trillium.ContractReadWork.Begin();
             // ═══════════════════════════════════════════════════════════════
             // RECOVERY GUARD: Silently drop ALL incoming blocks when a recovery
             // operation is in progress. Without this, hundreds of blocks per second
@@ -1564,6 +1567,8 @@ namespace VerifiedXCore.Services
 
                                     if (effectiveTxResult.Item1 && LedgerIntegrityRules.RegisterNftStepInBlock(blkTransaction, blockNftSteps, block.Height) is { } nftStep)
                                         effectiveTxResult = (false, nftStep);
+                                    if (effectiveTxResult.Item1 && LedgerIntegrityRules.CarriedReadOverBlockBudget(blockReadWork.Units, block.Height) is { } overRead)
+                                        effectiveTxResult = (false, overRead);
 
                                     // NEW-07: debits by one holder on one contract within the block may not exceed its balance.
                                     if (effectiveTxResult.Item1)
@@ -2350,6 +2355,9 @@ namespace VerifiedXCore.Services
             using var nodeFaults = NodeStateFaultException.Watching();
             // A vault's figures, read once per vault for the block's transactions (VaultFigureReads), not once per transaction.
             using var vaultFigures = VerifiedXCore.Bitcoin.Attestation.VaultFigureReads.Open();
+            // The read work of the contract bodies the block's transactions carry, summed as each is judged (from
+            // ContractBlockReadBudgetHeight a block holds at most Globals.MaxBlockContractReadWork).
+            using var blockReadWork = VerifiedXCore.Trillium.ContractReadWork.Begin();
             bool result = false;
 
             if (block == null) return result; //null block submitted. reject 
@@ -2497,6 +2505,8 @@ namespace VerifiedXCore.Services
                             }
                             if (effectiveTxResult.Item1 && LedgerIntegrityRules.RegisterNftStepInBlock(transaction, blockNftStepsTask, block.Height) is { } nftStepTask)
                                 effectiveTxResult = (false, nftStepTask);
+                            if (effectiveTxResult.Item1 && LedgerIntegrityRules.CarriedReadOverBlockBudget(blockReadWork.Units, block.Height) is { } overReadTask)
+                                effectiveTxResult = (false, overReadTask);
                         }
                         catch (Exception guardEx) when (StateData.IsTransactionDataFault(guardEx))
                         {

@@ -299,6 +299,8 @@ namespace VerifiedXCore.Services
             // From StoredReadBudgetHeight (the block's height; admission: tip + 1) every contract body read while the
             // transaction is judged runs within a budget of its own, and a read a limit stops refuses it.
             var readHeight = blockHeight ?? (Globals.LastBlock?.Height ?? 0) + 1;
+            // Below it no budget, also when the caller (an API request) opened a scope: judged the same on every path.
+            using var noScope = readHeight >= Globals.StoredReadBudgetHeight ? null : VerifiedXCore.Trillium.ContractReadScope.Suspend();
             using var reads = readHeight >= Globals.StoredReadBudgetHeight ? VerifiedXCore.Trillium.ContractReadScope.Begin(readHeight) : null;
             (bool, string) verdict;
             try { verdict = await JudgeTX(txRequest, blockDownloads, blockVerify, twSkipVerify, processedNonces, skipPrivatePlonkProofVerification, blockHeight, blockTimestamp, blockValidator); }
@@ -807,9 +809,19 @@ namespace VerifiedXCore.Services
 
             // NEW-29: a carried contract body must be deterministic and terminate - checked on its syntax tree, before any
             // rule below runs the code.
-            var contractBodyError = LedgerIntegrityRules.ContractBodyAllowed(txRequest, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1), inBlock: blockHeight != null);
+            string? contractBodyError;
+            long carriedReadUnits;
+            using (var carriedWork = VerifiedXCore.Trillium.ContractReadWork.Begin()) // its units also count toward the block's (ContractReadWork)
+            {
+                contractBodyError = LedgerIntegrityRules.ContractBodyAllowed(txRequest, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1), inBlock: blockHeight != null);
+                carriedReadUnits = carriedWork.Units;
+            }
             if (contractBodyError != null)
                 return (txResult, contractBodyError);
+            // From ContractBlockReadBudgetHeight one transaction never carries more read work than a whole block may hold:
+            // selectable then means it fits a block.
+            if (LedgerIntegrityRules.CarriedReadOverBlockBudget(carriedReadUnits, dataReaderHeight) is { } overBudget)
+                return (txResult, overBudget);
 
             // NEW-26 (follow-up): a vBTC V2 vault's code (deposit address, DKG data) never changes after creation.
             var vaultCodeError = LedgerIntegrityRules.VaultCodeUnchanged(txRequest, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1));

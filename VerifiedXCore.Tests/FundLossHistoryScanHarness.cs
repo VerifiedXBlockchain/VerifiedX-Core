@@ -111,6 +111,87 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The census for the block budget on carried contract-body reads (ContractBlockReadBudgetHeight): every mined block's
+        /// carried bodies judged as admission judges them, at the block's clock, with each transaction's read work summed
+        /// per block (VerifiedXCore.Trillium.ContractReadWork). Reports the largest blocks and transactions. Block database
+        /// opened READ-ONLY in place; inert unless READWORK_SCAN_DB is set. Writes readwork-scan-{network}.txt to
+        /// FUNDLOSS_SCAN_OUT.
+        /// </summary>
+        [Fact]
+        public void CarriedBodyReadWorkCensus()
+        {
+            var dbDir = Environment.GetEnvironmentVariable("READWORK_SCAN_DB");
+            if (string.IsNullOrWhiteSpace(dbDir)) return;
+            var outDir = Environment.GetEnvironmentVariable("FUNDLOSS_SCAN_OUT");
+            if (string.IsNullOrWhiteSpace(outDir)) outDir = dbDir;
+            Directory.CreateDirectory(outDir);
+            var dbPath = Path.Combine(dbDir, DbContext.RSRV_DB_NAME);
+            Assert.True(File.Exists(dbPath), $"Block database not found: {dbPath}");
+            var mapper = new BsonMapper(null, LegacyTypeNameBinder.Instance);
+            mapper.RegisterType<DateTime>(
+                value => value.ToString("o", CultureInfo.InvariantCulture),
+                bson => DateTime.ParseExact(bson, "o", CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind));
+            mapper.RegisterType<DateTimeOffset>(
+                value => value.ToString("o", CultureInfo.InvariantCulture),
+                bson => DateTimeOffset.ParseExact(bson, "o", CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind));
+            // Not disposed: a read-only database with a write-ahead log would try to checkpoint it on dispose (and fail).
+            var db = new LiteDatabase(new ConnectionString { Filename = dbPath, Connection = ConnectionType.Direct, ReadOnly = true }, mapper);
+            var blocks = db.GetCollection<Block>(DbContext.RSRV_BLOCKS);
+            var network = dbDir.Contains("TestNet", StringComparison.OrdinalIgnoreCase) ? "testnet" : "mainnet";
+            var reportPath = Path.Combine(outDir, $"readwork-scan-{network}.txt");
+
+            var topBlocks = new System.Collections.Generic.List<(long Units, long Height, int Txs)>();
+            var topTxs = new System.Collections.Generic.List<(long Units, long Height, string Hash, string Type)>();
+            long scanned = 0, withBody = 0, lastHeight = -1, blocksWithWork = 0, over1M = 0, over3M = 0, over12M = 0;
+            string? stopped = null;
+            try
+            {
+                foreach (var block in blocks.Query().OrderBy(b => b.Height).ToEnumerable())
+                {
+                    lastHeight = block.Height;
+                    if (++scanned % 200_000 == 0)
+                        File.WriteAllText(reportPath + ".progress", $"{DateTime.UtcNow:O} height {block.Height}, {withBody} bodies, max {(topBlocks.Count > 0 ? topBlocks.Max(b => b.Units) : 0)}{Environment.NewLine}");
+                    using var work = VerifiedXCore.Trillium.ContractReadWork.Begin();
+                    using var clock = ContractClock.ForBlock(block.Timestamp, block.Height);
+                    var txs = 0;
+                    foreach (var tx in block.Transactions ?? new System.Collections.Generic.List<Transaction>())
+                    {
+                        if (tx?.Data == null || !tx.Data.Contains("\"Data\"")) continue;
+                        withBody++;
+                        txs++;
+                        var before = work.Units;
+                        LedgerIntegrityRules.ContractBodyAllowed(tx, block.Height);
+                        var units = work.Units - before;
+                        if (units > 0)
+                        {
+                            topTxs.Add((units, block.Height, tx.Hash ?? "", tx.TransactionType.ToString()));
+                            if (topTxs.Count > 200) { topTxs = topTxs.OrderByDescending(t => t.Units).Take(100).ToList(); }
+                        }
+                    }
+                    if (work.Units == 0) continue;
+                    blocksWithWork++;
+                    if (work.Units > 1_000_000) over1M++;
+                    if (work.Units > 3_000_000) over3M++;
+                    if (work.Units > 12_000_000) over12M++;
+                    topBlocks.Add((work.Units, block.Height, txs));
+                    if (topBlocks.Count > 200) topBlocks = topBlocks.OrderByDescending(b => b.Units).Take(100).ToList();
+                }
+            }
+            catch (Exception ex) { stopped = ex.ToString(); }
+            var lines = new System.Collections.Generic.List<string>
+            {
+                $"{network}: {scanned} blocks to height {lastHeight}, {withBody} transactions carrying a Data field, {blocksWithWork} blocks with carried-body read work",
+                $"blocks over 1,000,000 units: {over1M}; over 3,000,000: {over3M}; over 12,000,000: {over12M}",
+                "largest blocks (units height txs-with-a-body):",
+            };
+            if (stopped != null) lines.Insert(0, $"STOPPED after height {lastHeight}: {stopped}");
+            lines.AddRange(topBlocks.OrderByDescending(b => b.Units).Take(25).Select(b => $"  {b.Units} {b.Height} {b.Txs}"));
+            lines.Add("largest transactions (units height hash type):");
+            lines.AddRange(topTxs.OrderByDescending(t => t.Units).Take(25).Select(t => $"  {t.Units} {t.Height} {t.Hash} {t.Type}"));
+            File.WriteAllLines(reportPath, lines);
+        }
+
+        /// <summary>
         /// Lists every mined vault creation (a created contract whose body declares TokenizationV2) and whether its code is
         /// plain (LedgerIntegrityRules.VaultCodeIsPlain): from Globals.PathAuditRulesHeight a vault whose code is not plain
         /// is no longer read as a vault. Block database opened READ-ONLY in place; inert unless VAULTPLAIN_SCAN_DB is set.

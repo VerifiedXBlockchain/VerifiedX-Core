@@ -546,5 +546,92 @@ namespace VerifiedXCore.Tests
             }
             Assert.Equal(3, Reads(body));                                                  // the tip's read, then one per block time
         }
+
+        // ── The block's carried-body read work ─────────────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// From ContractBlockReadBudgetHeight the read work of the bodies a block's transactions carry is counted, each
+        /// transaction once as it is judged: a block sums them (as both block loops open a ContractReadWork), and one that
+        /// carries more than a block may hold is refused; below the height nothing is refused for it. The producer takes
+        /// transactions while the sum stays within nine tenths of the cap, and leaves a cut sender's later ones out too.
+        /// </summary>
+        [Fact]
+        public async Task FromTheHeight_ABlocksCarriedBodyReads_AreCountedAndCapped()
+        {
+            var prior = (Globals.ContractBlockReadBudgetHeight, Globals.MaxBlockContractReadWork);
+            try
+            {
+                TipAtGate();
+                var uids = Enumerable.Range(0, 3).Select(_ => NewUid()).ToList();
+                foreach (var uid in uids) Stored(uid, Evolving(uid, "first"));
+                var rewrites = uids.Select(uid => Call("Update()", uid, Evolving(uid, "second"), _owner, _owner.Address)).ToList();
+
+                // Each judged alone, then the three as a block's loop judges them: the block's sum is theirs.
+                var each = new List<long>();
+                foreach (var tx in rewrites)
+                {
+                    using var alone = VerifiedXCore.Trillium.ContractReadWork.Begin();
+                    var (ok, why) = await InBlock(tx, Gate);
+                    Assert.True(ok, why);
+                    each.Add(alone.Units);
+                }
+                Assert.All(each, u => Assert.True(u > 0));
+                using (var block = VerifiedXCore.Trillium.ContractReadWork.Begin())
+                {
+                    foreach (var tx in rewrites) Assert.True((await InBlock(tx, Gate)).Item1);
+                    Assert.Equal(each.Sum(), block.Units);
+                    // Past the cap the block is refused at the height, not below it.
+                    Globals.ContractBlockReadBudgetHeight = Gate;
+                    Globals.MaxBlockContractReadWork = each.Sum() - 1;
+                    Assert.StartsWith(LedgerIntegrityRules.CarriedReadOverBudget, LedgerIntegrityRules.CarriedReadOverBlockBudget(block.Units, Gate));
+                    Assert.Null(LedgerIntegrityRules.CarriedReadOverBlockBudget(block.Units, Gate - 1));
+                }
+
+                // One transaction carrying more than a whole block may hold: refused at the height, at admission and in a block.
+                Globals.MaxBlockContractReadWork = each[0] - 1;
+                var (admitted, admitWhy) = await Admit(rewrites[0]);
+                Assert.False(admitted);
+                Assert.StartsWith(LedgerIntegrityRules.CarriedReadOverBudget, admitWhy);
+                var (inBlock, inBlockWhy) = await InBlock(rewrites[0], Gate);
+                Assert.False(inBlock);
+                Assert.StartsWith(LedgerIntegrityRules.CarriedReadOverBudget, inBlockWhy);
+                Globals.ContractBlockReadBudgetHeight = Gate + 1;
+                Assert.True((await InBlock(rewrites[0], Gate)).Item1);                     // below the height: as before
+
+                // The producer: room for two of the three within nine tenths; a sender left out has its later ones left out.
+                Globals.ContractBlockReadBudgetHeight = Gate;
+                Globals.MaxBlockContractReadWork = (each[0] + each[1]) * 10 / 9 + 10;
+                var plain = new Transaction { FromAddress = _owner.Address, Hash = "later", TransactionType = TransactionType.TX, Data = null };
+                var kept = LedgerIntegrityRules.WithinContractReadBudget(rewrites.Append(plain).ToList(), Gate);
+                Assert.Equal(new[] { rewrites[0].Hash, rewrites[1].Hash }, kept.Select(t => t.Hash));
+                Assert.Equal(rewrites, LedgerIntegrityRules.WithinContractReadBudget(rewrites, Gate - 1));    // below the height: all
+            }
+            finally { (Globals.ContractBlockReadBudgetHeight, Globals.MaxBlockContractReadWork) = prior; }
+        }
+
+        /// <summary>
+        /// A wallet or API read of contract code runs within a budget per read: a body costing more than a read may is
+        /// stopped there, where it ran with no limit before. The budget comes from the request's scope
+        /// (ContractReadBudgetFilter); without one the read runs as it always did.
+        /// </summary>
+        [Fact]
+        public async Task AnApiRequestsContractRead_RunsWithinABudget()
+        {
+            var uid = NewUid();
+            var grown = Grown(uid);
+            SmartContractMain.GenerateSmartContractInMemory(grown);                       // no scope: no budget
+            var filter = new VerifiedXCore.Trillium.ContractReadBudgetFilter();
+            var http = new Microsoft.AspNetCore.Http.DefaultHttpContext();
+            var action = new Microsoft.AspNetCore.Mvc.ActionContext(http, new Microsoft.AspNetCore.Routing.RouteData(), new Microsoft.AspNetCore.Mvc.Abstractions.ActionDescriptor());
+            var executing = new Microsoft.AspNetCore.Mvc.Filters.ActionExecutingContext(action, new List<Microsoft.AspNetCore.Mvc.Filters.IFilterMetadata>(), new Dictionary<string, object?>(), new object());
+            Exception? stopped = null;
+            await filter.OnActionExecutionAsync(executing, () =>
+            {
+                try { SmartContractMain.GenerateSmartContractInMemory(grown); }
+                catch (Exception ex) { stopped = ex; }
+                return Task.FromResult(new Microsoft.AspNetCore.Mvc.Filters.ActionExecutedContext(action, new List<Microsoft.AspNetCore.Mvc.Filters.IFilterMetadata>(), new object()));
+            });
+            Assert.IsType<VerifiedXCore.Trillium.ContractReadLimitException>(stopped);
+        }
     }
 }

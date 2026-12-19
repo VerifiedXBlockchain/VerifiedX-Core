@@ -1734,6 +1734,20 @@ namespace VerifiedXCore
         public static long CeremonyLivenessHeight = long.MaxValue;
         public const long CeremonyLivenessTestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this height a block's transactions may carry contract bodies whose reads count, together, at most
+        /// <see cref="MaxBlockContractReadWork"/> units (VerifiedXCore.Trillium.ContractReadWork): each body's read was bounded,
+        /// but nothing bounded a block of them. The producer leaves what does not fit for a later block. Unset (long.MaxValue)
+        /// on mainnet and testnet. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long ContractBlockReadBudgetHeight = long.MaxValue;
+        public const long ContractBlockReadBudgetTestnetHeight = long.MaxValue;
+        /// <summary>
+        /// The most carried-body read units a block may hold from <see cref="ContractBlockReadBudgetHeight"/>: about four
+        /// seconds on the reference node at the worst. The largest block in the census of the chains (testnet to 108,753,
+        /// mainnet to 923) held 228,532; a typical NFT mint is 20,000 to 120,000, the node's largest template about 1,600,000.
+        /// </summary>
+        public static long MaxBlockContractReadWork = 12_000_000;
+        /// <summary>
         /// From this block a Bitcoin report signer without a working own Bitcoin node (BtcNodeRpc) asks nobody which blocks are
         /// valid and signs no report (Bitcoin.Attestation.Net.BtcOwnNode); before it, it is warned and asks the public explorers.
         /// Signer behaviour, not a rule of the chain: no block or transaction means anything else from it. A height so that every

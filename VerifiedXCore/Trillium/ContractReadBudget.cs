@@ -141,6 +141,24 @@ namespace VerifiedXCore.Trillium
         /// <summary>Whether a transaction is being judged under the read budget on this flow.</summary>
         public static bool IsOpen => Current.Value != null;
 
+        /// <summary>
+        /// No scope on this flow until disposed: a judgment below the rule's height reads as it always did, whether or not
+        /// its caller (an API request, ContractReadBudgetFilter) opened one.
+        /// </summary>
+        public static IDisposable Suspend()
+        {
+            var outer = Current.Value;
+            Current.Value = null;
+            return new Resume(outer);
+        }
+
+        private sealed class Resume : IDisposable
+        {
+            private readonly ContractReadScope? _outer;
+            public Resume(ContractReadScope? outer) => _outer = outer;
+            public void Dispose() => Current.Value = _outer;
+        }
+
         /// <summary>Gives every contract read on this flow a budget of its own until disposed, judged for the block at <paramref name="height"/>.</summary>
         public static ContractReadScope Begin(long height)
         {
