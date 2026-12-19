@@ -154,16 +154,13 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (!reqOk)
                 { Set(s, S3CAutoBridgeStatus.Failed, $"Withdrawal request failed: {reqTxHash}. Funds still in the S3C contract."); return; }
 
+                // Honest nodes admit the request until it is older than the network's transaction age limit; its
+                // timestamp is no later than now.
+                var requestDeadline = TimeUtil.GetTime() + Globals.MaxTxAgeSeconds + Globals.MaxFutureSkewSeconds;
+
                 // Give the request a moment to be mined so the contract's Active* fields are populated.
                 await Task.Delay(TimeSpan.FromSeconds(CeremonyPollSeconds));
-                var comp = await VBTCService.CompleteWithdrawal(s.S3CContractUID, reqTxHash);
-                // A vault the chain watches answers "not mined yet" until the request is in a block. That is a matter
-                // of blocks, not a failure: the request is in the pool and will be pinned and paid when it is mined.
-                for (var waited = 0; waited < 20 && !comp.Success && Attestation.BtcVaultView.IsNotMinedYet(comp.ErrorMessage); waited++)
-                {
-                    await Task.Delay(TimeSpan.FromSeconds(CeremonyPollSeconds));
-                    comp = await VBTCService.CompleteWithdrawal(s.S3CContractUID, reqTxHash);
-                }
+                var comp = await WaitUntilMined(s.S3CContractUID, reqTxHash, requestDeadline, TimeSpan.FromSeconds(CeremonyPollSeconds));
                 // On a vault the chain watches nothing is completed from here: the vault's signers pay the request and
                 // the answer says it is in the chain's hands. That is not a failure; the next step waits for the BTC.
                 if (!comp.Success && !Attestation.BtcVaultView.IsInTheChainsHands(comp.ErrorMessage))
@@ -171,7 +168,9 @@ namespace VerifiedXCore.Bitcoin.Services
 
                 // 4. Wait for the BTC to arrive at the companion deposit address (confirmed delta).
                 Set(s, S3CAutoBridgeStatus.AwaitingBTCArrival);
-                var arrived = await WaitForBtcArrival(s.PublicScUID!, s.RequesterAddress, s.CompanionBalanceBefore);
+                var arrivalWindow = Attestation.BtcAttestBalance.IsAttestedVault(s.PublicScUID) ? BtcArrivalMaxSeconds * 4 : BtcArrivalMaxSeconds;
+                var arrived = await WaitForBtcArrival(s.PublicScUID!, s.RequesterAddress, s.CompanionBalanceBefore,
+                    s.S3CContractUID, reqTxHash, arrivalWindow, BtcArrivalPollSeconds);
                 if (arrived <= 0M)
                 { Set(s, S3CAutoBridgeStatus.Abandoned, "BTC did not arrive within the window; funds safe in the companion — bridge manually."); return; }
                 s.ArrivedAmount = arrived;
@@ -369,24 +368,70 @@ namespace VerifiedXCore.Bitcoin.Services
             return !VBTCWithdrawalRequest.HasActiveContractRequest(s3cUID, Globals.LastBlock?.Height ?? 0);
         }
 
+        /// <summary>
+        /// The completion answer for the withdrawal request, asked again every <paramref name="poll"/> while it says the
+        /// request is not mined yet, until <paramref name="deadline"/>: the last moment the request can still be mined. A
+        /// request that waits in the pool longer than a few blocks is still pending, not failed.
+        /// </summary>
+        internal static async Task<(bool Success, string ErrorMessage)> WaitUntilMined(string s3cUID, string requestHash, long deadline, TimeSpan poll)
+        {
+            while (true)
+            {
+                var comp = await VBTCService.CompleteWithdrawal(s3cUID, requestHash);
+                if (comp.Success || !Attestation.BtcVaultView.IsNotMinedYet(comp.ErrorMessage) || TimeUtil.GetTime() > deadline)
+                    return (comp.Success, comp.ErrorMessage);
+                await Task.Delay(poll);
+            }
+        }
+
         // §12.4: dedicated poll of the companion deposit address for the confirmed arrival delta.
-        private static async Task<decimal> WaitForBtcArrival(string companionScUID, string requester, decimal before)
+        /// <summary>
+        /// What arrived at the companion from the withdrawal itself, in BTC: once the companion holds a spendable coin paid
+        /// by the Bitcoin transaction that settled the request, that coin's value, and never more than the companion's
+        /// balance rose since <paramref name="before"/>. Anything else paid to the companion's public deposit address is
+        /// not the withdrawal's arrival. 0 if it has not arrived within <paramref name="windowSeconds"/>.
+        /// </summary>
+        internal static async Task<decimal> WaitForBtcArrival(string companionScUID, string requester, decimal before,
+            string s3cUID, string requestHash, int windowSeconds, int pollSeconds)
         {
             // A companion the chain watches is credited when consensus counts the deposit: after the withdrawal's
             // transaction is signed by the vault's signers, mined, and buried under the confirmation depth (six blocks
             // on mainnet, about an hour on its own). The window that suited a one-confirmation Electrum balance is too
-            // short for that.
-            var window = Attestation.BtcAttestBalance.IsAttestedVault(companionScUID) ? BtcArrivalMaxSeconds * 4 : BtcArrivalMaxSeconds;
+            // short for that, so the caller gives such a companion a longer one.
             var waited = 0;
-            while (waited < window)
+            while (true)
             {
-                var bal = await VBTCService.TryGetAvailableTransparentVbtcBalance(companionScUID, requester);
-                if (bal.success && bal.availableBalance > before)
-                    return bal.availableBalance - before;
-                await Task.Delay(TimeSpan.FromSeconds(BtcArrivalPollSeconds));
-                waited += BtcArrivalPollSeconds;
+                var own = WithdrawalPaidToCompanion(companionScUID, s3cUID, requestHash);
+                if (own > 0M)
+                {
+                    var bal = await VBTCService.TryGetAvailableTransparentVbtcBalance(companionScUID, requester);
+                    if (bal.success && bal.availableBalance > before)
+                        return Math.Min(own, bal.availableBalance - before);
+                }
+                if (waited >= windowSeconds) return 0M;
+                await Task.Delay(TimeSpan.FromSeconds(pollSeconds));
+                waited += pollSeconds;
             }
-            return 0M;
+        }
+
+        /// <summary>
+        /// The companion's held coins, credited and buried deep enough to spend, that the Bitcoin transaction which settled
+        /// the withdrawal request on the S3C vault paid, in BTC; 0 while the request is not settled.
+        /// </summary>
+        internal static decimal WithdrawalPaidToCompanion(string companionScUID, string s3cUID, string requestHash)
+        {
+            var row = Attestation.BtcVaultView.Row(s3cUID, requestHash);
+            if (row == null || row.State != Attestation.VaultWithdrawalState.Settled || string.IsNullOrEmpty(row.SettledTxid))
+                return 0M;
+            var paidBy = row.SettledTxid.ToLowerInvariant() + ":";
+            var meta = Attestation.BtcAttestStore.GetMeta();
+            var sats = Attestation.BtcAttestStore.CoinsOf(companionScUID)
+                .Where(c => c.Outpoint.StartsWith(paidBy, StringComparison.Ordinal)
+                    && (c.Status == Attestation.VaultCoinStatus.Unspent || c.Status == Attestation.VaultCoinStatus.Pinned)
+                    && !c.BacksNothing
+                    && Attestation.BtcDepositMaturity.Mature(c, meta))
+                .Sum(c => c.ValueSats);
+            return sats / Attestation.BtcAttestBalance.SatsPerBtc;
         }
 
         // §12.4: poll ETH gas on the derived Base address for up to 1h.
