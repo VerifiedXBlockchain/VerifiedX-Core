@@ -1050,11 +1050,11 @@ namespace VerifiedXCore.Bitcoin.FROST
                             {
                                 // A copy with other content, unsigned and under this leader, that got here first: the signed start,
                                 // every check passed, takes its place.
-                                // Its leader's and its network's places are counted again with it, as for a start kept fresh below.
+                                // Its leader's and its network's places are counted again with it, as for a start kept fresh below,
+                                // in one step with the swap and the room's settlement.
                                 var overLeaderPlaces = false;
                                 var replaced = leaderSignedStart
-                                    ? FrostSessionStorage.ReplaceWithSignedStart(session, startBodyHash, kept =>
-                                        (overLeaderPlaces = !FrostSessionStorage.SettleLeaderPlaces(kept, dkgNow)) ? false : SettleDkgPlace(dkgPlaceTaken, kept, request.LeaderAddress))
+                                    ? FrostSessionStorage.ReplaceWithSignedStart(session, startBodyHash, kept => SettleDkgPlace(dkgPlaceTaken, kept, request.LeaderAddress), dkgNow, out overLeaderPlaces)
                                     : null;
                                 if (replaced != null)
                                 {

@@ -562,8 +562,20 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// settled the start's place; when that fails it is put back as it was. Null when there was nothing to replace (or
         /// another replacement got there first), true when the start took its place, false when it was refused for room.
         /// </summary>
-        public static bool? ReplaceWithSignedStart(DKGSession kept, string signedHash, Func<DKGSession, bool> settle)
+        public static bool? ReplaceWithSignedStart(DKGSession kept, string signedHash, Func<DKGSession, bool> settle) =>
+            ReplaceWithSignedStart(kept, signedHash, settle, TimeUtil.GetTime(), out _);
+
+        /// <summary>
+        /// <see cref="ReplaceWithSignedStart(DKGSession, string, Func{DKGSession, bool})"/>, with the start's leader's and
+        /// network's places counted again (<see cref="SettleLeaderPlaces"/>) before <paramref name="settle"/> settles its room
+        /// place. The swap, both settlements and the putting back of the held session on a refusal are one step under the lock
+        /// every place settles under: no other start settles against the place the held session gives up meanwhile, and the
+        /// held session is never put back beside a start that took its place. <paramref name="overLeaderPlaces"/> is true when
+        /// the start was refused for its leader's or its network's places.
+        /// </summary>
+        public static bool? ReplaceWithSignedStart(DKGSession kept, string signedHash, Func<DKGSession, bool> settle, long nowSeconds, out bool overLeaderPlaces)
         {
+            overLeaderPlaces = false;
             if (!DKGSessions.TryGetValue(kept.SessionId, out var held)) return null;
             // The held session's gate is kept throughout, so no share batch is taken (and nothing reported or finished) in it
             // between its judgement and its end; one busy with a batch has done something, and is not replaced.
@@ -571,16 +583,22 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             try
             {
                 if (!SignedStartReplaces(held, signedHash, kept.LeaderAddress)) return null;
-                if (!DKGSessions.TryUpdate(kept.SessionId, kept, held)) return null;
-                KeepsItsPlaceAfterStart(kept); // a signed session always stays
-                if (!settle(kept))
+                lock (DkgPlaceGate)
                 {
-                    // The start gave its place back (removed): the held session keeps the place it had.
-                    if (!DKGSessions.TryAdd(held.SessionId, held)) AbortDkg(held);
-                    return false;
+                    if (!DKGSessions.TryUpdate(kept.SessionId, kept, held)) return null;
+                    KeepsItsPlaceAfterStart(kept); // a signed session always stays
+                    overLeaderPlaces = !SettleLeaderPlaces(kept, nowSeconds);
+                    if (overLeaderPlaces || !settle(kept))
+                    {
+                        // The start gives its place back (whatever settled it did), and the held session keeps the place it had.
+                        AbortDkg(kept);
+                        DKGSessions.TryRemove(new KeyValuePair<string, DKGSession>(kept.SessionId, kept));
+                        if (!DKGSessions.TryAdd(held.SessionId, held)) AbortDkg(held);
+                        return false;
+                    }
+                    AbortDkg(held);
+                    return true;
                 }
-                AbortDkg(held);
-                return true;
             }
             finally { held.Gate.Release(); }
         }
@@ -813,12 +831,19 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         public static bool SettleDkgPlace(DKGSession? chosen, DKGSession kept, long nowSeconds, out DKGSession? gaveUp)
         {
             gaveUp = null;
-            if (chosen == null) return true;
             lock (DkgPlaceGate)
             {
                 var rekey = !string.IsNullOrEmpty(kept.RekeyOf);
                 if (DKGSessions.Values.Count(s => DkgIsUnderWay(s, nowSeconds) && string.IsNullOrEmpty(s.RekeyOf) != rekey)
                     <= (rekey ? RekeyRoomSize() : MAX_DKG_SESSIONS)) return true;
+                // A start that found room, and took no other's place, finds the room over its places now: starts at once took
+                // the last ones. It gives its own back, so the room never ends over its size.
+                if (chosen == null)
+                {
+                    AbortDkg(kept);
+                    DKGSessions.TryRemove(new KeyValuePair<string, DKGSession>(kept.SessionId, kept));
+                    return false;
+                }
                 var others = DKGSessions.Values.Where(s => !ReferenceEquals(s, kept));
                 // A creation is given up only while it has not received its shares (EvictDkg, under its step lock); one that
                 // has by now leaves the next lowest, chosen again, to give its place.
