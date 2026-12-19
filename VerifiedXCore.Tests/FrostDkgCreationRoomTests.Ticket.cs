@@ -1,0 +1,129 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Net;
+using System.Threading.Tasks;
+using VerifiedXCore.Bitcoin.FROST.Models;
+using VerifiedXCore.Data;
+using VerifiedXCore.Extensions;
+using VerifiedXCore.Models;
+using VerifiedXCore.Utilities;
+using Xunit;
+
+namespace VerifiedXCore.Tests
+{
+    /// <summary>
+    /// A full creation room ranked its places by what each leader held, never spent, so the same funds kept an owner out
+    /// of every validator's room for free. Places now rank first by the fees a leader's address paid in the last 50 blocks
+    /// for each place it holds (fees are burned), then by what it holds; and a ceremony that has its shares is never given up.
+    /// </summary>
+    public partial class FrostDkgCreationRoomTests
+    {
+        [Fact]
+        public void TheRanking_PutsWhatALeaderSpentAboveWhatItHolds()
+        {
+            var now = TimeUtil.GetTime();
+            var sessions = new List<DKGSession>();
+            DKGSession Open(string leader, int stage = 0)
+            {
+                var s = new DKGSession { SessionId = Guid.NewGuid().ToString(), LeaderAddress = leader, StartTimestamp = now, LastProgressTimestamp = now, Stage = stage };
+                sessions.Add(s);
+                return s;
+            }
+            var balances = new Dictionary<string, decimal> { ["xRich"] = 1_000M, ["xOwner"] = 0.04M, ["xBurner"] = 0.04M };
+            var tickets = new Dictionary<string, decimal>();
+            decimal Of(string a) => balances.TryGetValue(a, out var b) ? b : 0M;
+            decimal Spent(string a) => tickets.TryGetValue(a, out var t) ? t : 0M;
+            var rich = Enumerable.Range(0, 4).Select(_ => Open("xRich")).ToList(); // 250 held for each place, nothing spent
+
+            // Holding funds is not enough to keep an owner out any more: one fee spent ranks above any balance.
+            Assert.Null(FrostSessionStorage.DkgPlaceToTake(sessions, now, "xOwner", Of, Spent));
+            tickets["xOwner"] = 0.01M;
+            Assert.Contains(FrostSessionStorage.DkgPlaceToTake(sessions, now, "xOwner", Of, Spent), rich);
+
+            // Leaders that both spent rank by what they spent for each place; equal spends fall back to what they hold.
+            var burner = Open("xBurner"); Open("xBurner");
+            tickets["xBurner"] = 0.03M;                                             // 0.015 for each of two places
+            Assert.Contains(FrostSessionStorage.DkgPlaceToTake(sessions, now, "xOwner", Of, Spent), rich); // the rich hold nothing spent: lowest
+            tickets["xRich"] = 1M;                                                  // 0.25 a place
+            Assert.Null(FrostSessionStorage.DkgPlaceToTake(sessions, now, "xOwner", Of, Spent));          // 0.01 under xBurner's 0.015
+            tickets["xOwner"] = 0.02M;
+            Assert.Same(burner.LeaderAddress, FrostSessionStorage.DkgPlaceToTake(sessions, now, "xOwner", Of, Spent)!.LeaderAddress);
+        }
+
+        [Fact]
+        public void ACeremonyThatHasItsSharesHere_IsNeverGivenUp()
+        {
+            var now = TimeUtil.GetTime();
+            var sharesIn = new DKGSession { SessionId = Guid.NewGuid().ToString(), LeaderAddress = "xPoor", StartTimestamp = now, LastProgressTimestamp = now, Stage = FrostSessionStorage.DkgStage.SharesIn };
+            var round2 = new DKGSession { SessionId = Guid.NewGuid().ToString(), LeaderAddress = "xMid", StartTimestamp = now, LastProgressTimestamp = now, Stage = FrostSessionStorage.DkgStage.Round2 };
+            decimal Of(string a) => a == "xPoor" ? 0.01M : a == "xMid" ? 0.5M : 1M;
+
+            Assert.Same(round2, FrostSessionStorage.DkgPlaceToTake(new[] { sharesIn, round2 }, now, "xNew", Of, _ => 0M));
+            Assert.Null(FrostSessionStorage.DkgPlaceToTake(new[] { sharesIn }, now, "xNew", Of, _ => 0M));
+        }
+
+        /// <summary>Through /frost/dkg/start: a room full of keys holding far more lets in an owner that spent a fee.</summary>
+        [Fact]
+        public async Task AFullRoomOfRichKeys_GivesAPlaceToAnOwnerThatSpentAFee()
+        {
+            var client = await Participant();
+            FrostSessionStorage.DKGSessions.Clear();
+            var fillers = new List<DKGSession>();
+            for (var i = 0; i < FrostSessionStorage.MAX_DKG_SESSIONS; i++)
+            {
+                var leader = "xRich" + (i / FrostSessionStorage.MAX_DKG_SESSIONS_PER_LEADER);
+                if (i % FrostSessionStorage.MAX_DKG_SESSIONS_PER_LEADER == 0) Holds(leader, 1_000M);
+                fillers.Add(Place(leader, $"10.0.{i / FrostSessionStorage.MAX_DKG_SESSIONS_PER_LEADER}.0/24"));
+            }
+            var owner = NewKey();
+            Holds(owner.Address, FrostSessionStorage.MinDkgLeaderBalance);
+            try
+            {
+                FrostSessionStorage.TicketFeesForTests = _ => 0M;
+                var (status, body) = await Post(client, StartBy(owner));
+                Assert.Equal(HttpStatusCode.TooManyRequests, status);              // holding a fee only: kept out, as before
+                Assert.All(fillers, f => Assert.False(f.IsAborted));
+
+                FrostSessionStorage.TicketFeesForTests = a => a == owner.Address ? 0.001M : 0M;
+                (status, body) = await Post(client, StartBy(owner));
+                Assert.True(status == HttpStatusCode.OK, body);
+                Assert.Single(fillers, f => f.IsAborted);
+                Assert.Equal(FrostSessionStorage.MAX_DKG_SESSIONS, UnderWay());
+            }
+            finally { FrostSessionStorage.TicketFeesForTests = null; }
+        }
+
+        /// <summary>What a leader spent is read from the blocks: the fees its address paid in the last 50, and no others.</summary>
+        [Fact]
+        public void ALeadersTicket_IsTheFeesItPaidInTheLast50Blocks()
+        {
+            var payer = NewKey();
+            var blocks = BlockchainData.GetBlocks();
+            var priorTip = Globals.LastBlock;
+            const long tip = 900_000;
+            try
+            {
+                Transaction Paid(decimal fee) => new() { FromAddress = payer.Address, ToAddress = payer.Address, Amount = 1M, Fee = fee, Hash = Guid.NewGuid().ToString("N"), TransactionType = TransactionType.TX };
+                Transaction Other(decimal fee) => new() { FromAddress = "xSomebodyElse", ToAddress = payer.Address, Amount = 1M, Fee = fee, Hash = Guid.NewGuid().ToString("N"), TransactionType = TransactionType.TX };
+                blocks.InsertSafe(new Block { Height = tip - FrostSessionStorage.DkgTicketBlocks, Hash = "t0", Transactions = new List<Transaction> { Paid(5M) } }); // one block too old
+                blocks.InsertSafe(new Block { Height = tip - 10, Hash = "t1", Transactions = new List<Transaction> { Paid(0.25M), Other(7M) } });
+                blocks.InsertSafe(new Block { Height = tip, Hash = "t2", Transactions = new List<Transaction> { Paid(0.5M) } });
+                Globals.LastBlock = new Block { Height = tip };
+                FrostSessionStorage.ForgetTicketFees();
+
+                Assert.Equal(0.75M, FrostSessionStorage.LeaderTicketNow(payer.Address));
+                Assert.Equal(0M, FrostSessionStorage.LeaderTicketNow(NewKey().Address));
+
+                Globals.LastBlock = new Block { Height = tip + FrostSessionStorage.DkgTicketBlocks };     // fifty blocks on: spent long ago
+                Assert.Equal(0M, FrostSessionStorage.LeaderTicketNow(payer.Address));
+            }
+            finally
+            {
+                blocks.DeleteMany(b => b.Hash == "t0" || b.Hash == "t1" || b.Hash == "t2");
+                Globals.LastBlock = priorTip;
+                FrostSessionStorage.ForgetTicketFees();
+            }
+        }
+    }
+}
