@@ -2074,18 +2074,31 @@ namespace VerifiedXCore.Bitcoin.Services
                 using var manifestPhase = CancellationTokenSource.CreateLinkedTokenSource(round2.Token);
                 manifestPhase.CancelAfter(SigningRound2Window / 2);
                 var half = (validators.Count + 1) / 2;
-                // When each signer was sent what it answered: its whole set, its manifest, or that manifest again. A signer is
-                // late only for its own time after that: what the leader took before giving it what it answers (a manifest
-                // exchange that failed, then the whole set) is never counted against it.
-                var askedAt = new System.Collections.Concurrent.ConcurrentDictionary<string, TimeSpan>(StringComparer.Ordinal);
+                // A signer's own delay in the round, and only its own. Each manifest exchange it is sent (the first, or the
+                // manifest again) may take as long as its pulls may (SigningPullBudget): what it took beyond that, however the
+                // exchange ended (shares, a shortfall answered late, an error, cut off), is its own delay, added up across
+                // the round. A whole set it is then sent is measured from when it was sent (or half the set's answers, if
+                // later). A signer sent no manifest is measured as before manifests: from half the set's answers. Late when
+                // its own delay passes the grace: what the leader took before sending it what it answers is never counted,
+                // and a signer that stalls its manifest exchanges is.
+                var manifestDelay = new System.Collections.Concurrent.ConcurrentDictionary<string, TimeSpan>(StringComparer.Ordinal);
+                var wholeSentAt = new System.Collections.Concurrent.ConcurrentDictionary<string, TimeSpan>(StringComparer.Ordinal);
+                void NoteManifestExchange(string holder, TimeSpan took)
+                {
+                    var beyond = took - VerifiedXCore.Bitcoin.FROST.FrostRound2Delivery.SigningPullBudget;
+                    manifestDelay.AddOrUpdate(holder, beyond > TimeSpan.Zero ? beyond : TimeSpan.Zero, (_, sum) => sum + (beyond > TimeSpan.Zero ? beyond : TimeSpan.Zero));
+                }
                 void NameLate()
                 {
                     if (late == null || halfAt is not { } halfway) return;
                     lock (shares)
                         foreach (var (holder, at) in sharedAt)
                         {
-                            var from = askedAt.TryGetValue(holder, out var asked) && asked > halfway ? asked : halfway;
-                            if (at - from > SigningGrace) late.Add(holder);
+                            var own = manifestDelay.TryGetValue(holder, out var inManifests) ? inManifests : TimeSpan.Zero;
+                            var after = wholeSentAt.TryGetValue(holder, out var sent) ? at - (sent > halfway ? sent : halfway)
+                                : manifestDelay.ContainsKey(holder) ? TimeSpan.Zero // its share came from its manifest: counted above
+                                : at - halfway;
+                            if (own + (after > TimeSpan.Zero ? after : TimeSpan.Zero) > SigningGrace) late.Add(holder);
                         }
                 }
                 var graceRuns = false;
@@ -2129,16 +2142,22 @@ namespace VerifiedXCore.Bitcoin.Services
                                 using var manifestDeadline = CancellationTokenSource.CreateLinkedTokenSource(postDeadline.Token, manifestPhase.Token);
                                 manifestDeadline.CancelAfter(ManifestShareOfRound2);
                                 using var manifestReq = Make(manifestPayload!, manifestSignature, true);
-                                askedAt[validator.ValidatorAddress] = began.Elapsed;
-                                response = await _httpClient.SendAsync(manifestReq, manifestDeadline.Token);
+                                var firstSent = began.Elapsed;
+                                try
+                                {
+                                    response = await _httpClient.SendAsync(manifestReq, manifestDeadline.Token);
+                                    if (response.StatusCode == System.Net.HttpStatusCode.Conflict) await response.Content.LoadIntoBufferAsync();
+                                }
+                                finally { NoteManifestExchange(validator.ValidatorAddress, began.Elapsed - firstSent); }
                                 // Once, the manifest again carrying what this signer could not get from the others.
                                 if (response.StatusCode == System.Net.HttpStatusCode.Conflict
                                     && NeededOf(await response.Content.ReadAsStringAsync(manifestDeadline.Token), nonces) is { Count: > 0 } needed)
                                 {
                                     var again = VerifiedXCore.Bitcoin.FROST.FrostRound2Delivery.Build(nonces, carriedByLeader.Concat(needed));
                                     using var againReq = Make(again, LocalLeaderSignature(leaderAddress, FrostDkgLeaderAuth.SigningRound2ManifestMessage(sessionId, again)), true);
-                                    askedAt[validator.ValidatorAddress] = began.Elapsed;
-                                    response = await _httpClient.SendAsync(againReq, manifestDeadline.Token);
+                                    var againSent = began.Elapsed;
+                                    try { response = await _httpClient.SendAsync(againReq, manifestDeadline.Token); }
+                                    finally { NoteManifestExchange(validator.ValidatorAddress, began.Elapsed - againSent); }
                                 }
                             }
                             catch (OperationCanceledException) when (!postDeadline.IsCancellationRequested) { response = null; }
@@ -2148,7 +2167,7 @@ namespace VerifiedXCore.Bitcoin.Services
                         if (response == null)
                         {
                             using var wholeReq = Make(noncePayload, round2BodySignature, false);
-                            askedAt[validator.ValidatorAddress] = began.Elapsed;
+                            wholeSentAt[validator.ValidatorAddress] = began.Elapsed;
                             response = await _httpClient.SendAsync(wholeReq, postDeadline.Token);
                         }
                         

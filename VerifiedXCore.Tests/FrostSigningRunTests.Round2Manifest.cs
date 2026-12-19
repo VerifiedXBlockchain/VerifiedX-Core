@@ -227,6 +227,65 @@ namespace VerifiedXCore.Tests
             finally { (FrostRound2Delivery.SigningManifestThresholdBytes, FrostMPCService.SigningRound2Grace, FrostMPCService.SigningGrace) = prior; }
         }
 
+        /// <summary>One signer answers every manifest with a shortfall, each after a stall well past the pull budget, then the whole set at once.</summary>
+        private sealed class StallsItsManifests : HttpMessageHandler
+        {
+            public readonly Dictionary<string, string> AddressOf = new() { ["10.0.0.1"] = "xA", ["10.0.0.2"] = "xB", ["10.0.0.3"] = "xC", ["10.0.0.4"] = "xD" };
+            public string? Staller;
+            private readonly Dictionary<string, string> _own;
+            public StallsItsManifests() => _own = AddressOf.Values.ToDictionary(a => a, _ => FrostSigningMalformedCommitmentTests.Commitment());
+
+            protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+            {
+                var me = AddressOf[request.RequestUri!.Host];
+                var path = request.RequestUri.AbsolutePath;
+                var session = path.Split('/').Last();
+                object body = new { Success = true };
+                var status = HttpStatusCode.OK;
+                if (path.StartsWith("/frost/sign/round1/"))
+                    body = new Dictionary<string, object> { ["Success"] = true, ["SessionId"] = session, ["Nonces"] = new Dictionary<string, string> { [me] = _own[me] }, [FrostRound2Delivery.CapabilityField] = true };
+                else if (path.StartsWith("/frost/sign/round2/"))
+                {
+                    var manifest = request.Headers.TryGetValues(FrostRound2Delivery.FormHeader, out var form) && form.Single() == FrostRound2Delivery.ManifestForm;
+                    lock (this) Staller ??= me;
+                    if (manifest && me == Staller)
+                    {
+                        await Task.Delay(TimeSpan.FromMilliseconds(700), ct);                 // far past the pull budget
+                        var other = ((JObject)JObject.Parse(await request.Content!.ReadAsStringAsync(ct))["Hashes"]!).Properties().Select(p => p.Name).First(a => a != me);
+                        status = HttpStatusCode.Conflict;
+                        body = new Dictionary<string, object> { ["Success"] = false, [FrostRound2Delivery.NeedField] = new[] { other } };
+                    }
+                    else body = new { Success = true, ShareGenerated = true, SignatureShare = FrostTestShares.Of(me), SessionId = session };
+                }
+                return new HttpResponseMessage(status) { Content = new StringContent(JsonConvert.SerializeObject(body), Encoding.UTF8, "application/json") };
+            }
+        }
+
+        /// <summary>
+        /// A signer that stalls its manifest exchanges (each shortfall answered long after its pulls could have taken) and then
+        /// answers the whole set at once is still named late: its own delay is counted across the round, while what the
+        /// leader took before sending it the whole set is not.
+        /// </summary>
+        [Fact]
+        public async Task ASignerThatStallsItsManifestExchanges_IsStillNamedLate()
+        {
+            var prior = (FrostRound2Delivery.SigningManifestThresholdBytes, FrostRound2Delivery.SigningPullBudget, FrostMPCService.SigningGrace);
+            FrostRound2Delivery.SigningManifestThresholdBytes = 1;
+            FrostRound2Delivery.SigningPullBudget = TimeSpan.FromMilliseconds(100);
+            FrostMPCService.SigningGrace = TimeSpan.FromMilliseconds(500);
+            try
+            {
+                var handler = new StallsItsManifests();
+                FrostMPCService.SigningHttpForTests = new HttpClient(handler);
+                Globals.FrostFFIAvailable = true;
+                var outcome = await FrostMPCService.CoordinateSigningCeremony(new string('a', 64), KeyUid, Holders("xA", "xB", "xC", "xD"), 51);
+
+                Assert.Contains(handler.Staller!, outcome.LateHolders);                  // two stalls of 0.6 s beyond its pulls
+                Assert.Empty(outcome.LateHolders.Where(h => h != handler.Staller));
+            }
+            finally { (FrostRound2Delivery.SigningManifestThresholdBytes, FrostRound2Delivery.SigningPullBudget, FrostMPCService.SigningGrace) = prior; }
+        }
+
         [Fact]
         public async Task ASmallSigningSet_IsPostedWhole_AsBefore()
         {
