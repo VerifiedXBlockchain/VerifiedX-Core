@@ -286,6 +286,60 @@ namespace VerifiedXCore.Tests
             finally { (FrostRound2Delivery.SigningManifestThresholdBytes, FrostRound2Delivery.SigningPullBudget, FrostMPCService.SigningGrace) = prior; }
         }
 
+        /// <summary>One signer's manifest post never answers, but its share is there to be polled for.</summary>
+        private sealed class PostHangsSharePolled : HttpMessageHandler
+        {
+            public readonly Dictionary<string, string> AddressOf = new() { ["10.0.0.1"] = "xA", ["10.0.0.2"] = "xB", ["10.0.0.3"] = "xC", ["10.0.0.4"] = "xD" };
+            public string? Hung;
+            private readonly Dictionary<string, string> _own;
+            public PostHangsSharePolled() => _own = AddressOf.Values.ToDictionary(a => a, _ => FrostSigningMalformedCommitmentTests.Commitment());
+
+            protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+            {
+                var me = AddressOf[request.RequestUri!.Host];
+                var path = request.RequestUri.AbsolutePath;
+                var session = path.Split('/').Last();
+                object body = new { Success = true };
+                if (path.StartsWith("/frost/sign/round1/"))
+                    body = new Dictionary<string, object> { ["Success"] = true, ["SessionId"] = session, ["Nonces"] = new Dictionary<string, string> { [me] = _own[me] }, [FrostRound2Delivery.CapabilityField] = true };
+                else if (path.StartsWith("/frost/sign/round2/"))
+                {
+                    lock (this) Hung ??= me;
+                    if (me == Hung) await Task.Delay(TimeSpan.FromSeconds(30), ct);   // its post never answers
+                    body = new { Success = true, ShareGenerated = false, SessionId = session }; // every share comes by the poll
+                }
+                else if (path.StartsWith("/frost/sign/share/"))
+                    body = new { Success = true, SessionId = session, Shares = new Dictionary<string, string> { [me] = FrostTestShares.Of(me) } };
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(JsonConvert.SerializeObject(body), Encoding.UTF8, "application/json") };
+            }
+        }
+
+        /// <summary>
+        /// A signer whose share the leader collects by polling while its manifest post still waits is not charged for the
+        /// wait after its share came: its delay stops when its share is in.
+        /// </summary>
+        [Fact]
+        public async Task ASignerWhoseShareIsPolledWhileItsManifestPostWaits_IsNotChargedPastItsShare()
+        {
+            var prior = (FrostRound2Delivery.SigningManifestThresholdBytes, FrostRound2Delivery.SigningPullBudget, FrostMPCService.SigningGrace, FrostMPCService.ManifestShareOfRound2);
+            FrostRound2Delivery.SigningManifestThresholdBytes = 1;
+            // Every share is polled at about 4 s (half the set then): the hung signer's too. Its post is cut at 7 s, more than
+            // the pull budget (5 s) after it was sent, but its share was in at 4 s, within it.
+            FrostMPCService.SigningGrace = TimeSpan.FromMilliseconds(300);
+            FrostMPCService.ManifestShareOfRound2 = TimeSpan.FromSeconds(7);
+            try
+            {
+                var handler = new PostHangsSharePolled();
+                FrostMPCService.SigningHttpForTests = new HttpClient(handler);
+                Globals.FrostFFIAvailable = true;
+                var outcome = await FrostMPCService.CoordinateSigningCeremony(new string('a', 64), KeyUid, Holders("xA", "xB", "xC", "xD"), 51);
+
+                Assert.NotNull(handler.Hung);
+                Assert.DoesNotContain(handler.Hung!, outcome.LateHolders);
+            }
+            finally { (FrostRound2Delivery.SigningManifestThresholdBytes, FrostRound2Delivery.SigningPullBudget, FrostMPCService.SigningGrace, FrostMPCService.ManifestShareOfRound2) = prior; }
+        }
+
         [Fact]
         public async Task ASmallSigningSet_IsPostedWhole_AsBefore()
         {

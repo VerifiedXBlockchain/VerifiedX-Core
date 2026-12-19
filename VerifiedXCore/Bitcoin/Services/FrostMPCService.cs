@@ -2083,8 +2083,12 @@ namespace VerifiedXCore.Bitcoin.Services
                 // and a signer that stalls its manifest exchanges is.
                 var manifestDelay = new System.Collections.Concurrent.ConcurrentDictionary<string, TimeSpan>(StringComparer.Ordinal);
                 var wholeSentAt = new System.Collections.Concurrent.ConcurrentDictionary<string, TimeSpan>(StringComparer.Ordinal);
-                void NoteManifestExchange(string holder, TimeSpan took)
+                void NoteManifestExchange(string holder, TimeSpan sentAt)
                 {
+                    // Until the exchange ended, or the signer's share came (a poll may collect it while its post still waits).
+                    var ended = began.Elapsed;
+                    lock (shares) if (sharedAt.TryGetValue(holder, out var shared) && shared < ended) ended = shared;
+                    var took = ended > sentAt ? ended - sentAt : TimeSpan.Zero;
                     var beyond = took - VerifiedXCore.Bitcoin.FROST.FrostRound2Delivery.SigningPullBudget;
                     manifestDelay.AddOrUpdate(holder, beyond > TimeSpan.Zero ? beyond : TimeSpan.Zero, (_, sum) => sum + (beyond > TimeSpan.Zero ? beyond : TimeSpan.Zero));
                 }
@@ -2148,7 +2152,7 @@ namespace VerifiedXCore.Bitcoin.Services
                                     response = await _httpClient.SendAsync(manifestReq, manifestDeadline.Token);
                                     if (response.StatusCode == System.Net.HttpStatusCode.Conflict) await response.Content.LoadIntoBufferAsync();
                                 }
-                                finally { NoteManifestExchange(validator.ValidatorAddress, began.Elapsed - firstSent); }
+                                finally { NoteManifestExchange(validator.ValidatorAddress, firstSent); }
                                 // Once, the manifest again carrying what this signer could not get from the others.
                                 if (response.StatusCode == System.Net.HttpStatusCode.Conflict
                                     && NeededOf(await response.Content.ReadAsStringAsync(manifestDeadline.Token), nonces) is { Count: > 0 } needed)
@@ -2157,7 +2161,7 @@ namespace VerifiedXCore.Bitcoin.Services
                                     using var againReq = Make(again, LocalLeaderSignature(leaderAddress, FrostDkgLeaderAuth.SigningRound2ManifestMessage(sessionId, again)), true);
                                     var againSent = began.Elapsed;
                                     try { response = await _httpClient.SendAsync(againReq, manifestDeadline.Token); }
-                                    finally { NoteManifestExchange(validator.ValidatorAddress, began.Elapsed - againSent); }
+                                    finally { NoteManifestExchange(validator.ValidatorAddress, againSent); }
                                 }
                             }
                             catch (OperationCanceledException) when (!postDeadline.IsCancellationRequested) { response = null; }
