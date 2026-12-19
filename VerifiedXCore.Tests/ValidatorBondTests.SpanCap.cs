@@ -52,6 +52,11 @@ namespace VerifiedXCore.Tests
                     (ok, why) = await Verify(LifecycleTx(v, type), 330);
                     Assert.False(ok);
                     Assert.Contains($"exited and come back {ValidatorBond.MaxClosedSpans} times", why);
+                    // Mempool admission, with no block height: judged at the block after the tip (321).
+                    Assert.Equal(320, Globals.LastBlock.Height);
+                    (ok, why) = await TransactionValidatorService.VerifyTX(LifecycleTx(v, type));
+                    Assert.False(ok);
+                    Assert.Contains($"exited and come back {ValidatorBond.MaxClosedSpans} times", why);
                 }
 
                 // Applied anyway: the exit stands and the row keeps no more spans.
@@ -64,6 +69,11 @@ namespace VerifiedXCore.Tests
                 Globals.CsReportV3RulesHeight = long.MaxValue;
                 (ok, why) = await Verify(LifecycleTx(v, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT), 340);
                 Assert.True(ok, why);
+                foreach (var type in new[] { TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, TransactionType.VBTC_V2_VALIDATOR_REGISTER })
+                {
+                    (ok, why) = await TransactionValidatorService.VerifyTX(LifecycleTx(v, type));   // admission below the gate
+                    Assert.True(ok, why);
+                }
                 await Apply(340, LifecycleTx(v, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT));
                 row = ValidatorBond.Row(v.Address)!;
                 Assert.Equal(0, row.ExitHeight);
