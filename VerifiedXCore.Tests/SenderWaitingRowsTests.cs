@@ -25,6 +25,8 @@ namespace VerifiedXCore.Tests
         private const long Height = 5_000;
         private const string Sender = "xSenderOfManyWaitingRows000000001";
         private const int DataChars = 20_000;
+        /// <summary>The fee every waiting row of the fills pays: requests, cancels, creations and shields all pay one.</summary>
+        private const decimal Fee = 0.00001M;
 
         private readonly string _tempRoot;
         private readonly string? _priorCustomPath = Globals.CustomPath;
@@ -61,7 +63,7 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// The sender's waiting rows replaced by <paramref name="each"/> of every kind no per-sender limit holds, each
-        /// carrying <paramref name="chars"/> characters of data.
+        /// carrying <paramref name="chars"/> characters of data and paying a fee, as each of these kinds must.
         /// </summary>
         private static void FillWithUnlimitedKinds(int each, int chars, bool withShields = true)
         {
@@ -71,7 +73,7 @@ namespace VerifiedXCore.Tests
             if (withShields) kinds.Add(TransactionType.VFX_SHIELD);
             foreach (var kind in kinds)
                 for (var i = 0; i < each; i++)
-                    Pool.InsertSafe(Row(kind, nonce++, Padded(chars), amount: kind == TransactionType.VFX_SHIELD ? 0.01M : 0M));
+                    Pool.InsertSafe(Row(kind, nonce++, Padded(chars), amount: kind == TransactionType.VFX_SHIELD ? 0.01M : 0M, fee: Fee));
         }
 
         /// <summary>What <paramref name="work"/> allocates on this thread, measured on its second run (the first warms the store's cache).</summary>
@@ -146,11 +148,36 @@ namespace VerifiedXCore.Tests
         [Fact]
         public void AtAdmission_TheOverspendCheck_DoesNotGrowWithTheDataOfTheSendersOtherWaitingRows()
         {
-            // A VFX transfer shares no debit with fee-free requests, cancels and contract creations, and shares the VFX debit
-            // with the waiting shields, which are judged with it without their data: none is read whole.
+            // A VFX transfer shares the VFX debit with every waiting row (each pays a fee). The shields and cancels are judged
+            // without their data; the requests' and creations' data is read once for the tip, not for every later check.
             void Fill(int chars) => FillWithUnlimitedKinds(25, chars);
             DoesNotGrowWithTheData("the peer admission overspend check", Fill, () => Assert.False(TransactionData.DoubleSpendReplayCheck(Transfer(1M)).GetAwaiter().GetResult()));
             DoesNotGrowWithTheData("the submit route's overspend check", Fill, () => Assert.Null(TransactionData.PendingOverspendReason(Transfer(1M))));
+        }
+
+        /// <summary>
+        /// The waiting token-vote check (a holder's second vote on a topic is refused at admission) finds the keys reading
+        /// the votes whole finds, and reads each vote's data once for a tip, not for every later transaction of its sender.
+        /// </summary>
+        [Fact]
+        public void TheWaitingTokenVoteCheck_FindsTheKeysOfTheVotesReadWhole_AndReadsEachOnceForATip()
+        {
+            string Vote(int i, int chars) => JsonConvert.SerializeObject(new { Function = "TokenVoteTopicCast()", FromAddress = Sender, TopicUID = $"topic-{i}", Note = new string('p', chars) });
+            void Fill(int chars)
+            {
+                Pool.DeleteAll();
+                for (var i = 0; i < 25; i++)
+                    Pool.InsertSafe(Row(TransactionType.NFT_TX, i, Vote(i, chars), fee: Fee));
+                Pool.InsertSafe(Row(TransactionType.TX, 100, Vote(100, chars), fee: Fee)); // not a kind a vote is sent as
+            }
+            var probe = Row(TransactionType.NFT_TX, 999, "{}");
+            DoesNotGrowWithTheData("the waiting token-vote check", Fill, () => TransactionData.WaitingTokenVoteKeys(probe, Height + 1));
+
+            var readWhole = Pool.Find(x => x.FromAddress == Sender).ToList()
+                .Where(p => LedgerIntegrityRules.ContractFunctionTypes.Contains(p.TransactionType))
+                .Select(p => LedgerIntegrityRules.TokenVoteKey(p, Height + 1)).Where(k => k != null).ToHashSet();
+            Assert.Equal(25, readWhole.Count);
+            Assert.True(readWhole.SetEquals(TransactionData.WaitingTokenVoteKeys(probe, Height + 1)));
         }
 
         /// <summary>
@@ -208,17 +235,17 @@ namespace VerifiedXCore.Tests
         [Fact]
         public void TheDebitGuardOverRowsWithoutData_GivesTheVerdictOfTheRowsReadWhole()
         {
-            var shield = Row(TransactionType.VFX_SHIELD, 1, amount: 6M);                     // takes 6 of the sender's 10 VFX
+            var shield = Row(TransactionType.VFX_SHIELD, 1, amount: 6M, fee: Fee);           // takes 6 of the sender's 10 VFX
             var cancel = Row(TransactionType.VBTC_V2_WITHDRAWAL_CANCEL, 2);                 // takes nothing
-            var request = Row(TransactionType.VBTC_V2_WITHDRAWAL_REQUEST, 3);               // its debits are in its data
+            var request = Row(TransactionType.VBTC_V2_WITHDRAWAL_REQUEST, 3, fee: Fee);     // its debits are in its data
             var create = Row(TransactionType.VBTC_V2_CONTRACT_CREATE, 4, fee: 0.5M);        // a fee: shares the VFX debit
             foreach (var r in new[] { shield, cancel, request, create }) Pool.InsertSafe(r);
             var waiting = TransactionData.WaitingRows(Pool, x => x.FromAddress == Sender);
+            var readWhole = new List<string>();
 
             foreach (var (amount, fits) in new[] { (3M, true), (3.4M, true), (3.5M, false), (5M, false) })
             {
                 var tx = Transfer(amount);
-                var readWhole = new List<string>();
                 var lazy = SameBlockDebitGuard.CheckAgainstPending(tx, waiting.Select(w => w.WithoutData()), row =>
                 {
                     readWhole.Add(row.Hash);
@@ -227,14 +254,24 @@ namespace VerifiedXCore.Tests
                 var whole = SameBlockDebitGuard.CheckAgainstPending(tx, Pool.Find(x => x.FromAddress == Sender).ToList());
                 Assert.Equal(whole, lazy);
                 Assert.Equal(fits, lazy.Ok);
-                // The shield and the creation share the VFX debit and are judged with it. Only the creation is read whole: its
-                // judging reads its data, the shield's does not. The cancel and the request share nothing and are not read.
-                Assert.Equal(new[] { create.Hash }, readWhole);
                 Assert.Equal(fits, TransactionData.PendingOverspendReason(tx) == null);
             }
+            // The shield, the request and the creation share the VFX debit and are judged with it. The request and the
+            // creation are read whole, once for this tip (their judging reads their data); the shield is judged without its
+            // data. The cancel shares nothing and is not read.
+            Assert.Equal(new[] { request.Hash, create.Hash }.OrderBy(h => h), readWhole.OrderBy(h => h));
+
+            // At the next tip they are read again, once.
+            readWhole.Clear();
+            Globals.LastBlock = new Block { Height = Height + 1 };
+            for (var i = 0; i < 3; i++)
+                SameBlockDebitGuard.CheckAgainstPending(Transfer(3M), waiting.Select(w => w.WithoutData()), row => { readWhole.Add(row.Hash); return Pool.FindById(row.Id); });
+            Assert.Equal(new[] { request.Hash, create.Hash }.OrderBy(h => h), readWhole.OrderBy(h => h));
+            Globals.LastBlock = new Block { Height = Height };
 
             // A transaction whose debit is read from its data reads whole the waiting rows whose debits are too.
             var vbtc = Row(TransactionType.VBTC_V2_TRANSFER, 9, JsonConvert.SerializeObject(new { Function = "TransferVBTCV2()", ContractUID = "vault:1", Amount = 0.1M, ToAddress = "xSomeoneElse00000000000000000000001" }));
+            SameBlockDebitGuard.WaitingFacts.Clear();
             var readForVbtc = new List<string>();
             var lazyVbtc = SameBlockDebitGuard.CheckAgainstPending(vbtc, waiting.Select(w => w.WithoutData()), row => { readForVbtc.Add(row.Hash); return Pool.FindById(row.Id); });
             Assert.Equal(SameBlockDebitGuard.CheckAgainstPending(vbtc, Pool.Find(x => x.FromAddress == Sender).ToList()), lazyVbtc);

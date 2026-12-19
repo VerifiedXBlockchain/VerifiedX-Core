@@ -1372,11 +1372,7 @@ namespace VerifiedXCore.Services
                                             if (blockHeight == null && !blockDownloads && !blockVerify
                                                 && (Globals.LastBlock?.Height ?? 0) + 1 >= Globals.VoteTopicRulesHeight
                                                 && LedgerIntegrityRules.TokenVoteKey(txRequest, dataReaderHeight) is { } voteKey
-                                                && TransactionData.GetPool() is { } votePool
-                                                // Only the kinds a vote is sent as are read whole: TokenVoteKey reads no other.
-                                                && TransactionData.WholeRows(votePool, TransactionData.WaitingRows(votePool, x => x.FromAddress == txRequest.FromAddress && x.Hash != txRequest.Hash)
-                                                        .Where(w => LedgerIntegrityRules.ContractFunctionTypes.Contains(w.TransactionType)))
-                                                    .Any(p => LedgerIntegrityRules.TokenVoteKey(p, dataReaderHeight) == voteKey))
+                                                && TransactionData.WaitingTokenVoteKeys(txRequest, dataReaderHeight).Contains(voteKey))
                                                 return (txResult, $"{LedgerIntegrityRules.TokenVotedTwiceInBlock}: this holder's vote on this topic is already pending.");
 
                                             break;

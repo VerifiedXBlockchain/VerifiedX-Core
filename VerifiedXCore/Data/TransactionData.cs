@@ -443,6 +443,37 @@ namespace VerifiedXCore.Data
             return whole;
         }
 
+        /// <summary>A waiting transaction's token-vote key (LedgerIntegrityRules.TokenVoteKey), null when it carries none.</summary>
+        internal sealed record TokenVoteKeyRead(string? Key);
+
+        /// <summary>The token-vote keys of waiting transactions, read once for each tip (TokenVoteKey reads at the tip + 1).</summary>
+        internal static readonly PerTipCache<TokenVoteKeyRead> WaitingTokenVoteKeyReads = new();
+
+        /// <summary>
+        /// The token-vote keys of <paramref name="tx"/>'s sender's other waiting transactions, read at
+        /// <paramref name="height"/> (admission: the tip + 1). Only the kinds a vote is sent as are read
+        /// (LedgerIntegrityRules.TokenVoteKey reads no other), each one's Data once for each tip.
+        /// </summary>
+        internal static HashSet<string> WaitingTokenVoteKeys(Transaction tx, long height)
+        {
+            var keys = new HashSet<string>(StringComparer.Ordinal);
+            var pool = GetPool();
+            if (pool == null) return keys;
+            foreach (var row in WaitingRows(pool, x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash)
+                         .Where(w => LedgerIntegrityRules.ContractFunctionTypes.Contains(w.TransactionType)))
+            {
+                var read = WaitingTokenVoteKeyReads.Get(row.Hash);
+                if (read == null)
+                {
+                    if (pool.FindById(row.Id) is not { } whole) continue;
+                    read = new TokenVoteKeyRead(LedgerIntegrityRules.TokenVoteKey(whole, height));
+                    WaitingTokenVoteKeyReads.Put(row.Hash, read);
+                }
+                if (read.Key != null) keys.Add(read.Key);
+            }
+            return keys;
+        }
+
         /// <summary>
         /// Bridge locks from <paramref name="tx"/>'s sender waiting in the mempool ahead of it: every other one for a
         /// transaction not in the pool, and for one that is, those that arrived before it (by row id, which this node
