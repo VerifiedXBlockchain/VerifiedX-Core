@@ -331,7 +331,7 @@ namespace VerifiedXCore.P2P
                 return;
 
             var MedianBandWidth = Length % 2 == 0 ? .5 * (PeersWithSamples[Length / 2 - 1].BandWidth + PeersWithSamples[Length / 2].BandWidth) :
-                PeersWithSamples[Length / 2 - 1].BandWidth;
+                PeersWithSamples[Length / 2].BandWidth;
 
             foreach (var peer in PeersWithSamples.Where(x => x.BandWidth < .5 * MedianBandWidth))
                 await RemoveNode(peer.Node);                        
@@ -803,6 +803,7 @@ namespace VerifiedXCore.P2P
                     if(blockSpan != "0")
                     {
                         // VX-20: bounded (it decompressed without limit, so a small reply could allocate gigabytes).
+                        blockSize = blockSpan.Length; // what was received, not what the blocks say of their size
                         var blockSpanList = DecodeBlockSpan(blockSpan);
                         if(blockSpanList?.Count > 0)
                         {
@@ -866,7 +867,9 @@ namespace VerifiedXCore.P2P
                 Block = await node.Connection.InvokeCoreAsync<Block>("SendBlock", args: new object?[] { height - 1 }, source.Token);
                 if (Block != null)
                 {
-                    blockSize = Block.Size;
+                    // What was received, measured here: a block's own Size is not in its hash, so the peer sets it.
+                    var received = BlockStaging.LocalSize(Block);
+                    blockSize = received == long.MaxValue ? 0 : received;
                     if (Block.Height == height)
                         return Block;
                 }

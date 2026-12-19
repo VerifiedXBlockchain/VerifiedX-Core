@@ -194,6 +194,8 @@ namespace VerifiedXCore.Tests
             /// <summary>A peer that answers the tip's next block correctly but only after <see cref="SlowBy"/>.</summary>
             public static string? Slow;
             public static TimeSpan SlowBy;
+            /// <summary>The Size the answered block claims for itself (0: none).</summary>
+            public static long ClaimedSize;
 
             public async Task<Block> SendBlock(long previous)
             {
@@ -204,7 +206,7 @@ namespace VerifiedXCore.Tests
                     await Held.Task;
                 else if (peer == Slow)
                     await Task.Delay(SlowBy);
-                return new Block { Height = height, Hash = $"refused-{peer}-{Guid.NewGuid():N}", PrevHash = "0", ChainRefId = "x", Transactions = new List<Transaction>() };
+                return new Block { Height = height, Hash = $"refused-{peer}-{Guid.NewGuid():N}", PrevHash = "0", ChainRefId = "x", Size = ClaimedSize, Transactions = new List<Transaction>() };
             }
         }
 
@@ -391,6 +393,89 @@ namespace VerifiedXCore.Tests
                 Globals.LastBlock = priorTip;
                 Globals.IsChainSynced = priorSynced;
                 P2PClient.UpdateMaxHeight(priorMax);
+            }
+        }
+
+        /// <summary>Peers' hubs on one loopback port (<see cref="BlockPeerHub"/>), and a way to dial one as the node does.</summary>
+        private static (Microsoft.AspNetCore.Hosting.IWebHost Host, Func<string, long, Task<NodeInfo>> Connect, List<HubConnection> Connections) BlockPeers()
+        {
+            var host = new Microsoft.AspNetCore.Hosting.WebHostBuilder()
+                .UseKestrel(options => options.Listen(System.Net.IPAddress.Loopback, 0))
+                .ConfigureServices(services => { services.AddRouting(); services.AddSignalR(o => o.MaximumParallelInvocationsPerClient = 200); })
+                .Configure(app => { app.UseRouting(); app.UseEndpoints(endpoints => endpoints.MapHub<BlockPeerHub>("/blockchain")); })
+                .Build();
+            host.Start();
+            var port = new Uri(host.ServerFeatures.Get<Microsoft.AspNetCore.Hosting.Server.Features.IServerAddressesFeature>()!.Addresses.First()).Port;
+            var connections = new List<HubConnection>();
+            async Task<NodeInfo> Connect(string ip, long height)
+            {
+                var connection = new HubConnectionBuilder().WithBoundedReplies()
+                    .WithUrl($"http://127.0.0.1:{port}/blockchain?peer={ip}", options =>
+                    {
+                        options.Transports = HubTransports.Allowed;
+                        options.StayAtItsHost();
+                    })
+                    .Build();
+                await connection.StartAsync();
+                connections.Add(connection);
+                return new NodeInfo { NodeIP = ip, NodeHeight = height, Connection = connection };
+            }
+            return (host, Connect, connections);
+        }
+
+        [Fact]
+        public async Task What_a_peer_sent_counts_by_its_measured_length_not_by_the_size_its_block_claims()
+        {
+            BlockPeerHub.AnsweredAtOnce = 3_001;
+            BlockPeerHub.ClaimedSize = 2_000_000;
+            var (host, connect, connections) = BlockPeers();
+            try
+            {
+                var node = await connect("10.0.0.1", 3_001);
+                var block = await P2PClient.GetBlock(3_001, node);
+
+                Assert.NotNull(block);
+                Assert.Equal(2_000_000, block.Size);
+                Assert.Equal(BlockStaging.LocalSize(block), node.TotalDataSent);
+                Assert.True(node.TotalDataSent < 10_000);
+            }
+            finally
+            {
+                BlockPeerHub.ClaimedSize = 0;
+                foreach (var connection in connections) await connection.DisposeAsync();
+                await host.StopAsync(TimeSpan.FromSeconds(2));
+                host.Dispose();
+            }
+        }
+
+        [Fact]
+        public async Task With_an_odd_number_of_peers_sampled_the_one_below_half_the_median_bandwidth_is_dropped()
+        {
+            var priorNodes = Globals.Nodes.ToArray();
+            var (host, connect, connections) = BlockPeers();
+            try
+            {
+                Globals.Nodes.Clear();
+                // Bandwidth as GetBlock accumulates it: bytes received over the milliseconds the answers took.
+                foreach (var (ip, bytes) in new[] { ("10.0.0.1", 10_000_000L), ("10.0.0.2", 12_000_000L), ("10.0.0.3", 1_000_000L) })
+                {
+                    var node = await connect(ip, 1_000);
+                    node.SendingBlockTime = 61_000;
+                    node.TotalDataSent = bytes;
+                    Globals.Nodes[ip] = node;
+                }
+
+                await P2PClient.DropLowBandwidthPeers();
+
+                Assert.Equal(new[] { "10.0.0.1", "10.0.0.2" }, Globals.Nodes.Keys.OrderBy(x => x, StringComparer.Ordinal));
+            }
+            finally
+            {
+                Globals.Nodes.Clear();
+                foreach (var (ip, node) in priorNodes) Globals.Nodes[ip] = node;
+                foreach (var connection in connections) await connection.DisposeAsync();
+                await host.StopAsync(TimeSpan.FromSeconds(2));
+                host.Dispose();
             }
         }
 
