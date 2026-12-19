@@ -414,7 +414,7 @@ namespace VerifiedXCore.Services
                 var shares = judgedAt < Globals.VaultRemainderMinimumHeight || tx.TransactionType != TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK
                     ? new List<(string, string, decimal)>()
                     : Bitcoin.Attestation.BtcVaultLedger.PoolUnlockShares(tx, judgedAt);
-                return new DataFacts(GetDebits(tx, height), IsReserveRecover(tx), IsReserveRegister(tx), shares, SameBlockDebitGuard.IsVbtcTransfer(tx));
+                return new DataFacts(GetDebits(tx, height), IsReserveRecover(tx), SameBlockDebitGuard.IsReserveRegister(tx), shares, SameBlockDebitGuard.IsVbtcTransfer(tx));
             }
         }
 
