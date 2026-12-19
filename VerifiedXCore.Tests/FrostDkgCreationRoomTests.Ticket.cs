@@ -94,6 +94,45 @@ namespace VerifiedXCore.Tests
             Assert.Equal(FrostSessionStorage.MAX_DKG_SESSIONS, UnderWay());
         }
 
+        /// <summary>
+        /// The race itself: an eviction that has chosen a ceremony waits while a share batch holds that ceremony's step
+        /// lock and completes it; let go, it finds the ceremony has its shares and gives up the next lowest instead.
+        /// </summary>
+        [Fact]
+        public async Task AnEvictionWaitingOnAShareBatchThatCompletesTheCeremony_LeavesItsSharesAlone()
+        {
+            FrostSessionStorage.DKGSessions.Clear();
+            var now = TimeUtil.GetTime();
+            for (var i = 0; i < FrostSessionStorage.MAX_DKG_SESSIONS; i++)
+            {
+                var leader = "xFill" + (i / FrostSessionStorage.MAX_DKG_SESSIONS_PER_LEADER);
+                if (i % FrostSessionStorage.MAX_DKG_SESSIONS_PER_LEADER == 0) Holds(leader, 0.04M);
+                Place(leader, $"10.0.{i / FrostSessionStorage.MAX_DKG_SESSIONS_PER_LEADER}.0/24");
+            }
+            var owner = NewKey();
+            Holds(owner.Address, 1M);
+            var chosen = FrostSessionStorage.DkgPlaceToTake(FrostSessionStorage.DKGSessions.Values, now, owner.Address)!;
+            var kept = Place(owner.Address, "10.9.0.0/24");
+            DKGSession? gaveUp = null;
+            Task<bool> settle;
+
+            lock (chosen.StageGate) // a share batch is moving the chosen ceremony on
+            {
+                settle = Task.Run(() => FrostSessionStorage.SettleDkgPlace(chosen, kept, now, out gaveUp));
+                System.Threading.Thread.Sleep(500);
+                Assert.False(settle.IsCompleted);   // the eviction waits on the ceremony's step lock
+                chosen.ReceivedSharesJson.TryAdd("xDealer", "share");
+                FrostSessionStorage.MarkDkgStage(chosen, FrostSessionStorage.DkgStage.SharesIn);
+            }
+
+            Assert.True(await settle);
+            Assert.NotNull(gaveUp);
+            Assert.NotSame(chosen, gaveUp);
+            Assert.False(chosen.IsAborted);
+            Assert.Equal("share", chosen.ReceivedSharesJson["xDealer"]);
+            Assert.Equal(FrostSessionStorage.MAX_DKG_SESSIONS, UnderWay());
+        }
+
         /// <summary>Through /frost/dkg/start: a room full of keys holding far more lets in an owner that spent a fee.</summary>
         [Fact]
         public async Task AFullRoomOfRichKeys_GivesAPlaceToAnOwnerThatSpentAFee()
