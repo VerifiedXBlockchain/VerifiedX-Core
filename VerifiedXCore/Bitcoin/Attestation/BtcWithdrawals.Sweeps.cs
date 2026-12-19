@@ -335,7 +335,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                             var held = VBTCBridgeLockState.GetByLockId(allocation.LockId);
                             if (held == null || held.IsBlacklisted) continue;
                             var sats = Math.Min(back - restored, Math.Min(SatsOf(allocation.UnlockAmount), held.UnlockedAmountSats));
-                            if (sats <= 0 || !VBTCBridgeLockState.RestoreUnlock(allocation.LockId, sats / BtcAttestBalance.SatsPerBtc, sats, vfxHeight)) continue;
+                            if (sats <= 0 || !VBTCBridgeLockState.RestoreUnlock(allocation.LockId, sats / BtcAttestBalance.SatsPerBtc, sats, vfxHeight, VBTCBridgeLockState.LocksDrawnBy(exit, vfxHeight))) continue;
                             restored += sats;
                             if (vfxHeight >= Globals.ExitShareGivenBackHeight)
                                 (row.ShareGivenBackOnLocks ??= new()).Add(new PoolUnlockAllocation

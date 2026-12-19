@@ -250,10 +250,11 @@ namespace VerifiedXCore.Bitcoin.Models
         /// satoshi and less than the vault's smallest position (BtcVaultLedger.MinPositionBtc), which no draw may leave,
         /// goes to another open lock of the vault that has at least as much drawn (the first by lock id), and the lock
         /// stays as it is; only when there is none is the lock itself given it back. A lock an exit not yet finished drew
-        /// on (<see cref="ReservedByOpenExits"/>) is not given it: that exit may still give back what it drew there, and
-        /// what it gives back is held to the lock's drawn amount.
+        /// on (<see cref="ReservedByOpenExits"/>) is not given it, nor one the giving exit itself drew on
+        /// (<paramref name="givingExitDrew"/>, <see cref="LocksDrawnBy"/>): that exit may still give back what it drew
+        /// there, as the giving one may later in the same pass, and what it gives back is held to the lock's drawn amount.
         /// </summary>
-        public static bool RestoreUnlock(string lockId, decimal restoreAmount, long restoreSats, long height)
+        public static bool RestoreUnlock(string lockId, decimal restoreAmount, long restoreSats, long height, IReadOnlyCollection<string> givingExitDrew)
         {
             var col = GetCollection();
             var rec = col.FindOne(x => x.LockId == lockId);
@@ -265,7 +266,7 @@ namespace VerifiedXCore.Bitcoin.Models
                     .Where(x => !string.Equals(x.LockId, lockId, StringComparison.Ordinal) && x.UnlockedAmount >= restoreAmount && x.UnlockedAmountSats >= restoreSats)
                     .OrderBy(x => x.LockId, StringComparer.Ordinal).ToList() is { Count: > 0 } candidates
                 && ReservedByOpenExits(rec.SmartContractUID, height) is var reserved
-                && candidates.FirstOrDefault(x => !reserved.Contains(x.LockId)) is { } instead)
+                && candidates.FirstOrDefault(x => !reserved.Contains(x.LockId) && !givingExitDrew.Contains(x.LockId, StringComparer.Ordinal)) is { } instead)
                 rec = instead;
             rec.UnlockedAmount = Math.Max(0, rec.UnlockedAmount - restoreAmount);
             rec.UnlockedAmountSats = Math.Max(0, rec.UnlockedAmountSats - restoreSats);
@@ -285,10 +286,13 @@ namespace VerifiedXCore.Bitcoin.Models
                 .Concat(Attestation.BtcAttestStore.WithdrawalsOf(scUID, Attestation.VaultWithdrawalState.Pinned))
                 .Concat(Attestation.BtcAttestStore.SharesStillOwed(scUID));
             foreach (var burn in parts.Where(p => p.IsBridgeExit && !string.IsNullOrEmpty(p.ExitBurnHash)).Select(p => p.ExitBurnHash!).Distinct(StringComparer.Ordinal))
-                foreach (var allocation in Attestation.BtcWithdrawals.GivenBackAllocationsOf(VBTCBridgeBtcExitState.GetByBurnHash(burn), height))
-                    if (!string.IsNullOrEmpty(allocation.LockId)) reserved.Add(allocation.LockId);
+                reserved.UnionWith(LocksDrawnBy(VBTCBridgeBtcExitState.GetByBurnHash(burn), height));
             return reserved;
         }
+
+        /// <summary>The locks an exit drew on, as its give-backs name them (BtcWithdrawals.GivenBackAllocationsOf); empty for none.</summary>
+        public static HashSet<string> LocksDrawnBy(VBTCBridgeBtcExitState? exit, long height) =>
+            Attestation.BtcWithdrawals.GivenBackAllocationsOf(exit, height).Select(a => a.LockId).Where(id => !string.IsNullOrEmpty(id)).ToHashSet(StringComparer.Ordinal);
 
         /// <summary>
         /// Returns the total amount of vBTC currently available in the bridge lock pool.

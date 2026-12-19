@@ -127,6 +127,46 @@ namespace VerifiedXCore.Tests
             finally { Globals.BridgeGiveBackMinimumHeight = _priorGiveBackMinimum; }
         }
 
+        /// <summary>
+        /// One exit draws two locks: a little of one, which a pool unlock then empties, and part of the other. When it
+        /// expires its first give-back would reopen the emptied lock below the minimum; the other lock, which the same exit
+        /// is about to give back to, is not given it (its own give-back would then take back less than it drew). The
+        /// emptied lock is reopened instead, and the pool holds all the exit drew.
+        /// </summary>
+        [Fact]
+        public async Task FromTheHeight_AnExitWithTwoLocks_DoesNotGiveOneLocksGiveBackToItsOther_AndThePoolIsWhole()
+        {
+            try
+            {
+                await Start();
+                var vault = await CreateVault(H1 + 1);
+                await Deposit(vault.Script, 1_000_000);
+                var small = await Lock(vault.Uid, 0.0006M);
+                var other = await Lock(vault.Uid, 0.002M);
+                await Mine(Request(vault.Uid, 0.001M)); // holds the vault's only coin, so the exit is never pinned
+                var poolAtStart = VBTCBridgeLockState.GetTotalAvailableAmount();
+                var burn = NewBurn();
+                await Apply(Tip + 1, Exit(burn, BtcDest, (small, vault.Uid, 0.00005M), (other, vault.Uid, 0.001M)));
+                var mined = Tip;
+                await Apply(Tip + 1, SignedBy(Caster, Caster.Address, TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK, new
+                {
+                    Function = "VBTCBridgePoolUnlock()", ExitBurnTxHash = NewBurn(), VfxDestinationAddress = _holder.Address,
+                    TotalAmount = 0.00055M, TotalAmountSats = 55_000L,
+                    Allocations = new List<PoolUnlockAllocation> { new() { LockId = small, SmartContractUID = vault.Uid, UnlockAmount = 0.00055M } },
+                }, free: true));
+                Assert.Equal(0.001M, VBTCBridgeLockState.GetByLockId(other)!.UnlockedAmount);
+                Globals.BridgeGiveBackMinimumHeight = mined + 1;
+
+                await Apply(mined + VBTCWithdrawalRequest.EXPIRY_BLOCKS + 1);
+
+                Assert.StartsWith("FAILED:expired@", Record(burn).BtcTxHash);
+                Assert.Equal(0M, VBTCBridgeLockState.GetByLockId(other)!.UnlockedAmount);      // given back whole
+                Assert.Equal(0.00005M, VBTCBridgeLockState.GetByLockId(small)!.RemainingAmount); // reopened: nowhere else to go
+                Assert.Equal(poolAtStart - 0.00055M, VBTCBridgeLockState.GetTotalAvailableAmount()); // only the pool unlock left it
+            }
+            finally { Globals.BridgeGiveBackMinimumHeight = _priorGiveBackMinimum; }
+        }
+
         [Fact]
         public async Task BelowTheHeight_AnExitFailedByRule_ReopensTheLockBelowTheMinimum_AsBefore()
         {
