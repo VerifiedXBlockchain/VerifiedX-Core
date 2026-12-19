@@ -926,6 +926,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // A move's key made on another branch is taken like any re-key's (recorded retired, its coins swept to the current
             // key), under the same rule: the set its owner named for that move.
             if (s3c && !MoveActive(vfxHeight)) return "an S3C vault's key is not replaced by the chain";
+            // A public key's keys from other branches are uncapped from ReplacedKeyCoinsHeight: each needs two thirds of the
+            // seats. An S3C set may be three validators: its keys from another branch stay within the cap, or a set named once
+            // could add a watched row each block for good.
+            if (s3c && siblingOf != null && BtcAttestStore.ScriptRowsForVault(rekey.ContractUID, db).Count(k => k.SiblingOfScriptHex == siblingOf.ScriptHex) >= MaxSiblingsPerKey)
+                return $"vault {rekey.ContractUID} already records {MaxSiblingsPerKey} keys made on other branches for its key of generation {siblingOf.Generation}";
 
             var proof = FrostDkgAttestation.ParseProof(rekey.DKGProof);
             if (proof == null) return "the re-key carries no key ceremony proof";
@@ -935,6 +940,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // named for this move (one replaced since may have made it there, and Bitcoin may be paid to it).
             if (s3c && (!(replaced.MoveRequestedAtVfxHeight > 0) || !MoveNamed(replaced, proof.Participants, anyNamedBefore: siblingOf != null)))
                 return "An S3C vault's new key is held by exactly the S3C validators its owner's move request names.";
+            // ... and the owner that named it still owns the vault: a move opened before the vault changed hands is not
+            // finished for its new owner, who names its own set. (A key from another branch is recorded retired, its coins
+            // swept to the vault's current key: recording it pays none of its holders.)
+            if (s3c && siblingOf == null && !string.Equals(replaced.MoveRequestedBy, vault.OwnerAddress, StringComparison.Ordinal))
+                return "This move was opened by an earlier owner of the vault; its owner now opens its own.";
             if (s3c && !string.Equals(proof.Owner, vault.OwnerAddress, StringComparison.Ordinal))
                 return "An S3C vault's new key is made in a ceremony its owner leads.";
             // One text per proof, so a pending re-key cannot be copied with its proof re-spelled or padded under another hash:

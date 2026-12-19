@@ -3919,6 +3919,8 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 var key = VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.ScriptRowForVault(payload.SmartContractUID);
                 if (key == null || !(key.MoveRequestedAtVfxHeight > 0) || key.RekeyDueSinceVfxHeight <= 0)
                     return JsonConvert.SerializeObject(new { Success = false, Message = "No move of this vault is open: send its move request first and wait until it is mined." });
+                if (!string.Equals(key.MoveRequestedBy, payload.OwnerAddress, StringComparison.Ordinal))
+                    return JsonConvert.SerializeObject(new { Success = false, Message = "This move was opened by an earlier owner of the vault: send a move request of your own first." });
                 var next = Services.VBTCService.NextBlockHeight;
                 var keyUid = VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.NewKeyUid(key, payload.OwnerAddress);
                 var sessionId = RawCeremonySessionId(payload.OwnerAddress, next);

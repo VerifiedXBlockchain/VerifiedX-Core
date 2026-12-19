@@ -3324,6 +3324,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 var key = Attestation.BtcAttestStore.ScriptRowForVault(scUID);
                 if (key == null || !(key.MoveRequestedAtVfxHeight > 0) || key.RekeyDueSinceVfxHeight <= 0)
                     return (false, "No move of this vault is open: send its move request first and wait until it is mined.");
+                if (!string.Equals(key.MoveRequestedBy, ownerAddress, StringComparison.Ordinal))
+                    return (false, "This move was opened by an earlier owner of the vault: send a move request of your own first.");
                 var tip = Globals.LastBlock?.Height ?? 0;
                 // Exactly the S3C validators the move request named, where the registry has them.
                 var named = new HashSet<string>(key.MoveTo ?? new List<string>(), StringComparer.Ordinal);

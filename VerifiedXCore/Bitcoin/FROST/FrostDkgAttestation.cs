@@ -207,8 +207,7 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// could otherwise name any Taproot address as theirs, as a creation's could). A public re-key needs none.
         /// </summary>
         public static bool PossessionRequired(bool isS3C, string? rekeyOf, long height) =>
-            isS3C && height >= Globals.PathAuditRulesHeight
-            && (string.IsNullOrEmpty(rekeyOf) || VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.MoveActive(height));
+            isS3C && (string.IsNullOrEmpty(rekeyOf) ? height >= Globals.PathAuditRulesHeight : VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.MoveActive(height));
 
         private static bool PossessionSignatureHolds(Round1Proof round1, byte[] message, out NBitcoin.Secp256k1.ECPubKey? term)
         {

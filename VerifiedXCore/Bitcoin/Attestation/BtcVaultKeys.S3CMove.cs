@@ -34,8 +34,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>Whether S3C vaults are moved at <paramref name="vfxHeight"/>.</summary>
         public static bool MoveActive(long vfxHeight) => vfxHeight >= Globals.S3CVaultMoveHeight;
 
-        /// <summary>Most sets an open move is named before the one it names now: a move is replaced a few times, not without end.</summary>
-        public const int MaxMoveSetsReplaced = 8;
+        /// <summary>
+        /// Most sets kept as named before the one a move names now (the most recent ones): a key one of them made on another
+        /// branch is still recorded and swept. A replacement is never refused, so a move is never stuck on a set that is gone.
+        /// </summary>
+        public const int MaxMoveSetsKept = 16;
 
         /// <summary>
         /// Whether <paramref name="participants"/> are exactly the set the owner named for the move of <paramref name="key"/>:
@@ -92,15 +95,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (!string.Equals(tx.ToAddress, tx.FromAddress, StringComparison.Ordinal) || tx.Amount != 0M) return "A move request sends nothing: to its owner, for 0.";
             var key = BtcAttestStore.ScriptRowForVault(uid, db);
             if (key == null || !string.Equals(key.SmartContractUID, uid, StringComparison.Ordinal)) return $"no vault {uid} is watched (a move names the vault's UID exactly)";
-            if (key.MoveTo != null && !to.SequenceEqual(key.MoveTo, StringComparer.Ordinal) && (key.MovedToBefore?.Count ?? 0) >= MaxMoveSetsReplaced)
-                return $"This move has had its set replaced {MaxMoveSetsReplaced} times: finish it with the set named last.";
             if (BtcAttestStore.WithdrawalsOf(uid, VaultWithdrawalState.Pinned, db).Count > 0)
                 return "A vault with a pinned withdrawal is not moved: its Bitcoin transaction is fixed under the current key. Move it once that settles.";
             // The new pool: enough S3C validators, each one that could take part in a key ceremony now.
             if (to.Count < FrostDkgAttestation.MinParticipants || to.Count > FrostDkgAttestation.MaxParticipants)
                 return $"A move names {FrostDkgAttestation.MinParticipants} to {FrostDkgAttestation.MaxParticipants} S3C validators to hold the new key.";
             var eligible = FrostDkgAttestation.EligibleSet(true, vfxHeight,
-                () => VerifiedXCore.Services.ValidatorBond.CeremonyEligibleBefore(VBTCValidatorRegistry.GetActiveValidatorsAt(vfxHeight - 1), vfxHeight));
+                () => VerifiedXCore.Services.ValidatorBond.CeremonyEligibleBefore(VBTCValidatorRegistry.GetActiveValidatorsAt(vfxHeight - 1), vfxHeight, db));
             if (to.FirstOrDefault(a => !eligible.Contains(a)) is { } notS3C) return $"{notS3C} is not an S3C validator that can hold a key.";
             return null;
         }
@@ -122,10 +123,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 var before = string.Join(",", key.MoveTo);
                 key.MovedToBefore ??= new List<string>();
-                if (!key.MovedToBefore.Contains(before, StringComparer.Ordinal)) key.MovedToBefore.Add(before);
+                key.MovedToBefore.Remove(before);
+                key.MovedToBefore.Add(before);                                   // the most recent last
+                if (key.MovedToBefore.Count > MaxMoveSetsKept) key.MovedToBefore.RemoveRange(0, key.MovedToBefore.Count - MaxMoveSetsKept);
             }
             key.MoveRequestedAtVfxHeight = vfxHeight;
             key.MoveTo = to;
+            key.MoveRequestedBy = tx.FromAddress;
             // The S3C validators eligible as each set was named, together: what a key made on another branch by any of them is
             // judged against (BtcVaultKeys.Refusal, from ReplacedKeyCoinsHeight), so one that has since left does not make the
             // Bitcoin paid to it unreachable. Replaces a public set saved when the key fell due by its holders' health.

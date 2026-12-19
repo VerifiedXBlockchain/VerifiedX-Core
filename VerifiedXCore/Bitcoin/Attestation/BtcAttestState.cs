@@ -83,6 +83,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public List<string>? MovedToBefore { get; set; }
         /// <summary>
+        /// The owner that named <see cref="MoveTo"/>: the key's replacement is taken only while that address still owns the
+        /// vault (a move one owner opened is not finished for the next). Null unless asked.
+        /// </summary>
+        public string? MoveRequestedBy { get; set; }
+        /// <summary>
         /// For a retired key, from <see cref="Globals.RetiredKeyHealthHeight"/>: the block from which fewer of its holders
         /// counted than sign with it, so coins under it cannot be moved; 0 while enough count. Coins under it, the ones it
         /// held and any paid to its address since, do not back the vault's vBTC meanwhile (<see cref="BtcVaultKeys.BackingSats"/>).

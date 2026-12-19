@@ -462,6 +462,96 @@ namespace VerifiedXCore.Tests
             finally { Globals.S3CVaultMoveHeight = prior; }
         }
 
+        /// <summary>
+        /// A move one owner opened is not finished after the vault changes hands: the set it named could otherwise make the
+        /// new owner's key, name the new owner in its proof (text its participants sign), and be swept to. The new owner
+        /// opens its own move.
+        /// </summary>
+        [Fact]
+        public async Task AMoveOpenedBeforeTheVaultChangedHands_IsNotFinishedForItsNewOwner()
+        {
+            var prior = Globals.S3CVaultMoveHeight;
+            try
+            {
+                var vault = await S3CVaultAndANewPool();
+                Globals.S3CVaultMoveHeight = Tip + 1;
+                await Apply(Tip + 1, MoveBy(Minter, vault, _otherPool.Select(p => p.Address)));
+                var newOwner = Signers[1];
+                var state = SmartContractStateTrei.GetSmartContractState(vault)!;
+                state.OwnerAddress = newOwner.Address;                                        // the vault changes hands
+                SmartContractStateTrei.GetSCST().Update(state);
+                var threshold = FrostDkgAttestation.RekeyThreshold(3);
+
+                await Refused(RekeyTx(vault, S3C(vault, _otherPool, threshold, newOwner.Address).Proof), "opened by an earlier owner");
+                var (ok, why) = await Verify(MoveBy(newOwner, vault), Tip + 1);              // its own move
+                Assert.True(ok, why);
+                await Apply(Tip + 1, MoveBy(newOwner, vault));
+                Assert.Equal(newOwner.Address, BtcAttestStore.ScriptRowForVault(vault)!.MoveRequestedBy);
+                (ok, why) = await Verify(RekeyTx(vault, S3C(vault, _pool, threshold, newOwner.Address).Proof), Tip + 1);
+                Assert.True(ok, why);
+            }
+            finally { Globals.S3CVaultMoveHeight = prior; }
+        }
+
+        /// <summary>
+        /// A replacement is never refused (a move is never stuck on a set that has gone), the most recent earlier sets are kept
+        /// up to their bound, and a set named before may be named again.
+        /// </summary>
+        [Fact]
+        public async Task AnOpenMove_TakesEveryReplacement_KeepingTheMostRecentEarlierSets()
+        {
+            var prior = Globals.S3CVaultMoveHeight;
+            try
+            {
+                var vault = await S3CVaultAndANewPool();
+                Globals.S3CVaultMoveHeight = Tip + 1;
+                var all = _pool.Concat(_otherPool).Concat(_bigPool).Select(v => v.Address).ToList();
+                var sets = Enumerable.Range(0, all.Count).SelectMany(i => Enumerable.Range(i + 1, all.Count - i - 1).Select(j => new[] { all[i], all[j], all[(j + 1) % all.Count] }))
+                    .Select(set => FrostDkgAttestation.Canonical(set)).Where(set => set.Count == 3).Select(set => string.Join(",", set)).Distinct().Take(BtcVaultKeys.MaxMoveSetsKept + 3)
+                    .Select(set => set.Split(',')).ToList();
+                foreach (var set in sets)
+                {
+                    var move = MoveBy(Minter, vault, set);
+                    var (ok, why) = await Verify(move, Tip + 1);
+                    Assert.True(ok, why);
+                    await Apply(Tip + 1, move);
+                }
+                var key = BtcAttestStore.ScriptRowForVault(vault)!;
+                Assert.Equal(BtcVaultKeys.MaxMoveSetsKept, key.MovedToBefore!.Count);
+                Assert.Equal(string.Join(",", sets[^2]), key.MovedToBefore.Last());       // the most recent earlier set last
+                Assert.DoesNotContain(string.Join(",", sets[0]), key.MovedToBefore);     // the oldest given up
+                // Naming an earlier set again is taken.
+                var (again, againWhy) = await Verify(MoveBy(Minter, vault, sets[^3]), Tip + 1);
+                Assert.True(again, againWhy);
+            }
+            finally { Globals.S3CVaultMoveHeight = prior; }
+        }
+
+        /// <summary>An S3C key's keys from other branches stay within the per-key cap: a set named once cannot add rows for good.</summary>
+        [Fact]
+        public async Task AnS3CKeysKeysFromOtherBranches_StayWithinTheCap()
+        {
+            var prior = (Globals.S3CVaultMoveHeight, Globals.SiblingKeyHeight, Globals.ReplacedKeyCoinsHeight);
+            try
+            {
+                var vault = await S3CVaultAndANewPool();
+                Globals.S3CVaultMoveHeight = Tip + 1;
+                Globals.SiblingKeyHeight = 1;
+                Globals.ReplacedKeyCoinsHeight = 1;                                          // uncapped for a public key
+                await Apply(Tip + 1, MoveBy(Minter, vault));
+                var moved = BtcAttestStore.ScriptRowForVault(vault)!;
+                var threshold = FrostDkgAttestation.RekeyThreshold(3);
+                await Apply(Tip + 1, RekeyTx(vault, S3C(vault, _pool, threshold, Minter.Address).Proof));
+                var replacedKey = BtcAttestStore.ScriptRow(moved.ScriptHex)!;
+                for (var i = 0; i < BtcVaultKeys.MaxSiblingsPerKey; i++)
+                    await Apply(Tip + 1, RekeyTx(vault, CeremonyFor(replacedKey, vault, _pool, threshold, Minter.Address).Proof));
+                Assert.Equal(BtcVaultKeys.MaxSiblingsPerKey, BtcAttestStore.ScriptRowsForVault(vault).Count(k => k.SiblingOfScriptHex == replacedKey.ScriptHex));
+
+                await Refused(RekeyTx(vault, CeremonyFor(replacedKey, vault, _pool, threshold, Minter.Address).Proof), "keys made on other branches");
+            }
+            finally { (Globals.S3CVaultMoveHeight, Globals.SiblingKeyHeight, Globals.ReplacedKeyCoinsHeight) = prior; }
+        }
+
         [Fact]
         public async Task AnS3CVaultWithAPinnedWithdrawal_IsNotMoved()
         {
