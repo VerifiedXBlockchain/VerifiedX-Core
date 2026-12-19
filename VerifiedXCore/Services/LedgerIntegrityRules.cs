@@ -978,8 +978,8 @@ namespace VerifiedXCore.Services
 
         // ── A stored body's Royalty and Evolving features are read once ──────────────────────────────────────────
 
-        /// <summary>The most stored bodies whose features are kept; past it the record is started again. (Tests lower it.)</summary>
-        internal static int MaxStoredFeatureReads = 4_096;
+        /// <summary>The most stored bodies whose features are kept per generation (<see cref="TwoGenerationCache{TKey, TValue}"/>). (Tests lower it.)</summary>
+        internal static int MaxStoredFeatureReads = 16_384;
 
         /// <summary>
         /// What <see cref="StoredFeatures"/> read, by the SHA-256 of the body. ReadAt: the chain height the code was handed
@@ -987,10 +987,14 @@ namespace VerifiedXCore.Services
         /// (VerifiedXCore.Trillium.ContractReadScope open). RunLimited: each run within ContractRunLimits.Contract (all but
         /// a block below Globals.ContractRunLimitsHeight).
         /// </summary>
-        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (long? ReadAt, bool Budgeted, bool RunLimited, (decimal Amount, string PayTo)? Royalty, bool Evolving)> _storedFeatureReads = new(StringComparer.Ordinal);
+        private static readonly VerifiedXCore.Utilities.TwoGenerationCache<string, (long? ReadAt, bool Budgeted, bool RunLimited, (decimal Amount, string PayTo)? Royalty, bool Evolving)> _storedFeatureReads = new(16_384, StringComparer.Ordinal);
 
-        /// <summary>Tests only: forgets every stored body's features.</summary>
-        internal static void ForgetStoredFeatureReads() => _storedFeatureReads.Clear();
+        /// <summary>Tests only: forgets every stored body's features and every kept timeless verdict.</summary>
+        internal static void ForgetStoredFeatureReads()
+        {
+            _storedFeatureReads.Clear();
+            _timelessVerdicts.Clear();
+        }
 
         /// <summary>
         /// The Royalty feature and whether the Evolving feature is present, for a contract body kept in state, read by
@@ -1006,16 +1010,23 @@ namespace VerifiedXCore.Services
         private static ((decimal Amount, string PayTo)? Royalty, bool Evolving) StoredFeatures(string? body)
         {
             if (string.IsNullOrEmpty(body)) return (null, false);
-            var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(body)));
+            var bodyDigest = BodyDigest(body);
+            // A body whose only outside call is the clock (dateProc) gives the same features for the same clock: in a block
+            // the block's time and the height it is handed; at admission this node's tip (an answer there is at most one
+            // block behind the clock, as admission and blocks already read different clocks). Kept by that clock too.
+            var timeless = FeaturesAreTimeless(body, bodyDigest);
+            var clockOnly = !timeless && FeaturesAreClockOnly(body, bodyDigest);
+            var digest = !clockOnly ? bodyDigest
+                : ContractClock.IsSet ? $"{bodyDigest}|block|{ContractClock.BlockTime}|{ContractClock.HeightNow()}"
+                : $"{bodyDigest}|tip|{ContractClock.HeightNow()}";
             var budgeted = VerifiedXCore.Trillium.ContractReadScope.IsOpen;
             var runLimited = !(ContractClock.BlockHeight is long judged && judged < Globals.ContractRunLimitsHeight);
-            if (_storedFeatureReads.TryGetValue(digest, out var kept)
+            if (_storedFeatureReads.TryGet(digest, out var kept)
                 && (kept.ReadAt == null || kept.ReadAt == ContractClock.HeightNow())
                 && (kept.Budgeted || !budgeted)
                 && (kept.RunLimited || !runLimited))
                 return (kept.Royalty, kept.Evolving);
 
-            var timeless = FeaturesAreTimeless(body);
             var mark = ContractClock.HeightMark;
             var heightBefore = ContractClock.HeightNow();
             SmartContractMain? decompiled;
@@ -1024,10 +1035,10 @@ namespace VerifiedXCore.Services
             var answer = (RoyaltyIn(decompiled), decompiled?.Features?.Any(f => f != null && f.FeatureName == FeatureName.Evolving) == true);
 
             var readAt = ContractClock.HeightHandedSince(mark);
-            if (timeless && (readAt == null || (readAt == heightBefore && ContractClock.HeightNow() == heightBefore)))
+            if ((timeless || clockOnly) && (readAt == null || (readAt == heightBefore && ContractClock.HeightNow() == heightBefore)))
             {
-                if (_storedFeatureReads.Count >= MaxStoredFeatureReads) _storedFeatureReads.Clear();
-                _storedFeatureReads[digest] = (readAt, budgeted, runLimited, answer.Item1, answer.Item2);
+                _storedFeatureReads.Capacity = MaxStoredFeatureReads;
+                _storedFeatureReads.Set(digest, (readAt, budgeted, runLimited, answer.Item1, answer.Item2));
             }
             return answer;
         }
@@ -1239,8 +1250,24 @@ namespace VerifiedXCore.Services
         /// </summary>
         public static bool ContractCodeIsTimeless(string? body) => NotTimelessBecause(body) == null;
 
+        /// <summary><see cref="ContractCodeIsTimeless(string?)"/> for a body whose digest (<see cref="BodyDigest"/>) the caller has.</summary>
+        public static bool ContractCodeIsTimeless(string? body, string digest) => NotTimelessBecause(body, conversionsArePure: false, clockAllowed: false, digest) == null;
+
         /// <summary>Why a body's code is not timeless; null when it is.</summary>
         public static string? NotTimelessBecause(string? body) => NotTimelessBecause(body, conversionsArePure: false);
+
+        /// <summary>The SHA-256 of a body's text, in upper-case hex: the key the timeless verdicts and the stored features are kept by.</summary>
+        public static string BodyDigest(string body) =>
+            Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(body)));
+
+        /// <summary>
+        /// The verdicts of <see cref="NotTimelessBecause(string?, bool, bool, string?)"/>, by body digest and mode. Decided from
+        /// the text alone, so the same for the same text on every node at every time; each caller (a vault check, a legacy
+        /// vBTC check, a rewrite's royalty) parsed the body again, also for a stranger's refused call.
+        /// </summary>
+        private static readonly VerifiedXCore.Utilities.TwoGenerationCache<string, string?> _timelessVerdicts = new(16_384, StringComparer.Ordinal);
+        /// <summary>Bodies parsed for a timeless verdict on this thread (tests).</summary>
+        [ThreadStatic] internal static long TimelessParses;
 
         /// <summary>
         /// The language's type conversions, written as one-argument calls (string(x), int(x), bool(x), any(x)): each reads
@@ -1253,11 +1280,24 @@ namespace VerifiedXCore.Services
         /// Whether reading a body gives the same features whenever and wherever it runs, for <see cref="StoredFeatures"/>:
         /// as <see cref="ContractCodeIsTimeless"/>, with the type conversions taken as pure too. Changes no verdict.
         /// </summary>
-        private static bool FeaturesAreTimeless(string body) => NotTimelessBecause(body, conversionsArePure: true) == null;
+        private static bool FeaturesAreTimeless(string body, string? digest = null) => NotTimelessBecause(body, conversionsArePure: true, clockAllowed: false, digest) == null;
 
-        private static string? NotTimelessBecause(string? body, bool conversionsArePure)
+        /// <summary>As <see cref="FeaturesAreTimeless"/>, with the clock (dateProc) as the one outside call allowed.</summary>
+        private static bool FeaturesAreClockOnly(string body, string? digest = null) => NotTimelessBecause(body, conversionsArePure: true, clockAllowed: true, digest) == null;
+
+        private static string? NotTimelessBecause(string? body, bool conversionsArePure, bool clockAllowed = false, string? digest = null)
         {
             if (string.IsNullOrEmpty(body)) return "it is empty";
+            var key = $"{digest ?? BodyDigest(body)}|{(conversionsArePure ? 1 : 0)}{(clockAllowed ? 1 : 0)}";
+            if (_timelessVerdicts.TryGet(key, out var kept)) return kept;
+            var verdict = ParseNotTimelessBecause(body, conversionsArePure, clockAllowed);
+            _timelessVerdicts.Set(key, verdict);
+            return verdict;
+        }
+
+        private static string? ParseNotTimelessBecause(string body, bool conversionsArePure, bool clockAllowed)
+        {
+            TimelessParses++;
             try
             {
                 var text = System.Text.Encoding.Unicode.GetString(SmartContractUtility.Decompress(Convert.FromBase64String(body)));
@@ -1278,7 +1318,7 @@ namespace VerifiedXCore.Services
                         pending.Push(child);
                 }
                 var outside = calls.FirstOrDefault(name => !declared.Contains(name) && !PureBuiltins.Contains(name)
-                    && !(conversionsArePure && TypeConversions.Contains(name)));
+                    && !(conversionsArePure && TypeConversions.Contains(name)) && !(clockAllowed && name == "dateProc"));
                 return outside == null ? null : $"it calls {outside}()";
             }
             catch { return "it cannot be read"; }
@@ -1396,6 +1436,9 @@ namespace VerifiedXCore.Services
             var readLimits = !inBlock || height >= Globals.ContractReadLimitsHeight;
             if (readLimits) alsoRefused = alsoRefused.Concat(UncountedBuiltins).ToArray();
             using var budget = readLimits ? VerifiedXCore.Trillium.ContractReadBudget.Begin() : null;
+            // What the budget counted, added to the block's carried-body read work as the judgment ends, however it ends
+            // (disposed before the budget is). Read nowhere else: only these reads are counted (ContractReadWork).
+            using var counted = new CountsReadWork(budget);
             // Every spelling of the key the code that runs the body reads: always at admission, in a block from
             // ContractBodyKeySpellingHeight. Below it a block's bodies are found as they always were.
             var everySpelling = !inBlock || height >= Globals.ContractBodyKeySpellingHeight;
@@ -1493,6 +1536,19 @@ namespace VerifiedXCore.Services
                 }
             }
             return null;
+        }
+
+        /// <summary>Adds what a carried-body read's budget counted to the open ContractReadWork scopes when disposed.</summary>
+        private readonly struct CountsReadWork : IDisposable
+        {
+            private readonly VerifiedXCore.Trillium.ContractReadBudget? _budget;
+            public CountsReadWork(VerifiedXCore.Trillium.ContractReadBudget? budget) => _budget = budget;
+            public void Dispose()
+            {
+                if (_budget == null) return;
+                var spent = _budget.Spent;
+                VerifiedXCore.Trillium.ContractReadWork.Note(VerifiedXCore.Trillium.ContractReadWork.UnitsOf(spent.CompileWork, spent.CallWork, spent.Steps));
+            }
         }
 
         /// <summary>
@@ -2402,6 +2458,55 @@ namespace VerifiedXCore.Services
                     && (MempoolSizeUtility.InPriorityLane(tx) ? laneLeft-- > 0 : othersLeft-- > 0);
                 if (take) kept.Add(tx);
                 else if (sender != null) cutSenders.Add(sender);
+            }
+            return kept;
+        }
+
+        public const string CarriedReadOverBudget = "The contract code the block's transactions carry costs more to read than a block may";
+
+        /// <summary>
+        /// From <see cref="Globals.ContractBlockReadBudgetHeight"/>: why carried-body read work of <paramref name="units"/>
+        /// (one transaction's, or a block's so far) is more than a block at <paramref name="height"/> may hold; null when it is not.
+        /// </summary>
+        public static string? CarriedReadOverBlockBudget(long units, long height) =>
+            height >= Globals.ContractBlockReadBudgetHeight && units > Globals.MaxBlockContractReadWork
+                ? $"{CarriedReadOverBudget}: {units} units, at most {Globals.MaxBlockContractReadWork}."
+                : null;
+
+        /// <summary>
+        /// The producer's choice of a block's transactions after <see cref="WithinTransactionCap"/>: from
+        /// <see cref="Globals.ContractBlockReadBudgetHeight"/> those carrying contract bodies are taken in order while the
+        /// read work they carry stays within nine tenths of <see cref="Globals.MaxBlockContractReadWork"/>, each read as the
+        /// block will judge it (its clock, the block's height). A sender with one left out has its later ones left out too,
+        /// so no nonce gap is left; what is left out stays in the pool for a later block. The tenth spare covers the block's
+        /// clock being read differently here (the producer passes the block's own timestamp).
+        /// </summary>
+        public static List<Transaction> WithinContractReadBudget(List<Transaction> chosen, long height, long? blockTimestamp = null)
+        {
+            if (height < Globals.ContractBlockReadBudgetHeight) return chosen;
+            var room = Globals.MaxBlockContractReadWork / 10 * 9;
+            long used = 0;
+            var cutSenders = new HashSet<string>(StringComparer.Ordinal);
+            var kept = new List<Transaction>();
+            using var clock = ContractClock.ForBlock(blockTimestamp ?? VerifiedXCore.Utilities.TimeUtil.GetTime(), height);
+            foreach (var tx in chosen)
+            {
+                var sender = VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType) ? null : tx.FromAddress ?? "";
+                if (sender != null && cutSenders.Contains(sender)) continue;
+                long units = 0;
+                if (tx.Data != null) // read as validation reads it: a key spelled with escapes carries a body too
+                {
+                    using var work = VerifiedXCore.Trillium.ContractReadWork.Begin();
+                    ContractBodyAllowed(tx, height, inBlock: true);
+                    units = work.Units;
+                }
+                if (units > 0 && used + units > room)
+                {
+                    if (sender != null) cutSenders.Add(sender);
+                    continue;
+                }
+                used += units;
+                kept.Add(tx);
             }
             return kept;
         }

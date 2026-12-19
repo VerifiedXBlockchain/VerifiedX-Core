@@ -321,12 +321,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             if (!BtcAttestRules.Recording(vfxHeight)) return;
             Exception? failed = null;
+            // Each vault's figures, coins and the coins a rate may take are read once for the block's requests
+            // (RetryReadsOnce), not once per request and fee rate.
+            using var reads = RetryReadsOnce(db);
             foreach (var requested in InTurn(BtcAttestStore.WaitingWithdrawalsRequestedAt(vfxHeight, db).Where(w => !w.IsBridgeExit)))
             {
                 try
                 {
                     // Read again: fixing an earlier one of the block may have changed what this one can have.
                     var row = BtcAttestStore.Withdrawal(requested.Ref, db);
+                    BeginRowReads();
                     if (row != null) TryPin(row, vfxHeight, db);
                 }
                 catch (Exception ex)

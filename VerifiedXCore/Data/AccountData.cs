@@ -267,6 +267,17 @@ namespace VerifiedXCore.Data
 		/// owned/minter-managed contracts (incl. vBTC V1/V2 wallet records) plus contracts where the
 		/// address holds a tokenization balance. Shared by normal, HD, and reserve account restores.
 		/// </summary>
+		/// <summary>
+		/// A stored contract read for a wallet's restore, within a budget of its own (ContractReadScope): a body that grows
+		/// with the date could hold the node for tens of seconds. Over a limit it fails as an unreadable body does, and the
+		/// restore passes over it.
+		/// </summary>
+		private static SmartContractMain ReadForRestore(string contractData)
+		{
+			using var scope = VerifiedXCore.Trillium.ContractReadScope.Begin((Globals.LastBlock?.Height ?? 0) + 1);
+			return SmartContractMain.GenerateSmartContractInMemory(contractData);
+		}
+
 		public static async Task RestoreSmartContractsForAddress(string address)
 		{
 			var scStateTrei = SmartContractStateTrei.GetSCST();
@@ -278,7 +289,7 @@ namespace VerifiedXCore.Data
 				{
 					try
 					{
-						var scMain = SmartContractMain.GenerateSmartContractInMemory(sc.ContractData);
+						var scMain = ReadForRestore(sc.ContractData);
 
 						// vBTC contracts are always MinterManaged, but a minter who transferred
 						// ownership away has no remaining role — only restore for the state-trei owner.
@@ -348,7 +359,7 @@ namespace VerifiedXCore.Data
 						if (balance <= 0)
 							continue;
 
-						var scMain = SmartContractMain.GenerateSmartContractInMemory(sc.ContractData);
+						var scMain = ReadForRestore(sc.ContractData);
 
 						SmartContractMain.SmartContractData.SaveSmartContract(scMain, null);
 

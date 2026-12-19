@@ -740,7 +740,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         /// <remarks>Less, from <see cref="Globals.CoinBacksHeight"/>, the coins credited as backing nothing (<see cref="UnbackedSats"/>).</remarks>
         public static long BackingSats(string scUID, LiteDatabase? db = null) =>
-            BtcAttestStore.Total(scUID, db).HeldSats - StrandedSats(scUID, db) - UnbackedSats(scUID, db);
+            VaultFigureReads.Read("backing", scUID, 0, db, () => // once per vault in an operation
+                BtcAttestStore.Total(scUID, db).HeldSats - StrandedSats(scUID, db) - UnbackedSats(scUID, db));
 
         /// <summary>
         /// Whether a coin, as it is credited, is one its vault can count on. A coin the vault made from coins that all backed

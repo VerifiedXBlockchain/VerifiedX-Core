@@ -200,9 +200,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <remarks>From <see cref="Globals.SweepAndStepAgreeHeight"/> (<paramref name="vfxHeight"/>) only coins a sweep could move
         /// are counted (BtcCanonicalWithdrawal.MovableSweeps): a coin no sweep can take, such as one of 576 to 2,085 sats left alone
         /// under a key, kept a fee back from the owner forever that no sweep would pay.</remarks>
-        public static long SweepFeesAhead(string? scUID, LiteDatabase? db = null, long vfxHeight = 0)
+        public static long SweepFeesAhead(string? scUID, LiteDatabase? db = null, long vfxHeight = 0) =>
+            string.IsNullOrEmpty(scUID) ? 0 : VaultFigureReads.Read("sweepfees", scUID, vfxHeight, db, () => ReadSweepFeesAhead(scUID, db, vfxHeight)); // once per vault in an operation
+
+        private static long ReadSweepFeesAhead(string scUID, LiteDatabase? db, long vfxHeight)
         {
-            if (string.IsNullOrEmpty(scUID)) return 0;
             var keys = BtcAttestStore.ScriptRowsForVault(scUID, db);
             if (keys.Count == 0) return 0;
             var current = keys[^1];
