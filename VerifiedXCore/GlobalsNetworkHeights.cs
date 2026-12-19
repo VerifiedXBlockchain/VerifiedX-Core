@@ -175,6 +175,7 @@ namespace VerifiedXCore
             Globals.CsReportV3RulesHeight = Globals.IsTestNet ? Globals.CsReportV3RulesTestnetHeight : Globals.CsReportV3RulesHeight;
             Globals.StalledReportEvidenceHeight = Globals.IsTestNet ? Globals.StalledReportEvidenceTestnetHeight : Globals.StalledReportEvidenceHeight;
             Globals.CommitmentFormatV3Height = Globals.IsTestNet ? Globals.CommitmentFormatV3TestnetHeight : Globals.CommitmentFormatV3Height;
+            Globals.BaseListReferenceRuleHeight = Globals.IsTestNet ? Globals.BaseListReferenceRuleTestnetHeight : Globals.BaseListReferenceRuleHeight;
             Globals.SweepAndStepAgreeHeight = Globals.IsTestNet ? Globals.SweepAndStepAgreeTestnetHeight : Globals.SweepAndStepAgreeHeight;
             Globals.BtcOwnNodeRequiredHeight = Globals.IsTestNet ? Globals.BtcOwnNodeRequiredTestnetHeight : Globals.BtcOwnNodeRequiredHeight;
             Globals.SaleEntriesPaymentsOnlyHeight = Globals.IsTestNet ? Globals.SaleEntriesPaymentsOnlyTestnetHeight : Globals.SaleEntriesPaymentsOnlyHeight;
@@ -266,6 +267,7 @@ namespace VerifiedXCore
             Globals.FinalitySlashBurnHeight = Math.Max(Globals.FinalitySlashBurnHeight, Math.Max(Globals.FinalityVoteHeight, Globals.SlashBurnHeight));
             Globals.FinalitySlashBurnHeight = Math.Max(Globals.FinalitySlashBurnHeight, Globals.SlashEjectionCapHeight);
             Globals.BaseBridgeV6Height = Math.Max(Globals.BaseBridgeV6Height, Globals.SeatRolesHeight);
+            Globals.BaseListReferenceRuleHeight = Math.Max(Globals.BaseListReferenceRuleHeight, Globals.BaseBridgeV6Height);
             // A correction or resume list this node cannot apply as every node does (a malformed entry, one at or below the
             // burn height) stops it here, as unreadable chain epochs do.
             Services.SlashCorrections.Validate(Globals.SlashCorrections, Globals.SlashBurnHeight);
@@ -668,6 +670,7 @@ namespace VerifiedXCore
             Globals.CsReportV3RulesHeight = CustomTestNetReportV3RulesHeight;
             Globals.StalledReportEvidenceHeight = CustomTestNetReportV3RulesHeight;
             Globals.CommitmentFormatV3Height = CustomTestNetReportV3RulesHeight;
+            Globals.BaseListReferenceRuleHeight = CustomTestNetReportV3RulesHeight;
             Globals.SweepAndStepAgreeHeight = CustomTestNetSecondCheckRulesHeight;
             Globals.SaleEntriesPaymentsOnlyHeight = CustomTestNetSecondCheckRulesHeight;
             Globals.RewriteRuleTypesHeight = CustomTestNetSecondCheckRulesHeight;
