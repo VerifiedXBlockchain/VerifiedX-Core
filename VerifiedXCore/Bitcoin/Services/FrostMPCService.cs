@@ -2037,6 +2037,10 @@ namespace VerifiedXCore.Bitcoin.Services
                 var began = System.Diagnostics.Stopwatch.StartNew();
                 using var round2 = CancellationTokenSource.CreateLinkedTokenSource(cancel);
                 round2.CancelAfter(SigningRound2Window);
+                // The manifest exchanges' part of the round: at most half its window, and once the round is cut to its grace,
+                // half of that. However the round runs, the whole set always has the other half to be posted in.
+                using var manifestPhase = CancellationTokenSource.CreateLinkedTokenSource(round2.Token);
+                manifestPhase.CancelAfter(SigningRound2Window / 2);
                 var half = (validators.Count + 1) / 2;
                 void NameLate()
                 {
@@ -2054,6 +2058,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     graceRuns = true;
                     if (SigningRound2Window - began.Elapsed <= SigningRound2Grace) return; // the window ends sooner
                     try { round2.CancelAfter(SigningRound2Grace); } catch (ObjectDisposedException) { }
+                    try { if (!manifestPhase.IsCancellationRequested) manifestPhase.CancelAfter(SigningRound2Grace / 2); } catch (ObjectDisposedException) { }
                 }
                 var postTasks = validators.Select(async validator =>
                 {
@@ -2081,7 +2086,7 @@ namespace VerifiedXCore.Bitcoin.Services
                             // share from the manifest meanwhile answers the whole set with that same share (made once).
                             try
                             {
-                                using var manifestDeadline = CancellationTokenSource.CreateLinkedTokenSource(postDeadline.Token);
+                                using var manifestDeadline = CancellationTokenSource.CreateLinkedTokenSource(postDeadline.Token, manifestPhase.Token);
                                 manifestDeadline.CancelAfter(ManifestShareOfRound2);
                                 using var manifestReq = Make(manifestPayload!, manifestSignature, true);
                                 response = await _httpClient.SendAsync(manifestReq, manifestDeadline.Token);

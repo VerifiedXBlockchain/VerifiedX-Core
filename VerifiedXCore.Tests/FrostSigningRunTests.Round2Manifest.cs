@@ -169,6 +169,61 @@ namespace VerifiedXCore.Tests
             finally { (FrostRound2Delivery.SigningManifestThresholdBytes, FrostMPCService.ManifestShareOfRound2) = prior; }
         }
 
+        /// <summary>The first signer answers its manifest at once; the second's manifest hangs. Its whole set must still have time.</summary>
+        private sealed class SecondManifestHangs : HttpMessageHandler
+        {
+            public readonly Dictionary<string, string> AddressOf = new() { ["10.0.0.1"] = "xA", ["10.0.0.2"] = "xB", ["10.0.0.3"] = "xC", ["10.0.0.4"] = "xD" };
+            public readonly ConcurrentQueue<(string Holder, bool Manifest)> Round2 = new();
+            private readonly Dictionary<string, string> _own;
+            private int _manifests;
+            public SecondManifestHangs() => _own = AddressOf.Values.ToDictionary(a => a, _ => FrostSigningMalformedCommitmentTests.Commitment());
+
+            protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+            {
+                var me = AddressOf[request.RequestUri!.Host];
+                var path = request.RequestUri.AbsolutePath;
+                var session = path.Split('/').Last();
+                object body = new { Success = true };
+                if (path.StartsWith("/frost/sign/round1/"))
+                    body = new Dictionary<string, object> { ["Success"] = true, ["SessionId"] = session, ["Nonces"] = new Dictionary<string, string> { [me] = _own[me] }, [FrostRound2Delivery.CapabilityField] = true };
+                else if (path.StartsWith("/frost/sign/round2/"))
+                {
+                    var manifest = request.Headers.TryGetValues(FrostRound2Delivery.FormHeader, out var form) && form.Single() == FrostRound2Delivery.ManifestForm;
+                    Round2.Enqueue((me, manifest));
+                    if (manifest && Interlocked.Increment(ref _manifests) == 2) await Task.Delay(TimeSpan.FromSeconds(30), ct);
+                    body = new { Success = true, ShareGenerated = true, SignatureShare = FrostTestShares.Of(me), SessionId = session };
+                }
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(JsonConvert.SerializeObject(body), Encoding.UTF8, "application/json") };
+            }
+        }
+
+        /// <summary>
+        /// Once half the signers have answered, the round is cut to its grace; a manifest still hanging is given up at half of
+        /// it, so the whole set has the other half: the signer answers it and is not named a withholder.
+        /// </summary>
+        [Fact]
+        public async Task AManifestStillHangingWhenTheRoundIsCut_LeavesTheWholeSetTimeToAnswer()
+        {
+            var prior = (FrostRound2Delivery.SigningManifestThresholdBytes, FrostMPCService.SigningRound2Grace);
+            FrostRound2Delivery.SigningManifestThresholdBytes = 1;
+            FrostMPCService.SigningRound2Grace = TimeSpan.FromSeconds(1);
+            try
+            {
+                var handler = new SecondManifestHangs();
+                FrostMPCService.SigningHttpForTests = new HttpClient(handler);
+                Globals.FrostFFIAvailable = true;
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                var outcome = await FrostMPCService.CoordinateSigningCeremony(new string('a', 64), KeyUid, Holders("xA", "xB", "xC", "xD"), 51);
+
+                var hung = handler.Round2.Where(r => r.Manifest).Select(r => r.Holder).Skip(1).First();
+                Assert.Contains(handler.Round2, r => r.Holder == hung && !r.Manifest);       // its whole set was posted
+                Assert.NotEqual(FrostCeremonyFailureCode.Round2SharesWithheld, outcome.FailureCode);
+                Assert.Empty(outcome.Withholders ?? new List<string>());
+                Assert.True(clock.Elapsed < TimeSpan.FromSeconds(15), clock.Elapsed.ToString());
+            }
+            finally { (FrostRound2Delivery.SigningManifestThresholdBytes, FrostMPCService.SigningRound2Grace) = prior; }
+        }
+
         [Fact]
         public async Task ASmallSigningSet_IsPostedWhole_AsBefore()
         {
