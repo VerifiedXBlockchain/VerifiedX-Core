@@ -102,7 +102,9 @@ def main():
     if only:
         selected = {c for c in only if c in by_class}
         missing = [c for c in only if c not in by_class]
-        if missing: print("no such test class:", ", ".join(missing))
+        if missing:
+            # A misspelled name must not pass for a run of it.
+            print("no such test class:", ", ".join(missing)); sys.exit(1)
     elif changed:
         selected = changed_classes(repo, changed, set(by_class))
     if not selected:
@@ -134,13 +136,16 @@ def main():
     again_classes = sorted({CLASS_OF.match(f).group(1) for f in failures} | set(unreported))
     t2 = time.time()
     again = run_round(dll, env, out, "rerun", again_classes, shards, weight, by_class)
+    still = {f for res in again for f in res["failures"]}
     still_unreported = sorted({c for res in again for c in res["unreported"]})
     if still_unreported:
+        # A class run once more is judged by that run alone: a failure of its cut-short run before is replaced.
         last = run_round(dll, env, out, "rerun2", still_unreported, shards, weight, by_class)
-        again += last
+        retried = set(still_unreported)
+        still = {f for f in still if CLASS_OF.match(f).group(1) not in retried} | {f for res in last for f in res["failures"]}
         still_unreported = sorted({c for res in last for c in res["unreported"]})
     print(f"run again: {len(again_classes)} classes, {time.time() - t2:.0f} s")
-    still = sorted({f for res in again for f in res["failures"]})
+    still = sorted(still)
     for f in failures:
         print("  FAILED" if f in still else "  passed when run again (order or timing):", f)
     for f in still:
@@ -181,14 +186,19 @@ def run_round(dll, env, out, tag, classes, shards, weight, by_class):
 
 
 def class_weights(home, timing_logs, by_class):
-    """Seconds per class: the saved timings, then any timing log given, else a quarter second a test."""
+    """
+    Seconds per class: the saved timings (wall time, set-up and tear-down included), then for a class they lack its time
+    in the timing logs (read the same way), else a quarter second a test. The logs only fill gaps: the last run's logs are
+    already in the saved timings, and read alone they leave the set-up out.
+    """
     weight = {}
     saved = os.path.join(home, "timings.json")
     if os.path.exists(saved):
         try: weight.update(json.load(open(saved, encoding="utf-8")))
         except (ValueError, OSError): pass
-    measured = measure(timing_logs)
-    weight.update(measured)
+    for log in [t for t in timing_logs if os.path.exists(t)]:
+        for c, v in wall_measure(log).items():
+            weight.setdefault(c, v)
     return {c: max(weight.get(c, 0.25 * k), 0.05 * k) for c, k in by_class.items()}
 
 
@@ -246,7 +256,10 @@ def changed_classes(repo, base, known):
     """The test classes a change since `base` (and any uncommitted change) can affect; see --changed above."""
     def git(*args):
         r = subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True)
-        return r.stdout.splitlines() if r.returncode == 0 else []
+        if r.returncode != 0:
+            # A base git cannot compare (mistyped, or not fetched) must not pass for a branch with no change.
+            print(f"git {' '.join(args)} failed:", r.stderr.strip()); sys.exit(1)
+        return r.stdout.splitlines()
     files = set(git("diff", "--name-only", f"{base}...HEAD")) | set(git("diff", "--name-only", "HEAD")) \
         | set(git("ls-files", "--others", "--exclude-standard"))
     files = {f for f in files if f.endswith(".cs") and os.path.exists(os.path.join(repo, f))}
