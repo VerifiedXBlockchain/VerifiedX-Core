@@ -1,3 +1,4 @@
+using LiteDB;
 using Newtonsoft.Json.Linq;
 using VerifiedXCore.Bitcoin.Controllers;
 using VerifiedXCore.Bitcoin.Models;
@@ -442,8 +443,11 @@ namespace VerifiedXCore.Bitcoin.Services
                 return 0M;
             var paidBy = row.SettledTxid.ToLowerInvariant() + ":";
             var meta = Attestation.BtcAttestStore.GetMeta();
-            var sats = Attestation.BtcAttestStore.CoinsOf(companionScUID)
-                .Where(c => c.Outpoint.StartsWith(paidBy, StringComparison.Ordinal)
+            // Only that transaction's outputs are read: a range of the outpoint index, not the companion's whole history.
+            var sats = Attestation.BtcAttestStore.Db.GetCollection<Attestation.VaultCoinRow>(Attestation.BtcAttestStore.Coins)
+                .Find(Query.StartsWith("_id", paidBy))
+                .Where(c => c.SmartContractUID == companionScUID
+                    && c.Outpoint.StartsWith(paidBy, StringComparison.Ordinal)
                     && (c.Status == Attestation.VaultCoinStatus.Unspent || c.Status == Attestation.VaultCoinStatus.Pinned)
                     && !c.BacksNothing
                     && Attestation.BtcDepositMaturity.Mature(c, meta))
