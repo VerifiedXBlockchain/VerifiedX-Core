@@ -1402,6 +1402,17 @@ namespace VerifiedXCore.Data
                                     await TransactionData.UpdateTxStatusForAllByHash(rtx.Hash, TransactionStatus.Failed);
                                     continue;
                                 }
+                                // From VaultAccountingV3Height a watched vault holding more young deposits than the usual depth
+                                // covers waits, still pending, until they are buried: it was checked when the reserve sent it,
+                                // and deposits since then would otherwise pass to the recipient young. Not called back, so a
+                                // deposit by anyone else only delays it (and is the vault's); its sender can call it back.
+                                // Judged at the block the rows settle in (asOf), as the rules beside it are.
+                                if (scStateTreiRec != null && asOf != null && asOf.Height >= Globals.VaultAccountingV3Height
+                                    && Services.LedgerIntegrityRules.YoungCoinsHoldBackAChangeOfHands(scStateTreiRec.SmartContractUID) is long young)
+                                {
+                                    LogUtility.Log($"UpdateTreiFromReserve: transfer {rtx.Hash} of vault {scUID} waits: it holds {young} sats of deposits not yet buried as deep as their value asks.", "StateData.UpdateTreiFromReserve()");
+                                    continue;
+                                }
                                 if (scStateTreiRec != null)
                                 {
                                     
@@ -1476,7 +1487,7 @@ namespace VerifiedXCore.Data
                         }
 
                         if (!string.IsNullOrEmpty(vbtcScUID) && vbtcAmount.HasValue && vbtcAmount.Value > 0
-                            && PathAuditRulesAtTime(rtx.ConfirmTimestamp) && !DeferredVbtcTransferStillCovered(vbtcScUID, rtx.FromAddress, vbtcAmount.Value, asOf != null ? asOf.Height + 1 : StateWriteContext.StampHeight))
+                            && PathAuditRulesAtTime(rtx.ConfirmTimestamp) && !DeferredVbtcTransferStillCovered(vbtcScUID, rtx.FromAddress, vbtcAmount.Value, SettlementFeesHeight(asOf)))
                         {
                             // Judged again now that it falls due: nothing was taken from the sender when it was sent.
                             ErrorLogUtility.LogError($"UpdateTreiFromReserve: vBTC transfer {rtx.Hash} of {vbtcAmount.Value} on {vbtcScUID} from {rtx.FromAddress} is no longer covered by its sender's balance; not applied.", "StateData.UpdateTreiFromReserve()");
@@ -4023,6 +4034,15 @@ namespace VerifiedXCore.Data
         /// <param name="ruleHeight">The height the owner's rules are judged at: the block after the one whose time made the
         /// transfer fall due, or the block a recovery is applied in. Passed in, so a live node, a replay, a rebuild and a
         /// snapshot restore all judge one settlement alike, whatever this node's tip is when it runs.</param>
+        /// <summary>
+        /// The block a reserve settlement's sender figure is judged at: the block after the settling one, as it always was,
+        /// except where that block is Globals.VaultAccountingV3Height. There the settling block itself, below the height: the
+        /// rows settle in it, and the sweep-fee ceiling from that height would otherwise apply to it a block early.
+        /// </summary>
+        internal static long SettlementFeesHeight(Block? asOf) =>
+            asOf == null ? StateWriteContext.StampHeight
+            : asOf.Height + 1 == Globals.VaultAccountingV3Height ? asOf.Height : asOf.Height + 1;
+
         internal static bool DeferredVbtcTransferStillCovered(string scUID, string fromAddress, decimal amount, long ruleHeight)
         {
             var contract = SmartContractStateTrei.GetSmartContractState(scUID);
