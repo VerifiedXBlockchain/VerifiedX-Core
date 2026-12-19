@@ -314,7 +314,13 @@ namespace VerifiedXCore.Tests
                 var vault = await S3CVaultAndANewPool();
                 Globals.S3CVaultMoveHeight = Tip + 1;
                 Globals.SiblingKeyHeight = 1;
+                // The key fell due by its holders' health first, with the public set of the day saved on it.
+                var dueFirst = BtcAttestStore.ScriptRowForVault(vault)!;
+                dueFirst.RekeyDueSinceVfxHeight = Tip;
+                dueFirst.EligibleWhenDue = Signers.Select(s => s.Address).OrderBy(a => a, StringComparer.Ordinal).ToList();
+                BtcAttestStore.SaveScript(dueFirst);
                 await Apply(Tip + 1, MoveBy(Minter, vault));
+                Assert.Null(BtcAttestStore.ScriptRowForVault(vault)!.EligibleWhenDue);
                 var moved = BtcAttestStore.ScriptRowForVault(vault)!;
                 var threshold = FrostDkgAttestation.RekeyThreshold(3);
                 await Apply(Tip + 1, RekeyTx(vault, Ceremony(vault, _pool, threshold, Minter.Address).Proof));
@@ -330,6 +336,30 @@ namespace VerifiedXCore.Tests
                 Assert.True(sibling.RetiredAtVfxHeight > 0);
             }
             finally { (Globals.S3CVaultMoveHeight, Globals.SiblingKeyHeight) = prior; }
+        }
+
+        /// <summary>A move request and a re-key of one vault never share a block: the first would change what the second was judged on.</summary>
+        [Fact]
+        public async Task AMoveRequestAndARekeyOfOneVault_DoNotShareABlock()
+        {
+            var prior = Globals.S3CVaultMoveHeight;
+            try
+            {
+                var vault = await S3CVaultAndANewPool();
+                Globals.S3CVaultMoveHeight = Tip + 1;
+                await Apply(Tip + 1, MoveBy(Minter, vault));
+                var again = MoveBy(Minter, vault, _otherPool.Select(p => p.Address));
+                var rekey = RekeyTx(vault, Ceremony(vault, _pool, FrostDkgAttestation.RekeyThreshold(3), Minter.Address).Proof);
+
+                var state = new BtcAttestBlockRules.State();
+                Assert.True(BtcAttestBlockRules.TryRegister(again, state).Ok);
+                Assert.False(BtcAttestBlockRules.TryRegister(rekey, state).Ok);
+
+                state = new BtcAttestBlockRules.State();
+                Assert.True(BtcAttestBlockRules.TryRegister(rekey, state).Ok);
+                Assert.Equal(BtcAttestBlockRules.OneMoveReason, BtcAttestBlockRules.TryRegister(again, state).Reason);
+            }
+            finally { Globals.S3CVaultMoveHeight = prior; }
         }
 
         [Fact]

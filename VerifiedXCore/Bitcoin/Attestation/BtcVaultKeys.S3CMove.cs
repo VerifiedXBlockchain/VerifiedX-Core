@@ -102,11 +102,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var key = BtcAttestStore.ScriptRowForVault(uid, db)!;
             key.MoveRequestedAtVfxHeight = vfxHeight;
             key.MoveTo = to;
+            // No public set saved for it: a move is judged among S3C validators (a key that fell due by its holders' health
+            // before the move had one saved).
+            key.EligibleWhenDue = null;
             if (key.RekeyDueSinceVfxHeight <= 0)
             {
                 key.RekeyDueSinceVfxHeight = vfxHeight;
                 key.RekeyDueSinceTimestamp = blockTimestamp;
-                key.EligibleWhenDue = null;
             }
             BtcAttestStore.SaveScript(key, db);
         }

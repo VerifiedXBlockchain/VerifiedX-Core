@@ -575,7 +575,6 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public string? ReportHash;
             /// <summary>The withdrawals a fee bump of this block has already raised.</summary>
             public readonly HashSet<string> BumpedWithdrawals = new(StringComparer.Ordinal);
-            public readonly HashSet<string> MovedVaults = new(StringComparer.Ordinal);
             /// <summary>The vaults a re-key of this block has already moved.</summary>
             public readonly HashSet<string> RekeyedVaults = new(StringComparer.Ordinal);
             public readonly HashSet<string> BookedPayments = new(StringComparer.Ordinal);
@@ -589,7 +588,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         public const string OneReportReason = "A block carries at most one Bitcoin report or rewind.";
         public const string OneBumpReason = "A block carries at most one fee bump for a withdrawal.";
-        public const string OneMoveReason = "A block carries at most one move request for a vault.";
+        public const string OneMoveReason = "A block carries at most one move request or re-key for a vault.";
         public const string OneRekeyReason = "A block carries at most one re-key for a vault.";
         public const string OneBurnAttestationReason = "A block carries at most one attestation of a burn.";
         public const string OneFinalityVoteReason = "A block carries a voter's vote for a checkpoint at most once.";
@@ -624,11 +623,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var bumped = BtcWithdrawals.FeeBumpRef(tx);
                 return bumped == null || state.BumpedWithdrawals.Add(bumped) ? (true, "") : (false, OneBumpReason);
             }
-            // Each move request is judged against the vault's key before the block; a second would find a move open.
+            // A move request is judged against the vault's key before the block, as a re-key is: a second, or a re-key of
+            // the same vault in the same block, would find the key the first one changed (a new set would refuse a re-key
+            // made for the old one). One of either a vault a block.
             if (tx.TransactionType == TransactionType.VBTC_V2_S3C_VAULT_MOVE)
             {
                 var moved = BtcVaultKeys.MoveVaultOf(tx) ?? tx.Hash;
-                return state.MovedVaults.Add(moved) ? (true, "") : (false, OneMoveReason);
+                return state.RekeyedVaults.Add(moved) ? (true, "") : (false, OneMoveReason);
             }
             // Each re-key is judged against the vault's key before the block; a second would find it replaced.
             if (tx.TransactionType == TransactionType.VBTC_V2_VAULT_REKEY)

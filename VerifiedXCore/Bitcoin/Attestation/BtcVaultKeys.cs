@@ -991,7 +991,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // A sibling's participants, from Globals.ReplacedKeyCoinsHeight, against who could take part when its key fell due
             // (saved on the key then): one that has left since does not make the Bitcoin paid to the key on the other branch
             // unreachable. A key that fell due before the height has nothing saved and is judged as before.
-            var saved = asWhenDue ? siblingOf!.EligibleWhenDue : null;
+            // An S3C key's set is the one its owner's move named, judged among the S3C validators: a set saved when the key fell
+            // due is of public validators, and would refuse every one of them.
+            var saved = asWhenDue && !s3c ? siblingOf!.EligibleWhenDue : null;
             var judgedAt = saved != null ? siblingOf!.RekeyDueSinceVfxHeight : vfxHeight;
             // From Globals.RekeyFloorStepHeight a key due for three days is replaced with 80% of the eligible validators: how long
             // it has been due is counted to this block, for a key made on another branch too.
