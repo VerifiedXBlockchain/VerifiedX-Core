@@ -46,6 +46,8 @@ namespace VerifiedXCore.Tests
                 };
                 ReserveTransactions.GetReserveTransactionsDb()!.InsertSafe(row);
 
+                // The rows settle in the block they fall due at: judged at its height, at the gate or in the block just below it.
+                Globals.VaultAccountingV3Height = Globals.LastBlock.Height + (rule ? 0 : 1);
                 await StateData.UpdateTreiFromReserve(new List<ReserveTransactions> { row }, Globals.LastBlock);
                 var owner = SmartContractStateTrei.GetSmartContractState(vault.Uid)!.OwnerAddress;
                 if (!rule)

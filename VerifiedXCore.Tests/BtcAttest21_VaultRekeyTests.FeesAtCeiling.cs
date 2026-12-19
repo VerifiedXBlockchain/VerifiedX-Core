@@ -42,5 +42,61 @@ namespace VerifiedXCore.Tests
             }
             finally { (Globals.VaultFeesBookedHeight, Globals.VaultAccountingV3Height) = prior; }
         }
+
+        /// <summary>
+        /// An exit part fixed on two coins of a key the vault then replaces: once it stalls, a sweep outbids it and takes both
+        /// coins in its place. From VaultAccountingV3Height the fee kept back is that sweep's, at the rate a sweep outbids an
+        /// exit part up to; booked by the part's change, one small coin, it kept back too little for it.
+        /// </summary>
+        [Fact]
+        public async Task FromTheHeight_APaymentsOwnCoinsOnAReplacedKey_AreBookedForTheSweepThatCanTakeThem()
+        {
+            var prior = (Globals.VaultFeesBookedHeight, Globals.VaultAccountingV3Height, Globals.ReplacedKeyCoinsHeight, Globals.ExitPartTakeoverHeight,
+                Globals.BridgeIntraBlockGuardHeight, Globals.BridgeVoidKeepsLocksHeight);
+            (Globals.VaultFeesBookedHeight, Globals.VaultAccountingV3Height, Globals.ReplacedKeyCoinsHeight, Globals.ExitPartTakeoverHeight) = (1, 1, 1, 1);
+            (Globals.BridgeIntraBlockGuardHeight, Globals.BridgeVoidKeepsLocksHeight) = (1, 1);
+            var caster = Signers[0];
+            Globals.BootstrapCasterAddresses.Add(caster.Address);
+            try
+            {
+                await Start();
+                var vault = await CreateVault(H1 + 1, keyHolders: Signers);
+                await Deposit(vault.Script, 600_000);
+                await Deposit(vault.Script, 600_000);
+                const long partSats = 1_000_000;
+                var lockId = System.Guid.NewGuid().ToString("N");
+                await Mine(SignedBy(Minter, Minter.Address, TransactionType.VBTC_V2_BRIDGE_LOCK,
+                    new { Function = "VBTCBridgeLock()", ContractUID = vault.Uid, LockId = lockId, Amount = partSats / 100_000_000M, AmountSats = partSats, EvmDestination = "0x" + new string('a', 40) }));
+                var burn = "0x" + System.Guid.NewGuid().ToString("N") + System.Guid.NewGuid().ToString("N");
+                var exit = SignedBy(caster, caster.Address, TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC, new
+                {
+                    Function = "VBTCBridgeExitToBTC()", ContractUID = vault.Uid, LockId = lockId,
+                    Amount = partSats / 100_000_000M, AmountSats = partSats, TotalAmount = partSats / 100_000_000M, TotalAmountSats = partSats,
+                    BtcDestination = BtcDest, BaseBurnTxHash = burn,
+                    Allocations = new System.Collections.Generic.List<VerifiedXCore.Bitcoin.Models.PoolUnlockAllocation> { new() { LockId = lockId, SmartContractUID = vault.Uid, UnlockAmount = partSats / 100_000_000M } },
+                });
+                exit.Fee = 0; exit.Build(); exit.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(exit.Hash, caster.Key, caster.Pub);
+                await Mine(exit);
+                var partRef = BtcWithdrawals.ExitRefOf(VerifiedXCore.Bitcoin.Models.VBTCBridgeBtcExitState.GetByBurnHash(burn)!, vault.Uid);
+                var pin = System.Linq.Enumerable.Single(Part(partRef).Pins);
+                Assert.Equal(2, pin.Inputs.Count);
+
+                // The vault is re-keyed; both coins stay under the old key, held by the part.
+                var stillHere = System.Linq.Enumerable.ToList(System.Linq.Enumerable.Take(Signers, 3));
+                await ToNextEpoch(stillHere, leaving: System.Linq.Enumerable.Skip(Signers, 3));
+                await Mine(RekeyTx(vault.Uid, Ceremony(vault.Uid, stillHere, 2, caster.Address).Proof));
+                Assert.True(BtcAttestStore.ScriptRowsForVault(vault.Uid)[0].RetiredAtVfxHeight > 0);
+
+                var sweepOfBoth = System.Math.Min(BtcCanonicalWithdrawal.VSize(2) * BtcCanonicalWithdrawal.MaxFeeRate, 1_200_000 - BtcCanonicalWithdrawal.DustSats);
+                Assert.Equal(sweepOfBoth, BtcWithdrawals.SweepFeesAhead(vault.Uid, null, Tip + 1));
+                Assert.True(sweepOfBoth > BtcCanonicalWithdrawal.VSize(1) * BtcCanonicalWithdrawal.MaxFeeRate);   // more than one coin's
+            }
+            finally
+            {
+                (Globals.VaultFeesBookedHeight, Globals.VaultAccountingV3Height, Globals.ReplacedKeyCoinsHeight, Globals.ExitPartTakeoverHeight,
+                    Globals.BridgeIntraBlockGuardHeight, Globals.BridgeVoidKeepsLocksHeight) = prior;
+                Globals.BootstrapCasterAddresses.Remove(caster.Address);
+            }
+        }
     }
 }
