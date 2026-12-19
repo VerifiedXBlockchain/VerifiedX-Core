@@ -372,5 +372,37 @@ namespace VerifiedXCore.Tests
             }
             finally { Globals.UnsweptResponseHeight = prior; }
         }
+
+        /// <summary>
+        /// Bond rows replaced by others written at the same height, with as many rows (a fork's other exit at the same block,
+        /// after the state is wiped and restored, or a bond put back): the kept key-step heights are read again, so they are
+        /// the replacing rows' and not the replaced ones'.
+        /// </summary>
+        [Fact]
+        public void TheKeyStepBlocks_AreReadAgain_WhenTheBondsAreReplacedAtTheSameHeight()
+        {
+            var prior = Globals.UnsweptResponseHeight;
+            try
+            {
+                Globals.UnsweptResponseHeight = 0;
+                var steps = VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.UnsweptResponseBlocks;
+                var bonds = DbContext.DB_BtcAttest.GetCollection<ValidatorBondRow>(ValidatorBond.Collection);
+                bonds.Upsert(new ValidatorBondRow { Address = "xLeft", BondedAtHeight = 1, FundedSinceHeight = 1, ExitHeight = 1_000, LastModifiedHeight = 1_000 });
+                bonds.Upsert(new ValidatorBondRow { Address = "xStays", BondedAtHeight = 1, FundedSinceHeight = 1, LastModifiedHeight = 1_000 });
+                Assert.True(SeatNotices.KeyMayReachAStepAt(1_000 + steps, null));
+
+                // The state wiped and the other branch's rows in its place: one exit at 999 instead, same height, same count.
+                VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.WipeAll(DbContext.DB_BtcAttest);
+                bonds.Upsert(new ValidatorBondRow { Address = "xLeft", BondedAtHeight = 1, FundedSinceHeight = 1, LastModifiedHeight = 1_000 });
+                bonds.Upsert(new ValidatorBondRow { Address = "xStays", BondedAtHeight = 1, FundedSinceHeight = 1, ExitHeight = 999, LastModifiedHeight = 1_000 });
+                Assert.False(SeatNotices.KeyMayReachAStepAt(1_000 + steps, null));
+                Assert.True(SeatNotices.KeyMayReachAStepAt(999 + steps, null));
+
+                // A bond put back as it was before its exit, at the same height: its step is gone.
+                ValidatorBond.PutBack(new ValidatorBondRow { Address = "xStays", BondedAtHeight = 1, FundedSinceHeight = 1, LastModifiedHeight = 1_000 }, DbContext.DB_BtcAttest);
+                Assert.False(SeatNotices.KeyMayReachAStepAt(999 + steps, null));
+            }
+            finally { Globals.UnsweptResponseHeight = prior; }
+        }
     }
 }

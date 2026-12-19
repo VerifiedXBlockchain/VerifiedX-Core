@@ -234,7 +234,7 @@ namespace VerifiedXCore.Services
         }
 
         private static readonly object StepLock = new();
-        private static ((long, int) Mark, HashSet<long> Steps)? _stepHeights;
+        private static ((long, int, long) Mark, HashSet<long> Steps)? _stepHeights;
 
         /// <summary>
         /// BtcVaultKeys.KeyMayReachAStepAt, on the blocks at which a bond's exit reaches a key step, kept until a bond row is
