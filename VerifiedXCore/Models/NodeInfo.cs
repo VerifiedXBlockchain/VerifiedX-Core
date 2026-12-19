@@ -55,6 +55,8 @@ namespace VerifiedXCore.Models
         public long SendingBlockTime;
         
         public long TotalDataSent;              
+        /// <summary>Until when (unix seconds) the peer is passed over as a block source: its last answer was slow (P2PClient.GetBlock).</summary>
+        public long SlowAnswerUntil;
         public bool IsConnected { get { return Connection?.State == HubConnectionState.Connected; } }
         public bool IsValidator { get; set; }
         public string? WalletVersion { get; set; }

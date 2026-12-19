@@ -112,12 +112,13 @@ namespace VerifiedXCore.Tests
             return tx;
         }
 
-        /// <summary>A shield signed by its sender (VerifyTX checks a shield's signature before the rules that read state).</summary>
+        /// <summary>A shield signed by its sender, who has an account (VerifyTX checks both before the rules that read state).</summary>
         private Transaction Shield(int outputs = 1)
         {
             var key = new PrivateKey("secp256k1");
             var pub = "04" + Convert.ToHexString(key.publicKey().toString()).ToLowerInvariant();
             var shielder = AccountData.GetHumanAddress(pub);
+            StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = shielder, Balance = 10M, Nonce = 0 });
             var payload = new PrivateTxPayload { Version = 1, Kind = "shield", Asset = "VFX", TransparentAmount = 1M, TransparentInput = shielder };
             for (var i = 0; i < outputs; i++) payload.Outs.Add(Output(i, 100_000_000));
             var tx = new Transaction
