@@ -53,6 +53,14 @@ namespace VerifiedXCore.Bitcoin.FROST
             return own ? new Source("own:" + text, Shared: false) : new Source("net:" + RemoteIp.Group(remote), Shared: true);
         }
 
+        /// <summary>
+        /// The source a request for a session this node holds is counted as: the address the session was started from and a
+        /// funded validator's connection by their own address, as <see cref="Of"/>; any other sender by its network alone,
+        /// never in the count every other network shares. A session may be kept from a copy of its leader's start sent from
+        /// another address, so the leader's node can be any sender: bad requests from other networks never refuse it.
+        /// </summary>
+        public static Source OfHeldSession(HttpContext context, string? startEndpoint) => Of(context, startEndpoint) with { Shared = false };
+
         /// <summary>A request with no network address: served only by a host in this process, and not counted.</summary>
         private static readonly Source Uncounted = new("", Shared: false);
 

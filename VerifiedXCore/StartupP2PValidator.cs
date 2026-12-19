@@ -58,11 +58,12 @@ namespace VerifiedXCore
         /// </summary>
         internal const long HubSendBufferBytes = 1024 * 1024;
 
-        /// <summary>The buffers of the two validator hubs, /consensus and /blockcaster.</summary>
+        /// <summary>The buffers of the two validator hubs, /consensus and /blockcaster, and their one transport (WebSockets).</summary>
         internal static void ApplyHubBuffers(Microsoft.AspNetCore.Http.Connections.HttpConnectionDispatcherOptions options)
         {
             options.ApplicationMaxBufferSize = HubReceiveBufferBytes;
             options.TransportMaxBufferSize = HubSendBufferBytes;
+            HubTransports.WebSocketsOnly(options);
         }
 
         // This method gets called by the runtime. Use this method to configure the HTTP request pipeline.
@@ -80,6 +81,7 @@ namespace VerifiedXCore
             //app.UseHttpsRedirection();
 
             app.UseRouting();
+            app.UseWebSocketOnlyHubs();
 
             //app.UseAuthorization();
 

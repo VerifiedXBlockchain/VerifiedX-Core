@@ -57,12 +57,12 @@ namespace VerifiedXCore.Bitcoin.FROST
             var now = VerifiedXCore.Utilities.TimeUtil.GetTime();
             if (timestamp < now - MaxSkewSeconds || timestamp > now + MaxSkewSeconds) return false;
             var message = ReceiverMessage(op, sessionId, caller, timestamp, receiver, nonce);
-            if (WasVerified(message, signature, now)) return true;
+            if (WasVerified(caller, message, signature, now)) return true;
             FrostSignatureChecks.Reservation? reserved = null;
             if (source is { } counted && (reserved = FrostSignatureChecks.TryReserve(counted)) == null) return false;
             if (!VerifiedXCore.Services.SignatureService.VerifySignature(caller, message, signature)) return false;
             if (reserved is { } place) FrostSignatureChecks.Release(place);
-            RememberVerified(message, signature, timestamp, now);
+            RememberVerified(caller, message, signature, timestamp, now);
             return true;
         }
 
@@ -133,12 +133,12 @@ namespace VerifiedXCore.Bitcoin.FROST
             // Compared against bounds: a difference taken from any number a caller sends can overflow.
             if (timestamp < now - MaxSkewSeconds || timestamp > now + MaxSkewSeconds) return TimeTooFar;
             var message = Message(op, sessionId, caller, timestamp);
-            if (WasVerified(message, signature, now)) return null;
+            if (WasVerified(caller, message, signature, now)) return null;
             FrostSignatureChecks.Reservation? reserved = null;
             if (source is { } counted && (reserved = FrostSignatureChecks.TryReserve(counted)) == null) return FrostSignatureChecks.Busy;
             if (!VerifiedXCore.Services.SignatureService.VerifySignature(caller, message, signature)) return "the read's signature does not verify";
             if (reserved is { } place) FrostSignatureChecks.Release(place);
-            RememberVerified(message, signature, timestamp, now);
+            RememberVerified(caller, message, signature, timestamp, now);
             return null;
         }
 
@@ -152,31 +152,43 @@ namespace VerifiedXCore.Bitcoin.FROST
         private static readonly Queue<(long RememberedAt, string Key)> _verifiedInOrder = new();
 
         /// <summary>
-        /// Whether this exact read (message and signature) was found signed before, while its time is good: a read sent
-        /// again (the session's own retries, or a copy of one) costs no second check. A signing start's signature, found
-        /// signed before its body is read (<see cref="FrostSigningPreAuth"/>), is remembered here too, with its own
-        /// <paramref name="skew"/>.
+        /// Whether this exact check (signer, message and signature) was found to verify before, while its time is good: a
+        /// read sent again (the session's own retries, or a copy of one) costs no second check. A signing start's
+        /// signature, found signed before its body is read (<see cref="FrostSigningPreAuth"/>), is remembered here too,
+        /// with its own <paramref name="skew"/>.
         /// </summary>
-        internal static bool WasVerified(string message, string signature, long now, long skew = MaxSkewSeconds)
+        internal static bool WasVerified(string signer, string message, string signature, long now, long skew = MaxSkewSeconds)
         {
             lock (_verified)
-                return _verified.TryGetValue(message + "|" + signature, out var signedAt) && signedAt >= now - skew && signedAt <= now + skew;
+                return _verified.TryGetValue(VerifiedKey(signer, message, signature), out var signedAt) && signedAt >= now - skew && signedAt <= now + skew;
         }
 
-        internal static void RememberVerified(string message, string signature, long signedAt, long now)
+        internal static void RememberVerified(string signer, string message, string signature, long signedAt, long now)
         {
             lock (_verified)
             {
                 // A read's time is at most MaxSkewSeconds after it was remembered, so twice that later it is past.
                 while (_verifiedInOrder.Count > 0 && _verifiedInOrder.Peek().RememberedAt < now - 2 * MaxSkewSeconds)
                     _verified.Remove(_verifiedInOrder.Dequeue().Key);
-                var key = message + "|" + signature;
+                var key = VerifiedKey(signer, message, signature);
                 if (_verified.ContainsKey(key)) return;
                 // Full: the oldest gives way, so a read just checked is always remembered.
                 while (_verified.Count >= VerifiedReads && _verifiedInOrder.Count > 0) _verified.Remove(_verifiedInOrder.Dequeue().Key);
                 _verified[key] = signedAt;
                 _verifiedInOrder.Enqueue((now, key));
             }
+        }
+
+        /// <summary>
+        /// What a check is remembered by: a hash of its signer, message and signature, each preceded by its length. Joined
+        /// with a separator instead, two different checks could read the same, since a session id in a message may hold it.
+        /// </summary>
+        private static string VerifiedKey(string signer, string message, string signature)
+        {
+            var text = new System.Text.StringBuilder();
+            foreach (var field in new[] { signer, message, signature })
+                text.Append(field.Length.ToString(System.Globalization.CultureInfo.InvariantCulture)).Append(':').Append(field);
+            return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text.ToString())));
         }
 
         /// <summary>Tests only: forgets the reads found signed.</summary>
