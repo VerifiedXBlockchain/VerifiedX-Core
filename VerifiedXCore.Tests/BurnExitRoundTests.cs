@@ -726,6 +726,40 @@ namespace VerifiedXCore.Tests
         // ── A handler that holds a round again ───────────────────────────────────────────────────────────────
 
         /// <summary>
+        /// A rejoined round counts toward the rounds this caster runs at once, with the sweep's: with every slot taken it is
+        /// not started beside them; the burn is left pending, due at once, for the sweep.
+        /// </summary>
+        [Fact]
+        public async Task ARejoinWithEveryRoundSlotTaken_IsLeftToTheSweep()
+        {
+            BaseHoldsTheBurns();
+            var record = Track(0x0560);
+            var burn = record.BaseBurnTxHash;
+            await AwayFromAWindowEdge(left: 60);
+            var handler = Join(MeAndLower(burn, 1)[0]);
+            var voters = new List<Caster>();
+            while (2 + voters.Count < RequiredCasterSignatures) voters.Add(Join(new Caster()));
+            HandleBurnExitProposal(Proposal(handler, burn));
+            foreach (var c in voters.Append(handler))
+                HandleBurnExitConfirmation(Confirmation(c, burn, handler.Address));
+            await Round(burn);
+            Assert.Equal(BurnExitStatus.ConsensusReached, record.Status);
+
+            var slots = StaticOf<SemaphoreSlim>("RoundSlots");
+            var taken = 0;
+            while (slots.Wait(0)) taken++;
+            try
+            {
+                await Task.Delay(1_100);                                                 // the proposal is stamped after the consensus
+                HandleBurnExitProposal(Proposal(handler, burn));
+                await Task.Delay(500);
+                Assert.Equal(BurnExitStatus.Pending, record.Status);                     // not started beside the full slots
+                Assert.Contains(record, DueForARound(Records.Values, TimeUtil.GetTime()));
+            }
+            finally { if (taken > 0) slots.Release(taken); }
+        }
+
+        /// <summary>
         /// A handler whose transaction was not sent holds a round again; the casters that had agreed on it took part only once
         /// the stuck-exit check found the burn stuck, about 50 blocks later. Now a caster holding the burn as agreed takes part
         /// in the handler's new round as soon as its proposal arrives, and agrees again. Not for a proposal of another caster,

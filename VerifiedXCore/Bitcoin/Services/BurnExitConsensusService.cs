@@ -516,11 +516,18 @@ namespace VerifiedXCore.Bitcoin.Services
             await Task.WhenAll(burns.Select(async burn =>
             {
                 await gate.WaitAsync();
+                await RoundSlots.WaitAsync(); // shared with the rounds a caster rejoins (RejoinsItsHandlersRound)
                 try { await round(burn); }
                 catch (Exception ex) { ErrorLogUtility.LogError($"[BurnExitConsensus] Round for {burn} failed: {ex.Message}", "BurnExitConsensusService.RunRounds()"); }
-                finally { gate.Release(); }
+                finally { RoundSlots.Release(); gate.Release(); }
             }));
         }
+
+        /// <summary>
+        /// The rounds this caster runs at once, the sweep's and those it rejoins when a handler holds a round again, counted
+        /// together: at most <see cref="MaxConcurrentRounds"/>.
+        /// </summary>
+        private static readonly SemaphoreSlim RoundSlots = new(MaxConcurrentRounds, MaxConcurrentRounds);
 
         private const long RetryBackoffBaseSeconds = 30;
         private const long RetryBackoffMaxSeconds = 300;
@@ -1458,8 +1465,13 @@ namespace VerifiedXCore.Bitcoin.Services
             // The handler holds a round again (its transaction was not sent): this node takes part in it now, while the
             // round runs, within the sweep's limit on rounds at once; else the sweep takes it up at its next pass.
             if (_processedBurns.TryGetValue(proposal.BaseBurnTxHash, out var held) && RejoinsItsHandlersRound(held, proposal)
-                && _activeRounds.Count < MaxConcurrentRounds)
-                _ = Task.Run(() => RunConsensusRound(proposal.BaseBurnTxHash));
+                && RoundSlots.Wait(0))
+                _ = Task.Run(async () =>
+                {
+                    try { await RunConsensusRound(proposal.BaseBurnTxHash); }
+                    catch (Exception ex) { ErrorLogUtility.LogError($"[BurnExitConsensus] Rejoined round for {proposal.BaseBurnTxHash} failed: {ex.Message}", "BurnExitConsensusService.HandleBurnExitProposal()"); }
+                    finally { RoundSlots.Release(); }
+                });
         }
 
         /// <summary>How many of its handler's later rounds a caster rejoins for one burn.</summary>
