@@ -140,12 +140,18 @@ namespace VerifiedXCore.Services
             {
                 if (tx.TransactionType != VerifiedXCore.Models.TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT && tx.TransactionType != VerifiedXCore.Models.TransactionType.VBTC_V2_VALIDATOR_REGISTER) continue;
                 if (string.IsNullOrEmpty(tx.FromAddress) || !wanted.Contains(tx.FromAddress)) continue;
-                try
+                // Read once per kept transaction (VBTCValidatorRegistry.ReadOnce): this ran over the whole window every block.
+                var asText = height >= Globals.DataDatesAsTextHeight;
+                var declared = VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.ReadOnce(tx, asText ? "notice-s3c-text" : "notice-s3c", () =>
                 {
-                    var flag = VerifiedXCore.Utilities.ConsensusData.ParseObjectNoDates(tx.Data, height)["IsS3C"];
-                    if (flag?.Type == Newtonsoft.Json.Linq.JTokenType.Boolean) latest[tx.FromAddress] = (bool)flag;
-                }
-                catch { }
+                    try
+                    {
+                        var flag = VerifiedXCore.Utilities.ConsensusData.ParseObjectNoDates(tx.Data, height)["IsS3C"];
+                        return flag?.Type == Newtonsoft.Json.Linq.JTokenType.Boolean ? (bool?)(bool)flag : null;
+                    }
+                    catch { return (bool?)null; }
+                });
+                if (declared is bool s3c) latest[tx.FromAddress] = s3c;
             }
             return new HashSet<string>(latest.Where(kv => kv.Value).Select(kv => kv.Key), StringComparer.Ordinal);
         }

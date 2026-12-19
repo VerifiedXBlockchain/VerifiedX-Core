@@ -339,158 +339,229 @@ namespace VerifiedXCore.Bitcoin.Services
             }
         }
 
-        private static void ProcessRegister(Transaction tx, long blockHeight, Dictionary<string, VBTCValidator> map)
+        // ── Each kept transaction read once ───────────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// What one register, heartbeat or exit says, read once from the transaction a kept block summary holds: every scan
+        /// parsed every validator transaction of its window again, on every block, and so did each display that reads the
+        /// window. A pure function of the transaction (its data and type): the height a scan is asked at only picks which
+        /// of the two IsS3C readings applies, as before. The memo lives as long as the transaction object, so a summary
+        /// dropped (a fork, the window moving) takes it along, and a restart reads again from the blocks.
+        /// </summary>
+        private sealed record ValidatorRead(string? Address, string? IpAddress, string? FrostPublicKey, string BaseAddress, long? RegistrationBlockHeight,
+            string? Signature, bool? S3CStrict, bool? S3CTyped, string? S3CTypedError, long? ExitBlockHeight, string? Error);
+
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Transaction, System.Collections.Concurrent.ConcurrentDictionary<string, object?>> _readOnce = new();
+        [ThreadStatic] private static long _readsOnThisThread;
+        /// <summary>Validator transactions this thread read (parsed) (tests).</summary>
+        internal static long ReadsOnThisThread => _readsOnThisThread;
+        /// <summary>Reads every transaction afresh, as without the memo (tests).</summary>
+        internal static bool MemoOffForTests;
+
+        /// <summary>
+        /// <paramref name="read"/> of <paramref name="tx"/>, worked out once per transaction object and <paramref name="what"/>.
+        /// For the transactions the window's kept summaries hold (<see cref="ValidatorTxsWithin"/>); <paramref name="read"/>
+        /// must be a pure function of the transaction and give an immutable value.
+        /// </summary>
+        internal static T ReadOnce<T>(Transaction tx, string what, Func<T> read)
         {
+            if (MemoOffForTests) { _readsOnThisThread++; return read(); }
+            var memo = _readOnce.GetValue(tx, _ => new System.Collections.Concurrent.ConcurrentDictionary<string, object?>(StringComparer.Ordinal));
+            return (T)memo.GetOrAdd(what, _ => { _readsOnThisThread++; return read(); })!;
+        }
+
+        private static ValidatorRead Read(Transaction tx, bool register) => ReadOnce(tx, register ? "register" : "heartbeat", () =>
+        {
+            string? address = null, ip = null, frost = null, baseAddress = "", signature = null;
+            long? registeredAt = null;
             try
             {
                 var jobj = JObject.Parse(tx.Data);
-                var validatorAddress = jobj["ValidatorAddress"]?.ToObject<string>();
-                if (string.IsNullOrEmpty(validatorAddress)) return;
-
-                var ipAddress = jobj["IPAddress"]?.ToObject<string>() ?? "";
-                var frostPublicKey = jobj["FrostPublicKey"]?.ToObject<string>() ?? "";
-                var baseAddress = jobj["BaseAddress"]?.ToObject<string>() ?? "";
-                var registrationBlockHeight = jobj["RegistrationBlockHeight"]?.ToObject<long>() ?? blockHeight;
-                var signature = jobj["Signature"]?.ToObject<string>();
-                // §3.4: null when absent → must NOT downgrade. From the rule a JSON boolean only (as the seats read it).
-                var isS3C = blockHeight >= Globals.CsReportV3RulesHeight ? VerifiedXCore.Utilities.ConsensusData.StrictBool(jobj["IsS3C"]) : jobj["IsS3C"]?.ToObject<bool?>();
-
+                address = jobj["ValidatorAddress"]?.ToObject<string>();
+                if (string.IsNullOrEmpty(address)) return new ValidatorRead(null, null, null, "", null, null, null, null, null, null, null);
+                ip = jobj["IPAddress"]?.ToObject<string>();
+                frost = jobj["FrostPublicKey"]?.ToObject<string>();
+                baseAddress = jobj["BaseAddress"]?.ToObject<string>() ?? "";
+                if (register)
+                {
+                    registeredAt = jobj["RegistrationBlockHeight"]?.ToObject<long>();
+                    signature = jobj["Signature"]?.ToObject<string>();
+                }
+                // §3.4: null when absent → must NOT downgrade. From the rule a JSON boolean only (as the seats read it); below
+                // it a typed read, which can throw (the transaction is then passed over).
+                var strict = VerifiedXCore.Utilities.ConsensusData.StrictBool(jobj["IsS3C"]);
+                bool? typed = null;
+                string? typedError = null;
+                try { typed = jobj["IsS3C"]?.ToObject<bool?>(); }
+                catch (Exception ex) { typedError = ex.Message; }
                 // Use explicit BaseAddress from TX data; fall back to derivation from public key
                 if (string.IsNullOrEmpty(baseAddress))
-                    baseAddress = DeriveBaseAddressFromPublicKey(frostPublicKey);
-
-                if (map.TryGetValue(validatorAddress, out var existing))
-                {
-                    // Update if this block is newer
-                    if (blockHeight >= existing.LastHeartbeatBlock)
-                    {
-                        existing.LastHeartbeatBlock = blockHeight;
-                        existing.IsActive = true;
-                        if (isS3C.HasValue) existing.IsS3C = isS3C.Value;   // §3.4 present-only
-                        if (!string.IsNullOrEmpty(ipAddress)) existing.IPAddress = ipAddress;
-                        if (!string.IsNullOrEmpty(frostPublicKey))
-                            existing.FrostPublicKey = frostPublicKey;
-                        if (!string.IsNullOrEmpty(baseAddress))
-                            existing.BaseAddress = baseAddress;
-                    }
-                }
-                else
-                {
-                    map[validatorAddress] = new VBTCValidator
-                    {
-                        ValidatorAddress = validatorAddress,
-                        IPAddress = ipAddress,
-                        FrostPublicKey = frostPublicKey,
-                        RegistrationBlockHeight = registrationBlockHeight,
-                        LastHeartbeatBlock = blockHeight,
-                        IsActive = true,
-                        RegistrationSignature = signature,
-                        RegisterTransactionHash = tx.Hash,
-                        BaseAddress = baseAddress,
-                        IsS3C = isS3C ?? false
-                    };
-                }
+                    baseAddress = DeriveBaseAddressFromPublicKey(frost);
+                return new ValidatorRead(address, ip, frost, baseAddress, registeredAt, signature, strict, typed, typedError, null, null);
             }
             catch (Exception ex)
             {
-                ErrorLogUtility.LogError($"Error processing REGISTER TX in block scan: {ex.Message}",
+                return new ValidatorRead(address, null, null, "", null, null, null, null, null, null, ex.Message);
+            }
+        });
+
+        private static ValidatorRead ReadExit(Transaction tx) => ReadOnce(tx, "exit", () =>
+        {
+            string? address = null;
+            try
+            {
+                var jobj = JObject.Parse(tx.Data);
+                address = jobj["ValidatorAddress"]?.ToObject<string>();
+                if (string.IsNullOrEmpty(address)) return new ValidatorRead(null, null, null, "", null, null, null, null, null, null, null);
+                return new ValidatorRead(address, null, null, "", null, null, null, null, null, jobj["ExitBlockHeight"]?.ToObject<long>(), null);
+            }
+            catch (Exception ex)
+            {
+                return new ValidatorRead(address, null, null, "", null, null, null, null, null, null, ex.Message);
+            }
+        });
+
+        /// <summary>The transaction's IsS3C as the scan reads it at <paramref name="blockHeight"/>; false when it is passed over.</summary>
+        private static bool S3CAt(ValidatorRead read, long blockHeight, out bool? isS3C, out string? error)
+        {
+            error = null;
+            if (blockHeight >= Globals.CsReportV3RulesHeight) { isS3C = read.S3CStrict; return true; }
+            isS3C = read.S3CTyped;
+            error = read.S3CTypedError;
+            return error == null;
+        }
+
+        private static void ProcessRegister(Transaction tx, long blockHeight, Dictionary<string, VBTCValidator> map)
+        {
+            var read = Read(tx, register: true);
+            var s3cRead = S3CAt(read, blockHeight, out var isS3C, out var s3cError);
+            if (read.Error != null || !s3cRead)
+            {
+                ErrorLogUtility.LogError($"Error processing REGISTER TX in block scan: {read.Error ?? s3cError}",
                     "VBTCValidatorRegistry.ProcessRegister()");
+                return;
+            }
+            if (string.IsNullOrEmpty(read.Address)) return;
+            var validatorAddress = read.Address;
+            var ipAddress = read.IpAddress ?? "";
+            var frostPublicKey = read.FrostPublicKey ?? "";
+            var baseAddress = read.BaseAddress;
+
+            if (map.TryGetValue(validatorAddress, out var existing))
+            {
+                // Update if this block is newer
+                if (blockHeight >= existing.LastHeartbeatBlock)
+                {
+                    existing.LastHeartbeatBlock = blockHeight;
+                    existing.IsActive = true;
+                    if (isS3C.HasValue) existing.IsS3C = isS3C.Value;   // §3.4 present-only
+                    if (!string.IsNullOrEmpty(ipAddress)) existing.IPAddress = ipAddress;
+                    if (!string.IsNullOrEmpty(frostPublicKey))
+                        existing.FrostPublicKey = frostPublicKey;
+                    if (!string.IsNullOrEmpty(baseAddress))
+                        existing.BaseAddress = baseAddress;
+                }
+            }
+            else
+            {
+                map[validatorAddress] = new VBTCValidator
+                {
+                    ValidatorAddress = validatorAddress,
+                    IPAddress = ipAddress,
+                    FrostPublicKey = frostPublicKey,
+                    RegistrationBlockHeight = read.RegistrationBlockHeight ?? blockHeight,
+                    LastHeartbeatBlock = blockHeight,
+                    IsActive = true,
+                    RegistrationSignature = read.Signature,
+                    RegisterTransactionHash = tx.Hash,
+                    BaseAddress = baseAddress,
+                    IsS3C = isS3C ?? false
+                };
             }
         }
 
         private static void ProcessHeartbeat(Transaction tx, long blockHeight, Dictionary<string, VBTCValidator> map)
         {
-            try
+            var read = Read(tx, register: false);
+            var s3cRead = S3CAt(read, blockHeight, out var isS3C, out var s3cError);
+            if (read.Error != null || !s3cRead)
             {
-                var jobj = JObject.Parse(tx.Data);
-                var validatorAddress = jobj["ValidatorAddress"]?.ToObject<string>();
-                if (string.IsNullOrEmpty(validatorAddress)) return;
+                ErrorLogUtility.LogError($"Error processing HEARTBEAT TX in block scan: {read.Error ?? s3cError}",
+                    "VBTCValidatorRegistry.ProcessHeartbeat()");
+                return;
+            }
+            if (string.IsNullOrEmpty(read.Address)) return;
+            var validatorAddress = read.Address;
+            var ipAddress = read.IpAddress;
+            var frostPublicKey = read.FrostPublicKey;
+            var baseAddress = read.BaseAddress;
 
-                var ipAddress = jobj["IPAddress"]?.ToObject<string>();
-                var frostPublicKey = jobj["FrostPublicKey"]?.ToObject<string>();
-                var baseAddress = jobj["BaseAddress"]?.ToObject<string>() ?? "";
-                // §3.4: null when absent → must NOT downgrade. From the rule a JSON boolean only (as the seats read it).
-                var isS3C = blockHeight >= Globals.CsReportV3RulesHeight ? VerifiedXCore.Utilities.ConsensusData.StrictBool(jobj["IsS3C"]) : jobj["IsS3C"]?.ToObject<bool?>();
-
-                // Use explicit BaseAddress from TX data; fall back to derivation from public key
-                if (string.IsNullOrEmpty(baseAddress))
-                    baseAddress = DeriveBaseAddressFromPublicKey(frostPublicKey);
-
-                if (map.TryGetValue(validatorAddress, out var existing))
+            if (map.TryGetValue(validatorAddress, out var existing))
+            {
+                if (blockHeight >= existing.LastHeartbeatBlock)
                 {
-                    if (blockHeight >= existing.LastHeartbeatBlock)
-                    {
-                        if (!string.IsNullOrEmpty(ipAddress)) existing.IPAddress = ipAddress;
-                        existing.IsActive = true;
-                        if (isS3C.HasValue) existing.IsS3C = isS3C.Value;   // §3.4 present-only
-                        existing.LastHeartbeatBlock = blockHeight;
-                        if (!string.IsNullOrEmpty(frostPublicKey))
-                            existing.FrostPublicKey = frostPublicKey;
-                        if (!string.IsNullOrEmpty(baseAddress))
-                            existing.BaseAddress = baseAddress;
-                    }
-                }
-                else
-                {
-                    // Validator may have registered before our scan window — create from heartbeat
-                    map[validatorAddress] = new VBTCValidator
-                    {
-                        ValidatorAddress = validatorAddress,
-                        IPAddress = ipAddress ?? "",
-                        FrostPublicKey = frostPublicKey ?? "",
-                        RegistrationBlockHeight = blockHeight,
-                        LastHeartbeatBlock = blockHeight,
-                        IsActive = true,
-                        RegisterTransactionHash = tx.Hash,
-                        BaseAddress = baseAddress,
-                        IsS3C = isS3C ?? false
-                    };
+                    if (!string.IsNullOrEmpty(ipAddress)) existing.IPAddress = ipAddress;
+                    existing.IsActive = true;
+                    if (isS3C.HasValue) existing.IsS3C = isS3C.Value;   // §3.4 present-only
+                    existing.LastHeartbeatBlock = blockHeight;
+                    if (!string.IsNullOrEmpty(frostPublicKey))
+                        existing.FrostPublicKey = frostPublicKey;
+                    if (!string.IsNullOrEmpty(baseAddress))
+                        existing.BaseAddress = baseAddress;
                 }
             }
-            catch (Exception ex)
+            else
             {
-                ErrorLogUtility.LogError($"Error processing HEARTBEAT TX in block scan: {ex.Message}",
-                    "VBTCValidatorRegistry.ProcessHeartbeat()");
+                // Validator may have registered before our scan window — create from heartbeat
+                map[validatorAddress] = new VBTCValidator
+                {
+                    ValidatorAddress = validatorAddress,
+                    IPAddress = ipAddress ?? "",
+                    FrostPublicKey = frostPublicKey ?? "",
+                    RegistrationBlockHeight = blockHeight,
+                    LastHeartbeatBlock = blockHeight,
+                    IsActive = true,
+                    RegisterTransactionHash = tx.Hash,
+                    BaseAddress = baseAddress,
+                    IsS3C = isS3C ?? false
+                };
             }
         }
 
         private static void ProcessExit(Transaction tx, long blockHeight, Dictionary<string, VBTCValidator> map)
         {
-            try
+            var read = ReadExit(tx);
+            if (read.Error != null)
             {
-                var jobj = JObject.Parse(tx.Data);
-                var validatorAddress = jobj["ValidatorAddress"]?.ToObject<string>();
-                if (string.IsNullOrEmpty(validatorAddress)) return;
+                ErrorLogUtility.LogError($"Error processing EXIT TX in block scan: {read.Error}",
+                    "VBTCValidatorRegistry.ProcessExit()");
+                return;
+            }
+            if (string.IsNullOrEmpty(read.Address)) return;
+            var validatorAddress = read.Address;
+            var exitBlockHeight = read.ExitBlockHeight ?? blockHeight;
 
-                var exitBlockHeight = jobj["ExitBlockHeight"]?.ToObject<long>() ?? blockHeight;
-
-                if (map.TryGetValue(validatorAddress, out var existing))
+            if (map.TryGetValue(validatorAddress, out var existing))
+            {
+                // Only apply exit if it's after the last heartbeat/register
+                if (blockHeight >= existing.LastHeartbeatBlock)
                 {
-                    // Only apply exit if it's after the last heartbeat/register
-                    if (blockHeight >= existing.LastHeartbeatBlock)
-                    {
-                        existing.IsActive = false;
-                        existing.ExitTransactionHash = tx.Hash;
-                        existing.ExitBlockHeight = exitBlockHeight;
-                    }
-                }
-                else
-                {
-                    // EXIT without a prior REGISTER/HEARTBEAT in window — record as inactive
-                    map[validatorAddress] = new VBTCValidator
-                    {
-                        ValidatorAddress = validatorAddress,
-                        IsActive = false,
-                        ExitTransactionHash = tx.Hash,
-                        ExitBlockHeight = exitBlockHeight,
-                        LastHeartbeatBlock = blockHeight
-                    };
+                    existing.IsActive = false;
+                    existing.ExitTransactionHash = tx.Hash;
+                    existing.ExitBlockHeight = exitBlockHeight;
                 }
             }
-            catch (Exception ex)
+            else
             {
-                ErrorLogUtility.LogError($"Error processing EXIT TX in block scan: {ex.Message}",
-                    "VBTCValidatorRegistry.ProcessExit()");
+                // EXIT without a prior REGISTER/HEARTBEAT in window — record as inactive
+                map[validatorAddress] = new VBTCValidator
+                {
+                    ValidatorAddress = validatorAddress,
+                    IsActive = false,
+                    ExitTransactionHash = tx.Hash,
+                    ExitBlockHeight = exitBlockHeight,
+                    LastHeartbeatBlock = blockHeight
+                };
             }
         }
     }
