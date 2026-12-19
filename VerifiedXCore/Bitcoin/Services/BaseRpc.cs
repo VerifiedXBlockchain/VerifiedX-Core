@@ -298,7 +298,11 @@ namespace VerifiedXCore.Bitcoin.Services
         }
 
         /// <summary>Test seam: forget every provider's chain-id check.</summary>
-        internal static void ForgetChainChecksForTests() => ChainChecks.Clear();
+        internal static void ForgetChainChecksForTests()
+        {
+            ChainChecks.Clear();
+            BaseBridgeService.ForgetBurnReads(); // the providers stood in for have changed: nothing read from them is kept
+        }
 
         // ── Authorizing reads ────────────────────────────────────────────────────────────
 

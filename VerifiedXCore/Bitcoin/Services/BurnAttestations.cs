@@ -412,7 +412,7 @@ namespace VerifiedXCore.Bitcoin.Services
         // ── The committee collects ─────────────────────────────────────────────────────────────────
 
         /// <summary>Test hook: no Base read kept, none counted.</summary>
-        internal static void ResetReadsForTests() { _reads.Clear(); _readsUnderWay.Clear(); while (_recentReads.TryDequeue(out _)) { } lock (_readsByAsker) _readsByAsker.Clear(); lock (_askers) _askers.Clear(); }
+        internal static void ResetReadsForTests() { BaseBridgeService.ForgetBurnReads(); _reads.Clear(); _readsUnderWay.Clear(); while (_recentReads.TryDequeue(out _)) { } lock (_readsByAsker) _readsByAsker.Clear(); lock (_askers) _askers.Clear(); }
 
         /// <summary>
         /// Asks one seat for its signature (valapi/Validator/SignBurnAttestation): the signature, or why there is none (the
