@@ -115,6 +115,19 @@ namespace VerifiedXCore.Services
         public static bool IsFinal(long height, LiteDatabase? db = null) =>
             LastFinal(db) is { } f && height <= FinalityVote.HeightOf(f.Epoch);
 
+        /// <summary>
+        /// The height through which this node holds its chain final, as <see cref="RollbackRefusal"/> reads it: the higher of
+        /// the state's last final checkpoint and the node's mark of the highest it accepted; -1 for none. Null when the mark
+        /// cannot be read (it may be the only record of a newer final checkpoint). Nothing rolls this node back below it,
+        /// except a release's pinned checkpoint.
+        /// </summary>
+        public static long? FinalThrough(LiteDatabase? db = null)
+        {
+            if (AcceptedFinalHeight() is not long accepted) return null;
+            var final = LastFinal(db);
+            return Math.Max(final == null ? -1 : FinalityVote.HeightOf(final.Epoch), accepted);
+        }
+
         /// <summary>The voters of a link from <paramref name="sourceEpoch"/>: the seats at the last final checkpoint at or below it (ValidatorSeats.SetForCheckpoint).</summary>
         /// <summary>Whether <paramref name="voter"/> is one of the voters of a link from <paramref name="sourceEpoch"/>.</summary>
         public static bool VoteCarried(long targetEpoch, string voter, LiteDatabase? db = null) =>

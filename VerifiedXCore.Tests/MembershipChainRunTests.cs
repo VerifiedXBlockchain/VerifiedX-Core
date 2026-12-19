@@ -175,5 +175,66 @@ namespace VerifiedXCore.Tests
             finally { Globals.MembershipChainStartRequiredHeight = prior; }
         }
 
+        /// <summary>
+        /// A fresh node taking blocks by download took up to StartWindowBlocks past the chain's height without a certificate
+        /// on a branch that never carried the anchor, made by any producer key. From ReportV3RemainderRulesHeight, with the
+        /// anchor shipped in the release, there is no window: a block at the chain's height follows or carries the anchor,
+        /// and a producer that never received the anchor carries the shipped copy. Without the shipped copy, or below the
+        /// height, the window stays as before.
+        /// </summary>
+        [Fact]
+        public async Task FromTheHeight_WithTheAnchorShipped_ABlockAtTheChainsHeightMustCarryIt()
+        {
+            await Start();
+            var anchor = Record(3, 50, "prev", Casters.Take(4), "Promotion", Casters[3].Address); // not held by this node
+            var prior = (Globals.ReportV3RemainderRulesHeight, Globals.MembershipAnchorRecordJson, Globals.MembershipChainStartRequiredHeight);
+            try
+            {
+                Globals.MembershipChainHeight = Tip + 1;
+                Globals.MembershipAnchorRecordHash = anchor.RecordHash;
+                Globals.MembershipChainStartRequiredHeight = Tip + 1;
+                Globals.ReportV3RemainderRulesHeight = Tip + 1;
+
+                // Not shipped: the window stays, and this node carries nothing.
+                Assert.Null(MembershipChain.NotStartedRefusal(NextBlock(null, null)));
+                var crafted = NextBlock(null, null);
+                MembershipChain.AttachPending(crafted);
+                Assert.Null(crafted.MembershipRun);
+
+                // Shipped: the block at the chain's height without the anchor is refused; a producer carries the shipped copy.
+                Globals.MembershipAnchorRecordJson = Newtonsoft.Json.JsonConvert.SerializeObject(anchor);
+                await Refused(NextBlock(null, null), "has not started");
+                crafted = NextBlock(null, null);
+                MembershipChain.AttachPending(crafted);
+                Assert.Equal(anchor.RecordHash, Assert.Single(crafted.MembershipRun!).RecordHash);
+                var start = NextBlock(null, new List<CasterMembershipRecord> { anchor });
+                Assert.True(await Take(start));
+                Assert.Equal(anchor.RecordHash, MembershipChain.RecordFor(start.Height + 1)!.RecordHash);
+
+                // A shipped copy that is not the pinned record is no anchor.
+                Globals.MembershipAnchorRecordJson = Newtonsoft.Json.JsonConvert.SerializeObject(Record(3, 50, "prev", Casters.Take(3), "Promotion", Casters[2].Address));
+                Assert.Null(MembershipChain.ShippedAnchor());
+            }
+            finally { (Globals.ReportV3RemainderRulesHeight, Globals.MembershipAnchorRecordJson, Globals.MembershipChainStartRequiredHeight) = prior; }
+        }
+
+        /// <summary>Below ReportV3RemainderRulesHeight a shipped anchor changes nothing: the block at the chain's height is taken as before.</summary>
+        [Fact]
+        public async Task BelowTheHeight_TheStartWindowStays()
+        {
+            await Start();
+            var anchor = Record(3, 50, "prev", Casters.Take(4), "Promotion", Casters[3].Address);
+            var prior = (Globals.ReportV3RemainderRulesHeight, Globals.MembershipAnchorRecordJson, Globals.MembershipChainStartRequiredHeight);
+            try
+            {
+                Globals.MembershipChainHeight = Tip + 1;
+                Globals.MembershipAnchorRecordHash = anchor.RecordHash;
+                Globals.MembershipChainStartRequiredHeight = Tip + 1;
+                Globals.MembershipAnchorRecordJson = Newtonsoft.Json.JsonConvert.SerializeObject(anchor);
+                Globals.ReportV3RemainderRulesHeight = Tip + 2;
+                Assert.True(await Take(NextBlock(null, null)));
+            }
+            finally { (Globals.ReportV3RemainderRulesHeight, Globals.MembershipAnchorRecordJson, Globals.MembershipChainStartRequiredHeight) = prior; }
+        }
     }
 }

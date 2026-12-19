@@ -240,7 +240,12 @@ namespace VerifiedXCore.Bitcoin.Services
                 minPayoutSats ??= 0;
                 burner ??= "";
             }
-            if (destination != null && !string.Equals(row.Destination ?? "", destination.Trim(), StringComparison.Ordinal)) return $"The seats attested burn {burnHash} to {row.Destination}, not {destination}."; // a blank one is stored as none
+            // From BridgeBurnOutcomeHeight compared as every read of Base now gives a destination (BaseBridgeService.BoundedDestination):
+            // a row attested with a destination longer than any address matches the digest that stands for it.
+            var sameDestination = height >= Globals.BridgeBurnOutcomeHeight
+                ? destination == null || string.Equals(BaseBridgeService.BoundedDestination(row.Destination), BaseBridgeService.BoundedDestination(destination), StringComparison.Ordinal)
+                : destination == null || string.Equals(row.Destination ?? "", destination.Trim(), StringComparison.Ordinal);
+            if (!sameDestination) return $"The seats attested burn {burnHash} to {row.Destination}, not {destination}."; // a blank one is stored as none
             if (minPayoutSats != null && row.MinPayoutSats != minPayoutSats.Value) return $"The seats attested a least payout of {row.MinPayoutSats} sats for burn {burnHash}, not {minPayoutSats}.";
             if (burner != null && !string.Equals(row.Burner, burner.Trim().ToLowerInvariant(), StringComparison.Ordinal)) return $"The seats attested burn {burnHash} by {row.Burner}, not {burner}.";
             return null;

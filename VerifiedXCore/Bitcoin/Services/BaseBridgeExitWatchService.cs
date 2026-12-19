@@ -446,6 +446,9 @@ namespace VerifiedXCore.Bitcoin.Services
         internal static void NoteOpenBurn(BridgeExitSyncState state, string burnId, long baseBlock,
             BurnExitConsensusService.BurnExitType? exitType = null, decimal amount = 0M, string burner = "", string destination = "")
         {
+            // A destination longer than an alert carries (no address is) is kept as none: handed back, its round reads the
+            // burn's own from Base and refunds it. Dropped, a caster restarted past its block never took the burn up again.
+            if ((destination?.Length ?? 0) > BurnExitConsensusService.MaxAlertFieldLength) destination = "";
             if (string.IsNullOrEmpty(burnId) || !FitsAnAlert(burnId, burner, destination)) return;
             var kept = state.OpenBurns.FirstOrDefault(b => string.Equals(b.BurnId, burnId, StringComparison.Ordinal));
             if (kept != null)
@@ -961,7 +964,7 @@ namespace VerifiedXCore.Bitcoin.Services
                         var log = ev.Log;
                         var burner = ev.Event?.Burner ?? "";
                         var amount = ev.Event?.Amount ?? BigInteger.Zero;
-                        var vfxDest = ev.Event?.VfxDestinationAddress?.Trim() ?? "";
+                        var vfxDest = BaseBridgeService.BoundedDestination(ev.Event?.VfxDestinationAddress);
                         if (string.IsNullOrEmpty(burner) || string.IsNullOrEmpty(vfxDest)) continue;
                         if (amount > long.MaxValue || amount <= 0) continue;
 
@@ -1016,7 +1019,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     var log = ev.Log;
                     var burner = ev.Event?.Burner ?? "";
                     var amount = ev.Event?.Amount ?? BigInteger.Zero;
-                    var btcDest = ev.Event?.BtcDestination?.Trim() ?? "";
+                    var btcDest = BaseBridgeService.BoundedDestination(ev.Event?.BtcDestination);
                     if (string.IsNullOrEmpty(burner)) continue;
                     // A destination that is empty once trimmed is no address: from Globals.BridgeUnpayableBurnRefundHeight its
                     // burn goes to the casters, who refund it; before, it is passed over as it always was.

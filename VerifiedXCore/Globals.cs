@@ -1773,6 +1773,30 @@ namespace VerifiedXCore
         public static long BaseBurnFloorBlock = 0;
         public const long BaseBurnFloorTestnetBlock = 0;
         /// <summary>
+        /// From this height, on a chain that ships its membership anchor record in the release
+        /// (<see cref="MembershipAnchorRecordJson"/>), a block at or past <see cref="MembershipChainHeight"/> follows the anchor
+        /// or carries it: no window of blocks taken by download without a certificate before the chain starts
+        /// (MembershipChain.NotStartedRefusal). A chain that started below the height is not changed. Unset (long.MaxValue)
+        /// on mainnet and testnet; on a restarted mainnet its genesis. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long ReportV3RemainderRulesHeight = long.MaxValue;
+        public const long ReportV3RemainderRulesTestnetHeight = long.MaxValue;
+        /// <summary>
+        /// From this height a block's hash is taken over each of its fields with its length (Block.GetBlockHash): joined as
+        /// they were, two blocks whose fields differ (one field's end moved into the next) had the same hash. Blocks below it
+        /// keep their hash. Unset (long.MaxValue) on mainnet and testnet; on a restarted mainnet its genesis. Testnet value
+        /// in GlobalsNetworkHeights.
+        /// </summary>
+        public static long BlockHashV2Height = long.MaxValue;
+        public const long BlockHashV2TestnetHeight = long.MaxValue;
+        /// <summary>
+        /// The membership anchor record itself, as JSON, shipped in the release beside its hash
+        /// (<see cref="MembershipAnchorRecordHash"/>): every producer can carry it (MembershipChain.AttachPending), so the
+        /// chain's start can be required at its height (<see cref="ReportV3RemainderRulesHeight"/>). Empty when not shipped:
+        /// the start window then stays.
+        /// </summary>
+        public static string MembershipAnchorRecordJson = "";
+        /// <summary>
         /// VFX blocks a burn's exit attestation must be old before a refund for "no plan can pay it" is valid: about two days.
         /// A shorter wait on the custom testnet (GlobalsNetworkHeights).
         /// </summary>
