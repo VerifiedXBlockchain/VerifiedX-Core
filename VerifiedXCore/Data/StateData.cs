@@ -1520,19 +1520,20 @@ namespace VerifiedXCore.Data
             
         }
 
+        /// <summary>
+        /// The account row of <paramref name="address"/>, or null when there is none. A read of this node's own store by key:
+        /// a row that no longer reads (or any other fault of the store) is thrown as a fault of this node, never taken for a
+        /// fault of the transaction being applied or judged. A key longer than LiteDB indexes reads as no account: no row
+        /// can carry one.
+        /// </summary>
         public static AccountStateTrei? GetSpecificAccountStateTrei(string address)
         {
-            var aTrei = GetAccountStateTrei();
-            var account = aTrei.FindOne(x => x.Key == address);
-            if (account == null)
-            {
-                return null;
-            }
-            else
-            {
-                return account;
-            }
+            if (address != null && System.Text.Encoding.UTF8.GetByteCount(address) >= MaxIndexKeyBytes) return null;
+            return NodeStateFaultException.OnRead("an account row", () => GetAccountStateTrei().FindOne(x => x.Key == address));
         }
+
+        /// <summary>LiteDB's limit on an indexed key, in bytes: no stored row's key reaches it.</summary>
+        private const int MaxIndexKeyBytes = 1023;
 
         public static SmartContractStateTrei GetSpecificSmartContractStateTrei(string scUID)
         {

@@ -128,6 +128,24 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// An account row of this node's store that no longer reads is a fault of this node, not of the transaction that
+        /// touches it: the read throws as one, and the block's apply is incomplete, though a throw the transaction's own data
+        /// causes is not. A key too long for any row to carry reads as no account.
+        /// </summary>
+        [Fact]
+        public async Task AnAccountRowThatNoLongerReads_IsAFaultOfThisNode_NotOfTheTransaction()
+        {
+            DbContext.DB_AccountStateTrei.GetCollection(DbContext.RSRV_ASTATE_TREI)
+                .Insert(new LiteDB.BsonDocument { ["Key"] = "xDamaged", ["Balance"] = "not a number", ["Nonce"] = 0 });
+
+            Assert.Throws<NodeStateFaultException>(() => StateData.GetSpecificAccountStateTrei("xDamaged"));
+            Assert.Null(StateData.GetSpecificAccountStateTrei(new string('x', 2_000)));
+
+            var block = new Block { Height = 10, StateRoot = "sr", Transactions = new List<Transaction> { new Transaction { Hash = "t10", FromAddress = "xA", ToAddress = "xDamaged", Amount = 1M } } };
+            Assert.False(await StateData.UpdateTreis(block));
+        }
+
+        /// <summary>
         /// A write the *Safe wrappers swallow inside a block's apply: on a collection of the state and from this node's
         /// storage it makes the apply incomplete; a throw the transaction's data could cause, or one on a collection that
         /// is not state, changes nothing.
