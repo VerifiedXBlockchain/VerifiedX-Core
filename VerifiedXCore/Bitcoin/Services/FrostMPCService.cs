@@ -2074,15 +2074,20 @@ namespace VerifiedXCore.Bitcoin.Services
                 using var manifestPhase = CancellationTokenSource.CreateLinkedTokenSource(round2.Token);
                 manifestPhase.CancelAfter(SigningRound2Window / 2);
                 var half = (validators.Count + 1) / 2;
-                // A signer's own delay in the round, and only its own. Each manifest exchange it is sent (the first, or the
-                // manifest again) may take as long as its pulls may (SigningPullBudget): what it took beyond that, however the
-                // exchange ended (shares, a shortfall answered late, an error, cut off), is its own delay, added up across
-                // the round. A whole set it is then sent is measured from when it was sent (or half the set's answers, if
-                // later). A signer sent no manifest is measured as before manifests: from half the set's answers. Late when
-                // its own delay passes the grace: what the leader took before sending it what it answers is never counted,
-                // and a signer that stalls its manifest exchanges is.
+                // A signer's own delay in the round, and only its own, measured by where its share actually came from.
+                // Each manifest exchange it is sent (the first, or the manifest again) may take as long as its pulls may
+                // (SigningPullBudget): what it took beyond that, however the exchange ended (its share, a shortfall answered
+                // late, an answer without its share, an error, cut off), is its own delay, added up across the round. A
+                // share that came as the answer to its manifest is charged that and nothing more. Any other share (from the
+                // whole set's answer, or from a poll) is charged as well its time after the last thing it was asked (the
+                // whole set sent, or else its last manifest exchange ending), or after half the set's answers if later. A
+                // signer sent no manifest is measured as before manifests: from half the set's answers. Late when its own
+                // delay passes the grace: what the leader took before sending it what it answers is never counted, and a
+                // signer that stalls its manifest exchanges, or answers them without its share, is.
                 var manifestDelay = new System.Collections.Concurrent.ConcurrentDictionary<string, TimeSpan>(StringComparer.Ordinal);
+                var manifestEndedAt = new System.Collections.Concurrent.ConcurrentDictionary<string, TimeSpan>(StringComparer.Ordinal);
                 var wholeSentAt = new System.Collections.Concurrent.ConcurrentDictionary<string, TimeSpan>(StringComparer.Ordinal);
+                var answeredInManifest = new HashSet<string>(StringComparer.Ordinal); // under the lock on shares
                 void NoteManifestExchange(string holder, TimeSpan sentAt)
                 {
                     // Until the exchange ended, or the signer's share came (a poll may collect it while its post still waits).
@@ -2091,6 +2096,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     var took = ended > sentAt ? ended - sentAt : TimeSpan.Zero;
                     var beyond = took - VerifiedXCore.Bitcoin.FROST.FrostRound2Delivery.SigningPullBudget;
                     manifestDelay.AddOrUpdate(holder, beyond > TimeSpan.Zero ? beyond : TimeSpan.Zero, (_, sum) => sum + (beyond > TimeSpan.Zero ? beyond : TimeSpan.Zero));
+                    manifestEndedAt.AddOrUpdate(holder, ended, (_, before) => ended > before ? ended : before);
                 }
                 void NameLate()
                 {
@@ -2099,12 +2105,31 @@ namespace VerifiedXCore.Bitcoin.Services
                         foreach (var (holder, at) in sharedAt)
                         {
                             var own = manifestDelay.TryGetValue(holder, out var inManifests) ? inManifests : TimeSpan.Zero;
-                            var after = wholeSentAt.TryGetValue(holder, out var sent) ? at - (sent > halfway ? sent : halfway)
-                                : manifestDelay.ContainsKey(holder) ? TimeSpan.Zero // its share came from its manifest: counted above
-                                : at - halfway;
+                            var after = TimeSpan.Zero; // a share that answered its manifest: its time there is counted above
+                            if (!answeredInManifest.Contains(holder))
+                            {
+                                var asked = wholeSentAt.TryGetValue(holder, out var sent) ? sent
+                                    : manifestEndedAt.TryGetValue(holder, out var ended) ? ended
+                                    : TimeSpan.Zero;
+                                after = at - (asked > halfway ? asked : halfway);
+                            }
                             if (own + (after > TimeSpan.Zero ? after : TimeSpan.Zero) > SigningGrace) late.Add(holder);
                         }
                 }
+                // This signer's own share in an answer to Round 2, or null when the answer carries none.
+                static string? ShareIn(string answer)
+                {
+                    try
+                    {
+                        var json = JObject.Parse(answer);
+                        if (json["Success"]?.Type != JTokenType.Boolean || json["Success"]!.Value<bool>() != true
+                            || json["ShareGenerated"]?.Type != JTokenType.Boolean || json["ShareGenerated"]!.Value<bool>() != true) return null;
+                        var share = json["SignatureShare"]?.Type == JTokenType.String ? json["SignatureShare"]!.Value<string>() : null;
+                        return IsSignatureShare(share) ? share : null;
+                    }
+                    catch (Exception) { return null; }
+                }
+                bool HasShare(string holder) { lock (shares) return shares.ContainsKey(holder); }
                 var graceRuns = false;
                 void ShareTaken() // called holding the lock on shares
                 {
@@ -2137,10 +2162,12 @@ namespace VerifiedXCore.Bitcoin.Services
                         HttpResponseMessage? response = null;
                         if (asManifest)
                         {
-                            // The manifest gets part of the round's window. However it does not end in an answer (a refusal,
-                            // a second shortfall, an error, its time running out), the whole set goes with the time left, as
-                            // before manifests: no signer is named for how the manifest exchange went. A signer that made its
-                            // share from the manifest meanwhile answers the whole set with that same share (made once).
+                            // The manifest gets part of the round's window. However it does not end in this signer's share (a
+                            // refusal, a second shortfall, an answer without its share, an error, its time running out), the
+                            // whole set goes with the time left, as before manifests: no signer is named for how the manifest
+                            // exchange went, only for its own time in it. A signer that made its share from the manifest
+                            // meanwhile answers the whole set with that same share (made once).
+                            string? manifestShare = null;
                             try
                             {
                                 using var manifestDeadline = CancellationTokenSource.CreateLinkedTokenSource(postDeadline.Token, manifestPhase.Token);
@@ -2163,10 +2190,28 @@ namespace VerifiedXCore.Bitcoin.Services
                                     try { response = await _httpClient.SendAsync(againReq, manifestDeadline.Token); }
                                     finally { NoteManifestExchange(validator.ValidatorAddress, againSent); }
                                 }
+                                if (response is { IsSuccessStatusCode: true })
+                                    manifestShare = ShareIn(await response.Content.ReadAsStringAsync(manifestDeadline.Token));
                             }
-                            catch (OperationCanceledException) when (!postDeadline.IsCancellationRequested) { response = null; }
-                            catch (HttpRequestException) { response = null; }
-                            if (response is not { IsSuccessStatusCode: true }) response = null;
+                            catch (OperationCanceledException) when (!postDeadline.IsCancellationRequested) { manifestShare = null; }
+                            catch (HttpRequestException) { manifestShare = null; }
+                            if (manifestShare != null)
+                            {
+                                Interlocked.Increment(ref postSuccessCount);
+                                lock (shares)
+                                {
+                                    if (!shares.ContainsKey(validator.ValidatorAddress))
+                                    {
+                                        shares[validator.ValidatorAddress] = manifestShare;
+                                        answeredInManifest.Add(validator.ValidatorAddress);
+                                        ShareTaken();
+                                    }
+                                }
+                                return true;
+                            }
+                            // Its share already came by a poll while the manifest waited: nothing more to send it.
+                            if (HasShare(validator.ValidatorAddress)) return true;
+                            response = null;
                         }
                         if (response == null)
                         {
@@ -2183,33 +2228,18 @@ namespace VerifiedXCore.Bitcoin.Services
                             // instead of relying solely on a later GET poll.
                             // POST /frost/sign/round2/{sessionId} returns:
                             //   { Success: true, SignatureShare: "...", SessionId: "..." }
-                            try
+                            if (ShareIn(await response.Content.ReadAsStringAsync()) is { } share)
                             {
-                                var responseBody = await response.Content.ReadAsStringAsync();
-                                var json = JObject.Parse(responseBody);
-                                if (json["Success"]?.Value<bool>() == true 
-                                    && json["ShareGenerated"]?.Value<bool>() == true)
+                                lock (shares)
                                 {
-                                    var share = json["SignatureShare"]?.Value<string>();
-                                    if (IsSignatureShare(share))
+                                    if (!shares.ContainsKey(validator.ValidatorAddress))
                                     {
-                                        lock (shares)
-                                        {
-                                            if (!shares.ContainsKey(validator.ValidatorAddress))
-                                            {
-                                                shares[validator.ValidatorAddress] = share;
-                                                ShareTaken();
-                                                LogUtility.Log($"[FROST MPC] Extracted signature share from POST response for {validator.ValidatorAddress}",
-                                                    "FrostMPCService.CollectSigningRound2Shares");
-                                            }
-                                        }
+                                        shares[validator.ValidatorAddress] = share;
+                                        ShareTaken();
+                                        LogUtility.Log($"[FROST MPC] Extracted signature share from POST response for {validator.ValidatorAddress}",
+                                            "FrostMPCService.CollectSigningRound2Shares");
                                     }
                                 }
-                            }
-                            catch (Exception parseEx)
-                            {
-                                LogUtility.Log($"[FROST MPC] Failed to parse POST response from {validator.ValidatorAddress}: {parseEx.Message}",
-                                    "FrostMPCService.CollectSigningRound2Shares");
                             }
                             
                             return true;

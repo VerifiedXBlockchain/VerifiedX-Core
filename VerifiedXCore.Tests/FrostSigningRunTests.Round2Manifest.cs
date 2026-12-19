@@ -286,11 +286,15 @@ namespace VerifiedXCore.Tests
             finally { (FrostRound2Delivery.SigningManifestThresholdBytes, FrostRound2Delivery.SigningPullBudget, FrostMPCService.SigningGrace) = prior; }
         }
 
-        /// <summary>One signer's manifest post never answers, but its share is there to be polled for.</summary>
+        /// <summary>
+        /// One signer's manifest post never answers, but its share is there to be polled for. The other signer never gives a
+        /// share, so the round runs on (and the hung post with it) well past the pull budget after the polled share came.
+        /// </summary>
         private sealed class PostHangsSharePolled : HttpMessageHandler
         {
             public readonly Dictionary<string, string> AddressOf = new() { ["10.0.0.1"] = "xA", ["10.0.0.2"] = "xB", ["10.0.0.3"] = "xC", ["10.0.0.4"] = "xD" };
             public string? Hung;
+            public readonly ConcurrentDictionary<string, DateTime> Polled = new();
             private readonly Dictionary<string, string> _own;
             public PostHangsSharePolled() => _own = AddressOf.Values.ToDictionary(a => a, _ => FrostSigningMalformedCommitmentTests.Commitment());
 
@@ -306,10 +310,13 @@ namespace VerifiedXCore.Tests
                 {
                     lock (this) Hung ??= me;
                     if (me == Hung) await Task.Delay(TimeSpan.FromSeconds(30), ct);   // its post never answers
-                    body = new { Success = true, ShareGenerated = false, SessionId = session }; // every share comes by the poll
+                    body = new { Success = true, ShareGenerated = false, SessionId = session };
                 }
                 else if (path.StartsWith("/frost/sign/share/"))
-                    body = new { Success = true, SessionId = session, Shares = new Dictionary<string, string> { [me] = FrostTestShares.Of(me) } };
+                {
+                    if (me == Hung) Polled.TryAdd(me, DateTime.UtcNow);
+                    body = new { Success = true, SessionId = session, Shares = me == Hung ? new Dictionary<string, string> { [me] = FrostTestShares.Of(me) } : new Dictionary<string, string>() };
+                }
                 return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(JsonConvert.SerializeObject(body), Encoding.UTF8, "application/json") };
             }
         }
@@ -321,23 +328,158 @@ namespace VerifiedXCore.Tests
         [Fact]
         public async Task ASignerWhoseShareIsPolledWhileItsManifestPostWaits_IsNotChargedPastItsShare()
         {
-            var prior = (FrostRound2Delivery.SigningManifestThresholdBytes, FrostRound2Delivery.SigningPullBudget, FrostMPCService.SigningGrace, FrostMPCService.ManifestShareOfRound2);
+            var prior = (FrostRound2Delivery.SigningManifestThresholdBytes, FrostRound2Delivery.SigningPullBudget, FrostMPCService.SigningGrace,
+                FrostMPCService.ManifestShareOfRound2, FrostMPCService.SigningRound2Grace);
             FrostRound2Delivery.SigningManifestThresholdBytes = 1;
-            // Every share is polled at about 4 s (half the set then): the hung signer's too. Its post is cut at 7 s, more than
-            // the pull budget (5 s) after it was sent, but its share was in at 4 s, within it.
+            // The hung signer's share is polled at about 4 s (half the set then), within the pull budget (5 s). The round is
+            // then cut to its grace (5 s), and the manifest's part of it to half that: its post is given up at about 6.5 s,
+            // and the polls go on until the round ends at about 9 s, the other signer never giving a share. Charged until its
+            // post was given up (1.5 s past the budget), the hung signer would be named late; charged until its share came, it
+            // is not.
             FrostMPCService.SigningGrace = TimeSpan.FromMilliseconds(300);
-            FrostMPCService.ManifestShareOfRound2 = TimeSpan.FromSeconds(7);
+            FrostMPCService.ManifestShareOfRound2 = TimeSpan.FromSeconds(30);
+            FrostMPCService.SigningRound2Grace = TimeSpan.FromSeconds(5);
+            FrostRound2Delivery.SigningPullBudget = TimeSpan.FromSeconds(5);
             try
             {
                 var handler = new PostHangsSharePolled();
                 FrostMPCService.SigningHttpForTests = new HttpClient(handler);
                 Globals.FrostFFIAvailable = true;
+                var clock = DateTime.UtcNow;
                 var outcome = await FrostMPCService.CoordinateSigningCeremony(new string('a', 64), KeyUid, Holders("xA", "xB", "xC", "xD"), 51);
+                var took = DateTime.UtcNow - clock;
 
                 Assert.NotNull(handler.Hung);
+                Assert.True(handler.Polled.ContainsKey(handler.Hung!));
+                Assert.True(took > TimeSpan.FromSeconds(6), took.ToString());              // the round ran on past the budget
                 Assert.DoesNotContain(handler.Hung!, outcome.LateHolders);
             }
-            finally { (FrostRound2Delivery.SigningManifestThresholdBytes, FrostRound2Delivery.SigningPullBudget, FrostMPCService.SigningGrace, FrostMPCService.ManifestShareOfRound2) = prior; }
+            finally
+            {
+                (FrostRound2Delivery.SigningManifestThresholdBytes, FrostRound2Delivery.SigningPullBudget, FrostMPCService.SigningGrace,
+                    FrostMPCService.ManifestShareOfRound2, FrostMPCService.SigningRound2Grace) = prior;
+            }
+        }
+
+        /// <summary>
+        /// One signer answers every Round 2 request without its share (a success, no share), or lets its manifest post run
+        /// past the per-peer deadline; its share is served to the leader's poll only some time after its first Round 2
+        /// request reached it. The other answers its manifest with its share at once.
+        /// </summary>
+        private sealed class ShareOnlyByPoll : HttpMessageHandler
+        {
+            public readonly Dictionary<string, string> AddressOf = new() { ["10.0.0.1"] = "xA", ["10.0.0.2"] = "xB", ["10.0.0.3"] = "xC", ["10.0.0.4"] = "xD" };
+            public readonly ConcurrentQueue<(string Holder, bool Manifest)> Round2 = new();
+            public string? Slow;
+            public TimeSpan ShareAfter;
+            public bool HangManifest;
+            private DateTime? _firstAsked;
+            private readonly Dictionary<string, string> _own;
+            public ShareOnlyByPoll() => _own = AddressOf.Values.ToDictionary(a => a, _ => FrostSigningMalformedCommitmentTests.Commitment());
+
+            protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+            {
+                var me = AddressOf[request.RequestUri!.Host];
+                var path = request.RequestUri.AbsolutePath;
+                var session = path.Split('/').Last();
+                object body = new { Success = true };
+                if (path.StartsWith("/frost/sign/round1/"))
+                    body = new Dictionary<string, object> { ["Success"] = true, ["SessionId"] = session, ["Nonces"] = new Dictionary<string, string> { [me] = _own[me] }, [FrostRound2Delivery.CapabilityField] = true };
+                else if (path.StartsWith("/frost/sign/round2/"))
+                {
+                    var manifest = request.Headers.TryGetValues(FrostRound2Delivery.FormHeader, out var form) && form.Single() == FrostRound2Delivery.ManifestForm;
+                    Round2.Enqueue((me, manifest));
+                    lock (this) { Slow ??= me; if (me == Slow) _firstAsked ??= DateTime.UtcNow; }
+                    if (me != Slow) body = new { Success = true, ShareGenerated = true, SignatureShare = FrostTestShares.Of(me), SessionId = session };
+                    else
+                    {
+                        if (manifest && HangManifest) await Task.Delay(TimeSpan.FromSeconds(30), ct);
+                        body = new { Success = true, ShareGenerated = false, SessionId = session }; // a success that carries no share
+                    }
+                }
+                else if (path.StartsWith("/frost/sign/share/"))
+                {
+                    var ready = me != Slow || (_firstAsked is { } asked && DateTime.UtcNow - asked >= ShareAfter);
+                    body = new { Success = true, SessionId = session, Shares = ready ? new Dictionary<string, string> { [me] = FrostTestShares.Of(me) } : new Dictionary<string, string>() };
+                }
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(JsonConvert.SerializeObject(body), Encoding.UTF8, "application/json") };
+            }
+        }
+
+        /// <summary>
+        /// A signer that answers its manifest without its share has not answered it: it is sent the whole set, and a share
+        /// that then comes only by the poll, long after, names it late. Before, a manifest answered without a share was taken
+        /// as the end of the signer's time, and a share polled any time later was never counted.
+        /// </summary>
+        [Fact]
+        public async Task ASignerThatAnswersItsManifestWithoutItsShare_AndGivesItLateByThePoll_IsNamedLate()
+        {
+            var prior = (FrostRound2Delivery.SigningManifestThresholdBytes, FrostMPCService.SigningGrace);
+            FrostRound2Delivery.SigningManifestThresholdBytes = 1;
+            FrostMPCService.SigningGrace = TimeSpan.FromSeconds(1);
+            try
+            {
+                var handler = new ShareOnlyByPoll { ShareAfter = TimeSpan.FromSeconds(3) }; // polled at about 4 s, not at 2 s
+                FrostMPCService.SigningHttpForTests = new HttpClient(handler);
+                Globals.FrostFFIAvailable = true;
+                var outcome = await FrostMPCService.CoordinateSigningCeremony(new string('a', 64), KeyUid, Holders("xA", "xB", "xC", "xD"), 51);
+
+                var slow = handler.Slow!;
+                Assert.Equal(new[] { true, false }, handler.Round2.Where(r => r.Holder == slow).Select(r => r.Manifest)); // then the whole set
+                Assert.Contains(slow, outcome.LateHolders);
+                Assert.Empty(outcome.LateHolders.Where(h => h != slow));
+            }
+            finally { (FrostRound2Delivery.SigningManifestThresholdBytes, FrostMPCService.SigningGrace) = prior; }
+        }
+
+        /// <summary>
+        /// The honest fallback by the polling path: a signer whose answers reach the leader without its share (an answer lost
+        /// on the way) but whose share is there at the first poll is not named late, nor a withholder.
+        /// </summary>
+        [Fact]
+        public async Task ASignerWhoseShareIsThereAtTheFirstPoll_IsNotNamedLate()
+        {
+            var prior = FrostRound2Delivery.SigningManifestThresholdBytes;
+            FrostRound2Delivery.SigningManifestThresholdBytes = 1;
+            try
+            {
+                var handler = new ShareOnlyByPoll { ShareAfter = TimeSpan.Zero };
+                FrostMPCService.SigningHttpForTests = new HttpClient(handler);
+                Globals.FrostFFIAvailable = true;
+                var outcome = await FrostMPCService.CoordinateSigningCeremony(new string('a', 64), KeyUid, Holders("xA", "xB", "xC", "xD"), 51);
+
+                Assert.NotNull(handler.Slow);
+                Assert.Contains(handler.Round2, r => r.Holder == handler.Slow && !r.Manifest);   // the whole set followed
+                Assert.NotEqual(FrostCeremonyFailureCode.Round2SharesWithheld, outcome.FailureCode);
+                Assert.Empty(outcome.Withholders ?? new List<string>());
+                Assert.Empty(outcome.LateHolders);
+            }
+            finally { FrostRound2Delivery.SigningManifestThresholdBytes = prior; }
+        }
+
+        /// <summary>
+        /// A manifest post cut off by the per-peer deadline is followed by nothing (its time is up); a share that comes later
+        /// by the poll is counted from when the exchange ended, and names the signer late.
+        /// </summary>
+        [Fact]
+        public async Task ASignerWhoseManifestRunsPastItsDeadline_AndGivesItsShareLateByThePoll_IsNamedLate()
+        {
+            var prior = (FrostRound2Delivery.SigningManifestThresholdBytes, FrostMPCService.SigningGrace, FrostMPCService.SigningPeerDeadline);
+            FrostRound2Delivery.SigningManifestThresholdBytes = 1;
+            FrostMPCService.SigningGrace = TimeSpan.FromSeconds(1);
+            FrostMPCService.SigningPeerDeadline = TimeSpan.FromSeconds(1);
+            try
+            {
+                var handler = new ShareOnlyByPoll { HangManifest = true, ShareAfter = TimeSpan.FromSeconds(4) }; // polled at about 5 s
+                FrostMPCService.SigningHttpForTests = new HttpClient(handler);
+                Globals.FrostFFIAvailable = true;
+                var outcome = await FrostMPCService.CoordinateSigningCeremony(new string('a', 64), KeyUid, Holders("xA", "xB", "xC", "xD"), 51);
+
+                var slow = handler.Slow!;
+                Assert.Equal(new[] { true }, handler.Round2.Where(r => r.Holder == slow).Select(r => r.Manifest));
+                Assert.Contains(slow, outcome.LateHolders);
+            }
+            finally { (FrostRound2Delivery.SigningManifestThresholdBytes, FrostMPCService.SigningGrace, FrostMPCService.SigningPeerDeadline) = prior; }
         }
 
         [Fact]
