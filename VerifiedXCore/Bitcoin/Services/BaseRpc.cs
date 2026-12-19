@@ -714,6 +714,49 @@ namespace VerifiedXCore.Bitcoin.Services
         public static Task<T> AdvisoryPrimaryAsync<T>(Func<Web3, Task<T>> read) =>
             PrimaryAsync(read);
 
+        /// <summary>
+        /// An advisory read that gates an action (a mint's receipt, a pending mint, an account's balance): asked of each
+        /// provider on Base in turn, the first that has an answer (not null) given. One provider reporting nothing, or
+        /// nothing yet, no longer stops what the others show. Throws when none answered. (<see cref="AdvisoryHighestAsync"/>: the
+        /// highest of all the answers, as for a balance one provider reports as nothing.)
+        /// </summary>
+        public static async Task<T> AdvisoryHighestAsync<T>(Func<Web3, Task<T>> read, Func<T, System.Numerics.BigInteger> value)
+        {
+            Exception? firstError = null;
+            var answers = new List<T>();
+            foreach (var url in DistinctProviders())
+            {
+                try
+                {
+                    if ((await CheckChainAsync(url)).Item1 != BaseProviderCheck.OnBase) continue;
+                    if (await read(Client(url)) is { } answer) answers.Add(answer);
+                }
+                catch (Exception ex) { firstError ??= ex; }
+            }
+            if (answers.Count > 0) return answers.OrderByDescending(value).First();
+            throw firstError ?? new BaseProviderException("No Base provider could be read.");
+        }
+
+        public static async Task<T> AdvisoryAnyAsync<T>(Func<Web3, Task<T>> read)
+        {
+            Exception? firstError = null;
+            var answered = false;
+            T? none = default;
+            foreach (var url in DistinctProviders())
+            {
+                try
+                {
+                    if ((await CheckChainAsync(url)).Item1 != BaseProviderCheck.OnBase) continue;
+                    var answer = await read(Client(url));
+                    if (answer != null) return answer;
+                    answered = true;
+                }
+                catch (Exception ex) { firstError ??= ex; }
+            }
+            if (answered) return none!;
+            throw firstError ?? new BaseProviderException("No Base provider could be read.");
+        }
+
         // ── Sending ──────────────────────────────────────────────────────────────────────
 
         /// <summary>
@@ -721,13 +764,30 @@ namespace VerifiedXCore.Bitcoin.Services
         /// first configured provider and then waits on. What the transaction does is judged by the contract; what is
         /// read back through this client (gas, its receipt) is advisory. Throws when that provider is not on Base.
         /// </summary>
-        public static async Task<Web3> SenderAsync(Account account)
+        public static async Task<Web3> SenderAsync(Account account) => new Web3(account, await FannedOutRpcAsync());
+
+        /// <summary>A reader whose reads go as a send's do (<see cref="BaseSendFanOut"/>): a nonce two providers agree on, and so on.</summary>
+        public static async Task<Web3> FannedOutReaderAsync() => new Web3(await FannedOutRpcAsync());
+
+        private static async Task<Nethereum.JsonRpc.Client.RpcClient> FannedOutRpcAsync()
         {
             var url = BaseBridgeService.BaseRpcUrl;
             var (check, reason) = await CheckChainAsync(url);
             if (check != BaseProviderCheck.OnBase) throw new BaseProviderException($"Base cannot be sent to: {reason}");
-            return Client(account, url);
+            var rpc = Rpc(url);
+            // Every provider on Base, not the first alone, takes what is sent and answers what it is built on (BaseSendFanOut).
+            if (SendFanOut)
+            {
+                var others = new List<(string Url, Nethereum.JsonRpc.Client.IClient Client)>();
+                foreach (var other in DistinctProviders().Where(u => !string.Equals(u, url, StringComparison.OrdinalIgnoreCase)))
+                    if ((await CheckChainAsync(other)).Item1 == BaseProviderCheck.OnBase) others.Add((other, (Nethereum.JsonRpc.Client.IClient)Rpc(other)));
+                if (others.Count > 0) rpc.OverridingRequestInterceptor = new BaseSendFanOut(others);
+            }
+            return rpc;
         }
+
+        /// <summary>Whether sends go to every provider (<see cref="BaseSendFanOut"/>); an operator may turn it off to send through the first alone.</summary>
+        public static bool SendFanOut = true;
 
         // ── How the providers are asked ──────────────────────────────────────────────────
 

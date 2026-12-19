@@ -159,7 +159,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (string.IsNullOrEmpty(evmAddress) || !evmAddress.StartsWith("0x") || evmAddress.Length != 42)
                     return (false, 0, "Invalid EVM address");
 
-                var wei = await BaseRpc.AdvisoryPrimaryAsync(web3 => web3.Eth.GetBalance.SendRequestAsync(evmAddress));
+                // The highest any provider shows: one reporting nothing no longer makes this validator skip its turn to send.
+                var wei = await BaseRpc.AdvisoryHighestAsync(web3 => web3.Eth.GetBalance.SendRequestAsync(evmAddress), w => w.Value);
                 var eth = Web3.Convert.FromWei(wei.Value);
                 return (true, eth, "OK");
             }
