@@ -707,5 +707,53 @@ namespace VerifiedXCore.Tests
             }
             finally { BaseBridgeExitWatchService.CatchUpLoggedForTests = null; }
         }
+
+        /// <summary>
+        /// A burn one provider serves in a block the two others keep failing is handed on from the reads that do not pass
+        /// the range, and the block is passed to the blocks read again on their own, so no read of it passes: the line as
+        /// the catch-up finishes still counts the burn.
+        /// </summary>
+        [Fact]
+        public async Task ACatchUp_CountsABurnHandedOnFromAReadThatDidNotPassTheRange()
+        {
+            const long c = 19_000_000;
+            const long b = c - 20_000;
+            var lines = new List<string>();
+            BaseBridgeExitWatchService.CatchUpLoggedForTests = line => { lock (lines) lines.Add(line); };
+            try
+            {
+                var all = Providers(3);
+                all.At(c);
+                var state = Cursor;
+                state.LastScannedBlock = c;
+                BridgeExitSyncState.Save(state);
+                var burn = Burn();
+                all.AddBurn(burn, Contract, vfxExit: false, 30_000, BtcDestination, blockNumber: b);
+                foreach (var failing in all.Skip(1))
+                    failing.On = (method, args) =>
+                {
+                    if (method == "eth_getLogs" && ((JObject)args[0]!)["topics"] != null
+                        && Convert.ToInt64(args[0]!["fromBlock"]!.ToString(), 16) <= b && b <= Convert.ToInt64(args[0]!["toBlock"]!.ToString(), 16))
+                        throw new InvalidOperationException("the provider cannot answer this query");
+                    return null;
+                };
+
+                for (var i = 0; i < 200 && (i == 0 || Cursor.CatchUpFromBlock != null); i++)
+                {
+                    await BaseBridgeExitWatchService.ReadUntilCaughtUpAsync();
+                    await BaseBridgeExitWatchService.CatchUpTask;
+                }
+                Assert.True(Taken(burn));
+                Assert.Null(Cursor.CatchUpFromBlock);
+                Assert.Contains(b, Cursor.UnreadBlocks);
+                lock (lines)
+                {
+                    var finished = Assert.Single(lines, l => l.Contains("Catch-up finished"));
+                    Assert.Contains("1 burn(s) found", finished);
+                    Assert.Single(lines, l => l.Contains("Catch-up started"));
+                }
+            }
+            finally { BaseBridgeExitWatchService.CatchUpLoggedForTests = null; }
+        }
     }
 }

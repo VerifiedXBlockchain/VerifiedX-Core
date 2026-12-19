@@ -500,6 +500,9 @@ namespace VerifiedXCore.Bitcoin.Services
                     bool readNotHandedOn;
                     (_, handlingFailed, readNotHandedOn) = HandOnBurns(state, read);
                     notHandedOn |= readNotHandedOn;
+                    // Every burn handed on counts, also from a read that did not pass the range (one provider served it).
+                    foreach (var id in read.Vfx.Select(b => b.BurnId).Concat(read.Btc.Select(b => b.BurnId)))
+                        if (_catchUpBurnIds.Count < MaxCatchUpBurnsCounted) _catchUpBurnIds.Add(id);
                 }
                 if ((recent ? state.CatchUpRecentToBlock : state.CatchUpToBlock) != to
                     || (recent ? state.CatchUpRecentFromBlock : state.CatchUpFromBlock) is not { } lowest)
@@ -528,11 +531,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     SaveCursorFromPoll(state); // what was kept stays kept; the range is read again
                     return handlingFailed ? CatchUpStep.HandlingFailed : CatchUpStep.Held;
                 }
-                else
-                {
-                    state.UnreadBlocks.RemoveAll(b => b >= from && b <= to);
-                    _catchUpBurns += read.Vfx.Count + read.Btc.Count;
-                }
+                else state.UnreadBlocks.RemoveAll(b => b >= from && b <= to);
 
                 if (from > lowest)
                 {
@@ -552,9 +551,10 @@ namespace VerifiedXCore.Bitcoin.Services
                     if (!_leftOutPartReading) _leftOutRereadAt = LeftOutClock(); // the next read of the whole left-out range waits from here (ConsumeLeftOut)
                     _leftOutPartReading = false;
                     LogCatchUp(_catchUpLogged
-                        ? $"[BaseBridgeExit] Catch-up finished: Base blocks {_catchUpLowest} to {_catchUpHighest} read again in {_catchUpWatch.Elapsed.TotalSeconds:N0} s, {_catchUpBurns} burn(s) found."
+                        ? $"[BaseBridgeExit] Catch-up finished: Base blocks {_catchUpLowest} to {_catchUpHighest} read again in {_catchUpWatch.Elapsed.TotalSeconds:N0} s, {_catchUpBurnIds.Count}{(_catchUpBurnIds.Count >= MaxCatchUpBurnsCounted ? "+" : "")} burn(s) found."
                         : $"[BaseBridgeExit] Catch-up finished: Base has been read again down to block {lowest}.");
                     _catchUpLogged = false;
+                    _catchUpBurnIds.Clear();
                 }
                 SaveCursorFromPoll(state);
                 return state.CatchUpFromBlock != null ? CatchUpStep.Moved : CatchUpStep.Done;
@@ -567,7 +567,9 @@ namespace VerifiedXCore.Bitcoin.Services
         private static bool _catchUpLogged;
         private static long _catchUpLowest;
         private static long _catchUpHighest;
-        private static int _catchUpBurns;
+        /// <summary>The burns the catch-up has found, each once, up to <see cref="MaxCatchUpBurnsCounted"/> (the line then says so).</summary>
+        private static readonly HashSet<string> _catchUpBurnIds = new(StringComparer.Ordinal);
+        internal const int MaxCatchUpBurnsCounted = 100_000;
         private static System.Diagnostics.Stopwatch _catchUpWatch = new();
 
         /// <summary>Tests only: each catch-up line as it is logged.</summary>
@@ -591,7 +593,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 return;
             }
             _catchUpLogged = true;
-            (_catchUpLowest, _catchUpHighest, _catchUpBurns) = (lowest, highest, 0);
+            (_catchUpLowest, _catchUpHighest) = (lowest, highest);
+            _catchUpBurnIds.Clear();
             _catchUpWatch = System.Diagnostics.Stopwatch.StartNew();
             var back = Math.Max(0, head - lowest);
             LogCatchUp($"[BaseBridgeExit] Catch-up started: reading Base blocks {lowest} to {highest} again in the background, {back:N0} blocks behind the head (about {back / 18_000.0:N1} h of Base at 200 ms blocks).");
@@ -611,6 +614,7 @@ namespace VerifiedXCore.Bitcoin.Services
             finally { PollGate.Release(); }
             _catchUp.Wait(TimeSpan.FromSeconds(60));
             _catchUpLogged = false;
+            _catchUpBurnIds.Clear();
         }
 
         /// <summary>The hash of <paramref name="block"/> as BaseRpc.RequiredAgreement of <paramref name="providers"/> give it alike; null when fewer do.</summary>
