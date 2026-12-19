@@ -771,6 +771,25 @@ namespace VerifiedXCore.Bitcoin.Services
                 "FrostMPCService.BroadcastDKGStart");
         }
 
+        /// <summary>The part of a key ceremony's Round 2 time a manifest exchange gets before the whole set is posted instead.</summary>
+        internal static TimeSpan ManifestShareOfDkgRound2 = TimeSpan.FromSeconds(30);
+
+        /// <summary>A Round 2 answer: a few fields, the shares one text as long as a dealer's entry may be.</summary>
+        private static readonly VerifiedXCore.Utilities.JsonShape Round2AnswerShape = new(MaxDepth: 4, MaxItems: 64, MaxContainers: 8,
+            MaxStringBytes: FrostDkgBlame.MaxDealerEntryLength, ObjectRoot: true);
+
+        /// <summary>Whether a Round 2 answer carries a dealer's shares (what the whole set's answer is judged by below).</summary>
+        internal static bool CarriesRound2Shares(string answer)
+        {
+            try
+            {
+                var json = VerifiedXCore.Utilities.BoundedJson.Parse(answer, Round2AnswerShape);
+                return json["Success"]?.Type == JTokenType.Boolean && json["Success"]!.Value<bool>()
+                    && !string.IsNullOrEmpty(VerifiedXCore.Utilities.BoundedJson.TextOf(json["GeneratedShares"], FrostDkgBlame.MaxDealerEntryLength));
+            }
+            catch { return false; }
+        }
+
         /// <summary>
         /// The members a participant's answer to a manifest names as needed (FrostRound2Delivery.NeedField), of those in
         /// <paramref name="set"/>; empty when it names none or the answer is not read.
@@ -905,28 +924,41 @@ namespace VerifiedXCore.Bitcoin.Services
                         if (manifest) request.Headers.TryAddWithoutValidation(VerifiedXCore.Bitcoin.FROST.FrostRound2Delivery.FormHeader, VerifiedXCore.Bitcoin.FROST.FrostRound2Delivery.ManifestForm);
                         return request;
                     }
-                    HttpResponseMessage response;
+                    HttpResponseMessage? response = null;
+                    string? responseBody = null;
                     if (pullsRound2 != null && pullsRound2.Contains(validator.ValidatorAddress))
                     {
                         // A manifest: the hashes, with only the commitments of members that serve none themselves; then,
-                        // once, also those this participant could not get from their origins.
-                        var (manifest, manifestSignature) = sharedManifest.Value;
-                        response = await SendRetryingBusy(_ceremonyHttpClient, () => Make(manifest, manifestSignature, true));
-                        if (response.StatusCode == System.Net.HttpStatusCode.Conflict
-                            && NeededOf(await response.Content.ReadAsStringAsync(), commitments) is { Count: > 0 } needed)
+                        // once, also those this participant could not get from their origins. Within its own part of the
+                        // time. Unless it ends in shares, the whole set is posted below, as before manifests: a participant
+                        // is judged only by its answer to the whole set, never by how the manifest exchange went (its
+                        // origins, a refusal, an error, the time running out). One that made its shares from the manifest
+                        // meanwhile answers the whole set with them (Round 2 is made once).
+                        try
                         {
-                            var again = VerifiedXCore.Bitcoin.FROST.FrostRound2Delivery.Build(commitments, carriedByLeader.Concat(needed));
-                            var againSignature = SignContent(FrostDkgLeaderAuth.ContentMessage(VerifiedXCore.Bitcoin.FROST.FrostRound2Delivery.ManifestTag, sessionId, again));
-                            response = await SendRetryingBusy(_ceremonyHttpClient, () => Make(again, againSignature, true));
-                            // Still short (an origin it got the first time failed it this time): the whole set, as before
-                            // manifests, so a participant is never failed for what its origins did.
-                            if (response.StatusCode == System.Net.HttpStatusCode.Conflict && NeededOf(await response.Content.ReadAsStringAsync(), commitments).Count > 0)
-                                response = await SendRetryingBusy(_ceremonyHttpClient, () => Make(commitmentPayload, round2Signature, false));
+                            using var manifestBudget = new CancellationTokenSource(ManifestShareOfDkgRound2);
+                            var (manifest, manifestSignature) = sharedManifest.Value;
+                            response = await SendRetryingBusy(_ceremonyHttpClient, () => Make(manifest, manifestSignature, true), cancel: manifestBudget.Token);
+                            if (response.StatusCode == System.Net.HttpStatusCode.Conflict
+                                && NeededOf(await response.Content.ReadAsStringAsync(manifestBudget.Token), commitments) is { Count: > 0 } needed)
+                            {
+                                var again = VerifiedXCore.Bitcoin.FROST.FrostRound2Delivery.Build(commitments, carriedByLeader.Concat(needed));
+                                var againSignature = SignContent(FrostDkgLeaderAuth.ContentMessage(VerifiedXCore.Bitcoin.FROST.FrostRound2Delivery.ManifestTag, sessionId, again));
+                                response = await SendRetryingBusy(_ceremonyHttpClient, () => Make(again, againSignature, true), cancel: manifestBudget.Token);
+                            }
+                            responseBody = response.IsSuccessStatusCode ? await response.Content.ReadAsStringAsync(manifestBudget.Token) : null;
                         }
+                        catch (OperationCanceledException) { responseBody = null; }
+                        catch (HttpRequestException) { responseBody = null; }
+                        if (responseBody == null || !CarriesRound2Shares(responseBody)) response = null;
                     }
-                    // Asked again on a reset or a "busy" answer (its memory budget, or the session's lock, held a moment).
-                    else response = await SendRetryingBusy(_ceremonyHttpClient, () => Make(commitmentPayload, round2Signature, false));
-                    var responseBody = await response.Content.ReadAsStringAsync();
+                    if (response == null)
+                    {
+                        // Asked again on a reset or a "busy" answer (its memory budget, or the session's lock, held a moment).
+                        response = await SendRetryingBusy(_ceremonyHttpClient, () => Make(commitmentPayload, round2Signature, false));
+                        responseBody = await response.Content.ReadAsStringAsync();
+                    }
+                    responseBody ??= await response.Content.ReadAsStringAsync();
                     if (!response.IsSuccessStatusCode)
                     {
                         LogUtility.Log($"[FROST MPC] DKG Round 2 REJECTED by {validator.ValidatorAddress}: HTTP {(int)response.StatusCode} — {responseBody}",

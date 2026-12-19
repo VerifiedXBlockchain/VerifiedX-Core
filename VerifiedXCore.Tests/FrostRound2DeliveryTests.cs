@@ -269,7 +269,7 @@ namespace VerifiedXCore.Tests
                 if (request.RequestUri.Host == "peer-1" && Interlocked.Exchange(ref firstToPeer1, 1) == 0)
                     return new HttpResponseMessage(HttpStatusCode.Conflict)
                     { Content = new StringContent(JsonConvert.SerializeObject(new Dictionary<string, object> { ["Success"] = false, [FrostRound2Delivery.NeedField] = new[] { addresses[0], "xNotAMember" } })) };
-                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"Success\":false}") };
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"Success\":true,\"GeneratedShares\":\"shares\"}") }; // ends in shares: no whole set after it
             }));
 
             await FrostMPCService.CoordinateShareDistribution("sid-" + Guid.NewGuid().ToString("N"), validators, set, "xLeader", new PreSignedLeaderAuth(), // signs nothing while the signed-start gate is off
@@ -331,6 +331,56 @@ namespace VerifiedXCore.Tests
             Assert.True(toPeer0[0].Manifest && toPeer0[1].Manifest);
             Assert.False(toPeer0[2].Manifest);
             Assert.Equal(JsonConvert.SerializeObject(set), toPeer0[2].Body);
+        }
+
+        /// <summary>
+        /// However a participant's manifest exchange fails to end in shares (refused, too slow, busy throughout, answered
+        /// without shares), it is posted the whole set, and nothing the manifest exchange did is recorded against it: a
+        /// participant is judged only by its answer to the whole set, as before manifests.
+        /// </summary>
+        [Theory]
+        [InlineData("refused")]
+        [InlineData("slow")]
+        [InlineData("busy")]
+        [InlineData("noshares")]
+        public async Task AManifestExchangeThatDoesNotEndInShares_IsFollowedByTheWholeSet_AndNotHeldAgainstTheParticipant(string how)
+        {
+            var priorBudget = FrostMPCService.ManifestShareOfDkgRound2;
+            FrostMPCService.ManifestShareOfDkgRound2 = TimeSpan.FromMilliseconds(400);
+            try
+            {
+                var addresses = Enumerable.Range(0, 3).Select(_ => NewKey().Address).OrderBy(a => a, StringComparer.Ordinal).ToList();
+                var commitments = Enumerable.Range(1, 3).Select(i => FrostNative.DKGRound1Generate((ushort)i, 3, 2).Item1).ToList();
+                var set = SetOf(addresses, commitments);
+                var validators = addresses.Select((a, i) => new VBTCValidator { ValidatorAddress = a, IPAddress = $"peer-{i}" }).ToList();
+                var sent = new ConcurrentQueue<(string Host, bool Manifest)>();
+                FrostMPCService.CeremonyHttpForTests = new HttpClient(new Handler(async request =>
+                {
+                    var manifest = request.Headers.TryGetValues(FrostRound2Delivery.FormHeader, out var form) && form.Single() == FrostRound2Delivery.ManifestForm;
+                    sent.Enqueue((request.RequestUri!.Host, manifest));
+                    if (request.RequestUri.Host == "peer-0" && manifest)
+                        switch (how)
+                        {
+                            case "refused": return new HttpResponseMessage(HttpStatusCode.Forbidden) { Content = new StringContent("{\"Success\":false}") };
+                            case "slow": await Task.Delay(TimeSpan.FromSeconds(10)); break;
+                            case "busy": return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) { Content = new StringContent("{\"Success\":false}") };
+                            case "noshares": return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"Success\":false}") };
+                        }
+                    return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"Success\":false}") };
+                }));
+                var failed = new Dictionary<string, string>();
+
+                await FrostMPCService.CoordinateShareDistribution("sid-" + Guid.NewGuid().ToString("N"), validators, set, "xLeader", new PreSignedLeaderAuth(),
+                    failed, pullsRound2: new HashSet<string>(addresses, StringComparer.Ordinal));
+
+                var toPeer0 = sent.Where(s => s.Host == "peer-0").Select(s => s.Manifest).ToList();
+                Assert.True(toPeer0.First());                                 // the manifest first
+                Assert.False(toPeer0.Last());                                 // then the whole set
+                Assert.Single(toPeer0, m => !m);
+                // What is recorded for it, if anything, is its answer to the whole set (here, no shares), never the manifest's.
+                Assert.Equal("did not generate Round 2 shares", failed[addresses[0]]);
+            }
+            finally { FrostMPCService.ManifestShareOfDkgRound2 = priorBudget; }
         }
 
         /// <summary>A manifest is linear in the participants: at a real ceremony size it is far smaller than the set it stands for.</summary>

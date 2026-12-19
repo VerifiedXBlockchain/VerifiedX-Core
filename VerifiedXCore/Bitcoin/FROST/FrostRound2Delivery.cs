@@ -41,7 +41,7 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// How long all pulls together are waited for. What is not in by then is needed of the leader, so slow origins never
         /// keep a participant past the leader's request and get it counted as failing.
         /// </summary>
-        internal static TimeSpan PullBudget = TimeSpan.FromSeconds(30);
+        internal static TimeSpan PullBudget = TimeSpan.FromSeconds(20); // inside the leader's 30 s for the manifest exchange (FrostMPCService.ManifestShareOfDkgRound2)
         /// <summary>A signing Round 2 runs inside a 20-second window: its pulls get this much in all, and each origin a part of it.</summary>
         internal static TimeSpan SigningPullBudget = TimeSpan.FromSeconds(5);
         internal static TimeSpan SigningPerOriginWait = TimeSpan.FromSeconds(3);
