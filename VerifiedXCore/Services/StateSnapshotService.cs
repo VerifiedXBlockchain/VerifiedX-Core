@@ -778,6 +778,12 @@ namespace VerifiedXCore.Services
             foreach (var doc in source.Find(LiteDB.Query.GT("LastModifiedHeight", sinceHeight)))
                 dest.Upsert(doc);
 
+            // Finality votes are pruned from below (Finality.PruneVotesBelow) with no tombstone: a vote the slot holds under
+            // the lowest target the source still holds was pruned there, so it goes from the slot too. Otherwise each slot
+            // kept every vote ever carried and a restore brought them back.
+            if (spec.Tag == "fnvotes" && source.Query().OrderBy(nameof(FinalityVoteRow.TargetEpoch)).Limit(1).FirstOrDefault() is { } lowest)
+                dest.DeleteMany(LiteDB.Query.LT(nameof(FinalityVoteRow.TargetEpoch), lowest[nameof(FinalityVoteRow.TargetEpoch)]));
+
             if (spec.Tag == ReserveRowsTag)
                 CopyReserveStatusChanges(slotId, sinceHeight);
         }
