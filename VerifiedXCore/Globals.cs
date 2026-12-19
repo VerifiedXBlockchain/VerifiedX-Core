@@ -1959,6 +1959,18 @@ namespace VerifiedXCore
         public static long PrivateTxEntryLimitsHeight = long.MaxValue;
         public const long PrivateTxEntryLimitsTestnetHeight = long.MaxValue;
 
+        /// <summary>
+        /// From this height a transaction that is neither private nor an attestation names no more contracts in its Data than
+        /// its kind does when a wallet or caster makes it (TransactionValidatorService.ContractsNamedRefusal), counted whatever
+        /// the value of each contract field, before any is looked up (TransactionValidatorService.VerifyTX): the exactness
+        /// rule (LedgerIntegrityRules.ContractUids) looks up each one before the sender's nonce and balance are checked. A
+        /// node without the rule accepts a block with such a transaction that a node with it refuses, so every producer
+        /// upgrades before the height is set.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it.
+        /// </summary>
+        public static long TransparentContractsNamedHeight = long.MaxValue;
+        public const long TransparentContractsNamedTestnetHeight = long.MaxValue;
+
         /// <summary>Blocks between checkpoints: about ten minutes, so a withdrawal waits 13 to 23 minutes for its request to be final.</summary>
         public static long FinalityEpochBlocks = FinalityEpochStandardBlocks;
         public const long FinalityEpochStandardBlocks = 50L;

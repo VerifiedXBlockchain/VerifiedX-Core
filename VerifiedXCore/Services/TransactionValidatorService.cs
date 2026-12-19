@@ -478,6 +478,12 @@ namespace VerifiedXCore.Services
                 if (!string.IsNullOrEmpty(txRequest.Data) && txRequest.TransactionType != TransactionType.TKNZ_WD_ARB
                     && StateData.GetSpecificAccountStateTrei(txRequest.FromAddress) == null)
                     return (txResult, NewAccountNoBalanceReason);
+                // ... and, from Globals.TransparentContractsNamedHeight, it names no more contracts than its kind does when a wallet
+                // or caster makes it, counted whatever the value of each contract field (a new rule): a sender with an account
+                // no longer has hundreds of made-up contracts looked up before its nonce and balance are checked.
+                if (dataReaderHeight >= Globals.TransparentContractsNamedHeight
+                    && ContractsNamedRefusal(txRequest, dataReaderHeight) is { } contractsNamedRefusal)
+                    return (txResult, contractsNamedRefusal);
             }
 
             // NEW-10: contract UIDs are exact (creation format; references equal the stored record's UID).
@@ -5283,6 +5289,49 @@ namespace VerifiedXCore.Services
             }
             return null;
         }
+
+        /// <summary>
+        /// Why a transaction that is neither private nor an attestation names more contracts than its kind does when a wallet
+        /// or caster makes it, or null (from Globals.TransparentContractsNamedHeight). Contracts are counted as
+        /// LedgerIntegrityRules.ReferencedContractUids counts them with every value (a number too), before any is looked up.
+        /// A multi-vault transfer draws on at most MaxMultiTransferInputs contracts and a multi-vault withdrawal request on at
+        /// most MaxMultiWithdrawalInputs; every other kind names one or none, so it is held to the count an unshield or private
+        /// transfer is held to (PrivateTransactionValidatorService.MaxContractsNamed). A pool unlock or an exit to Bitcoin
+        /// names a vault for each of its locks, as many as fit in the transaction, and its completion or failure names them
+        /// again: one of these is not counted when its sender is a caster of the bridge's committee, the only sender the
+        /// rules further down take it from.
+        /// </summary>
+        internal static string? ContractsNamedRefusal(Transaction txRequest, long height)
+        {
+            if (string.IsNullOrEmpty(txRequest.Data))
+                return null;
+            var limit = txRequest.TransactionType switch
+            {
+                TransactionType.VBTC_V2_TRANSFER => Bitcoin.Services.VBTCService.MaxMultiTransferInputs,
+                TransactionType.VBTC_V2_WITHDRAWAL_REQUEST => Bitcoin.Services.VBTCService.MaxMultiWithdrawalInputs,
+                _ => PrivateTransactionValidatorService.MaxContractsNamed,
+            };
+            if (LedgerIntegrityRules.ReferencedContractUids(txRequest, anyValue: true).Count <= limit)
+                return null;
+            var refusal = $"A {txRequest.TransactionType} transaction names at most {limit} contracts.";
+            if (!NamesAVaultForEachLock(txRequest.TransactionType))
+                return refusal;
+            try
+            {
+                return BridgeTxRules.CheckSubmitter(txRequest.FromAddress, BridgeCasterConsensus.CountingCommitteeForHeight(height)).Ok ? null : refusal;
+            }
+            catch (Exception ex)
+            {
+                // As the bridge's own committee checks answer a fault in reading the committee: refused.
+                ErrorLogUtility.LogError($"Failed to read the bridge committee for a {txRequest.TransactionType} transaction: {ex}", "TransactionValidatorService.ContractsNamedRefusal()");
+                return refusal;
+            }
+        }
+
+        /// <summary>The bridge transactions a committee caster sends that name the vault of each lock they draw on.</summary>
+        private static bool NamesAVaultForEachLock(TransactionType type) =>
+            type is TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK or TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC
+                or TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_COMPLETE or TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_FAIL;
 
         /// <summary>
         /// The "Inputs" the holder limit reads from a vBTC transfer, found as BtcVaultLedger.HolderLimitRefusal finds them (a
