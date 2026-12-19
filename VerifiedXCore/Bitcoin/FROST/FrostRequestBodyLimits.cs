@@ -26,6 +26,8 @@ namespace VerifiedXCore.Bitcoin.FROST
     /// of caller are at most its connections times <see cref="SmallBodyBytes"/>, plus <see cref="CountedPerKindBytes"/> and
     /// <see cref="CountedSigningPerKindBytes"/> (for validators, <see cref="CountedValidatorSigningBytes"/> instead of the latter),
     /// and over every kind, the signing bodies of leaders found signed before they were read, <see cref="CountedLeaderSigningBytes"/>.
+    /// A key ceremony's Round 2 set or share batch found signed by its leader before it is read is counted in its ceremony's own
+    /// memory room instead (<see cref="FrostCeremonyPostAuth"/>).
     /// </summary>
     public sealed class FrostRequestBodyLimits
     {
@@ -304,6 +306,20 @@ namespace VerifiedXCore.Bitcoin.FROST
                 else kind = new SigningOf(kind);
                 source = SigningSourcePrefix + source;
             }
+            FrostCeremonyPostAuth.Outcome post = default;
+            if (kind != null && FrostCeremonyPostAuth.StepOf(context.Request.Path) != null)
+            {
+                // A key ceremony's Round 2 set or share batch whose leader signed its headers is judged before its body is
+                // read: one that does not verify is refused unread, and one found signed is held to what the ceremony needs
+                // and counted in the ceremony's own room, not in the room its kind of caller shares (FrostCeremonyPostAuth).
+                post = FrostCeremonyPostAuth.Check(context, announced ?? max);
+                if (post.Refusal != null)
+                {
+                    await Refuse(context, post.Status, post.Refusal);
+                    return;
+                }
+                if (post.Admitted != null) (kind, source) = (null, "ceremony post " + Interlocked.Increment(ref _ceremonyPosts));
+            }
             try
             {
                 var counted = new CountedBody(place?.Bodies ?? Unplaced, source, kind);
@@ -322,8 +338,15 @@ namespace VerifiedXCore.Bitcoin.FROST
                 }
                 finally { counted.Uncount(); }
             }
-            finally { FrostSigningPreAuth.Done(signed); }
+            finally
+            {
+                FrostSigningPreAuth.Done(signed);
+                post.Admitted?.Dispose();
+            }
         }
+
+        /// <summary>Numbers the ceremony posts found signed, each counted as a source of its own (its room is its session's).</summary>
+        private static long _ceremonyPosts;
 
         private static Task Refuse(HttpContext context, int status, string message)
         {

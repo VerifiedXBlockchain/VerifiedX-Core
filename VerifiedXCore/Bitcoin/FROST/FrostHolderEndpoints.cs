@@ -44,6 +44,13 @@ namespace VerifiedXCore.Bitcoin.FROST
         private static ILiteCollection<Endpoint>? Rows() => DbContext.DB_vBTC?.GetCollection<Endpoint>(Collection);
 
         /// <summary>
+        /// Every holder's address kept here, with whether the holder signed it itself: its own newest word, or the address
+        /// it was noted at while it validated. At most <see cref="MaxKept"/>, and only of holders of recorded keys.
+        /// </summary>
+        internal static List<(string Holder, string IPAddress, bool Signed)> KeptAddresses() =>
+            Rows()?.FindAll().Select(e => (e.Address, e.IPAddress, e.AnnouncedAt > 0)).ToList() ?? new List<(string, string, bool)>();
+
+        /// <summary>
         /// Notes where these validators are now (an active validator's own registered address). A row is written only when
         /// it is new, its address changed, or it was last written an hour ago or more.
         /// </summary>
@@ -214,7 +221,8 @@ namespace VerifiedXCore.Bitcoin.FROST
             }
             else
                 refusal = Take(address, ip, long.TryParse(query["timestamp"], out var at) ? at : 0, query["signature"], from,
-                    mayCheck: () => VerifiedXCore.Bitcoin.Attestation.BtcReportSignatureBudget.TryTakeForHolderAddress(context.Connection.RemoteIpAddress, address, Rows()?.FindById(address)?.IPAddress));
+                    mayCheck: () => VerifiedXCore.Bitcoin.Attestation.BtcReportSignatureBudget.TryTakeForHolderAddress(context.Connection.RemoteIpAddress, address, Rows()?.FindById(address)?.IPAddress,
+                        context.Features.Get<FrostConnectionLimits.Place>()?.ValidatorAddress));
             context.Response.StatusCode = refusal == null ? StatusCodes.Status200OK
                 : refusal == NoBudgetReason ? StatusCodes.Status429TooManyRequests : StatusCodes.Status403Forbidden;
             await context.Response.WriteAsync(JsonConvert.SerializeObject(refusal == null

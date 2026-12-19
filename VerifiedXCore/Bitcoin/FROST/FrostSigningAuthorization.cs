@@ -668,7 +668,9 @@ namespace VerifiedXCore.Bitcoin.FROST
 
             var source = FrostSignatureChecks.OfHeldSession(context, session.LeaderRemoteIp);
             var msg = $"{session.SessionId}.{leader}.{ts}";
-            if (!string.Equals(sig, session.LeaderStartSignature, StringComparison.Ordinal) && !Checked(source, leader, msg, sig, out reason, "Invalid leader signature"))
+            // A signature other than the one the session holds is checked within the leader's count for the session too, so a
+            // leader signing its headers afresh for each request is counted whether or not they verify.
+            if (!string.Equals(sig, session.LeaderStartSignature, StringComparison.Ordinal) && !Checked(source, leader, msg, sig, out reason, "Invalid leader signature", session))
                 return false;
             if (watched)
             {
@@ -679,14 +681,14 @@ namespace VerifiedXCore.Bitcoin.FROST
                 if (string.IsNullOrEmpty(bodySig)) { reason = "This session's Round 2 is signed by its leader"; return false; }
                 // A manifest is signed under its own text, so neither form's signature passes for the other.
                 var signedText = round2Manifest ? FrostDkgLeaderAuth.SigningRound2ManifestMessage(session.SessionId, round2Body) : FrostDkgLeaderAuth.SigningRound2Message(session.SessionId, round2Body);
-                return Checked(source, leader, signedText, bodySig, out reason, "This session's Round 2 is signed by its leader");
+                return Checked(source, leader, signedText, bodySig, out reason, "This session's Round 2 is signed by its leader", session);
             }
             return true;
         }
 
         /// <summary>Whether <paramref name="signature"/> is <paramref name="signer"/>'s over <paramref name="message"/>, within <paramref name="source"/>'s counts (<see cref="FrostSignatureChecks.Checked"/>).</summary>
-        internal static bool Checked(FrostSignatureChecks.Source source, string signer, string message, string signature, out string reason, string refusal) =>
-            FrostSignatureChecks.Checked(source, signer, message, signature, out reason, refusal);
+        internal static bool Checked(FrostSignatureChecks.Source source, string signer, string message, string signature, out string reason, string refusal, object? session = null) =>
+            FrostSignatureChecks.Checked(source, signer, message, signature, out reason, refusal, session);
 
         /// <summary>Canonical string form of a remote address (IPv4-mapped IPv6 collapsed); "" when unknown.</summary>
         public static string NormalizeRemoteIp(System.Net.IPAddress? ip)

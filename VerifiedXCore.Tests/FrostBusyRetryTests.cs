@@ -54,6 +54,21 @@ namespace VerifiedXCore.Tests
             Assert.Equal(2, peer.Asked);
         }
 
+        /// <summary>
+        /// "Too many" (429: a count of signature checks or of asks full a moment) is asked again as "busy" is: a participant
+        /// that answered it once, while junk from elsewhere held a count, was named as failing the ceremony.
+        /// </summary>
+        [Fact]
+        public async Task A_participant_that_answers_too_many_for_a_moment_is_still_asked_again()
+        {
+            var peer = new Peer { Answer = n => (TimeSpan.Zero, n == 1 ? HttpStatusCode.TooManyRequests : HttpStatusCode.OK) };
+            using var client = new HttpClient(peer) { Timeout = TimeSpan.FromSeconds(30) };
+
+            using var response = await FrostMPCService.SendRetryingBusy(client, Request);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            Assert.Equal(2, peer.Asked);
+        }
+
         private sealed class ResetOnce : HttpMessageHandler
         {
             public int Asked;

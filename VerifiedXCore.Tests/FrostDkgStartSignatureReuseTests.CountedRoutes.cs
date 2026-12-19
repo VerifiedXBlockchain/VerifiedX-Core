@@ -402,9 +402,10 @@ namespace VerifiedXCore.Tests
 
         private const string Shared = "192.0.2.1";
 
-        // The start and backup routes check their signatures uncounted, as they did: their honest callers may have no count
-        // of their own, and the count other networks share is not yet built to hold them. These controls pin that an honest
-        // caller of each is not blocked while that shared count is used; they are not tests of an attack.
+        // The start and backup routes count their signatures with their sender's own source (a bonded validator's address,
+        // or its network alone), never in the count other networks share: their honest callers may be any node. These
+        // controls pin that an honest caller of each is not blocked while that shared count is used; they are not tests of
+        // an attack (TheStartAndBackupRoutes_AreCounted_AndHonestCallersPassWhileJunkFloods is).
 
         [Fact]
         public async Task UncountedRoute_AnOwnersNodesKeyCeremonyStart_IsNotBlockedWhileTheSharedCountIsUsed()
@@ -529,11 +530,13 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// A participant's reads, each signed afresh, in numbers past every count: all answered, and none of them uses the
-        /// count of its network or of the others, so a bad read from either is still checked.
+        /// A participant's reads, each signed afresh, in numbers past the counts of networks: answered up to the session's
+        /// own count of that participant's checks (FrostSignatureChecks.ChecksPerSessionSignerAMinute), which keeps those
+        /// that verify, and none of them uses the count of its network or of the others, so a bad read from either is still
+        /// checked. Past the session's count the participant is refused unchecked until its minute is over.
         /// </summary>
         [Fact]
-        public async Task FreshSignedReadsInVolume_AreAllAnswered_AndUseNoCount()
+        public async Task FreshSignedReadsInVolume_AreAnsweredUpToTheSessionsCount_AndUseNoNetworksCount()
         {
             using var server = await ParticipantServer();
             using var gate = new SignedStartsFrom(Globals.LastBlock.Height + 1);
@@ -548,14 +551,29 @@ namespace VerifiedXCore.Tests
                 h["Sec-Fetch-Site"] = "cross-site";
             };
 
-            var reads = FrostSignatureChecks.FailuresAMinuteFromOthers + FrostSignatureChecks.FailuresPerSourceAMinute;
+            // A participant's read carries one signature: one check each.
+            var reads = FrostSignatureChecks.ChecksPerSessionSignerAMinute;
+            Assert.True(reads > FrostSignatureChecks.FailuresPerSourceAMinute);
             for (var i = 0; i < reads; i++)
             {
                 var (status, body) = await SendFrom(server, Junk, "GET", path, Read(Holder, now - i));
                 Assert.True(status != HttpStatusCode.Forbidden && status != HttpStatusCode.TooManyRequests, $"read {i}: {status} {body}");
             }
-            Assert.Equal(HttpStatusCode.Forbidden, (await SendFrom(server, Junk, "GET", path, Read(Unfunded, now))).Status);
-            Assert.Equal(HttpStatusCode.Forbidden, (await SendFrom(server, "192.0.2.1", "GET", path, Read(Unfunded, now))).Status);
+            var past = await SendFrom(server, Junk, "GET", path, Read(Holder, now - reads));
+            Assert.Equal(HttpStatusCode.TooManyRequests, past.Status);
+            // Any read naming that participant is now refused unchecked, whoever sends it; the networks' counts are untouched,
+            // so a bad read naming another participant, from either network, is still checked.
+            Assert.Equal(HttpStatusCode.TooManyRequests, (await SendFrom(server, Junk, "GET", path, Read(Unfunded, now))).Status);
+            Action<IHeaderDictionary> NamingLeader(V signer) => h =>
+            {
+                h[FrostReadAuth.CallerHeader] = Leader.Address; h[FrostReadAuth.TimestampHeader] = now.ToString();
+                h[FrostReadAuth.SignatureHeader] = SignedBy(signer, FrostReadAuth.Message(FrostReadAuth.DkgResult, id, Leader.Address, now));
+                h["Sec-Fetch-Site"] = "cross-site";
+            };
+            Assert.Equal(HttpStatusCode.Forbidden, (await SendFrom(server, Junk, "GET", path, NamingLeader(Unfunded))).Status);
+            Assert.Equal(HttpStatusCode.Forbidden, (await SendFrom(server, "192.0.2.1", "GET", path, NamingLeader(Unfunded))).Status);
+            checks.Now += 60_000;
+            Assert.NotEqual(HttpStatusCode.TooManyRequests, (await SendFrom(server, Junk, "GET", path, Read(Holder, now - reads - 1))).Status);
         }
     }
 }

@@ -73,9 +73,11 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// <summary>
         /// Takes a place for one check of a signature from <paramref name="source"/>, or null when it has no room now. The
         /// place is taken before the check, in one step with the test for room: requests checked at the same time each hold
-        /// their own, so together they never take more than the counts allow.
+        /// their own, so together they never take more than the counts allow. With <paramref name="checkedWhenFull"/>, a new
+        /// source that finds the table of sources full (<see cref="MaxSources"/>) is checked uncounted instead of refused:
+        /// for the start and backup routes, which were never refused for that before they were counted.
         /// </summary>
-        public static Reservation? TryReserve(Source source)
+        public static Reservation? TryReserve(Source source, bool checkedWhenFull = false)
         {
             if (source.Key.Length == 0) return new Reservation(source, 0, 0);
             lock (_failed)
@@ -88,7 +90,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                     // Only finished minutes make room: clearing would hand sources still inside theirs a new count.
                     foreach (var done in _failed.Where(f => now - f.Value.WindowStartMs >= 60_000).Select(f => f.Key).ToList())
                         _failed.Remove(done);
-                    if (_failed.Count >= MaxSources) return null;
+                    if (_failed.Count >= MaxSources) return checkedWhenFull ? new Reservation(Uncounted, 0, 0) : null;
                 }
                 var sourceWindow = Count(source.Key, now);
                 var othersWindow = source.Shared ? Count(OthersKey, now) : 0;
@@ -110,14 +112,141 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// <summary>
         /// Whether <paramref name="signature"/> is <paramref name="signer"/>'s over <paramref name="message"/>, checked only
         /// while <paramref name="source"/> has room and counted there when it does not verify. <paramref name="reason"/> is
-        /// <see cref="Busy"/> when it was not checked, <paramref name="refusal"/> when it did not verify.
+        /// <see cref="Busy"/> when it was not checked, <paramref name="refusal"/> when it did not verify. With
+        /// <paramref name="session"/> (a session this node holds), a check is also made only while the signer has room in
+        /// that session's own count (<see cref="TryTakeForSession"/>), and one that verifies stays counted there.
+        /// <paramref name="checkedWhenFull"/>: as for <see cref="TryReserve"/>.
         /// </summary>
-        public static bool Checked(Source source, string signer, string message, string signature, out string reason, string refusal)
+        public static bool Checked(Source source, string signer, string message, string signature, out string reason, string refusal,
+            object? session = null, bool checkedWhenFull = false)
         {
-            if (TryReserve(source) is not { } reserved) { reason = Busy; return false; }
-            if (VerifiedXCore.Services.SignatureService.VerifySignature(signer, message, signature)) { Release(reserved); reason = ""; return true; }
+            // The same signature found to verify for this session this minute (a copy sent again, by anyone) costs nothing.
+            if (session != null && KnownForSession(session, signer, message, signature)) { reason = ""; return true; }
+            if (session != null && !TryTakeForSession(session, signer)) { reason = Busy; return false; }
+            if (TryReserve(source, checkedWhenFull) is not { } reserved) { GiveBackForSession(session, signer); reason = Busy; return false; }
+            if (VerifiedXCore.Services.SignatureService.VerifySignature(signer, message, signature))
+            {
+                Release(reserved);
+                if (session != null) NoteVerifiedForSession(session, signer, message, signature);
+                reason = "";
+                return true;
+            }
+            GiveBackForSession(session, signer);
             reason = refusal;
             return false;
+        }
+
+        /// <summary>
+        /// The source a start or backup request is counted as: a connection placed as a bonded validator's
+        /// (<see cref="FrostConnectionLimits"/>) by its own address, any other caller by its network alone, never in the count
+        /// every network without one of its own shares (<see cref="FailuresAMinuteFromOthers"/>). Their honest callers (a
+        /// vault creation's leader, a withdrawal's requester, an exited holder) may be any node: in that shared count, bad
+        /// signatures from a few networks kept it used and refused them.
+        /// </summary>
+        public static Source OfStartOrBackup(HttpContext context) => Of(context) with { Shared = false };
+
+        /// <summary>
+        /// A start or backup route's check of <paramref name="signer"/>'s signature over <paramref name="message"/>, made at
+        /// <paramref name="signedAt"/>. One found to verify within <paramref name="skew"/> seconds (a copy of the request sent
+        /// again, or the leader's retry) is not checked again. Any other is checked while <paramref name="source"/> has room
+        /// and counted there when it does not verify; a new source that finds the table of sources full is checked uncounted,
+        /// as these routes were before they were counted. <paramref name="busy"/>: refused unchecked, its source past its count.
+        /// </summary>
+        public static bool CheckedOnce(Source source, string? signer, string message, string? signature, long? signedAt, long skew, out bool busy)
+        {
+            busy = false;
+            if (string.IsNullOrEmpty(signer) || string.IsNullOrEmpty(signature)) return false;
+            var now = TimeUtil.GetTime();
+            if (signedAt != null && FrostReadAuth.WasVerified(signer, message, signature, now, skew)) return true;
+            if (TryReserve(source, checkedWhenFull: true) is not { } reserved) { busy = true; return false; }
+            if (!VerifiedXCore.Services.SignatureService.VerifySignature(signer, message, signature)) return false;
+            Release(reserved);
+            if (signedAt is { } signed) FrostReadAuth.RememberVerified(signer, message, signature, signed, now);
+            return true;
+        }
+
+        /// <summary>
+        /// Checks of one signer's signatures that one session this node holds makes in a minute, whether they verify or not,
+        /// before that signer's further requests for the session are refused unchecked. A check that verifies gives the
+        /// sources' counts their place back, so a session's own leader or participant signing each request afresh (a
+        /// signature is different each time, so none is remembered as checked) was never counted. The coordinator asks a
+        /// validator again every 2 s at most (SendRetryingBusy, the signing share polls), and a result read carries two of
+        /// its signatures: 30 asks a minute, 60 checks, and half again for margin. An honest coordinator makes about a
+        /// dozen in a ceremony. Only signatures that verify stay counted here: one that does not is given back, and counted
+        /// with its sender's source as before. A signature that verified is remembered for the rest of its minute, and a copy
+        /// of it sent again (by anyone) is taken unchecked and uncounted: so nobody can use up a signer's count but the signer,
+        /// signing anew.
+        /// </summary>
+        public const int ChecksPerSessionSignerAMinute = 90;
+
+        private sealed class SessionChecks
+        {
+            public readonly Dictionary<string, (long WindowStartMs, int Used)> BySigner = new(StringComparer.Ordinal);
+            /// <summary>The checks that verified, by signer, in that signer's current minute: at most its count of them.</summary>
+            public readonly Dictionary<string, HashSet<string>> Verified = new(StringComparer.Ordinal);
+        }
+
+        /// <summary>What a check is remembered by: a hash of its message and signature, each preceded by its length.</summary>
+        private static string CheckKey(string message, string signature) =>
+            Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(
+                $"{message.Length}:{message}{signature.Length}:{signature}")));
+
+        /// <summary>Whether this exact check of <paramref name="signer"/>'s verified for <paramref name="session"/> in the signer's current minute.</summary>
+        public static bool KnownForSession(object session, string signer, string message, string signature)
+        {
+            if (!_bySession.TryGetValue(session, out var checks)) return false;
+            lock (checks)
+                return checks.BySigner.TryGetValue(signer, out var entry) && NowMs() - entry.WindowStartMs < 60_000
+                    && checks.Verified.TryGetValue(signer, out var verified) && verified.Contains(CheckKey(message, signature));
+        }
+
+        /// <summary>Remembers a check taken by <see cref="TryTakeForSession"/> that verified, for the rest of the signer's minute.</summary>
+        public static void NoteVerifiedForSession(object session, string signer, string message, string signature)
+        {
+            if (!_bySession.TryGetValue(session, out var checks)) return;
+            lock (checks)
+            {
+                if (!checks.Verified.TryGetValue(signer, out var verified)) checks.Verified[signer] = verified = new HashSet<string>(StringComparer.Ordinal);
+                verified.Add(CheckKey(message, signature));
+            }
+        }
+
+        /// <summary>Each held session's counts, kept with the session object and gone with it.</summary>
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<object, SessionChecks> _bySession = new();
+
+        /// <summary>
+        /// Takes one check of <paramref name="signer"/>'s signature for <paramref name="session"/>; false when its minute's
+        /// count (<see cref="ChecksPerSessionSignerAMinute"/>) is used. A caller only names a signer the session allows (its
+        /// leader, its coordinator, a participant), so each session holds a count for a bounded set of names.
+        /// </summary>
+        public static bool TryTakeForSession(object session, string signer)
+        {
+            var checks = _bySession.GetOrCreateValue(session);
+            lock (checks)
+            {
+                var now = NowMs();
+                if (!checks.BySigner.TryGetValue(signer, out var entry) || now - entry.WindowStartMs >= 60_000)
+                {
+                    entry = (now, 0);
+                    checks.Verified.Remove(signer); // a new minute: what verified in the last is checked again
+                }
+                if (entry.Used >= ChecksPerSessionSignerAMinute) return false;
+                checks.BySigner[signer] = (entry.WindowStartMs, entry.Used + 1);
+                return true;
+            }
+        }
+
+        /// <summary>Gives back a check taken by <see cref="TryTakeForSession"/> whose signature did not verify, or that was not made.</summary>
+        public static void GiveBackForSession(object? session, string signer)
+        {
+            if (session == null || !_bySession.TryGetValue(session, out var checks)) return;
+            lock (checks)
+                if (checks.BySigner.TryGetValue(signer, out var entry) && entry.Used > 0)
+                {
+                    // An entry back at nothing is dropped: a name that never verified holds no place in the session.
+                    if (entry.Used == 1 && !checks.Verified.ContainsKey(signer)) checks.BySigner.Remove(signer);
+                    else checks.BySigner[signer] = (entry.WindowStartMs, entry.Used - 1);
+                }
         }
 
         private static int Used(string key, long now) =>
@@ -139,6 +268,6 @@ namespace VerifiedXCore.Bitcoin.FROST
         }
 
         /// <summary>Tests only.</summary>
-        internal static void Clear() { lock (_failed) _failed.Clear(); }
+        internal static void Clear() { lock (_failed) _failed.Clear(); _bySession.Clear(); }
     }
 }

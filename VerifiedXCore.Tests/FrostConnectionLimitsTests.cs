@@ -265,6 +265,41 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A node restarted before it could read who the validators are (not synced yet) places a validator's connections
+        /// with outsiders. Once it first reads the set, those connections are placed again: an idle one is closed at once,
+        /// one serving a request closes once that is answered, and the validator connects again into its own room.
+        /// </summary>
+        [Fact]
+        public async Task A_validators_connection_placed_before_the_set_was_first_read_is_placed_again_once_it_is()
+        {
+            Globals.IsChainSynced = false;
+            var limits = new FrostConnectionLimits(FrostConnectionLimits.FundedValidatorAddresses, () => Interlocked.Read(ref _clockMs));
+            limits.ReadValidators();
+            var idle = Connect(limits, ValidatorIp);
+            var serving = Connect(limits, ValidatorIp);
+            Assert.True(idle.Admitted && serving.Admitted);
+            Assert.Null(idle.Place.ValidatorAddress);
+            serving.StartRequest();
+
+            Globals.IsChainSynced = true;
+            limits.ReadValidators();
+            Assert.True(await idle.ClosedByServerWithin(5000));
+            Assert.False(serving.ClosedByServer);
+            Assert.True(serving.Place.IsDemoted);
+            serving.EndRequest();
+            serving.Place.CloseIfDemoted();
+            Assert.True(await serving.ClosedByServerWithin(5000));
+
+            var again = Connect(limits, ValidatorIp);
+            Assert.True(again.Admitted);
+            Assert.Equal(ValidatorIp, again.Place.ValidatorAddress);
+            // An outsider's connection is left as it was.
+            var outsider = Connect(limits, "198.51.100.8");
+            limits.ReadValidators();
+            Assert.False(await outsider.ClosedByServerWithin(200));
+        }
+
+        /// <summary>
         /// Funded validators holding their own limit each, forty of them (more than the old room for every validator
         /// together), leave another funded validator its own room.
         /// </summary>

@@ -92,18 +92,22 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// in full by its leader or that coordinator. Below it: as before, a start signed in full by its leader, or (a creation
         /// only) none at all.
         /// </summary>
-        public static (string? Refusal, string ContentSigner, bool Signed) StartSignature(FrostDKGStartRequest r, string startBodyHash, long height)
+        /// <param name="verify">How a signature is checked (signer, message, signature); the plain check when null. The start
+        /// route passes one counted with its sender's source (FrostSignatureChecks.CheckedOnce).</param>
+        public static (string? Refusal, string ContentSigner, bool Signed) StartSignature(FrostDKGStartRequest r, string startBodyHash, long height,
+            Func<string, string, string, bool>? verify = null)
         {
+            verify ??= VerifiedXCore.Services.SignatureService.VerifySignature;
             var gate = StartSignedActive(height);
             var delegated = !string.IsNullOrEmpty(r.CoordinatorAddress);
             if (gate && !string.Equals(r.Network, VerifiedXCore.Services.ConsensusMessageFormatter.NetworkName, StringComparison.Ordinal))
                 return ($"A key ceremony's start names its network ({VerifiedXCore.Services.ConsensusMessageFormatter.NetworkName}).", r.LeaderAddress, false);
             if (delegated && (!gate || string.IsNullOrEmpty(r.DelegationSignature)
-                || !VerifiedXCore.Services.SignatureService.VerifySignature(r.LeaderAddress, DelegationMessage(r.Network, r.SmartContractUID, r.CoordinatorAddress), r.DelegationSignature)))
+                || !verify(r.LeaderAddress, DelegationMessage(r.Network, r.SmartContractUID, r.CoordinatorAddress), r.DelegationSignature)))
                 return ("A coordinator signs a ceremony's start only with the owner's delegation naming it, for this vault and network.", r.LeaderAddress, false);
             var signer = delegated ? r.CoordinatorAddress! : r.LeaderAddress;
             var signed = !string.IsNullOrEmpty(r.BodySignature)
-                && VerifiedXCore.Services.SignatureService.VerifySignature(signer, StartMessage(startBodyHash), r.BodySignature);
+                && verify(signer, StartMessage(startBodyHash), r.BodySignature);
             if (gate && !signed)
                 return ("A key ceremony's start is signed in full by its leader or the coordinator its owner named.", signer, false);
             if (!signed && (!string.IsNullOrEmpty(r.BodySignature) || !string.IsNullOrEmpty(r.RekeyOf)))

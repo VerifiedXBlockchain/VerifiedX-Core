@@ -760,7 +760,24 @@ namespace VerifiedXCore.Bitcoin.FROST
                             // From Globals.CeremonyStartSignedHeight every start (TM-K1): its network named, signed in full by its
                             // leader or by the coordinator its owner delegated to.
                             var startBodyHash = FrostDkgLeaderAuth.StartBodyHash(request);
-                            var (startSignatureRefusal, contentSigner, leaderSignedStart) = FrostDkgLeaderAuth.StartSignature(request, startBodyHash, (Globals.LastBlock?.Height ?? 0) + 1);
+                            // Each check is counted with the sender's own source (a bonded validator's address, or its network
+                            // alone), and one found to verify before (the same start sent again) is not checked again.
+                            var startChecks = FrostSignatureChecks.OfStartOrBackup(context);
+                            var startChecksBusy = false;
+                            bool CountedStartCheck(string signer, string message, string signature, long? signedAt)
+                            {
+                                var ok = FrostSignatureChecks.CheckedOnce(startChecks, signer, message, signature, signedAt, FrostSessionStorage.DKG_START_MAX_AGE_SECONDS, out var busy);
+                                startChecksBusy |= busy;
+                                return ok;
+                            }
+                            var (startSignatureRefusal, contentSigner, leaderSignedStart) = FrostDkgLeaderAuth.StartSignature(request, startBodyHash, (Globals.LastBlock?.Height ?? 0) + 1,
+                                (signer, message, signature) => CountedStartCheck(signer, message, signature, signedAt: message.StartsWith("DKG-START|", StringComparison.Ordinal) ? request.Timestamp : null));
+                            if (startChecksBusy)
+                            {
+                                context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = FrostSignatureChecks.Busy }));
+                                return;
+                            }
                             if (startSignatureRefusal != null)
                             {
                                 context.Response.StatusCode = StatusCodes.Status403Forbidden;
@@ -831,7 +848,13 @@ namespace VerifiedXCore.Bitcoin.FROST
                             // signed the session at beside its own; any other start is signed at its own time.
                             var ownerTime = !string.IsNullOrEmpty(request.CoordinatorAddress) && request.OwnerTimestamp.HasValue ? request.OwnerTimestamp.Value : request.Timestamp;
                             var leaderMessage = $"{request.SessionId}.{request.LeaderAddress}.{ownerTime}";
-                            var leaderSigValid = SignatureService.VerifySignature(request.LeaderAddress, leaderMessage, request.LeaderSignature);
+                            var leaderSigValid = CountedStartCheck(request.LeaderAddress, leaderMessage, request.LeaderSignature, ownerTime);
+                            if (startChecksBusy)
+                            {
+                                context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = FrostSignatureChecks.Busy }));
+                                return;
+                            }
                             if (!leaderSigValid)
                             {
                                 ErrorLogUtility.LogError($"FIND-0013 Security: Invalid leader signature for DKG start. Leader: {request.LeaderAddress}, Session: {request.SessionId}", "FrostStartup.DKGStart");
@@ -1332,7 +1355,7 @@ namespace VerifiedXCore.Bitcoin.FROST
 
                         // TM-K2: a held session's round data only for its leader or a participant, signed; from the signed-start
                         // height a caller with neither is banned for good.
-                        if (await ReadRefusedAsync(context, FrostReadAuth.DkgRound1, sessionId, DkgReaders(session), session.StartRemoteIp)) return;
+                        if (await ReadRefusedAsync(context, FrostReadAuth.DkgRound1, sessionId, DkgReaders(session), session.StartRemoteIp, session)) return;
 
                         // Return all commitments collected so far, or, to a participant pulling its Round 2 set
                         // (FrostRound2Delivery), this node's own alone: after its Round 2 it holds every participant's.
@@ -1427,7 +1450,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                             // its leader's node can be any sender here: bad bodies from other networks never refuse it.
                             if (session.LeaderSigned && !FrostSignatureChecks.Checked(FrostSignatureChecks.OfHeldSession(context, session.StartRemoteIp), session.ContentSigner ?? session.LeaderAddress,
                                     FrostDkgLeaderAuth.ContentMessage(asManifest ? FrostRound2Delivery.ManifestTag : "ROUND2", sessionId, body), context.Request.Headers[FrostDkgLeaderAuth.ContentSignatureHeader].ToString(),
-                                    out var round2SignatureRefusal, "This session's Round 2 set is signed by its leader."))
+                                    out var round2SignatureRefusal, "This session's Round 2 set is signed by its leader.", session))
                             {
                                 context.Response.StatusCode = round2SignatureRefusal == FrostSignatureChecks.Busy ? StatusCodes.Status429TooManyRequests : StatusCodes.Status403Forbidden;
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = round2SignatureRefusal }));
@@ -1863,7 +1886,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                         // Within the sender's own counts, as Round 2's set is (FrostSignatureChecks).
                         if (session.LeaderSigned && !FrostSignatureChecks.Checked(FrostSignatureChecks.OfHeldSession(context, session.StartRemoteIp), session.ContentSigner ?? session.LeaderAddress,
                                 FrostDkgLeaderAuth.ContentMessage("SHARES", sessionId, body), context.Request.Headers[FrostDkgLeaderAuth.ContentSignatureHeader].ToString(),
-                                out var sharesSignatureRefusal, "This session's shares are sent by its leader, signed."))
+                                out var sharesSignatureRefusal, "This session's shares are sent by its leader, signed.", session))
                         {
                             context.Response.StatusCode = sharesSignatureRefusal == FrostSignatureChecks.Busy ? StatusCodes.Status429TooManyRequests : StatusCodes.Status403Forbidden;
                             await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = sharesSignatureRefusal }));
@@ -2159,7 +2182,7 @@ namespace VerifiedXCore.Bitcoin.FROST
 
                         // TM-K2: a held session's round data only for its leader or a participant, signed; from the signed-start
                         // height a caller with neither is banned for good.
-                        if (await ReadRefusedAsync(context, FrostReadAuth.DkgRound3, sessionId, DkgReaders(session), session.StartRemoteIp)) return;
+                        if (await ReadRefusedAsync(context, FrostReadAuth.DkgRound3, sessionId, DkgReaders(session), session.StartRemoteIp, session)) return;
 
                         // Return all verifications collected so far
                         var verifications = session.Round3Verifications.ToDictionary(kvp => kvp.Key, kvp => kvp.Value);
@@ -2295,7 +2318,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                         var revealRefusal = "Not a signed report of this share's recipient";
                         if (string.IsNullOrEmpty(accuserCommitment) || string.IsNullOrEmpty(myCommitment)
                             || !FrostSignatureChecks.Checked(FrostSignatureChecks.OfHeldSession(context, session.StartRemoteIp), accuser,
-                                FrostDkgBlame.AccusationMessage(sessionId, session.StartBodyHash, accuser, myAddress, accuserCommitment, myCommitment), signature, out revealRefusal, revealRefusal))
+                                FrostDkgBlame.AccusationMessage(sessionId, session.StartBodyHash, accuser, myAddress, accuserCommitment, myCommitment), signature, out revealRefusal, revealRefusal, session))
                         {
                             context.Response.StatusCode = revealRefusal == FrostSignatureChecks.Busy ? StatusCodes.Status429TooManyRequests : StatusCodes.Status403Forbidden;
                             await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = revealRefusal }));
@@ -2353,7 +2376,7 @@ namespace VerifiedXCore.Bitcoin.FROST
 
                         // TM-K2: a held session's result only for its leader or a participant, signed; from the signed-start
                         // height a caller with neither is banned for good.
-                        if (await ReadRefusedAsync(context, FrostReadAuth.DkgResult, sessionId, DkgReaders(session), session.StartRemoteIp)) return;
+                        if (await ReadRefusedAsync(context, FrostReadAuth.DkgResult, sessionId, DkgReaders(session), session.StartRemoteIp, session)) return;
 
                         // One network's requests for a session's result, a few at a time: each takes the session's gate in turn.
                         // The endpoint that started the session (its coordinator) has places of its own: others in its
@@ -2527,10 +2550,14 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "This session id is reserved." }));
                                 return;
                             }
-                            if (!SignatureService.VerifySignature(request.LeaderAddress, $"{request.SessionId}.{request.LeaderAddress}.{request.Timestamp}", request.LeaderSignature))
+                            // Counted with the sender's own source; one found signed before its body was read (FrostSigningPreAuth),
+                            // or by an earlier copy of this start, is not checked again.
+                            var signingStartChecks = FrostSignatureChecks.OfStartOrBackup(context);
+                            if (!FrostSignatureChecks.CheckedOnce(signingStartChecks, request.LeaderAddress, $"{request.SessionId}.{request.LeaderAddress}.{request.Timestamp}", request.LeaderSignature,
+                                    request.Timestamp, FrostSessionStorage.SIGNING_START_MAX_AGE_SECONDS, out var signingStartBusy))
                             {
-                                context.Response.StatusCode = StatusCodes.Status403Forbidden;
-                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "Invalid leader signature" }));
+                                context.Response.StatusCode = signingStartBusy ? StatusCodes.Status429TooManyRequests : StatusCodes.Status403Forbidden;
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = signingStartBusy ? FrostSignatureChecks.Busy : "Invalid leader signature" }));
                                 return;
                             }
 
@@ -2687,7 +2714,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 && !string.IsNullOrEmpty(openSession.StartMessage)
                                 && !string.IsNullOrEmpty(request.ContentSignature)
                                 && string.Equals(openSession.StartMessage, FrostDkgLeaderAuth.SigningStartMessage(request), StringComparison.Ordinal)
-                                && SignatureService.VerifySignature(openSession.LeaderAddress, openSession.StartMessage, request.ContentSignature))
+                                && FrostSignatureChecks.CheckedOnce(signingStartChecks, openSession.LeaderAddress, openSession.StartMessage, request.ContentSignature,
+                                    request.Timestamp, FrostSessionStorage.SIGNING_START_MAX_AGE_SECONDS, out _))
                             {
                                 // The leader's own start, arriving after a copy of it opened the session: the same session (round 18).
                                 context.Response.StatusCode = StatusCodes.Status200OK;
@@ -2710,7 +2738,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                             // Such signings are led by validators, which sign their starts on their own nodes.
                             if (VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeyRow(request.SmartContractUID) != null
                                 && (string.IsNullOrEmpty(request.ContentSignature)
-                                    || !SignatureService.VerifySignature(request.LeaderAddress, FrostDkgLeaderAuth.SigningStartMessage(request), request.ContentSignature)))
+                                    || !FrostSignatureChecks.CheckedOnce(signingStartChecks, request.LeaderAddress, FrostDkgLeaderAuth.SigningStartMessage(request), request.ContentSignature,
+                                        request.Timestamp, FrostSessionStorage.SIGNING_START_MAX_AGE_SECONDS, out _)))
                             {
                                 context.Response.StatusCode = StatusCodes.Status403Forbidden;
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "A signing start for this vault is signed in full by its leader." }));
@@ -3087,7 +3116,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                         // round messages come; anyone else signs as the leader or a signer, as for every other session.
                         var fromCoordinator = session.StartMessage == null
                             && FrostSigningAuthorization.SameLeaderEndpoint(session.LeaderRemoteIp, FrostSigningAuthorization.NormalizeRemoteIp(context.Connection.RemoteIpAddress));
-                        if (!fromCoordinator && await ReadRefusedAsync(context, FrostReadAuth.SignRound1, sessionId, SigningReaders(session), session.LeaderRemoteIp)) return;
+                        if (!fromCoordinator && await ReadRefusedAsync(context, FrostReadAuth.SignRound1, sessionId, SigningReaders(session), session.LeaderRemoteIp, session)) return;
 
                         // All held, or to a signer pulling its Round 2 set (FrostRound2Delivery) this holder's own alone.
                         var ownNonceOnly = context.Request.Query.ContainsKey(FrostRound2Delivery.OwnOnlyQuery);
@@ -3563,8 +3592,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                             var abortMessage = $"{request.SessionId}.{request.LeaderAddress}.{request.Timestamp}";
                             var startSignatureCarried = string.Equals(request.LeaderSignature, session.LeaderStartSignature, StringComparison.Ordinal)
                                 && string.Equals(abortMessage, $"{session.SessionId}.{session.LeaderAddress}.{session.LeaderStartTimestamp}", StringComparison.Ordinal);
-                            if ((!startSignatureCarried && !FrostSigningAuthorization.Checked(abortSource, request.LeaderAddress, abortMessage, request.LeaderSignature, out var abortRefusal, "Invalid abort signature"))
-                                || (watchedAbort && !FrostSigningAuthorization.Checked(abortSource, session.LeaderAddress, FrostDkgLeaderAuth.SigningAbortMessage(request.SessionId), request.ContentSignature!, out abortRefusal, "This session is aborted by its leader's signature")))
+                            if ((!startSignatureCarried && !FrostSigningAuthorization.Checked(abortSource, request.LeaderAddress, abortMessage, request.LeaderSignature, out var abortRefusal, "Invalid abort signature", session))
+                                || (watchedAbort && !FrostSigningAuthorization.Checked(abortSource, session.LeaderAddress, FrostDkgLeaderAuth.SigningAbortMessage(request.SessionId), request.ContentSignature!, out abortRefusal, "This session is aborted by its leader's signature", session)))
                             {
                                 context.Response.StatusCode = abortRefusal == FrostSignatureChecks.Busy ? StatusCodes.Status429TooManyRequests : StatusCodes.Status403Forbidden;
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = abortRefusal }));
@@ -3681,7 +3710,14 @@ namespace VerifiedXCore.Bitcoin.FROST
                             // Checked before the contract is read below: reading a contract's snapshot runs its body.
                             var signMessage = VerifiedXCore.Bitcoin.Services.FrostKeyBackupService.BuildStoreSignMessage(
                                 ownerAddress, smartContractUID, timestamp, version, groupPublicKey, plaintextHash, encryptedBlob, namedLeader);
-                            var sigValid = SignatureService.VerifySignature(ownerAddress, signMessage, signature);
+                            // Counted with the sender's own source (FrostSignatureChecks.OfStartOrBackup).
+                            var sigValid = FrostSignatureChecks.CheckedOnce(FrostSignatureChecks.OfStartOrBackup(context), ownerAddress, signMessage, signature, timestamp, 300, out var storeBusy);
+                            if (storeBusy)
+                            {
+                                context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = FrostSignatureChecks.Busy }));
+                                return;
+                            }
                             if (!sigValid)
                             {
                                 ErrorLogUtility.LogError($"Invalid signature for backup store from {ownerAddress}", "FrostStartup.BackupStore");
@@ -3854,7 +3890,14 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 return;
                             }
                             var signMessage = VerifiedXCore.Bitcoin.Services.FrostKeyBackupService.BuildRecoverySignMessage(requesterAddress, peerAddress, timestamp, nonce);
-                            var sigValid = SignatureService.VerifySignature(requesterAddress, signMessage, signature);
+                            // Counted with the sender's own source (FrostSignatureChecks.OfStartOrBackup).
+                            var sigValid = FrostSignatureChecks.CheckedOnce(FrostSignatureChecks.OfStartOrBackup(context), requesterAddress, signMessage, signature, timestamp, 300, out var recoverBusy);
+                            if (recoverBusy)
+                            {
+                                context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = FrostSignatureChecks.Busy }));
+                                return;
+                            }
                             if (!sigValid)
                             {
                                 ErrorLogUtility.LogError($"Invalid signature for backup recovery from {requesterAddress}", "FrostStartup.BackupRecover");
@@ -3884,7 +3927,9 @@ namespace VerifiedXCore.Bitcoin.FROST
                             // batch at a time, so it holds one batch however many backups the owner has. The room is the
                             // requesting validator's own, whose signature has just been checked: counted by the network a
                             // request came from, one validator asking from several networks held every validator's room.
-                            using var answerPlace = FrostPeerKeyBackup.AnswersInProgress.Hold(requesterAddress, FrostPeerKeyBackup.AnswerBatchBytes, null);
+                            // Only a requester that holds a locked validator bond has its first place beyond the room's total.
+                            using var answerPlace = FrostPeerKeyBackup.AnswersInProgress.Hold(requesterAddress, FrostPeerKeyBackup.AnswerBatchBytes, null,
+                                firstPlaceBeyondTotal: FrostConnectionLimits.HoldsLockedBondOrFalse(requesterAddress));
                             if (!answerPlace.Granted)
                             {
                                 context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
@@ -3989,13 +4034,14 @@ namespace VerifiedXCore.Bitcoin.FROST
             headers.ContainsKey("Sec-Fetch-Site") || headers.ContainsKey("Sec-Fetch-Mode") || headers.ContainsKey("Sec-Fetch-Dest")
             || headers.ContainsKey("Origin") || headers.ContainsKey("Referer");
 
-        internal static async Task<bool> ReadRefusedAsync(HttpContext context, string op, string sessionId, IEnumerable<string?> allowed, string? startEndpoint = null)
+        internal static async Task<bool> ReadRefusedAsync(HttpContext context, string op, string sessionId, IEnumerable<string?> allowed, string? startEndpoint = null, object? session = null)
         {
             if (!FrostDkgLeaderAuth.StartSignedActive((Globals.LastBlock?.Height ?? 0) + 1)) return false;
             // A read is checked only while its source has room (FrostSignatureChecks), whatever headers it carries: the ban
             // below applies to the node's other ports, not this one.
             var source = FrostSignatureChecks.OfHeldSession(context, startEndpoint);
-            if (FrostReadAuth.Refusal(context.Request.Headers, op, sessionId, allowed, TimeUtil.GetTime(), source) is not { } refusal) return false;
+            // With the held session, each caller's checks for it are counted in the session's own count too, those that verify included.
+            if (FrostReadAuth.Refusal(context.Request.Headers, op, sessionId, allowed, TimeUtil.GetTime(), source, session) is not { } refusal) return false;
             if (refusal == FrostSignatureChecks.Busy)
             {
                 context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
@@ -4491,7 +4537,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             // With the request's source, checked within its counts (FrostSignatureChecks), as the batch's content signature is.
             var leaderSigRefusal = "Invalid leader signature";
             var sigValid = checks is { } source
-                ? FrostSignatureChecks.Checked(source, leaderAddr, leaderMessage, leaderSig, out leaderSigRefusal, leaderSigRefusal)
+                ? FrostSignatureChecks.Checked(source, leaderAddr, leaderMessage, leaderSig, out leaderSigRefusal, leaderSigRefusal, session)
                 : SignatureService.VerifySignature(leaderAddr, leaderMessage, leaderSig);
             if (!sigValid)
             {
@@ -4668,8 +4714,8 @@ namespace VerifiedXCore.Bitcoin.FROST
             if (headers != null && sessionId != null && FrostDkgLeaderAuth.StartSignedActive((Globals.LastBlock?.Height ?? 0) + 1))
             {
                 var leaders = new[] { session.LeaderAddress, session.ContentSigner }.Where(a => !string.IsNullOrEmpty(a)).ToList();
-                if (leaders.Count > 0 && FrostReadAuth.Refusal(headers, FrostReadAuth.DkgResult, sessionId, leaders, TimeUtil.GetTime(), checks) == null
-                    && FrostReadAuth.SignedFor(headers, FrostReadAuth.DkgResult, sessionId, Globals.ValidatorAddress, checks)
+                if (leaders.Count > 0 && FrostReadAuth.Refusal(headers, FrostReadAuth.DkgResult, sessionId, leaders, TimeUtil.GetTime(), checks, session) == null
+                    && FrostReadAuth.SignedFor(headers, FrostReadAuth.DkgResult, sessionId, Globals.ValidatorAddress, checks, session)
                     && FrostReadAuth.FirstUse(headers, FrostReadAuth.DkgResult, sessionId, TimeUtil.GetTime()))
                     return "leader:" + headers[FrostReadAuth.CallerHeader].ToString();
             }

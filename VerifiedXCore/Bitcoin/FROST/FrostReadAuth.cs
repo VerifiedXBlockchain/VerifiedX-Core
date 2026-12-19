@@ -46,7 +46,7 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// read already found signed is not checked again, and with <paramref name="source"/> a signature that does not verify
         /// is counted (<see cref="FrostSignatureChecks"/>), and once there were too many the read is not counted as signed.
         /// </summary>
-        public static bool SignedFor(IHeaderDictionary headers, string op, string sessionId, string? receiver, FrostSignatureChecks.Source? source = null)
+        public static bool SignedFor(IHeaderDictionary headers, string op, string sessionId, string? receiver, FrostSignatureChecks.Source? source = null, object? session = null)
         {
             if (string.IsNullOrEmpty(receiver) || !string.Equals(headers[ReceiverHeader].ToString(), receiver, StringComparison.Ordinal)) return false;
             var caller = headers[CallerHeader].ToString();
@@ -57,11 +57,13 @@ namespace VerifiedXCore.Bitcoin.FROST
             var now = VerifiedXCore.Utilities.TimeUtil.GetTime();
             if (timestamp < now - MaxSkewSeconds || timestamp > now + MaxSkewSeconds) return false;
             var message = ReceiverMessage(op, sessionId, caller, timestamp, receiver, nonce);
-            if (WasVerified(caller, message, signature, now)) return true;
+            if (WasVerified(caller, message, signature, now) || (session != null && FrostSignatureChecks.KnownForSession(session, caller, message, signature))) return true;
+            if (session != null && !FrostSignatureChecks.TryTakeForSession(session, caller)) return false;
             FrostSignatureChecks.Reservation? reserved = null;
-            if (source is { } counted && (reserved = FrostSignatureChecks.TryReserve(counted)) == null) return false;
-            if (!VerifiedXCore.Services.SignatureService.VerifySignature(caller, message, signature)) return false;
+            if (source is { } counted && (reserved = FrostSignatureChecks.TryReserve(counted)) == null) { FrostSignatureChecks.GiveBackForSession(session, caller); return false; }
+            if (!VerifiedXCore.Services.SignatureService.VerifySignature(caller, message, signature)) { FrostSignatureChecks.GiveBackForSession(session, caller); return false; }
             if (reserved is { } place) FrostSignatureChecks.Release(place);
+            if (session != null) FrostSignatureChecks.NoteVerifiedForSession(session, caller, message, signature);
             RememberVerified(caller, message, signature, timestamp, now);
             return true;
         }
@@ -121,9 +123,11 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// (<see cref="TimeTooFar"/>) is refused unchecked, as an honest node with a wrong clock is. A read already found
         /// signed is not checked again (<see cref="VerifiedReads"/>). With <paramref name="source"/>, its caller's
         /// signatures that did not verify are counted, and once there were too many, a read is refused unchecked
-        /// (<see cref="FrostSignatureChecks.Busy"/>).
+        /// (<see cref="FrostSignatureChecks.Busy"/>). With <paramref name="session"/> (the held session read), a check is made
+        /// only while the caller has room in the session's own count of its checks, which keeps those that verify
+        /// (<see cref="FrostSignatureChecks.ChecksPerSessionSignerAMinute"/>): a caller signing each read afresh is counted too.
         /// </summary>
-        public static string? Refusal(IHeaderDictionary headers, string op, string sessionId, IEnumerable<string?> allowed, long now, FrostSignatureChecks.Source? source = null)
+        public static string? Refusal(IHeaderDictionary headers, string op, string sessionId, IEnumerable<string?> allowed, long now, FrostSignatureChecks.Source? source = null, object? session = null)
         {
             var caller = headers[CallerHeader].ToString();
             var signature = headers[SignatureHeader].ToString();
@@ -133,11 +137,13 @@ namespace VerifiedXCore.Bitcoin.FROST
             // Compared against bounds: a difference taken from any number a caller sends can overflow.
             if (timestamp < now - MaxSkewSeconds || timestamp > now + MaxSkewSeconds) return TimeTooFar;
             var message = Message(op, sessionId, caller, timestamp);
-            if (WasVerified(caller, message, signature, now)) return null;
+            if (WasVerified(caller, message, signature, now) || (session != null && FrostSignatureChecks.KnownForSession(session, caller, message, signature))) return null;
+            if (session != null && !FrostSignatureChecks.TryTakeForSession(session, caller)) return FrostSignatureChecks.Busy;
             FrostSignatureChecks.Reservation? reserved = null;
-            if (source is { } counted && (reserved = FrostSignatureChecks.TryReserve(counted)) == null) return FrostSignatureChecks.Busy;
-            if (!VerifiedXCore.Services.SignatureService.VerifySignature(caller, message, signature)) return "the read's signature does not verify";
+            if (source is { } counted && (reserved = FrostSignatureChecks.TryReserve(counted)) == null) { FrostSignatureChecks.GiveBackForSession(session, caller); return FrostSignatureChecks.Busy; }
+            if (!VerifiedXCore.Services.SignatureService.VerifySignature(caller, message, signature)) { FrostSignatureChecks.GiveBackForSession(session, caller); return "the read's signature does not verify"; }
             if (reserved is { } place) FrostSignatureChecks.Release(place);
+            if (session != null) FrostSignatureChecks.NoteVerifiedForSession(session, caller, message, signature);
             RememberVerified(caller, message, signature, timestamp, now);
             return null;
         }
