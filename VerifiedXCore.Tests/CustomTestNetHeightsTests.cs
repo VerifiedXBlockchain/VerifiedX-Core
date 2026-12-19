@@ -321,7 +321,7 @@ namespace VerifiedXCore.Tests
             Assert.Equal(long.MaxValue, Globals.VaultRemainderMinimumHeight);
 
             StartTestnetNode(new Config.Config { TestNet = true });
-            Assert.Equal(378_500L, Globals.VaultRemainderMinimumHeight);
+            Assert.Equal(420_700L, Globals.VaultRemainderMinimumHeight);
 
             StartTestnetNode(new Config.Config { TestNet = true, TestNetName = "marigold" });
             Assert.Equal(Globals.CustomTestNetVaultRemainderMinimumHeight, Globals.VaultRemainderMinimumHeight);
@@ -546,16 +546,16 @@ namespace VerifiedXCore.Tests
             Assert.Equal(307_500L, Globals.VaultShortfallSharedFromStartHeight);
             Assert.Equal(307_500L, Globals.RekeyCeremonyTimeHeight);
             Assert.Equal(266_400L, Globals.BaseCasterCatchUpHeight);
-            Assert.Equal(378_500L, Globals.StrictBookingAttestationsHeight);
-            Assert.Equal(378_500L, Globals.TokenIconFormatHeight);
-            Assert.Equal(378_500L, Globals.CanonicalReadsHeight);
-            Assert.Equal(378_500L, Globals.BridgeUnpayableBurnRefundHeight);
+            Assert.Equal(420_700L, Globals.StrictBookingAttestationsHeight);
+            Assert.Equal(420_700L, Globals.TokenIconFormatHeight);
+            Assert.Equal(420_700L, Globals.CanonicalReadsHeight);
+            Assert.Equal(420_700L, Globals.BridgeUnpayableBurnRefundHeight);
             Assert.Equal(long.MaxValue, Globals.BtcOwnNodeRequiredHeight);   // signer behaviour, not set on any network yet
             // Version 11 sets the V2 height on the live testnet: a version 10 peer is still a peer below it, so the testnet
             // upgrades one node at a time, and from it a peer must run 11.
             Assert.Equal(11, Globals.SlashableMessageV2MajorVer);
             Assert.Equal(10, Globals.MinimumPeerMajorVersion(378_499L));
-            Assert.Equal(11, Globals.MinimumPeerMajorVersion(378_500L));
+            Assert.Equal(11, Globals.MinimumPeerMajorVersion(420_700L));
         }
 
         public static IEnumerable<object[]> SeatGates() => new[]
@@ -593,7 +593,7 @@ namespace VerifiedXCore.Tests
 
             StartTestnetNode(new Config.Config { TestNet = true });
             Assert.False(Globals.IsCustomTestNet);
-            Assert.Equal(gate == nameof(Globals.CeremonyStartSignedHeight) ? long.MaxValue : burns.Contains(gate) ? 385_700L : 378_500L, Gate(gate));
+            Assert.Equal(gate == nameof(Globals.CeremonyStartSignedHeight) ? long.MaxValue : burns.Contains(gate) ? 427_900L : 420_700L, Gate(gate));
 
             StartTestnetNode(new Config.Config { TestNet = true, TestNetName = "marigold" });
             Assert.True(Globals.IsCustomTestNet);
@@ -635,7 +635,7 @@ namespace VerifiedXCore.Tests
             Globals.ApplyNetworkHeights();
             foreach (var gate in gates) Assert.Equal(long.MaxValue, Gate(gate));
             StartTestnetNode(new Config.Config { TestNet = true });
-            foreach (var gate in gates) Assert.Equal(378_500L, Gate(gate));
+            foreach (var gate in gates) Assert.Equal(420_700L, Gate(gate));
             StartTestnetNode(new Config.Config { TestNet = true, TestNetName = "marigold" });
             foreach (var gate in gates) Assert.Equal(Globals.CustomTestNetReportV2RulesHeight, Gate(gate));
             Assert.True(Globals.CustomTestNetReportV2RulesHeight > Globals.CustomTestNetTrustModelRepairHeight);
@@ -652,17 +652,18 @@ namespace VerifiedXCore.Tests
             Globals.ApplyNetworkHeights();
             foreach (var gate in gates) Assert.Equal(long.MaxValue, Gate(gate));
             StartTestnetNode(new Config.Config { TestNet = true });
-            foreach (var gate in gates) Assert.Equal(378_500L, Gate(gate));
+            foreach (var gate in gates) Assert.Equal(420_700L, Gate(gate));
             StartTestnetNode(new Config.Config { TestNet = true, TestNetName = "marigold" });
             foreach (var gate in gates) Assert.Equal(Globals.CustomTestNetSecondCheckRulesHeight, Gate(gate));
             Assert.True(Globals.CustomTestNetSecondCheckRulesHeight > Globals.CustomTestNetReportV2RulesHeight);
             Assert.True(Globals.StoredReadBudgetHeight > Globals.ContractReadLimitsHeight);
         }
 
-        /// <summary>The rules answering the outside review's third report: unset on mainnet and the live testnet until a release
-        /// sets them, and on Marigold from their one height, above the second check's rules.</summary>
+        /// <summary>The rules answering the outside review's third report: unset on mainnet, on the live testnet from the release
+        /// set for 22 Dec 2026 (420,700) but the Base burn floor, which stays unset there, and on Marigold from their one
+        /// height, above the second check's rules.</summary>
         [Fact]
-        public void ReportV3Rules_AreUnsetOnMainnetAndTestnet_AndStartTogetherOnMarigold()
+        public void ReportV3Rules_AreUnsetOnMainnet_SetOnTestnetButTheBaseBurnFloor_AndStartTogetherOnMarigold()
         {
             var gates = new[] { nameof(Globals.CsReportV3RulesHeight), nameof(Globals.BridgeLockIdClaimHeight), nameof(Globals.TransferInputsCapHeight), nameof(Globals.StalledReportEvidenceHeight), nameof(Globals.CommitmentFormatV3Height), nameof(Globals.BaseListReferenceRuleHeight), nameof(Globals.CeremonyLivenessHeight), nameof(Globals.ContractBlockReadBudgetHeight), nameof(Globals.VaultAccountingV3Height), nameof(Globals.BridgeBurnOutcomeHeight), nameof(Globals.BridgeGiveBackMinimumHeight), nameof(Globals.BaseBurnFloorHeight), nameof(Globals.ReportV3RemainderRulesHeight), nameof(Globals.BlockHashV2Height), nameof(Globals.ShieldContractsNamedHeight), nameof(Globals.PrivateTxEntryLimitsHeight), nameof(Globals.TransparentContractsNamedHeight) };
             Globals.IsTestNet = false;
@@ -670,7 +671,7 @@ namespace VerifiedXCore.Tests
             Globals.ApplyNetworkHeights();
             foreach (var gate in gates) Assert.Equal(long.MaxValue, Gate(gate));
             StartTestnetNode(new Config.Config { TestNet = true });
-            foreach (var gate in gates) Assert.Equal(long.MaxValue, Gate(gate));
+            foreach (var gate in gates) Assert.Equal(gate == nameof(Globals.BaseBurnFloorHeight) ? long.MaxValue : 420_700L, Gate(gate));
             StartTestnetNode(new Config.Config { TestNet = true, TestNetName = "marigold" });
             foreach (var gate in gates) Assert.Equal(Globals.CustomTestNetReportV3RulesHeight, Gate(gate));
             Assert.True(Globals.CustomTestNetReportV3RulesHeight > Globals.CustomTestNetSecondCheckRulesHeight);
@@ -686,7 +687,7 @@ namespace VerifiedXCore.Tests
             Globals.ApplyNetworkHeights();
             Assert.Equal(long.MaxValue, Globals.CommitmentDefaultFieldsHeight);
             StartTestnetNode(new Config.Config { TestNet = true });
-            Assert.Equal(378_500L, Globals.CommitmentDefaultFieldsHeight);
+            Assert.Equal(420_700L, Globals.CommitmentDefaultFieldsHeight);
             Assert.Equal(Globals.FinalityVoteHeight, Globals.CommitmentDefaultFieldsHeight);
             StartTestnetNode(new Config.Config { TestNet = true, TestNetName = "marigold" });
             Assert.Equal(Globals.CustomTestNetSecondCheckRulesHeight, Globals.CommitmentDefaultFieldsHeight);
@@ -705,7 +706,7 @@ namespace VerifiedXCore.Tests
             Assert.Equal(long.MaxValue, Globals.ContractReadLimitsHeight);
 
             StartTestnetNode(new Config.Config { TestNet = true });
-            Assert.Equal(378_500L, Globals.ContractReadLimitsHeight);
+            Assert.Equal(420_700L, Globals.ContractReadLimitsHeight);
 
             StartTestnetNode(new Config.Config { TestNet = true, TestNetName = "marigold" });
             Assert.Equal(Globals.CustomTestNetContractReadLimitsHeight, Globals.ContractReadLimitsHeight);
