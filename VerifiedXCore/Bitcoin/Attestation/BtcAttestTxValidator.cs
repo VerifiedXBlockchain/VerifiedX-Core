@@ -162,19 +162,23 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 case TransactionType.VBTC_V2_BURN_ATTESTATION:
                 {
                     var attested = VerifiedXCore.Bitcoin.Services.BurnAttestations.Parse(tx.Data, height);
+                    // A copy of a held attestation is refused before its signatures are checked, as a report's is: anyone
+                    // can wrap one waiting to be mined anew, and each copy carried a signature check per seat.
+                    if (admission && attested != null && BurnAttestationInMempool(attested.Claim.BurnHash, attested.Claim.BurnType, tx.Hash))
+                        return (false, "An attestation of this burn is already in the mempool.");
                     if (VerifiedXCore.Bitcoin.Services.BurnAttestations.Refusal(attested, height) is { } refusal)
                         return (false, $"Burn attestation refused: {refusal}");
-                    if (admission && BurnAttestationInMempool(attested!.Claim.BurnHash, attested.Claim.BurnType, tx.Hash))
-                        return (false, "An attestation of this burn is already in the mempool.");
                     return (true, "Transaction has been verified.");
                 }
                 case TransactionType.FINALITY_VOTES:
                 {
                     var votes = VerifiedXCore.Services.Finality.Parse(tx.Data, height);
+                    // A vote already held is refused before any vote is checked, as a report's copy is: a held
+                    // transaction's votes wrapped anew, or some of them, carried a signature check each.
+                    if (admission && votes != null && FinalityVotesInMempool(votes, tx.Hash))
+                        return (false, "A vote this transaction carries is already in the mempool.");
                     if (VerifiedXCore.Services.Finality.Refusal(votes, height) is { } refusal)
                         return (false, $"Finality votes refused: {refusal}");
-                    if (admission && FinalityVotesInMempool(votes!, tx.Hash))
-                        return (false, "A vote this transaction carries is already in the mempool.");
                     return (true, "Transaction has been verified.");
                 }
                 default:

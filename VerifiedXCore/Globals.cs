@@ -1726,6 +1726,14 @@ namespace VerifiedXCore
         public static long BaseListReferenceRuleHeight = long.MaxValue;
         public const long BaseListReferenceRuleTestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this height public key ceremonies keep going when a minority stays out: a web wallet's delegated coordinator
+        /// times each attempt itself (the owner's time carried beside it); a suspended seat's exit clock is not restarted by a
+        /// heartbeat; a re-key's 80% step needs only a strictly better key; and an S3C key's exited holder counts while its
+        /// bond holds. Unset (long.MaxValue) on mainnet and testnet. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long CeremonyLivenessHeight = long.MaxValue;
+        public const long CeremonyLivenessTestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this height a bridge lock on a watched vault is not reopened below the vault's smallest position
         /// (BtcVaultLedger.MinPositionBtc) when an exit gives back what it drew (VBTCBridgeLockState.RestoreUnlock): what
         /// would leave it with at least a satoshi and less than that is given back to another open lock of the vault that

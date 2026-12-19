@@ -1,6 +1,3 @@
-using System.Runtime.InteropServices;
-using System.Security.Cryptography;
-using System.Security.Cryptography.X509Certificates;
 using VerifiedXCore.Bitcoin.FROST.Models;
 
 namespace VerifiedXCore.Bitcoin.FROST
@@ -57,8 +54,8 @@ namespace VerifiedXCore.Bitcoin.FROST
         }
 
         /// <summary>
-        /// The server's listeners and limits: plain HTTP on <paramref name="port"/>, HTTPS on the port after it, and on
-        /// both a connection is admitted by <paramref name="connectionLimits"/> before anything is read from it.
+        /// The server's listener and limits: plain HTTP on <paramref name="port"/>, where a connection is admitted by
+        /// <paramref name="connectionLimits"/> before anything is read from it.
         /// </summary>
         internal static void ConfigureKestrel(Microsoft.AspNetCore.Server.Kestrel.Core.KestrelServerOptions options, int port, FrostConnectionLimits connectionLimits)
         {
@@ -73,18 +70,12 @@ namespace VerifiedXCore.Bitcoin.FROST
             // validators send it in seconds.
             options.Limits.MinRequestBodyDataRate = new Microsoft.AspNetCore.Server.Kestrel.Core.MinDataRate(
                 bytesPerSecond: FrostConnectionLimits.MinRequestBodyBytesPerSecond, gracePeriod: TimeSpan.FromSeconds(FrostConnectionLimits.IdleSecondsBeforeMakingRoom));
-            // Who may hold how many connections is FrostConnectionLimits' decision, over both listeners together.
+            // Who may hold how many connections is FrostConnectionLimits' decision.
             // Kestrel's own ceiling is set above those limits, so it never decides before them.
             options.Limits.MaxConcurrentConnections = FrostConnectionLimits.ServerTotal;
-            // HTTP/1.1 only, on both listeners: a connection then carries one request at a time, so the limits on
-            // connections are also limits on requests and on the bodies being read. Validators reach each other
-            // over HTTP/1.1.
-            options.ListenAnyIP(port + 1, listenOption =>
-            {
-                listenOption.Protocols = Microsoft.AspNetCore.Server.Kestrel.Core.HttpProtocols.Http1;
-                listenOption.Use(connectionLimits.Guard);
-                listenOption.UseHttps(GetSelfSignedCertificate());
-            });
+            // HTTP/1.1 only: a connection then carries one request at a time, so the limits on connections are also
+            // limits on requests and on the bodies being read. Validators reach each other over HTTP/1.1, on this port
+            // only: no node or tool asks the FROST server over TLS, so it opens no TLS listener.
             options.ListenAnyIP(port, listenOption =>
             {
                 listenOption.Protocols = Microsoft.AspNetCore.Server.Kestrel.Core.HttpProtocols.Http1;
@@ -217,35 +208,5 @@ namespace VerifiedXCore.Bitcoin.FROST
                 }
             }
         }
-
-        #region Self Signed Cert (Optional - for HTTPS)
-        private static X509Certificate2 GetSelfSignedCertificate()
-        {
-            var password = Guid.NewGuid().ToString();
-            var commonName = "FROSTValidatorCert";
-            var rsaKeySize = 2048;
-            var years = 100;
-            var hashAlgorithm = HashAlgorithmName.SHA256;
-
-            using (var rsa = RSA.Create(rsaKeySize))
-            {
-                var request = new CertificateRequest($"cn={commonName}", rsa, hashAlgorithm, RSASignaturePadding.Pkcs1);
-
-                request.CertificateExtensions.Add(
-                  new X509KeyUsageExtension(X509KeyUsageFlags.DataEncipherment | X509KeyUsageFlags.KeyEncipherment | X509KeyUsageFlags.DigitalSignature, false)
-                );
-                request.CertificateExtensions.Add(
-                  new X509EnhancedKeyUsageExtension(
-                    new OidCollection { new Oid("1.3.6.1.5.5.7.3.1") }, false)
-                );
-
-                var certificate = request.CreateSelfSigned(DateTimeOffset.Now.AddDays(-1), DateTimeOffset.Now.AddYears(years));
-                if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
-                    certificate.FriendlyName = commonName;
-
-                return new X509Certificate2(certificate.Export(X509ContentType.Pfx, password), password, X509KeyStorageFlags.MachineKeySet);
-            }
-        }
-        #endregion
     }
 }

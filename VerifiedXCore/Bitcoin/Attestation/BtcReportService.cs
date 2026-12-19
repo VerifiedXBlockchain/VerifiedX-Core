@@ -284,14 +284,73 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static bool TryTake(string source) => TryTake(source, ChecksPerSourceAMinute);
 
         /// <summary>
-        /// The same budget for the signatures on a key holder's word of where it is (FrostHolderEndpoints), in a table
-        /// of its own: sources filling one route's table never refuse a new source on the other.
+        /// The budgets of a route other than the report route, in tables of its own: sources filling one route's table never
+        /// refuse a new source on another. As on the report route, a signer posting from the address it is known at is
+        /// counted against itself alone, and every other caller against its source and the budget all of them share.
         /// </summary>
-        private static readonly Dictionary<string, (long WindowStartMs, int Used)> UsedForHolderAddresses = new(StringComparer.Ordinal);
+        private sealed class RouteBudgets
+        {
+            internal readonly Dictionary<string, (long WindowStartMs, int Used)> Signers = new(StringComparer.Ordinal);
+            internal readonly Dictionary<string, (long WindowStartMs, int Used)> Sources = new(StringComparer.Ordinal);
+        }
 
-        /// <summary>Takes one check of a holder's signature posted by <paramref name="caller"/>, from its source's budget.</summary>
-        public static bool TryTakeForHolderAddress(System.Net.IPAddress? caller) =>
-            TryTake(UsedForHolderAddresses, "source:" + (VerifiedXCore.Utilities.RemoteIp.Group(caller, v4Bits: 32) ?? "unknown"), ChecksPerSourceAMinute, MaxSources);
+        /// <summary>A key holder's word of where it is (FrostHolderEndpoints): known at the address of the word held for it.</summary>
+        private static readonly RouteBudgets ForHolderAddresses = new();
+        /// <summary>A seat's or caster's request for a seat's burn attestation (BurnAttestations.SignAskedAsync): known at its registered address.</summary>
+        private static readonly RouteBudgets ForBurnAsks = new();
+        /// <summary>A caster's proposal or confirmation of a burn exit (BurnExitConsensusService), sent from anywhere but a caster's address.</summary>
+        private static readonly RouteBudgets ForBurnExits = new();
+
+        private static bool TryTakeOn(RouteBudgets route, string? signer, bool atSignersAddress, System.Net.IPAddress? caller)
+        {
+            // A key here is only a signer the route already found to be one (a recorded holder, a seat or a caster) at its
+            // own address, so the table is bounded by those; finished minutes are dropped once it holds MemberEntriesBeforePruning.
+            if (atSignersAddress && !string.IsNullOrEmpty(signer)) return TryTake(route.Signers, signer, ChecksPerSourceAMinute, capacity: null);
+            var source = "source:" + (VerifiedXCore.Utilities.RemoteIp.Group(caller, v4Bits: 32) ?? "unknown");
+            // The shared budget is taken last, so a source past its own never uses it up for the rest.
+            return TryTake(route.Sources, source, ChecksPerSourceAMinute, MaxSources) && TryTake(route.Sources, OthersKey, ChecksAMinuteFromOthers, MaxSources);
+        }
+
+        private static bool SameAddress(string? known, System.Net.IPAddress? caller) =>
+            caller != null && System.Net.IPAddress.TryParse(known?.Trim().Replace("::ffff:", ""), out var at)
+            && string.Equals(VerifiedXCore.Utilities.RemoteIp.Text(at), VerifiedXCore.Utilities.RemoteIp.Text(caller), StringComparison.Ordinal);
+
+        /// <summary>
+        /// Takes one check of <paramref name="holder"/>'s signature posted by <paramref name="caller"/>: from the holder's own
+        /// budget when it posts from <paramref name="heldAt"/> (the address of the word held for it), otherwise from the
+        /// caller's source's budget and the budget all such callers share. A holder that moved is checked within the
+        /// shared budget until its new word is held.
+        /// </summary>
+        public static bool TryTakeForHolderAddress(System.Net.IPAddress? caller, string? holder = null, string? heldAt = null) =>
+            TryTakeOn(ForHolderAddresses, holder, SameAddress(heldAt, caller), caller);
+
+        /// <summary>
+        /// Takes one check of <paramref name="asker"/>'s signature on a request for a burn attestation, posted by
+        /// <paramref name="caller"/>: from the asker's own budget when it posts from its registered address or a caster's,
+        /// otherwise from the caller's source's budget and the budget all such callers share.
+        /// </summary>
+        public static bool TryTakeForBurnAsk(string asker, System.Net.IPAddress? caller, long tip)
+        {
+            string? registered;
+            try { registered = RegisteredIp(asker, tip); }
+            catch { registered = null; } // unreadable registry: the caller is budgeted as anyone else
+            var callerText = VerifiedXCore.Utilities.RemoteIp.Text(caller);
+            var atOwn = SameAddress(registered, caller) || (callerText != null && VerifiedXCore.Services.BanService.IsCasterIP(callerText));
+            return TryTakeOn(ForBurnAsks, asker, atOwn, caller);
+        }
+
+        /// <summary>
+        /// Takes one check of a burn exit proposal or confirmation posted by <paramref name="caller"/>. The casters send and
+        /// pass on each other's, so a caster's address is not budgeted; every other caller is, by its source and with the
+        /// budget all such callers share. Taken before anything of the message is read, so it bounds every check after it.
+        /// </summary>
+        public static bool TryTakeForBurnExit(System.Net.IPAddress? caller)
+        {
+            // Kestrel names every caller's address; a call made in this process (no request behind it) is not budgeted.
+            var callerText = VerifiedXCore.Utilities.RemoteIp.Text(caller);
+            if (callerText == null || VerifiedXCore.Services.BanService.IsCasterIP(callerText)) return true;
+            return TryTakeOn(ForBurnExits, null, false, caller);
+        }
 
         private static bool TryTake(string source, int perMinute) => TryTake(Used, source, perMinute, MaxSources);
 
@@ -323,7 +382,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         public static void Clear()
         {
-            lock (Used) { Used.Clear(); UsedByMembers.Clear(); UsedForHolderAddresses.Clear(); }
+            lock (Used)
+            {
+                Used.Clear(); UsedByMembers.Clear();
+                foreach (var route in new[] { ForHolderAddresses, ForBurnAsks, ForBurnExits }) { route.Signers.Clear(); route.Sources.Clear(); }
+            }
             _registeredIps = null;
         }
     }

@@ -1123,6 +1123,14 @@ namespace VerifiedXCore.Data
                                 catch { }
                             }
 
+                            // A bridge transaction whose own Allocations array the block's guard refuses can never be in a
+                            // block: deleted here, before its full check (a refund's reads Base), not skipped for each block.
+                            if (!reject && VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.UnreadableAllocationsRefusal(tx) is { } unreadableAllocations)
+                            {
+                                reject = true;
+                                LogUtility.Log($"[ProcessTxPool] Evicting {tx.Hash}: {unreadableAllocations}", "TransactionData.ProcessTxPool()");
+                            }
+
                             // ===== EXIT_TO_BTC STALE/DUPLICATE EVICTION =====
                             // For EXIT_TO_BTC transactions, check if:
                             // (a) BaseBurnTxHash already exists on-chain → stale, evict
@@ -1135,9 +1143,10 @@ namespace VerifiedXCore.Data
                                     var burnHash = ExtractBaseBurnTxHashFromExitTx(tx);
                                     if (!string.IsNullOrEmpty(burnHash))
                                     {
-                                        // (a) Already on-chain?
+                                        // (a) Already on-chain? A failed exit's record does not count: the chain lets its burn be
+                                        // exited again (VBTCBridgeConsumedBurn.IsBurnUsedAnywhere), and the casters make that exit.
                                         var onChainExit = VBTCBridgeBtcExitState.GetByBurnHash(burnHash);
-                                        if (onChainExit != null)
+                                        if (onChainExit != null && !onChainExit.IsFailedRecord)
                                         {
                                             reject = true;
                                             LogUtility.Log($"[ProcessTxPool] Evicting stale EXIT_TO_BTC {tx.Hash}: BaseBurnTxHash {burnHash} already on-chain.",
@@ -1257,8 +1266,12 @@ namespace VerifiedXCore.Data
                                         // Bitcoin attestation's transactions: they have no sender and no nonce, and the
                                         // shared sender name's "next nonce" counts the mempool's own copy (1 against their 0),
                                         // so no report, rewind or re-key would ever be proposed (fourth review, round 2).
+                                        // Nor for ZK-authorized private transactions: all of them are sent by Shielded_Pool at
+                                        // nonce 0 and fee 0, and no nonce rule applies to them in a block, so they are not copies
+                                        // of one another; each is taken as when nonces are not enforced.
                                         if (Globals.LastBlock.Height > Globals.TXHeightRule4
-                                            && !VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType))
+                                            && !VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType)
+                                            && !PrivateTransactionTypes.IsZkAuthorizedPrivate(tx.TransactionType))
                                         {
                                             // The nonce the account's state expects (block validation's). GetNextNonce counts the
                                             // mempool, this transaction included, so a sender's only pending transaction was always
@@ -1695,10 +1708,8 @@ namespace VerifiedXCore.Data
                     var txOutflows = Bitcoin.Services.VBTCService.GetVbtcV2TransferOutflows(tx);
                     if (txOutflows.Any())
                     {
-                        var otherVbtcTxs = mempool.Find(x =>
-                            x.TransactionType == TransactionType.VBTC_V2_TRANSFER
-                            && x.FromAddress == tx.FromAddress
-                            && x.Hash != tx.Hash).ToList();
+                        // From the sender's rows already read above, not a second read of the pool.
+                        var otherVbtcTxs = txs.Where(x => x.TransactionType == TransactionType.VBTC_V2_TRANSFER).ToList();
 
                         // Each waiting transfer read once, not once per vault this one draws on.
                         var waitingOutflows = Bitcoin.Services.VBTCService.TransferOutflowsByVault(otherVbtcTxs);
