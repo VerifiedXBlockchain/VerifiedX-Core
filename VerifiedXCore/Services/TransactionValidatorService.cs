@@ -5489,7 +5489,10 @@ namespace VerifiedXCore.Services
             var colon = id.IndexOf(':');
             if (colon < 0 || !IsValidEvmTxHash32(id[..colon])) return false;
             var position = id[(colon + 1)..];
-            return position.Length is > 0 and <= 3 && position.All(c => c >= '0' && c <= '9') && (position == "0" || position[0] != '0');
+            // From BridgeBurnOutcomeHeight up to 9 digits, as BaseBridgeService.CanonicalBurnId writes a burn's position: at 3
+            // a burn at position 1000 or later in one Base transaction could be neither exited nor refunded.
+            var mostDigits = height >= Globals.BridgeBurnOutcomeHeight ? 9 : 3;
+            return position.Length > 0 && position.Length <= mostDigits && position.All(c => c >= '0' && c <= '9') && (position == "0" || position[0] != '0');
         }
 
         private static bool IsValidEvmTxHash32(string? h)
