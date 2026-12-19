@@ -14,9 +14,10 @@ namespace VerifiedXCore.Tests
 {
     /// <summary>
     /// The watcher's bounded stores and its send slot are not held by evidence the check refuses: pairs of a signer slashed
-    /// (or, for an attestation, exited before it signed) are neither kept nor sent, and dropped once the slash is deeper than
-    /// a reorg reaches; a tick tries further due pairs when the check refuses one for now, pairs never refused first; a full
-    /// election store keeps the lowest rungs; a block's attestors' certificate entries are read before anyone else's.
+    /// (or, for an attestation, exited before it signed) are neither kept nor sent, and are kept until their window passes,
+    /// taking no room: a new pair in a full store takes the place of one; a tick tries further due pairs when the check
+    /// refuses one for now, pairs never refused first; a full election store keeps the lowest rungs; a block's attestors'
+    /// certificate entries are read before anyone else's, each caster's first that verifies.
     /// </summary>
     public partial class SlashingEvidenceTests
     {
@@ -31,11 +32,11 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A signer's pairs kept before it is slashed: the next tick sends another signer's newer pair and spends no try on
-        /// them; a new conflict of the slashed signer is not kept; once the slash is deeper than a reorg reaches its pairs are
-        /// dropped, the other signer's kept.
+        /// them; a new conflict of the slashed signer is not kept. Its pairs stay, past any reorg depth (a deeper recovery may
+        /// undo the slash), but take no room: in a full store a new pair takes the place of the oldest of them.
         /// </summary>
         [Fact]
-        public async Task PairsOfASlashedSigner_NeitherHoldTheSendSlot_NorAreKept_AndGoOnceTheSlashIsSettled()
+        public async Task PairsOfASlashedSigner_NeitherHoldTheSendSlot_NorAreKept_AndGiveWayOnlyInAFullStore()
         {
             await StartTheChain(5);
             await Advance(8);
@@ -63,15 +64,22 @@ namespace VerifiedXCore.Tests
             Assert.Equal(sent, Assert.Single(PairsOf(honest)).LastTransactionHash);
             Assert.All(PairsOf(slashed), p => Assert.True(p.Submissions == 0 && string.IsNullOrEmpty(p.LastRefusal)));
 
-            // Kept while a reorg could still undo the slash; dropped once it is deeper.
-            var slashedAt = ValidatorBond.Row(slashed.Address)!.SlashedAtHeight!.Value;
-            await Advance((int)(slashedAt + ForkChoiceUtility.MAX_REORG_DEPTH - 1 - Tip));
+            // Kept past any reorg depth, until their window passes.
+            await Advance(ForkChoiceUtility.MAX_REORG_DEPTH + 2);
             await EvidenceWatcher.TickAsync(DateTime.UtcNow.AddMinutes(1));
             Assert.Equal(3, PairsOf(slashed).Count);
-            await Advance(1);
-            await EvidenceWatcher.TickAsync(DateTime.UtcNow.AddMinutes(2));
-            Assert.Empty(PairsOf(slashed));
-            Assert.Single(PairsOf(honest));
+
+            // A full store: a new pair takes the place of the slashed signer's oldest.
+            var oldest = PairsOf(slashed).OrderBy(p => p.MessageHeight).First().Key;
+            EvidenceWatcher.MaxPairsForTests = EvidenceWatcher.HeldPairs().Count;
+            try
+            {
+                Conflict(honest, Tip - 1, 90);
+                Assert.Equal(2, PairsOf(honest).Count);
+                Assert.Equal(2, PairsOf(slashed).Count);
+                Assert.DoesNotContain(PairsOf(slashed), p => p.Key == oldest);
+            }
+            finally { EvidenceWatcher.MaxPairsForTests = null; }
         }
 
         /// <summary>
@@ -177,8 +185,9 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// A block whose certificate carries entries of other addresses, and an unsigned one under a member's address, ahead of
-        /// its members' entries: a member's text that conflicts with the one the store holds still makes the pair.
+        /// A block whose certificate carries entries of other addresses, and an unsigned and a forged one under a member's
+        /// address, ahead of its members' entries: a member's text that conflicts with the one the store holds still makes the
+        /// pair, and the forged text is not kept.
         /// </summary>
         [Fact]
         public async Task EntriesOfOthersAheadOfTheMembers_DoNotHideAMembersConflictingText()
@@ -194,11 +203,17 @@ namespace VerifiedXCore.Tests
             var junk = Enumerable.Range(0, ConsensusAttestationStore.MaxPerHeight)
                 .Select(i => Signers[i % Signers.Count])
                 .Select((v, i) => new CasterAttestation { CasterAddress = i < Signers.Count ? v.Address : $"xNotAMember{i}", Text = Text(h, 300 + i, 1_000), Signature = "junk", Timestamp = TimeUtil.GetTime() });
-            // And an unsigned entry under the member's own address, which the count passes over, ahead of its real one.
+            // And an unsigned and a forged entry under the member's own address ahead of its real one.
             var unsigned = new CasterAttestation { CasterAddress = j.Address, Text = Text(h, 400, 1_000), Signature = "", Timestamp = TimeUtil.GetTime() };
-            block.ConsensusCertificate!.Attestations = junk.Append(unsigned).Concat(block.ConsensusCertificate.Attestations).ToList();
+            var forged = new CasterAttestation
+            {
+                CasterAddress = j.Address, Text = Text(h, 401, 1_000), Timestamp = TimeUtil.GetTime(),
+                Signature = SignatureService.CreateSignature(Text(h, 402, 1_000), j.Key, j.Pub),   // j's signature over another text
+            };
+            block.ConsensusCertificate!.Attestations = junk.Append(unsigned).Append(forged).Concat(block.ConsensusCertificate.Attestations).ToList();
             Assert.True(await Take(block));
             Assert.Equal(Key(j, h), Assert.Single(PairsOf(j)).Key);
+            Assert.Equal(2, KeptTexts(h, j.Address));   // the store's text and the certificate's real one
         }
     }
 }

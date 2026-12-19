@@ -123,6 +123,10 @@ namespace VerifiedXCore.Services
         /// bounds the disk if many signers offend at once.
         /// </summary>
         public const int MaxPairs = 1_024;
+
+        /// <summary>Test seam: a smaller <see cref="MaxPairs"/>.</summary>
+        internal static int? MaxPairsForTests;
+        private static int PairsCap => MaxPairsForTests ?? MaxPairs;
         /// <summary>
         /// Distinct texts kept per signer per height: <see cref="AttestationV2.MaxGaveUp"/> + 2. A given-up block's time is
         /// below the text naming it, so of two exempt texts only the later names the other, and in a set of pairwise exempt
@@ -179,6 +183,11 @@ namespace VerifiedXCore.Services
         /// again, and the tick tries the next, until one is sent or the mempool refuses one.
         /// </summary>
         public const int MaxTriedPerTick = 8;
+        /// <summary>
+        /// Certificate entries verified for one block (<see cref="SawBlock"/>): the entries a staged certificate keeps
+        /// (BlockStaging.MaxCertificateEntries).
+        /// </summary>
+        public const int MaxCertificateVerifies = BlockStaging.MaxCertificateEntries;
 
         private static readonly object PairLock = new();
         private static readonly object TextLock = new();
@@ -188,6 +197,8 @@ namespace VerifiedXCore.Services
         /// <summary>The rows of the finality store, counted once when it is opened and kept with every insert and delete.</summary>
         private static long _finalityVotesHeld;
         private static long _sameHashAlarms, _pairsFound, _submissions;
+        /// <summary>The pairs held of signers slashed as of the next block, as the last prune counted them.</summary>
+        private static long _pairsOfSlashed;
         private static readonly HashSet<string> AlarmsRaised = new(StringComparer.Ordinal);
 
         private static ILiteCollection<WatchedPair>? Pairs() => DbContext.DB_Config?.GetCollection<WatchedPair>(Collection);
@@ -313,18 +324,20 @@ namespace VerifiedXCore.Services
                 OwnKeyAlarm.SawAttestation(block.Height, own.CasterAddress, own, verified: false);
             if (!Watching) return;
             // A certificate's entries are outside the block's hash: anyone who passes the block on can add some, so each is
-            // verified before it is kept (at most the store's count per height). The block's attestors are read first, then
-            // the rest, each caster's first signed entry only (as the count and the trim read it): entries of other
-            // addresses placed ahead of a member's cannot take its place.
+            // verified before it is read (CertificateEntriesToRead): the block's attestors first, then the rest, each caster's
+            // first entry that verifies. Entries of other addresses, or forged ones under a member's, placed ahead of a
+            // member's own cannot take its place.
             foreach (var entry in CertificateEntriesToRead(block, entries))
-                SawText(block.Height, entry.CasterAddress, entry, ConsensusAttestationStore.GetForCaster(block.Height, entry.CasterAddress), verified: false, "EvidenceWatcher.SawBlock()");
+                SawText(block.Height, entry.CasterAddress, entry, ConsensusAttestationStore.GetForCaster(block.Height, entry.CasterAddress), verified: true, "EvidenceWatcher.SawBlock()");
         }
 
         /// <summary>
-        /// The certificate entries <see cref="SawBlock"/> reads: those of the block's attestors
-        /// (ConsensusCertificateVerifier.AttestorSetFor), then those of anyone else, one per caster (its first with a text and
-        /// a signature), at most
-        /// <see cref="ConsensusAttestationStore.MaxPerHeight"/>.
+        /// The certificate entries <see cref="SawBlock"/> reads, each one whose signature verified: of the block's attestors
+        /// (ConsensusCertificateVerifier.AttestorSetFor) first, then of anyone else, one per caster (its first that verifies),
+        /// at most <see cref="ConsensusAttestationStore.MaxPerHeight"/>. The verifications are bounded, not the slots: at most
+        /// <see cref="ConsensusAttestationStore.MaxPerHeight"/> entries are verified for any one caster, and at most
+        /// <see cref="MaxCertificateVerifies"/> for a certificate, so forged entries under one member's address cost as many
+        /// as hid it before, and entries of others hide none.
         /// </summary>
         private static List<CasterAttestation> CertificateEntriesToRead(Block block, List<CasterAttestation> entries)
         {
@@ -337,14 +350,22 @@ namespace VerifiedXCore.Services
             }
             var read = new List<CasterAttestation>();
             var casters = new HashSet<string>(StringComparer.Ordinal);
+            var tried = new Dictionary<string, int>(StringComparer.Ordinal);
+            var verifies = 0;
             foreach (var attestorsPass in new[] { true, false })
                 foreach (var entry in entries)
                 {
-                    if (read.Count >= ConsensusAttestationStore.MaxPerHeight) return read;
-                    if (entry?.Text == null || string.IsNullOrEmpty(entry.CasterAddress) || string.IsNullOrEmpty(entry.Signature)
-                        || attestors.Contains(entry.CasterAddress) != attestorsPass
-                        || !casters.Add(entry.CasterAddress))
+                    if (read.Count >= ConsensusAttestationStore.MaxPerHeight || verifies >= MaxCertificateVerifies) return read;
+                    if (entry?.Text == null || entry.Text.Length > AttestationV2.MaxTextBytes || string.IsNullOrEmpty(entry.CasterAddress)
+                        || string.IsNullOrEmpty(entry.Signature) || attestors.Contains(entry.CasterAddress) != attestorsPass
+                        || casters.Contains(entry.CasterAddress))
                         continue;
+                    var triedHere = tried.GetValueOrDefault(entry.CasterAddress);
+                    if (triedHere >= ConsensusAttestationStore.MaxPerHeight) continue;
+                    tried[entry.CasterAddress] = triedHere + 1;
+                    verifies++;
+                    if (!Signed(entry.CasterAddress, entry)) continue;
+                    casters.Add(entry.CasterAddress);
                     read.Add(entry);
                 }
             return read;
@@ -683,14 +704,15 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// Whether a pair against <paramref name="signer"/> could be kept: checked before any signature is. Never against a
-        /// signer slashed as of the next block, whose evidence the check refuses.
+        /// signer slashed as of the next block, whose evidence the check refuses. Pairs held of slashed signers take no room:
+        /// a new pair takes the place of one (<see cref="Keep"/>).
         /// </summary>
         private static bool Room(string signer)
         {
             var pairs = Pairs();
             if (pairs == null || ValidatorBond.SlashedBefore(signer, Tip + 1)) return false;
             lock (PairLock)
-                return pairs.Count() < MaxPairs && pairs.Count(p => p.Signer == signer) < SlashingEvidence.MaxRowsPerSigner;
+                return pairs.Count() - Interlocked.Read(ref _pairsOfSlashed) < PairsCap && pairs.Count(p => p.Signer == signer) < SlashingEvidence.MaxRowsPerSigner;
         }
 
         /// <summary>
@@ -708,8 +730,10 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// Keeps a pair: one per offence (the first found; later texts for it are ignored), at most
-        /// <see cref="SlashingEvidence.MaxRowsPerSigner"/> per signer and <see cref="MaxPairs"/> in all. <paramref name="refusedFor"/>:
-        /// the check refused it for now, not for good (the sends judge it again).
+        /// <see cref="SlashingEvidence.MaxRowsPerSigner"/> per signer and <see cref="MaxPairs"/> in all. In a full store it takes
+        /// the place of a pair of a signer slashed as of the next block (oldest message first); those are otherwise kept until
+        /// their window passes, so a recovery that undoes the slash still finds them. <paramref name="refusedFor"/>: the check
+        /// refused it for now, not for good (the sends judge it again).
         /// </summary>
         private static bool Keep(string key, string signer, string kind, long messageHeight, long dueFromHeight, JObject evidence, string? refusedFor = null)
         {
@@ -718,12 +742,20 @@ namespace VerifiedXCore.Services
             lock (PairLock)
             {
                 if (pairs.FindById(key) != null) return true;
-                if (pairs.Count() >= MaxPairs)
-                {
-                    ErrorLogUtility.LogError($"The watcher holds {MaxPairs} pairs: {key} is not kept.", "EvidenceWatcher.Keep()");
-                    return false;
-                }
                 if (pairs.Count(p => p.Signer == signer) >= SlashingEvidence.MaxRowsPerSigner) return false;
+                if (pairs.Count() >= PairsCap)
+                {
+                    var spent = pairs.FindAll().OrderBy(p => p.MessageHeight).ThenBy(p => p.Key, StringComparer.Ordinal)
+                        .FirstOrDefault(p => ValidatorBond.SlashedBefore(p.Signer, Tip + 1));
+                    if (spent == null)
+                    {
+                        ErrorLogUtility.LogError($"The watcher holds {PairsCap} pairs: {key} is not kept.", "EvidenceWatcher.Keep()");
+                        return false;
+                    }
+                    pairs.Delete(spent.Key);
+                    if (Interlocked.Read(ref _pairsOfSlashed) > 0) Interlocked.Decrement(ref _pairsOfSlashed);
+                    LogUtility.Log($"Evidence {spent.Key} gives way to {key}: {spent.Signer} is slashed.", "EvidenceWatcher.Keep()");
+                }
                 pairs.Insert(new WatchedPair
                 {
                     Key = key, Signer = signer, Kind = kind, MessageHeight = messageHeight, DueFromHeight = dueFromHeight,
@@ -774,16 +806,16 @@ namespace VerifiedXCore.Services
             Pairs()?.FindAll().OrderBy(p => p.MessageHeight).ThenBy(p => p.Key, StringComparer.Ordinal).ToList() ?? new List<WatchedPair>();
 
         /// <summary>
-        /// Drops what the window has passed, and the unrecorded pairs of a signer slashed by a block deeper than
-        /// ForkChoiceUtility.MAX_REORG_DEPTH (the check refuses them, and no reorg undoes that slash); marks what the chain has recorded (and takes this node's own evidence of it out
+        /// Drops what the window has passed; counts the pairs of signers slashed as of the next block (<see cref="Room"/> does
+        /// not count them as taking room); marks what the chain has recorded (and takes this node's own evidence of it out
         /// of the pool: it is not mined now), and makes due again at once what it no longer records (a rollback undid it);
         /// forgets texts, election texts and alarms outside the window.
         /// </summary>
         private static void Prune()
         {
             var floor = Tip + 1 - SlashingEvidence.WindowBlocks;
-            var settled = Tip + 1 - ForkChoiceUtility.MAX_REORG_DEPTH;
             var pairs = Pairs();
+            var ofSlashed = 0L;
             if (pairs != null)
                 lock (PairLock)
                     foreach (var pair in pairs.FindAll().ToList())
@@ -794,13 +826,8 @@ namespace VerifiedXCore.Services
                             LogUtility.Log($"Evidence {pair.Key} is outside the window: no longer sent.", "EvidenceWatcher.Prune()");
                             continue;
                         }
+                        if (ValidatorBond.SlashedBefore(pair.Signer, Tip + 1)) ofSlashed++;
                         var recorded = SlashingEvidence.RecordedUnderAnySpelling(pair.Key);
-                        if (!pair.Recorded && !recorded && ValidatorBond.SlashedBefore(pair.Signer, settled) && ValidatorBond.SlashedBefore(pair.Signer, Tip + 1))
-                        {
-                            pairs.Delete(pair.Key);
-                            LogUtility.Log($"Evidence {pair.Key} is dropped: {pair.Signer} is slashed.", "EvidenceWatcher.Prune()");
-                            continue;
-                        }
                         if (recorded == pair.Recorded) continue;
                         pair.Recorded = recorded;
                         if (recorded)
@@ -816,6 +843,7 @@ namespace VerifiedXCore.Services
                         }
                         pairs.Update(pair);
                     }
+            Interlocked.Exchange(ref _pairsOfSlashed, ofSlashed);
             var texts = Texts();
             if (texts != null)
                 lock (TextLock)
@@ -953,6 +981,7 @@ namespace VerifiedXCore.Services
             Interlocked.Exchange(ref _sameHashAlarms, 0);
             Interlocked.Exchange(ref _pairsFound, 0);
             Interlocked.Exchange(ref _submissions, 0);
+            Interlocked.Exchange(ref _pairsOfSlashed, 0);
             Interlocked.Exchange(ref _finalityVotesNotKept, 0);
             // As a restart: the finality store's row count is read from disk again when it is next opened.
             _finalityIndexedIn = null;
