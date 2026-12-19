@@ -44,6 +44,34 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A reserve's delayed vBTC send settles in the block it falls due at, and the sender's figure was judged at the block
+        /// after: in the block just below VaultAccountingV3Height the ceiling's fee was already kept back, and a send the old
+        /// rules covered was refused a block early. That block is judged at its own height now; from the height, at the ceiling.
+        /// </summary>
+        [Fact]
+        public async Task AReservesDelayedSend_InTheBlockBelowTheHeight_IsJudgedWithoutTheCeiling()
+        {
+            var prior = (Globals.VaultFeesBookedHeight, Globals.VaultAccountingV3Height);
+            Globals.VaultFeesBookedHeight = 1;
+            try
+            {
+                var (vault, _, _, _) = await DueWithCeremonies(1);
+                var floorKept = BtcCanonicalWithdrawal.VSize(1) * BtcWithdrawals.SweepFeeRate;
+                var send = 0.002M - floorKept / 100_000_000M;                                   // covered with the floor's fee kept back
+                var settling = Globals.LastBlock;
+
+                Globals.VaultAccountingV3Height = settling.Height + 1;                           // the settling block is just below the height
+                Assert.Equal(settling.Height, StateData.SettlementFeesHeight(settling));
+                Assert.True(StateData.DeferredVbtcTransferStillCovered(vault, Minter.Address, send, StateData.SettlementFeesHeight(settling)));
+
+                Globals.VaultAccountingV3Height = settling.Height;                               // the settling block is at the height
+                Assert.Equal(settling.Height + 1, StateData.SettlementFeesHeight(settling));
+                Assert.False(StateData.DeferredVbtcTransferStillCovered(vault, Minter.Address, send, StateData.SettlementFeesHeight(settling)));
+            }
+            finally { (Globals.VaultFeesBookedHeight, Globals.VaultAccountingV3Height) = prior; }
+        }
+
+        /// <summary>
         /// An exit part fixed on two coins of a key the vault then replaces: once it stalls, a sweep outbids it and takes both
         /// coins in its place. From VaultAccountingV3Height the fee kept back is that sweep's, at the rate a sweep outbids an
         /// exit part up to; booked by the part's change, one small coin, it kept back too little for it.
