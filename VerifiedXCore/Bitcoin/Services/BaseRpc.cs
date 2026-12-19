@@ -196,6 +196,28 @@ namespace VerifiedXCore.Bitcoin.Services
         /// </summary>
         internal static long MaxOneBlockAnswerBytes = 64L * 1024 * 1024;
 
+        /// <summary>
+        /// The longest one text (a name or a value) of an answer read as it arrives, in characters as sent. The longest
+        /// text Base can put in such an answer is a log's data, in hex. A log pays 8 gas a byte of its data and, for the
+        /// memory that data is built in, 3 gas a word and the square of the words over 512. A Base transaction is held to
+        /// 2^24 gas (EIP-7825, since the Azul upgrade): one log carries at most about 1.52 million bytes, 3.05 million
+        /// characters in hex. A deposit from Ethereum is not held to that cap but to the 20 million gas an Ethereum block
+        /// lets a deposit buy: at most about 1.75 million bytes, 3.50 million characters. Both leave out the calldata the
+        /// data must come from, so they are more than a log can carry. The other texts of a log, a receipt or a block are
+        /// hashes, numbers and a 256-byte bloom. A longer text fails the call before it is gathered whole: the JSON
+        /// reader held each text whole, at several times its length, and it is read no further. Should Base raise either
+        /// limit, this rises with it.
+        /// </summary>
+        internal static int MaxAnswerTextChars = 4 * 1024 * 1024;
+
+        /// <summary>
+        /// The longest number or other token outside quotes in an answer read as it arrives. Base's answers give their
+        /// numbers as hex texts; only the call's id and an error's code are sent bare. The JSON reader gathers such a
+        /// token whole too, and makes a number too long for 64 bits with a parse whose time grows with the square of its
+        /// length, so a longer one fails the call before it is gathered.
+        /// </summary>
+        internal const int MaxAnswerBareTokenChars = 256;
+
         /// <summary>The JSON-RPC client for one provider: its answers are buffered whole, up to <see cref="MaxAnswerBytes"/>.</summary>
         private static Nethereum.JsonRpc.Client.RpcClient Rpc(string url, long? maxAnswerBytes = null)
         {
@@ -298,7 +320,11 @@ namespace VerifiedXCore.Bitcoin.Services
         }
 
         /// <summary>Test seam: forget every provider's chain-id check.</summary>
-        internal static void ForgetChainChecksForTests() => ChainChecks.Clear();
+        internal static void ForgetChainChecksForTests()
+        {
+            ChainChecks.Clear();
+            BaseBridgeService.ForgetBurnReads(); // the providers stood in for have changed: nothing read from them is kept
+        }
 
         // ── Authorizing reads ────────────────────────────────────────────────────────────
 
@@ -520,8 +546,9 @@ namespace VerifiedXCore.Bitcoin.Services
             response.EnsureSuccessStatusCode();
             if (response.Content.Headers.ContentLength is { } announced && announced > maxAnswerBytes)
                 throw new HttpRequestException($"The provider's answer is {announced} bytes, more than the {maxAnswerBytes} read.");
-            using var stream = new HeldTo(await response.Content.ReadAsStreamAsync(cancel).ConfigureAwait(false), maxAnswerBytes);
-            using var text = new StreamReader(stream, System.Text.Encoding.UTF8);
+            // The JSON reader hands its own reads no token, so the stream ends each read at the deadline itself.
+            using var stream = new HeldTo(await response.Content.ReadAsStreamAsync(cancel).ConfigureAwait(false), maxAnswerBytes, cancel);
+            using var text = new ShortTexts(new StreamReader(stream, System.Text.Encoding.UTF8), MaxAnswerTextChars);
             using var reader = new Newtonsoft.Json.JsonTextReader(text)
             {
                 MaxDepth = 64, DateParseHandling = Newtonsoft.Json.DateParseHandling.None, FloatParseHandling = Newtonsoft.Json.FloatParseHandling.Decimal,
@@ -654,22 +681,34 @@ namespace VerifiedXCore.Bitcoin.Services
             return log;
         }
 
-        /// <summary>A stream read no further than a limit: a read past it fails, as an answer longer than a client takes does.</summary>
+        /// <summary>
+        /// A stream read no further than a limit (a read past it fails, as an answer longer than a client takes does) and
+        /// no later than a deadline: every read of the answer is given <c>deadline</c> whatever token it is asked with
+        /// (the readers above it pass none), so one waiting on a provider that has stopped sending ends when it passes and
+        /// the connection is closed.
+        /// </summary>
         private sealed class HeldTo : Stream
         {
             private readonly Stream _inner;
             private readonly long _limit;
+            private readonly CancellationToken _deadline;
             private long _read;
-            public HeldTo(Stream inner, long limit) { _inner = inner; _limit = limit; }
+            public HeldTo(Stream inner, long limit, CancellationToken deadline) { _inner = inner; _limit = limit; _deadline = deadline; }
             private int Count(int n)
             {
                 _read += n;
                 if (_read > _limit) throw new HttpRequestException($"The provider's answer is longer than the {_limit} bytes read.");
                 return n;
             }
-            public override int Read(byte[] buffer, int offset, int count) => Count(_inner.Read(buffer, offset, count));
-            public override async Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken token) => Count(await _inner.ReadAsync(buffer, offset, count, token).ConfigureAwait(false));
-            public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken token = default) => Count(await _inner.ReadAsync(buffer, token).ConfigureAwait(false));
+            private async ValueTask<int> ReadByAsync(Memory<byte> buffer, CancellationToken token)
+            {
+                if (!token.CanBeCanceled || token == _deadline) return Count(await _inner.ReadAsync(buffer, _deadline).ConfigureAwait(false));
+                using var both = CancellationTokenSource.CreateLinkedTokenSource(token, _deadline);
+                return Count(await _inner.ReadAsync(buffer, both.Token).ConfigureAwait(false));
+            }
+            public override int Read(byte[] buffer, int offset, int count) => ReadByAsync(buffer.AsMemory(offset, count), default).AsTask().GetAwaiter().GetResult();
+            public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken token) => ReadByAsync(buffer.AsMemory(offset, count), token).AsTask();
+            public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken token = default) => ReadByAsync(buffer, token);
             protected override void Dispose(bool disposing) { if (disposing) _inner.Dispose(); base.Dispose(disposing); }
             public override bool CanRead => true;
             public override bool CanSeek => false;
@@ -680,6 +719,70 @@ namespace VerifiedXCore.Bitcoin.Services
             public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
             public override void SetLength(long value) => throw new NotSupportedException();
             public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        }
+
+        /// <summary>
+        /// The JSON text of an answer, passed on as it is read, with every text in it (between double quotes, escapes
+        /// counted as sent) no longer than <c>limit</c> characters, every token outside them (a number, true, false, null)
+        /// no longer than <see cref="MaxAnswerBareTokenChars"/>, and nothing outside them that JSON does not allow there:
+        /// the JSON reader also takes texts in single quotes, comments and other tokens JSON does not have, and gathers
+        /// each whole. A read that would pass on more of one fails, so the JSON reader, which gathers a token whole before
+        /// handing it on, never holds more of it than that.
+        /// </summary>
+        private sealed class ShortTexts : TextReader
+        {
+            private readonly TextReader _inner;
+            private readonly int _limit;
+            private bool _inText;
+            private bool _escaped;
+            private int _length;
+            public ShortTexts(TextReader inner, int limit) { _inner = inner; _limit = limit; }
+
+            private int Check(ReadOnlySpan<char> read)
+            {
+                foreach (var c in read)
+                {
+                    if (!_inText)
+                    {
+                        if (c == '"') { _inText = true; _length = 0; }
+                        else if (c is '{' or '}' or '[' or ']' or ':' or ',' or ' ' or '\t' or '\n' or '\r') _length = 0;
+                        else if (!IsBare(c)) throw new FormatException("The provider's answer holds what JSON does not have outside a text.");
+                        else if (++_length > MaxAnswerBareTokenChars)
+                            throw new HttpRequestException($"The provider's answer holds a token longer than the {MaxAnswerBareTokenChars} characters read.");
+                        continue;
+                    }
+                    if (_escaped) _escaped = false;
+                    else if (c == '\\') _escaped = true;
+                    else if (c == '"') { _inText = false; _length = 0; continue; }
+                    if (++_length > _limit) throw new HttpRequestException($"The provider's answer holds a text longer than the {_limit} characters read.");
+                }
+                return read.Length;
+            }
+
+            /// <summary>Whether <paramref name="c"/> may be part of a JSON number, true, false or null.</summary>
+            private static bool IsBare(char c) =>
+                c is (>= '0' and <= '9') or '-' or '+' or '.' or 'e' or 'E' or 't' or 'r' or 'u' or 'f' or 'a' or 'l' or 's' or 'n';
+
+            public override int Read(char[] buffer, int index, int count) => Check(buffer.AsSpan(index, _inner.Read(buffer, index, count)));
+            public override int Read(Span<char> buffer) => Check(buffer[.._inner.Read(buffer)]);
+            public override async Task<int> ReadAsync(char[] buffer, int index, int count)
+            {
+                var n = await _inner.ReadAsync(buffer, index, count).ConfigureAwait(false);
+                return Check(buffer.AsSpan(index, n));
+            }
+            public override async ValueTask<int> ReadAsync(Memory<char> buffer, CancellationToken token = default)
+            {
+                var n = await _inner.ReadAsync(buffer, token).ConfigureAwait(false);
+                return Check(buffer.Span[..n]);
+            }
+            public override int Read()
+            {
+                var c = _inner.Read();
+                if (c >= 0) Check(stackalloc char[] { (char)c });
+                return c;
+            }
+            public override int Peek() => _inner.Peek();
+            protected override void Dispose(bool disposing) { if (disposing) _inner.Dispose(); base.Dispose(disposing); }
         }
 
         /// <summary>
@@ -710,6 +813,49 @@ namespace VerifiedXCore.Bitcoin.Services
         public static Task<T> AdvisoryPrimaryAsync<T>(Func<Web3, Task<T>> read) =>
             PrimaryAsync(read);
 
+        /// <summary>
+        /// An advisory read that gates an action (a mint's receipt, a pending mint, an account's balance): asked of each
+        /// provider on Base in turn, the first that has an answer (not null) given. One provider reporting nothing, or
+        /// nothing yet, no longer stops what the others show. Throws when none answered. (<see cref="AdvisoryHighestAsync"/>: the
+        /// highest of all the answers, as for a balance one provider reports as nothing.)
+        /// </summary>
+        public static async Task<T> AdvisoryHighestAsync<T>(Func<Web3, Task<T>> read, Func<T, System.Numerics.BigInteger> value)
+        {
+            Exception? firstError = null;
+            var answers = new List<T>();
+            foreach (var url in DistinctProviders())
+            {
+                try
+                {
+                    if ((await CheckChainAsync(url)).Item1 != BaseProviderCheck.OnBase) continue;
+                    if (await read(Client(url)) is { } answer) answers.Add(answer);
+                }
+                catch (Exception ex) { firstError ??= ex; }
+            }
+            if (answers.Count > 0) return answers.OrderByDescending(value).First();
+            throw firstError ?? new BaseProviderException("No Base provider could be read.");
+        }
+
+        public static async Task<T> AdvisoryAnyAsync<T>(Func<Web3, Task<T>> read)
+        {
+            Exception? firstError = null;
+            var answered = false;
+            T? none = default;
+            foreach (var url in DistinctProviders())
+            {
+                try
+                {
+                    if ((await CheckChainAsync(url)).Item1 != BaseProviderCheck.OnBase) continue;
+                    var answer = await read(Client(url));
+                    if (answer != null) return answer;
+                    answered = true;
+                }
+                catch (Exception ex) { firstError ??= ex; }
+            }
+            if (answered) return none!;
+            throw firstError ?? new BaseProviderException("No Base provider could be read.");
+        }
+
         // ── Sending ──────────────────────────────────────────────────────────────────────
 
         /// <summary>
@@ -717,13 +863,35 @@ namespace VerifiedXCore.Bitcoin.Services
         /// first configured provider and then waits on. What the transaction does is judged by the contract; what is
         /// read back through this client (gas, its receipt) is advisory. Throws when that provider is not on Base.
         /// </summary>
-        public static async Task<Web3> SenderAsync(Account account)
+        public static async Task<Web3> SenderAsync(Account account) => new Web3(account, await FannedOutRpcAsync());
+
+        /// <summary>A reader whose reads go as a send's do (<see cref="BaseSendFanOut"/>): a nonce two providers agree on, and so on.</summary>
+        public static async Task<Web3> FannedOutReaderAsync() => new Web3(await FannedOutRpcAsync());
+
+        private static async Task<Nethereum.JsonRpc.Client.RpcClient> FannedOutRpcAsync()
         {
             var url = BaseBridgeService.BaseRpcUrl;
             var (check, reason) = await CheckChainAsync(url);
+            // With the fan-out, the first provider on Base that can be reached leads when the configured first cannot: one
+            // provider down no longer stops every send.
+            if (check != BaseProviderCheck.OnBase && SendFanOut)
+                foreach (var other in DistinctProviders().Where(u => !string.Equals(u, url, StringComparison.OrdinalIgnoreCase)))
+                    if ((await CheckChainAsync(other)).Item1 == BaseProviderCheck.OnBase) { (url, check) = (other, BaseProviderCheck.OnBase); break; }
             if (check != BaseProviderCheck.OnBase) throw new BaseProviderException($"Base cannot be sent to: {reason}");
-            return Client(account, url);
+            var rpc = Rpc(url);
+            // Every provider on Base, not the first alone, takes what is sent and answers what it is built on (BaseSendFanOut).
+            if (SendFanOut)
+            {
+                var others = new List<(string Url, Nethereum.JsonRpc.Client.IClient Client)>();
+                foreach (var other in DistinctProviders().Where(u => !string.Equals(u, url, StringComparison.OrdinalIgnoreCase)))
+                    if ((await CheckChainAsync(other)).Item1 == BaseProviderCheck.OnBase) others.Add((other, (Nethereum.JsonRpc.Client.IClient)Rpc(other)));
+                if (others.Count > 0) rpc.OverridingRequestInterceptor = new BaseSendFanOut(others);
+            }
+            return rpc;
         }
+
+        /// <summary>Whether sends go to every provider (<see cref="BaseSendFanOut"/>); an operator may turn it off to send through the first alone.</summary>
+        public static bool SendFanOut = true;
 
         // ── How the providers are asked ──────────────────────────────────────────────────
 

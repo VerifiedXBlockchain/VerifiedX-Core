@@ -100,6 +100,16 @@ namespace VerifiedXCore.Tests
         /// <summary>Answers a request before the defaults: the result, or null to leave it to them.</summary>
         public Func<string, JArray, JToken?>? On { get; set; }
 
+        /// <summary>How an answer stops partway once its headers are sent: held open with no more of it, or cut off.</summary>
+        public enum BodyCut { None, StallHalfway, DropHalfway }
+
+        /// <summary>
+        /// Whether the answer to a request is sent whole (null, or <see cref="BodyCut.None"/>) or stops halfway through its
+        /// body, given the request's method and parameters: its headers, announcing the whole length, and half its body are
+        /// sent, then the connection is held open with nothing more until this provider is disposed, or closed.
+        /// </summary>
+        public Func<string, JArray, BodyCut>? CutBody { get; set; }
+
         /// <summary>Logs added to every eth_getLogs answer, given the request's filter, whatever block they name (a provider that makes them up).</summary>
         public Func<JObject, IEnumerable<JObject>>? ExtraLogs { get; set; }
 
@@ -150,10 +160,19 @@ namespace VerifiedXCore.Tests
                         if (headerEnd >= 0 && buffer.Length >= headerEnd + 4 + length) break;
                     }
                     var body = Encoding.UTF8.GetString(buffer.ToArray(), headerEnd + 4, length);
-                    var reply = Encoding.UTF8.GetBytes(Answer(JObject.Parse(body)));
+                    var request = JObject.Parse(body);
+                    var reply = Encoding.UTF8.GetBytes(Answer(request));
+                    var cut = CutBody?.Invoke(request["method"]?.ToString() ?? "", request["params"] as JArray ?? new JArray()) ?? BodyCut.None;
                     var head = Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {reply.Length}\r\nConnection: close\r\n\r\n");
                     await stream.WriteAsync(head);
-                    await stream.WriteAsync(reply);
+                    if (cut == BodyCut.None)
+                    {
+                        await stream.WriteAsync(reply);
+                        return;
+                    }
+                    await stream.WriteAsync(reply.AsMemory(0, reply.Length / 2));
+                    await stream.FlushAsync();
+                    if (cut == BodyCut.StallHalfway) await Task.Delay(Timeout.Infinite, _stop.Token);
                 }
                 catch { }
             }

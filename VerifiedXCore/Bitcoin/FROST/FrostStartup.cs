@@ -2384,6 +2384,14 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 return;
                             }
 
+                            // A start found signed from its headers before its body was read names what they named.
+                            if (FrostSigningPreAuth.StartBodyRefusal(context, request) is { } notAsHeaded)
+                            {
+                                context.Response.StatusCode = StatusCodes.Status400BadRequest;
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = notAsHeaded }));
+                                return;
+                            }
+
                             // FIND-0013 Fix: Input validation bounds
                             if (string.IsNullOrEmpty(request.SessionId) || request.SessionId.Length > FrostSessionStorage.MAX_SESSION_ID_LENGTH)
                             {
