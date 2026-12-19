@@ -295,6 +295,44 @@ namespace VerifiedXCore.Tests
             Assert.Null(FrostRound2Delivery.Parse(toPeer1[1], addresses).Refusal);
         }
 
+        /// <summary>
+        /// A participant still short after the manifest carrying what it named (another origin failed it this time) is
+        /// posted the whole set, as before manifests: it is never failed, nor named, for what its origins did.
+        /// </summary>
+        [Fact]
+        public async Task AParticipantShortTwice_IsPostedTheWholeSet()
+        {
+            var addresses = Enumerable.Range(0, 3).Select(_ => NewKey().Address).OrderBy(a => a, StringComparer.Ordinal).ToList();
+            var commitments = Enumerable.Range(1, 3).Select(i => FrostNative.DKGRound1Generate((ushort)i, 3, 2).Item1).ToList();
+            var set = SetOf(addresses, commitments);
+            var validators = addresses.Select((a, i) => new VBTCValidator { ValidatorAddress = a, IPAddress = $"peer-{i}" }).ToList();
+            var sent = new ConcurrentQueue<(string Host, bool Manifest, string Body)>();
+            FrostMPCService.CeremonyHttpForTests = new HttpClient(new Handler(async request =>
+            {
+                var body = await request.Content!.ReadAsStringAsync();
+                var manifest = request.Headers.TryGetValues(FrostRound2Delivery.FormHeader, out var form) && form.Single() == FrostRound2Delivery.ManifestForm;
+                sent.Enqueue((request.RequestUri!.Host, manifest, body));
+                // peer-0 always finds another origin missing while it is sent manifests.
+                if (request.RequestUri.Host == "peer-0" && manifest)
+                {
+                    var carried = ((JObject)JObject.Parse(body)["Commitments"]!).Properties().Select(p => p.Name).ToHashSet();
+                    var missing = addresses.Skip(1).First(a => !carried.Contains(a));
+                    return new HttpResponseMessage(HttpStatusCode.Conflict)
+                    { Content = new StringContent(JsonConvert.SerializeObject(new Dictionary<string, object> { ["Success"] = false, [FrostRound2Delivery.NeedField] = new[] { missing } })) };
+                }
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"Success\":false}") };
+            }));
+
+            await FrostMPCService.CoordinateShareDistribution("sid-" + Guid.NewGuid().ToString("N"), validators, set, "xLeader", new PreSignedLeaderAuth(),
+                new Dictionary<string, string>(), pullsRound2: new HashSet<string>(addresses, StringComparer.Ordinal));
+
+            var toPeer0 = sent.Where(s => s.Host == "peer-0").ToList();
+            Assert.Equal(3, toPeer0.Count);
+            Assert.True(toPeer0[0].Manifest && toPeer0[1].Manifest);
+            Assert.False(toPeer0[2].Manifest);
+            Assert.Equal(JsonConvert.SerializeObject(set), toPeer0[2].Body);
+        }
+
         /// <summary>A manifest is linear in the participants: at a real ceremony size it is far smaller than the set it stands for.</summary>
         [Fact]
         public void AManifestCarryingNothing_IsSmallerThanTheSetByAboutTheCommitmentSize()

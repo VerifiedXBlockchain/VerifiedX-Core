@@ -916,6 +916,10 @@ namespace VerifiedXCore.Bitcoin.Services
                             var again = VerifiedXCore.Bitcoin.FROST.FrostRound2Delivery.Build(commitments, carriedByLeader.Concat(needed));
                             var againSignature = SignContent(FrostDkgLeaderAuth.ContentMessage(VerifiedXCore.Bitcoin.FROST.FrostRound2Delivery.ManifestTag, sessionId, again));
                             response = await SendRetryingBusy(_ceremonyHttpClient, () => Make(again, againSignature, true));
+                            // Still short (an origin it got the first time failed it this time): the whole set, as before
+                            // manifests, so a participant is never failed for what its origins did.
+                            if (response.StatusCode == System.Net.HttpStatusCode.Conflict && NeededOf(await response.Content.ReadAsStringAsync(), commitments).Count > 0)
+                                response = await SendRetryingBusy(_ceremonyHttpClient, () => Make(commitmentPayload, round2Signature, false));
                         }
                     }
                     // Asked again on a reset or a "busy" answer (its memory budget, or the session's lock, held a moment).
@@ -2075,6 +2079,12 @@ namespace VerifiedXCore.Bitcoin.Services
                             var again = VerifiedXCore.Bitcoin.FROST.FrostRound2Delivery.Build(nonces, carriedByLeader.Concat(needed));
                             using var againReq = Make(again, LocalLeaderSignature(leaderAddress, FrostDkgLeaderAuth.SigningRound2ManifestMessage(sessionId, again)), true);
                             response = await _httpClient.SendAsync(againReq, postDeadline.Token);
+                            // Still short: the whole set, as before manifests, so no signer is named for what others did.
+                            if (response.StatusCode == System.Net.HttpStatusCode.Conflict && NeededOf(await response.Content.ReadAsStringAsync(postDeadline.Token), nonces).Count > 0)
+                            {
+                                using var wholeReq = Make(noncePayload, round2BodySignature, false);
+                                response = await _httpClient.SendAsync(wholeReq, postDeadline.Token);
+                            }
                         }
                         
                         if (response.IsSuccessStatusCode)

@@ -28,6 +28,9 @@ namespace VerifiedXCore.Tests
             public readonly Dictionary<string, string> AddressOf = new() { ["10.0.0.1"] = "xA", ["10.0.0.2"] = "xB", ["10.0.0.3"] = "xC", ["10.0.0.4"] = "xD" };
             public readonly ConcurrentQueue<(string Holder, bool Manifest, string Body)> Round2 = new();
             public readonly ConcurrentDictionary<string, string> Needed = new();
+            /// <summary>How many manifests in a row each holder answers with a need.</summary>
+            public int NeedTimes = 1;
+            private readonly ConcurrentDictionary<string, int> _needs = new();
             private readonly Dictionary<string, string> _own;
             public Pullers() => _own = AddressOf.Values.ToDictionary(a => a, _ => FrostSigningMalformedCommitmentTests.Commitment());
 
@@ -46,8 +49,9 @@ namespace VerifiedXCore.Tests
                     var manifest = request.Headers.TryGetValues(FrostRound2Delivery.FormHeader, out var form) && form.Single() == FrostRound2Delivery.ManifestForm;
                     Round2.Enqueue((me, manifest, sent));
                     var other = manifest ? ((JObject)JObject.Parse(sent)["Hashes"]!).Properties().Select(p => p.Name).First(a => a != me) : null;
-                    if (other != null && Needed.TryAdd(me, other))
+                    if (other != null && _needs.AddOrUpdate(me, 1, (_, n) => n + 1) <= NeedTimes)
                     {
+                        Needed.TryAdd(me, other);
                         status = HttpStatusCode.Conflict;
                         body = new Dictionary<string, object> { ["Success"] = false, [FrostRound2Delivery.NeedField] = new[] { other } };
                     }
@@ -79,6 +83,30 @@ namespace VerifiedXCore.Tests
                     Assert.Empty(bodies[0].Properties());                            // every signer serves its own
                     Assert.Equal(new[] { other }, bodies[1].Properties().Select(p => p.Name));
                 }
+            }
+            finally { FrostRound2Delivery.SigningManifestThresholdBytes = prior; }
+        }
+
+        [Fact]
+        public async Task ASignerShortTwice_IsPostedTheWholeSet()
+        {
+            var prior = FrostRound2Delivery.SigningManifestThresholdBytes;
+            FrostRound2Delivery.SigningManifestThresholdBytes = 1;
+            try
+            {
+                var handler = new Pullers { NeedTimes = 2 };
+                FrostMPCService.SigningHttpForTests = new HttpClient(handler);
+                Globals.FrostFFIAvailable = true;
+                await FrostMPCService.CoordinateSigningCeremony(new string('a', 64), KeyUid, Holders("xA", "xB", "xC", "xD"), 51);
+
+                foreach (var holder in handler.Needed.Keys)
+                {
+                    var sent = handler.Round2.Where(s => s.Holder == holder).ToList();
+                    Assert.Equal(3, sent.Count);
+                    Assert.True(sent[0].Manifest && sent[1].Manifest);
+                    Assert.False(sent[2].Manifest);                                   // the whole set, as before
+                }
+                Assert.Equal(2, handler.Needed.Count);
             }
             finally { FrostRound2Delivery.SigningManifestThresholdBytes = prior; }
         }
