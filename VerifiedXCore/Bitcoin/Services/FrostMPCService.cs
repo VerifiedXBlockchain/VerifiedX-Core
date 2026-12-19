@@ -299,12 +299,17 @@ namespace VerifiedXCore.Bitcoin.Services
         /// </summary>
         public const int MaxDelegatedDkgAttempts = 32;
 
+        /// <summary>A signer's answer to Round 2: a few flat fields, the share among them.</summary>
+        private static readonly VerifiedXCore.Utilities.JsonShape Round2ShareAnswerShape = new(MaxDepth: 2, MaxItems: 16, MaxContainers: 2, MaxStringBytes: 4096, ObjectRoot: true);
+        /// <summary>A validator's /health answer: a few flat fields.</summary>
+        private static readonly VerifiedXCore.Utilities.JsonShape HealthAnswerShape = new(MaxDepth: 2, MaxItems: 32, MaxContainers: 2, MaxStringBytes: 512, ObjectRoot: true);
+
         /// <summary>Whether a validator's /health answer says it takes a delegated start below the signed-start height.</summary>
         internal static bool TakesDelegatedStarts(string healthAnswer)
         {
             try
             {
-                var field = JObject.Parse(healthAnswer)[FrostDkgLeaderAuth.DelegatedStartsField];
+                var field = VerifiedXCore.Utilities.BoundedJson.Parse(healthAnswer, HealthAnswerShape)[FrostDkgLeaderAuth.DelegatedStartsField];
                 return field?.Type == JTokenType.Boolean && field.Value<bool>();
             }
             catch (Exception) { return false; }
@@ -2156,7 +2161,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 {
                     try
                     {
-                        var json = JObject.Parse(answer);
+                        var json = VerifiedXCore.Utilities.BoundedJson.Parse(answer, Round2ShareAnswerShape);
                         if (json["Success"]?.Type != JTokenType.Boolean || json["Success"]!.Value<bool>() != true
                             || json["ShareGenerated"]?.Type != JTokenType.Boolean || json["ShareGenerated"]!.Value<bool>() != true) return null;
                         var share = json["SignatureShare"]?.Type == JTokenType.String ? json["SignatureShare"]!.Value<string>() : null;
