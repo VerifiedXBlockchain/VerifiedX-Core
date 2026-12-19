@@ -462,12 +462,12 @@ namespace VerifiedXCore.Data
             foreach (var row in WaitingRows(pool, x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash)
                          .Where(w => LedgerIntegrityRules.ContractFunctionTypes.Contains(w.TransactionType)))
             {
-                var read = WaitingTokenVoteKeyReads.Get(row.Hash);
+                var read = WaitingTokenVoteKeyReads.Get(row.Hash, out var readAt);
                 if (read == null)
                 {
                     if (pool.FindById(row.Id) is not { } whole) continue;
                     read = new TokenVoteKeyRead(LedgerIntegrityRules.TokenVoteKey(whole, height));
-                    WaitingTokenVoteKeyReads.Put(row.Hash, read);
+                    WaitingTokenVoteKeyReads.Put(row.Hash, read, readAt);
                 }
                 if (read.Key != null) keys.Add(read.Key);
             }
@@ -1209,11 +1209,12 @@ namespace VerifiedXCore.Data
                                 reject = true;
                                 LogUtility.Log($"[ProcessTxPool] Evicting {tx.Hash}: {unreadableAllocations}", "TransactionData.ProcessTxPool()");
                             }
-                            // Nor is a refund that names locks proposed by this node: its claims would keep out the exits that draw on them.
-                            if (!reject && VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.RefundNamesLocksRefusal(tx) is { } refundNamesLocks)
+                            // Nor is a bridge transaction that names a lock it does not draw on proposed by this node: its claims would keep
+                            // out the exits that draw on that lock.
+                            if (!reject && VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.NamesLockItDoesNotDrawRefusal(tx) is { } namesLockNotDrawn)
                             {
                                 reject = true;
-                                LogUtility.Log($"[ProcessTxPool] Evicting {tx.Hash}: {refundNamesLocks}", "TransactionData.ProcessTxPool()");
+                                LogUtility.Log($"[ProcessTxPool] Evicting {tx.Hash}: {namesLockNotDrawn}", "TransactionData.ProcessTxPool()");
                             }
 
                             // ===== EXIT_TO_BTC STALE/DUPLICATE EVICTION =====

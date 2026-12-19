@@ -658,6 +658,11 @@ namespace VerifiedXCore.Services
                 ErrorLogUtility.LogError($"[ValidateBlock] Applying block {block.Height} to the state threw: {ex.Message}", "BlockValidatorService.ApplyStateAsync()");
                 return false;
             }
+            finally
+            {
+                // What the pool's checks kept from waiting transactions was read against the state before this block's.
+                Data.CacheTip.StateApplied();
+            }
         }
 
         /// <summary>

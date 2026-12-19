@@ -23,10 +23,13 @@ namespace VerifiedXCore.Tests
     public class SenderWaitingRowsTests : IDisposable
     {
         private const long Height = 5_000;
-        private const string Sender = "xSenderOfManyWaitingRows000000001";
+        private static readonly VerifiedXCore.EllipticCurve.PrivateKey SenderKey = new("secp256k1");
+        private static readonly string SenderPub = "04" + Convert.ToHexString(SenderKey.publicKey().toString()).ToLowerInvariant();
+        private static readonly string Sender = AccountData.GetHumanAddress(SenderPub);
         private const int DataChars = 20_000;
-        /// <summary>The fee every waiting row of the fills pays: requests, cancels, creations and shields all pay one.</summary>
-        private const decimal Fee = 0.00001M;
+        /// <summary>The fee every waiting row of the fills pays: requests, cancels, creations and shields all pay one, above
+        /// the pool's floor for their size.</summary>
+        private const decimal Fee = 0.0001M;
 
         private readonly string _tempRoot;
         private readonly string? _priorCustomPath = Globals.CustomPath;
@@ -54,9 +57,9 @@ namespace VerifiedXCore.Tests
 
         private static string Padded(int chars) => JsonConvert.SerializeObject(new { Function = "Padding()", Note = new string('p', chars) });
 
-        private static Transaction Row(TransactionType type, int nonce, string? data = null, decimal amount = 0M, decimal fee = 0M, string from = Sender) => new()
+        private static Transaction Row(TransactionType type, int nonce, string? data = null, decimal amount = 0M, decimal fee = 0M, string? from = null) => new()
         {
-            Hash = $"{type}-{nonce}-{Guid.NewGuid():N}", FromAddress = from, ToAddress = from, Amount = amount, Fee = fee, Nonce = nonce,
+            Hash = $"{type}-{nonce}-{Guid.NewGuid():N}", FromAddress = from ?? Sender, ToAddress = from ?? Sender, Amount = amount, Fee = fee, Nonce = nonce,
             Timestamp = 1_700_000_000 + nonce, TransactionType = type, Data = data ?? Padded(DataChars), Signature = "sig-" + nonce,
             TransactionRating = TransactionRating.A,
         };
@@ -73,7 +76,13 @@ namespace VerifiedXCore.Tests
             if (withShields) kinds.Add(TransactionType.VFX_SHIELD);
             foreach (var kind in kinds)
                 for (var i = 0; i < each; i++)
-                    Pool.InsertSafe(Row(kind, nonce++, Padded(chars), amount: kind == TransactionType.VFX_SHIELD ? 0.01M : 0M, fee: Fee));
+                {
+                    // Signed by the sender and taken in by the pool's own insert, as a peer's or the wallet's is.
+                    var row = Row(kind, nonce++, Padded(chars), amount: kind == TransactionType.VFX_SHIELD ? 0.01M : 0M, fee: Fee);
+                    row.Build();
+                    row.Signature = SignatureService.CreateSignature(row.Hash, SenderKey, SenderPub);
+                    Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(row, Pool, out var refused), refused);
+                }
         }
 
         /// <summary>What <paramref name="work"/> allocates on this thread, measured on its second run (the first warms the store's cache).</summary>
@@ -310,6 +319,45 @@ namespace VerifiedXCore.Tests
                         Assert.Equal(withoutDebits.Where(d => d.Key.Kind == SameBlockDebitGuard.LedgerKind.Native),
                             withDebits.Where(d => d.Key.Kind == SameBlockDebitGuard.LedgerKind.Native));
                 }
+        }
+
+        /// <summary>
+        /// A value read against one tip is not kept once the tip has moved, or a block's state has been applied, since the
+        /// read began; what was kept is dropped when either happens; a full cache starts again rather than refusing for good.
+        /// </summary>
+        [Fact]
+        public void ThePerTipCache_KeepsAValueOnlyForTheStateItWasReadAgainst()
+        {
+            var cache = new PerTipCache<string>();
+            Assert.Null(cache.Get("row-1", out var readAt));
+            cache.Put("row-1", "read at 5000", readAt);
+            Assert.Equal("read at 5000", cache.Get("row-1", out _));
+
+            // The tip moves between the read and the keep: not kept.
+            Assert.Null(cache.Get("row-2", out var before));
+            Globals.LastBlock = new Block { Height = Height + 1, Hash = "next" };
+            cache.Put("row-2", "read at 5000", before);
+            Assert.Null(cache.Get("row-2", out _));
+            Assert.Null(cache.Get("row-1", out _));                                // dropped with the tip it was read at
+
+            // The new tip's state is applied between the read and the keep (the tip moves before its state is applied).
+            Assert.Null(cache.Get("row-3", out var beforeApply));
+            CacheTip.StateApplied();
+            cache.Put("row-3", "read before the apply", beforeApply);
+            Assert.Null(cache.Get("row-3", out var afterApply));
+            cache.Put("row-3", "read after the apply", afterApply);
+            Assert.Equal("read after the apply", cache.Get("row-3", out _));
+            CacheTip.StateApplied();
+            Assert.Null(cache.Get("row-3", out _));                                // dropped once another block's state is applied
+
+            // Full: one more starts it again, so it keeps working while rows come and go.
+            cache.Get(null, out var now);
+            for (var i = 0; i < Globals.MaxMempoolEntries; i++) cache.Put("fill-" + i, "x", now);
+            Assert.Equal(Globals.MaxMempoolEntries, cache.Count);
+            cache.Put("one-more", "y", now);
+            Assert.Equal(1, cache.Count);
+            Assert.Equal("y", cache.Get("one-more", out _));
+            Globals.LastBlock = new Block { Height = Height };
         }
 
         [Fact]

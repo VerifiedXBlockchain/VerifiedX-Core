@@ -207,7 +207,7 @@ namespace VerifiedXCore.Utilities
                 return $"This address already has {MaxPendingVbtcTransfersPerSender} vBTC transfers waiting to be mined. Send more once they are in a block.";
             if (VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.UnreadableAllocationsRefusal(tx) is { } unreadable)
                 return unreadable;
-            if (VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.RefundNamesLocksRefusal(tx) is { } namesLocks)
+            if (VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.NamesLockItDoesNotDrawRefusal(tx) is { } namesLocks)
                 return namesLocks;
             if (VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.FirstCopyRefusal(tx) is { } copy)
                 return copy;

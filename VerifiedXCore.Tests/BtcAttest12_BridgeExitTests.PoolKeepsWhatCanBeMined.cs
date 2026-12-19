@@ -187,7 +187,7 @@ namespace VerifiedXCore.Tests
 
                 // One already in the pool (taken before this rule) is dropped by the builder; the plain refund is proposed.
                 TransactionData.GetPool().InsertSafe(byLockId);
-                Assert.Null(BridgeIntraBlockGuard.RefundNamesLocksRefusal(plain));
+                Assert.Null(BridgeIntraBlockGuard.NamesLockItDoesNotDrawRefusal(plain));
                 Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(plain, TransactionData.GetPool(), out var admitted), admitted);
                 var proposed = await TransactionData.ProcessTxPool();
                 Assert.Equal(plain.Hash, Assert.Single(proposed).Hash);
@@ -198,6 +198,76 @@ namespace VerifiedXCore.Tests
                 Globals.BridgeAllocationsDrawnHeight = priorDrawn;
                 BaseBridgeService.ContractAddress = priorContract;
                 BaseBridgeService.BurnEventsForTests = priorEvents;
+                TransactionData.GetPool().DeleteAllSafe();
+            }
+        }
+
+        /// <summary>
+        /// A pool unlock draws on its allocations and its rules do not read an outer LockId, but the block's guard claims the
+        /// lock one names; an exit to Bitcoin draws on its allocations too, and the guard claims its outer LockId as well. One
+        /// that names a lock it does not draw on is refused by the mempool on every insert path and dropped by the builder;
+        /// a block that carries one is judged as before.
+        /// </summary>
+        [Fact]
+        public async Task APoolUnlockOrExitNamingALockItDoesNotDraw_IsRefusedAtAdmission_AndDroppedFromThePool()
+        {
+            var priorBinding = Globals.BridgeBurnBindingHeight;
+            var priorArray = Globals.BridgeAllocationsArrayHeight;
+            try
+            {
+                await Start();
+                SeatTheCommittee();
+                Globals.BridgeBurnBindingHeight = 1;
+                Globals.BridgeAllocationsArrayHeight = 1; // the guard claims the outer LockId too, as on testnet and Marigold
+                var vault = await CreateVault(Tip + 1);
+                await Deposit(vault.Script, 1_000_000);
+                var lockId = await Lock(vault.Uid, 0.004M);
+                var othersLock = await Lock(vault.Uid, 0.004M);           // the lock an honest exit would draw on
+
+                var plain = VotedPoolUnlock(Minter, (lockId, vault.Uid, 0.002M));
+                var data = JObject.Parse(plain.Data!);
+                data["LockId"] = othersLock;
+                var naming = SignedBy(Caster, Caster.Address, TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK, data, free: true);
+                plain.TransactionRating = naming.TransactionRating = TransactionRating.A;
+
+                // Its own rules pass it, in a block too, and the block's guard claims the lock it names: unchanged.
+                var (ok, why) = await TransactionValidatorService.VerifyTX(naming);
+                Assert.True(ok, why);
+                Assert.True((await Verify(naming, Tip + 1)).Ok);
+                var block = new BridgeIntraBlockGuard.State();
+                Assert.True(BridgeIntraBlockGuard.TryRegister(naming, block).Ok);
+                var exit = VotedExit((othersLock, vault.Uid, 0.002M));
+                Assert.StartsWith("Bridge lock", BridgeIntraBlockGuard.TryRegister(exit, block).Reason); // the honest exit is kept out
+
+                // Admission refuses it on every path that inserts.
+                Assert.False(MempoolEvictionUtility.TryAdmitAndInsert(naming, TransactionData.GetPool(), out var refused));
+                Assert.StartsWith(BridgeIntraBlockGuard.NamesLockItDoesNotDrawPrefix, refused);
+                Assert.False(await TransactionData.AddToPool(naming));
+                Assert.Null(TransactionData.GetPool().FindOne(t => t.Hash == naming.Hash));
+
+                // One already in the pool is dropped by the builder; the plain unlock is proposed.
+                TransactionData.GetPool().InsertSafe(naming);
+                Assert.Null(BridgeIntraBlockGuard.NamesLockItDoesNotDrawRefusal(plain));
+                Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(plain, TransactionData.GetPool(), out var admitted), admitted);
+                var proposed = await TransactionData.ProcessTxPool();
+                Assert.Contains(proposed, t => t.Hash == plain.Hash);
+                Assert.DoesNotContain(proposed, t => t.Hash == naming.Hash);
+                Assert.Null(TransactionData.GetPool().FindOne(t => t.Hash == naming.Hash));
+
+                // An exit whose outer LockId is one of its allocations' (its builder writes the first) is not refused for
+                // it; one whose outer LockId names another lock is.
+                Assert.Null(BridgeIntraBlockGuard.NamesLockItDoesNotDrawRefusal(exit));
+                var exitData = JObject.Parse(exit.Data!);
+                exitData["LockId"] = lockId;
+                var exitNaming = SignedBy(Caster, Caster.Address, TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC, exitData, free: true);
+                Assert.True((await Verify(exitNaming, Tip + 1)).Ok);                     // a block takes it, as before
+                Assert.StartsWith(BridgeIntraBlockGuard.NamesLockItDoesNotDrawPrefix, MempoolEvictionUtility.SenderLimitRefusal(exitNaming));
+                Assert.Null(MempoolEvictionUtility.SenderLimitRefusal(exit));
+            }
+            finally
+            {
+                Globals.BridgeBurnBindingHeight = priorBinding;
+                Globals.BridgeAllocationsArrayHeight = priorArray;
                 TransactionData.GetPool().DeleteAllSafe();
             }
         }

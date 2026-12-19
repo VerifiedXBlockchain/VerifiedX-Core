@@ -762,14 +762,14 @@ namespace VerifiedXCore.Services
                     // read from its data only for a sale: one that shares nothing is passed over unread.
                     if (vfxOnly && listed.TransactionType != TransactionType.NFT_SALE && !Shares(GetDebits(listed, state.BlockHeight)))
                         continue;
-                    if (WaitingFacts.Get(listed.Hash) is { } known)
+                    if (WaitingFacts.Get(listed.Hash, out var readAt) is { } known)
                         facts = known;
                     else
                     {
                         if (whole(listed) is not { } wholeRow)
                             continue;
                         facts = DataFacts.Of(wholeRow, state.BlockHeight);
-                        WaitingFacts.Put(listed.Hash, facts);
+                        WaitingFacts.Put(listed.Hash, facts, readAt);
                     }
                 }
                 if (!Shares(facts.Debits))
