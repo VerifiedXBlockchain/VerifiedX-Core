@@ -454,11 +454,12 @@ namespace VerifiedXCore.Bitcoin.Services
         /// before the answer counts against the validator: requests anyone can send can hold that lock a while (fifth
         /// review, round 16). The tries share one deadline, the client's limit for a single request: a validator that
         /// answered "busy" just inside that limit each time was otherwise waited for three times over, and one that stays
-        /// inside it is never the one left out.
+        /// inside it is never the one left out. <paramref name="cancel"/> ends them sooner (the caller's own deadline).
         /// </summary>
-        internal static async Task<HttpResponseMessage> SendRetryingBusy(HttpClient client, Func<HttpRequestMessage> make, int tries = 3)
+        internal static async Task<HttpResponseMessage> SendRetryingBusy(HttpClient client, Func<HttpRequestMessage> make, int tries = 3, CancellationToken cancel = default)
         {
-            using var deadline = new CancellationTokenSource(client.Timeout);
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+            deadline.CancelAfter(client.Timeout);
             for (var i = 1; ; i++)
             {
                 using var request = make();
@@ -1702,7 +1703,14 @@ namespace VerifiedXCore.Bitcoin.Services
                     {
                         var url = $"http://{validator.IPAddress}:{Globals.FrostValidatorPort}/frost/sign/start";
                         LogUtility.Log($"[FROST MPC] Signing start → contacting {validator.ValidatorAddress} at {url}", "FrostMPCService.BroadcastSigningStart");
-                        var response = await _httpClient.PostAsJsonAsync(url, startRequest, ct);
+                        // Asked again when busy (a body count with no room now), and with the leader's signature in its
+                        // headers, so the validator can count the start as its leader's before reading it.
+                        var response = await SendRetryingBusy(_httpClient, () =>
+                        {
+                            var send = new HttpRequestMessage(HttpMethod.Post, url) { Content = JsonContent.Create(startRequest) };
+                            VerifiedXCore.Bitcoin.FROST.FrostSigningPreAuth.Add(send, startRequest);
+                            return send;
+                        }, cancel: ct);
                         if (!response.IsSuccessStatusCode)
                         {
                             var errorBody = await response.Content.ReadAsStringAsync();
