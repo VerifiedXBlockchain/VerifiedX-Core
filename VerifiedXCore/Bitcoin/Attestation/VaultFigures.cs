@@ -100,6 +100,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
             w.Pins.FirstOrDefault(p => p.Txid == w.SettledTxid)?.FeeRate is > 0 and var r ? r : w.FeeRate;
 
         /// <summary>
+        /// Whether a withdrawal was paid by a Bitcoin transaction the chain did not fix for it (VaultPin.ByUnfixedPayment, from
+        /// Globals.VaultAccountingV3Height): its rate is the requested one, not one paid, and a live node takes its sample out
+        /// as it settles (BtcWithdrawals.Settle), so the ring built from the rows leaves it out too.
+        /// </summary>
+        internal static bool SettledByUnfixedPayment(VaultWithdrawalRow w) =>
+            w.Pins.Any(p => p.Txid == w.SettledTxid && p.ByUnfixedPayment == true);
+
+        /// <summary>
         /// Built once, at the first block start from the height (every node then holds the same rows): the withdrawals paid in
         /// the last <see cref="SweepRateWindowBlocks"/>, each added as a payment adds it. From then on only payments and rewinds
         /// move it, the same on every node, and snapshots keep it.
@@ -109,7 +117,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var now = StateWriteContext.StampHeight;
             var ring = new SweepRateRow();
             foreach (var w in (db ?? BtcAttestStore.Db).GetCollection<VaultWithdrawalRow>(BtcAttestStore.Withdrawals).Find(x => x.State == VaultWithdrawalState.Settled)
-                         .Where(w => w.State == VaultWithdrawalState.Settled && !w.IsSweep && !w.IsBridgeExit && w.ClosedAtVfxHeight > now - SweepRateWindowBlocks)
+                         .Where(w => w.State == VaultWithdrawalState.Settled && !w.IsSweep && !w.IsBridgeExit && w.ClosedAtVfxHeight > now - SweepRateWindowBlocks
+                                     && !SettledByUnfixedPayment(w))
                          .OrderBy(w => w.ClosedAtVfxHeight).ThenBy(w => w.Ref, StringComparer.Ordinal))
                 AddSample(ring, w, now);
             ring.LastModifiedHeight = now;

@@ -51,6 +51,12 @@ namespace VerifiedXCore.Tests
                 await Report(_btc.Mine(other));
                 Assert.Equal(VaultWithdrawalState.Settled, Row(request, vault.Uid).State);
                 Assert.Empty(VaultFigures.SweepRateRing()!.Samples);
+
+                // A node that builds the ring from the rows (a resync from before the ring's height) leaves it out as well.
+                BtcAttestStore.Db.GetCollection<VaultFigures.SweepRateRow>(VaultFigures.SweepRates).DeleteAll();
+                Assert.Null(VaultFigures.SweepRateRing());
+                VaultFigures.OnBlockStart(Tip + 1);
+                Assert.Empty(VaultFigures.SweepRateRing()!.Samples);
             }
             finally { (Globals.SweepRateRingHeight, Globals.VaultAccountingV3Height, Globals.VreeActivationHeight) = prior; }
         }
