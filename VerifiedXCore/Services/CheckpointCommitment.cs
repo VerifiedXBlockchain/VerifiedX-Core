@@ -70,8 +70,8 @@ namespace VerifiedXCore.Services
             // The first checkpoint from CommitmentDefaultFieldsHeight chains from nothing, as the gate's first one does: the
             // commitment before it was taken under the old rule, where a node upgraded in place and a node that replayed the
             // chain can differ on the same state, and chaining it would carry that difference past the height.
-            var chains = Active(previousHeight)
-                && (checkpoint < Globals.CommitmentDefaultFieldsHeight || previousHeight >= Globals.CommitmentDefaultFieldsHeight);
+            // So does the first checkpoint of every later format (FormatHeights).
+            var chains = Active(previousHeight) && SameFormat(previousHeight, checkpoint);
             var previous = chains ? Rows(db).FindById(previousHeight)?.Commitment ?? "" : "";
             var (commitment, rows) = Compute(checkpoint, previous);
             Rows(db).Upsert(new CheckpointCommitmentRow
@@ -80,6 +80,22 @@ namespace VerifiedXCore.Services
                 LastModifiedHeight = StateWriteContext.StampHeight,
             });
         }
+
+        /// <summary>The heights from which the commitment's format changed: a checkpoint chains only to one of its own format.</summary>
+        private static IEnumerable<long> FormatHeights => new[] { Globals.CommitmentDefaultFieldsHeight, Globals.CommitmentFormatV3Height };
+
+        private static bool SameFormat(long a, long b) => FormatHeights.All(h => (a >= h) == (b >= h));
+
+        /// <summary>
+        /// The fields of a collection's rows left out of the commitment from <see cref="Globals.CommitmentFormatV3Height"/>: values
+        /// that depend on the path a node took to the state, not on the chain. An account row's StateRoot is the root of the
+        /// copy of the last block that wrote it on this node: a relayer can edit it outside the block hash, a fast rollback,
+        /// a repair or a peer's rows stamp it differently, and no rule reads it.
+        /// </summary>
+        private static readonly Dictionary<string, string[]> PathFields = new(StringComparer.Ordinal)
+        {
+            ["astate"] = new[] { "StateRoot" },
+        };
 
         /// <summary>
         /// The commitment of checkpoint <paramref name="checkpoint"/> from this node's state now: <paramref name="previous"/> and
@@ -102,8 +118,9 @@ namespace VerifiedXCore.Services
                 // nodes that applied the same blocks: they are keyed by their address and UID, and the number is left out.
                 var natural = NaturalKeys.TryGetValue(tag, out var field) ? field : null;
                 var defaults = checkpoint >= Globals.CommitmentDefaultFieldsHeight ? DefaultFields(tag, db) : null;
+                var omit = checkpoint >= Globals.CommitmentFormatV3Height && PathFields.TryGetValue(tag, out var fields) ? fields : null;
                 var all = db.GetCollection(coll).FindAll()
-                    .Select(doc => (Key: Canonical(natural == null ? doc["_id"] : doc[natural]), Row: CanonicalRow(doc, dropId: natural != null, defaults)))
+                    .Select(doc => (Key: Canonical(natural == null ? doc["_id"] : doc[natural]), Row: CanonicalRow(doc, dropId: natural != null, defaults, omit)))
                     .OrderBy(r => r.Key, StringComparer.Ordinal);
                 Add(tag);
                 foreach (var (key, row) in all)
@@ -169,10 +186,10 @@ namespace VerifiedXCore.Services
         /// does not see a missing field as its class's value, so a rule must not select rows that way on a field older rows
         /// may lack.
         /// </summary>
-        internal static string CanonicalRow(BsonDocument doc, bool dropId = false, BsonDocument? defaults = null)
+        internal static string CanonicalRow(BsonDocument doc, bool dropId = false, BsonDocument? defaults = null, string[]? omit = null)
         {
             var sb = new StringBuilder("{");
-            foreach (var key in doc.Keys.Where(k => k != "LastModifiedHeight" && !(dropId && k == "_id")).OrderBy(k => k, StringComparer.Ordinal))
+            foreach (var key in doc.Keys.Where(k => k != "LastModifiedHeight" && !(dropId && k == "_id") && (omit == null || !omit.Contains(k))).OrderBy(k => k, StringComparer.Ordinal))
             {
                 var value = Canonical(doc[key]);
                 if (defaults != null && key != "_id" && value == (defaults.TryGetValue(key, out var unset) ? Canonical(unset) : "null")) continue;
