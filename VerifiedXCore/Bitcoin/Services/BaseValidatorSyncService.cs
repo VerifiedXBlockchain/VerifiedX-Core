@@ -1016,8 +1016,10 @@ namespace VerifiedXCore.Bitcoin.Services
                 triedTheFullList = true;
                 if (await SendChangeAsync(full, fullFirst, false)) return;
             }
-            if (await SendChangeAsync(add, own, add.Length > 0 && add.Length < full.Length)) return;
-            if (!triedTheFullList && add.Length > 0 && add.Length < full.Length && await TheFullList() is { } fullOwn && await SendChangeAsync(full, fullOwn, false)) return;
+            // With every addition left out too: the members ask the newcomers before signing the removals alone, so the signatures
+            // they are handed back are gathered here as for a part, and the full list is tried with them.
+            if (await SendChangeAsync(add, own, add.Length < full.Length)) return;
+            if (!triedTheFullList && add.Length < full.Length && await TheFullList() is { } fullOwn && await SendChangeAsync(full, fullOwn, false)) return;
             if (add.Length > 0 && add.Length < full.Length && remove.Length > 0) await SendChangeAsync(Array.Empty<string>(), own, false);
 
             async Task<Dictionary<string, string>?> TheFullList()

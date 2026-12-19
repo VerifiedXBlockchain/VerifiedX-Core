@@ -272,6 +272,14 @@ namespace VerifiedXCore.Tests
                 var (alone, why) = await BaseValidatorSyncService.AuthorizeAsync(BaseValidatorSyncService.SignedRequest("CHANGE", Array.Empty<string>(), new[] { outsider }, 1, "5"));
                 Assert.Null(alone);
                 Assert.StartsWith(BaseValidatorSyncService.LeftOutSignsReason, why);
+
+                // The newcomers do not answer the collector but answer the members that check them: the members refuse the
+                // removal alone and hand their signatures back, and the collector sends the full list with them.
+                network.Refuses = (ip, asker) => (ip == IpOf(keys[3]) || ip == IpOf(keys[4])) && asker == first.Address;
+                var viaMembers = await Proposed();
+                Assert.Equal(new[] { s3, s4 }.OrderBy(a => a, StringComparer.Ordinal), viaMembers.Add);
+                Assert.Equal(new[] { outsider }, viaMembers.Remove);
+                network.Refuses = null;
             }
             finally
             {
