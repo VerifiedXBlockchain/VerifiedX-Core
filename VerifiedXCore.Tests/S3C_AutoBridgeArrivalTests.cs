@@ -3,6 +3,7 @@ using System.Threading.Tasks;
 using NBitcoin;
 using Newtonsoft.Json;
 using VerifiedXCore.Bitcoin.Attestation;
+using VerifiedXCore.Bitcoin.Models;
 using VerifiedXCore.Bitcoin.Services;
 using VerifiedXCore.Data;
 using VerifiedXCore.Models;
@@ -99,12 +100,12 @@ namespace VerifiedXCore.Tests
             // Someone pays the companion's public deposit address before the withdrawal's transaction confirms.
             await Deposit(companion.Script, 30_000);
             Assert.True(await Balance(companion.Uid) > before);                  // the companion's balance did rise
-            Assert.Equal(0M, await S3CAutoBridgeService.WaitForBtcArrival(companion.Uid, Minter.Address, before, s3c.Uid, request.Hash, 0, 1));
+            Assert.Equal(0M, (await S3CAutoBridgeService.WaitForBtcArrival(companion.Uid, Minter.Address, before, s3c.Uid, request.Hash, 0, 1)).Arrived);
 
             // The withdrawal's own transaction confirms: its coin is the arrival, and only its coin.
             await Confirm(pin.TxHex);
             Assert.Equal(VaultWithdrawalState.Settled, Row(request, s3c.Uid).State);
-            var arrived = await S3CAutoBridgeService.WaitForBtcArrival(companion.Uid, Minter.Address, before, s3c.Uid, request.Hash, 0, 1);
+            var arrived = (await S3CAutoBridgeService.WaitForBtcArrival(companion.Uid, Minter.Address, before, s3c.Uid, request.Hash, 0, 1)).Arrived;
             Assert.Equal(pin.DestinationSats / BtcAttestBalance.SatsPerBtc, arrived);
             Assert.True(await Balance(companion.Uid) - before > arrived);         // the other payment stays out of the run
         }
@@ -123,11 +124,11 @@ namespace VerifiedXCore.Tests
             var request = WithdrawalRequest(s3c.Uid, companion.Address, 0.001M);
             await Mine(request);
             var pin = Assert.Single(Row(request, s3c.Uid).Pins);
-            Assert.Equal(0M, await S3CAutoBridgeService.WaitForBtcArrival(companion.Uid, Minter.Address, before, s3c.Uid, request.Hash, 0, 1));
+            Assert.Equal(0M, (await S3CAutoBridgeService.WaitForBtcArrival(companion.Uid, Minter.Address, before, s3c.Uid, request.Hash, 0, 1)).Arrived);
 
             await Confirm(pin.TxHex);
             Assert.Equal(pin.DestinationSats / BtcAttestBalance.SatsPerBtc,
-                await S3CAutoBridgeService.WaitForBtcArrival(companion.Uid, Minter.Address, before, s3c.Uid, request.Hash, 0, 1));
+                (await S3CAutoBridgeService.WaitForBtcArrival(companion.Uid, Minter.Address, before, s3c.Uid, request.Hash, 0, 1)).Arrived);
         }
 
         [Fact]
@@ -145,7 +146,32 @@ namespace VerifiedXCore.Tests
             await Task.Delay(1500);
             Assert.False(wait.IsCompleted);
             await Confirm(pin.TxHex);
-            Assert.Equal(pin.DestinationSats / BtcAttestBalance.SatsPerBtc, await wait);
+            Assert.Equal((pin.DestinationSats / BtcAttestBalance.SatsPerBtc, (string?)null), await wait);
+        }
+
+        [Fact]
+        public async Task AWithdrawalClosedWithoutPayingTheCompanion_EndsTheArrivalWaitAtOnce_AndSaysHowItClosed()
+        {
+            await Start();
+            var s3c = await CreateVault(H1 + 1, isS3C: true);
+            var companion = await CreateVault(H1 + 2);
+            await Deposit(s3c.Script, 150_000);
+            var paying = WithdrawalRequest(s3c.Uid, NewTaprootAddress(), 0.001M);
+            await Mine(paying);                                                    // holds the vault's only coin
+            var request = WithdrawalRequest(s3c.Uid, companion.Address, 0.0002M);
+            await Mine(request);
+            var requestedAt = Tip;
+            Assert.Equal(VaultWithdrawalState.Waiting, Row(request, s3c.Uid).State);
+            Assert.Null(S3CAutoBridgeService.ClosedUnpaid(s3c.Uid, request.Hash));
+
+            var wait = S3CAutoBridgeService.WaitForBtcArrival(companion.Uid, Minter.Address, 0M, s3c.Uid, request.Hash, 3600, 1);
+            await Task.Delay(1500);
+            Assert.False(wait.IsCompleted);
+            await Apply(requestedAt + VBTCWithdrawalRequest.EXPIRY_BLOCKS + 1);   // never paid in time: closed and refunded
+            Assert.Equal(VaultWithdrawalState.Expired, Row(request, s3c.Uid).State);
+            var finished = await Task.WhenAny(wait, Task.Delay(10_000));
+            Assert.Same(wait, finished);                                           // not the hour-long window
+            Assert.Equal((0M, "Expired"), await wait);
         }
 
         // ── A request still in the pool is pending, not failed ──────────────────────────────────────────────

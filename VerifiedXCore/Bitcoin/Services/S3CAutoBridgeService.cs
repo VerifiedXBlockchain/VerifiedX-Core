@@ -169,8 +169,10 @@ namespace VerifiedXCore.Bitcoin.Services
                 // 4. Wait for the BTC to arrive at the companion deposit address (confirmed delta).
                 Set(s, S3CAutoBridgeStatus.AwaitingBTCArrival);
                 var arrivalWindow = Attestation.BtcAttestBalance.IsAttestedVault(s.PublicScUID) ? BtcArrivalMaxSeconds * 4 : BtcArrivalMaxSeconds;
-                var arrived = await WaitForBtcArrival(s.PublicScUID!, s.RequesterAddress, s.CompanionBalanceBefore,
+                var (arrived, closedUnpaid) = await WaitForBtcArrival(s.PublicScUID!, s.RequesterAddress, s.CompanionBalanceBefore,
                     s.S3CContractUID, reqTxHash, arrivalWindow, BtcArrivalPollSeconds);
+                if (closedUnpaid != null)
+                { Set(s, S3CAutoBridgeStatus.Failed, $"The S3C withdrawal was closed without paying the companion ({closedUnpaid}); nothing arrived, and the vBTC was returned to the requester on the S3C contract."); return; }
                 if (arrived <= 0M)
                 { Set(s, S3CAutoBridgeStatus.Abandoned, "BTC did not arrive within the window; funds safe in the companion — bridge manually."); return; }
                 s.ArrivedAmount = arrived;
@@ -389,9 +391,10 @@ namespace VerifiedXCore.Bitcoin.Services
         /// What arrived at the companion from the withdrawal itself, in BTC: once the companion holds a spendable coin paid
         /// by the Bitcoin transaction that settled the request, that coin's value, and never more than the companion's
         /// balance rose since <paramref name="before"/>. Anything else paid to the companion's public deposit address is
-        /// not the withdrawal's arrival. 0 if it has not arrived within <paramref name="windowSeconds"/>.
+        /// not the withdrawal's arrival. 0 if it has not arrived within <paramref name="windowSeconds"/>. If the withdrawal
+        /// is closed without being paid, the wait ends at once and <c>ClosedUnpaid</c> names how it was closed.
         /// </summary>
-        internal static async Task<decimal> WaitForBtcArrival(string companionScUID, string requester, decimal before,
+        internal static async Task<(decimal Arrived, string? ClosedUnpaid)> WaitForBtcArrival(string companionScUID, string requester, decimal before,
             string s3cUID, string requestHash, int windowSeconds, int pollSeconds)
         {
             // A companion the chain watches is credited when consensus counts the deposit: after the withdrawal's
@@ -401,17 +404,31 @@ namespace VerifiedXCore.Bitcoin.Services
             var waited = 0;
             while (true)
             {
+                if (ClosedUnpaid(s3cUID, requestHash) is { } closed)
+                    return (0M, closed);
                 var own = WithdrawalPaidToCompanion(companionScUID, s3cUID, requestHash);
                 if (own > 0M)
                 {
                     var bal = await VBTCService.TryGetAvailableTransparentVbtcBalance(companionScUID, requester);
                     if (bal.success && bal.availableBalance > before)
-                        return Math.Min(own, bal.availableBalance - before);
+                        return (Math.Min(own, bal.availableBalance - before), null);
                 }
-                if (waited >= windowSeconds) return 0M;
+                if (waited >= windowSeconds) return (0M, null);
                 await Task.Delay(TimeSpan.FromSeconds(pollSeconds));
                 waited += pollSeconds;
             }
+        }
+
+        /// <summary>
+        /// How the withdrawal request on the S3C vault was closed without being paid (voided, expired, cancelled or
+        /// released: its vBTC is returned to its requester), or null while it is open or once it is settled.
+        /// </summary>
+        internal static string? ClosedUnpaid(string s3cUID, string requestHash)
+        {
+            var state = Attestation.BtcVaultView.Row(s3cUID, requestHash)?.State;
+            return state is Attestation.VaultWithdrawalState.Void or Attestation.VaultWithdrawalState.Expired
+                or Attestation.VaultWithdrawalState.Cancelled or Attestation.VaultWithdrawalState.Released
+                ? state.ToString() : null;
         }
 
         /// <summary>
