@@ -818,7 +818,10 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 return;
                             }
 
-                            var leaderMessage = $"{request.SessionId}.{request.LeaderAddress}.{request.Timestamp}";
+                            // A delegated start (its content signed by the coordinator, checked below) names the time the owner
+                            // signed the session at beside its own; any other start is signed at its own time.
+                            var ownerTime = !string.IsNullOrEmpty(request.CoordinatorAddress) && request.OwnerTimestamp.HasValue ? request.OwnerTimestamp.Value : request.Timestamp;
+                            var leaderMessage = $"{request.SessionId}.{request.LeaderAddress}.{ownerTime}";
                             var leaderSigValid = SignatureService.VerifySignature(request.LeaderAddress, leaderMessage, request.LeaderSignature);
                             if (!leaderSigValid)
                             {

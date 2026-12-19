@@ -1726,6 +1726,14 @@ namespace VerifiedXCore
         public static long BaseListReferenceRuleHeight = long.MaxValue;
         public const long BaseListReferenceRuleTestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this height public key ceremonies keep going when a minority stays out: a web wallet's delegated coordinator
+        /// times each attempt itself (the owner's time carried beside it); a suspended seat's exit clock is not restarted by a
+        /// heartbeat; a re-key's 80% step needs only a strictly better key; and an S3C key's exited holder counts while its
+        /// bond holds. Unset (long.MaxValue) on mainnet and testnet. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long CeremonyLivenessHeight = long.MaxValue;
+        public const long CeremonyLivenessTestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this block a Bitcoin report signer without a working own Bitcoin node (BtcNodeRpc) asks nobody which blocks are
         /// valid and signs no report (Bitcoin.Attestation.Net.BtcOwnNode); before it, it is warned and asks the public explorers.
         /// Signer behaviour, not a rule of the chain: no block or transaction means anything else from it. A height so that every

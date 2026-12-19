@@ -395,10 +395,28 @@ namespace VerifiedXCore.Bitcoin.FROST
                 Owner = owner,
                 Threshold = threshold,
                 Participants = Canonical(participants),
-                Attestations = InParticipantOrder(attestations, Canonical(participants)),
+                // Each signature in the one spelling the chain takes (low s, the full key): the same signature by the same key
+                // over the same text. Written as received, one participant's re-spelled answer made every re-key it joined
+                // fail at the block with nobody named.
+                Attestations = InParticipantOrder(attestations.Select(a => a == null ? a! : new Attestation { ValidatorAddress = a.ValidatorAddress, Signature = VerifiedXCore.Services.SignatureSpelling.NodeForm(a.Signature) }),
+                    Canonical(participants)),
                 PublicKeyPackageHash = string.IsNullOrEmpty(keyPackageHash) ? null : keyPackageHash,
                 Round1Proofs = round1Proofs,
             });
+
+        /// <summary>
+        /// Why a re-key's ceremony proof is not in its one text, or null: the text the proof parses to, no key-possession terms
+        /// (a re-key's ceremony writes none, and nothing reads them), the attestations in the participants' order, each
+        /// signature as the node writes it. One rule for block validation (BtcVaultKeys, from CanonicalReadsHeight) and the
+        /// ceremony's leader (<see cref="CeremonyResultError"/>), so the leader refuses what the chain would.
+        /// </summary>
+        public static string? RekeyProofSpellingRefusal(Proof proof, string? text) =>
+            proof.Attestations == null || proof.Participants == null || proof.Attestations.Any(a => a == null)
+                || !string.Equals(Encode(proof), text, StringComparison.Ordinal)
+                || proof.Round1Proofs != null
+                || !proof.Attestations.Select(a => a.ValidatorAddress).SequenceEqual(proof.Participants, StringComparer.Ordinal)
+                || proof.Attestations.Any(a => !string.Equals(VerifiedXCore.Services.SignatureSpelling.NodeForm(a.Signature), a.Signature, StringComparison.Ordinal))
+                ? "the re-key's key ceremony proof is not in its canonical form" : null;
 
         /// <summary>The attestations in the order of their participants (any other after them, as given).</summary>
         private static List<Attestation> InParticipantOrder(IEnumerable<Attestation> attestations, List<string> participants)
@@ -566,6 +584,10 @@ namespace VerifiedXCore.Bitcoin.FROST
             bool rekeySteppedDown = false)
         {
             if (!RequiredForNextBlock && rekeyOf == null) return null;
+            // A re-key's proof in the one text the chain takes, as block validation asks it.
+            if (rekeyOf != null && (Globals.LastBlock?.Height ?? -1) + 1 >= Globals.CanonicalReadsHeight
+                && ParseProof(dkgProof) is { } rekeyProof && RekeyProofSpellingRefusal(rekeyProof, dkgProof) is { } spelling)
+                return spelling;
             var feature = new TokenizationV2Feature
             {
                 DepositAddress = taprootAddress ?? "", FrostGroupPublicKey = groupPublicKey ?? "", DKGProof = dkgProof ?? "",
