@@ -307,8 +307,9 @@ namespace VerifiedXCore.Tests
                     Assert.All(left, uid => Assert.Equal(5M, from.TokenAccounts!.Single(t => t.SmartContractUID == uid).Balance));
                     Assert.All(left, uid => Assert.DoesNotContain(to.TokenAccounts!, t => t.SmartContractUID == uid));
 
-                    // Once the recovery address has room, a later Recover() moves the rest.
-                    to.TokenAccounts!.RemoveAll(t => t.SmartContractUID.StartsWith("fill:", StringComparison.Ordinal));
+                    // Once the recovery address has sent tokens on (a transfer leaves its entry at nothing), a later
+                    // Recover() makes room from those entries and moves the rest.
+                    foreach (var sent in to.TokenAccounts!.Where(t => t.SmartContractUID.StartsWith("fill:", StringComparison.Ordinal)).Take(4)) sent.Balance = 0M;
                     accounts.UpdateSafe(to);
                     fee += await RecoverAt(height + 1);                                   // (a test shortcut: its fee too comes off the reserve)
                     to = accounts.FindOne(x => x.Key == _recoveryAddress);
@@ -316,6 +317,8 @@ namespace VerifiedXCore.Tests
                     Assert.All(left, uid => Assert.Equal(5M, to.TokenAccounts!.Single(t => t.SmartContractUID == uid).Balance));
                     Assert.All(from.TokenAccounts!, t => Assert.Equal(0M, t.Balance));
                     Assert.Equal(1007M - fee, to.Balance);
+                    Assert.True(to.TokenAccounts!.Count <= LedgerIntegrityRules.MaxTokenAccounts);
+                    Assert.DoesNotContain(to.TokenAccounts!, t => t.Balance == 0M);              // the emptied entries made the room
                 }
                 else
                 {
@@ -335,6 +338,7 @@ namespace VerifiedXCore.Tests
         public async Task FromTheHeight_ARecoveryWhoseCreditFails_NeverLeavesTheBalanceOnBothRows()
         {
             var prior = (Globals.CsReportV3RulesHeight, Globals.ValidatorBondHeight);
+            var priorFailedAt = StateData.BlockStartFailedAtHeight;
             Globals.ValidatorBondHeight = long.MaxValue;                                // no bonds in this state: the block is applied in full
             var height = Math.Max(Globals.PathAuditRulesHeight, Gate) + 10;
             Globals.CsReportV3RulesHeight = height;
@@ -354,6 +358,7 @@ namespace VerifiedXCore.Tests
             finally
             {
                 StateData.BeforeRecoveryCreditForTests = null;
+                StateData.BlockStartFailedAtHeight = priorFailedAt;
                 (Globals.CsReportV3RulesHeight, Globals.ValidatorBondHeight) = prior;
             }
         }

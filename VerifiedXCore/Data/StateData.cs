@@ -1854,8 +1854,9 @@ namespace VerifiedXCore.Data
         /// From Globals.CsReportV3RulesHeight: a recovery's VFX and token balances move from the reserve to the recovery
         /// address, the reserve's row written first and the recovery row once, so a write that fails can never leave the
         /// credit standing beside the reserve's balance. The tokens the recovery address already holds merge first, then new
-        /// ones in UID order while it holds fewer than LedgerIntegrityRules.MaxTokenAccounts: the rest stay on the reserve,
-        /// balances kept, for a later Recover() (refusing the recovery would let anyone who fills the address with dust tokens
+        /// ones in UID order while it holds fewer than LedgerIntegrityRules.MaxTokenAccounts, its entries that hold nothing
+        /// making room once it is full: the rest stay on the reserve, balances kept, for a later Recover() once the address
+        /// has sent tokens on (refusing the recovery would let anyone who fills the address with dust tokens
         /// hold the VFX back). A reserve that names itself moves nothing.
         /// </summary>
         /// <summary>Runs between a recovery's debit of the reserve and its credit of the recovery address, in tests.</summary>
@@ -1876,6 +1877,10 @@ namespace VerifiedXCore.Data
                 foreach (var token in moving)
                 {
                     var held = tokens.FirstOrDefault(h => h.SmartContractUID == token.SmartContractUID);
+                    // Full: entries the recovery address holds nothing in (sent on, burned) make room first. A transfer or
+                    // burn leaves its entry, so without this a full address could never take the rest.
+                    if (held == null && tokens.Count >= LedgerIntegrityRules.MaxTokenAccounts)
+                        tokens.RemoveAll(h => h != null && h.Balance == 0M && h.LockedBalance == 0M);
                     if (held != null)
                         held.Balance += token.Balance;
                     else if (tokens.Count < LedgerIntegrityRules.MaxTokenAccounts)
