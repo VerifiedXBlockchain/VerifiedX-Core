@@ -1957,7 +1957,9 @@ namespace VerifiedXCore.Controllers
         public async Task<string> BanPeer(string ipAddress)
         {
             BanService.BanPeer(ipAddress, "Banned from API", "V1Controller.BanPeer()");
-            var result = $"Peer({ipAddress}) Banned!";
+            var result = Globals.BannedIPs.ContainsKey(ipAddress)
+                ? $"Peer({ipAddress}) Banned!"
+                : $"Peer({ipAddress}) not banned: its IP is a known validator, caster or adjudicator IP, which this node does not ban.";
             return result;
         }
 

@@ -350,7 +350,10 @@ namespace VerifiedXCore.P2P
         #endregion
 
         #region Get Network Validator List - HAL-15 Security Fix Applied
-        public async Task SendNetworkValidatorList(string data)
+        public async Task SendNetworkValidatorList(string data) =>
+            await SignalRQueue(Context, TextQueueCost(data), async () => { await ReceiveNetworkValidatorList(data); return true; });
+
+        private async Task ReceiveNetworkValidatorList(string data)
         {
             try
             {
@@ -647,7 +650,10 @@ namespace VerifiedXCore.P2P
         #endregion
 
         #region FailedToReachConsensus
-        public async Task<bool> FailedToReachConsensus(List<string> failedProducersList)
+        public async Task<bool> FailedToReachConsensus(List<string> failedProducersList) =>
+            await SignalRQueue(Context, TextQueueCost(failedProducersList), () => ReceiveFailedToReachConsensus(failedProducersList));
+
+        private async Task<bool> ReceiveFailedToReachConsensus(List<string> failedProducersList)
         {
             try
             {
@@ -689,68 +695,6 @@ namespace VerifiedXCore.P2P
                 ErrorLogUtility.LogError(
                     $"HAL-024: Exception in FailedToReachConsensus from {peerIP}: {ex.Message}",
                     "P2PValidatorServer.FailedToReachConsensus()");
-            }
-
-            return false;
-        }
-
-        #endregion
-
-        #region Receives a Queued block from client
-
-        public async Task<bool> ReceiveQueueBlockVal(Block nextBlock)
-        {
-            try
-            {
-                var lastBlock = Globals.LastBlock;
-                if(lastBlock.Height < nextBlock.Height)
-                {
-                    var result = await BlockValidatorService.ValidateBlock(nextBlock, false, false, true);
-                    if (result)
-                    {
-                        var blockAdded = Globals.NetworkBlockQueue.TryAdd(nextBlock.Height, nextBlock);
-
-                        if(blockAdded)
-                        {
-                            var blockJson = JsonConvert.SerializeObject(nextBlock);
-
-                            if (!Globals.BlockQueueBroadcasted.TryGetValue(nextBlock.Height, out var lastBroadcast))
-                            {
-                                Globals.BlockQueueBroadcasted.TryAdd(nextBlock.Height, DateTime.UtcNow);
-                                // HAL-16 Fix: Replace fire-and-forget call with reliable sender
-                                // HAL-17 Fix: Use configurable timeout instead of hardcoded value
-                                Clients.SendToAllReliable("GetValMessage", new object[] { "6", blockJson }, 
-                                    "ReceiveQueueBlockVal", Globals.SignalRLongTimeoutMs, false);
-                            }
-                            else
-                            {
-                                if (DateTime.UtcNow.AddSeconds(30) > lastBroadcast)
-                                {
-                                    Globals.BlockQueueBroadcasted[nextBlock.Height] = DateTime.UtcNow;
-                                    // HAL-16 Fix: Replace fire-and-forget call with reliable sender
-                                    // HAL-17 Fix: Use configurable timeout instead of hardcoded value
-                                    Clients.SendToAllReliable("GetValMessage", new object[] { "6", blockJson }, 
-                                        "ReceiveQueueBlockVal", Globals.SignalRLongTimeoutMs, false);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            catch (NodeStateFaultException ex)
-            {
-                // A fault of this node's own store while it judged what the peer sent: no verdict on it, so no ban.
-                ErrorLogUtility.LogError($"ReceiveQueueBlockVal: not judged now, this node could not read its own state: {ex.Message}", "P2PValidatorServer.ReceiveQueueBlockVal()");
-            }
-            catch (Exception ex)
-            {
-                // HAL-024 Fix: Log exceptions and ban peer for security-critical method
-                var peerIP = GetIP(Context);
-                ErrorLogUtility.LogError(
-                    $"HAL-024 Security: Exception in ReceiveQueueBlockVal from {peerIP}: {ex.Message}",
-                    "P2PValidatorServer.ReceiveQueueBlockVal()");
-                
-                BanService.BanPeer(peerIP, "Queued block reception error", "ReceiveQueueBlockVal");
             }
 
             return false;
@@ -866,8 +810,6 @@ namespace VerifiedXCore.P2P
                     // Evidence refused for good costs its relayer (EvidenceAdmission).
                     using var evidenceVerdict = EvidenceAdmission.Watch();
                     var result = "";
-
-                    var data = JsonConvert.SerializeObject(txReceived);
 
                     var ablList = Globals.ABL.ToList();
                     if (ablList.Exists(x => x == txReceived.FromAddress))
@@ -1123,7 +1065,10 @@ namespace VerifiedXCore.P2P
 
         #region Send Proof List (Receive it)
 
-        public async Task<bool> SendProofList(string proofJson)
+        public async Task<bool> SendProofList(string proofJson) =>
+            await SignalRQueue(Context, TextQueueCost(proofJson), () => ReceiveProofList(proofJson));
+
+        private async Task<bool> ReceiveProofList(string proofJson)
         {
             try
             {
@@ -1174,7 +1119,10 @@ namespace VerifiedXCore.P2P
 
         #region Send Winning Proof List (Receive it)
 
-        public async Task<bool> SendWinningProofList(string proofJson)
+        public async Task<bool> SendWinningProofList(string proofJson) =>
+            await SignalRQueue(Context, TextQueueCost(proofJson), () => ReceiveWinningProofList(proofJson));
+
+        private async Task<bool> ReceiveWinningProofList(string proofJson)
         {
             try
             {
@@ -1364,7 +1312,10 @@ namespace VerifiedXCore.P2P
         #endregion
 
         #region Receive Winning Proof Vote
-        public async Task SendWinningProofVote(string winningProofJson)
+        public async Task SendWinningProofVote(string winningProofJson) =>
+            await SignalRQueue(Context, TextQueueCost(winningProofJson), async () => { await ReceiveWinningProofVote(winningProofJson); return true; });
+
+        private async Task ReceiveWinningProofVote(string winningProofJson)
         {
             try
             {

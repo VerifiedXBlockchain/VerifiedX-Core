@@ -347,6 +347,17 @@ namespace VerifiedXCore.P2P
             return Math.Max(Globals.LastBlock.Height, _MaxHeight);
         }
 
+        /// <summary>
+        /// The height the network has reached as <paramref name="reported"/> (each peer's own answer) says: the highest
+        /// that at least two peers report, or the one peer's when only one reports; -1 when none does. A height only one
+        /// of several peers claims is not taken as the network's, so one peer cannot make the others look behind.
+        /// </summary>
+        public static long NetworkHeight(IEnumerable<long> reported)
+        {
+            var highest = reported.Where(h => h >= 0).OrderByDescending(h => h).Take(2).ToList();
+            return highest.Count == 0 ? -1 : highest[highest.Count - 1];
+        }
+
         #endregion
 
         #region Hub Dispose

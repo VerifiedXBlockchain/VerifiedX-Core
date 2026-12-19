@@ -183,7 +183,8 @@ namespace VerifiedXCore.P2P
         public override async Task OnDisconnectedAsync(Exception? ex)
         {
             var peerIP = GetIP(Context);
-            Globals.BeaconPeerDict.TryRemove(peerIP, out _);
+            // Only this connection's own entry: the newer connection that replaced it keeps its place.
+            Globals.BeaconPeerDict.TryRemove(new KeyValuePair<string, HubCallerContext>(peerIP, Context));
             // NEW-15: this only LOOKED the entry up, so BeaconPool entries were never removed (unbounded growth on every
             // node's /beacon hub). Remove this connection's entry (not a newer connection's from the same address).
             // Found by connection id wherever it is filed: an entry moved to a new address in place stays filed under its
