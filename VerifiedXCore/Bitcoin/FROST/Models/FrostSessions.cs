@@ -1104,17 +1104,22 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// </summary>
         public static bool AbortDkg(DKGSession s)
         {
-            if (s.IsCompleted || s.IsAborted) return false;
-            s.IsAborted = true;
-            s.Round1SecretPackage = null;
-            s.Round2Secret = null;
-            s.GeneratedSharesJson = null;
-            s.ReceivedSharesJson.Clear();
-            s.ReceivedShares.Clear();
-            // Nothing is asked of a given-up ceremony again (a later attempt runs under a new session id, and this one's
-            // id stays refused as a start already used): it is not kept, so what it held is free at once.
-            if (s.SessionId != null) DKGSessions.TryRemove(new KeyValuePair<string, DKGSession>(s.SessionId, s));
-            return true;
+            // Under the ceremony's step lock, the lock every share is taken under (TakeDkgShare): however a ceremony is
+            // given up, no share lands in it after what it held was cleared.
+            lock (s.StageGate)
+            {
+                if (s.IsCompleted || s.IsAborted) return false;
+                s.IsAborted = true;
+                s.Round1SecretPackage = null;
+                s.Round2Secret = null;
+                s.GeneratedSharesJson = null;
+                s.ReceivedSharesJson.Clear();
+                s.ReceivedShares.Clear();
+                // Nothing is asked of a given-up ceremony again (a later attempt runs under a new session id, and this one's
+                // id stays refused as a start already used): it is not kept, so what it held is free at once.
+                if (s.SessionId != null) DKGSessions.TryRemove(new KeyValuePair<string, DKGSession>(s.SessionId, s));
+                return true;
+            }
         }
 
         /// <summary>
