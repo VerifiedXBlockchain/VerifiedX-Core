@@ -271,6 +271,12 @@ namespace VerifiedXCore.Services
             }
         }
 
+        /// <summary>The bytes staged now, each block by its length as measured when it was staged (not its own Size).</summary>
+        public static long StagedBytes()
+        {
+            lock (_lock) return TotalsLocked("").Bytes;
+        }
+
         /// <summary>Whether this block (by height and hash) is staged.</summary>
         public static bool IsStaged(Block block)
         {

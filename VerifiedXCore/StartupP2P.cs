@@ -52,6 +52,7 @@ namespace VerifiedXCore
             //app.UseHttpsRedirection();
 
             app.UseRouting();
+            app.UseWebSocketOnlyHubs();
 
             app.UseAuthorization();
             
@@ -63,6 +64,7 @@ namespace VerifiedXCore
                 if(Mother.GetMother() != null)
                 {
                     endpoints.MapHub<P2PMotherServer>("/mother", options => {
+                        HubTransports.WebSocketsOnly(options);
                         options.ApplicationMaxBufferSize = 1500000; // values might need tweaking if mem consumption gets too large
                         options.TransportMaxBufferSize = 1500000; // values might need tweaking if mem consumption gets too large
                     });
@@ -71,10 +73,12 @@ namespace VerifiedXCore
                 if(Globals.AdjudicateAccount == null)
                 {
                     endpoints.MapHub<P2PServer>("/blockchain", options => {
+                        HubTransports.WebSocketsOnly(options);
                         options.ApplicationMaxBufferSize = 1500000; // values might need tweaking if mem consumption gets too large
                         options.TransportMaxBufferSize = 1500000; // values might need tweaking if mem consumption gets too large                    
                     });
                     endpoints.MapHub<P2PBeaconServer>("/beacon", options => {
+                        HubTransports.WebSocketsOnly(options);
                         options.ApplicationMaxBufferSize = 1500000; // values might need tweaking if mem consumption gets too large
                         options.TransportMaxBufferSize = 1500000; // values might need tweaking if mem consumption gets too large
                     });
@@ -83,6 +87,7 @@ namespace VerifiedXCore
                 if(Globals.AdjudicateAccount != null)
                 {
                     endpoints.MapHub<P2PAdjServer>("/adjudicator", options => {
+                        HubTransports.WebSocketsOnly(options);
                         options.ApplicationMaxBufferSize = 8388608; // values might need tweaking if mem consumption gets too large
                         options.TransportMaxBufferSize = 8388608; // values might need tweaking if mem consumption gets too large
                     });
