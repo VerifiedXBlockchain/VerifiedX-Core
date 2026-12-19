@@ -51,6 +51,35 @@ namespace VerifiedXCore.Tests
             finally { Globals.BlockHashV2Height = prior; }
         }
 
+        /// <summary>
+        /// Fixed inputs with their text and hash written out, computed apart from the code (SHA-256 over the UTF-8 text, lower-case
+        /// hex): a change to the tag, the order of the fields or how a length is written changes every block hash from the
+        /// height, and this fails.
+        /// </summary>
+        [Fact]
+        public void TheVersion2Hash_OfFixedInputs_IsTheOneWrittenHere()
+        {
+            var prior = (Globals.BlockHashV2Height, Globals.VrfMixHeight, Globals.MembershipChainHeight);
+            (Globals.BlockHashV2Height, Globals.VrfMixHeight, Globals.MembershipChainHeight) = (0, 0, 0);
+            try
+            {
+                var block = new Block
+                {
+                    Height = 1000, Version = 5, PrevHash = "ab", MerkleRoot = "cd", Timestamp = 1_700_000_000, NumOfTx = 2, Validator = "xV",
+                    TotalValidators = 3, ValidatorAnswer = "ans", ChainRefId = "c|d", VrfProof = "p", VrfMix = null,
+                    MembershipRun = new List<CasterMembershipRecord>
+                    {
+                        new() { RecordSeq = 7, RecordHash = "rh", Signatures = new List<RecordSignature> { new() { SignerAddress = "s1", Signature = "g;1" } } },
+                    },
+                };
+                const string runDigest = "b16179d00a42733c845a90f3b506336b3499173391d0eb618d66c598c6b5baed";
+                Assert.Equal(runDigest, Block.MembershipRunDigestV2(block.MembershipRun));
+                Assert.Equal("VFXBLOCK2;4:1000;1:5;2:ab;2:cd;10:1700000000;1:2;2:xV;1:3;3:ans;3:c|d;1:p;-;64:" + runDigest + ";", block.PreimageV2());
+                Assert.Equal("98448e8881db500ea60ee509216920511c05b14c6538d74f26efa794bcc97ae0", block.GetBlockHash());
+            }
+            finally { (Globals.BlockHashV2Height, Globals.VrfMixHeight, Globals.MembershipChainHeight) = prior; }
+        }
+
         [Fact]
         public async Task FromTheHeight_ABlockHashedTheOldWay_IsRefused_AndOneHashedTheNewWay_IsTaken()
         {
