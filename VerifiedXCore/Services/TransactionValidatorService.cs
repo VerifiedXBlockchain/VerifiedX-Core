@@ -300,6 +300,10 @@ namespace VerifiedXCore.Services
             (bool, string) verdict;
             try { verdict = await JudgeTX(txRequest, blockDownloads, blockVerify, twSkipVerify, processedNonces, skipPrivatePlonkProofVerification, blockHeight, blockTimestamp, blockValidator); }
             catch (VerifiedXCore.Trillium.ContractReadLimitException) when (reads?.Stopped != null) { verdict = (false, ""); }
+            // A fault of this node's store met while judging (a row that no longer reads back) is no verdict, in the one form
+            // every caller takes as such.
+            catch (Exception ex) when (ex is not NodeStateFaultException && StateData.IsNodeLocalFault(ex))
+            { throw new NodeStateFaultException($"Transaction {txRequest?.Hash} could not be judged on this node: {ex.Message}", ex); }
             // A rule that throws on what the transaction says refuses it, on every node alike: thrown on, the block carrying it
             // was refused without being refused for its contents, so its producer kept its turn at that height.
             catch (Exception ex) when (StateData.IsTransactionDataFault(ex)) { verdict = (false, UnreadableDataPrefix + $"{ex.GetType().Name}: {ex.Message}"); }

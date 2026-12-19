@@ -1708,6 +1708,14 @@ namespace VerifiedXCore
         public static long StalledReportEvidenceHeight = long.MaxValue;
         public const long StalledReportEvidenceTestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this checkpoint the finality commitment hashes chain state only: an account row's StateRoot (the root of the
+        /// copy of the last block that wrote it on this node, which a relayer can edit outside the block hash and repair
+        /// paths stamp differently) is left out, and the first checkpoint from the height chains from nothing.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long CommitmentFormatV3Height = long.MaxValue;
+        public const long CommitmentFormatV3TestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this height a bridge lock on a watched vault is not reopened below the vault's smallest position
         /// (BtcVaultLedger.MinPositionBtc) when an exit gives back what it drew (VBTCBridgeLockState.RestoreUnlock): what
         /// would leave it with at least a satoshi and less than that is given back to another open lock of the vault that

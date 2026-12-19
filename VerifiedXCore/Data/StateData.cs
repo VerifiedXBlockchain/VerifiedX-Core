@@ -206,6 +206,12 @@ namespace VerifiedXCore.Data
                     return true;
                 if (IsLiteDbIntegrityFailure(e))
                     return true;
+                // A stored row that no longer reads back into its class (a field that no longer converts): the store's
+                // decoding threw it, and only stored rows are decoded there. It throws what a transaction's own data throws
+                // (format, cast, overflow), so taken for the transaction's fault the step counted as done though its write
+                // was skipped, and the node went on with a state the others do not hold.
+                if (IsStoreDecodeFailure(e))
+                    return true;
                 // A document past LiteDB's size (thrown with no error code): the write did not happen, and the steps of the
                 // transaction before it did. Taken as a step that wrote, a bridge lock was recorded while its debit was lost
                 // (vBTC.b minted against an unchanged balance) and an unlock consumed its burn while its credit was lost.
@@ -228,6 +234,31 @@ namespace VerifiedXCore.Data
                 if (e is OperationCanceledException || e is System.Net.Http.HttpRequestException || e is System.Net.Sockets.SocketException)
                     return false;
             return true;
+        }
+
+        /// <summary>
+        /// Whether <paramref name="e"/> was thrown while LiteDB's mapper read a stored document back into a class (its own
+        /// stack passes through the mapper's decoding). Writes are not counted: a transaction's data is encoded there, and a
+        /// value it cannot encode is the transaction's fault on every node.
+        /// </summary>
+        internal static bool IsStoreDecodeFailure(Exception e)
+        {
+            try { return IsStoreDecodeFailure(new System.Diagnostics.StackTrace(e, false)); }
+            catch (Exception) { return false; }
+        }
+
+        /// <summary>Whether a stack passes through LiteDB's mapper reading a stored document back into a class.</summary>
+        internal static bool IsStoreDecodeFailure(System.Diagnostics.StackTrace trace)
+        {
+            try
+            {
+                foreach (var frame in trace.GetFrames() ?? Array.Empty<System.Diagnostics.StackFrame>())
+                    if (frame.GetMethod() is { } method && method.DeclaringType == typeof(LiteDB.BsonMapper)
+                        && (method.Name == nameof(LiteDB.BsonMapper.Deserialize) || method.Name == nameof(LiteDB.BsonMapper.ToObject)))
+                        return true;
+            }
+            catch (Exception) { }
+            return false;
         }
 
         /// <summary>LiteDB's refusal of a document over its size, matched on its message: the bundled 5.0 build throws it with code 0.</summary>
@@ -555,6 +586,9 @@ namespace VerifiedXCore.Data
 
             foreach(var tx in txList)
             {
+                // A fault of this node met while the transaction applies, even one a step's own catch answered for (a stored
+                // row that no longer decodes): the transaction did not apply in full here.
+                using var txFaults = NodeStateFaultException.Watching();
                 try
                 {
                     TxApplyForTests?.Invoke(tx);
@@ -1164,6 +1198,7 @@ namespace VerifiedXCore.Data
                     if (tx.TransactionType == TransactionType.VBTC_V2_BTC_STALLED_REPORT)
                         VerifiedXCore.Bitcoin.Attestation.BtcReportOutage.Apply(tx, block.Height);
 
+                    if (txFaults.Seen is { } swallowed) throw swallowed;
                     txTreiUpdateSuccessCount += 1;
                 }
                 catch(Exception ex)

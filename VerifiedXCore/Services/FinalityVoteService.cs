@@ -47,7 +47,7 @@ namespace VerifiedXCore.Services
             if (targetEpoch <= Finality.FirstEpoch) return "no checkpoint to vote for yet";
             // A vote already signed for this target is sent again, the same text, until a block carries it: a send that
             // failed, or a restart between saving and sending, must not lose it. Never a different vote.
-            if (FinalityVoteRecord.Signed().FirstOrDefault(s => s.Id == targetEpoch) is { } saved)
+            if (FinalityVoteRecord.BindingSignedFor(targetEpoch) is { } saved)
                 return await ResendAsync(saved, tip, self, key, publicKey);
             var source = Finality.LastJustified();
             if (source == null || source.Epoch >= targetEpoch) return "no justified source below the target";
