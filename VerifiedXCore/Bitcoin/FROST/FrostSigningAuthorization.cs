@@ -650,7 +650,7 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// sent. Only another spelling of it, and a watched vault's Round 2 body signature, are checked, and those that do
         /// not verify are counted by their source (<see cref="FrostSignatureChecks"/>).
         /// </remarks>
-        public static bool VerifyLeaderHeaders(Microsoft.AspNetCore.Http.HttpContext context, SigningSession session, out string reason, string? round2Body = null)
+        public static bool VerifyLeaderHeaders(Microsoft.AspNetCore.Http.HttpContext context, SigningSession session, out string reason, string? round2Body = null, bool round2Manifest = false)
         {
             reason = "";
             var leader = context.Request.Headers["X-Frost-Leader"].ToString();
@@ -677,7 +677,9 @@ namespace VerifiedXCore.Bitcoin.FROST
                 if (round2Body == null) return true;
                 var bodySig = context.Request.Headers[FrostDkgLeaderAuth.SigningContentHeader].ToString();
                 if (string.IsNullOrEmpty(bodySig)) { reason = "This session's Round 2 is signed by its leader"; return false; }
-                return Checked(source, leader, FrostDkgLeaderAuth.SigningRound2Message(session.SessionId, round2Body), bodySig, out reason, "This session's Round 2 is signed by its leader");
+                // A manifest is signed under its own text, so neither form's signature passes for the other.
+                var signedText = round2Manifest ? FrostDkgLeaderAuth.SigningRound2ManifestMessage(session.SessionId, round2Body) : FrostDkgLeaderAuth.SigningRound2Message(session.SessionId, round2Body);
+                return Checked(source, leader, signedText, bodySig, out reason, "This session's Round 2 is signed by its leader");
             }
             return true;
         }

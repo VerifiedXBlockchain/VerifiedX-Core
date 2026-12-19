@@ -1773,6 +1773,30 @@ namespace VerifiedXCore
         public static long BaseBurnFloorBlock = 0;
         public const long BaseBurnFloorTestnetBlock = 0;
         /// <summary>
+        /// From this height, on a chain that ships its membership anchor record in the release
+        /// (<see cref="MembershipAnchorRecordJson"/>), a block at or past <see cref="MembershipChainHeight"/> follows the anchor
+        /// or carries it: no window of blocks taken by download without a certificate before the chain starts
+        /// (MembershipChain.NotStartedRefusal). A chain that started below the height is not changed. Unset (long.MaxValue)
+        /// on mainnet and testnet; on a restarted mainnet its genesis. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long ReportV3RemainderRulesHeight = long.MaxValue;
+        public const long ReportV3RemainderRulesTestnetHeight = long.MaxValue;
+        /// <summary>
+        /// From this height a block's hash is taken over each of its fields with its length (Block.GetBlockHash): joined as
+        /// they were, two blocks whose fields differ (one field's end moved into the next) had the same hash. Blocks below it
+        /// keep their hash. Unset (long.MaxValue) on mainnet and testnet; on a restarted mainnet its genesis. Testnet value
+        /// in GlobalsNetworkHeights.
+        /// </summary>
+        public static long BlockHashV2Height = long.MaxValue;
+        public const long BlockHashV2TestnetHeight = long.MaxValue;
+        /// <summary>
+        /// The membership anchor record itself, as JSON, shipped in the release beside its hash
+        /// (<see cref="MembershipAnchorRecordHash"/>): every producer can carry it (MembershipChain.AttachPending), so the
+        /// chain's start can be required at its height (<see cref="ReportV3RemainderRulesHeight"/>). Empty when not shipped:
+        /// the start window then stays.
+        /// </summary>
+        public static string MembershipAnchorRecordJson = "";
+        /// <summary>
         /// VFX blocks a burn's exit attestation must be old before a refund for "no plan can pay it" is valid: about two days.
         /// A shorter wait on the custom testnet (GlobalsNetworkHeights).
         /// </summary>
@@ -1910,6 +1934,30 @@ namespace VerifiedXCore
         /// </summary>
         public static long TransferInputsCapHeight = long.MaxValue;
         public const long TransferInputsCapTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height a shield names at most PrivateTransactionValidatorService.MaxContractsNamed contracts in its
+        /// Data, counted before any is looked up (TransactionValidatorService.VerifyTX), as an unshield or private transfer
+        /// does from PrivateTxContractsNamedHeight: the rules before the shield's own validator look up each contract its
+        /// data names. An honest shield names one at most. A node without the rule accepts a block with such a shield that a
+        /// node with it refuses, so every producer upgrades before the height is set.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it.
+        /// </summary>
+        public static long ShieldContractsNamedHeight = long.MaxValue;
+        public const long ShieldContractsNamedTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height an unshield or private transfer carries no more transfer inputs than MaxMultiTransferInputs, and
+        /// the contracts it names are counted whatever the value of each contract field (a number too) against
+        /// PrivateTransactionValidatorService.MaxContractsNamed, both before any is looked up (TransactionValidatorService.
+        /// VerifyTX): the holder limit reads a transfer's inputs from such a transaction's data and looks up the vault of
+        /// each, and the count from PrivateTxContractsNamedHeight passed over a field whose value is not a string. An honest
+        /// one carries no inputs and names one contract at most. A node without the rule accepts a block with such a
+        /// transaction that a node with it refuses, so every producer upgrades before the height is set.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it.
+        /// </summary>
+        public static long PrivateTxEntryLimitsHeight = long.MaxValue;
+        public const long PrivateTxEntryLimitsTestnetHeight = long.MaxValue;
 
         /// <summary>Blocks between checkpoints: about ten minutes, so a withdrawal waits 13 to 23 minutes for its request to be final.</summary>
         public static long FinalityEpochBlocks = FinalityEpochStandardBlocks;

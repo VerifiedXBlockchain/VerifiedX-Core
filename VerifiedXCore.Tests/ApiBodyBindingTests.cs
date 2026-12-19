@@ -49,7 +49,10 @@ namespace VerifiedXCore.Tests
                 c.Request.Path = path;
                 if (asOperator) c.Request.Headers[VerifiedXCore.Utilities.OperatorRoutes.TokenHeader] = VerifiedXCore.Utilities.OperatorRoutes.Token;
                 c.Request.ContentType = "application/json";
-                c.Request.Body = new MemoryStream(Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(body)));
+                // With its length announced, as a client sends it: the host's body check reads it before the binder does.
+                var bytes = Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(body));
+                c.Request.ContentLength = bytes.Length;
+                c.Request.Body = new MemoryStream(bytes);
                 c.Connection.RemoteIpAddress = IPAddress.Loopback;
             });
             using var reader = new StreamReader(ctx.Response.Body);
