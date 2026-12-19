@@ -37,15 +37,15 @@ namespace VerifiedXCore.Tests
             return start;
         }
 
-        /// <summary>Sends <paramref name="send"/> from <see cref="Junk"/> until its network's count is used, then once more.</summary>
-        private static async Task FailuresAreCounted_ThenRefusedUnchecked(Func<string, Task<(HttpStatusCode Status, string Body)>> send)
+        /// <summary>Sends <paramref name="send"/> from <paramref name="from"/> (<see cref="Junk"/>) until its count is used, then once more.</summary>
+        private static async Task FailuresAreCounted_ThenRefusedUnchecked(Func<string, Task<(HttpStatusCode Status, string Body)>> send, string from = Junk)
         {
             for (var i = 0; i < FrostSignatureChecks.FailuresPerSourceAMinute; i++)
             {
-                var (status, body) = await send(Junk);
+                var (status, body) = await send(from);
                 Assert.True(status == HttpStatusCode.Forbidden, $"try {i}: {status} {body}");
             }
-            var refused = await send(Junk);
+            var refused = await send(from);
             Assert.Equal(HttpStatusCode.TooManyRequests, refused.Status);
             Assert.Contains(FrostSignatureChecks.Busy, refused.Body);
         }
@@ -181,6 +181,13 @@ namespace VerifiedXCore.Tests
             Action<IHeaderDictionary> ContentBy(V signer) => h => h[FrostDkgLeaderAuth.ContentSignatureHeader] = SignedBy(signer, FrostDkgLeaderAuth.ContentMessage(kind, id, body));
 
             await FailuresAreCounted_ThenRefusedUnchecked(from => SendFrom(server, from, "POST", $"/frost/dkg/{route}/{id}", ContentBy(Unfunded), body));
+            // The leader's own key over another body: its key is the signer's, so each is refused only by the full check of the
+            // signature, and is counted the same way.
+            var otherBody = FrostDkgLeaderAuth.ContentMessage(kind, id, "{\"other\":1}");
+            var leadersOverOther = SignedBy(Leader, otherBody);
+            Assert.True(VerifiedXCore.Services.SignatureService.VerifySignature(Leader.Address, otherBody, leadersOverOther));
+            await FailuresAreCounted_ThenRefusedUnchecked(from => SendFrom(server, from, "POST", $"/frost/dkg/{route}/{id}",
+                h => h[FrostDkgLeaderAuth.ContentSignatureHeader] = leadersOverOther, body), from: "203.0.115.70");
             // Another network has a count of its own.
             Assert.Equal(HttpStatusCode.Forbidden, (await SendFrom(server, "203.0.114.1", "POST", $"/frost/dkg/{route}/{id}", ContentBy(Unfunded), body)).Status);
 
@@ -211,6 +218,108 @@ namespace VerifiedXCore.Tests
             Action<IHeaderDictionary> content = h => h[FrostDkgLeaderAuth.ContentSignatureHeader] = SignedBy(Leader, FrostDkgLeaderAuth.ContentMessage("SHARES", id, body));
 
             await FailuresAreCounted_ThenRefusedUnchecked(from => SendFrom(server, from, "POST", $"/frost/dkg/shares/{id}", content, body));
+
+            // The leader's own key over another time than the batch names: refused only by the full check, counted the same way.
+            var otherTime = $"{id}.{Leader.Address}.{t + 1}";
+            var leadersOverOther = SignedBy(Leader, otherTime);
+            Assert.True(VerifiedXCore.Services.SignatureService.VerifySignature(Leader.Address, otherTime, leadersOverOther));
+            var wrongTime = JsonConvert.SerializeObject(new { LeaderAddress = Leader.Address, Timestamp = t, LeaderSignature = leadersOverOther });
+            await FailuresAreCounted_ThenRefusedUnchecked(from => SendFrom(server, from, "POST", $"/frost/dkg/shares/{id}",
+                h => h[FrostDkgLeaderAuth.ContentSignatureHeader] = SignedBy(Leader, FrostDkgLeaderAuth.ContentMessage("SHARES", id, wrongTime)), wrongTime), from: "203.0.115.70");
+        }
+
+        /// <summary>
+        /// With the count every other network shares used, the leader's node, from its own address, has its real Round 2 set
+        /// taken (this validator makes its Round 2 from every participant's commitment) and then its share batch, whose own
+        /// leader signature is checked as well.
+        /// </summary>
+        [Fact]
+        public async Task WithTheSharedCountUsed_TheLeadersRealRound2AndShareBatchAreTaken()
+        {
+            using var server = await ParticipantServer();
+            using var gate = new SignedStartsFrom(Globals.LastBlock.Height + 1);
+            using var checks = new CountedChecks();
+            var id = (await StartedCeremony(server)).SessionId;
+            var session = FrostSessionStorage.DKGSessions[id];
+            await SharedCountUsed(server);
+
+            // Every other participant's real commitment, at its place in the ceremony.
+            var sorted = session.ParticipantAddresses.OrderBy(a => a, StringComparer.Ordinal).ToList();
+            var minSigners = (ushort)FrostDkgAttestation.CeremonyThreshold(sorted.Count, session.RequiredThreshold, session.RekeyOf);
+            var set = new System.Collections.Generic.Dictionary<string, string>(StringComparer.Ordinal);
+            for (var i = 0; i < sorted.Count; i++)
+            {
+                if (sorted[i] == Globals.ValidatorAddress) { set[sorted[i]] = session.Round1Commitments[sorted[i]]; continue; }
+                var (commitment, _, error) = FrostNative.DKGRound1Generate((ushort)(i + 1), (ushort)sorted.Count, minSigners);
+                Assert.Equal(FrostNative.SUCCESS, error);
+                set[sorted[i]] = commitment;
+            }
+            var round2 = JsonConvert.SerializeObject(set);
+            var (round2Status, round2Body) = await SendFrom(server, StartedFrom, "POST", $"/frost/dkg/round2/{id}",
+                h => h[FrostDkgLeaderAuth.ContentSignatureHeader] = SignedBy(Leader, FrostDkgLeaderAuth.ContentMessage("ROUND2", id, round2)), round2);
+            Assert.True(round2Status == HttpStatusCode.OK, round2Body);
+            Assert.False(string.IsNullOrEmpty(session.Round2Secret));
+
+            var myId = FrostStartup.BuildAddressToIdentifierMap(session.ParticipantAddresses)[Globals.ValidatorAddress];
+            var dealer = sorted.First(a => a != Globals.ValidatorAddress);
+            var t = TimeUtil.GetTime();
+            var batch = JsonConvert.SerializeObject(new
+            {
+                LeaderAddress = Leader.Address, Timestamp = t, LeaderSignature = SignedBy(Leader, $"{id}.{Leader.Address}.{t}"),
+                AllGeneratedShares = new Newtonsoft.Json.Linq.JObject { [dealer] = new Newtonsoft.Json.Linq.JObject { [myId] = FrostShareCrypto.Prefix + "AAAA" }.ToString(Formatting.None) },
+            });
+            var (batchStatus, batchBody) = await SendFrom(server, StartedFrom, "POST", $"/frost/dkg/shares/{id}",
+                h => h[FrostDkgLeaderAuth.ContentSignatureHeader] = SignedBy(Leader, FrostDkgLeaderAuth.ContentMessage("SHARES", id, batch)), batch);
+            Assert.True(batchStatus == HttpStatusCode.OK, batchBody);
+        }
+
+        /// <summary>
+        /// On a counted route, a connection the FROST server placed as a funded validator's (FrostConnectionLimits) is counted
+        /// by its own address: with its network's count used by another of its addresses, the same address without the place
+        /// is refused unchecked, and the placed connection is still checked, up to its own count.
+        /// </summary>
+        [Fact]
+        public async Task OnARound2Set_AConnectionPlacedAsAFundedValidators_IsCountedByItsOwnAddress()
+        {
+            using var server = await ParticipantServer();
+            using var gate = new SignedStartsFrom(Globals.LastBlock.Height + 1);
+            using var checks = new CountedChecks();
+            const string validatorIp = "198.51.100.30";
+            var limits = new FrostConnectionLimits(() => new[] { validatorIp });
+            limits.ReadValidators();
+            using var place = limits.TryAdmit(IPAddress.Parse(validatorIp));
+            Assert.NotNull(place!.ValidatorAddress);
+            var id = (await StartedCeremony(server)).SessionId;
+            const string body = "{}";
+
+            async Task<(HttpStatusCode Status, string Body)> Bad(string from, bool placed)
+            {
+                var context = await server.SendAsync(c =>
+                {
+                    c.Request.Method = "POST";
+                    c.Request.Path = $"/frost/dkg/round2/{id}";
+                    c.Connection.RemoteIpAddress = IPAddress.Parse(from);
+                    if (placed) c.Features.Set(place);
+                    c.Request.Headers[FrostDkgLeaderAuth.ContentSignatureHeader] = SignedBy(Unfunded, FrostDkgLeaderAuth.ContentMessage("ROUND2", id, body));
+                    var bytes = System.Text.Encoding.UTF8.GetBytes(body);
+                    c.Request.Body = new System.IO.MemoryStream(bytes);
+                    c.Request.ContentLength = bytes.Length;
+                    c.Request.ContentType = "application/json";
+                });
+                using var reader = new System.IO.StreamReader(context.Response.Body);
+                return ((HttpStatusCode)context.Response.StatusCode, await reader.ReadToEndAsync());
+            }
+
+            // Another address of the validator's network uses that network's count.
+            for (var i = 0; i < FrostSignatureChecks.FailuresPerSourceAMinute; i++)
+                Assert.Equal(HttpStatusCode.Forbidden, (await Bad("198.51.100.31", placed: false)).Status);
+            Assert.Equal(HttpStatusCode.TooManyRequests, (await Bad(validatorIp, placed: false)).Status);
+
+            for (var i = 0; i < FrostSignatureChecks.FailuresPerSourceAMinute; i++)
+                Assert.Equal(HttpStatusCode.Forbidden, (await Bad(validatorIp, placed: true)).Status);
+            var refused = await Bad(validatorIp, placed: true);
+            Assert.Equal(HttpStatusCode.TooManyRequests, refused.Status);
+            Assert.Contains(FrostSignatureChecks.Busy, refused.Body);
         }
 
         private object StoreBody(V owner, V signer)
@@ -264,8 +373,12 @@ namespace VerifiedXCore.Tests
 
         private const string Shared = "192.0.2.1";
 
+        // The start and backup routes check their signatures uncounted, as they did: their honest callers may have no count
+        // of their own, and the count other networks share is not yet built to hold them. These controls pin that an honest
+        // caller of each is not blocked while that shared count is used; they are not tests of an attack.
+
         [Fact]
-        public async Task WhileTheSharedCountIsUsed_AnOwnersNodesKeyCeremonyStartIsStillTaken()
+        public async Task UncountedRoute_AnOwnersNodesKeyCeremonyStart_IsNotBlockedWhileTheSharedCountIsUsed()
         {
             using var server = await ParticipantServer();
             using var gate = new SignedStartsFrom(Globals.LastBlock.Height + 1);
@@ -287,7 +400,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public async Task WhileTheSharedCountIsUsed_ASigningStartsLeaderSignatureIsStillChecked()
+        public async Task UncountedRoute_ASigningStartsLeaderSignature_IsNotBlockedWhileTheSharedCountIsUsed()
         {
             using var server = await ParticipantServer();
             using var gate = new SignedStartsFrom(Globals.LastBlock.Height + 1);
@@ -310,7 +423,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public async Task WhileTheSharedCountIsUsed_AnOwnersBackupStoreIsStillChecked()
+        public async Task UncountedRoute_AnOwnersBackupStore_IsNotBlockedWhileTheSharedCountIsUsed()
         {
             using var server = await ParticipantServer();
             using var gate = new SignedStartsFrom(Globals.LastBlock.Height + 1);
@@ -325,7 +438,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public async Task WhileTheSharedCountIsUsed_ARecoveryRequestIsStillChecked()
+        public async Task UncountedRoute_ARecoveryRequest_IsNotBlockedWhileTheSharedCountIsUsed()
         {
             using var server = await ParticipantServer();
             using var gate = new SignedStartsFrom(Globals.LastBlock.Height + 1);
