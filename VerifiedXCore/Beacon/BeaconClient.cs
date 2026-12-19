@@ -399,7 +399,10 @@ namespace VerifiedXCore.Beacon
 
         public static async Task<BeaconResponse> Receive_New(string fileName, string TargetIP, int Port, string scUID)
         {
-            bool fileExist = File.Exists(NFTAssetFileUtility.CreateNFTAssetPath(fileName, scUID));
+            // The contract's folder is made only once the storage count has room for it (below).
+            if (!NFTAssetFileUtility.TryResolveAssetPath(fileName, scUID, false, out var saveArea))
+                throw new ArgumentException($"Unsafe NFT asset path refused. File: '{fileName}', Contract: '{scUID}'");
+            bool fileExist = File.Exists(saveArea);
             if (fileExist)
             {
                 //do nothing
@@ -407,7 +410,6 @@ namespace VerifiedXCore.Beacon
             }
             string serverIpAddress = TargetIP;
             int serverPort = Port;
-            var saveArea = NFTAssetFileUtility.CreateNFTAssetPath(fileName, scUID);
             var scuidFolder = scUID.Replace(":", "");
 
             var client = AssetDownloadClient;
@@ -428,10 +430,14 @@ namespace VerifiedXCore.Beacon
                         SCLogUtility.Log($"{noRoom}: {fileName} of {scUID} was not downloaded.", "BeaconClient.Receive_New()");
                         return new BeaconResponse { Status = -1, Description = noRoom, Refused = true };
                     }
-                    // Every byte written is taken first from the count all downloads share (AssetStorage); nothing is
-                    // asked of the beacon when the node keeps no more assets.
-                    using var storage = new AssetStorage.Reservation(Path.GetDirectoryName(Path.GetDirectoryName(saveArea)!)!);
-                    if (!storage.AnyRoom())
+                    // Every byte written, and the file's and its folder's entries, are taken first from the count all
+                    // downloads share (AssetStorage); nothing is asked of the beacon when the node keeps no more assets.
+                    var contractFolder = Path.GetDirectoryName(saveArea)!;
+                    var assetsFolder = Path.GetDirectoryName(contractFolder)!;
+                    Directory.CreateDirectory(assetsFolder);
+                    using var storage = new AssetStorage.Reservation(assetsFolder);
+                    var makesFolder = !Directory.Exists(contractFolder);
+                    if (!storage.TakeEntry(makesFolder))
                         return NoRoom();
 
                     string url = $"http://{serverIpAddress}:{serverPort}/download/{scUID}/{fileName}";
@@ -452,7 +458,7 @@ namespace VerifiedXCore.Beacon
                     const string tooLong = "The asset is longer than this node downloads";
                     if (response.Content.Headers.ContentLength > MaxAssetBytes)
                         return new BeaconResponse { Status = -1, Description = tooLong, Refused = true };
-                    if (response.Content.Headers.ContentLength is long announced && !storage.TryTake(announced))
+                    if (response.Content.Headers.ContentLength is long announced && !storage.Cover(announced))
                         return NoRoom();
 
                     // The start of the file says what it is, whatever its name: an image of a kind that is not kept is never written.
@@ -473,7 +479,9 @@ namespace VerifiedXCore.Beacon
                     // Written beside its place under a name of this download's own and moved there whole: a download that
                     // breaks off leaves no file that reads as the asset, and no other asset's file is touched. The name
                     // does not carry the asset's, so an asset whose name is as long as the file system allows still saves.
-                    var partial = Path.Combine(Path.GetDirectoryName(saveArea)!, "." + Guid.NewGuid().ToString("N") + ".part");
+                    Directory.CreateDirectory(contractFolder);
+                    if (makesFolder) storage.FolderMade();
+                    var partial = Path.Combine(contractFolder, "." + Guid.NewGuid().ToString("N") + ".part");
                     var created = false;
                     try
                     {

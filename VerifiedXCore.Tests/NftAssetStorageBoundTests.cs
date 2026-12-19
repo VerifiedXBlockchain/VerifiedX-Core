@@ -7,6 +7,9 @@ using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
 using VerifiedXCore.Beacon;
+using VerifiedXCore.Data;
+using VerifiedXCore.Models;
+using VerifiedXCore.P2P;
 using VerifiedXCore.Utilities;
 using Xunit;
 
@@ -28,6 +31,9 @@ namespace VerifiedXCore.Tests
         private readonly long _priorMaxStored = BeaconClient.MaxStoredAssetBytes;
         private readonly long _priorMinFree = BeaconClient.MinFreeDiskBytes;
         private readonly TimeSpan _priorRecountEvery = AssetStorage.RecountEvery;
+        private readonly Func<string, long> _priorFreeDisk = AssetStorage.FreeDiskBytes;
+        // The disk's free space as the count reads it: fixed, so no test depends on what else is writing to the disk.
+        private long _freeDisk = 1L << 40;
         private readonly Beacon _beacon = new();
 
         /// <summary>Stands in for the beacon: answers with a body of the asked length and counts requests and bytes read.</summary>
@@ -88,6 +94,7 @@ namespace VerifiedXCore.Tests
             Directory.CreateDirectory(_tempRoot);
             Globals.CustomPath = _tempRoot;
             BeaconClient.AssetDownloadClient = new HttpClient(_beacon);
+            AssetStorage.FreeDiskBytes = _ => _freeDisk;
             AssetStorage.ForgetCount();
         }
 
@@ -97,6 +104,7 @@ namespace VerifiedXCore.Tests
             BeaconClient.MaxStoredAssetBytes = _priorMaxStored;
             BeaconClient.MinFreeDiskBytes = _priorMinFree;
             AssetStorage.RecountEvery = _priorRecountEvery;
+            AssetStorage.FreeDiskBytes = _priorFreeDisk;
             AssetStorage.ForgetCount();
             Globals.CustomPath = _priorCustomPath;
             RemoveContractFolders();
@@ -121,23 +129,23 @@ namespace VerifiedXCore.Tests
             }
         }
 
-        /// <summary>The folder every contract's asset folder is in, and what it holds now.</summary>
+        /// <summary>The folder every contract's asset folder is in, and what it holds now as the count counts it.</summary>
         private string AssetsFolder()
         {
             var contractFolder = Path.GetDirectoryName(NFTAssetFileUtility.CreateNFTAssetPath("x", Contract()))!;
             return Path.GetDirectoryName(contractFolder)!;
         }
-        private long StoredNow() =>
-            new DirectoryInfo(AssetsFolder()).EnumerateFiles("*", new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = 0 }).Sum(f => f.Length);
+        private long StoredNow() => AssetStorage.Counted(AssetsFolder());
 
-        private async Task<(BeaconResponse Answer, string Path)> Download(long length, bool announced = true)
+        private async Task<(BeaconResponse Answer, string Path)> Download(long length, bool announced = true, string? contract = null, string name = "art.png")
         {
             _beacon.Length = length;
             _beacon.Announced = announced;
             _beacon.Served = 0;
-            var contract = Contract();
-            var answer = await BeaconClient.Receive_New("art.png", "203.0.113.9", 13338, contract);
-            return (answer, NFTAssetFileUtility.CreateNFTAssetPath("art.png", contract));
+            contract ??= Contract();
+            var answer = await BeaconClient.Receive_New(name, "203.0.113.9", 13338, contract);
+            NFTAssetFileUtility.TryResolveAssetPath(name, contract, false, out var path);
+            return (answer, path);
         }
 
         private static void AssertRefusedForRoom(BeaconResponse answer, string path)
@@ -145,7 +153,9 @@ namespace VerifiedXCore.Tests
             Assert.Equal(-1, answer.Status);
             Assert.Contains("asset storage is full", answer.Description);
             Assert.False(File.Exists(path));
-            Assert.Empty(Directory.GetFiles(Path.GetDirectoryName(path)!, "*", SearchOption.AllDirectories)); // no partial file either
+            var folder = Path.GetDirectoryName(path)!;
+            if (Directory.Exists(folder))
+                Assert.Empty(Directory.GetFiles(folder, "*", SearchOption.AllDirectories)); // no partial file either
         }
 
         [Fact]
@@ -211,13 +221,14 @@ namespace VerifiedXCore.Tests
 
             AssertRefusedForRoom(answer, path);
             Assert.Equal(0, _beacon.Requests);
+            Assert.False(Directory.Exists(Path.GetDirectoryName(path)), "a refused download made its contract's folder");
         }
 
         [Fact]
         public async Task ADownloadThatWouldLeaveTooLittleFreeDisk_IsRefused_HoweverMuchTheFolderBoundAllows()
         {
             BeaconClient.MaxStoredAssetBytes = long.MaxValue / 4;
-            BeaconClient.MinFreeDiskBytes = new DriveInfo(AssetsFolder()).AvailableFreeSpace + 64 * MiB;
+            BeaconClient.MinFreeDiskBytes = _freeDisk + 64 * MiB;
 
             var (answer, path) = await Download(3);
 
@@ -234,13 +245,105 @@ namespace VerifiedXCore.Tests
         {
             BeaconClient.MaxStoredAssetBytes = long.MaxValue / 4;
             // 1 MiB of free space above the floor; the asset is longer.
-            BeaconClient.MinFreeDiskBytes = new DriveInfo(AssetsFolder()).AvailableFreeSpace - 1 * MiB;
+            BeaconClient.MinFreeDiskBytes = _freeDisk - 1 * MiB;
 
             var (answer, path) = await Download(assetMiB * MiB, announced);
 
             AssertRefusedForRoom(answer, path);
             if (announced)
                 Assert.Equal(0, _beacon.Served);
+        }
+
+        /// <summary>
+        /// Each file and folder fills the bound by what it occupies on disk, at least one entry, not by its length: many
+        /// empty or tiny assets stop at the bound as a few long ones do. The assets that fit are saved whole.
+        /// </summary>
+        [Theory]
+        [InlineData(0L)]
+        [InlineData(1L)]
+        [InlineData(100L)]
+        public async Task ManyEmptyOrTinyAssets_FillTheBoundByWhatTheyOccupy_AndStopThere(long length)
+        {
+            BeaconClient.MinFreeDiskBytes = 0;
+            BeaconClient.MaxStoredAssetBytes = StoredNow() + 1 * MiB;
+            var contract = Contract();
+
+            var answers = new List<(BeaconResponse Answer, string Path)>();
+            for (var i = 0; i < 100; i++)
+                answers.Add(await Download(length, contract: contract, name: $"a{i}.png"));
+
+            // 1 MiB is 64 entries: the contract's folder and 63 assets (a few fewer if something else writes to the
+            // node's asset folder meanwhile). Those that fit come first, and every one after them is refused.
+            var fits = answers.TakeWhile(a => a.Answer.Status == 1).Count();
+            Assert.InRange(fits, (int)(1 * MiB / AssetStorage.EntryBytes) - 4, (int)(1 * MiB / AssetStorage.EntryBytes) - 1);
+            foreach (var (answer, path) in answers.Take(fits))
+            {
+                Assert.Equal(1, answer.Status);
+                Assert.Equal(length, new FileInfo(path).Length);
+            }
+            foreach (var (answer, path) in answers.Skip(fits))
+            {
+                Assert.Equal(-1, answer.Status);
+                Assert.Contains("asset storage is full", answer.Description);
+                Assert.False(File.Exists(path));
+            }
+            Assert.Equal(fits, Directory.GetFiles(Path.GetDirectoryName(answers[0].Path)!, "*", SearchOption.AllDirectories).Length); // no partial file either
+            Assert.True(StoredNow() <= BeaconClient.MaxStoredAssetBytes + AssetStorage.EntryBytes); // the folder StoredNow makes
+        }
+
+        /// <summary>
+        /// An owner's request to the beacon for its assets checks their names and makes no folder: the folder is made by the
+        /// download that saves an asset in it, once there is room.
+        /// </summary>
+        [Fact]
+        public async Task AnAssetDownloadRequest_MakesNoAssetFolder_AndStillRefusesAnUnsafeName()
+        {
+            DbContext.Initialize();
+            try
+            {
+                BeaconReference.SaveBeaconReference(new BeaconReference { Reference = "test-reference", CreateDate = DateTime.UtcNow });
+                var contract = Contract();
+                SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei { SmartContractUID = contract, OwnerAddress = "xTestOwner" });
+
+                await P2PClient.BeaconDownloadRequest(new List<string>(), new List<string> { "art.png", "notes.txt" }, contract, preSigned: "signed");
+
+                NFTAssetFileUtility.TryResolveAssetPath("art.png", contract, false, out var path);
+                Assert.False(Directory.Exists(Path.GetDirectoryName(path)), "the request made the contract's asset folder");
+                await Assert.ThrowsAsync<ArgumentException>(() => P2PClient.BeaconDownloadRequest(new List<string>(), new List<string> { "../art.png" }, contract, preSigned: "signed"));
+            }
+            finally { try { DbContext.CloseDB(); } catch { } }
+        }
+
+        [Theory]
+        [InlineData(0L, 16 * 1024L)]
+        [InlineData(1L, 16 * 1024L)]
+        [InlineData(16 * 1024L, 16 * 1024L)]
+        [InlineData(16 * 1024L + 1, 20 * 1024L)]
+        [InlineData(4 * 1024 * 1024L, 4 * 1024 * 1024L)]
+        public void AFile_IsCountedAtItsWholeBlocks_AndAtLeastOneEntry(long length, long counted) =>
+            Assert.Equal(counted, AssetStorage.Occupied(length));
+
+        /// <summary>
+        /// The disk's free space is read again at each download, so files that fill the disk faster than they are counted
+        /// (a file system with larger blocks, another program) cannot take it past the floor between two readings.
+        /// </summary>
+        [Fact]
+        public async Task TheFreeDisk_IsReadAgainAtEachDownload()
+        {
+            BeaconClient.MaxStoredAssetBytes = long.MaxValue / 4;
+            BeaconClient.MinFreeDiskBytes = _freeDisk - 64 * MiB;
+
+            Assert.Equal(1, (await Download(3)).Answer.Status);
+
+            // The disk fills by other means to just above the floor: less than the next asset's entries.
+            _freeDisk = BeaconClient.MinFreeDiskBytes + AssetStorage.EntryBytes;
+            var (answer, path) = await Download(3);
+            AssertRefusedForRoom(answer, path);
+            Assert.Equal(1, _beacon.Requests);
+
+            // Freed again, the next download is kept.
+            _freeDisk = BeaconClient.MinFreeDiskBytes + 64 * MiB;
+            Assert.Equal(1, (await Download(3)).Answer.Status);
         }
 
         [Fact]
