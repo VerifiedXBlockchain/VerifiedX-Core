@@ -196,11 +196,13 @@ namespace VerifiedXCore.Tests
             var priorSynced = Globals.IsChainSynced;
             Globals.IsChainSynced = true;
             using var gate = new System.Threading.ManualResetEventSlim(false);
+            using var started = new System.Threading.ManualResetEventSlim(false);
             var runs = new List<(long From, long To)>();
             var told = new List<string>();
             SeatNotices.BeforeRunForTests = (from, to) =>
             {
                 lock (runs) { runs.Add((from, to)); told.AddRange(SeatNotices.LastLinesForTests ?? new List<string>()); }
+                started.Set();
                 gate.Wait(TimeSpan.FromSeconds(30));
             };
             try
@@ -213,6 +215,7 @@ namespace VerifiedXCore.Tests
 
                 Bond("xFirst", 2_051);
                 Assert.True(await BlockValidatorService.ApplyStateAsync(At(2_051)));       // returns with the runner held
+                Assert.True(started.Wait(TimeSpan.FromSeconds(30)));                       // the runner has taken 2,051 alone
                 Bond("xSecond", 2_052);
                 Assert.True(await BlockValidatorService.ApplyStateAsync(At(2_052)));
                 Bond("xThird", 2_053);
