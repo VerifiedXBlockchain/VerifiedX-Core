@@ -421,14 +421,27 @@ namespace VerifiedXCore.Services
                     if (EntryLimitRefusal(txRequest, dataReaderHeight) is { } shieldEntryLimitRefusal)
                         return (false, shieldEntryLimitRefusal);
                     if (dataReaderHeight >= Globals.ShieldContractsNamedHeight
-                        && LedgerIntegrityRules.ReferencedContractUids(txRequest).Count > PrivateTransactionValidatorService.MaxContractsNamed)
+                        && LedgerIntegrityRules.ReferencedContractUids(txRequest, anyValue: true).Count > PrivateTransactionValidatorService.MaxContractsNamed)
                         return (false, PrivateTransactionValidatorService.TooManyShieldContractsNamedReason);
                 }
                 // An unshield or private transfer is authorized only by its proof, checked last: from the height, the
                 // contracts its Data names are counted before any is looked up (a new rule, not a reordering).
-                else if (dataReaderHeight >= Globals.PrivateTxContractsNamedHeight
-                    && LedgerIntegrityRules.ReferencedContractUids(txRequest).Count > PrivateTransactionValidatorService.MaxContractsNamed)
-                    return (false, PrivateTransactionValidatorService.TooManyContractsNamedReason);
+                else
+                {
+                    // From Globals.PrivateTxEntryLimitsHeight, before any lookup: no more inputs than a transfer may carry
+                    // (the holder limit reads them as a transfer's and looks up the vault of each), and the contracts counted
+                    // whatever their fields' values (a number is read as a UID and looked up). New rules.
+                    if (dataReaderHeight >= Globals.PrivateTxEntryLimitsHeight)
+                    {
+                        if (TransferInputsRead(txRequest) is { Count: > Bitcoin.Services.VBTCService.MaxMultiTransferInputs })
+                            return (false, $"A vBTC transfer carries at most {Bitcoin.Services.VBTCService.MaxMultiTransferInputs} inputs.");
+                        if (LedgerIntegrityRules.ReferencedContractUids(txRequest, anyValue: true).Count > PrivateTransactionValidatorService.MaxContractsNamed)
+                            return (false, PrivateTransactionValidatorService.TooManyContractsNamedReason);
+                    }
+                    if (dataReaderHeight >= Globals.PrivateTxContractsNamedHeight
+                        && LedgerIntegrityRules.ReferencedContractUids(txRequest).Count > PrivateTransactionValidatorService.MaxContractsNamed)
+                        return (false, PrivateTransactionValidatorService.TooManyContractsNamedReason);
+                }
             }
             else if (VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(txRequest.TransactionType))
             {

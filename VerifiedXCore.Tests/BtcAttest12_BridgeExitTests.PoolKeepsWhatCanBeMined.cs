@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
 using Newtonsoft.Json;
@@ -263,6 +264,34 @@ namespace VerifiedXCore.Tests
                 Assert.True((await Verify(exitNaming, Tip + 1)).Ok);                     // a block takes it, as before
                 Assert.StartsWith(BridgeIntraBlockGuard.NamesLockItDoesNotDrawPrefix, MempoolEvictionUtility.SenderLimitRefusal(exitNaming));
                 Assert.Null(MempoolEvictionUtility.SenderLimitRefusal(exit));
+
+                // An exit as the caster's own builder makes it is sent and taken into the pool.
+                var built = await AsTheHandler(async () =>
+                {
+                    var burn = NewBurn();
+                    var now = TimeUtil.GetTime();
+                    BaseBridgeService.BurnEventsForTests = (_, vfx) => vfx
+                        ? (false, null, "No matching burn event emitted by the bridge contract")
+                        : (true, new BaseBridgeService.BurnEventInfo { AmountSats = 200_000, Destination = BtcDest, Burner = Burner }, "");
+                    var votes = Signers.Select(v => new CasterConsensusVote
+                    {
+                        CasterAddress = v.Address, BaseBurnTxHash = burn, BurnType = "BTC_EXIT", Timestamp = now,
+                        Signature = VerifiedXCore.Services.SignatureService.CreateSignature(BridgeCasterConsensus.BuildBoundVoteMessage(burn, "BTC_EXIT", 200_000, BtcDest, now), v.Key, v.Pub),
+                    }).ToList();
+                    return await VBTCService.CreateBridgeExitToBTCTx(Caster.Address, 0.002M, BtcDest, burn,
+                        new List<PoolUnlockAllocation> { new() { LockId = othersLock, SmartContractUID = vault.Uid, UnlockAmount = 0.002M } }, null, votes);
+                });
+                Assert.True(built.Success, built.TxHashOrError);
+                var builtExit = TransactionData.GetPool().FindOne(t => t.Hash == built.TxHashOrError);
+                Assert.NotNull(builtExit);
+                Assert.Null(BridgeIntraBlockGuard.NamesLockItDoesNotDrawRefusal(builtExit));
+
+                // A bridge unlock draws on its LockId: one carrying Allocations is refused by the pool, one without is not.
+                var unlockData = new JObject { ["Function"] = "VBTCBridgeUnlock()", ["ContractUID"] = vault.Uid, ["LockId"] = lockId, ["Amount"] = 0.001M, ["AmountSats"] = 100_000L };
+                Assert.Null(BridgeIntraBlockGuard.NamesLockItDoesNotDrawRefusal(SignedBy(Caster, Caster.Address, TransactionType.VBTC_V2_BRIDGE_UNLOCK, unlockData, free: true)));
+                unlockData["Allocations"] = JArray.FromObject(new[] { new PoolUnlockAllocation { LockId = othersLock, SmartContractUID = vault.Uid, UnlockAmount = 0.001M } });
+                Assert.StartsWith(BridgeIntraBlockGuard.NamesLockItDoesNotDrawPrefix,
+                    MempoolEvictionUtility.SenderLimitRefusal(SignedBy(Caster, Caster.Address, TransactionType.VBTC_V2_BRIDGE_UNLOCK, unlockData, free: true)));
             }
             finally
             {

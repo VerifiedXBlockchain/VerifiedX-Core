@@ -350,10 +350,20 @@ namespace VerifiedXCore.Tests
             CacheTip.StateApplied();
             Assert.Null(cache.Get("row-3", out _));                                // dropped once another block's state is applied
 
+            // Through a block's own apply: a value read before it is not kept after it, nor one kept before it used.
+            Assert.Null(cache.Get("row-4", out var beforeBlock));
+            cache.Put("row-4", "read before the block", beforeBlock);
+            Assert.Equal("read before the block", cache.Get("row-4", out var stillBefore));
+            BlockValidatorService.ApplyStateAsync(new Block { Height = Height + 1, Hash = "next", Timestamp = TimeUtil.GetTime(), Transactions = new List<Transaction>() })
+                .GetAwaiter().GetResult();
+            Assert.Null(cache.Get("row-4", out _));
+            cache.Put("row-5", "read before the block", stillBefore);
+            Assert.Null(cache.Get("row-5", out _));
+
             // Full: one more starts it again, so it keeps working while rows come and go.
             cache.Get(null, out var now);
-            for (var i = 0; i < Globals.MaxMempoolEntries; i++) cache.Put("fill-" + i, "x", now);
-            Assert.Equal(Globals.MaxMempoolEntries, cache.Count);
+            for (var i = 0; i < PerTipCache<string>.Capacity; i++) cache.Put("fill-" + i, "x", now);
+            Assert.Equal(2 * Globals.MaxMempoolEntries, cache.Count);
             cache.Put("one-more", "y", now);
             Assert.Equal(1, cache.Count);
             Assert.Equal("y", cache.Get("one-more", out _));

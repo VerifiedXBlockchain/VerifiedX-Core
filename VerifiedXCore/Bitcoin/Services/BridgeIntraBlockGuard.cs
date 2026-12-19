@@ -281,7 +281,8 @@ namespace VerifiedXCore.Bitcoin.Services
         /// - a burn refund carrying Allocations or LockId: it draws on no lock and its own rules read neither field;
         /// - a pool unlock carrying an outer LockId: it draws on its allocations, and its own rules do not read that field;
         /// - an exit to Bitcoin whose outer LockId is not one of its allocations' locks: it draws on its allocations, and
-        ///   its builder writes the first allocation's lock there.
+        ///   its builder writes the first allocation's lock there;
+        /// - a bridge unlock carrying Allocations: it draws on its LockId, and its rules and its builder never use them.
         /// None of these is sent by an honest caster. The fields are found as TryRegister finds them (its two readers differ
         /// only in how they read a date-shaped value). What a block may carry is unchanged.
         /// </summary>
@@ -289,7 +290,7 @@ namespace VerifiedXCore.Bitcoin.Services
         {
             if (tx == null || string.IsNullOrWhiteSpace(tx.Data)
                 || tx.TransactionType is not (TransactionType.VBTC_V2_BRIDGE_BURN_REFUND or TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK
-                    or TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC))
+                    or TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC or TransactionType.VBTC_V2_BRIDGE_UNLOCK))
                 return null;
             JObject jobj;
             try { jobj = ConsensusData.ParseObjectNoDates(tx.Data); }
@@ -302,6 +303,10 @@ namespace VerifiedXCore.Bitcoin.Services
                 case TransactionType.VBTC_V2_BRIDGE_BURN_REFUND:
                     return jobj.ContainsKey("Allocations") || jobj.ContainsKey("LockId")
                         ? $"{RefundNamesLocksPrefix}: a refund draws on no lock and carries no Allocations or LockId."
+                        : null;
+                case TransactionType.VBTC_V2_BRIDGE_UNLOCK:
+                    return jobj.ContainsKey("Allocations")
+                        ? $"{NamesLockItDoesNotDrawPrefix}: a bridge unlock draws on its LockId and carries no Allocations."
                         : null;
                 case TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK:
                     return jobj.ContainsKey("LockId")

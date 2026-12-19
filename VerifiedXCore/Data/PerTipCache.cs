@@ -29,8 +29,8 @@ namespace VerifiedXCore.Data
     /// state it was read against (<see cref="CacheTip"/>): a value read against one tip (its rules' heights, the state it
     /// looked up) is used only while that tip stands and no block's state has been applied since, and everything kept is
     /// dropped when either changes. A value is kept only if the tip has not moved since its read began. Holds at most
-    /// <see cref="Globals.MaxMempoolEntries"/> values: one more starts it again empty, so rows that left the pool cannot
-    /// fill it for good. Node-local.
+    /// <see cref="Capacity"/> values: one more starts it again empty, so rows that left the pool cannot fill it for good.
+    /// Node-local.
     /// </summary>
     internal sealed class PerTipCache<T> where T : class
     {
@@ -58,10 +58,14 @@ namespace VerifiedXCore.Data
             lock (_gate)
             {
                 if (!AtCurrentTip().Same(readAt)) return;
-                if (_values.Count >= Math.Max(1, Globals.MaxMempoolEntries) && !_values.ContainsKey(hash)) _values.Clear();
+                if (_values.Count >= Capacity && !_values.ContainsKey(hash)) _values.Clear();
                 _values[hash] = value;
             }
         }
+
+        /// <summary>The most values kept: twice the pool's entries, so rows coming and going between blocks do not keep
+        /// starting it again.</summary>
+        public static int Capacity => 2 * Math.Max(1, Globals.MaxMempoolEntries);
 
         /// <summary>The number of values kept at the current tip.</summary>
         public int Count

@@ -1946,6 +1946,19 @@ namespace VerifiedXCore
         public static long ShieldContractsNamedHeight = long.MaxValue;
         public const long ShieldContractsNamedTestnetHeight = long.MaxValue;
 
+        /// <summary>
+        /// From this height an unshield or private transfer carries no more transfer inputs than MaxMultiTransferInputs, and
+        /// the contracts it names are counted whatever the value of each contract field (a number too) against
+        /// PrivateTransactionValidatorService.MaxContractsNamed, both before any is looked up (TransactionValidatorService.
+        /// VerifyTX): the holder limit reads a transfer's inputs from such a transaction's data and looks up the vault of
+        /// each, and the count from PrivateTxContractsNamedHeight passed over a field whose value is not a string. An honest
+        /// one carries no inputs and names one contract at most. A node without the rule accepts a block with such a
+        /// transaction that a node with it refuses, so every producer upgrades before the height is set.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it.
+        /// </summary>
+        public static long PrivateTxEntryLimitsHeight = long.MaxValue;
+        public const long PrivateTxEntryLimitsTestnetHeight = long.MaxValue;
+
         /// <summary>Blocks between checkpoints: about ten minutes, so a withdrawal waits 13 to 23 minutes for its request to be final.</summary>
         public static long FinalityEpochBlocks = FinalityEpochStandardBlocks;
         public const long FinalityEpochStandardBlocks = 50L;

@@ -827,5 +827,52 @@ namespace VerifiedXCore.Tests
             }
             finally { Globals.PrivateTxContractsNamedHeight = prior; }
         }
+
+        /// <summary>
+        /// From Globals.PrivateTxEntryLimitsHeight an unshield or private transfer is held, before any lookup, to the inputs a
+        /// transfer may carry and to the contracts it may name counted whatever their fields' values: numbers in contract
+        /// fields passed the count by name, and the holder limit read them as inputs and looked up a vault for each. Below
+        /// the height each is judged as before.
+        /// </summary>
+        [Fact]
+        public async Task FromTheHeight_AProofAuthorizedPrivateTransaction_IsHeldToTheInputCapAndANumericContractCount_BeforeAnyLookup()
+        {
+            var prior = (Globals.PrivateTxEntryLimitsHeight, Globals.PrivateTxContractsNamedHeight);
+            try
+            {
+                await Start();
+                await CreateVault(H1 + 1);
+                var cap = $"carries at most {VBTCService.MaxMultiTransferInputs} inputs";
+                var tooMany = VerifiedXCore.Privacy.PrivateTransactionValidatorService.TooManyContractsNamedReason;
+                var max = VerifiedXCore.Privacy.PrivateTransactionValidatorService.MaxContractsNamed;
+                var inputs = PrivateTransfer(new
+                {
+                    Function = VBTCService.MultiTransferFunction,
+                    Inputs = Enumerable.Range(0, 200).Select(i => new { SCUID = i, Amount = 0.00001M }).ToArray(),
+                });
+                Assert.True(inputs.Data!.Length <= Globals.MaxPrivateTxDataSize);
+                var numbers = PrivateTransfer(new { Entries = Enumerable.Range(0, max + 1).Select(i => new { SCUID = i }).ToArray() });
+                // The count by name passes over both: numbers are not names.
+                Globals.PrivateTxContractsNamedHeight = 1;
+                Assert.True(LedgerIntegrityRules.ReferencedContractUids(numbers).Count <= max);
+
+                Globals.PrivateTxEntryLimitsHeight = Tip + 1;
+                await RefusedWithoutHeaderReads(inputs, cap);
+                await RefusedWithoutHeaderReads(numbers, tooMany);
+
+                // Below the height: not refused for either (their own rules judge them, as before).
+                Globals.PrivateTxEntryLimitsHeight = Tip + 2;
+                foreach (var tx in new[] { inputs, numbers })
+                {
+                    var (_, inBlock) = await Verify(tx, Tip + 1);
+                    var (_, atAdmission) = await TransactionValidatorService.VerifyTX(tx);
+                    Assert.DoesNotContain(cap, inBlock);
+                    Assert.DoesNotContain(cap, atAdmission);
+                    Assert.NotEqual(tooMany, inBlock);
+                    Assert.NotEqual(tooMany, atAdmission);
+                }
+            }
+            finally { (Globals.PrivateTxEntryLimitsHeight, Globals.PrivateTxContractsNamedHeight) = prior; }
+        }
     }
 }

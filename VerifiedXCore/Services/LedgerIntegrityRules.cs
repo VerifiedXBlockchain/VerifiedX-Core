@@ -2335,18 +2335,30 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>Every contract UID named in the transaction data (any depth), plus the debit keys (privacy payloads).</summary>
-        public static HashSet<string> ReferencedContractUids(Transaction tx)
+        public static HashSet<string> ReferencedContractUids(Transaction tx) => ReferencedContractUids(tx, anyValue: false);
+
+        /// <summary>
+        /// <see cref="ReferencedContractUids(Transaction)"/>, and with <paramref name="anyValue"/> also each contract field whose
+        /// value is not a string (a number, an object), counted by its JSON text: a typed reader turns such a value into a
+        /// UID and looks it up, though the lookups by name above pass over it.
+        /// </summary>
+        public static HashSet<string> ReferencedContractUids(Transaction tx, bool anyValue)
         {
             var uids = new HashSet<string>(StringComparer.Ordinal);
             try
             {
                 var root = Newtonsoft.Json.Linq.JToken.Parse(tx.Data);
                 foreach (var prop in (root as Newtonsoft.Json.Linq.JContainer)?.Descendants().OfType<Newtonsoft.Json.Linq.JProperty>() ?? Enumerable.Empty<Newtonsoft.Json.Linq.JProperty>())
-                    if (UidFieldNames.Contains(prop.Name) && prop.Value.Type == Newtonsoft.Json.Linq.JTokenType.String)
+                {
+                    if (!UidFieldNames.Contains(prop.Name)) continue;
+                    if (prop.Value.Type == Newtonsoft.Json.Linq.JTokenType.String)
                     {
                         var v = (string?)prop.Value;
                         if (!string.IsNullOrEmpty(v)) uids.Add(v);
                     }
+                    else if (anyValue && prop.Value.Type != Newtonsoft.Json.Linq.JTokenType.Null)
+                        uids.Add("\u0000" + prop.Value.ToString(Newtonsoft.Json.Formatting.None)); // apart from any string UID
+                }
             }
             catch { }
             foreach (var (key, _) in SameBlockDebitGuard.GetDebits(tx))
