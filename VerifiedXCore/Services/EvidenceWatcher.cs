@@ -516,8 +516,8 @@ namespace VerifiedXCore.Services
                 var bare = WithoutSignatures(record);
                 // Two thirds of the electorate each checked the stall before they signed: a record that ratifies opened.
                 var ratified = verified.Count >= epoch.RatifyNeeded;
-                var openRung = 0;
-                var opened = ratified || VreeElection.NeverOpenedRefusal(record, out openRung) == null;
+                // The rungs its stall opened size the store for a ratified record too.
+                var opened = VreeElection.NeverOpenedRefusal(record, out var openRung) == null || ratified;
                 foreach (var sig in verified.Take(epoch.RatifyNeeded))
                 {
                     if (string.IsNullOrEmpty(sig?.SignerAddress) || string.IsNullOrEmpty(sig.Signature) || !epoch.Electors.ContainsKey(sig.SignerAddress)) continue;
@@ -527,6 +527,12 @@ namespace VerifiedXCore.Services
                     lock (ElectionLock)
                     {
                         first = elections.FindById(key);
+                        if (first != null && ratified && !first.Ratified && string.Equals(first.Payload, payload, StringComparison.Ordinal))
+                        {
+                            // The text kept alone is the one this record ratified with: its epoch opened, whatever this node reads.
+                            first.Ratified = true;
+                            elections.Update(first);
+                        }
                         if (first == null)
                         {
                             if (!opened) continue;

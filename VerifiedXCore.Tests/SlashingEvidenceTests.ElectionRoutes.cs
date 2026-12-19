@@ -439,6 +439,92 @@ namespace VerifiedXCore.Tests
             finally { restore(); EvidenceWatcher.ElectionTextsFloorForTests = null; }
         }
 
+        /// <summary>Rung <paramref name="rung"/> passing over the first ranked candidate, ratified: signed by <paramref name="by"/>, as many as ratify.</summary>
+        private static CasterMembershipRecord RatifiedBy(long effective, int rung, params V[] by)
+        {
+            var r = Passing(effective, rung, 0);
+            var payload = CasterMembershipStore.CanonicalPayload(r);
+            r.Signatures = by.Select(v => new RecordSignature { SignerAddress = v.Address, Signature = SignatureService.CreateSignature(payload, v.Key, v.Pub) })
+                .OrderBy(x => x.SignerAddress, StringComparer.Ordinal).ToList();
+            Assert.Equal(EpochOf(effective).RatifyNeeded, r.Signatures.Count);
+            return r;
+        }
+
+        /// <summary>
+        /// Ratified records for 20 rungs of a two-hour stall come in through the probe route, each with as many signatures as
+        /// ratify: 80 texts, past a store whose least size is 16 and past eight for each elector. The store is sized by the rungs
+        /// the stall opened for ratified records too, so every text is kept, and one signer's other text for rung 15 pairs.
+        /// </summary>
+        [Fact]
+        public async Task RatifiedRecordsOfALongStall_AllKeepTheirTexts_AndAHighRungPairs()
+        {
+            var restore = SchemeTwo();
+            EvidenceWatcher.ElectionTextsFloorForTests = 16;
+            try
+            {
+                await StartTheChain(3);
+                var start = Tip;
+                await Craft(Ordinary(16).Concat(Stall).Concat(Ordinary(4)));
+                EvidenceWatcher.ForgetForTests();
+                var stall = Tip - 6;
+                ElectionsFrom(start + 10);
+                var signers = new[] { Signers[1], Signers[2], Signers[3], Casters[3] };
+                await AsValidator(Signers[0], async () =>
+                {
+                    for (var rung = 1; rung <= 20; rung++) await Probe(RatifiedBy(stall + 1, rung, signers));
+                    Assert.Equal(80, ElectionTexts().Count);
+                    Assert.All(ElectionTexts(), x => Assert.True(x.Ratified));
+                    await Probe(SignedBy(Passing(stall + 1, 15, 1), signers[0]));
+                });
+                PairOf(signers[0], stall, 15);
+            }
+            finally { restore(); EvidenceWatcher.ElectionTextsFloorForTests = null; }
+        }
+
+        /// <summary>
+        /// A lone text kept while the chain stalled at the tip, then seen in a record that ratified, is marked ratified on the
+        /// row kept. The chain then moved on in a second (the blocks read no stall there), and after a restart the store's
+        /// cleanup keeps that row; another elector's lone text for the same election, never ratified, is dropped.
+        /// </summary>
+        [Fact]
+        public async Task ALoneTextLaterSeenRatified_SurvivesTheCleanupAfterARestart()
+        {
+            var priorAdded = Globals.LastBlockAddedTimestamp;
+            var restore = SchemeTwo();
+            try
+            {
+                await StartTheChain(3);
+                var start = Tip;
+                await Craft(Ordinary(16), ending: StoodSeconds);
+                EvidenceWatcher.ForgetForTests();
+                ElectionsFrom(start + 10);
+                Globals.LastBlockAddedTimestamp -= StoodSeconds;   // this node took the tip as it was crafted, and has waited since
+                var (alone, never) = (Signers[2], Casters[4]);
+                var others = new[] { Signers[1], Signers[3], Casters[3] };
+                var effective = Tip + 1;
+                await AsValidator(Signers[0], async () =>
+                {
+                    await Probe(SignedBy(Passing(effective, 1, 0), alone));
+                    await Probe(SignedBy(Passing(effective, 2, 0), never));
+                    Assert.False(Assert.Single(ElectionTexts(alone)).Ratified);
+
+                    // The same text, now in a record that ratified (as the block that ends the stall carries it).
+                    var ratified = RatifiedBy(effective, 1, others.Append(alone).ToArray());
+                    var (epoch, prev) = (EpochOf(effective), MembershipChain.ChainBefore(effective)!.Last());
+                    Assert.Null(VreeElection.ContentRefusal(epoch, prev, ratified));
+                    Assert.True(Assert.Single(ElectionTexts(alone)).Ratified);
+
+                    for (var i = 0; i < 3; i++) Assert.True(await Take(Next()));
+                    Assert.Contains($"did not stall at {effective - 1}", VreeElection.NeverOpenedRefusal(Passing(effective, 2, 0)));
+                    EvidenceWatcher.ForgetForTests();   // as a restart
+                    Assert.Equal(4, EvidenceWatcher.ElectionTextsHeldForTests());   // the four signers of the ratified record
+                });
+                Assert.Equal(1, ElectionTextsOf(alone));
+                Assert.Equal(0, ElectionTextsOf(never));
+            }
+            finally { restore(); Globals.LastBlockAddedTimestamp = priorAdded; }
+        }
+
         /// <summary>
         /// An elector's first text for one stall's epoch stays when it then signs ten lone texts for a later stall's epoch: they
         /// take room only of a full store. Its second text for the first rung then pairs.

@@ -1233,16 +1233,34 @@ namespace VerifiedXCore.Services
         /// </summary>
         public static string? NeverOpenedRefusal(CasterMembershipRecord? r) => NeverOpenedRefusal(r, out _);
 
-        /// <summary>As <see cref="NeverOpenedRefusal(CasterMembershipRecord?)"/>, and the highest rung signed in the record's epoch by rule 6 (-1 when not read: a record not judged, or refused).</summary>
+        /// <summary>As <see cref="NeverOpenedRefusal(CasterMembershipRecord?)"/>, and the highest rung signed in the record's epoch by rule 6, read for every record whose blocks this node holds, also one it does not refuse for another reason (-1 when the stand opened no election, or cannot be read).</summary>
         public static string? NeverOpenedRefusal(CasterMembershipRecord? r, out int openRung)
         {
             openRung = -1;
-            if (r == null || !IsElectionRecord(r) || (r.ChangeType == ScheduledRotationChangeType && r.Rung == 0)) return null;
+            if (r == null || !IsElectionRecord(r)) return null;
             var tip = Globals.LastBlock;
             var effective = r.EffectiveFromHeight;
-            var rotation = r.ChangeType == ScheduledRotationChangeType;
             if (tip == null || tip.Height < 0 || !Active(effective)) return null;
+            var refusal = StandRefusal(r, tip, out openRung, out var carrier);
+            // Measured first, so the rungs a stall opened are known for the records that open their epoch whatever it reads.
+            if (refusal == null || (r.ChangeType == ScheduledRotationChangeType && r.Rung == 0)) return null;
             if (CasterMembershipStore.GetBySeq(r.RecordSeq) is { } held && string.Equals(held.RecordHash, r.RecordHash, StringComparison.OrdinalIgnoreCase)) return null;
+            if (carrier?.MembershipRecord != null && string.Equals(carrier.MembershipRecord.RecordHash, r.RecordHash, StringComparison.OrdinalIgnoreCase)) return null;
+            return refusal;
+        }
+
+        /// <summary>
+        /// The stall reading of <see cref="NeverOpenedRefusal(CasterMembershipRecord?, out int)"/>: why the tip did not stand long
+        /// enough at the block before <paramref name="r"/>'s effective height for its rung, or null; <paramref name="openRung"/> is
+        /// the highest rung signed there by rule 6 when the stand opened an election (-1 otherwise); <paramref name="carrier"/>
+        /// this node's block at the effective height, when it holds one at or below the tip.
+        /// </summary>
+        private static string? StandRefusal(CasterMembershipRecord r, Block tip, out int openRung, out Block? carrier)
+        {
+            openRung = -1;
+            carrier = null;
+            var effective = r.EffectiveFromHeight;
+            var rotation = r.ChangeType == ScheduledRotationChangeType;
             if (effective > tip.Height + 1) return $"this node does not hold block {effective - 1}, where its stall would be";
             long stood;
             if (effective == tip.Height + 1)
@@ -1250,12 +1268,10 @@ namespace VerifiedXCore.Services
                 stood = StallSeconds();
                 if (stood < ElectSeconds) return $"the chain is not stalled at {tip.Height}: it has stood {stood}s, and an election opens at {ElectSeconds}s";
                 var openNow = ClockRungAt(TipTimestampAgeSeconds(), rotation);
-                if (r.Rung > openNow + 1) return $"rung {r.Rung} is not open at {tip.Height}: the tip's age opens rung {openNow}";
                 openRung = openNow + 1;
-                return null;
+                return r.Rung > openNow + 1 ? $"rung {r.Rung} is not open at {tip.Height}: the tip's age opens rung {openNow}" : null;
             }
-            var carrier = BlockAt(effective);
-            if (carrier?.MembershipRecord != null && string.Equals(carrier.MembershipRecord.RecordHash, r.RecordHash, StringComparison.OrdinalIgnoreCase)) return null;
+            carrier = BlockAt(effective);
             var stalled = BlockAt(effective - 1);
             long? arrived = carrier == null ? null
                 : effective < tip.Height ? (BlockAt(effective + 1)?.Timestamp is { } next
@@ -1265,9 +1281,8 @@ namespace VerifiedXCore.Services
             stood = arrived.Value - stalled.Timestamp;
             if (stood < ElectSeconds) return $"the chain did not stall at {effective - 1}: it stood {stood}s there, and an election opens at {ElectSeconds}s";
             var open = ClockRungAt(stood, rotation);
-            if (r.Rung > open + 1) return $"rung {r.Rung} never opened at {effective - 1}: the chain stood {stood}s there, which opens rung {open}";
             openRung = open + 1;
-            return null;
+            return r.Rung > open + 1 ? $"rung {r.Rung} never opened at {effective - 1}: the chain stood {stood}s there, which opens rung {open}" : null;
         }
 
         /// <summary>
