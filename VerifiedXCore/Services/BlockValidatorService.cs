@@ -676,6 +676,45 @@ namespace VerifiedXCore.Services
         private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (long Height, string Fingerprint)> _refusedForItsContents = new(StringComparer.Ordinal);
         private const long RefusedForItsContentsKeptBlocks = 100;
 
+        /// <summary>
+        /// S3C §0, below VbtcWithdrawalConcurrencyHeight: why a withdrawal request is refused as a second one for a contract in
+        /// its block (each contract it draws on noted in <paramref name="seen"/>), or null. This node failing to read a
+        /// contract (its store) refuses it, as no verdict on the block: watched as this node's fault (NodeStateFaultException),
+        /// the refusal blames no producer and counts towards no restore. Before, it skipped the guard, and this node could take
+        /// a block its peers refuse. Anything else thrown is the request's own and the same on every node: the guard's verdict
+        /// stays as it always was for the blocks it judges (mainnet below the height; testnet never runs it).
+        /// </summary>
+        internal static string? OnePerContractRefusal(Transaction tx, HashSet<string> seen)
+        {
+            try
+            {
+                var wScUID = JObject.Parse(tx.Data)["ContractUID"]?.ToObject<string>();
+                // Keyed by the stored contract's UID (LiteDB lookups ignore case and invisible characters).
+                if (!string.IsNullOrEmpty(wScUID))
+                    wScUID = SmartContractStateTrei.GetSmartContractState(wScUID)?.SmartContractUID ?? wScUID;
+                if (!string.IsNullOrEmpty(wScUID))
+                    return seen.Add(wScUID) ? null : $"Duplicate withdrawal request for contract {wScUID} within block.";
+                // Multi-contract request: no top-level ContractUID, so the serialization must register EVERY input contract,
+                // otherwise two multi requests drawing on the same vault could share a block and both open.
+                foreach (var (wMultiScUidRaw, _) in Bitcoin.Services.VBTCService.GetVbtcV2WithdrawalOutflows(tx))
+                {
+                    var wMultiScUid = SmartContractStateTrei.GetSmartContractState(wMultiScUidRaw)?.SmartContractUID ?? wMultiScUidRaw;
+                    if (!seen.Add(wMultiScUid)) return $"Duplicate withdrawal request for contract {wMultiScUid} within block.";
+                }
+                return null;
+            }
+            catch (Exception ex) when (StateData.IsNodeLocalFault(ex) || StateData.IsStoreDecodeFailure(ex))
+            {
+                var fault = ex as NodeStateFaultException ?? new NodeStateFaultException(
+                    $"This node could not read the contracts of withdrawal request {tx.Hash} to keep one per contract in the block: {ex.Message}", ex);
+                return fault.Message;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
         /// <summary>Test seam: one more of the block's own guards, run after a transaction's rules passed (a refusal, or null).</summary>
         internal static Func<Transaction, string?>? BlockGuardForTests;
         /// <summary>The longest hash noted: a block hash, SHA-256 written as hex.</summary>
@@ -1532,35 +1571,8 @@ namespace VerifiedXCore.Services
                                 if (effectiveTxResult.Item1 && blkTransaction.TransactionType == TransactionType.VBTC_V2_WITHDRAWAL_REQUEST
                                     && !Bitcoin.Services.VBTCService.WithdrawalConcurrencyActive(block.Height))
                                 {
-                                    try
-                                    {
-                                        var wScUID = JObject.Parse(blkTransaction.Data)["ContractUID"]?.ToObject<string>();
-                                        // Keyed by the stored contract's UID (LiteDB lookups ignore case and invisible characters).
-                                        if (!string.IsNullOrEmpty(wScUID))
-                                            wScUID = SmartContractStateTrei.GetSmartContractState(wScUID)?.SmartContractUID ?? wScUID;
-                                        if (!string.IsNullOrEmpty(wScUID))
-                                        {
-                                            if (!blockWithdrawalContracts.Add(wScUID))
-                                                effectiveTxResult = (false, $"Duplicate withdrawal request for contract {wScUID} within block.");
-                                        }
-                                        else
-                                        {
-                                            // Multi-contract request: no top-level ContractUID, so the
-                                            // serialization must register EVERY input contract — otherwise
-                                            // two multi requests drawing on the same vault could share a
-                                            // block and both open, defeating the per-contract gate.
-                                            foreach (var (wMultiScUidRaw, _) in Bitcoin.Services.VBTCService.GetVbtcV2WithdrawalOutflows(blkTransaction))
-                                            {
-                                                var wMultiScUid = SmartContractStateTrei.GetSmartContractState(wMultiScUidRaw)?.SmartContractUID ?? wMultiScUidRaw;
-                                                if (!blockWithdrawalContracts.Add(wMultiScUid))
-                                                {
-                                                    effectiveTxResult = (false, $"Duplicate withdrawal request for contract {wMultiScUid} within block.");
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                    }
-                                    catch { }
+                                    if (OnePerContractRefusal(blkTransaction, blockWithdrawalContracts) is { } onePerContract)
+                                        effectiveTxResult = (false, onePerContract);
                                 }
 
                                 // The block's own running guards: a throw caused by what the transaction says refuses it, as in VerifyTX.
