@@ -38,6 +38,8 @@ namespace VerifiedXCore.Tests
         private readonly List<Bitcoin.ElectrumX.ClientSettings> _priorClientSettings = Globals.ClientSettings;
         private readonly StunServer[] _priorStun = Globals.STUNServers.ToArray();
         private readonly Dictionary<string, decimal> _priorBurns = new(Globals.ForgedVfxBurns, StringComparer.Ordinal);
+        // A property, not a field: the field restore below does not put it back, and ApplyNetworkHeights sets it.
+        private readonly long _priorVbtcPrivacyGate = Globals.VbtcPrivacyDisableHeight;
         private readonly Dictionary<string, decimal> _priorCorrections = new(Globals.ShieldedSupplyCorrections, StringComparer.Ordinal);
 
         public CustomTestNetHeightsTests()
@@ -51,6 +53,7 @@ namespace VerifiedXCore.Tests
         {
             foreach (var (field, value) in _priorFields)
                 field.SetValue(null, value);
+            Globals.VbtcPrivacyDisableHeight = _priorVbtcPrivacyGate;
             Globals.ClientSettings = _priorClientSettings;
             Globals.STUNServers = new ConcurrentBag<StunServer>(_priorStun);
             Globals.ForgedVfxBurns.Clear();
