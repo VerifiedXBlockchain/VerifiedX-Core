@@ -127,21 +127,24 @@ namespace VerifiedXCore.Tests
         {
             Vote(10);
             Vote(70);
-            for (var i = 1; i <= SnapshotManifest.SlotCount; i++)
+            // Slots at heights a snapshot is taken at, each anchored to a block of the chain, so later cycles roll them forward
+            // by their differences (not rebuild them).
+            async System.Threading.Tasks.Task Cycle(long height)
             {
-                StateTreiStatusService.SetSynced(i * 10);
-                await StateSnapshotService.UpdateCycleAsync(i * 10, $"h{i * 10}");
+                var hash = $"h{height}";
+                if (BlockchainData.GetBlockByHeight(height) == null)
+                    BlockchainData.GetBlocks().Insert(new Block { Height = height, Hash = hash, Transactions = new List<Transaction>() });
+                StateTreiStatusService.SetSynced(height);
+                await StateSnapshotService.UpdateCycleAsync(height, hash);
             }
+            var h = 100L;
+            for (var i = 0; i < SnapshotManifest.SlotCount; i++, h += 10) await Cycle(h);
             bool InAnySlot(string id) => Enumerable.Range(1, SnapshotManifest.SlotCount)
                 .Any(i => DbContext.DB_Snapshot.GetCollection($"s{i}_fnvotes").FindById(id) != null);
             Assert.True(InAnySlot("10|xV"));
 
             Finality.PruneVotesBelow(50);
-            for (var i = SnapshotManifest.SlotCount + 1; i <= 2 * SnapshotManifest.SlotCount; i++)
-            {
-                StateTreiStatusService.SetSynced(i * 10);
-                await StateSnapshotService.UpdateCycleAsync(i * 10, $"h{i * 10}");
-            }
+            for (var i = 0; i < SnapshotManifest.SlotCount; i++, h += 10) await Cycle(h);
             Assert.False(InAnySlot("10|xV"));
             Assert.True(InAnySlot("70|xV"));
         }
