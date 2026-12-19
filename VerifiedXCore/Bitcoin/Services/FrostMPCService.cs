@@ -1370,8 +1370,10 @@ namespace VerifiedXCore.Bitcoin.Services
         {
             var slow = new List<string>();
             var unreadable = new List<string>();
-            var outcome = await CoordinateSigningCeremony(messageHash, scUID, validators, threshold, ceremonyId, coordinatorAddress, withdrawalRequestHash, preSignedAuth, inputIndex, txContext, slow, unreadable);
+            var late = new System.Collections.Concurrent.ConcurrentBag<string>();
+            var outcome = await CoordinateSigningCeremony(messageHash, scUID, validators, threshold, ceremonyId, coordinatorAddress, withdrawalRequestHash, preSignedAuth, inputIndex, txContext, slow, unreadable, late);
             outcome.SlowHolders = slow.Distinct(StringComparer.Ordinal).ToList();
+            outcome.LateHolders = late.Distinct(StringComparer.Ordinal).Where(a => !outcome.SlowHolders.Contains(a)).ToList();
             outcome.UnreadableCommitmentHolders = unreadable.Distinct(StringComparer.Ordinal).ToList();
             return outcome;
         }
@@ -1416,7 +1418,8 @@ namespace VerifiedXCore.Bitcoin.Services
             int inputIndex,
             FrostSigningTxContext? txContext,
             List<string> slow,
-            List<string> unreadableSoFar)
+            List<string> unreadableSoFar,
+            System.Collections.Concurrent.ConcurrentBag<string>? late = null)
         {
             if (!FrostLibraryGate.Ready)
                 return new FrostCeremonyOutcome { FailureCode = FrostCeremonyFailureCode.LibraryUnavailable, Detail = FrostLibraryGate.Unavailable, InputIndex = inputIndex };
@@ -1462,7 +1465,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 // Phase 1: Broadcast signing start
                 var cancel = RunDeadline.Value;
                 var enough = EnoughToGoOn(scUID, validators.Count, requiredCount);
-                var (startCount, startFailures, startTimestamp, startSignature, started) = await BroadcastSigningStart(sessionId, messageHash, scUID, leaderAddress, validators, threshold, ceremonyId, withdrawalRequestHash, preSignedAuth, inputIndex, txContext, enough, cancel);
+                var (startCount, startFailures, startTimestamp, startSignature, started) = await BroadcastSigningStart(sessionId, messageHash, scUID, leaderAddress, validators, threshold, ceremonyId, withdrawalRequestHash, preSignedAuth, inputIndex, txContext, enough, cancel, late);
                 abortTimestamp = startTimestamp;
                 abortSignature = startSignature;
                 abortLeader = leaderAddress;
@@ -1511,7 +1514,7 @@ namespace VerifiedXCore.Bitcoin.Services
 
                 // Phase 2: Signing Round 1 - Nonce commitments
                 var pullsRound2 = new System.Collections.Concurrent.ConcurrentDictionary<string, bool>(StringComparer.Ordinal);
-                var (round1Nonces, withoutNonce, unreadable) = await CollectSigningRound1Nonces(sessionId, asked, Math.Min(enough, asked.Count), cancel, ReadSigner(leaderAddress, preSignedAuth), pullsRound2);
+                var (round1Nonces, withoutNonce, unreadable) = await CollectSigningRound1Nonces(sessionId, asked, Math.Min(enough, asked.Count), cancel, ReadSigner(leaderAddress, preSignedAuth), pullsRound2, late);
                 slow.AddRange(withoutNonce);
                 // A holder that answered with something that is not a commitment is named, and left out of what is signed
                 // next as a slow one is: unnamed, it was asked again every attempt and every attempt failed with nobody named.
@@ -1547,7 +1550,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 // is over, or the session it opened would keep one of this leader's places there until it lapsed.
                 var leftOut = asked.Where(v => !round1Nonces.ContainsKey(v.ValidatorAddress)).ToList();
                 if (leftOut.Count > 0 && !string.IsNullOrEmpty(startSignature)) _ = BroadcastSigningAbort(sessionId, leaderAddress, startTimestamp, startSignature, leftOut);
-                var round2Shares = await CollectSigningRound2Shares(sessionId, committed, round1Nonces, leaderAddress, startTimestamp, startSignature, cancel, pullsRound2.Keys.ToHashSet(StringComparer.Ordinal));
+                var round2Shares = await CollectSigningRound2Shares(sessionId, committed, round1Nonces, leaderAddress, startTimestamp, startSignature, cancel, pullsRound2.Keys.ToHashSet(StringComparer.Ordinal), late);
                 // Only the holders in the commitment set sign this session: a share from one whose commitment was not
                 // taken has nothing to aggregate against, and is not counted.
                 round2Shares = round2Shares?.Where(kv => round1Nonces.ContainsKey(kv.Key)).ToDictionary(kv => kv.Key, kv => kv.Value);
@@ -1715,7 +1718,8 @@ namespace VerifiedXCore.Bitcoin.Services
             int inputIndex,
             FrostSigningTxContext? txContext,
             int enough,
-            CancellationToken cancel)
+            CancellationToken cancel,
+            System.Collections.Concurrent.ConcurrentBag<string>? late = null)
         {
             // Sign with leader's key using deterministic message format
             // Any VFX wallet owner can be the leader — not just validators
@@ -1768,6 +1772,7 @@ namespace VerifiedXCore.Bitcoin.Services
 
                 // Enough holders taking the start lets the ceremony go on: the rest get a short grace, and a holder that
                 // takes the request and never answers it no longer holds the ceremony for the client's whole timeout.
+                var lateHere = new System.Collections.Concurrent.ConcurrentBag<VBTCValidator>();
                 var answers = await VerifiedXCore.Utilities.PeerAsk.AskAsync<VBTCValidator, (bool Success, FrostValidatorFailure? Failure)>(validators, async (validator, ct) =>
                 {
                     try
@@ -1819,7 +1824,8 @@ namespace VerifiedXCore.Bitcoin.Services
                             Message = ex.Message
                         });
                     }
-                }, r => r.Success, enough, SigningPeerDeadline, SigningGrace, cancel);
+                }, r => r.Success, enough, SigningPeerDeadline, SigningGrace, cancel, lateHere);
+                foreach (var v in lateHere) late?.Add(v.ValidatorAddress);
 
                 if (txContext != null && !handedBack.IsEmpty)
                     FrostKeptSignatures.TakeValid(txContext.GroupKey, txContext.UnsignedTxHex, txContext.Prevouts, handedBack);
@@ -1906,7 +1912,8 @@ namespace VerifiedXCore.Bitcoin.Services
             int enough,
             CancellationToken cancel,
             (string Caller, Func<string, string?> Sign)? reader = null,
-            System.Collections.Concurrent.ConcurrentDictionary<string, bool>? pullsRound2 = null)
+            System.Collections.Concurrent.ConcurrentDictionary<string, bool>? pullsRound2 = null,
+            System.Collections.Concurrent.ConcurrentBag<string>? late = null)
         {
             try
             {
@@ -1917,6 +1924,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 // FIND-015 Fix: Use actual server response format
                 // Server GET /frost/sign/round1/{sessionId} returns {Success, SessionId, Nonces: {addr:data}, ...}
                 // The commitment set is the holders that answer in time: once enough have, the rest get a short grace.
+                var lateNonces = new System.Collections.Concurrent.ConcurrentBag<VBTCValidator>();
                 var answers = await VerifiedXCore.Utilities.PeerAsk.AskAsync<VBTCValidator, (string? Commitment, bool Unreadable)>(validators, async (validator, ct) =>
                 {
                     try
@@ -1963,7 +1971,8 @@ namespace VerifiedXCore.Bitcoin.Services
                         LogUtility.Log($"[FROST MPC] Failed to collect nonce from {validator.ValidatorAddress}: {ex.Message}", "FrostMPCService.CollectSigningRound1Nonces");
                     }
                     return (null, false);
-                }, answer => answer.Commitment != null, enough, SigningPeerDeadline, SigningGrace, cancel);
+                }, answer => answer.Commitment != null, enough, SigningPeerDeadline, SigningGrace, cancel, lateNonces);
+                foreach (var v in lateNonces) late?.Add(v.ValidatorAddress);
 
                 var nonceResult = answers.Where(a => a.Value.Commitment != null).ToDictionary(a => a.Key.ValidatorAddress, a => a.Value.Commitment!);
                 // A holder that answered without a commitment of its own (an error status, a reply that does not read, no entry
@@ -1993,11 +2002,16 @@ namespace VerifiedXCore.Bitcoin.Services
             long startTimestamp,
             string startSignature,
             CancellationToken cancel = default,
-            IReadOnlySet<string>? pullsRound2 = null)
+            IReadOnlySet<string>? pullsRound2 = null,
+            System.Collections.Concurrent.ConcurrentBag<string>? late = null)
         {
             try
             {
                 var shares = new Dictionary<string, string>();
+                // When each share came, and when half the signers had given theirs: a share more than SigningGrace after
+                // that is late (PeerAsk's measure for this round's own wait).
+                var sharedAt = new Dictionary<string, TimeSpan>(StringComparer.Ordinal);
+                TimeSpan? halfAt = null;
                 
                 LogUtility.Log($"[FROST MPC] Broadcasting nonces and collecting signature shares...", "FrostMPCService.CollectSigningRound2Shares");
                 
@@ -2018,9 +2032,18 @@ namespace VerifiedXCore.Bitcoin.Services
                 using var round2 = CancellationTokenSource.CreateLinkedTokenSource(cancel);
                 round2.CancelAfter(SigningRound2Window);
                 var half = (validators.Count + 1) / 2;
+                void NameLate()
+                {
+                    if (late == null || halfAt is not { } halfway) return;
+                    lock (shares)
+                        foreach (var (holder, at) in sharedAt)
+                            if (at - halfway > SigningGrace) late.Add(holder);
+                }
                 var graceRuns = false;
                 void ShareTaken() // called holding the lock on shares
                 {
+                    foreach (var holder in shares.Keys.Where(h => !sharedAt.ContainsKey(h)).ToList()) sharedAt[holder] = began.Elapsed;
+                    if (halfAt == null && shares.Count >= half) halfAt = began.Elapsed;
                     if (graceRuns || shares.Count < half || shares.Count >= validators.Count) return;
                     graceRuns = true;
                     if (SigningRound2Window - began.Elapsed <= SigningRound2Grace) return; // the window ends sooner
@@ -2123,6 +2146,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     LogUtility.Log($"[FROST MPC] All {shares.Count} signature shares collected from POST responses — skipping GET polling",
                         "FrostMPCService.CollectSigningRound2Shares");
                     await posted;
+                    NameLate();
                     return shares;
                 }
 
@@ -2198,6 +2222,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 // The run's own deadline is not this round's: when it passes, nobody is judged by what had come so far.
                 cancel.ThrowIfCancellationRequested();
                 LogUtility.Log($"[FROST MPC] Final signature share collection: {shares.Count}/{validators.Count}", "FrostMPCService.CollectSigningRound2Shares");
+                NameLate();
                 // None at all is an answer too: every holder in the set withheld its share, and is named for it (null was
                 // read as nothing to judge, and nobody was named).
                 return shares;
