@@ -2477,8 +2477,7 @@ namespace VerifiedXCore.Services
             var kept = new List<Transaction>();
             foreach (var tx in afterCoinbase)
             {
-                // The Bitcoin attestation's transactions share one sender name and carry no nonce.
-                var sender = VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType) ? null : tx.FromAddress ?? "";
+                var sender = ProposalCutSender(tx);
                 var take = (sender == null || !cutSenders.Contains(sender))
                     && (MempoolSizeUtility.InPriorityLane(tx) ? laneLeft-- > 0 : othersLeft-- > 0);
                 if (take) kept.Add(tx);
@@ -2486,6 +2485,17 @@ namespace VerifiedXCore.Services
             }
             return kept;
         }
+
+        /// <summary>
+        /// The sender whose later transactions a proposal's cut leaves out with the one it cuts (so no nonce gap is left), or
+        /// null when there is none to hold back: the Bitcoin attestation's transactions share one sender name and carry no
+        /// nonce, and so do the ZK-authorized private ones (Privacy.PrivateTransactionTypes.CutSender). Node-local.
+        /// </summary>
+        private static string? ProposalCutSender(Transaction tx) =>
+            VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType)
+            || VerifiedXCore.Privacy.PrivateTransactionTypes.CutSender(tx) == null && VerifiedXCore.Privacy.PrivateTransactionTypes.IsZkAuthorizedPrivate(tx.TransactionType)
+                ? null
+                : tx.FromAddress ?? "";
 
         public const string CarriedReadOverBudget = "The contract code the block's transactions carry costs more to read than a block may";
 
@@ -2516,10 +2526,12 @@ namespace VerifiedXCore.Services
             using var clock = ContractClock.ForBlock(blockTimestamp ?? VerifiedXCore.Utilities.TimeUtil.GetTime(), height);
             foreach (var tx in chosen)
             {
-                var sender = VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType) ? null : tx.FromAddress ?? "";
+                var sender = ProposalCutSender(tx);
                 if (sender != null && cutSenders.Contains(sender)) continue;
                 long units = 0;
-                if (tx.Data != null) // read as validation reads it: a key spelled with escapes carries a body too
+                // Read as validation reads it: a key spelled with escapes carries a body too. A private transaction's Data is
+                // its payload, which block validation never reads as a contract body: it costs nothing here either.
+                if (tx.Data != null && !VerifiedXCore.Privacy.PrivateTransactionTypes.IsPrivateTransaction(tx.TransactionType))
                 {
                     using var work = VerifiedXCore.Trillium.ContractReadWork.Begin();
                     ContractBodyAllowed(tx, height, inBlock: true);

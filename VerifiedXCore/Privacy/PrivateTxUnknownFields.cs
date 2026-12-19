@@ -58,15 +58,18 @@ namespace VerifiedXCore.Privacy
                     if (_windowStart is not { } start || now - start >= 60) { _windowStart = now; _linesInWindow = 0; }
                     // Out of lines for this minute: not read now, so it can still be logged later.
                     if (_linesInWindow >= MaxLinesPerMinute) return;
-                    if (Seen.Count >= MaxHashesRemembered) Seen.Clear();
-                    Seen.Add(key);
                 }
 
                 var unknown = UnknownMembers(tx.Data);
-                if (unknown.Count == 0) return;
                 lock (Gate)
                 {
-                    if (_linesInWindow >= MaxLinesPerMinute) return;
+                    // Remembered only once it is settled: logged here, or found to carry nothing undefined. One that finds the
+                    // minute's lines taken meanwhile is not remembered, so it can still be logged later.
+                    if (Seen.Contains(key)) return;
+                    if (unknown.Count > 0 && _linesInWindow >= MaxLinesPerMinute) return;
+                    if (Seen.Count >= MaxHashesRemembered) Seen.Clear();
+                    Seen.Add(key);
+                    if (unknown.Count == 0) return;
                     _linesInWindow++;
                 }
                 var shown = string.Join(", ", unknown.Take(MaxNamesPerLine).Select(n => Printable(n)));

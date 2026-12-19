@@ -896,14 +896,14 @@ namespace VerifiedXCore.Services
             // decompiled - run in the Trillium interpreter - by the binding checks below. Check the signature first, so a
             // transaction nobody signed (naming any funded address) never reaches the interpreter. The hash check above
             // already binds the signed hash to this content. The same signature check still ends VerifyTX.
-            if (LedgerIntegrityRules.CreatedContractUid(txRequest, blockHeight ?? (Globals.LastBlock.Height + 1)) != null)
+            if (LedgerIntegrityRules.CreatedContractUid(txRequest, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1)) != null)
             {
                 var creationSignatureError = senderChecks.SignatureError(txRequest);
                 if (creationSignatureError != null)
                     return (txResult, creationSignatureError);
 
                 // Nothing is created under the UID of a vault the chain watches or ever watched.
-                var watchedUidError = LedgerIntegrityRules.CreatedUidWasNeverWatched(txRequest, blockHeight ?? (Globals.LastBlock.Height + 1));
+                var watchedUidError = LedgerIntegrityRules.CreatedUidWasNeverWatched(txRequest, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1));
                 if (watchedUidError != null)
                     return (txResult, watchedUidError);
 

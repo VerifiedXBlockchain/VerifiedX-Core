@@ -7,6 +7,7 @@ using System.Threading.Tasks;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using VerifiedXCore.Data;
+using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
 using VerifiedXCore.Models.Privacy;
 using VerifiedXCore.Privacy;
@@ -226,6 +227,68 @@ namespace VerifiedXCore.Tests
                 Assert.DoesNotContain(over.Hash, proposed);
                 Assert.Contains(after.Hash, proposed);
                 TransactionData.GetPool().DeleteAll();
+            }
+        }
+
+        /// <summary>
+        /// The producer's read-work budget for carried contract bodies (LedgerIntegrityRules.WithinContractReadBudget, from
+        /// Globals.ContractBlockReadBudgetHeight) counts nothing for a private transaction, as block validation counts
+        /// nothing: its Data is its payload, and a "Data" member beside it is not a body. Private transfers padded with such
+        /// members neither push out a transaction carrying a real body nor, keyed by their shared sender, the private
+        /// transactions after them. Through BlockchainData.CraftBlock_V5, the block builder the validator loop calls.
+        /// </summary>
+        [Fact]
+        public async Task PrivateTransactionsPaddedWithContractBodies_DoNotPushOutLaterPrivateOrContractTransactions()
+        {
+            var priorBudget = (Globals.ContractBlockReadBudgetHeight, Globals.MaxBlockContractReadWork, Globals.ContractReadLimitsHeight, Globals.ContractBodyKeySpellingHeight);
+            try
+            {
+                await Start();
+                AccountData.GetAccounts().InsertSafe(new Account { Address = Producer.Address, PublicKey = Producer.Pub, PrivateKey = "0" + Producer.Key.secret.ToString("x") });
+                Globals.ValidatorAddress = Producer.Address;
+                var height = Tip + 1;
+                Globals.ContractBlockReadBudgetHeight = height;
+                Globals.ContractReadLimitsHeight = 1;          // bodies' reads are counted in a block
+                Globals.ContractBodyKeySpellingHeight = 1;     // and found under a key in any spelling
+
+                var uid = "0123456789abcdef:7";
+                var minter = Casters[0];
+                var body = VbtcTestContracts.BuildContractData(uid, minter.Address, null);
+                var mint = new VfxTx
+                {
+                    Timestamp = ++_stamp, FromAddress = minter.Address, ToAddress = minter.Address, Amount = 0.0M, Fee = 0, Nonce = 0,
+                    TransactionType = TransactionType.NFT_MINT,
+                    Data = JsonConvert.SerializeObject(new[] { new { Function = "Mint()", ContractUID = uid, Data = body, MD5List = "NA" } }),
+                };
+                mint.Fee = FeeCalcService.CalculateTXFee(mint);
+                mint.Build();
+                mint.Signature = SignatureService.CreateSignature(mint.Hash, minter.Key, minter.Pub);
+                mint.TransactionRating = TransactionRating.A;
+                long bodyUnits;
+                using (var work = VerifiedXCore.Trillium.ContractReadWork.Begin())
+                {
+                    LedgerIntegrityRules.ContractBodyAllowed(mint, height, inBlock: true);
+                    bodyUnits = work.Units;
+                }
+                Assert.True(bodyUnits > 0);
+                // Room for one body's read work and no more.
+                Globals.MaxBlockContractReadWork = bodyUnits * 10 / 9 + 10;
+
+                var padded = new[] { "Data", "data", "DATA" }.Select(key => PrivateTransfer(new Dictionary<string, object> { [key] = body })).ToList();
+                var later = PrivateTransfer();
+                Pool(padded.Append(later).Append(mint).ToArray());
+
+                var answer = ProofUtility.ComputeVrf(Producer.Pub, height, VrfSeed.ThirdInput(height, Globals.LastBlock.Hash) ?? Globals.LastBlock.Hash).ProofHash;
+                var block = await BlockchainData.CraftBlock_V5(Producer.Address, 1, answer, height, false, true);
+                Assert.NotNull(block);
+                var carried = block!.Transactions.Select(t => t.Hash).ToList();
+                foreach (var tx in padded) Assert.Contains(tx.Hash, carried);
+                Assert.Contains(later.Hash, carried);
+                Assert.Contains(mint.Hash, carried);
+            }
+            finally
+            {
+                (Globals.ContractBlockReadBudgetHeight, Globals.MaxBlockContractReadWork, Globals.ContractReadLimitsHeight, Globals.ContractBodyKeySpellingHeight) = priorBudget;
             }
         }
 
