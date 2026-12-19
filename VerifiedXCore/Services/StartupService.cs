@@ -1275,55 +1275,36 @@ namespace VerifiedXCore.Services
             
         }
         /// <summary>
-        /// How long after the startup sync loop first hears from its peers a node with fewer than <see cref="P2PClient.SyncCheckMinReporters"/>
-        /// peers reporting and an old tip may count as synced (<see cref="AtNetworkHeightAtStart"/>). Test seam.
+        /// How long the startup sync loop waits, with only 1 or 2 peers reporting a height and a tip 90 s old or more, before
+        /// a testnet node or a caster goes back to measuring against the network height alone. Test seam.
         /// </summary>
-        internal static long SyncFallbackSeconds = 60;
+        internal static long FewPeersWaitSeconds = 60;
 
         /// <summary>How long the startup sync loop waits before asking its peers again when it was not synced and had nothing to download.</summary>
         private const int SyncRecheckMs = 1_000;
 
         /// <summary>
-        /// Whether a node at <paramref name="tip"/> is at the network's height by its peers' <paramref name="reported"/>
-        /// heights (-1, a failed probe, does not count), for the startup sync check that lets it cast and start its
-        /// validator. With at least <see cref="P2PClient.SyncCheckMinReporters"/> peers reporting: within 2 blocks of
-        /// <see cref="P2PClient.SyncCheckHeight"/> (the highest report, an outlier passed over). With fewer: within 2 blocks of
-        /// <see cref="P2PClient.NetworkHeight"/> while the tip is under 90 s old; or, once <see cref="SyncFallbackSeconds"/>
-        /// have passed since the loop first heard from its peers (<paramref name="firstPeerContactAt"/>), within 2 blocks of the highest report,
-        /// so a cold start, where every node's tip is old, still counts as synced, and a peer that echoes the node's own
-        /// height or a sibling restarted with it does not make a node far behind another peer count as synced.
-        /// </summary>
-        internal static bool AtNetworkHeightAtStart(Block tip, IReadOnlyCollection<long> reported, long now, long firstPeerContactAt)
-        {
-            var reporting = reported.Where(h => h >= 0).ToList();
-            if (reporting.Count >= P2PClient.SyncCheckMinReporters)
-                return tip.Height + 2 >= P2PClient.SyncCheckHeight(reporting);
-            if (tip.Timestamp >= now - 90 && tip.Height + 2 >= P2PClient.NetworkHeight(reporting))
-                return true;
-            var highest = reporting.Count == 0 ? -1 : reporting.Max();
-            return firstPeerContactAt >= 0 && now - firstPeerContactAt >= SyncFallbackSeconds && tip.Height + 2 >= highest;
-        }
-
-        /// <summary>
-        /// The startup sync loop: downloads from its peers until <see cref="AtNetworkHeightAtStart"/> finds the node at the
-        /// network's height (or, on mainnet, a node that is no caster also has a tip under 90 s old), no peer has reported
-        /// for a bounded wait, or a resync begins (<see cref="Globals.IsResyncing"/>).
+        /// The startup sync loop: downloads from its peers until the node is within 2 blocks of the network height
+        /// (<see cref="P2PClient.NetworkHeight"/>) with a tip under 90 s old, or, on testnet or a caster, with 3 or more peers
+        /// reporting a height or after <see cref="FewPeersWaitSeconds"/> straight with 1 or 2 reporting and an older tip; or
+        /// until no peer has reported for a bounded wait, or a resync begins (<see cref="Globals.IsResyncing"/>).
         /// </summary>
         internal static async Task CatchUpAtStart()
         {
             var download = true;
             var noPeerIterations = 0;
             const int noPeerExitIterations = 12; // ~60s at 5s per iteration
-            long firstPeerContactAt = -1; // when the loop first heard from its peers (AtNetworkHeightAtStart's fallback)
+            long fewPeersSince = -1; // since when only 1 or 2 peers have reported, with an old tip
+            var fewPeersWaitLogged = false;
             while (download) //this will loop forever till download happens
             {
                 if (Globals.IsResyncing)
                     break;
+                if (!await P2PClient.ArePeersConnected())
+                    fewPeersSince = -1; // no peer connected at all: the wait for 1 or 2 starts again once one is
 
                 DateTime startTime = DateTime.UtcNow;
                 var result = await P2PClient.GetCurrentHeight();
-                if (firstPeerContactAt < 0)
-                    firstPeerContactAt = TimeUtil.GetTime(); // GetCurrentHeight returns once a peer is connected and asked
                 if (result.Item1)
                 {
                     ConsoleWriterService.Output($"Block downloads started on: {startTime.ToLocalTime()}");
@@ -1345,6 +1326,7 @@ namespace VerifiedXCore.Services
                     // chain, and holding IsChainSynced false here deadlocks the bootstrap
                     // path (stall detection requires IsChainSynced). Exit after a bounded
                     // wait; if peers appear later, normal download/broadcast catch-up runs.
+                    fewPeersSince = -1;
                     noPeerIterations++;
                     if (noPeerIterations >= noPeerExitIterations)
                     {
@@ -1357,12 +1339,23 @@ namespace VerifiedXCore.Services
                     continue;
                 }
                 noPeerIterations = 0;
-                var reported = Globals.Nodes.Values.Select(x => x.NodeHeight).ToList();
-                // The height at least two peers report: a node more than 5 above it keeps waiting.
-                var networkHeight = P2PClient.NetworkHeight(reported);
+                // The height at least two peers report: one peer claiming more does not keep the node from being synced.
+                var networkHeight = P2PClient.NetworkHeight(Globals.Nodes.Values.Select(x => x.NodeHeight));
 
                 var lastBlock = Globals.LastBlock;
                 var currentTimestamp = TimeUtil.GetTime(-90);
+
+                // The wait for 1 or 2 peers runs only while exactly that many report a height and the tip is old.
+                var tipIsFresh = lastBlock.Timestamp >= currentTimestamp;
+                var reporting = Globals.Nodes.Values.Count(x => x.NodeHeight >= 0);
+                var now = TimeUtil.GetTime();
+                if (!tipIsFresh && reporting >= 1 && reporting <= 2)
+                {
+                    if (fewPeersSince < 0)
+                        fewPeersSince = now;
+                }
+                else
+                    fewPeersSince = -1;
 
                 if ((lastBlock.Height - 5) > networkHeight)
                     continue;
@@ -1373,9 +1366,18 @@ namespace VerifiedXCore.Services
                 // exit above never fires either, so a seed spun here forever and never became
                 // IsChainSynced — which stall detection requires — so bootstrap never started.
                 // A seed caster at (or within 2 of) the highest reported height IS synced.
-                // Whether it is at the network's height is judged by AtNetworkHeightAtStart: three peers, or a fresh tip.
-                if((lastBlock.Timestamp >= currentTimestamp || Globals.IsTestNet || Globals.IsBlockCaster || Globals.IsLocalBootstrapCaster) &&
-                    AtNetworkHeightAtStart(lastBlock, reported, TimeUtil.GetTime(), firstPeerContactAt))
+                // With an old tip, testnet nodes and casters also need 3 or more peers reporting a height, or 1 or 2 reporting for
+                // FewPeersWaitSeconds straight: the network height of two peers is the lower report, so one peer at the node's own
+                // height or a sibling restarted with it would otherwise let a node far behind count as synced.
+                var fewPeersWaitOver = fewPeersSince >= 0 && now - fewPeersSince >= FewPeersWaitSeconds;
+                var trustedRole = Globals.IsTestNet || Globals.IsBlockCaster || Globals.IsLocalBootstrapCaster;
+                if (fewPeersWaitOver && trustedRole && !fewPeersWaitLogged)
+                {
+                    fewPeersWaitLogged = true;
+                    ConsoleWriterService.Output($"Only {reporting} peer(s) reporting a height for {now - fewPeersSince}s with an old tip — measuring against the network height alone.");
+                    LogUtility.Log($"DownloadBlocksOnStart: {reporting} peer(s) reporting for {now - fewPeersSince}s, tip {lastBlock.Height} is {now - lastBlock.Timestamp}s old — measuring against network height {networkHeight} alone.", "DownloadBlocksOnStart()-fewPeers");
+                }
+                if((tipIsFresh || (trustedRole && (reporting >= 3 || fewPeersWaitOver))) && (lastBlock.Height + 2 >= networkHeight))
                 {
                     DateTime endTime = DateTime.UtcNow;
                     ConsoleWriterService.Output($"Block downloads finished on: {endTime.ToLocalTime()}");
