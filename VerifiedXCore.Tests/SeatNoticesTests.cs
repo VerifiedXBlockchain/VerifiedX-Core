@@ -180,9 +180,59 @@ namespace VerifiedXCore.Tests
                 Bond("xNewcomer", 2_051);
                 var block = new Block { Height = 2_051, Hash = "b2051", PrevHash = "b2050", StateRoot = "r", Timestamp = VerifiedXCore.Utilities.TimeUtil.GetTime(), Transactions = new List<Transaction>() };
                 Assert.True(await BlockValidatorService.ApplyStateAsync(block));
+                await SeatNotices.WhenToldForTests();
                 Assert.Contains(SeatNotices.LastLinesForTests, l => l.Contains("Bond funded: xNewcomer"));
             }
             finally { Globals.IsChainSynced = priorSynced; }
+        }
+
+        /// <summary>
+        /// The notices are told off the apply path: a block's apply returns while they are still being worked out, and blocks
+        /// applied meanwhile are told together on the runner's next pass, every change in them included.
+        /// </summary>
+        [Fact]
+        public async System.Threading.Tasks.Task TheNotices_AreToldOffTheApplyPath_AndBlocksAppliedMeanwhileTogether()
+        {
+            var priorSynced = Globals.IsChainSynced;
+            Globals.IsChainSynced = true;
+            using var gate = new System.Threading.ManualResetEventSlim(false);
+            var runs = new List<(long From, long To)>();
+            var told = new List<string>();
+            SeatNotices.BeforeRunForTests = (from, to) =>
+            {
+                lock (runs) { runs.Add((from, to)); told.AddRange(SeatNotices.LastLinesForTests ?? new List<string>()); }
+                gate.Wait(TimeSpan.FromSeconds(30));
+            };
+            try
+            {
+                var seats = Enumerable.Range(0, 9).Select(i => $"xSeat{i}").ToArray();
+                foreach (var s in seats) { Bond(s, 100); Seat(new ValidatorSeatRow { Address = s, State = SeatState.Seat, AgedAtHeight = 900, EnteredAtHeight = 1_000 }); }
+                P(seats);
+                SeatNotices.AfterCommit(2_050);                                              // primed
+                Block At(long h) => new() { Height = h, Hash = $"b{h}", PrevHash = $"b{h - 1}", StateRoot = "r", Timestamp = VerifiedXCore.Utilities.TimeUtil.GetTime(), Transactions = new List<Transaction>() };
+
+                Bond("xFirst", 2_051);
+                Assert.True(await BlockValidatorService.ApplyStateAsync(At(2_051)));       // returns with the runner held
+                Bond("xSecond", 2_052);
+                Assert.True(await BlockValidatorService.ApplyStateAsync(At(2_052)));
+                Bond("xThird", 2_053);
+                Assert.True(await BlockValidatorService.ApplyStateAsync(At(2_053)));
+                lock (runs) Assert.Equal(new[] { (2_051L, 2_051L) }, runs);
+
+                gate.Set();
+                await SeatNotices.WhenToldForTests();
+                lock (runs) Assert.Equal(new[] { (2_051L, 2_051L), (2_052L, 2_053L) }, runs);   // the two applied meanwhile: one pass
+                told.AddRange(SeatNotices.LastLinesForTests);
+                foreach (var name in new[] { "xFirst", "xSecond", "xThird" })
+                    Assert.Single(told, l => l.Contains($"Bond funded: {name}"));          // each told, once
+            }
+            finally
+            {
+                gate.Set();
+                SeatNotices.BeforeRunForTests = null;
+                await SeatNotices.WhenToldForTests();
+                Globals.IsChainSynced = priorSynced;
+            }
         }
 
         [Fact]

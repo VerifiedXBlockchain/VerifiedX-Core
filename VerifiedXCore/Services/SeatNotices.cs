@@ -1,3 +1,4 @@
+using System.Threading.Tasks;
 using System.Collections.Concurrent;
 using LiteDB;
 using VerifiedXCore.Data;
@@ -185,7 +186,14 @@ namespace VerifiedXCore.Services
         /// alarm when its level changes. What the node already held when it started is taken as seen, not printed. Never
         /// throws: a display must not stop a block.
         /// </summary>
-        public static List<string> AfterCommit(long height, LiteDatabase? db = null)
+        public static List<string> AfterCommit(long height, LiteDatabase? db = null) => AfterCommit(height, height, db);
+
+        /// <summary>
+        /// <see cref="AfterCommit(long, LiteDatabase?)"/> for the blocks from <paramref name="from"/> to <paramref name="height"/>
+        /// at once: what changed is told once (a comparison with what was last seen), and what is told on one block only (a
+        /// key's unswept steps, a rotation's seed alarm) is looked at on each of them.
+        /// </summary>
+        internal static List<string> AfterCommit(long from, long height, LiteDatabase? db)
         {
             var lines = new List<string>();
             try
@@ -216,12 +224,13 @@ namespace VerifiedXCore.Services
                     // From Globals.UnsweptResponseHeight: a key a departed holder still has a share of, told on the block 150,000
                     // after the exit and again at 204,000, when it is published. The keys are read only on such a block.
                     // Each step reached is kept (ReachedKeyNotices), so the feed still gives it once the key is swept.
-                    if (VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeyMayReachAStepAt(height, db))
-                        foreach (var key in VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.HeldPastExit(height, db))
+                    for (var at = Math.Min(from, height); at <= height; at++)
+                    if (VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeyMayReachAStepAt(at, db))
+                        foreach (var key in VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.HeldPastExit(at, db))
                         {
-                            var since = height - key.HolderExitHeight;
-                            if (since == VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.UnsweptResponseBlocks) KeepReached(new SeatEvent(height, KeyHeldPastExit, key.DepositAddress, key.HolderExitHeight));
-                            else if (since == VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.UnsweptPublishBlocks) KeepReached(new SeatEvent(height, KeyPublished, key.DepositAddress, key.HolderExitHeight));
+                            var since = at - key.HolderExitHeight;
+                            if (since == VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.UnsweptResponseBlocks) KeepReached(new SeatEvent(at, KeyHeldPastExit, key.DepositAddress, key.HolderExitHeight));
+                            else if (since == VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.UnsweptPublishBlocks) KeepReached(new SeatEvent(at, KeyPublished, key.DepositAddress, key.HolderExitHeight));
                             if (!tell) continue;
                             if (since == VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.UnsweptResponseBlocks)
                                 lines.Add($"[SEATS] ALARM: vault {key.SmartContractUID}'s key {key.DepositAddress} (generation {key.Generation}) is not swept {since} blocks after its holder {key.Holder} left; it holds {key.BitcoinSats} sats. Its re-key goes first; deposits to the vault are not offered.");
@@ -230,11 +239,12 @@ namespace VerifiedXCore.Services
                         }
                     // A committee rotation that opens at this block without its Bitcoin seed: it draws with the emergency seed or
                     // the anchor material (VreeElection.RotationSeed), so no stall shows it. Told, and kept in the error log.
-                    if (tell && RotationSeedAlarm(height, db) is { } seedAlarm)
-                    {
-                        lines.Add(seedAlarm);
-                        VerifiedXCore.Utilities.ErrorLogUtility.LogError(seedAlarm, "SeatNotices.AfterCommit()");
-                    }
+                    for (var at = Math.Min(from, height); tell && at <= height; at++)
+                        if (RotationSeedAlarm(at, db) is { } seedAlarm)
+                        {
+                            lines.Add(seedAlarm);
+                            VerifiedXCore.Utilities.ErrorLogUtility.LogError(seedAlarm, "SeatNotices.AfterCommit()");
+                        }
                     _primed = true;
                 }
                 LastLinesForTests = lines;
@@ -320,6 +330,91 @@ namespace VerifiedXCore.Services
                 yield return (address, new Seen(funded, 0, 0, 0));
         }
 
+        // ── Off the apply path ────────────────────────────────────────────────────────────────────────────
+
+        private static readonly object RunnerLock = new();
+        private static long _queuedThrough = -1;
+        private static long _toldThrough = -1;
+        private static bool _running;
+        private static bool _rolledBackWhileRunning;
+        private static Task _runner = Task.CompletedTask;
+        /// <summary>The most blocks one run looks at for the notices told on one block only, after a long wait.</summary>
+        internal const int MaxCatchUpBlocks = 1_000;
+        /// <summary>Runs before each batch, with its first and last block, in tests.</summary>
+        internal static Action<long, long>? BeforeRunForTests;
+
+        /// <summary>
+        /// After a block's state is in on a synced node (BlockValidatorService.ApplyStateAsync): its notices, told off the apply
+        /// path. A display read the bonds and seats and parsed the validators' transactions of the whole window on every block,
+        /// and slowed every block's apply as that window filled. One runner at a time; blocks applied while it runs are taken
+        /// together on its next pass, so it keeps up with the tip whatever it costs, and nothing it tells is lost (see
+        /// <see cref="AfterCommit(long, long, LiteDatabase?)"/>). A rollback is told again from the block it went back to.
+        /// </summary>
+        public static void QueueAfterCommit(long height)
+        {
+            lock (RunnerLock)
+            {
+                if (height <= _toldThrough || height < _queuedThrough)
+                {
+                    _toldThrough = height - 1;
+                    if (_running) _rolledBackWhileRunning = true;
+                }
+                _queuedThrough = height;
+                if (_running) return;
+                _running = true;
+                _runner = Task.Run(Drain);
+            }
+        }
+
+        private static void Drain()
+        {
+            while (true)
+            {
+                long from, to;
+                lock (RunnerLock)
+                {
+                    if (_queuedThrough <= _toldThrough) { _running = false; return; }
+                    to = _queuedThrough;
+                    from = _toldThrough < 0 ? to : Math.Max(_toldThrough + 1, to - MaxCatchUpBlocks + 1);
+                    _rolledBackWhileRunning = false;
+                }
+                try
+                {
+                    BeforeRunForTests?.Invoke(from, to);
+                    AfterCommit(from, to, null);
+                }
+                catch (Exception ex)
+                {
+                    VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Seat notices for blocks {from}-{to}: {ex.Message}", "SeatNotices.Drain()");
+                }
+                lock (RunnerLock)
+                {
+                    if (!_rolledBackWhileRunning) _toldThrough = Math.Max(_toldThrough, to);
+                }
+            }
+        }
+
+        /// <summary>Waits until the runner has told every block queued so far, in tests.</summary>
+        internal static async Task WhenToldForTests()
+        {
+            while (true)
+            {
+                Task running;
+                lock (RunnerLock)
+                {
+                    if (!_running) return;
+                    running = _runner;
+                }
+                await running;
+            }
+        }
+
+        /// <summary>Forgets what the runner told, in tests.</summary>
+        internal static void ResetRunnerForTests()
+        {
+            lock (RunnerLock) { _queuedThrough = -1; _toldThrough = -1; _rolledBackWhileRunning = false; }
+        }
+
         /// <summary>
         /// Before the first block a synced node applies (BlockValidatorService.ApplyStateAsync): what it holds then, and the
         /// alarm's levels then, are taken as seen, so that block's notices are told and nothing older is.
@@ -363,6 +458,7 @@ namespace VerifiedXCore.Services
         internal static void ResetForTests()
         {
             lock (Mut) { _seen.Clear(); _primed = false; _lastLevel = "none"; _lastOperatorLevel.Clear(); }
+            ResetRunnerForTests();
         }
     }
 }
