@@ -131,16 +131,62 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>Why <paramref name="correction"/> changes nothing at <paramref name="height"/>, or null when it applies.</summary>
-        internal static string? CorrectionNoOp(SlashCorrection correction, long height, LiteDatabase d)
+        internal static string? CorrectionNoOp(SlashCorrection correction, long height, LiteDatabase d) =>
+            CorrectionNoOpOf(correction, height, Row(correction.OffenceKey, d), ValidatorBond.Row(correction.Address, d));
+
+        /// <summary>
+        /// Test seam: a throw in the plan of a correction or a held burn (the step that works out its writes from the rows read,
+        /// reading and writing nothing itself), as data the plan could not work with would throw it on every node.
+        /// </summary>
+        internal static Action<string>? PlanFaultForTests;
+
+        /// <summary>
+        /// From <see cref="Globals.CsReportV3RulesHeight"/>, a correction or held burn whose plan throws is a no-op on every node,
+        /// logged, and the block goes on. The plan reads and writes nothing: it works from the rows the step read, the same rows on
+        /// every node holding the same state, so what it throws every such node throws alike, and marking the block's apply
+        /// incomplete for it halted the chain. A throw while reading those rows, or while writing, is this node's own (its store)
+        /// and still flags the block, so no node skips an entry its peers applied. Below the height every throw flags, as before.
+        /// </summary>
+        internal static bool PlanFaultIsNoOp(long height) => height >= Globals.CsReportV3RulesHeight;
+
+        /// <summary>What a correction writes, worked out from the rows read (<see cref="PlanCorrection"/>).</summary>
+        private sealed record CorrectionPlan(string? NoOp, ValidatorEvidenceRow? Marked, ValidatorEvidenceRow? Prior, decimal Amount, decimal NewBalance,
+            string Source, long BurnHeight, long LiftHeight);
+
+        /// <summary>
+        /// The plan of <paramref name="correction"/> at <paramref name="height"/> from its row, the address's bond and its account,
+        /// as read: a no-op with its reason, or the row as marked, the amount, the balance after the credit and the digest source.
+        /// Reads and writes nothing. A row still owing its debit, or an address with no account, is this node's state (a write cut
+        /// off, or its store), and is thrown as such.
+        /// </summary>
+        private static CorrectionPlan PlanCorrection(SlashCorrection correction, long height, ValidatorEvidenceRow? row, ValidatorBondRow? bond, AccountStateTrei? account)
         {
-            var row = Row(correction.OffenceKey, d);
+            PlanFaultForTests?.Invoke(correction.OffenceKey);
+            if (CorrectionNoOpOf(correction, height, row, bond) is { } why)
+                return new CorrectionPlan(why, null, null, 0M, 0M, "", 0, 0);
+            if (row!.DebitPending) throw new NodeStateFaultException($"the burn of {row.Key} still owes its debit at its correction in block {height}");
+            if (account == null) throw new NodeStateFaultException($"{correction.Address} has no account at the correction of {row.Key} in block {height}");
+            var amount = row.Burned;
+            var newBalance = account.Balance + amount;   // decimal: an overflow throws here, before anything is written
+            var marked = CopyRow(row);
+            marked.CorrectedAtHeight = height;
+            marked.CreditPending = true;
+            marked.BalanceBeforeCredit = account.Balance;
+            marked.LastModifiedHeight = StateWriteContext.StampHeight;
+            var burnHeight = BurnHeightOf(row);
+            var lift = ValidatorBond.SlashLiftHeight(new ValidatorBondRow { Address = correction.Address, SlashedAtHeight = burnHeight, SlashCorrectedAtHeight = height });
+            return new CorrectionPlan(null, marked, CopyRow(row), amount, newBalance, SlashCorrections.SourceOf(row.Key), burnHeight, lift);
+        }
+
+        /// <summary><see cref="CorrectionNoOp"/> from the rows already read.</summary>
+        private static string? CorrectionNoOpOf(SlashCorrection correction, long height, ValidatorEvidenceRow? row, ValidatorBondRow? bond)
+        {
             if (row == null || row.RecordedAtHeight >= height) return "no such offence is recorded";
             if (!string.Equals(row.Address, correction.Address, StringComparison.Ordinal)) return $"the offence is {row.Address}'s";
             if (row.CorrectedAtHeight != null) return $"it was corrected at block {row.CorrectedAtHeight}";
             // The pinned amount is the row's burn, and above 0: a row only recorded stores none, so it never matches.
             if (correction.Amount <= 0M) return "it gives nothing back";
             if (row.Burned != correction.Amount) return $"the row burned {row.Burned} VFX, not the {correction.Amount} VFX pinned";
-            var bond = ValidatorBond.Row(correction.Address, d);
             if (bond == null || bond.SlashedAtHeight != BurnHeightOf(row) || bond.SlashCorrectedAtHeight != null)
                 return "the address's bond is not slashed by it";
             return null;
@@ -148,22 +194,28 @@ namespace VerifiedXCore.Services
 
         private static bool ApplyCorrection(SlashCorrection correction, long height, string? stateRoot, LiteDatabase d)
         {
-            if (CorrectionNoOp(correction, height, d) is { } why)
+            // Read: the rows the correction names, from this node's stores. A throw here is this node's own and flags the block.
+            var read = Row(correction.OffenceKey, d);
+            var readBond = ValidatorBond.Row(correction.Address, d);
+            var account = StateData.GetSpecificAccountStateTrei(correction.Address);
+            // Plan: its writes, from those rows alone (PlanFaultIsNoOp).
+            CorrectionPlan plan;
+            try { plan = PlanCorrection(correction, height, read, readBond, account); }
+            catch (Exception ex) when (ex is not NodeStateFaultException && PlanFaultIsNoOp(height))
+            {
+                LogUtility.Log($"Correction of {correction.OffenceKey} at block {height} changes nothing: its writes could not be worked out from its rows ({ex.GetType().Name}: {ex.Message}); every node reads the same.", "SlashingEvidence.ApplyCorrections()");
+                return false;
+            }
+            if (plan.NoOp is { } why)
             {
                 LogUtility.Log($"Correction of {correction.OffenceKey} at block {height} changes nothing: {why}.", "SlashingEvidence.ApplyCorrections()");
                 return false;
             }
-            var row = Row(correction.OffenceKey, d)!;
-            if (row.DebitPending) throw new NodeStateFaultException($"the burn of {row.Key} still owes its debit at its correction in block {height}");
-            var amount = row.Burned;
-            var account = StateData.GetSpecificAccountStateTrei(correction.Address)
-                ?? throw new NodeStateFaultException($"{correction.Address} has no account at the correction of {row.Key} in block {height}");
-            var prior = CopyRow(row);
-            row.CorrectedAtHeight = height;
-            row.CreditPending = true;
-            row.BalanceBeforeCredit = account.Balance;
-            row.LastModifiedHeight = StateWriteContext.StampHeight;
-            var source = SlashCorrections.SourceOf(row.Key);
+            // Write: as planned. A throw from here on is this node's own and flags the block.
+            var row = plan.Marked!;
+            var prior = plan.Prior!;
+            var amount = plan.Amount;
+            var source = plan.Source;
             ValidatorBondRow? priorBond = null;
             // One write, as a burn's: the row marked, the bond's slash corrected, and the digest entry. The balance is in another
             // database: credited after them, and a credit that fails takes them off again. The row is written marked as owing its
@@ -174,13 +226,13 @@ namespace VerifiedXCore.Services
                 {
                     if (!Rows(d).Update(row) || Row(row.Key, d)?.CorrectedAtHeight != height) throw new NodeStateFaultException($"the row of offence {row.Key} was not marked corrected");
                 },
-                () => priorBond = ValidatorBond.MarkSlashCorrected(correction.Address, BurnHeightOf(row), height, d),
+                () => priorBond = ValidatorBond.MarkSlashCorrected(correction.Address, plan.BurnHeight, height, d),
                 () => SlashDigest.Append(d, SlashDigest.CorrectionKind, correction.Address, height, amount, source),
             });
             StopAfterCorrectionWriteForTests?.Invoke();
             try
             {
-                account.Balance += amount;
+                account!.Balance = plan.NewBalance;
                 if (stateRoot != null) account.StateRoot = stateRoot;
                 var written = CorrectionCreditForTests?.Invoke(account) ?? StateData.GetAccountStateTrei().UpdateSafe(account);
                 if (!written) throw new NodeStateFaultException($"the balance of {correction.Address} was not written");
@@ -203,7 +255,8 @@ namespace VerifiedXCore.Services
                 throw credit as NodeStateFaultException ?? new NodeStateFaultException($"the correction of {row.Key} in block {height} credited nothing: {credit.Message}", credit);
             }
             MarkCredited(row.Key, d);
-            LogUtility.Log($"Correction at block {height}: {amount} VFX credited back to {correction.Address} for {row.Key} (slashed at block {BurnHeightOf(row)}); it may register again from block {ValidatorBond.SlashLiftHeight(ValidatorBond.Row(correction.Address, d)!)}, once no membership record names it.", "SlashingEvidence.ApplyCorrections()");
+            // From what was planned: nothing after the writes reads a row again, so nothing here can throw for a correction applied.
+            LogUtility.Log($"Correction at block {height}: {amount} VFX credited back to {correction.Address} for {row.Key} (slashed at block {plan.BurnHeight}); it may register again from block {plan.LiftHeight}, once no membership record names it.", "SlashingEvidence.ApplyCorrections()");
             return true;
         }
 

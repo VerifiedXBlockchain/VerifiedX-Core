@@ -259,14 +259,16 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>Why <paramref name="held"/> burns nothing at <paramref name="height"/>, or null when it burns.</summary>
-        internal static string? HeldBurnNoOp(SlashHeldBurn held, long height, LiteDatabase d)
+        internal static string? HeldBurnNoOp(SlashHeldBurn held, long height, LiteDatabase d) =>
+            HeldBurnNoOpOf(held, height, Row(held.OffenceKey, d), ValidatorBond.Row(held.Address, d));
+
+        /// <summary><see cref="HeldBurnNoOp"/> from the rows already read.</summary>
+        private static string? HeldBurnNoOpOf(SlashHeldBurn held, long height, ValidatorEvidenceRow? row, ValidatorBondRow? bond)
         {
-            var row = Row(held.OffenceKey, d);
             if (row == null || row.RecordedAtHeight >= height) return "no such offence is recorded";
             if (!string.Equals(row.Address, held.Address, StringComparison.Ordinal)) return $"the offence is {row.Address}'s";
             if (row.Held != true) return "it was not held";
             if (row.HeldBurnedAtHeight != null) return $"it burned at block {row.HeldBurnedAtHeight}";
-            var bond = ValidatorBond.Row(held.Address, d);
             if (bond == null) return "the address has no bond row";
             if (ValidatorBond.SlashedAsOfThisBlock(bond, height)) return $"the address is already slashed at block {bond.SlashedAtHeight}";
             if (ValidatorBond.ForgivenByCorrection(bond, LatestMessageHeight(row), height, sameBlock: true))
@@ -304,26 +306,59 @@ namespace VerifiedXCore.Services
             return row.MessageHeight;
         }
 
+        /// <summary>What a held burn writes, worked out from the rows read (<see cref="PlanHeldBurn"/>).</summary>
+        private sealed record HeldBurnPlan(ValidatorEvidenceRow Marked, ValidatorEvidenceRow Prior, decimal Burned, decimal NewBalance, string Source);
+
+        /// <summary>
+        /// The writes of <paramref name="held"/> at <paramref name="height"/>, one that burns (<see cref="HeldBurnNoOpOf"/> found no
+        /// reason it does not), from its row, its account and the stake its bond holds here, as read: the row as marked, the amount
+        /// burned, the balance after the debit and the digest source. Reads and writes nothing (PlanFaultIsNoOp). A row still owing a debit is this node's
+        /// state (a write cut off), and is thrown as such.
+        /// </summary>
+        private static HeldBurnPlan PlanHeldBurn(SlashHeldBurn held, long height, ValidatorEvidenceRow row, AccountStateTrei? account, decimal stakeHeld)
+        {
+            PlanFaultForTests?.Invoke(held.OffenceKey);
+            if (row.DebitPending) throw new NodeStateFaultException($"the held offence {row.Key} still owes a debit at its burn in block {height}");
+            // The stake the bond holds here, a held offence's freeze included: the offenders a resume lists stay frozen through
+            // its block (SlashingEvidence.HeldFreezes), and burn what the freeze kept.
+            var burned = Math.Min(Math.Max(0M, account?.Balance ?? 0M), stakeHeld);
+            var marked = CopyRow(row);
+            marked.Burned = burned;
+            marked.HeldBurnedAtHeight = height;
+            marked.DebitPending = burned > 0M;
+            marked.BalanceBeforeDebit = burned > 0M ? account!.Balance : 0M;
+            marked.LastModifiedHeight = StateWriteContext.StampHeight;
+            var newBalance = burned > 0M ? account!.Balance - burned : 0M;
+            return new HeldBurnPlan(marked, CopyRow(row), burned, newBalance, SlashResumes.HeldBurnSourceOf(row.Key));
+        }
+
         private static bool ApplyHeldBurn(SlashHeldBurn held, long height, string? stateRoot, LiteDatabase d)
         {
-            if (HeldBurnNoOp(held, height, d) is { } why)
+            // Read: the rows the held burn names. A throw while reading is this node's own and flags the block.
+            var read = Row(held.OffenceKey, d);
+            var readBond = ValidatorBond.Row(held.Address, d);
+            var account = StateData.GetSpecificAccountStateTrei(held.Address);
+            void NoOpFrom(Exception ex) =>
+                LogUtility.Log($"Held burn of {held.OffenceKey} at block {height} changes nothing: its writes could not be worked out from its rows ({ex.GetType().Name}: {ex.Message}); every node reads the same.", "SlashingEvidence.ApplyResumes()");
+            // Plan, first whether it burns at all, then (reading the stake its bond holds here only for one that burns) its writes,
+            // each from the values read alone (PlanFaultIsNoOp).
+            string? why;
+            try { why = HeldBurnNoOpOf(held, height, read, readBond); }
+            catch (Exception ex) when (ex is not NodeStateFaultException && PlanFaultIsNoOp(height)) { NoOpFrom(ex); return false; }
+            if (why != null)
             {
                 LogUtility.Log($"Held burn of {held.OffenceKey} at block {height} changes nothing: {why}.", "SlashingEvidence.ApplyResumes()");
                 return false;
             }
-            var row = Row(held.OffenceKey, d)!;
-            if (row.DebitPending) throw new NodeStateFaultException($"the held offence {row.Key} still owes a debit at its burn in block {height}");
-            var account = StateData.GetSpecificAccountStateTrei(held.Address);
-            // The stake the bond holds here, a held offence's freeze included: the offenders a resume lists stay frozen through
-            // its block (SlashingEvidence.HeldFreezes), and burn what the freeze kept.
-            var burned = Math.Min(Math.Max(0M, account?.Balance ?? 0M), ValidatorBond.StakeHeldAt(held.Address, height, d));
-            var prior = CopyRow(row);
-            row.Burned = burned;
-            row.HeldBurnedAtHeight = height;
-            row.DebitPending = burned > 0M;
-            row.BalanceBeforeDebit = burned > 0M ? account!.Balance : 0M;
-            row.LastModifiedHeight = StateWriteContext.StampHeight;
-            var source = SlashResumes.HeldBurnSourceOf(row.Key);
+            var stakeHeld = ValidatorBond.StakeHeldAt(held.Address, height, d);
+            HeldBurnPlan plan;
+            try { plan = PlanHeldBurn(held, height, read!, account, stakeHeld); }
+            catch (Exception ex) when (ex is not NodeStateFaultException && PlanFaultIsNoOp(height)) { NoOpFrom(ex); return false; }
+            // Write: as planned. A throw from here on is this node's own and flags the block.
+            var row = plan.Marked;
+            var prior = plan.Prior;
+            var burned = plan.Burned;
+            var source = plan.Source;
             ValidatorBond.SlashMarkPrior priorBond = default;
             // One write, as an evidence's burn: the row marked burned here (owing its debit), the bond slashed at this block,
             // and the digest entry. The balance is in another database: debited after them, and a debit that fails takes them
@@ -342,7 +377,7 @@ namespace VerifiedXCore.Services
                 StopAfterRowForTests?.Invoke();
                 try
                 {
-                    account!.Balance -= burned;
+                    account!.Balance = plan.NewBalance;
                     if (stateRoot != null) account.StateRoot = stateRoot;
                     var written = BurnDebitForTests?.Invoke(account) ?? StateData.GetAccountStateTrei().UpdateSafe(account);
                     if (!written) throw new NodeStateFaultException($"the balance of {held.Address} was not written");
