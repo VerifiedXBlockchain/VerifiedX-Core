@@ -169,5 +169,63 @@ namespace VerifiedXCore.Tests
                 Globals.BridgeGiveBackMinimumHeight = _priorGiveBackMinimum;
             }
         }
+
+        /// <summary>
+        /// The same as <see cref="AGiveBackIsNotMovedOntoAPaidExitsLock_SoARewindAndVoidOfThatExitLeaveThePoolWhole"/> with
+        /// every exit judged by block validation (VerifyTX) and every part at least the smallest exit part: the expiring exit
+        /// draws 0.000095 (just under a position) of each of three locks, 28,500 sats on the vault.
+        /// </summary>
+        [Fact]
+        public async Task AtTheExitMinimums_AGiveBackIsNotMovedOntoAPaidExitsLock_AndARewindAndVoidLeaveThePoolWhole()
+        {
+            var prior = (Globals.ExitPartTakeoverHeight, Globals.BridgeVoidKeepsLocksHeight, Globals.BridgeAllocationsDrawnHeight, Globals.VaultRemainderMinimumHeight);
+            BtcAttestRules.ExitReopenBurialBlocksOverride = 2;
+            try
+            {
+                Globals.ExitPartTakeoverHeight = 1;
+                Globals.BridgeVoidKeepsLocksHeight = 1;
+                Globals.BridgeAllocationsDrawnHeight = 1;
+                Globals.VaultRemainderMinimumHeight = 1;
+                await Start();
+                var vault = await CreateVault(H1 + 1);
+                var witness = await CreateVault(H1 + 2);
+                var coin = await Deposit(vault.Script, 1_000_000);
+                var paidLock = await Lock(vault.Uid, 0.004M);
+                var small = new[] { await Lock(vault.Uid, 0.000215M), await Lock(vault.Uid, 0.000215M), await Lock(vault.Uid, 0.000215M) };
+                var locked = VaultLocksHold(vault.Uid);
+
+                var paid = NewBurn();
+                await Mine(Exit(paid, BtcDest, (paidLock, vault.Uid, 0.002M)));
+                var beforePaid = _btc.Tip;
+                await SignAndConfirm(Part(paid, vault.Uid).Pins[0]);
+                Assert.Equal(VaultWithdrawalState.Settled, Part(paid, vault.Uid).State);
+                await Mine(Request(vault.Uid, 0.001M)); // holds the change coin, so the next exit is never pinned
+
+                var expiring = NewBurn();
+                await Mine(Exit(expiring, BtcDest, small.Select(l => (l, vault.Uid, 0.000095M)).ToArray()));
+                var expiringMined = Tip;
+                await Apply(Tip + 1, PoolUnlock(vault.Uid, small.Select(l => (l, 0.00012M)).ToArray()));
+                Globals.BridgeGiveBackMinimumHeight = expiringMined + 1;
+                await Apply(expiringMined + VBTCWithdrawalRequest.EXPIRY_BLOCKS + 1);
+                Assert.StartsWith("FAILED:expired@", Record(expiring).BtcTxHash);
+                Assert.Equal(0.002M, VBTCBridgeLockState.GetByLockId(paidLock)!.UnlockedAmount);  // not placed on the paid exit's lock
+                Assert.True(OpenLocksBelowTheMinimum(vault.Uid) <= 1);
+
+                await Reorganise(beforePaid);
+                await Report(_btc.Mine(Pay(new[] { new OutPoint(coin.GetHash(), 0) }, (Elsewhere(), 990_000))));
+                await Deposit(witness.Script, 100_000);
+                await Deposit(witness.Script, 100_000);
+                await Apply(Tip + 1);
+                Assert.StartsWith("FAILED:", Record(paid).BtcTxHash);
+
+                Assert.Equal(locked - 0.00036M, VaultLocksHold(vault.Uid));                         // only the pool unlock left
+                Assert.Equal(0M, VBTCBridgeLockState.GetByLockId(paidLock)!.UnlockedAmount);
+            }
+            finally
+            {
+                (Globals.ExitPartTakeoverHeight, Globals.BridgeVoidKeepsLocksHeight, Globals.BridgeAllocationsDrawnHeight, Globals.VaultRemainderMinimumHeight) = prior;
+                Globals.BridgeGiveBackMinimumHeight = _priorGiveBackMinimum;
+            }
+        }
     }
 }

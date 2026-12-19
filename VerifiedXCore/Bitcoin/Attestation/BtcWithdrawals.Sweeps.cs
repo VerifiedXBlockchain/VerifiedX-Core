@@ -368,20 +368,30 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     {
                         var exit = VBTCBridgeBtcExitState.GetByBurnHash(row.ExitBurnHash ?? "");
                         if (exit == null || !IsPartOf(row, exit)) break; // nothing later is paid ahead of it
-                        // One pass: what each lock takes back is read before any is given back. The part stays settled, so
-                        // no give-back of this pass lands on another of its locks (VBTCBridgeLockState.DrawnByReversibleExits).
+                        // One pass: what each lock takes back is read before any is given back. Below BridgeGiveBackMinimumHeight
+                        // a lock gives back no more than it has drawn now, and the rest lapses to the owner. From it each lock is
+                        // asked for what the part drew there, whatever another give-back left drawn on it: the pass gives what a
+                        // lock took in for others back to them, places a give-back too small to reopen its lock by its rule (on
+                        // this part's own locks too, recorded there), and the share is given back whole or stays owed.
+                        var whole = vfxHeight >= Globals.BridgeGiveBackMinimumHeight && BtcAttestBalance.IsAttestedVault(row.SmartContractUID, db);
                         var plan = new List<(string LockId, long Sats)>();
                         var planned = 0L;
                         foreach (var allocation in GivenBackAllocationsOf(exit, vfxHeight).Where(a => VaultOfLock(a) == row.SmartContractUID).OrderBy(a => a.LockId, StringComparer.Ordinal))
                         {
                             var held = VBTCBridgeLockState.GetByLockId(allocation.LockId);
-                            if (held == null || held.IsBlacklisted) continue;
-                            var sats = Math.Min(back - planned, Math.Min(SatsOf(allocation.UnlockAmount), held.UnlockedAmountSats));
+                            if (held == null || (!whole && held.IsBlacklisted)) continue;
+                            var sats = Math.Min(back - planned, whole ? SatsOf(allocation.UnlockAmount) : Math.Min(SatsOf(allocation.UnlockAmount), held.UnlockedAmountSats));
                             if (sats <= 0) continue;
                             plan.Add((allocation.LockId, sats));
                             planned += sats;
                         }
-                        var givenOnLocks = VBTCBridgeLockState.RestoreUnlocks(plan.Select(p => (p.LockId, p.Sats / BtcAttestBalance.SatsPerBtc, p.Sats)).ToList(), vfxHeight);
+                        var givenOnLocks = VBTCBridgeLockState.RestoreUnlocks(plan.Select(p => (p.LockId, p.Sats / BtcAttestBalance.SatsPerBtc, p.Sats)).ToList(), vfxHeight, allOrNothing: whole);
+                        if (whole && (planned < back || givenOnLocks.Any(g => !g)))
+                        {
+                            ErrorLogUtility.LogError($"Bridge exit for burn {exit.BaseBurnTxHash}: the {back} sats its part on vault {row.SmartContractUID} was not paid could not be given back on the vault's locks at block {vfxHeight}; it stays owed.",
+                                "BtcWithdrawals.PayBackShares()");
+                            break; // nothing later is paid ahead of it
+                        }
                         var restored = 0L;
                         for (var i = 0; i < plan.Count; i++)
                         {

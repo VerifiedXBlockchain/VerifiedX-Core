@@ -67,6 +67,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>Tests only.</summary>
         internal static int? ExitReopenBurialBlocksOverride;
         /// <summary>
+        /// Bitcoin blocks under which a settled payment still counts as one a rewind can undo: a rewind replaces the
+        /// attested blocks above its point with at most <see cref="MaxHeaders"/> headers carrying more work
+        /// (BtcReportVerifier.VerifyRewind), so at the same difficulty it reaches no deeper. Read only to choose where a
+        /// bridge give-back goes (VBTCBridgeLockState.RestoreUnlocks); a deeper rewind is still taken back there.
+        /// </summary>
+        public static int RewindWindowBlocks => RewindWindowBlocksOverride ?? MaxHeaders;
+        /// <summary>Tests only.</summary>
+        internal static int? RewindWindowBlocksOverride;
+        /// <summary>
         /// Bitcoin blocks (about a day) a voided exit part may still wait, after its voiding spend is buried
         /// (<see cref="ExitReopenBurialBlocks"/>), for its vault to pay it before it is refunded by rule
         /// (Globals.ExitPartRefundHeight). Counted in Bitcoin blocks, as the burial is, so no state but the part's is read.
