@@ -215,6 +215,38 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// Validation reaches no verdict on a transaction whose rule meets a stored row that no longer decodes, though the rule's
+        /// own catch answers for it (the vBTC transfer's check refuses whatever it catches): the transaction is neither refused
+        /// for its data nor its block for its contents. The same transfer naming a contract with no row is refused as before.
+        /// </summary>
+        [Fact]
+        public async Task ValidationReachesNoVerdict_OnATransactionWhoseRuleMeetsADamagedRow()
+        {
+            var key = new VerifiedXCore.EllipticCurve.PrivateKey("secp256k1");
+            var pub = "04" + Convert.ToHexString(key.publicKey().toString()).ToLowerInvariant();
+            var from = AccountData.GetHumanAddress(pub);
+            StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = from, Balance = 100M, Nonce = 0 });
+            DbContext.DB_SmartContractStateTrei.GetCollection(DbContext.RSRV_SCSTATE_TREI)
+                .Insert(new LiteDB.BsonDocument { ["SmartContractUID"] = "damaged:vault", ["Nonce"] = "not a number" });
+            Transaction Transfer(string uid)
+            {
+                var tx = new Transaction
+                {
+                    Timestamp = VerifiedXCore.Utilities.TimeUtil.GetTime(), FromAddress = from, ToAddress = from, Amount = 0M, Fee = 0.00001M, Nonce = 0,
+                    TransactionType = TransactionType.VBTC_V2_TRANSFER,
+                    Data = Newtonsoft.Json.JsonConvert.SerializeObject(new { Function = "TransferVBTCV2()", ContractUID = uid, ToAddress = from, Amount = 0.0001M }),
+                };
+                tx.Build();
+                tx.Signature = SignatureService.CreateSignature(tx.Hash, key, pub);
+                return tx;
+            }
+
+            await Assert.ThrowsAsync<NodeStateFaultException>(() => TransactionValidatorService.VerifyTX(Transfer("damaged:vault")));
+            var (ok, _) = await TransactionValidatorService.VerifyTX(Transfer("no:such:vault"));
+            Assert.False(ok);
+        }
+
+        /// <summary>
         /// A write the *Safe wrappers swallow inside a block's apply: on a collection of the state and from this node's
         /// storage it makes the apply incomplete; a throw the transaction's data could cause, or one on a collection that
         /// is not state, changes nothing.

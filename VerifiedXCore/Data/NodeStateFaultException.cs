@@ -50,7 +50,10 @@ namespace VerifiedXCore.Data
             try
             {
                 if (Watch.Current.Value == null || e.Exception is NodeStateFaultException) return;
-                if (e.Exception is not (FormatException or InvalidCastException or OverflowException or ArgumentException)) return;
+                // What the mapper throws for a row it cannot build: a value that does not convert, or a shape that does not fit
+                // the class (a member missing, a projection's constructor not found).
+                if (e.Exception is not (FormatException or InvalidCastException or OverflowException or ArgumentException
+                    or MissingMemberException or NullReferenceException)) return;
                 if (!StateData.IsStoreDecodeFailure(new System.Diagnostics.StackTrace(false))) return;
                 _ = new NodeStateFaultException($"a stored row could not be read on this node: {e.Exception.Message}", e.Exception);
             }
