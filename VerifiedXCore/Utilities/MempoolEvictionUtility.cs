@@ -90,8 +90,13 @@ namespace VerifiedXCore.Utilities
             if (!IsVotedBridgeTransaction(tx) || string.IsNullOrEmpty(tx.FromAddress)) return false;
             var pool = TransactionData.GetPool();
             if (pool == null) return false;
-            return pool.Find(x => x.FromAddress == tx.FromAddress)
-                .Count(x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash && IsDeadlineBound(x)) >= ProtectedPerSender;
+            // Read without their Data: only a reserve's is read, to tell its CallBack() or Recover() (IsDeadlineBound reads no
+            // other kind's).
+            return TransactionData.WaitingRows(pool, x => x.FromAddress == tx.FromAddress)
+                .Count(x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash
+                    && (x.TransactionType == TransactionType.RESERVE
+                        ? pool.FindById(x.Id) is { } reserve && IsDeadlineBound(reserve)
+                        : IsDeadlineBound(x.WithoutData()))) >= ProtectedPerSender;
         }
 
         /// <summary>How many of one sender's deadline-bound entries are kept from displacement by another deadline-bound one.</summary>
@@ -202,6 +207,8 @@ namespace VerifiedXCore.Utilities
                 return $"This address already has {MaxPendingVbtcTransfersPerSender} vBTC transfers waiting to be mined. Send more once they are in a block.";
             if (VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.UnreadableAllocationsRefusal(tx) is { } unreadable)
                 return unreadable;
+            if (VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.NamesLockItDoesNotDrawRefusal(tx) is { } namesLocks)
+                return namesLocks;
             if (VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.FirstCopyRefusal(tx) is { } copy)
                 return copy;
             if (EvidencePendingRefusal(tx) is { } evidence)
@@ -212,7 +219,7 @@ namespace VerifiedXCore.Utilities
         /// <summary>
         /// The most vBTC transfers one sender has waiting in the mempool, as for plain transfers (TransactionRatingService
         /// rates a sender's transfer F past 50 waiting). Every check of a sender's transfer, at admission and for each one a
-        /// producer takes, reads all of the sender's waiting transactions, so what one check reads stays bounded. Node-local.
+        /// producer takes, reads the sender's waiting transfers whole, so what one check reads stays bounded. Node-local.
         /// </summary>
         internal const int MaxPendingVbtcTransfersPerSender = 50;
 
@@ -222,7 +229,7 @@ namespace VerifiedXCore.Utilities
             if (tx.TransactionType != TransactionType.VBTC_V2_TRANSFER || string.IsNullOrEmpty(tx.FromAddress)) return 0;
             var pool = TransactionData.GetPool();
             if (pool == null) return 0;
-            return pool.Find(x => x.FromAddress == tx.FromAddress && x.TransactionType == TransactionType.VBTC_V2_TRANSFER)
+            return TransactionData.WaitingRows(pool, x => x.FromAddress == tx.FromAddress && x.TransactionType == TransactionType.VBTC_V2_TRANSFER)
                 .Count(x => x.FromAddress == tx.FromAddress && x.TransactionType == TransactionType.VBTC_V2_TRANSFER && x.Hash != tx.Hash);
         }
 
@@ -303,7 +310,7 @@ namespace VerifiedXCore.Utilities
             if (string.IsNullOrEmpty(tx.FromAddress)) return false;
             var pool = TransactionData.GetPool();
             if (pool == null) return false;
-            var others = pool.Find(x => x.FromAddress == tx.FromAddress).Where(x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash).ToList();
+            var others = TransactionData.WaitingRows(pool, x => x.FromAddress == tx.FromAddress).Where(x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash).ToList();
             if (tx.TransactionType != TransactionType.VBTC_V2_VALIDATOR_EXIT)
                 return others.Any(x => x.TransactionType == TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT || x.TransactionType == TransactionType.VBTC_V2_VALIDATOR_REGISTER);
 
