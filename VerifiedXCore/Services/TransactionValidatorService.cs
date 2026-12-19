@@ -27,6 +27,13 @@ namespace VerifiedXCore.Services
         /// as a replay-guard result rather than a state-trie problem.</summary>
         public const string TX_ALREADY_SENT_REASON = "This transactions has already been sent.";
 
+        /// <summary>
+        /// The start of the refusal of a transaction whose data a rule could not read (a throw caused by what it says, see
+        /// <see cref="StateData.IsTransactionDataFault"/>). The same on every node, so a block carrying it is refused for its
+        /// own contents; not a sign of this node's state being wrong.
+        /// </summary>
+        public const string UnreadableDataPrefix = "The transaction's data could not be read: ";
+
         /// <summary>The start of the refusal of a transaction whose nonce is not the one its sender's state expects (TXHeightRule4).</summary>
         public const string InvalidNonceReason = "Invalid transaction nonce";
 
@@ -279,6 +286,9 @@ namespace VerifiedXCore.Services
             (bool, string) verdict;
             try { verdict = await JudgeTX(txRequest, blockDownloads, blockVerify, twSkipVerify, processedNonces, skipPrivatePlonkProofVerification, blockHeight, blockTimestamp, blockValidator); }
             catch (VerifiedXCore.Trillium.ContractReadLimitException) when (reads?.Stopped != null) { verdict = (false, ""); }
+            // A rule that throws on what the transaction says refuses it, on every node alike: thrown on, the block carrying it
+            // was refused without being refused for its contents, so its producer kept its turn at that height.
+            catch (Exception ex) when (StateData.IsTransactionDataFault(ex)) { verdict = (false, UnreadableDataPrefix + $"{ex.GetType().Name}: {ex.Message}"); }
             if (faults.Seen is { } fault)
                 throw new NodeStateFaultException($"Transaction {txRequest?.Hash} could not be judged on this node: {fault.Message}", fault);
             if (reads?.Stopped is { } stopped)
