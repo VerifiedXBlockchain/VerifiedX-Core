@@ -87,7 +87,8 @@ namespace VerifiedXCore.Tests
         {
             // Whether it is synced is StartupSyncCheckTests'; both it and the ahead-of-the-network wait read the network height.
             var source = Source("Services", "StartupService.cs");
-            Assert.Contains("var networkHeight = P2PClient.NetworkHeight(Globals.Nodes.Values.Select(x => x.NodeHeight));", source);
+            Assert.Contains("var reported = Globals.Nodes.Values.Select(x => x.NodeHeight).ToList();", source);
+            Assert.Contains("var networkHeight = P2PClient.NetworkHeight(reported);", source);
             Assert.Contains("if ((lastBlock.Height - 5) > networkHeight)", source);
             Assert.DoesNotContain("highestReportedBlock?.NodeHeight", source);
         }

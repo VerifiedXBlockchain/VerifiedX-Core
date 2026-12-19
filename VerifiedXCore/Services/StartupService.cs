@@ -1294,7 +1294,7 @@ namespace VerifiedXCore.Services
             var download = true;
             var noPeerIterations = 0;
             const int noPeerExitIterations = 12; // ~60s at 5s per iteration
-            long fewPeersSince = -1; // since when only 1 or 2 peers have reported, with an old tip
+            long fewPeersSince = -1; // since when (Environment.TickCount64, ms) only 1 or 2 peers have reported, with an old tip
             var fewPeersWaitLogged = false;
             while (download) //this will loop forever till download happens
             {
@@ -1339,20 +1339,23 @@ namespace VerifiedXCore.Services
                     continue;
                 }
                 noPeerIterations = 0;
+                // One read of the peers' reports for both the network height and the count of peers reporting.
+                var reported = Globals.Nodes.Values.Select(x => x.NodeHeight).ToList();
                 // The height at least two peers report: one peer claiming more does not keep the node from being synced.
-                var networkHeight = P2PClient.NetworkHeight(Globals.Nodes.Values.Select(x => x.NodeHeight));
+                var networkHeight = P2PClient.NetworkHeight(reported);
 
                 var lastBlock = Globals.LastBlock;
                 var currentTimestamp = TimeUtil.GetTime(-90);
 
                 // The wait for 1 or 2 peers runs only while exactly that many report a height and the tip is old.
                 var tipIsFresh = lastBlock.Timestamp >= currentTimestamp;
-                var reporting = Globals.Nodes.Values.Count(x => x.NodeHeight >= 0);
-                var now = TimeUtil.GetTime();
+                var reporting = reported.Count(h => h >= 0);
+                // The wait is timed on a clock the system time cannot move; the tip's age stays on the system time.
+                var nowMs = Environment.TickCount64;
                 if (!tipIsFresh && reporting >= 1 && reporting <= 2)
                 {
                     if (fewPeersSince < 0)
-                        fewPeersSince = now;
+                        fewPeersSince = nowMs;
                 }
                 else
                     fewPeersSince = -1;
@@ -1369,13 +1372,14 @@ namespace VerifiedXCore.Services
                 // With an old tip, testnet nodes and casters also need 3 or more peers reporting a height, or 1 or 2 reporting for
                 // FewPeersWaitSeconds straight: the network height of two peers is the lower report, so one peer at the node's own
                 // height or a sibling restarted with it would otherwise let a node far behind count as synced.
-                var fewPeersWaitOver = fewPeersSince >= 0 && now - fewPeersSince >= FewPeersWaitSeconds;
+                var fewPeersWaitOver = fewPeersSince >= 0 && nowMs - fewPeersSince >= FewPeersWaitSeconds * 1000;
                 var trustedRole = Globals.IsTestNet || Globals.IsBlockCaster || Globals.IsLocalBootstrapCaster;
                 if (fewPeersWaitOver && trustedRole && !fewPeersWaitLogged)
                 {
                     fewPeersWaitLogged = true;
-                    ConsoleWriterService.Output($"Only {reporting} peer(s) reporting a height for {now - fewPeersSince}s with an old tip — measuring against the network height alone.");
-                    LogUtility.Log($"DownloadBlocksOnStart: {reporting} peer(s) reporting for {now - fewPeersSince}s, tip {lastBlock.Height} is {now - lastBlock.Timestamp}s old — measuring against network height {networkHeight} alone.", "DownloadBlocksOnStart()-fewPeers");
+                    var waitedSeconds = (nowMs - fewPeersSince) / 1000;
+                    ConsoleWriterService.Output($"Only {reporting} peer(s) reporting a height for {waitedSeconds}s with an old tip — measuring against the network height alone.");
+                    LogUtility.Log($"DownloadBlocksOnStart: {reporting} peer(s) reporting for {waitedSeconds}s, tip {lastBlock.Height} is {TimeUtil.GetTime() - lastBlock.Timestamp}s old — measuring against network height {networkHeight} alone.", "DownloadBlocksOnStart()-fewPeers");
                 }
                 if((tipIsFresh || (trustedRole && (reporting >= 3 || fewPeersWaitOver))) && (lastBlock.Height + 2 >= networkHeight))
                 {

@@ -164,25 +164,43 @@ namespace VerifiedXCore.Tests
 
             public async ValueTask DisposeAsync()
             {
-                Globals.IsResyncing = true;
-                BlockDownloadService.RequestAbort();
-                if (_loop != null)
-                    await _loop.WaitAsync(TimeSpan.FromSeconds(60));
-                Console.SetOut(_priorOut);
-                foreach (var connection in _connections.Values) await connection.DisposeAsync();
-                await _host.StopAsync(TimeSpan.FromSeconds(2));
-                _host.Dispose();
-                BlockDownloadService.BlockDict.Clear();
-                // A validation the loop started and did not wait for is over before the database is closed.
-                await BlockValidatorService.ValidateBlocks(true);
-                Globals.Nodes.Clear();
-                foreach (var (ip, node) in _priorNodes) Globals.Nodes[ip] = node;
-                Globals.LastBlock = _priorTip;
-                Globals.IsResyncing = _priorResyncing;
-                Globals.IsTestNet = _priorTestNet;
-                Globals.IsBlockCaster = _priorCaster;
-                StartupService.FewPeersWaitSeconds = _priorWait;
-                P2PClient.UpdateMaxHeight(_priorMax);
+                try
+                {
+                    Globals.IsResyncing = true;
+                    BlockDownloadService.RequestAbort();
+                    if (_loop != null)
+                        await _loop.WaitAsync(TimeSpan.FromSeconds(60));
+                }
+                finally
+                {
+                    Console.SetOut(_priorOut);
+                    try
+                    {
+                        foreach (var connection in _connections.Values) await connection.DisposeAsync();
+                        await _host.StopAsync(TimeSpan.FromSeconds(2));
+                    }
+                    finally
+                    {
+                        _host.Dispose();
+                        BlockDownloadService.BlockDict.Clear();
+                        try
+                        {
+                            // A validation the loop started and did not wait for is over before the database is closed.
+                            await BlockValidatorService.ValidateBlocks(true);
+                        }
+                        finally
+                        {
+                            Globals.Nodes.Clear();
+                            foreach (var (ip, node) in _priorNodes) Globals.Nodes[ip] = node;
+                            Globals.LastBlock = _priorTip;
+                            Globals.IsResyncing = _priorResyncing;
+                            Globals.IsTestNet = _priorTestNet;
+                            Globals.IsBlockCaster = _priorCaster;
+                            StartupService.FewPeersWaitSeconds = _priorWait;
+                            P2PClient.UpdateMaxHeight(_priorMax);
+                        }
+                    }
+                }
             }
         }
 
@@ -200,7 +218,7 @@ namespace VerifiedXCore.Tests
             await using var run = new SyncRun(Tip, OldTip, testNet: true, waitSeconds: wait);
             await run.Set(reports);
             run.Start();
-            // Not before the wait: the clock reads whole seconds, so it can end up to a second short.
+            // Not before the wait.
             Assert.False(await run.Synced(TimeSpan.FromSeconds(wait - 1.5)));
             Assert.Equal(0, run.Notices);
             Assert.True(await run.Synced(Settles));
