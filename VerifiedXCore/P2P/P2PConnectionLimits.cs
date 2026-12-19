@@ -41,6 +41,12 @@ namespace VerifiedXCore.P2P
         /// <summary>The limits the running P2P port enforces.</summary>
         public static readonly P2PConnectionLimits Server = new(PerSource, PerIPv6Site, Total, KnownTotal, IsKnownValidatorOrCaster);
 
+        /// <summary>
+        /// The same limits for the hub connections negotiated on the validator port that have not opened their socket yet
+        /// (<see cref="HubTransports"/>): that port has no connection guard of its own.
+        /// </summary>
+        public static readonly P2PConnectionLimits ValidatorPortNegotiated = new(PerSource, PerIPv6Site, Total, KnownTotal, IsKnownValidatorOrCaster);
+
         private readonly int _perSource;
         private readonly int _perIPv6Site;
         private readonly Budget _others;
@@ -104,6 +110,8 @@ namespace VerifiedXCore.P2P
             {
                 var place = TryAdmit((connection.RemoteEndPoint as IPEndPoint)?.Address, connection);
                 if (place == null) return;
+                // A hub connection negotiated over this connection holds a place of these limits until its socket opens.
+                connection.Items[typeof(P2PConnectionLimits)] = this;
                 try { await next(connection); }
                 finally { Release(place); }
             };
