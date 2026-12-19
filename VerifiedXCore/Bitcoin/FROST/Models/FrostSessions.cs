@@ -776,6 +776,28 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         private static readonly object DkgPlaceGate = new();
 
         /// <summary>
+        /// Makes a session that an unsigned copy of its start opened its leader's own, now the start signed in full has come:
+        /// its round messages then come from <paramref name="contentSigner"/> only. Counted under the lock every place settles
+        /// under: a leader already holding as many signed places as its cap does not gain one this way (a signed start's
+        /// places are ranked by its fees and may take others' places), and false is returned.
+        /// </summary>
+        public static bool MakeLeaderSigned(DKGSession s, string contentSigner, long nowSeconds)
+        {
+            lock (DkgPlaceGate)
+            {
+                if (s.LeaderSigned) return true;
+                var rekey = !string.IsNullOrEmpty(s.RekeyOf);
+                var perLeader = rekey ? MAX_REKEY_DKG_SESSIONS_PER_LEADER : MAX_DKG_SESSIONS_PER_LEADER;
+                var signedHeld = DKGSessions.Values.Count(o => !ReferenceEquals(o, s) && o.LeaderSigned && DkgIsUnderWay(o, nowSeconds)
+                    && string.IsNullOrEmpty(o.RekeyOf) != rekey && string.Equals(o.LeaderAddress, s.LeaderAddress, StringComparison.Ordinal));
+                if (signedHeld >= perLeader) return false;
+                s.LeaderSigned = true;
+                s.ContentSigner = contentSigner;
+                return true;
+            }
+        }
+
+        /// <summary>
         /// The per-leader and per-network caps of <see cref="DkgStartRefusal"/>, judged again once the start's session
         /// <paramref name="kept"/> is kept, with it counted. The first judgement runs before the session is kept, with no
         /// place held for it, so starts of one leader (or one network) under different session ids at once each passed it
