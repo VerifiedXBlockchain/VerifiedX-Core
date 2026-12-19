@@ -330,13 +330,8 @@ namespace VerifiedXCore.Bitcoin.Services
                     return null;
                 var account = AccountData.GetSingleAccount(Globals.ValidatorAddress);
                 if (account == null) return null;
-                var privHex = account.GetKey;
-                if (string.IsNullOrEmpty(privHex)) return null;
-
-                if (privHex.Length % 2 != 0)
-                    privHex = "0" + privHex;
-
-                var bytes = HexByteUtility.HexToByte(privHex);
+                var bytes = KeyParsing.SigningKeyBytesFromStored(account.GetKey);
+                if (bytes == null) return null;
                 return new EthECKey(bytes, true);
             }
             catch

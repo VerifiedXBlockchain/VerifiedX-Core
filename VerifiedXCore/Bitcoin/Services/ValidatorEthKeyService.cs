@@ -35,14 +35,9 @@ namespace VerifiedXCore.Bitcoin.Services
             if (!string.IsNullOrEmpty(fromPublicKey))
                 return Nethereum.Util.AddressUtil.Current.ConvertToChecksumAddress(fromPublicKey);
 
-            var privHex = account.GetKey;
-            if (string.IsNullOrEmpty(privHex) || !privHex.All(Uri.IsHexDigit))
+            var bytes = KeyParsing.SigningKeyBytesFromStored(account.GetKey);
+            if (bytes == null)
                 return string.Empty;
-
-            if (privHex.Length % 2 != 0)
-                privHex = "0" + privHex;
-
-            var bytes = HexByteUtility.HexToByte(privHex);
             return DeriveBaseAddress(bytes);
         }
 
