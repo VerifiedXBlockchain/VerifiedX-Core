@@ -17,7 +17,7 @@ namespace VerifiedXCore.Tests
     /// The watcher's bounded stores and its send slot are not held by evidence the check refuses: pairs of a signer slashed
     /// (or, for an attestation, exited before it signed) are neither kept nor sent, and are kept until their window passes,
     /// taking no room: a new pair in a full store takes the place of one; a tick tries further due pairs when the check
-    /// refuses one for now, pairs never refused first; an elector's election texts take the place of its own only; a block's attestors'
+    /// refuses one for now, pairs never refused first; a full election store takes room from the elector holding the most; a block's attestors'
     /// certificate entries are read before anyone else's, each caster's first that verifies.
     /// </summary>
     public partial class SlashingEvidenceTests
@@ -154,27 +154,31 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// One elector's records for many rungs fill only its own share, of its lowest rungs: another elector's text is kept,
-        /// of a lower rung or a higher one, and its second text pairs.
+        /// One elector's records for 40 rungs of a stall's epoch (the tip stood two hours there, so all are open) fill the store;
+        /// past that it gives up its own highest rung. Another elector's text is kept, of a lower rung or a higher one, taking
+        /// the place of one of the filler's, and its second text pairs.
         /// </summary>
         [Fact]
         public async Task OneElectorsRecordsForManyRungs_KeepNoOtherElectorsTextOut()
         {
-            const int cap = 32, share = EvidenceWatcher.MaxElectionTextsPerSigner;
+            const int cap = 32;
             EvidenceWatcher.MaxElectionTextsForTests = cap;
+            var priorVree = Globals.VreeActivationHeight;
             try
             {
                 await StartTheChain(3);
-                await Advance(12);
+                var start = Tip;
+                await Craft(Ordinary(16).Concat(Stall).Concat(Ordinary(2)));
                 EvidenceWatcher.ForgetForTests();
-                var stall = Tip - 2;
-                ElectionsFrom(stall);
+                var stall = Tip - 4;
+                ElectionsFrom(start + 10);
+                Globals.VreeActivationHeight = 1;
                 var effective = stall + 1;
                 var (filler, culprit) = (Signers[2], Signers[1]);
                 var (epoch, prev) = Electorate(effective);
                 for (var rung = 0; rung < cap + 8; rung++)
                     VreeElection.ContentRefusal(epoch, prev, SignedBy(epoch.Build(prev, rung, effective), filler));
-                Assert.Equal(share, EvidenceWatcher.ElectionTextsHeldForTests());
+                Assert.Equal(cap, EvidenceWatcher.ElectionTextsHeldForTests());
 
                 VreeElection.ContentRefusal(epoch, prev, SignedBy(epoch.Build(prev, 1, effective), culprit));
                 VreeElection.ContentRefusal(epoch, prev, SignedBy(epoch.Build(prev, 1, effective + 1), culprit));
@@ -182,38 +186,42 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(SlashingEvidence.OffenceKey(culprit.Address, SlashingEvidence.ElectionKind, Epoch1, 1), pair.Key);
                 var (ok, why) = await TransactionValidatorService.VerifyTX(Sent(Signers[0], Newtonsoft.Json.Linq.JObject.Parse(pair.Evidence)));
                 Assert.True(ok, why);
-                Assert.Equal(share + 1, EvidenceWatcher.ElectionTextsHeldForTests());
 
                 // A rung above every one the filler kept is kept too, and pairs.
                 var other = Signers[3];
-                VreeElection.ContentRefusal(epoch, prev, SignedBy(epoch.Build(prev, cap - 2, effective), other));
-                VreeElection.ContentRefusal(epoch, prev, SignedBy(epoch.Build(prev, cap - 2, effective + 1), other));
+                VreeElection.ContentRefusal(epoch, prev, SignedBy(epoch.Build(prev, cap + 20, effective), other));
+                VreeElection.ContentRefusal(epoch, prev, SignedBy(epoch.Build(prev, cap + 20, effective + 1), other));
                 Assert.Equal(2, EvidenceWatcher.HeldPairs().Count);
-                Assert.Equal(share + 2, EvidenceWatcher.ElectionTextsHeldForTests());
+                Assert.Equal(cap, EvidenceWatcher.ElectionTextsHeldForTests());
+                Assert.Equal(cap - 2, ElectionTextsOf(filler));
             }
             finally
             {
                 EvidenceWatcher.MaxElectionTextsForTests = null;
+                Globals.VreeActivationHeight = priorVree;
             }
         }
 
         /// <summary>
-        /// The same over several epochs (each a stall at its own block): one elector's records for many rungs in every epoch
-        /// keep its share, of the latest epoch's lowest rungs, and no other elector's text out in any epoch, whose second text
-        /// still pairs.
+        /// The same over several epochs, each a stall at its own block (each block dated two hours after its parent): one
+        /// elector's records for 40 rungs in every epoch fill the store and then give up its own oldest epoch's highest rung, so
+        /// the latest epoch's are what it holds. No other elector's text is kept out in any epoch, and each second text pairs.
         /// </summary>
         [Fact]
         public async Task OneElectorsRecordsForManyRungsInManyEpochs_KeepNoOtherElectorsTextOut()
         {
-            const int cap = 32, epochs = 4, share = EvidenceWatcher.MaxElectionTextsPerSigner;
+            const int cap = 32, epochs = 4;
             EvidenceWatcher.MaxElectionTextsForTests = cap;
+            var priorVree = Globals.VreeActivationHeight;
             try
             {
                 await StartTheChain(3);
-                await Advance(16);
+                var start = Tip;
+                await Craft(Ordinary(16).Concat(Enumerable.Repeat(StoodSeconds, epochs + 1)).Concat(Ordinary(1)));
                 EvidenceWatcher.ForgetForTests();
                 var firstStall = Tip - 2 - epochs;
-                ElectionsFrom(firstStall);
+                ElectionsFrom(start + 10);
+                Globals.VreeActivationHeight = 1;
                 var (filler, culprit, other) = (Signers[2], Signers[1], Signers[3]);
                 var elections = Enumerable.Range(0, epochs).Select(i =>
                 {
@@ -221,16 +229,16 @@ namespace VerifiedXCore.Tests
                     var hash = Hash(700 + i);
                     var epoch = VreeElection.EpochOnChainUncached(Election(effective, hash, 0, "xC1", "xC2", "xC3"));
                     Assert.NotNull(epoch);
+                    Assert.Null(VreeElection.NeverOpenedRefusal(Election(effective, hash, cap + 8, "xC1", "xC2", "xC3")));
                     return (Effective: effective, Hash: hash, Epoch: epoch!, Prev: MembershipChain.ChainBefore(effective)!.Last());
                 }).ToList();
 
                 foreach (var e in elections)
                     for (var rung = 0; rung < cap + 8; rung++)
                         VreeElection.ContentRefusal(e.Epoch, e.Prev, SignedBy(e.Epoch.Build(e.Prev, rung, e.Effective), filler));
-                var kept = DbContext.DB_Config.GetCollection<EvidenceWatcher.WatchedElection>(EvidenceWatcher.ElectionCollection).FindAll().ToList();
-                Assert.Equal(share, kept.Count);
+                var kept = ElectionTexts(filler);
+                Assert.Equal(cap, kept.Count);
                 Assert.All(kept, x => Assert.Equal(elections.Last().Effective, x.EffectiveFromHeight));
-                Assert.Equal(Enumerable.Range(0, share), kept.Select(x => x.Rung).OrderBy(r => r));
 
                 // The culprit's two texts for rung 1, in the first epoch and in the last: each pairs, and the check takes it.
                 foreach (var e in new[] { elections.First(), elections.Last() })
@@ -249,11 +257,12 @@ namespace VerifiedXCore.Tests
                 VreeElection.ContentRefusal(middle.Epoch, middle.Prev, SignedBy(middle.Epoch.Build(middle.Prev, cap, middle.Effective), other));
                 VreeElection.ContentRefusal(middle.Epoch, middle.Prev, SignedBy(middle.Epoch.Build(middle.Prev, cap, middle.Effective + 1), other));
                 Assert.Equal(3, EvidenceWatcher.HeldPairs().Count);
-                Assert.Equal(share + 3, EvidenceWatcher.ElectionTextsHeldForTests());
+                Assert.Equal(cap, EvidenceWatcher.ElectionTextsHeldForTests());
             }
             finally
             {
                 EvidenceWatcher.MaxElectionTextsForTests = null;
+                Globals.VreeActivationHeight = priorVree;
             }
         }
 

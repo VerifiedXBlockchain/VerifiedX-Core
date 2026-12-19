@@ -1215,22 +1215,28 @@ namespace VerifiedXCore.Services
         /// verified (<see cref="IncomingRefusal"/>). Never part of a block's or evidence's validity.
         /// <para>The stall is the one that opens an election: the chain stood <see cref="ElectSeconds"/> at the block before
         /// the record's effective height E (<see cref="ViewAt"/>, <see cref="BindingRefusal"/>), and a rung opened by then is
-        /// at most one above the rung that stand gives (<see cref="ClockRungAt"/>; rule 6 of <see cref="SignRefusal"/>). For
-        /// the next block (E = tip + 1) it is this node's own stall clock, as <see cref="BindingRefusal"/> reads it
-        /// (<see cref="StallSeconds"/>; the rung from the tip's age, <see cref="TipTimestampAgeSeconds"/>). For a block this
-        /// node holds, the chain stood at E - 1 from when E - 1 arrived until E was in place. A validator crafts E once, right
-        /// after E - 1 arrives, and the block after E once E is the tip (<see cref="StallSeconds"/>): so the stand is read from
-        /// E's own time to the time of the block after it (for E at the tip, to when this node took it). E's time is not
-        /// moved by the stall that held E, so the block after a stall reads as an ordinary gap. A block stamped more than
-        /// BlockValidatorService.FutureBlockAllowanceSeconds ahead of the clock is refused, far below
-        /// <see cref="ElectSeconds"/>, so no producer can make a stall of a block the chain moved through. A producer that
-        /// stamps the block after E early shortens the reading; that keeps only lone texts out, never a record that ratifies.</para>
+        /// at most one above the rung the tip's age gives (<see cref="ClockRungAt"/>; rule 6 of <see cref="SignRefusal"/>,
+        /// which reads the age from E - 1's own time). For the next block (E = tip + 1) it is this node's own stall clock, as
+        /// <see cref="BindingRefusal"/> reads it (<see cref="StallSeconds"/>; the rung from <see cref="TipTimestampAgeSeconds"/>).
+        /// For a block this node holds, the tip stood at E - 1 from E - 1's time until E was in place, and the blocks after E
+        /// are crafted once their parents are the tip: the stand is read from E - 1's time to the later of the next two
+        /// blocks' (as many as this node holds; for E at the tip, to when this process took it, and after a restart or while
+        /// downloading to E's own time, as nothing says when E arrived). Whenever E itself was crafted (just after E - 1, or
+        /// late, at the stall's end), that is the longest E - 1 can have been the tip, unless the two producers after it both
+        /// stamped their blocks early. With no stall it is three block gaps, and a producer may stamp at most
+        /// BlockValidatorService.FutureBlockAllowanceSeconds ahead of the clock, far below <see cref="ElectSeconds"/>: no block
+        /// time opens a rung for a block the chain moved through. A stall also reads as opening the epochs of the blocks next to
+        /// it whose next two blocks reach past it (at most two on each side), with the rungs its length opened.</para>
         /// <para>Not refused: a record this node holds or its own block at E carries, and rung 0 of a rotation, which opens
         /// at the lapse with no stall. Refused: a record above the next block (this node does not hold the block its stall is
         /// at), and one whose blocks this node does not hold (it cannot be judged here, as <see cref="OwnChainCarries"/> cannot).</para>
         /// </summary>
-        public static string? NeverOpenedRefusal(CasterMembershipRecord? r)
+        public static string? NeverOpenedRefusal(CasterMembershipRecord? r) => NeverOpenedRefusal(r, out _);
+
+        /// <summary>As <see cref="NeverOpenedRefusal(CasterMembershipRecord?)"/>, and the highest rung signed in the record's epoch by rule 6 (-1 when not read: a record not judged, or refused).</summary>
+        public static string? NeverOpenedRefusal(CasterMembershipRecord? r, out int openRung)
         {
+            openRung = -1;
             if (r == null || !IsElectionRecord(r) || (r.ChangeType == ScheduledRotationChangeType && r.Rung == 0)) return null;
             var tip = Globals.LastBlock;
             var effective = r.EffectiveFromHeight;
@@ -1244,18 +1250,24 @@ namespace VerifiedXCore.Services
                 stood = StallSeconds();
                 if (stood < ElectSeconds) return $"the chain is not stalled at {tip.Height}: it has stood {stood}s, and an election opens at {ElectSeconds}s";
                 var openNow = ClockRungAt(TipTimestampAgeSeconds(), rotation);
-                return r.Rung > openNow + 1 ? $"rung {r.Rung} is not open at {tip.Height}: the tip's age opens rung {openNow}" : null;
+                if (r.Rung > openNow + 1) return $"rung {r.Rung} is not open at {tip.Height}: the tip's age opens rung {openNow}";
+                openRung = openNow + 1;
+                return null;
             }
             var carrier = BlockAt(effective);
             if (carrier?.MembershipRecord != null && string.Equals(carrier.MembershipRecord.RecordHash, r.RecordHash, StringComparison.OrdinalIgnoreCase)) return null;
+            var stalled = BlockAt(effective - 1);
             long? arrived = carrier == null ? null
-                : effective < tip.Height ? BlockAt(effective + 1)?.Timestamp
-                : Math.Max(carrier.Timestamp, Globals.LastBlockAddedTimestamp);
-            if (carrier == null || arrived == null) return $"this node does not hold the blocks at {effective} and {effective + 1}";
-            stood = arrived.Value - carrier.Timestamp;
+                : effective < tip.Height ? (BlockAt(effective + 1)?.Timestamp is { } next
+                    ? Math.Max(next, effective + 1 < tip.Height ? BlockAt(effective + 2)?.Timestamp ?? next : next) : null)
+                : Globals.LastBlockAddedHeight == tip.Height && Globals.IsChainSynced ? Math.Max(carrier.Timestamp, Globals.LastBlockAddedTimestamp) : carrier.Timestamp;
+            if (stalled == null || arrived == null) return $"this node does not hold the blocks at {effective - 1} to {effective + 1}";
+            stood = arrived.Value - stalled.Timestamp;
             if (stood < ElectSeconds) return $"the chain did not stall at {effective - 1}: it stood {stood}s there, and an election opens at {ElectSeconds}s";
             var open = ClockRungAt(stood, rotation);
-            return r.Rung > open + 1 ? $"rung {r.Rung} never opened at {effective - 1}: the chain stood {stood}s there, which opens rung {open}" : null;
+            if (r.Rung > open + 1) return $"rung {r.Rung} never opened at {effective - 1}: the chain stood {stood}s there, which opens rung {open}";
+            openRung = open + 1;
+            return null;
         }
 
         /// <summary>

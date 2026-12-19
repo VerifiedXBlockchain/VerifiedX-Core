@@ -446,6 +446,8 @@ namespace VerifiedXCore.Utilities
         public static void RefreshInMemoryTip(long targetHeight)
         {
             var newLastBlock = BlockchainData.GetLastBlock();
+            // The time a block was taken is that block's only: the tip this moves to was taken at a time no longer known here.
+            Globals.LastBlockAddedHeight = -1;
             if (newLastBlock != null)
             {
                 Globals.LastBlock = newLastBlock;
