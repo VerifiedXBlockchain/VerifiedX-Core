@@ -1802,7 +1802,7 @@ namespace VerifiedXCore.Bitcoin.Services
                         // The inputs this holder holds signed (from an earlier leader): kept below once checked.
                         try
                         {
-                            var answer = VerifiedXCore.Utilities.BoundedJson.Parse(await response.Content.ReadAsStringAsync(ct), VerifiedXCore.Utilities.BoundedJson.ValidatorApi);
+                            var answer = VerifiedXCore.Utilities.BoundedJson.Parse(await response.Content.ReadAsStringAsync(ct), FrostKeptSignatures.StartAnswerShape);
                             if (answer["KeptSignatures"] is JArray pairs)
                                 foreach (var pair in pairs.OfType<JObject>().Take(txContext?.InputCount ?? 0))
                                     if (pair["InputIndex"]?.Type == JTokenType.Integer && pair["Signature"]?.Type == JTokenType.String)

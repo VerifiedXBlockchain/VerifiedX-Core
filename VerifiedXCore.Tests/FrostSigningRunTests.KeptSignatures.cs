@@ -145,6 +145,18 @@ namespace VerifiedXCore.Tests
             Assert.Equal(0, FrostKeptSignatures.TakeValid("thirdkey", tx.ToHex(), wrong, new[] { new KeptInputSignature { InputIndex = 1, Signature = RealSignature(sighashes[1]) } }));
         }
 
+        /// <summary>A start answer naming a signature for every input of a large transaction is read whole.</summary>
+        [Fact]
+        public void AStartAnswerWithManyKeptSignatures_IsReadWhole()
+        {
+            var pairs = Enumerable.Range(0, 600).Select(i => new KeptInputSignature { InputIndex = i, Signature = new string('a', 128) }).ToList();
+            var answer = JsonConvert.SerializeObject(new { Success = true, NonceGenerated = true, KeptSignatures = pairs });
+
+            var read = VerifiedXCore.Utilities.BoundedJson.Parse(answer, FrostKeptSignatures.StartAnswerShape);
+
+            Assert.Equal(600, ((JArray)read["KeptSignatures"]!).Count);
+        }
+
         /// <summary>Holders that answer a start with the signatures given, and nothing else.</summary>
         private sealed class HandsBack : HttpMessageHandler
         {

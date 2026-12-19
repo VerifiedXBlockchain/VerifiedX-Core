@@ -17,6 +17,14 @@ namespace VerifiedXCore.Bitcoin.Services
     /// </summary>
     public static class FrostKeptSignatures
     {
+        /// <summary>
+        /// The shape a holder's start answer is held to: one kept signature per input of the largest transaction a start
+        /// names (<see cref="VerifiedXCore.Utilities.ListSize.TransactionInputs"/>), each a small object.
+        /// </summary>
+        public static readonly VerifiedXCore.Utilities.JsonShape StartAnswerShape = new(MaxDepth: 8,
+            MaxItems: VerifiedXCore.Utilities.BoundedJson.TransactionInputItems + 16, MaxContainers: VerifiedXCore.Utilities.BoundedJson.TransactionInputItems + 16,
+            MaxStringBytes: 64 * 1024, ObjectRoot: true);
+
         /// <summary>The unsigned transaction and the coins it spends, in input order, or null when they do not fit together.</summary>
         public static (Transaction Tx, TxOut[] Spent)? Rebuild(string? unsignedTxHex, IReadOnlyList<PinnedWithdrawalCoin>? prevouts)
         {
