@@ -4067,12 +4067,12 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 // From the signed-start height (TM-K1) every start is signed in full: the owner signs once more for each attempt,
                 // delegating its starts and round messages to a single-use key this node makes for the ceremony. Each rerun
                 // runs under its own vault UID, given here so the owner's delegation for it can name it. Below the height the
-                // delegation is offered too, while the store has room: an owner that signs it has its starts signed in full
-                // (where every participant takes such a start), so they rank for a place in a full room; one that does not
-                // runs its ceremony signed by the owner alone, as before.
+                // delegation is offered too, while half the store is free (FrostCoordinatorKeys.OptionalKeepFree): an owner that
+                // signs it has its starts signed in full (where every participant takes such a start), so they rank for a
+                // place in a full room; one that does not runs its ceremony signed by the owner alone, as before.
                 var signedStarts = VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.StartSignedActive(VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight);
-                var coordinatorAddress = signedStarts || VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKeys.HasRoom()
-                    ? VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKeys.NewFor(ceremonyId)?.Address : null;
+                var coordinatorAddress = VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKeys.NewFor(ceremonyId,
+                    signedStarts ? 0 : VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKeys.OptionalKeepFree)?.Address;
                 if (signedStarts && coordinatorAddress == null)
                     return JsonConvert.SerializeObject(new { Success = false, Message = CoordinatorKeysFull });
                 string? DelegationFor(string uid) => coordinatorAddress == null ? null

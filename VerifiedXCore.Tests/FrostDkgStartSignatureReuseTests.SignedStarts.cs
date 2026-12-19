@@ -283,6 +283,18 @@ namespace VerifiedXCore.Tests
                 return JObject.Parse(await new VBTCController().ExecuteMPCCeremonyRaw(payload));
             }
 
+            // Below the height a preparation offers the delegation only while half the store is free.
+            var priorMax = FrostCoordinatorKeys.MaxPending;
+            try
+            {
+                FrostCoordinatorKeys.MaxPending = 2 * (FrostCoordinatorKeys.PendingCount + 2);           // two short of half full
+                Assert.NotNull(FrostCoordinatorKeys.NewFor(Guid.NewGuid().ToString(), FrostCoordinatorKeys.OptionalKeepFree));
+                Assert.NotNull(FrostCoordinatorKeys.NewFor(Guid.NewGuid().ToString(), FrostCoordinatorKeys.OptionalKeepFree));
+                Assert.Null(FrostCoordinatorKeys.NewFor(Guid.NewGuid().ToString(), FrostCoordinatorKeys.OptionalKeepFree)); // half left
+                Assert.NotNull(FrostCoordinatorKeys.NewFor(Guid.NewGuid().ToString()));                                       // kept for the height
+            }
+            finally { FrostCoordinatorKeys.MaxPending = priorMax; }
+
             var plain = await Execute(VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.NewContractUid(), null);
             Assert.True(plain["Success"]!.Value<bool>(), plain.ToString());                // by its owner alone, as before
 
