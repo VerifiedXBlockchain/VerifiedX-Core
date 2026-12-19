@@ -333,6 +333,127 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        /// <summary>
+        /// The six-hourly re-broadcast sends the shares of vaults on chain and of the last day's ceremonies. Records of older
+        /// ceremonies never minted stay on disk but are neither opened nor sent, however many of them are held.
+        /// </summary>
+        [Fact]
+        public Task A_rebroadcast_sends_the_shares_of_vaults_on_chain_and_of_the_last_days_ceremonies_only() => FollowingShares(async () =>
+        {
+            var now = TimeUtil.GetTime();
+            for (var i = 0; i < 40; i++) Filed($"never-minted:{i}", now - FrostKeyBackupService.AwaitVaultSeconds - 3600 - i);
+            Filed("made-an-hour-ago:1", now - 3600);
+            Filed("minted-long-ago:1", now - 30 * 24 * 3600);
+            Mint("minted-long-ago:1", _me, HolderA, HolderB);
+
+            Assert.Equal(new[] { "made-an-hour-ago:1", "minted-long-ago:1" }, FrostKeyBackupService.RebroadcastIds(now).OrderBy(u => u, StringComparer.Ordinal));
+            Assert.Equal(42, FrostValidatorKeyStore.RecordsAfter(0).Count); // nothing is deleted
+
+            lock (_peers.Stored) _peers.Stored.Clear();
+            Assert.Equal(2, await FrostKeyBackupService.RebroadcastOnceAsync(now));
+            Assert.Contains(HolderA, _peers.SentTo());
+            Assert.Contains(HolderB, _peers.SentTo());
+        });
+
+        /// <summary>
+        /// The daily cleanup deletes the shares of ceremonies made over a month ago that nothing on chain records: no vault
+        /// or key under the share's id, its group key no recorded vault key's. A share under a minted vault, or of a key
+        /// recorded under another id (a retired key, a vault re-keyed), and every share of the last month, are kept.
+        /// </summary>
+        [Fact]
+        public void The_shares_of_ceremonies_long_abandoned_are_deleted_and_no_share_of_a_recorded_key_is()
+        {
+            var now = TimeUtil.GetTime();
+            var old = now - FrostKeyBackupService.AbandonedShareDays * 24L * 3600 - 3600;
+            var records = DbContext.DB_vBTC.GetCollection<FrostValidatorKeyStore>("rsrv_frost_validator_keys");
+            void File(string uid, string groupKey, long created) =>
+                records.Insert(new FrostValidatorKeyStore { SmartContractUID = uid, ValidatorAddress = _me, KeyPackage = "share-of-" + uid, GroupPublicKey = groupKey, CreatedTimestamp = created });
+            string Key(char c) => "02" + new string(c, 64);
+
+            File("abandoned:1", Key('1'), old);
+            File("abandoned:2", Key('2'), old);
+            File("recent:1", Key('3'), now - 3600);
+            File("minted-vault:1", GroupKey, old);
+            Mint("minted-vault:1", _me, HolderA, HolderB);
+            File("retired-key-ceremony:1", Key('4'), old);
+            VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Db!.GetCollection<VerifiedXCore.Bitcoin.Attestation.VaultDepositScriptRow>(VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Scripts)
+                .Insert(new VerifiedXCore.Bitcoin.Attestation.VaultDepositScriptRow { ScriptHex = "5120" + new string('e', 64), SmartContractUID = "another-vault", GroupKeyHex = Key('4'), Generation = 0, RetiredAtVfxHeight = 50 });
+
+            // Not while the node is behind the chain: a vault it has not read yet would look unrecorded.
+            Globals.IsChainSynced = false;
+            Assert.Equal(0, FrostKeyBackupService.DeleteAbandonedKeyPackages(now));
+            Globals.IsChainSynced = true;
+
+            Assert.Equal(2, FrostKeyBackupService.DeleteAbandonedKeyPackages(now));
+            var left = records.FindAll().Select(r => r.SmartContractUID).OrderBy(u => u, StringComparer.Ordinal).ToArray();
+            Assert.Equal(new[] { "minted-vault:1", "recent:1", "retired-key-ceremony:1" }, left);
+            Assert.Equal(0, FrostKeyBackupService.DeleteAbandonedKeyPackages(now));
+        }
+
+        /// <summary>
+        /// The cleanup keeps every share whose group key the chain knows a vault by in any spelling, though no recorded vault
+        /// key has it: a vault made before keys were recorded (only its contract row carries the key), and a key two
+        /// contracts on chain carry (the share left filed under its session id for an operator to bind). A share whose key
+        /// nothing carries is deleted once its month is past.
+        /// </summary>
+        [Fact]
+        public void The_cleanup_keeps_a_share_of_a_vault_made_before_keys_were_recorded_and_one_left_for_an_operator()
+        {
+            var now = TimeUtil.GetTime();
+            var old = now - FrostKeyBackupService.AbandonedShareDays * 24L * 3600 - 3600;
+            var records = DbContext.DB_vBTC.GetCollection<FrostValidatorKeyStore>("rsrv_frost_validator_keys");
+            void File(string uid, string groupKey) =>
+                records.Insert(new FrostValidatorKeyStore { SmartContractUID = uid, ValidatorAddress = _me, KeyPackage = "share-of-" + uid, GroupPublicKey = groupKey, CreatedTimestamp = old });
+            var legacyKey = new string('5', 64);
+            var sharedKey = new string('6', 64);
+            File("session-of-a-legacy-vault", "02" + legacyKey);        // the contract row spells it x-only
+            File("session-two-contracts-carry", "0x" + sharedKey.ToUpperInvariant());
+            File("abandoned:3", "02" + new string('7', 64));
+            DbContext.DB_vBTC.GetCollection<VerifiedXCore.Bitcoin.Models.VBTCContractV2>(DbContext.RSRV_VBTC_V2_CONTRACTS)
+                .Insert(new VerifiedXCore.Bitcoin.Models.VBTCContractV2 { SmartContractUID = "legacy-vault:1", OwnerAddress = _me, DepositAddress = "bc1qlegacy", FrostGroupPublicKey = legacyKey, ValidatorAddressesSnapshot = new List<string>(), DKGProof = "" });
+            var prior = FrostKeyShareBinding.OnChainVaultKeys;
+            FrostKeyShareBinding.OnChainVaultKeys = () => new List<(string, string)> { ("vault-a", sharedKey), ("vault-b", "02" + sharedKey) };
+            try
+            {
+                Assert.Equal(1, FrostKeyBackupService.DeleteAbandonedKeyPackages(now));
+                var left = records.FindAll().Select(r => r.SmartContractUID).OrderBy(u => u, StringComparer.Ordinal).ToArray();
+                Assert.Equal(new[] { "session-of-a-legacy-vault", "session-two-contracts-carry" }, left);
+
+                // Chain state that cannot be read deletes nothing.
+                File("abandoned:4", "02" + new string('8', 64));
+                FrostKeyShareBinding.OnChainVaultKeys = () => throw new InvalidOperationException("chain state unreadable");
+                Assert.Equal(0, FrostKeyBackupService.DeleteAbandonedKeyPackages(now));
+                Assert.Equal(3, records.Count());
+            }
+            finally { FrostKeyShareBinding.OnChainVaultKeys = prior; }
+        }
+
+        /// <summary>
+        /// A key holder that has stopped validating is found from its shares' filings without reading all of them on every
+        /// use (they are read again once a share is added; BtcAttest21_VaultRekeyTests' exited-holder cases keep what it finds).
+        /// </summary>
+        [Fact]
+        public void A_holder_that_stopped_validating_is_found_without_reading_every_filing_each_time()
+        {
+            var priorValidator = Globals.ValidatorAddress;
+            try
+            {
+                Globals.ValidatorAddress = "";
+                var now = TimeUtil.GetTime();
+                for (var i = 0; i < 400; i++) Filed($"never-minted:{i}", now - FrostKeyBackupService.AwaitVaultSeconds - 3600 - i);
+                var first = FrostHolderIdentity.Current;
+                var before = GC.GetAllocatedBytesForCurrentThread();
+                for (var i = 0; i < 20; i++) Assert.Equal(first, FrostHolderIdentity.Current);
+                var perUse = (GC.GetAllocatedBytesForCurrentThread() - before) / 20;
+                var filingsRead = GC.GetAllocatedBytesForCurrentThread();
+                FrostValidatorKeyStore.Filings();
+                filingsRead = GC.GetAllocatedBytesForCurrentThread() - filingsRead;
+                Assert.True(perUse * 4 < filingsRead, $"a use allocated {perUse} bytes; reading the filings {filingsRead}");
+
+            }
+            finally { Globals.ValidatorAddress = priorValidator!; }
+        }
+
         [Fact]
         public Task A_look_follows_the_shares_of_the_last_days_ceremonies_however_many_older_ones_are_held() => FollowingShares(async () =>
         {

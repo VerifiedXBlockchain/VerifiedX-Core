@@ -1748,6 +1748,16 @@ namespace VerifiedXCore
         /// </summary>
         public static long MaxBlockContractReadWork = 12_000_000;
         /// <summary>
+        /// From this height a bridge lock on a watched vault is not reopened below the vault's smallest position
+        /// (BtcVaultLedger.MinPositionBtc) when an exit gives back what it drew (VBTCBridgeLockState.RestoreUnlock): what
+        /// would leave it with at least a satoshi and less than that is given back to another open lock of the vault that
+        /// had at least as much drawn, so the pool holds it and no owner is kept on the vault's ledger by a remainder no
+        /// draw may leave. Below it the lock is reopened with any remainder, as before.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long BridgeGiveBackMinimumHeight = long.MaxValue;
+        public const long BridgeGiveBackMinimumTestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this block a Bitcoin report signer without a working own Bitcoin node (BtcNodeRpc) asks nobody which blocks are
         /// valid and signs no report (Bitcoin.Attestation.Net.BtcOwnNode); before it, it is warned and asks the public explorers.
         /// Signer behaviour, not a rule of the chain: no block or transaction means anything else from it. A height so that every

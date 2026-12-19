@@ -53,8 +53,9 @@ namespace VerifiedXCore.Bitcoin.Models
 
         /// <summary>
         /// Burns this node read on Base and handed to the casters' consensus that the chain has not yet redeemed, each with
-        /// the Base block it was read in. A caster holds a burn's work only in memory; after a restart it reads Base again
-        /// from the oldest of these, however far behind the cursor that is (BaseBridgeExitWatchService.ConsumeRewind).
+        /// the Base block it was read in, kept until the chain redeems or refunds it. A caster holds a burn's work only in
+        /// memory; after a restart it reads Base again from the oldest of these, however far behind the cursor that is,
+        /// except one more than a day old whose fields were kept, which is handed back from them (BaseBridgeExitWatchService.ConsumeRewind).
         /// </summary>
         public List<OpenBridgeBurn> OpenBurns { get; set; } = new();
 

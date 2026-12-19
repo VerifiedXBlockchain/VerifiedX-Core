@@ -192,12 +192,11 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// A burn left out of a full list is read again for as long as a kept one would be: the restart reads back no
-        /// further than <see cref="BaseBridgeExitWatchService.MaxOpenBurnAgeBlocks"/>, and once the newest burn left out is
-        /// older than that, only the restart's stretch.
+        /// A burn left out of a full list is read again after a restart however old it is: the restart reads back to the
+        /// oldest left out, and the range is read afresh from there, so a burn the chain has since redeemed no longer holds it.
         /// </summary>
         [Fact]
-        public void ABurnLeftOut_IsReadAgainForAsLongAsAKeptOneWouldBe()
+        public void ABurnLeftOut_IsReadAgainHoweverOld_AndTheRangeIsReadAfreshAtTheRestart()
         {
             const long cursor = 10_000_000;
             const long age = BaseBridgeExitWatchService.MaxOpenBurnAgeBlocks;
@@ -210,18 +209,53 @@ namespace VerifiedXCore.Tests
             Assert.Equal(BaseBridgeExitWatchService.MaxOpenBurns, state.OpenBurns.Count);
             Assert.Equal((cursor - age - 5_000, cursor - 200_000), (state.LeftOutFromBlock, state.LeftOutToBlock));
 
-            // The oldest is past the age: the restart reads back from the age, which still holds the other two.
-            BaseBridgeExitWatchService.ResetRewindForTests();
-            BaseBridgeExitWatchService.ConsumeRewind(state, handling: true);
-            Assert.Equal(cursor - age - 1, state.LastScannedBlock);
+            // The checks while polling keep the range, however old: no burn in it is known to be paid.
+            BaseBridgeExitWatchService.PruneOpenBurns(state, cursor + 10 * age);
+            Assert.Equal((cursor - age - 5_000, cursor - 200_000), (state.LeftOutFromBlock, state.LeftOutToBlock));
 
-            // Once the newest left out is older than the age too, only the stretch and the kept burns are read again.
+            // The restart reads back to the oldest left out, past the age, and forgets the range: reading it sets it again
+            // for the burns still left out.
             BaseBridgeExitWatchService.ResetRewindForTests();
-            state.LastScannedBlock = cursor + 300_000;
             BaseBridgeExitWatchService.ConsumeRewind(state, handling: true);
+            Assert.Equal(cursor - age - 5_001, state.LastScannedBlock);
             Assert.Null(state.LeftOutFromBlock);
             Assert.Null(state.LeftOutToBlock);
-            Assert.Equal(cursor - 1_001, state.LastScannedBlock); // the oldest kept burn, still within the age
+            BaseBridgeExitWatchService.NoteOpenBurn(state, Burn(), cursor - 200_000);
+            Assert.Equal((cursor - 200_000, cursor - 200_000), (state.LeftOutFromBlock, state.LeftOutToBlock));
+            BaseBridgeExitWatchService.ResetRewindForTests();
+        }
+
+        /// <summary>
+        /// An unpaid burn more than a day older than the cursor is kept, not dropped for its age: one whose fields were
+        /// kept is handed back from them, so the restart does not read Base back that far for it; one kept without them
+        /// is read again however old.
+        /// </summary>
+        [Fact]
+        public void AnUnpaidBurnOlderThanADay_IsKept_AndHandedBackFromItsFields_OrReadAgainWithoutThem()
+        {
+            const long cursor = 542_100;
+            var state = new BridgeExitSyncState { LastScannedBlock = cursor };
+            var unpaid = Burn();
+            BaseBridgeExitWatchService.NoteOpenBurn(state, unpaid, 100_005, BurnExitConsensusService.BurnExitType.BtcExit, 0.0003M,
+                "0x00000000000000000000000000000000000000b1", "bc1qdestination0000000000000000000000000");
+            Assert.True(cursor - 100_005 > BaseBridgeExitWatchService.MaxOpenBurnAgeBlocks);
+
+            BaseBridgeExitWatchService.PruneOpenBurns(state, cursor);
+            Assert.Equal(unpaid, Assert.Single(state.OpenBurns).BurnId);
+
+            // A restart reads the stretch only: the kept fields hand the burn back (RetakeOpenBurns).
+            BaseBridgeExitWatchService.ResetRewindForTests();
+            BaseBridgeExitWatchService.ConsumeRewind(state, handling: true);
+            Assert.Equal(cursor - BaseBridgeExitWatchService.RestartRewindBlocks, state.LastScannedBlock);
+            Assert.True(Assert.Single(state.OpenBurns).CanBeRetaken);
+
+            // A burn kept without its fields (before they were kept) is read again however old.
+            state.LastScannedBlock = cursor;
+            state.OpenBurns.Add(new OpenBridgeBurn { BurnId = Burn(), BaseBlock = 90_000 });
+            BaseBridgeExitWatchService.ResetRewindForTests();
+            BaseBridgeExitWatchService.ConsumeRewind(state, handling: true);
+            Assert.Equal(89_999, state.LastScannedBlock);
+            Assert.Equal(2, state.OpenBurns.Count);
             BaseBridgeExitWatchService.ResetRewindForTests();
         }
 
