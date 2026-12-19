@@ -41,11 +41,32 @@ namespace VerifiedXCore.P2P
         /// <summary>The limits the running P2P port enforces.</summary>
         public static readonly P2PConnectionLimits Server = new(PerSource, PerIPv6Site, Total, KnownTotal, IsKnownValidatorOrCaster);
 
+        /// <summary>
+        /// Connections every source that is not a known validator or caster may hold together on the validator port.
+        /// That port held 100 connections in all before it had a guard, and each may hold a message of up to 8 MiB
+        /// (<see cref="StartupP2PValidator.HubReceiveBufferBytes"/>), so the 512 of the P2P port does not fit: outsiders
+        /// share what one IPv6 /48 may hold (<see cref="PerIPv6Site"/>).
+        /// </summary>
+        public const int ValidatorPortTotal = PerIPv6Site;
+        /// <summary>
+        /// Connections known validators and casters may hold together on the validator port, apart from
+        /// <see cref="ValidatorPortTotal"/>: the 100 the whole port held before.
+        /// </summary>
+        public const int ValidatorPortKnownTotal = 100;
+
+        /// <summary>
+        /// The limits the running validator port enforces. A known validator's or caster's banned address is still
+        /// admitted there: the validator hub lifts such a ban when the address connects (P2PValidatorServer).
+        /// </summary>
+        public static readonly P2PConnectionLimits ValidatorPort = new(PerSource, PerIPv6Site, ValidatorPortTotal, ValidatorPortKnownTotal,
+            IsKnownValidatorOrCaster, admitsBannedKnown: true);
+
         private readonly int _perSource;
         private readonly int _perIPv6Site;
         private readonly Budget _others;
         private readonly Budget _known;
         private readonly Func<string, bool> _isKnown;
+        private readonly bool _admitsBannedKnown;
         private readonly object _gate = new();
         private readonly Dictionary<string, List<Held>> _bySource = new(StringComparer.Ordinal);
         private readonly Dictionary<string, int> _bySite = new(StringComparer.Ordinal);
@@ -72,8 +93,10 @@ namespace VerifiedXCore.P2P
         /// <param name="total">Connections every source that is not known may hold together.</param>
         /// <param name="knownTotal">Connections the addresses <paramref name="isKnown"/> names may hold together.</param>
         /// <param name="isKnown">Whether an address (<see cref="RemoteIp.Text"/> form) is a known validator's or caster's.</param>
-        internal P2PConnectionLimits(int perSource, int perIPv6Site, int total, int knownTotal, Func<string, bool>? isKnown = null)
+        /// <param name="admitsBannedKnown">Whether a banned address that <paramref name="isKnown"/> names is still admitted.</param>
+        internal P2PConnectionLimits(int perSource, int perIPv6Site, int total, int knownTotal, Func<string, bool>? isKnown = null, bool admitsBannedKnown = false)
         {
+            _admitsBannedKnown = admitsBannedKnown;
             _perSource = perSource;
             _perIPv6Site = perIPv6Site;
             _others = new Budget(total);
@@ -95,6 +118,22 @@ namespace VerifiedXCore.P2P
         }
 
         /// <summary>
+        /// The validator port's listener and limits (ValidatorService): HTTP/1.1 and HTTP/2 on <paramref name="port"/> on
+        /// every interface, where a connection is admitted by <paramref name="limits"/> before anything is read from it.
+        /// Kestrel's own ceilings sit above the budgets as on the P2P port.
+        /// </summary>
+        public static void ConfigureValidatorKestrel(KestrelServerOptions options, int port, P2PConnectionLimits limits)
+        {
+            options.Limits.MaxConcurrentConnections = ValidatorPortTotal + ValidatorPortKnownTotal + 64;
+            options.Limits.MaxConcurrentUpgradedConnections = ValidatorPortTotal + ValidatorPortKnownTotal;
+            options.ListenAnyIP(port, listen =>
+            {
+                listen.Protocols = HttpProtocols.Http1AndHttp2;
+                listen.Use(limits.Guard);
+            });
+        }
+
+        /// <summary>
         /// Kestrel connection middleware: a connection its source or the port has no room for, or one from a banned
         /// address, ends here before a byte of it is read; any other holds its place until it closes.
         /// </summary>
@@ -104,6 +143,8 @@ namespace VerifiedXCore.P2P
             {
                 var place = TryAdmit((connection.RemoteEndPoint as IPEndPoint)?.Address, connection);
                 if (place == null) return;
+                // A hub connection negotiated over this connection holds a place of these limits until its socket opens.
+                connection.Items[typeof(P2PConnectionLimits)] = this;
                 try { await next(connection); }
                 finally { Release(place); }
             };
@@ -120,12 +161,13 @@ namespace VerifiedXCore.P2P
             var source = RemoteIp.Group(remote, v4Bits: 32, v6Bits: 64)!;
             var site = remote!.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6 && !remote.IsIPv4MappedToIPv6
                 ? RemoteIp.Group(remote, v6Bits: 48) : null;
-            var budget = _isKnown(address) ? _known : _others;
+            var known = _isKnown(address);
+            var budget = known ? _known : _others;
             lock (_gate)
             {
                 // Read under the gate CloseAll takes: a ban recorded before this is seen here, and a connection admitted
                 // before it is in the list CloseAll closes.
-                if (Globals.BannedIPs?.ContainsKey(address) == true) return null;
+                if (Globals.BannedIPs?.ContainsKey(address) == true && !(known && _admitsBannedKnown)) return null;
                 if (budget.Held >= budget.Total) return null;
                 _bySource.TryGetValue(source, out var places);
                 if (places?.Count >= _perSource) return null;
