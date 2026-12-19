@@ -62,6 +62,9 @@ namespace VerifiedXCore.Data
 
         private static int _firstChanceHooked;
 
+        /// <summary>Whether a fault of this node has been seen inside the watch now open on this flow (none open: false).</summary>
+        public static bool SeenInCurrentWatch => Watch.Current.Value?.Seen != null;
+
         /// <summary>Starts watching for faults of this node in the calls made from here (async ones included) until disposed.</summary>
         public static Watch Watching()
         {
