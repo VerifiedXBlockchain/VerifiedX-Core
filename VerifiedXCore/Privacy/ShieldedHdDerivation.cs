@@ -99,20 +99,38 @@ namespace VerifiedXCore.Privacy
         /// spelling Core stores a key in is tried, not only the one stored here, because an export and import changes
         /// it: an account (and a restore) stores the key's BigInteger hex, which drops leading zero bytes and adds a
         /// "00" sign byte when the top bit is set; BIP32 serialises a child key the same way and an HD account stores
-        /// "00" + that. The wallet keeps a row for each so notes paid to them stay visible and spendable.
+        /// "00" + that; an account an older wallet mis-imported stores a negative number. The wallet keeps a row for each so
+        /// notes paid to them stay visible and spendable.
         /// </summary>
         public static List<ShieldedKeyMaterial> DeriveLegacyIdentities(string privateKeyHex)
         {
             var raw = AccountKeyBytes(privateKeyHex);
             var key = NormalizeAccountKey(raw);
             var spellings = new List<byte[]> { raw };
-            if (key.Length == 32)
+            // The spellings Core stores a 32-byte key in: an account's BigInteger hex and, as a BIP32 child key is at most 32
+            // bytes as serialised (a longer one is trimmed to 32), an HD account's "00" + that.
+            void StoredSpellingsOf(byte[] key32)
             {
-                var account = AccountKeyBytes(new System.Numerics.BigInteger(key, isUnsigned: true, isBigEndian: true).ToString("x"));
+                var account = AccountKeyBytes(new System.Numerics.BigInteger(key32, isUnsigned: true, isBigEndian: true).ToString("x"));
                 spellings.Add(account);
-                // A BIP32 child key is at most 32 bytes as serialised (a longer one is trimmed to 32).
                 if (account.Length <= 32)
                     spellings.Add(new byte[] { 0 }.Concat(account).ToArray());
+            }
+            if (key.Length == 32)
+                StoredSpellingsOf(key);
+            // An account an older wallet mis-imported stores its key as a negative number (the key's value less the curve
+            // order); exported and imported again it is stored as the value. Both are tried, read from the key's value as
+            // the node signs with it: the value in each spelling Core stores a key in (what an install that imported the
+            // export derives from) and the negative number (what earlier builds derived from on the mis-imported record). A
+            // key read as negative is at least -2^255, so a value below n - 2^255 has no negative spelling and gains no row
+            // for one.
+            if (VerifiedXCore.Utilities.KeyParsing.SigningKeyBytesFromStored(privateKeyHex) is { } value)
+            {
+                spellings.Add(value);
+                StoredSpellingsOf(value);
+                var negative = new System.Numerics.BigInteger(value, isUnsigned: true, isBigEndian: true) - VerifiedXCore.Utilities.KeyParsing.CurveOrder;
+                if (negative >= -(System.Numerics.BigInteger.One << 255))
+                    spellings.Add(AccountKeyBytes(negative.ToString("x")));
             }
 
             var current = FromAccountKeyBytes(key).ZfxAddress;
