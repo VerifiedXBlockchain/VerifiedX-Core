@@ -74,6 +74,28 @@ namespace VerifiedXCore.Bitcoin.Attestation
             /// <summary>The transaction that recorded it.</summary>
             public string TxHash { get; set; } = "";
             public long LastModifiedHeight { get; set; }
+            /// <summary>Recorded under the evidence rule (<see cref="EvidenceRule"/>); only such records count for an outage from its height.</summary>
+            public bool V2 { get; set; }
+            /// <summary>The Bitcoin block the report names (0 for a quiet range).</summary>
+            public long BlockHeight { get; set; }
+            /// <summary>The positions of every event it carries.</summary>
+            public List<long> Positions { get; set; } = new();
+            /// <summary>The positions it covers in its block: above <see cref="After"/> through <see cref="Through"/>.</summary>
+            public long After { get; set; }
+            public long Through { get; set; }
+            /// <summary>
+            /// Its events carried as whole transactions, whose effect on vault coins the verifier read from their bytes: the only
+            /// events that show another record left one out. Each with the earliest block from which a record could have known
+            /// the event touched a vault (its vaults' and keys' registration; 0 for a coin recorded before this state).
+            /// </summary>
+            public List<ProvenEvent> Proven { get; set; } = new();
+        }
+
+        /// <summary>An event of a record carried as a whole transaction (<see cref="StalledReportRow.Proven"/>).</summary>
+        public sealed class ProvenEvent
+        {
+            public long Position { get; set; }
+            public long Since { get; set; }
         }
 
         /// <summary>A seat suspended for an attestation outage, at the change point it was suspended.</summary>
@@ -95,6 +117,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         public static bool Active(long vfxHeight) => vfxHeight >= Globals.AttestationOutageSuspendHeight;
 
+        /// <summary>
+        /// From <see cref="Globals.StalledReportEvidenceHeight"/>: no record keeps another out. Every distinct stalled report that
+        /// brings a signer of its epoch with no credit yet in the outage is recorded; one that a record already on the state shows
+        /// leaving out an event is refused; a record is incomplete when another shows, from a whole transaction in a block it
+        /// says held nothing or in its own block among the positions it covers, a vault event it left out, judged against the
+        /// vaults and keys registered before it was recorded. Before it the first record of a covering refused every later one,
+        /// so a few signers who recorded first (an incomplete report, a respelled one) left the honest seats no way to take part.
+        /// </summary>
+        public static bool EvidenceRule(long vfxHeight) => Active(vfxHeight) && vfxHeight >= Globals.StalledReportEvidenceHeight;
+
         // ── Recording ───────────────────────────────────────────────────────────────────────────────────────
 
         /// <summary>
@@ -102,17 +134,115 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// A forward report only (not a backfill, a header replacement or a rewind), one per covering of the state it extends
         /// (<see cref="CoverageKey"/>), and valid as a report in everything but the count of its signatures.
         /// </summary>
-        public static string? Refusal(BtcReport report, long vfxHeight, long reportTime, LiteDatabase? db = null)
+        public static string? Refusal(BtcReport report, long vfxHeight, long reportTime, LiteDatabase? db = null) =>
+            Judge(report, vfxHeight, reportTime, db, out _);
+
+        private static string? Judge(BtcReport report, long vfxHeight, long reportTime, LiteDatabase? db, out BtcReportOutcome? outcome)
         {
+            outcome = null;
             if (!Active(vfxHeight)) return "stalled Bitcoin reports are not recorded before their height";
             if (report.Rewind != null || report.ReplaceAbove != 0 || report.Scope != BtcReport.ScopeAll)
                 return "a stalled report is a forward report";
             var meta = BtcAttestStore.GetMeta(db);
             if (meta == null) return "the Bitcoin view has not started";
-            var coverage = CoverageKey(meta, report);
-            if (Rows(db).Exists(r => r.CoverageKey == coverage)) return "a stalled report of this block is recorded already on this state";
-            var outcome = BtcReportVerifier.Verify(report, vfxHeight, reportTime, db, stalled: true);
+            if (EvidenceRule(vfxHeight))
+            {
+                // What state alone refuses, before the report is verified (cheap work first).
+                var hash = report.Hash();
+                var existing = Rows(db).FindById(hash);
+                if (existing != null && (!existing.V2 || existing.Incomplete)) return "a stalled report of this block is recorded already on this state";
+                if (Fresh(report, meta, existing, vfxHeight, db).Count == 0)
+                    return existing != null ? "a stalled report of this block is recorded already on this state" : "every signer of this stalled report has taken part already in this outage";
+                if (existing == null)
+                {
+                    var claim = Claim(meta, report, vfxHeight);
+                    if (Rows(db).Find(r => r.BaseKey == claim.BaseKey && r.V2).ToList().Any(other => Omits(claim, other)))
+                        return "this stalled report leaves out a vault event another record on this state proves";
+                }
+            }
+            else
+            {
+                var coverage = CoverageKey(meta, report);
+                if (Rows(db).Exists(r => r.CoverageKey == coverage)) return "a stalled report of this block is recorded already on this state";
+            }
+            outcome = BtcReportVerifier.Verify(report, vfxHeight, reportTime, db, stalled: true);
             return outcome.Ok ? null : outcome.Error;
+        }
+
+        /// <summary>
+        /// The signers a stalled report brings that count for the outage and have no credit yet: members of its epoch's set, not
+        /// slashed, not among the signers of a complete record on the attested state as it stands, nor of the record of this
+        /// same report. Each record needs one, so the records of an outage are bounded by the seats.
+        /// </summary>
+        private static List<string> Fresh(BtcReport report, AttestationMetaRow meta, StalledReportRow? existing, long vfxHeight, LiteDatabase? db)
+        {
+            var set = BtcAttestStore.SignerSet(report.SignerEpoch, db);
+            if (set == null) return new List<string>();
+            var members = new HashSet<string>(set.Addresses, StringComparer.Ordinal);
+            members.ExceptWith(ValidatorBond.SlashedAmong(set.Addresses, vfxHeight, db));
+            var key = BaseKey(meta);
+            var credited = new HashSet<string>(Rows(db).Find(r => r.BaseKey == key && r.V2 && !r.Incomplete).SelectMany(r => r.Signers), StringComparer.Ordinal);
+            if (existing != null) credited.UnionWith(existing.Signers);
+            return (report.Signatures ?? new List<BtcReportSignature>()).Select(s => s.ValidatorAddress)
+                .Where(a => !string.IsNullOrEmpty(a) && members.Contains(a) && !credited.Contains(a))
+                .Distinct(StringComparer.Ordinal).OrderBy(a => a, StringComparer.Ordinal).ToList();
+        }
+
+        /// <summary>What a stalled report says on the state it extends, as a record (before its proof is read).</summary>
+        private static StalledReportRow Claim(AttestationMetaRow meta, BtcReport report, long vfxHeight)
+        {
+            var row = new StalledReportRow
+            {
+                Id = report.Hash(), Epoch = report.SignerEpoch, AtVfxHeight = vfxHeight, BaseKey = BaseKey(meta), CoverageKey = CoverageKey(meta, report),
+                BlockHeight = report.BlockHeight, V2 = true, BlockHash = report.BlockHash, BranchFrom = meta.TipHeight + 1,
+                Positions = report.Events.Select(e => e.Position).Distinct().OrderBy(p => p).ToList(),
+                Signers = (report.Signatures ?? new List<BtcReportSignature>()).Select(s => s.ValidatorAddress).Distinct(StringComparer.Ordinal).OrderBy(a => a, StringComparer.Ordinal).ToList(),
+            };
+            row.After = meta.PendingNextPart != 0 ? meta.PendingLastPosition : -1;
+            row.Through = report.Final ? long.MaxValue : (row.Positions.Count > 0 ? row.Positions[^1] : row.After);
+            (row.EventBlock, row.DoneFrom, row.DoneTo) = Range(meta, report);
+            for (var h = row.BranchFrom; h <= row.DoneTo && h - row.BranchFrom < report.Headers.Count; h++)
+                row.BranchHashes.Add(BtcHeader.TryParse(report.Headers[(int)(h - row.BranchFrom)], out var header) && header != null ? header.Hash : "");
+            return row;
+        }
+
+        /// <summary>The block whose events a report carries, and the blocks it says held none (none when DoneTo is below DoneFrom).</summary>
+        private static (long EventBlock, long DoneFrom, long DoneTo) Range(AttestationMetaRow meta, BtcReport report)
+        {
+            if (meta.PendingNextPart != 0) return (report.BlockHeight, 1, 0); // the next part of a block: it says nothing of other blocks
+            if (report.BlockHeight > 0) return (report.Events.Count > 0 ? report.BlockHeight : 0, meta.EventsThroughHeight + 1, report.BlockHeight - 1);
+            return (0, meta.EventsThroughHeight + 1, meta.EventsThroughHeight + BtcAttestRules.QuietBlocks);
+        }
+
+        /// <summary>
+        /// The events of a verified report carried as whole transactions, with the earliest block from which a record could have
+        /// known each touched a vault: the registration of the vault key a new coin pays, 0 for a coin recorded before this state,
+        /// and for a coin made earlier in the same report that event's. A position takes the earliest of its effects.
+        /// </summary>
+        private static List<ProvenEvent> ProvenEvents(BtcReport report, BtcReportOutcome outcome, LiteDatabase? db)
+        {
+            var made = new Dictionary<string, long>(StringComparer.Ordinal);
+            var result = new List<ProvenEvent>();
+            foreach (var ev in report.Events.OrderBy(e => e.Position))
+            {
+                if (string.IsNullOrEmpty(ev.TxHex)) continue; // a spend-only event names its coins on the signers' word
+                string txid;
+                try { txid = BtcMerkle.TxidOfStripped(VerifiedXCore.Utilities.BoundedDecode.Hex(ev.TxHex, BtcTxInclusion.MaxTxBytes)); }
+                catch (FormatException) { continue; }
+                long? since = null;
+                foreach (var effect in outcome.Effects.Where(e => e.Txid == txid && !e.IsFreeze))
+                {
+                    long at;
+                    if (effect.IsSpend) at = made.TryGetValue(effect.Outpoint, out var madeAt) ? madeAt : 0;
+                    else at = BtcAttestStore.ScriptRow(effect.ScriptHex, db)?.CreatedAtVfxHeight ?? long.MaxValue;
+                    since = since == null ? at : Math.Min(since.Value, at);
+                }
+                if (since == null) continue;
+                foreach (var effect in outcome.Effects.Where(e => e.Txid == txid && !e.IsSpend && !e.IsFreeze))
+                    made[effect.Outpoint] = since.Value;
+                result.Add(new ProvenEvent { Position = ev.Position, Since = since.Value });
+            }
+            return result;
         }
 
         /// <summary>
@@ -122,13 +252,18 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static void Apply(Transaction tx, long vfxHeight, LiteDatabase? db = null)
         {
             if (!BtcReport.TryParse(tx?.Data, out var report, out _) || report == null) return;
-            var refusal = Refusal(report, vfxHeight, tx!.Timestamp, db);
+            var refusal = Judge(report, vfxHeight, tx!.Timestamp, db, out var outcome);
             if (refusal != null)
             {
                 ErrorLogUtility.LogError($"Stalled Bitcoin report {tx.Hash} at block {vfxHeight} was not recorded: {refusal}", "BtcReportOutage.Apply()");
                 return;
             }
             var meta = BtcAttestStore.GetMeta(db)!;
+            if (EvidenceRule(vfxHeight))
+            {
+                ApplyWithEvidence(report, tx, outcome!, meta, vfxHeight, db);
+                return;
+            }
             var row = new StalledReportRow
             {
                 Id = report.Hash(), Epoch = report.SignerEpoch, AtVfxHeight = vfxHeight, BaseKey = BaseKey(meta), CoverageKey = CoverageKey(meta, report), TxHash = tx.Hash,
@@ -153,6 +288,45 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (stale.Count > 0) KeepEarnedReturns(vfxHeight, db);
             foreach (var s in stale) col.Delete(s.Id);
             foreach (var other in col.Find(r => r.BaseKey == row.BaseKey).ToList())
+            {
+                if (Omits(row, other)) row.Incomplete = true;
+                if (!other.Incomplete && Omits(other, row))
+                {
+                    other.Incomplete = true;
+                    other.LastModifiedHeight = StateWriteContext.StampHeight;
+                    col.Update(other);
+                }
+            }
+            col.Upsert(row);
+            LogUtility.Log($"Stalled Bitcoin report {row.Id} recorded at block {vfxHeight}: {row.Signers.Count} signature(s) of epoch {row.Epoch}{(row.Incomplete ? ", incomplete" : "")}.", "BtcReportOutage.Apply()");
+        }
+
+        /// <summary>
+        /// Records a stalled report under the evidence rule: a report already recorded takes the new signers it brings; a new one
+        /// is recorded with what it covers and the events it proves, and every record on the same state it shows leaving out an
+        /// event is marked incomplete.
+        /// </summary>
+        private static void ApplyWithEvidence(BtcReport report, Transaction tx, BtcReportOutcome outcome, AttestationMetaRow meta, long vfxHeight, LiteDatabase? db)
+        {
+            var col = Rows(db);
+            var existing = col.FindById(report.Hash());
+            if (existing != null)
+            {
+                var added = Fresh(report, meta, existing, vfxHeight, db);
+                existing.Signers = existing.Signers.Concat(added).Distinct(StringComparer.Ordinal).OrderBy(a => a, StringComparer.Ordinal).ToList();
+                existing.LastModifiedHeight = StateWriteContext.StampHeight;
+                col.Update(existing);
+                LogUtility.Log($"Stalled Bitcoin report {existing.Id}: {added.Count} more signature(s) at block {vfxHeight}.", "BtcReportOutage.Apply()");
+                return;
+            }
+            var row = Claim(meta, report, vfxHeight);
+            row.TxHash = tx.Hash;
+            row.Proven = ProvenEvents(report, outcome, db);
+            row.LastModifiedHeight = StateWriteContext.StampHeight;
+            var stale = col.Find(r => r.BaseKey != row.BaseKey).ToList();
+            if (stale.Count > 0) KeepEarnedReturns(vfxHeight, db);
+            foreach (var s in stale) col.Delete(s.Id);
+            foreach (var other in col.Find(r => r.BaseKey == row.BaseKey && r.V2).ToList())
             {
                 if (Omits(row, other)) row.Incomplete = true;
                 if (!other.Incomplete && Omits(other, row))
@@ -201,8 +375,19 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// event in one of its own blocks (one block of work on mainnet), would otherwise make every honest record that says its
         /// own block at that height was empty incomplete, and suspend the seats that signed it.
         /// </summary>
-        private static bool Omits(StalledReportRow r, StalledReportRow by) =>
-            by.EventBlock > 0 && r.DoneFrom <= by.EventBlock && by.EventBlock <= r.DoneTo && OnBranchOf(r, by.EventBlock, by.BlockHash);
+        private static bool Omits(StalledReportRow r, StalledReportRow by)
+        {
+            if (!r.V2 || !by.V2)
+                return by.EventBlock > 0 && r.DoneFrom <= by.EventBlock && by.EventBlock <= r.DoneTo && OnBranchOf(r, by.EventBlock, by.BlockHash);
+            // Under the evidence rule: only an event read from a whole transaction, and one whose vault was known when r was
+            // recorded (a vault or key registered later, watched from a block below, says nothing of what r could see).
+            var evidence = by.Proven.Where(e => e.Since < r.AtVfxHeight).ToList();
+            if (evidence.Count == 0 || by.BlockHeight <= 0) return false;
+            if (r.DoneFrom <= by.BlockHeight && by.BlockHeight <= r.DoneTo && OnBranchOf(r, by.BlockHeight, by.BlockHash)) return true;
+            // The same block (same state, so the same part): an event among the positions r covers that r does not carry.
+            return r.BlockHeight == by.BlockHeight && string.Equals(r.BlockHash, by.BlockHash, StringComparison.Ordinal)
+                && evidence.Any(e => e.Position > r.After && e.Position <= r.Through && !r.Positions.Contains(e.Position));
+        }
 
         /// <summary>
         /// Whether the block at <paramref name="height"/> with <paramref name="hash"/> is the one on <paramref name="r"/>'s branch. Below
@@ -214,6 +399,18 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (height < r.BranchFrom) return true;
             var at = height - r.BranchFrom;
             return at < r.BranchHashes.Count && string.Equals(r.BranchHashes[(int)at], hash, StringComparison.Ordinal);
+        }
+
+        /// <summary>
+        /// Whether a stalled report is recorded with every one of <paramref name="signers"/> already: under the evidence rule a
+        /// record takes the signers a later copy of the same report brings, so a node holding more sends them.
+        /// </summary>
+        public static bool RecordedWithAll(string reportHash, IEnumerable<string> signers, long vfxHeight, LiteDatabase? db = null)
+        {
+            var row = Rows(db).FindById(reportHash);
+            if (row == null) return false;
+            if (!EvidenceRule(vfxHeight) || !row.V2 || row.Incomplete) return true;
+            return signers.All(a => row.Signers.Contains(a, StringComparer.Ordinal));
         }
 
         /// <summary>Whether a report hash is one of a recorded stalled report.</summary>
@@ -244,7 +441,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var meta = BtcAttestStore.GetMeta(db);
             if (meta == null) return null;
             var key = BaseKey(meta);
-            var all = Rows(db).Find(r => r.BaseKey == key).ToList();
+            // From the evidence rule only records made under it count: one made under the old rule may have kept others out.
+            var all = EvidenceRule(height) ? Rows(db).Find(r => r.BaseKey == key && r.V2).ToList() : Rows(db).Find(r => r.BaseKey == key).ToList();
             if (all.Count == 0) return null;
             var since = all.Min(r => r.AtVfxHeight);
             if (height - since < Globals.AttestationOutageBlocks) return null;
