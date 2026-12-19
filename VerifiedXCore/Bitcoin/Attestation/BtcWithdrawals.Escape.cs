@@ -80,20 +80,30 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// coin (in a one-coin vault, the whole vault) for good. A voided part is fixed again, or its exit failed, as for a
         /// foreign spend (<see cref="VoidExitPart"/>).
         /// </summary>
-        private static bool IsStuck(VaultWithdrawalRow row, long feeRate, long vfxHeight, LiteDatabase? db)
+        private static bool IsStuck(VaultWithdrawalRow row, long feeRate, long vfxHeight, LiteDatabase? db) =>
+            PaysOf(row) is long pays && pays < feeRate && StuckAtAnyRate(row, vfxHeight, db);
+
+        /// <summary>The fee rate a pinned withdrawal's newest live transaction pays; null when it has none.</summary>
+        private static long? PaysOf(VaultWithdrawalRow row)
+        {
+            var newest = row.Pins.LastOrDefault(p => !p.Dead);
+            return newest == null ? null : newest.FeeRate > 0 ? newest.FeeRate : row.FeeRate;
+        }
+
+        /// <summary><see cref="IsStuck"/> without its fee rate test: what a withdrawal paying more than this one needs besides.</summary>
+        private static bool StuckAtAnyRate(VaultWithdrawalRow row, long vfxHeight, LiteDatabase? db)
         {
             // A sweep's fee is raised by rule, like an exit's; it gives its coins to nobody.
             if (row.IsSweep || row.State != VaultWithdrawalState.Pinned) return false;
             var newest = row.Pins.LastOrDefault(p => !p.Dead);
             if (newest == null) return false;
-            var pays = newest.FeeRate > 0 ? newest.FeeRate : row.FeeRate;
             // Every coin it spends is there and held (none orphaned by a Bitcoin reorganisation, which also leaves no raise
             // to build): only then does "no raise" mean it can never be raised again.
             if (row.IsBridgeExit)
                 return vfxHeight >= Globals.ExitPartTakeoverHeight && vfxHeight >= newest.PinnedAtVfxHeight + BtcAttestRules.StuckPinBlocks
-                    && pays < feeRate && newest.Inputs.All(o => BtcAttestStore.Coin(o, db)?.Status == VaultCoinStatus.Pinned)
+                    && newest.Inputs.All(o => BtcAttestStore.Coin(o, db)?.Status == VaultCoinStatus.Pinned)
                     && NextExitRaise(row, db) == null;
-            return vfxHeight >= MovingSince(row) + BtcAttestRules.StuckPinBlocks && pays < feeRate;
+            return vfxHeight >= MovingSince(row) + BtcAttestRules.StuckPinBlocks;
         }
 
         /// <summary>
@@ -121,25 +131,51 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// held: every withdrawal that holds the coin has stopped moving. With each coin, its holders.
         /// </summary>
         internal static List<(VaultCoinRow Coin, List<VaultWithdrawalRow> Holders)> TakeableCoins(string scUID, long feeRate, long vfxHeight, LiteDatabase? db) =>
-            TakeableCoinsRead(scUID, feeRate, vfxHeight, db, () => ReadTakeableCoins(scUID, feeRate, vfxHeight, db)); // once per fee rate in a retry pass
+            TakeableCoinsRead(scUID, vfxHeight, db, () => ReadTakeableFacts(scUID, vfxHeight, db)) // once per vault in a retry pass, whatever the rates
+                .Where(c => c.MinListingPays < feeRate && c.MaxHolderPays < feeRate)
+                .Select(c => (c.Coin, c.Holders)).ToList();
 
-        private static List<(VaultCoinRow Coin, List<VaultWithdrawalRow> Holders)> ReadTakeableCoins(string scUID, long feeRate, long vfxHeight, LiteDatabase? db)
+        /// <summary>Pinned-set reads of <see cref="ReadTakeableFacts"/> on this thread (tests).</summary>
+        [ThreadStatic] internal static long PinnedSetReads;
+
+        /// <summary>
+        /// What <see cref="TakeableCoins"/> needs at every fee rate, read once: each coin a stuck withdrawal's live transaction
+        /// spends, in outpoint order, with its holders, the lowest rate paid by a stuck withdrawal that spends it and the
+        /// highest paid by its holders. Only coins all of whose holders have stopped moving are kept. A rate then takes a
+        /// coin when both figures are below it: exactly the coins the stuck withdrawals paying less than it spend, whose
+        /// holders all pay less than it. Read per rate, a vault's pinned withdrawals were read again for every rate a
+        /// block's requests asked at.
+        /// </summary>
+        private static List<TakeableFact> ReadTakeableFacts(string scUID, long vfxHeight, LiteDatabase? db)
         {
-            var result = new List<(VaultCoinRow, List<VaultWithdrawalRow>)>();
-            var stuck = BtcAttestStore.WithdrawalsOf(scUID, VaultWithdrawalState.Pinned, db).Where(r => IsStuck(r, feeRate, vfxHeight, db)).ToList();
-            if (stuck.Count == 0) return result;
-
-            var outpoints = new SortedSet<string>(stuck.SelectMany(r => r.Pins.Where(p => !p.Dead).SelectMany(p => p.Inputs)), StringComparer.Ordinal);
-            foreach (var outpoint in outpoints)
+            PinnedSetReads++;
+            var result = new List<TakeableFact>();
+            var lowestListing = new SortedDictionary<string, long>(StringComparer.Ordinal);
+            foreach (var row in BtcAttestStore.WithdrawalsOf(scUID, VaultWithdrawalState.Pinned, db))
+            {
+                if (PaysOf(row) is not long pays || !StuckAtAnyRate(row, vfxHeight, db)) continue;
+                foreach (var outpoint in row.Pins.Where(p => !p.Dead).SelectMany(p => p.Inputs))
+                    lowestListing[outpoint] = lowestListing.TryGetValue(outpoint, out var low) ? Math.Min(low, pays) : pays;
+            }
+            foreach (var (outpoint, minListing) in lowestListing)
             {
                 var coin = BtcAttestStore.Coin(outpoint, db);
                 if (coin == null || coin.Status != VaultCoinStatus.Pinned || coin.SmartContractUID != scUID || coin.ValueSats <= 0) continue;
                 var holders = HoldersOf(coin, db);
-                if (holders.Count == 0 || holders.Any(h => !IsStuck(h, feeRate, vfxHeight, db))) continue; // somebody who holds it is still moving
-                result.Add((coin, holders));
+                if (holders.Count == 0) continue;
+                long maxHolderPays = 0;
+                var stuck = true;
+                foreach (var holder in holders)
+                {
+                    if (PaysOf(holder) is not long pays || !StuckAtAnyRate(holder, vfxHeight, db)) { stuck = false; break; } // somebody who holds it is still moving
+                    maxHolderPays = Math.Max(maxHolderPays, pays);
+                }
+                if (stuck) result.Add(new TakeableFact(coin, holders, minListing, maxHolderPays));
             }
             return result;
         }
+
+        private sealed record TakeableFact(VaultCoinRow Coin, List<VaultWithdrawalRow> Holders, long MinListingPays, long MaxHolderPays);
 
         /// <summary>
         /// The last block a waiting withdrawal is kept at, past its ordinary window, because the coins it waits for are
