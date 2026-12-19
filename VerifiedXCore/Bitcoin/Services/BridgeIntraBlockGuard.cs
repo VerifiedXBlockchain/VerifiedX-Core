@@ -248,6 +248,25 @@ namespace VerifiedXCore.Bitcoin.Services
             catch { return true; }
         }
 
+        /// <summary>
+        /// Node-local (the mempool and the block builder): why <paramref name="tx"/> can never be in a block at
+        /// <paramref name="height"/> (by default the next) because of its own Allocations array, which <see cref="TryRegister"/>
+        /// refuses whatever else the block holds; null otherwise. A bridge refund or unlock does not read Allocations, so its
+        /// own rules let such a transaction into the pool, where it waited unmined and was checked again for every block.
+        /// </summary>
+        public static string? UnreadableAllocationsRefusal(Transaction tx, long? height = null)
+        {
+            if (tx == null || !AppliesTo(tx.TransactionType) || string.IsNullOrWhiteSpace(tx.Data)) return null;
+            if (tx.TransactionType is TransactionType.VBTC_V2_BRIDGE_LOCK or TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_COMPLETE
+                or TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_FAIL) return null; // TryRegister reads no Allocations for these
+            // Below the height the rule is not TryRegister's (its older reader throws on such an array instead).
+            if ((height ?? ((Globals.LastBlock?.Height ?? -1) + 1)) < Globals.BridgeAllocationsDrawnHeight) return null;
+            // Judged by TryRegister itself, against a block that claims nothing yet: for these types that refuses only a
+            // transaction's own content, so the pool and the block read Data the same way.
+            var (ok, reason) = TryRegister(tx, new State(), height);
+            return !ok && reason.StartsWith(UnreadableAllocationsPrefix, StringComparison.Ordinal) ? reason : null;
+        }
+
         /// <summary>A lock id as the lock look-up matches it: trimmed, any case.</summary>
         public static string NormalizeLockId(string? lockId) => (lockId ?? string.Empty).Trim().ToLowerInvariant();
 

@@ -15,7 +15,8 @@ namespace VerifiedXCore.Utilities
         /// The transactions whose timing matters to the chain and its funds, in the order the lane takes them: the Bitcoin
         /// report or rewind (the chain's view of Bitcoin waits for it), vault re-keys (a vault whose holders fall below its
         /// threshold first is lost), validator heartbeats and registrations (a validator leaves the active set without
-        /// one), and reserve Recover() (refused ten minutes after it is signed); last a stalled Bitcoin report, which a block
+        /// one), reserve Recover() (refused ten minutes after it is signed) and the casters' bridge transactions (an exit
+        /// waits on them, and the votes most carry age out within the hour); last a stalled Bitcoin report, which a block
         /// takes only when no report or rewind waits (one report a block: a stalled one taken first, backdated by its sender,
         /// held the report back). Null for every other transaction.
         /// </summary>
@@ -26,6 +27,9 @@ namespace VerifiedXCore.Utilities
             TransactionType.VBTC_V2_VAULT_REKEY or TransactionType.VBTC_V2_PAYMENT_BOOKED => 1,
             TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT or TransactionType.VBTC_V2_VALIDATOR_REGISTER => 2,
             TransactionType.RESERVE when IsRecover(tx) => 3,
+            // The casters' bridge transactions: fee-free, sent only by the committee's submitter and bounded by the burns on
+            // Base, and the votes most carry age out within the hour (a user's bridge lock pays its own fee and is not among them).
+            _ when IsCasterBridgeTransaction(tx) => 3,
             // Taken ahead of the rest of the lane, at most MaxEvidencePerBlock (TakeEvidence).
             TransactionType.VALIDATOR_EVIDENCE => 4,
             _ => null,
@@ -63,6 +67,12 @@ namespace VerifiedXCore.Utilities
         }
 
         public static bool InPriorityLane(Transaction tx) => PriorityLaneRank(tx) != null;
+
+        /// <summary>The bridge transactions only a committee caster sends: pool unlocks, exits to Bitcoin, their completions
+        /// and failures, and burn refunds.</summary>
+        public static bool IsCasterBridgeTransaction(Transaction tx) => tx.TransactionType is TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK
+            or TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC or TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_COMPLETE
+            or TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_FAIL or TransactionType.VBTC_V2_BRIDGE_BURN_REFUND;
 
         /// <summary>A stalled report's place among the others: the signers it brings with no credit yet, and its report hash.</summary>
         private static (int Fresh, string Hash) StalledOrder(Transaction tx, long height)
