@@ -201,6 +201,50 @@ namespace VerifiedXCore.Tests
             typeof(ForkRecoveryUtility).GetField("_consecutiveRecoveryFailures", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.SetValue(null, failures);
 
         /// <summary>
+        /// The snapshot restore a self-heal escalates to starts from the newest verified slot at or below its target, which
+        /// can lie below an election the chain carries, while the check before it covers only the blocks above the target.
+        /// The restore removes only those: the blocks from the slot to the target, the election's among them, are replayed
+        /// from this node's own store, not fetched again, so the chain stays under the election and it still refuses a
+        /// rewind past it.
+        /// </summary>
+        [Fact(Timeout = 60_000)]
+        public async Task ASelfHealsRestoreFromASlotBelowAnElection_KeepsTheElectionsBlock_AndRemovesOnlyTheBlocksItChecked()
+        {
+            await StartTheChain();
+            StateTreiStatusService.SetSynced(Tip);
+            await StateSnapshotService.UpdateCycleAsync(Tip, Globals.LastBlock.Hash);
+            var slotAt = Tip;
+
+            // The next block carries an election in force from it; a block above it is the uncertified tip a self-heal rewinds.
+            Assert.True(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(Casters.Take(3), null)), false));
+            _election = Record(_anchor.RecordSeq + 1, Tip, _anchor.RecordHash, Casters.Skip(1), VreeElection.EmergencyElectionChangeType);
+            TheChainCarriesTheElection();
+            var electionAt = Tip;
+            var electionBlock = Globals.LastBlock.Hash;
+            var above = NextBlock(null, null);
+            BlockchainData.GetBlocks().InsertSafe(above);
+            Globals.LastBlock = above;
+            Assert.Null(ForkRecoveryUtility.CertifiedTipRefusal(Globals.LastBlock));
+            Assert.Null(ForkRecoveryUtility.ElectionCrossingRefusal(Tip, 1));
+            Assert.Equal(slotAt, StateSnapshotService.PickVerifiedSlotForRestore(Tip - 1)?.Height);
+            Assert.True(slotAt < electionAt);
+
+            try
+            {
+                SetRecoveryFailures(ForkRecoveryUtility.ESCALATION_THRESHOLD);
+                await ForkRecoveryUtility.RecoverAsync(Tip, "DesyncReconcile", 1);   // snapshot restore to the election's block
+            }
+            finally { ForkRecoveryUtility.ResetEscalation(); }
+
+            Assert.Null(BlockchainData.GetBlockByHeight(electionAt + 1));
+            Assert.Equal(electionBlock, BlockchainData.GetBlockByHeight(electionAt)?.Hash);
+            Assert.Equal(electionAt, Tip);
+            Assert.Equal(_election.RecordHash, MembershipChain.RecordFor(electionAt + 1)?.RecordHash);
+            Assert.NotNull(ForkRecoveryUtility.ElectionCrossingRefusal(Tip, 1));
+            Assert.False(ForkRecoveryUtility.IsRecoveryInProgress);
+        }
+
+        /// <summary>
         /// A self-heal rewinds blindly, with no replacement in hand: the shared recovery (a rollback, or a snapshot restore
         /// once rollbacks have failed) and the caster's own. None of them removes the block an election this chain carries
         /// takes effect at, the reorg fork choice refuses. One that stays above the election still rolls back. No tip here

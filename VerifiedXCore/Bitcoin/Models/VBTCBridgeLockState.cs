@@ -53,6 +53,9 @@ namespace VerifiedXCore.Bitcoin.Models
         /// <summary>Reason the lock was blacklisted (for diagnostics).</summary>
         public string? BlacklistReason { get; set; }
 
+        /// <summary>The block that last wrote the row (StateWriteContext.StampHeight): the snapshot copies the rows changed since a slot's height.</summary>
+        public long LastModifiedHeight { get; set; }
+
         /// <summary>Remaining BTC available to unlock.</summary>
         [BsonIgnore]
         public decimal RemainingAmount => Amount - UnlockedAmount;
@@ -81,10 +84,24 @@ namespace VerifiedXCore.Bitcoin.Models
         private static bool Write(ILiteCollection<VBTCBridgeLockState> col, VBTCBridgeLockState rec, bool insert = false)
         {
             var before = !insert && VerifiedXCore.Bitcoin.Attestation.VaultFigures.Built() ? col.FindById(rec.LockId) : null;
-            var written = insert ? col.Insert(rec) != null : col.Update(rec);
-            if (written) VerifiedXCore.Bitcoin.Attestation.VaultClaims.OnLockSaved(before, rec);
-            return written;
+            rec.LastModifiedHeight = StateWriteContext.StampHeight; // the snapshot copies the rows changed since a slot's height
+            try
+            {
+                var written = insert ? col.Insert(rec) != null : col.Update(rec);
+                if (written) VerifiedXCore.Bitcoin.Attestation.VaultClaims.OnLockSaved(before, rec);
+                return written;
+            }
+            finally { NoteChanged(); }
         }
+
+        private static long _changes;
+
+        /// <summary>How many times the store has been written or replaced in this process: a reader that keeps a figure
+        /// derived from the locks (BridgeLockCeiling.LockedSats) reads it again once this moves.</summary>
+        internal static long Changes => Interlocked.Read(ref _changes);
+
+        /// <summary>Marks the store changed: every write here, and a wipe or a restore that replaces its rows.</summary>
+        internal static void NoteChanged() => Interlocked.Increment(ref _changes);
 
         /// <summary>
         /// The index on a lock's vault UID, open or closed: the UID when it is at most 200 characters, '|long' for a longer

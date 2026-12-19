@@ -25,6 +25,8 @@ namespace VerifiedXCore.Bitcoin.Models
         public string Reason { get; set; } = string.Empty;
         public string VfxTxHash { get; set; } = string.Empty;
         public long VfxHeight { get; set; }
+        /// <summary>The block that last wrote the row (StateWriteContext.StampHeight): the snapshot copies the rows changed since a slot's height.</summary>
+        public long LastModifiedHeight { get; set; }
 
         public const string CollectionName = "rsrv_vbtc_bridge_refunds";
 
@@ -94,6 +96,7 @@ namespace VerifiedXCore.Bitcoin.Models
             {
                 var c = GetCollection();
                 if (c.FindById(refund.RefundId) != null) return false;
+                refund.LastModifiedHeight = StateWriteContext.StampHeight;
                 c.Insert(refund);
                 return true;
             }

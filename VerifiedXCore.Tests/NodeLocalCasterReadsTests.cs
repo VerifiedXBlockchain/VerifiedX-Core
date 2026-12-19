@@ -32,9 +32,10 @@ namespace VerifiedXCore.Tests
         {
             ["Services/TransactionValidatorService.cs"] = new()
             {
-                // Who may send a pool unlock, an exit to Bitcoin, and an exit's completion or failure: the committee's members
-                // less those slashed by a block below the height, which the chain carries.
-                ["CountingCommitteeForHeight"] = 3,
+                // Who may send a pool unlock, and (in one check before the exit branches) an exit to Bitcoin and an exit's
+                // completion or failure: the committee's members less those slashed by a block below the height, which the
+                // chain carries.
+                ["CountingCommitteeForHeight"] = 2,
             },
             ["Services/BlockValidatorService.cs"] = new()
             {

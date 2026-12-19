@@ -51,6 +51,9 @@ namespace VerifiedXCore.Bitcoin.Models
         /// </summary>
         public string? BaseBurner { get; set; }
 
+        /// <summary>The block that last wrote the row (StateWriteContext.StampHeight): the snapshot copies the rows changed since a slot's height.</summary>
+        public long LastModifiedHeight { get; set; }
+
         public const string CollectionName = "rsrv_vbtc_bridge_btc_exits";
 
         public static ILiteCollection<VBTCBridgeBtcExitState> GetCollection()
@@ -88,7 +91,13 @@ namespace VerifiedXCore.Bitcoin.Models
         {
             var existing = GetByBurnHash(baseBurnTxHash);
             if (existing == null || !existing.IsFailedRecord) return false;
-            try { return GetCollection().Delete(existing.BaseBurnTxHash); }
+            try
+            {
+                var deleted = GetCollection().Delete(existing.BaseBurnTxHash);
+                // The snapshot's copy of the row goes with it (a diff copy reads only the rows that remain).
+                if (deleted) VerifiedXCore.Models.StateTombstone.Record(VerifiedXCore.Models.StateTombstone.COLL_BRIDGE_EXITS, existing.BaseBurnTxHash);
+                return deleted;
+            }
             catch (Exception ex)
             {
                 // A fault of this node's storage stops it as a failed apply, as the other writers here do; the caller still sees false.
@@ -135,6 +144,7 @@ namespace VerifiedXCore.Bitcoin.Models
             {
                 if (GetByBurnHash(rec.BaseBurnTxHash) != null)
                     return false;
+                rec.LastModifiedHeight = StateWriteContext.StampHeight;
                 GetCollection().Insert(rec);
                 return true;
             }
@@ -153,7 +163,11 @@ namespace VerifiedXCore.Bitcoin.Models
 
         public static bool Update(VBTCBridgeBtcExitState rec)
         {
-            try { return GetCollection().Update(rec); }
+            try
+            {
+                rec.LastModifiedHeight = StateWriteContext.StampHeight;
+                return GetCollection().Update(rec);
+            }
             catch (Exception ex)
             {
                 StateData.NoteApplyStepFailed(StateWriteContext.StampHeight, ex);
@@ -171,6 +185,7 @@ namespace VerifiedXCore.Bitcoin.Models
                 if (r == null) return;
                 r.IsComplete = true;
                 r.BtcTxHash = btcTxHash;
+                r.LastModifiedHeight = StateWriteContext.StampHeight;
                 c.Update(r);
             }
             catch (Exception ex)

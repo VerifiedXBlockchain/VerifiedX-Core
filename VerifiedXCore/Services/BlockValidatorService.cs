@@ -664,6 +664,8 @@ namespace VerifiedXCore.Services
         /// </summary>
         private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (long Height, string Fingerprint)> _refusedForItsContents = new(StringComparer.Ordinal);
         private const long RefusedForItsContentsKeptBlocks = 100;
+        /// <summary>The longest hash noted: a block hash, SHA-256 written as hex.</summary>
+        private const int MaxNotedHashLength = 64;
 
         /// <summary>
         /// Notes a refusal for a fault in the block's own contents. Called only after its producer's signature over its hash
@@ -673,6 +675,8 @@ namespace VerifiedXCore.Services
         private static void NoteRefusedForItsContents(Block block)
         {
             if (block.Height == 0 || string.IsNullOrEmpty(block.Hash) || block.PrevHash != Globals.LastBlock.Hash) return;
+            // A block's hash is 64 hex characters: a longer one is no block's, and is not kept.
+            if (block.Hash.Length > MaxNotedHashLength) return;
             // With the copy refused: every field its hash is made from is in what it carries, and copies with one hash can
             // differ (a relayer can move text between fields the hash joins), so blame goes only with the copy judged.
             _refusedForItsContents[block.Hash] = (block.Height, ProofUtility.CopyFingerprint(block));
