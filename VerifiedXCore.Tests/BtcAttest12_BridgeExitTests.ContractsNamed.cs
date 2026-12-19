@@ -166,18 +166,62 @@ namespace VerifiedXCore.Tests
                 // Naming a contract outside its entries: refused with not one read.
                 await RefusedForNamesWithoutReads(NamingOneMore(completion, Caster), OnlyItsVaults(TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_COMPLETE));
                 await RefusedForNamesWithoutReads(NamingOneMore(failure, Caster), OnlyItsVaults(TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_FAIL));
-                // A completion recording more vaults than its exit draws on: refused, not one read.
-                var more = withdrawals.Append(new BtcExitWithdrawalRecord { SmartContractUID = "abc:1", Amount = 0.001M, AmountSats = 100_000, BtcTxHash = new string('e', 64) }).ToList();
-                await RefusedForNamesWithoutReads(SignedBy(Caster, Caster.Address, TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_COMPLETE, new
+                // A completion recording more vaults than the Bitcoin transactions it names: refused, not one contract read
+                // and the exit records not searched.
+                var more = withdrawals.Append(new BtcExitWithdrawalRecord { SmartContractUID = "abc:1", Amount = 0.001M, AmountSats = 100_000, BtcTxHash = "" }).ToList();
+                var tooMany = SignedBy(Caster, Caster.Address, TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_COMPLETE, new
                 {
-                    Function = "VBTCBridgeExitToBTCComplete()", BaseBurnTxHash = paidBurn, BtcTxHash = string.Join(",", more.Select(w => w.BtcTxHash)), BtcWithdrawals = more,
-                }, free: true), $"completion names at most the {allocations.Length} vaults its exit draws on");
+                    Function = "VBTCBridgeExitToBTCComplete()", BaseBurnTxHash = paidBurn, BtcTxHash = string.Join(",", withdrawals.Select(w => w.BtcTxHash)), BtcWithdrawals = more,
+                }, free: true);
+                var searched = 0;
+                VBTCBridgeBtcExitState.SearchedForTests = _ => searched++;
+                try { await RefusedForNamesWithoutReads(tooMany, $"names a vault for each Bitcoin transaction it names, at most {withdrawals.Count}"); }
+                finally { VBTCBridgeBtcExitState.SearchedForTests = null; }
+                Assert.Equal(0, searched);
+                Assert.False(BlockValidatorService.IsStateCorruptionSignal((await Verify(tooMany, Tip + 1)).Why));
 
                 // As the caster makes them: taken at admission, in a block and by the builder.
                 await AcceptedEverywhere(completion, "the completion");
                 await AcceptedEverywhere(failure, "the failure");
             }
             finally { Globals.TransparentContractsNamedHeight = _priorContractsNamed; }
+        }
+
+        [Fact]
+        public async Task ARetiredCompletionOrFailureOnManyVaults_IsRefusedForItsKind_BeforeTheCommitteeOrTheExitRecordsAreRead()
+        {
+            var priorEnforce = Globals.BitcoinAttestationHeight;
+            try
+            {
+                await Start();
+                Globals.TransparentContractsNamedHeight = Tip + 1;
+                Globals.BitcoinAttestationHeight = Tip + 1;   // completions and failures no longer accepted from the next block
+                var vaults = Enumerable.Range(0, PrivateTransactionValidatorService.MaxContractsNamed + 2).Select(i => $"{i:x}:1").ToList();
+                var completion = SignedBy(Caster, Caster.Address, TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_COMPLETE, new
+                {
+                    Function = "VBTCBridgeExitToBTCComplete()", BaseBurnTxHash = NewBurn(), BtcTxHash = string.Join(",", vaults.Select(_ => new string('e', 64))),
+                    BtcWithdrawals = vaults.Select(v => new BtcExitWithdrawalRecord { SmartContractUID = v, Amount = 0.001M, AmountSats = 100_000, BtcTxHash = new string('e', 64) }).ToList(),
+                }, free: true);
+                var failure = SignedBy(Caster, Caster.Address, TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_FAIL, new
+                {
+                    Function = "VBTCBridgeExitToBTCFail()", BaseBurnTxHash = NewBurn(), ExitTxHash = "", Reason = "test",
+                    FailedAllocations = vaults.Select(v => new PoolUnlockAllocation { LockId = "l" + v, SmartContractUID = v, UnlockAmount = 0.001M }).ToList(),
+                }, free: true);
+                var searched = 0;
+                VBTCBridgeBtcExitState.SearchedForTests = _ => searched++;
+                try
+                {
+                    await RefusedForNamesWithoutReads(completion, "Bridge exit completion transactions are no longer accepted");
+                    await RefusedForNamesWithoutReads(failure, "Bridge exit failure transactions are no longer accepted");
+                }
+                finally { VBTCBridgeBtcExitState.SearchedForTests = null; }
+                Assert.Equal(0, searched);
+            }
+            finally
+            {
+                Globals.BitcoinAttestationHeight = priorEnforce;
+                Globals.TransparentContractsNamedHeight = _priorContractsNamed;
+            }
         }
 
         [Fact]

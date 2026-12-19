@@ -5291,7 +5291,11 @@ namespace VerifiedXCore.Services
             return null;
         }
 
-        /// <summary>The start of every refusal <see cref="ContractsNamedRefusal"/> gives: it reads the transaction alone.</summary>
+        /// <summary>
+        /// The start of the refusals <see cref="ContractsNamedRefusal"/> gives from the transaction alone, which
+        /// BlockValidatorService.IsStateCorruptionSignal leaves out. Its other refusals do not carry it: the committee's
+        /// (read from the membership record, which a node behind on it pulls) and a retired kind's (BtcLegacyFreeze).
+        /// </summary>
         internal const string ContractsNamedPrefix = "Too many contracts named: ";
 
         /// <summary>
@@ -5320,6 +5324,10 @@ namespace VerifiedXCore.Services
                 return null;
             if (!NamesAVaultForEachLock(txRequest.TransactionType))
                 return $"{ContractsNamedPrefix}a {txRequest.TransactionType} transaction names at most {limit} contracts.";
+            // A completion or failure no longer accepted at its height is refused for its type, as BtcLegacyFreeze.Refusal
+            // refuses it further down, before anything is read for it.
+            if (VerifiedXCore.Bitcoin.Attestation.BtcLegacyFreeze.RetiredTypeRefusal(txRequest, height) is { } retired)
+                return retired;
             try
             {
                 var (member, notMember) = BridgeTxRules.CheckSubmitter(txRequest.FromAddress, BridgeCasterConsensus.CountingCommitteeForHeight(height));
@@ -5340,9 +5348,11 @@ namespace VerifiedXCore.Services
         /// more vaults than its kind can draw on, or null. The entries are a pool unlock's or an exit's Allocations, a
         /// failure's FailedAllocations, a completion's BtcWithdrawals. A plan is bounded only by its bytes: the casters'
         /// planner (BridgePoolUnlockService) makes none whose allocations take more than MaxPlanBytes, so an unlock's, an
-        /// exit's or a failure's allocations take no more (a failure's are part of its exit's plan). A completion names a
-        /// vault for each Bitcoin transaction it records, and from the path-audit rules at most one Bitcoin transaction for
-        /// each vault its exit draws on: it names no more vaults than that, read from the exit's record (one read).
+        /// exit's or a failure's allocations take no more (a failure's are part of its exit's plan). A completion records a
+        /// vault with each Bitcoin transaction it pays (BtcTxHash lists them, joined by commas): it names no more vaults than
+        /// it names Bitcoin transactions, each at least 64 characters, so within its size cap it names a few hundred at most,
+        /// as an unlock within MaxPlanBytes does. Nothing here reads this node's state, so every refusal carries
+        /// ContractsNamedPrefix.
         /// </summary>
         private static string? BridgeVaultsNamedRefusal(Transaction txRequest, HashSet<string> named, long height)
         {
@@ -5363,12 +5373,11 @@ namespace VerifiedXCore.Services
                     if (!string.IsNullOrEmpty(record?.SmartContractUID)) vaults.Add(record.SmartContractUID);
                 if (!named.IsSubsetOf(vaults))
                     return outside;
-                var exit = VBTCBridgeBtcExitState.GetByBurnHash(jobj["BaseBurnTxHash"]?.ToObject<string>() ?? "");
-                if (exit == null || exit.IsComplete)
-                    return "No pending bridge exit to BTC for this burn hash.";
-                var drawnOn = BridgeTxRules.VaultsInPlan(exit.AllocationsJson, exit.SmartContractUID);
-                return vaults.Count > drawnOn
-                    ? $"{ContractsNamedPrefix}a completion names at most the {drawnOn} vaults its exit draws on."
+                // One Bitcoin transaction for each vault: the handler records a vault with each transaction it joins into
+                // BtcTxHash. Read from the transaction alone, no exit record.
+                var paid = (jobj["BtcTxHash"]?.ToObject<string>() ?? "").Split(',').Count(t => t.Trim().Length > 0);
+                return vaults.Count > paid
+                    ? $"{ContractsNamedPrefix}a completion names a vault for each Bitcoin transaction it names, at most {paid}."
                     : null;
             }
             var entries = jobj[type == TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_FAIL ? "FailedAllocations" : "Allocations"];
