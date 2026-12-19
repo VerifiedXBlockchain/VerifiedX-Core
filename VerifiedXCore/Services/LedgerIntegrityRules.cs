@@ -2380,7 +2380,7 @@ namespace VerifiedXCore.Services
         /// The transaction types StateData runs a contract's functions for (UpdateTreis' dispatch). Only these move a
         /// contract by Transfer() or Burn(); the same text in another transaction's Data (a plain payment) does nothing.
         /// </summary>
-        private static readonly HashSet<TransactionType> ContractFunctionTypes = new()
+        internal static readonly HashSet<TransactionType> ContractFunctionTypes = new()
         {
             TransactionType.NFT_TX, TransactionType.NFT_MINT, TransactionType.NFT_BURN,
             TransactionType.FTKN_MINT, TransactionType.FTKN_TX, TransactionType.FTKN_BURN,

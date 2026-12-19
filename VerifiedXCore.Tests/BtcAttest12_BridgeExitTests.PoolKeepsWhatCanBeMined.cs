@@ -128,5 +128,78 @@ namespace VerifiedXCore.Tests
                 TransactionData.GetPool().DeleteAllSafe();
             }
         }
+
+        /// <summary>
+        /// A refund draws on no lock, but the block's guard claims the locks its Allocations or LockId name, so a refund naming
+        /// other holders' locks kept the exits that draw on them out of its block. The mempool refuses such a refund on every
+        /// path that inserts, and the builder drops one already pooled; a block that carries one is judged as before.
+        /// </summary>
+        [Fact]
+        public async Task ARefundNamingLocks_IsRefusedAtAdmission_AndDroppedFromThePool_ABlockJudgesItAsBefore()
+        {
+            var priorDrawn = Globals.BridgeAllocationsDrawnHeight;
+            var priorContract = BaseBridgeService.ContractAddress;
+            var priorEvents = BaseBridgeService.BurnEventsForTests;
+            try
+            {
+                await Start();
+                SeatTheCommittee();
+                Globals.BridgeBurnRefundHeight = Tip + 1;
+                Globals.BridgeAllocationsDrawnHeight = Tip + 1;
+                var burn = NewBurn();
+                BaseBridgeService.ContractAddress = "0x" + new string('d', 40);
+                var onBase = new BaseBridgeService.BurnEventInfo { AmountSats = BelowSmallestExit, Destination = BtcDest, Burner = Burner };
+                BaseBridgeService.BurnEventsForTests = (id, vfx) => id == burn && !vfx ? (true, onBase, "") : (false, null, "No matching burn event emitted by the bridge contract");
+
+                var plain = Refund(burn, BelowSmallestExit);
+                VfxTx Naming(string field, JToken value)
+                {
+                    var data = JObject.Parse(plain.Data!);
+                    data[field] = value;
+                    var tx = SignedBy(Caster, Caster.Address, TransactionType.VBTC_V2_BRIDGE_BURN_REFUND, data, free: true);
+                    tx.TransactionRating = TransactionRating.A;
+                    return tx;
+                }
+                plain.TransactionRating = TransactionRating.A;
+                var byAllocation = Naming("Allocations", JArray.FromObject(new[] { new PoolUnlockAllocation { LockId = "someone-elses-lock", SmartContractUID = "vault:1", UnlockAmount = 0.004M } }));
+                var byLockId = Naming("LockId", "someone-elses-lock");
+                var byEmptyField = Naming("Allocations", new JArray());
+
+                foreach (var namesLocks in new[] { byAllocation, byLockId, byEmptyField })
+                {
+                    // Its own rules pass it, in a block too, and the block's guard still claims what it names: unchanged.
+                    var (ok, why) = await TransactionValidatorService.VerifyTX(namesLocks);
+                    Assert.True(ok, why);
+                    Assert.True((await Verify(namesLocks, Tip + 1)).Ok);
+                    Assert.True(BridgeIntraBlockGuard.TryRegister(namesLocks, new BridgeIntraBlockGuard.State()).Ok);
+
+                    // Admission refuses it on every path that inserts.
+                    Assert.False(MempoolEvictionUtility.TryAdmitAndInsert(namesLocks, TransactionData.GetPool(), out var refused));
+                    Assert.StartsWith(BridgeIntraBlockGuard.RefundNamesLocksPrefix, refused);
+                    Assert.False(await TransactionData.AddToPool(namesLocks));
+                    Assert.Null(TransactionData.GetPool().FindOne(t => t.Hash == namesLocks.Hash));
+                }
+
+                // The claim it would make: an exit drawing on the lock it names is kept out of the same block.
+                var block = new BridgeIntraBlockGuard.State();
+                Assert.True(BridgeIntraBlockGuard.TryRegister(byLockId, block).Ok);
+                Assert.Contains("someone-elses-lock", block.LockIds);
+
+                // One already in the pool (taken before this rule) is dropped by the builder; the plain refund is proposed.
+                TransactionData.GetPool().InsertSafe(byLockId);
+                Assert.Null(BridgeIntraBlockGuard.RefundNamesLocksRefusal(plain));
+                Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(plain, TransactionData.GetPool(), out var admitted), admitted);
+                var proposed = await TransactionData.ProcessTxPool();
+                Assert.Equal(plain.Hash, Assert.Single(proposed).Hash);
+                Assert.Null(TransactionData.GetPool().FindOne(t => t.Hash == byLockId.Hash));
+            }
+            finally
+            {
+                Globals.BridgeAllocationsDrawnHeight = priorDrawn;
+                BaseBridgeService.ContractAddress = priorContract;
+                BaseBridgeService.BurnEventsForTests = priorEvents;
+                TransactionData.GetPool().DeleteAllSafe();
+            }
+        }
     }
 }

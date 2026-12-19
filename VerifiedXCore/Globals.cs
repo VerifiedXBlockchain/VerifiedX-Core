@@ -1911,6 +1911,17 @@ namespace VerifiedXCore
         public static long TransferInputsCapHeight = long.MaxValue;
         public const long TransferInputsCapTestnetHeight = long.MaxValue;
 
+        /// <summary>
+        /// From this height a shield names at most PrivateTransactionValidatorService.MaxContractsNamed contracts in its
+        /// Data, counted before any is looked up (TransactionValidatorService.VerifyTX), as an unshield or private transfer
+        /// does from PrivateTxContractsNamedHeight: the rules before the shield's own validator look up each contract its
+        /// data names. An honest shield names one at most. A node without the rule accepts a block with such a shield that a
+        /// node with it refuses, so every producer upgrades before the height is set.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it.
+        /// </summary>
+        public static long ShieldContractsNamedHeight = long.MaxValue;
+        public const long ShieldContractsNamedTestnetHeight = long.MaxValue;
+
         /// <summary>Blocks between checkpoints: about ten minutes, so a withdrawal waits 13 to 23 minutes for its request to be final.</summary>
         public static long FinalityEpochBlocks = FinalityEpochStandardBlocks;
         public const long FinalityEpochStandardBlocks = 50L;
