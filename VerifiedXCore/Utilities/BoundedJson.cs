@@ -40,6 +40,19 @@ namespace VerifiedXCore.Utilities
         KeyHolders,
         /// <summary>One entry per input of a Bitcoin transaction (<see cref="BoundedJson.TransactionInputItems"/>).</summary>
         TransactionInputs,
+        /// <summary>As many entries as evidence of a validator's offence can hold (<see cref="BoundedJson.EvidenceEntryItems"/>).</summary>
+        EvidenceEntries,
+    }
+
+    /// <summary>
+    /// The model an action's body is held to by <see cref="BoundedJsonBodies.ForActions"/>, for an action that binds its body
+    /// as plain JSON (a JsonElement) and so declares no bounds of its own.
+    /// </summary>
+    [AttributeUsage(AttributeTargets.Method)]
+    public sealed class BoundedBodyAttribute : Attribute
+    {
+        public BoundedBodyAttribute(Type model) { Model = model; }
+        public Type Model { get; }
     }
 
     /// <summary>
@@ -112,6 +125,13 @@ namespace VerifiedXCore.Utilities
         /// </summary>
         public const int TransactionInputItems = 2_500;
 
+        /// <summary>
+        /// Evidence of a validator's offence is at most SlashingEvidence.MaxDataChars characters written compactly, and each
+        /// entry of a list in it takes at least three (a quoted text, or a number, and its comma): no list of evidence any
+        /// node takes holds more.
+        /// </summary>
+        public const int EvidenceEntryItems = VerifiedXCore.Services.SlashingEvidence.MaxDataChars / 3;
+
         public static int ItemsFor(ListSize size) => size switch
         {
             ListSize.Validators => ValidatorItems,
@@ -119,6 +139,7 @@ namespace VerifiedXCore.Utilities
             ListSize.RecordHistory => RecordHistoryItems,
             ListSize.KeyHolders => KeyHolderItems,
             ListSize.TransactionInputs => TransactionInputItems,
+            ListSize.EvidenceEntries => EvidenceEntryItems,
             _ => CommitteeItems,
         };
 
@@ -233,9 +254,12 @@ namespace VerifiedXCore.Utilities
         /// (with <see cref="Newtonsoft.Json.JsonReaderException"/>, which callers already handle) when it is not of
         /// <paramref name="shape"/>.
         /// </summary>
-        public static Newtonsoft.Json.Linq.JToken Parse(string text, JsonShape shape)
+        public static Newtonsoft.Json.Linq.JToken Parse(string text, JsonShape shape) => Parse(text, shape, null);
+
+        /// <summary>As <see cref="Parse(string, JsonShape)"/>, each list held to the bound <paramref name="model"/> names for it.</summary>
+        public static Newtonsoft.Json.Linq.JToken Parse(string text, JsonShape shape, Type? model)
         {
-            if (Refusal(text, shape) is { } refusal) throw new Newtonsoft.Json.JsonReaderException("Refused: " + refusal);
+            if (Refusal(text, shape, model) is { } refusal) throw new Newtonsoft.Json.JsonReaderException("Refused: " + refusal);
             return Newtonsoft.Json.Linq.JToken.Parse(text);
         }
 
@@ -420,14 +444,15 @@ namespace VerifiedXCore.Utilities
     public static class BoundedJsonBodies
     {
         /// <summary>
-        /// For MVC hosts, after routing: the body of an action that binds one is held to the action's own model,
-        /// within <paramref name="shape"/>.
+        /// For MVC hosts, after routing: the body of an action that binds one is held to the action's own model (or the
+        /// model its <see cref="BoundedBodyAttribute"/> names), within <paramref name="shape"/>.
         /// </summary>
         public static Func<HttpContext, Func<Task>, Task> ForActions(JsonShape shape, BodiesInProgress? inProgress = null) => (context, next) =>
         {
-            var body = context.GetEndpoint()?.Metadata.GetMetadata<ControllerActionDescriptor>()?.Parameters
+            var endpoint = context.GetEndpoint();
+            var body = endpoint?.Metadata.GetMetadata<ControllerActionDescriptor>()?.Parameters
                 .FirstOrDefault(p => p.BindingInfo?.BindingSource == BindingSource.Body);
-            return body == null ? next() : CheckAsync(context, next, shape, body.ParameterType, inProgress);
+            return body == null ? next() : CheckAsync(context, next, shape, endpoint!.Metadata.GetMetadata<BoundedBodyAttribute>()?.Model ?? body.ParameterType, inProgress);
         };
 
         /// <summary>

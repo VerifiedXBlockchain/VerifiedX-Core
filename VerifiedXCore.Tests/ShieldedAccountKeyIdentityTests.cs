@@ -109,9 +109,22 @@ namespace VerifiedXCore.Tests
             // Top bit clear: an account stores 64 hex, an HD account "00" + 64 hex.
             Assert.Equal(new[] { OldZfxHdKey64 }, Legacy(Key64));
             Assert.Equal(new[] { OldZfxHdKey64 }, Legacy("00" + Key64));
-            // Top bit set: both store "00" + 64 hex.
-            Assert.Equal(new[] { OldZfxSignByteHighBitKey }, Legacy(HighBitKey64));
-            Assert.Equal(new[] { OldZfxSignByteHighBitKey }, Legacy("00" + HighBitKey64));
+            // Top bit set: both store "00" + 64 hex. The value is n - 2^255 or more, so an older wallet's import may have
+            // stored it as a negative number (the value less n), whose identity earlier builds derived from that hex.
+            var value = System.Numerics.BigInteger.Parse("0" + HighBitKey64, System.Globalization.NumberStyles.AllowHexSpecifier);
+            var negative = ShieldedHdDerivation.DeriveFromPrivateKey((value - VerifiedXCore.Utilities.KeyParsing.CurveOrder).ToString("x")).ZfxAddress;
+            Assert.Equal(new[] { OldZfxSignByteHighBitKey, negative }.OrderBy(z => z, StringComparer.Ordinal), Legacy("00" + HighBitKey64));
+            // 64 hex digits with the top bit set and no sign byte is that negative number's spelling (the node signs with
+            // the value it reads as, less than n): the identity of that value, the one an install that imported the
+            // record's export derives, and the one earlier builds derived there from its stored spelling (the value with
+            // its sign byte), are kept too.
+            var signedWith = VerifiedXCore.Utilities.KeyParsing.SigningKeyBytesFromStored(HighBitKey64)!;
+            var restored = new System.Numerics.BigInteger(signedWith, isUnsigned: true, isBigEndian: true).ToString("x");   // as a restore stores it
+            Assert.Equal(65, restored.Length);
+            var onTheRecord = Legacy(HighBitKey64).Append(ShieldedHdDerivation.DeriveFromPrivateKey(HighBitKey64).ZfxAddress).ToHashSet();
+            Assert.Contains(OldZfxSignByteHighBitKey, onTheRecord);
+            Assert.Subset(onTheRecord, Legacy(restored).Append(ShieldedHdDerivation.DeriveFromPrivateKey(restored).ZfxAddress).ToHashSet());
+            Assert.Equal(3, Legacy(HighBitKey64).Count);
             // A leading zero byte: an account stores 62 hex, an HD account "00" + 62 hex (the 32-byte key itself).
             Assert.Equal(new[] { OldZfxLeadingZeroDropped }, Legacy(LeadingZeroKey64.Substring(2)));
             Assert.Equal(new[] { OldZfxLeadingZeroDropped }, Legacy(LeadingZeroKey64));
