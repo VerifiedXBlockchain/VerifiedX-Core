@@ -1098,6 +1098,14 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 return;
                             }
 
+                            // Its leader's and its network's places, counted again now that it holds one (starts at once).
+                            if (!FrostSessionStorage.SettleLeaderPlaces(session, dkgNow))
+                            {
+                                context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "Too many open DKG sessions for this leader or its network. Finish or abandon them first." }));
+                                return;
+                            }
+
                             if (!SettleDkgPlace(dkgPlaceTaken, session, request.LeaderAddress))
                             {
                                 context.Response.StatusCode = StatusCodes.Status429TooManyRequests;

@@ -776,6 +776,31 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         private static readonly object DkgPlaceGate = new();
 
         /// <summary>
+        /// The per-leader and per-network caps of <see cref="DkgStartRefusal"/>, judged again once the start's session
+        /// <paramref name="kept"/> is kept, with it counted. The first judgement runs before the session is kept, with no
+        /// place held for it, so starts of one leader (or one network) under different session ids at once each passed it
+        /// and the leader held more places than its cap. Judged one start at a time (the lock every place settles under):
+        /// one over a cap gives its own place back and false is returned, so of starts at once exactly as many as the cap
+        /// allows keep theirs.
+        /// </summary>
+        public static bool SettleLeaderPlaces(DKGSession kept, long nowSeconds)
+        {
+            lock (DkgPlaceGate)
+            {
+                var rekey = !string.IsNullOrEmpty(kept.RekeyOf);
+                var underWay = DKGSessions.Values.Where(s => DkgIsUnderWay(s, nowSeconds) && string.IsNullOrEmpty(s.RekeyOf) != rekey).ToList();
+                var perLeader = rekey ? MAX_REKEY_DKG_SESSIONS_PER_LEADER : MAX_DKG_SESSIONS_PER_LEADER;
+                var overLeader = underWay.Count(s => string.Equals(s.LeaderAddress, kept.LeaderAddress, StringComparison.Ordinal) && s.LeaderSigned == kept.LeaderSigned) > perLeader;
+                var overSource = !rekey && !string.IsNullOrEmpty(kept.SourceIp)
+                    && underWay.Count(s => string.Equals(s.SourceIp, kept.SourceIp, StringComparison.Ordinal)) > MAX_DKG_SESSIONS_PER_SOURCE;
+                if (!overLeader && !overSource) return true;
+                AbortDkg(kept);
+                DKGSessions.TryRemove(new KeyValuePair<string, DKGSession>(kept.SessionId, kept));
+                return false;
+            }
+        }
+
+        /// <summary>
         /// Settles the place of <paramref name="kept"/>, a start just kept that found every place of its room (creations' or
         /// re-keys') taken and chose <paramref name="chosen"/> (<see cref="DkgPlaceToTake"/>, <see cref="RekeyPlaceToTake"/>). One start at a time: if the room is no longer
         /// over its places (keeping the start replaced its leader's own earlier session or a copy of itself, or a place came
