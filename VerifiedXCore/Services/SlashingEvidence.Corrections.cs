@@ -149,6 +149,25 @@ namespace VerifiedXCore.Services
         /// </summary>
         internal static bool PlanFaultIsNoOp(long height) => height >= Globals.CsReportV3RulesHeight;
 
+        /// <summary>Why an entry whose plan was refused (<see cref="ValidatorEvidenceRow.PlanRefusedAtHeight"/>) changes nothing.</summary>
+        internal static string PlanRefusedReason(long refusedAt) => $"its writes could not be worked out from its rows at block {refusedAt}";
+
+        /// <summary>
+        /// Marks <paramref name="row"/>'s entry a no-op from <paramref name="height"/> (<see cref="ValidatorEvidenceRow.PlanRefusedAtHeight"/>),
+        /// as every node does for the same rows. The no-op then reads as one to every later look: without the mark the node's
+        /// checks took the entry for one crossed unapplied and marked the state incomplete at the next start. A write that
+        /// does not land is this node's own and flags the block.
+        /// </summary>
+        private static void MarkPlanRefused(ValidatorEvidenceRow? row, long height, LiteDatabase d)
+        {
+            if (row == null || row.PlanRefusedAtHeight != null) return;
+            var marked = CopyRow(row);
+            marked.PlanRefusedAtHeight = height;
+            marked.LastModifiedHeight = StateWriteContext.StampHeight;
+            if (!Rows(d).Update(marked) || Row(row.Key, d)?.PlanRefusedAtHeight != height)
+                throw new NodeStateFaultException($"the offence {row.Key} was not marked as refused at block {height}");
+        }
+
         /// <summary>What a correction writes, worked out from the rows read (<see cref="PlanCorrection"/>).</summary>
         private sealed record CorrectionPlan(string? NoOp, ValidatorEvidenceRow? Marked, ValidatorEvidenceRow? Prior, decimal Amount, decimal NewBalance,
             string Source, long BurnHeight, long LiftHeight);
@@ -183,6 +202,7 @@ namespace VerifiedXCore.Services
         {
             if (row == null || row.RecordedAtHeight >= height) return "no such offence is recorded";
             if (!string.Equals(row.Address, correction.Address, StringComparison.Ordinal)) return $"the offence is {row.Address}'s";
+            if (row.PlanRefusedAtHeight is long refused && refused <= height) return PlanRefusedReason(refused);
             if (row.CorrectedAtHeight != null) return $"it was corrected at block {row.CorrectedAtHeight}";
             // The pinned amount is the row's burn, and above 0: a row only recorded stores none, so it never matches.
             if (correction.Amount <= 0M) return "it gives nothing back";
@@ -203,6 +223,7 @@ namespace VerifiedXCore.Services
             try { plan = PlanCorrection(correction, height, read, readBond, account); }
             catch (Exception ex) when (ex is not NodeStateFaultException && PlanFaultIsNoOp(height))
             {
+                MarkPlanRefused(read, height, d);
                 LogUtility.Log($"Correction of {correction.OffenceKey} at block {height} changes nothing: its writes could not be worked out from its rows ({ex.GetType().Name}: {ex.Message}); every node reads the same.", "SlashingEvidence.ApplyCorrections()");
                 return false;
             }
@@ -264,7 +285,7 @@ namespace VerifiedXCore.Services
         {
             Key = r.Key, Address = r.Address, Kind = r.Kind, MessageHeight = r.MessageHeight, TransactionHash = r.TransactionHash, SubmittedBy = r.SubmittedBy,
             RecordedAtHeight = r.RecordedAtHeight, Evidence = r.Evidence, Burned = r.Burned, DebitPending = r.DebitPending, BalanceBeforeDebit = r.BalanceBeforeDebit,
-            CorrectedAtHeight = r.CorrectedAtHeight, CreditPending = r.CreditPending, BalanceBeforeCredit = r.BalanceBeforeCredit,
+            CorrectedAtHeight = r.CorrectedAtHeight, CreditPending = r.CreditPending, BalanceBeforeCredit = r.BalanceBeforeCredit, PlanRefusedAtHeight = r.PlanRefusedAtHeight,
             Held = r.Held, HeldBurnedAtHeight = r.HeldBurnedAtHeight, LastModifiedHeight = r.LastModifiedHeight,
         };
 

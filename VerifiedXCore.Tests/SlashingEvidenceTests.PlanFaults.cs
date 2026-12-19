@@ -61,7 +61,7 @@ namespace VerifiedXCore.Tests
             Pin(new SlashCorrection(culprit.Address, key, at, 5_000M));
             using var scope = new PlanFaultScope(fromTheHeight ? at : long.MaxValue, key);
             StateData.BlockStartFailedAtHeight = -1;
-            var before = (Image(), DigestImage(), BondImage(culprit), Balance(culprit));
+            var before = (DigestImage(), BondImage(culprit), Balance(culprit));
 
             var taken = await Take(Next());
 
@@ -70,8 +70,13 @@ namespace VerifiedXCore.Tests
                 Assert.True(taken);
                 Assert.Equal(at, Tip);
                 Assert.Equal(-1, StateData.BlockStartFailedAtHeight);
-                Assert.Equal(before, (Image(), DigestImage(), BondImage(culprit), Balance(culprit)));
-                Assert.Null(SlashingEvidence.Row(key)!.CorrectedAtHeight);
+                Assert.Equal(before, (DigestImage(), BondImage(culprit), Balance(culprit)));
+                var row = SlashingEvidence.Row(key)!;
+                Assert.Null(row.CorrectedAtHeight);
+                Assert.Equal(at, row.PlanRefusedAtHeight);                                  // every node marks it alike
+                // The node's own check at its next start takes it for the no-op it was, not for one crossed unapplied.
+                Assert.Null(SlashDigest.MismatchWithEvidence());
+                Assert.Equal(SlashingEvidence.PlanRefusedReason(at), SlashingEvidence.CorrectionNoOp(Globals.SlashCorrections[0], at, DbContext.DB_BtcAttest));
             }
             else
                 Assert.Equal(at, StateData.BlockStartFailedAtHeight);
@@ -93,6 +98,7 @@ namespace VerifiedXCore.Tests
             Pin(new SlashCorrection(culprit.Address, key, at, 5_000M));
             SetBalance(culprit, decimal.MaxValue - 1_000M);
             var before = (Image(), DigestImage(), BondImage(culprit), Balance(culprit));
+            var beforeButTheMark = (DigestImage(), BondImage(culprit), Balance(culprit));
             var priorGate = Globals.CsReportV3RulesHeight;
             try
             {
@@ -102,7 +108,9 @@ namespace VerifiedXCore.Tests
 
                 Globals.CsReportV3RulesHeight = at;
                 Assert.Equal(0, SlashingEvidence.ApplyCorrections(at, "root"));
-                Assert.Equal(before, (Image(), DigestImage(), BondImage(culprit), Balance(culprit)));
+                Assert.Equal(beforeButTheMark, (DigestImage(), BondImage(culprit), Balance(culprit)));
+                Assert.Equal(at, SlashingEvidence.Row(key)!.PlanRefusedAtHeight);
+                Assert.Equal(0, SlashingEvidence.ApplyCorrections(at, "root"));                      // and again: nothing more
             }
             finally { Globals.CsReportV3RulesHeight = priorGate; }
         }
@@ -161,13 +169,7 @@ namespace VerifiedXCore.Tests
                 Assert.Throws<OverflowException>(() => SlashingEvidence.ApplyResumes(effect, "root"));
             Assert.Equal(before, (Image(), DigestImage(), BondImage(voters[2]), BalanceOf(voters[2])));
 
-            using (new PlanFaultScope(effect, heldKey))
-            {
-                Resume(ResumeAt(at, (voters[2], heldKey)));
-                Assert.Equal(0, SlashingEvidence.ApplyResumes(effect, "root"));
-            }
-            Assert.Equal(before, (Image(), DigestImage(), BondImage(voters[2]), BalanceOf(voters[2])));
-
+            // From the height a write fault of this node still flags, and its writes are taken off.
             var priorGate = Globals.CsReportV3RulesHeight;
             try
             {
@@ -176,11 +178,20 @@ namespace VerifiedXCore.Tests
                 try { Assert.Throws<NodeStateFaultException>(() => SlashingEvidence.ApplyResumes(effect, "root")); }
                 finally { SlashingEvidence.BurnDebitForTests = null; }
                 Assert.Equal(before, (Image(), DigestImage(), BondImage(voters[2]), BalanceOf(voters[2])));
-
-                Assert.Equal(1, SlashingEvidence.ApplyResumes(effect, "root"));       // burns as planned once nothing faults
-                Assert.Equal(3_000M, BalanceOf(voters[2]));
             }
             finally { Globals.CsReportV3RulesHeight = priorGate; }
+
+            // From the height a plan fault is a no-op, marked alike on every node and read as one by every later look.
+            using (new PlanFaultScope(effect, heldKey))
+            {
+                Resume(ResumeAt(at, (voters[2], heldKey)));
+                Assert.Equal(0, SlashingEvidence.ApplyResumes(effect, "root"));
+                Assert.Equal((before.Item2, before.Item3, before.Item4), (DigestImage(), BondImage(voters[2]), BalanceOf(voters[2])));
+                Assert.Equal(effect, SlashingEvidence.Row(heldKey)!.PlanRefusedAtHeight);
+                Assert.Equal(SlashingEvidence.PlanRefusedReason(effect),
+                    SlashingEvidence.HeldBurnNoOp(new SlashHeldBurn(voters[2].Address, heldKey), effect, DbContext.DB_BtcAttest));
+                Assert.Equal(0, SlashingEvidence.ApplyResumes(effect, "root"));
+            }
         }
     }
 }

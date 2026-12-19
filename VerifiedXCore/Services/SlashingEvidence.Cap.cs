@@ -269,6 +269,7 @@ namespace VerifiedXCore.Services
             if (!string.Equals(row.Address, held.Address, StringComparison.Ordinal)) return $"the offence is {row.Address}'s";
             if (row.Held != true) return "it was not held";
             if (row.HeldBurnedAtHeight != null) return $"it burned at block {row.HeldBurnedAtHeight}";
+            if (row.PlanRefusedAtHeight is long refused && refused <= height) return PlanRefusedReason(refused);
             if (bond == null) return "the address has no bond row";
             if (ValidatorBond.SlashedAsOfThisBlock(bond, height)) return $"the address is already slashed at block {bond.SlashedAtHeight}";
             if (ValidatorBond.ForgivenByCorrection(bond, LatestMessageHeight(row), height, sameBlock: true))
@@ -338,8 +339,11 @@ namespace VerifiedXCore.Services
             var read = Row(held.OffenceKey, d);
             var readBond = ValidatorBond.Row(held.Address, d);
             var account = StateData.GetSpecificAccountStateTrei(held.Address);
-            void NoOpFrom(Exception ex) =>
+            void NoOpFrom(Exception ex)
+            {
+                MarkPlanRefused(read, height, d);
                 LogUtility.Log($"Held burn of {held.OffenceKey} at block {height} changes nothing: its writes could not be worked out from its rows ({ex.GetType().Name}: {ex.Message}); every node reads the same.", "SlashingEvidence.ApplyResumes()");
+            }
             // Plan, first whether it burns at all, then (reading the stake its bond holds here only for one that burns) its writes,
             // each from the values read alone (PlanFaultIsNoOp).
             string? why;
