@@ -491,11 +491,22 @@ namespace VerifiedXCore.Services
             var move = ContractFunctionTypes.Contains(tx.TransactionType) && function == "Transfer()";
             if (!sale && !move) return null;
             uid = SmartContractStateTrei.GetSmartContractHeader(uid)?.SmartContractUID ?? uid;
-            if (!VerifiedXCore.Bitcoin.Attestation.BtcAttestBalance.IsAttestedVault(uid)) return null;
-            var young = VerifiedXCore.Bitcoin.Attestation.BtcDepositMaturity.YoungSats(uid);
-            return young > VerifiedXCore.Bitcoin.Attestation.BtcDepositMaturity.UsualTierSats
+            return YoungCoinsHoldBackAChangeOfHands(uid) is long young
                 ? $"Vault {uid} holds {young} sats of deposits not yet buried as deep as their value asks; it changes hands once they are."
                 : null;
+        }
+
+        /// <summary>
+        /// The sats of deposits not yet buried as deep as their value asks that a watched vault holds, when they are more than
+        /// <see cref="VerifiedXCore.Bitcoin.Attestation.BtcDepositMaturity.UsualTierSats"/> (the vault does not change hands
+        /// then); null otherwise. The rule <see cref="VaultChangesHandsWithMatureCoins"/> and a reserve's delayed transfer as it
+        /// settles (StateData.UpdateTreiFromReserve) read it alike.
+        /// </summary>
+        public static long? YoungCoinsHoldBackAChangeOfHands(string uid)
+        {
+            if (!VerifiedXCore.Bitcoin.Attestation.BtcAttestBalance.IsAttestedVault(uid)) return null;
+            var young = VerifiedXCore.Bitcoin.Attestation.BtcDepositMaturity.YoungSats(uid);
+            return young > VerifiedXCore.Bitcoin.Attestation.BtcDepositMaturity.UsualTierSats ? young : null;
         }
 
         /// <summary>
