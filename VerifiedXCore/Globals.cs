@@ -1751,6 +1751,21 @@ namespace VerifiedXCore
         public static long VaultAccountingV3Height = long.MaxValue;
         public const long VaultAccountingV3TestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this height every bridge burn the casters hold reaches an outcome, judged on what the seats attested: burn ids
+        /// at any position Base gives; an exit's least payout and a refund's kind and destination taken from the seats' row of
+        /// the burn's exit; exit plans found under the lock minimum; a refund for a burn no plan can pay once its row is
+        /// <see cref="NoPlanRefundWaitBlocks"/> old; and a split exit whose part pays its own vault refunding that part
+        /// rather than failing while another part may still pay. Unset (long.MaxValue) on mainnet and testnet. Testnet
+        /// value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long BridgeBurnOutcomeHeight = long.MaxValue;
+        public const long BridgeBurnOutcomeTestnetHeight = long.MaxValue;
+        /// <summary>
+        /// VFX blocks a burn's exit attestation must be old before a refund for "no plan can pay it" is valid: about two days.
+        /// A shorter wait on the custom testnet (GlobalsNetworkHeights).
+        /// </summary>
+        public static long NoPlanRefundWaitBlocks = 14_400;
+        /// <summary>
         /// The most carried-body read units a block may hold from <see cref="ContractBlockReadBudgetHeight"/>: about four
         /// seconds on the reference node at the worst. The largest block in the census of the chains (testnet to 108,753,
         /// mainnet to 923) held 228,532; a typical NFT mint is 20,000 to 120,000, the node's largest template about 1,600,000.

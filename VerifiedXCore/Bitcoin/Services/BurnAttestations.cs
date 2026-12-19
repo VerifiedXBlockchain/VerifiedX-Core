@@ -146,7 +146,11 @@ namespace VerifiedXCore.Bitcoin.Services
             if (string.IsNullOrWhiteSpace(c.BurnHash)) return "The burn attestation names no burn.";
             if (c.BurnType != PoolExit && c.BurnType != BtcExit && c.BurnType != Refund) return $"A burn attestation's kind is {PoolExit}, {BtcExit} or {Refund}.";
             if (c.AmountSats <= 0) return "A burn attestation names an amount.";
-            if ((c.BurnType != Refund) == string.IsNullOrWhiteSpace(c.Destination)) return "A burn attestation names a destination for an exit, and none for a refund.";
+            // From BridgeBurnOutcomeHeight an exit to Bitcoin may be attested to a blank destination, as Base allows one: its row is
+            // what a refund of it is judged on, and an exit to "" is refused by the exit's own fields.
+            var blankBtcExit = c.BurnType == BtcExit && height >= Globals.BridgeBurnOutcomeHeight;
+            if (c.BurnType == Refund ? !string.IsNullOrWhiteSpace(c.Destination) : string.IsNullOrWhiteSpace(c.Destination) && !blankBtcExit)
+                return "A burn attestation names a destination for an exit, and none for a refund.";
             // Every field is the one Base shows (a seat signs nothing else), so a burn has one attestation per kind and nobody
             // can record another first: the burner always, a least payout only on an exit to Bitcoin.
             if (!BridgeBurnRefundRules.IsBurnerAddress(c.Burner)) return "A burn attestation names the burner as a Base address (\"0x\" and 40 lower-case hex digits).";
@@ -201,7 +205,15 @@ namespace VerifiedXCore.Bitcoin.Services
             var row = Row(burnHash ?? "", burnType, db);
             if (row == null) return $"From the seats' roles height an exit needs two thirds of the seats to attest its burn first; burn {burnHash} ({burnType}) is not attested.";
             if (row.AmountSats != amountSats) return $"The seats attested {row.AmountSats} sats for burn {burnHash}, not {amountSats}.";
-            if (destination != null && !string.Equals(row.Destination, destination.Trim(), StringComparison.Ordinal)) return $"The seats attested burn {burnHash} to {row.Destination}, not {destination}.";
+            // From BridgeBurnOutcomeHeight a Bitcoin exit is held to every fact the seats attested: no least payout named is
+            // 0 (what its votes and apply use) and no burner names nobody. Optional, a committee could leave the least
+            // payout out and pay a holder below it.
+            if (burnType == BtcExit && height >= Globals.BridgeBurnOutcomeHeight)
+            {
+                minPayoutSats ??= 0;
+                burner ??= "";
+            }
+            if (destination != null && !string.Equals(row.Destination ?? "", destination.Trim(), StringComparison.Ordinal)) return $"The seats attested burn {burnHash} to {row.Destination}, not {destination}."; // a blank one is stored as none
             if (minPayoutSats != null && row.MinPayoutSats != minPayoutSats.Value) return $"The seats attested a least payout of {row.MinPayoutSats} sats for burn {burnHash}, not {minPayoutSats}.";
             if (burner != null && !string.Equals(row.Burner, burner.Trim().ToLowerInvariant(), StringComparison.Ordinal)) return $"The seats attested burn {burnHash} by {row.Burner}, not {burner}.";
             return null;
