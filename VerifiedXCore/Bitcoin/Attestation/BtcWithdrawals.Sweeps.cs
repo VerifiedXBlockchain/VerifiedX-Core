@@ -229,19 +229,37 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
             bool Moves(VaultDepositScriptRow? key) =>
                 key != null && key.StrandedSinceVfxHeight <= 0 && (key.RetiredAtVfxHeight > 0 || (currentDue && key.ScriptHex == current.ScriptHex));
+            var payments = new List<(VaultWithdrawalRow Row, VaultPin Live)>();
             foreach (var pinned in BtcAttestStore.WithdrawalsOf(scUID, VaultWithdrawalState.Pinned, db))
             {
                 var live = pinned.Pins.LastOrDefault(p => !p.Dead);
                 if (live == null) continue;
-                if (pinned.IsSweep)
+                if (!pinned.IsSweep) { payments.Add((pinned, live)); continue; }
+                if (atCeiling)
                 {
-                    if (atCeiling)
+                    var held = live.Inputs.Sum(i => BtcAttestStore.Coin(i, db)?.ValueSats ?? 0);
+                    fees += Math.Max(live.FeeSats, Payable(BtcCanonicalWithdrawal.VSize(live.Inputs.Count) * SweepMaxFeeRate, held));
+                }
+                else fees += live.FeeSats;
+                fixedFor.UnionWith(live.Inputs);
+            }
+            foreach (var (pinned, live) in payments)
+            {
+                if (atCeiling)
+                {
+                    // From VaultAccountingV3Height a payment fixed on a moving key's coins is booked by those coins: once it
+                    // stalls a sweep outbids it and takes them in its place (StalledOnKeyRate, BtcCanonicalWithdrawal.BuildSweep),
+                    // and its change, the other way it can end, is fewer and smaller coins than those. Booked by its change, a
+                    // payment with little or none kept back little or nothing for a sweep of its coins. Not the coins a sweep
+                    // already fixed holds (counted above).
+                    foreach (var input in live.Inputs)
                     {
-                        var held = live.Inputs.Sum(i => BtcAttestStore.Coin(i, db)?.ValueSats ?? 0);
-                        fees += Math.Max(live.FeeSats, Payable(BtcCanonicalWithdrawal.VSize(live.Inputs.Count) * SweepMaxFeeRate, held));
+                        var held = BtcAttestStore.Coin(input, db);
+                        var heldKey = held == null ? null : BtcAttestStore.ScriptRowOfCoin(held, db);
+                        if (held == null || fixedFor.Contains(input) || !Moves(heldKey)) continue;
+                        if (pinned.IsBridgeExit) exitHeld.Add(heldKey!.ScriptHex);
+                        if (BtcCanonicalWithdrawal.WorthItsInput(held.ValueSats, SweepFeeRate)) Add(heldKey!.ScriptHex, held.ValueSats);
                     }
-                    else fees += live.FeeSats;
-                    fixedFor.UnionWith(live.Inputs);
                     continue;
                 }
                 // A payment fixed on coins of a key that is moving returns its change to that key, and a sweep moves it on.
