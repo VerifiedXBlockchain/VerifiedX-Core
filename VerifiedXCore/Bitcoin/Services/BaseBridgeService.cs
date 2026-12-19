@@ -411,6 +411,21 @@ namespace VerifiedXCore.Bitcoin.Services
             return pending with { Nonce = nonce, CasterAdds = await c.GetFunction("getPendingCasterAdds").CallAsync<List<string>>(at) };
         }
 
+        /// <summary>
+        /// A burn's destination as this node keeps and carries it: as Base holds it (trimmed) when no longer than any address
+        /// can be (BurnExitConsensusService.MaxAlertFieldLength), else "sha256:" and the hex digest of its text. Base takes a
+        /// destination of any length past its minimum, and one of tens of thousands of characters passed into the alert,
+        /// the seats' attestation, the votes and the refund, past what a transaction or a request may hold: the burn could
+        /// then never be refunded. The digest is no address, so such a burn is refunded as one no exit pays, the same on every
+        /// node, which reads it the same way. Every read of a burn's destination from Base goes through here.
+        /// </summary>
+        public static string BoundedDestination(string? destination)
+        {
+            var d = destination?.Trim() ?? "";
+            if (d.Length <= BurnExitConsensusService.MaxAlertFieldLength) return d;
+            return "sha256:" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(d))).ToLowerInvariant();
+        }
+
         public sealed class BurnEventInfo
         {
             public long AmountSats { get; set; }
@@ -643,7 +658,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     if (!BaseRpc.IsExpectedChain(ev.Event.ChainId)) return BaseAnswer<BurnRead>.No(BurnOnAnotherChain);
                     var amt = ev.Event.Amount;
                     burns.Add((ev.Log.LogIndex?.Value ?? BigInteger.Zero, true, amt <= 0 || amt > long.MaxValue ? null
-                        : new BurnEventInfo { AmountSats = (long)amt, Destination = ev.Event.VfxDestinationAddress?.Trim() ?? "", Burner = ev.Event.Burner ?? "" }));
+                        : new BurnEventInfo { AmountSats = (long)amt, Destination = BoundedDestination(ev.Event.VfxDestinationAddress), Burner = ev.Event.Burner ?? "" }));
                 }
                 foreach (var ev in r.DecodeAllEvents<BaseBridgeExitWatchService.BTCExitBurnedEventDTO>())
                 {
@@ -651,7 +666,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     if (!BaseRpc.IsExpectedChain(ev.Event.ChainId)) return BaseAnswer<BurnRead>.No(BurnOnAnotherChain);
                     var amt = ev.Event.Amount;
                     burns.Add((ev.Log.LogIndex?.Value ?? BigInteger.Zero, false, amt <= 0 || amt > long.MaxValue ? null
-                        : new BurnEventInfo { AmountSats = (long)amt, Destination = ev.Event.BtcDestination?.Trim() ?? "", Burner = ev.Event.Burner ?? "" }));
+                        : new BurnEventInfo { AmountSats = (long)amt, Destination = BoundedDestination(ev.Event.BtcDestination), Burner = ev.Event.Burner ?? "" }));
                 }
                 AttachMinPayouts(burns.Where(b => !b.Vfx).Select(b => (b.LogIndex, b.Info)).ToList(),
                     r.DecodeAllEvents<BaseBridgeExitWatchService.BTCExitMinPayoutEventDTO>()
