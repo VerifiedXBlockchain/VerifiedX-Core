@@ -199,6 +199,71 @@ namespace VerifiedXCore.Tests
             Assert.Equal(FrostConnectionLimits.PerValidator, ConnectMany(ServerLimits(), Enumerable.Repeat(MovedIp, FrostConnectionLimits.PerValidator + 5)).Count);
         }
 
+        private static Transaction Heartbeat(string address, string ip, string hash) => new()
+        {
+            TransactionType = TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, FromAddress = address, ToAddress = address, Hash = hash,
+            Data = JsonConvert.SerializeObject(new { ValidatorAddress = address, IPAddress = ip, FrostPublicKey = "04ab", IsS3C = false }),
+        };
+
+        /// <summary>
+        /// A funded validator that moves its registered address with a heartbeat in every block, through as many addresses
+        /// as the settling window has blocks, is back at the same address at both ends of the window. It has the validator
+        /// room at none of them: every heartbeat in the window must name the address it has now.
+        /// </summary>
+        [Fact]
+        public void A_validator_cycling_through_addresses_block_by_block_has_the_room_at_none_of_them()
+        {
+            const string cycler = "xConnCycler";
+            var window = (int)FrostConnectionLimits.AddressSettleBlocks;
+            string IpAt(long block) => $"100.{64 + (int)(block % window) / 200}.{(int)(block % window) % 200}.1";
+            StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = cycler, Balance = 5_000M, Nonce = 0 });
+            const long from = 100, tip = 250;
+            BlockchainData.GetBlocks().InsertSafe(new Block { Height = from, Hash = $"h{from}", Transactions = new List<Transaction> { Register(cycler, IpAt(from), $"c{from}") } });
+            for (var block = from + 1; block <= tip; block++)
+                BlockchainData.GetBlocks().InsertSafe(new Block { Height = block, Hash = $"h{block}", Transactions = new List<Transaction> { Heartbeat(cycler, IpAt(block), $"c{block}") } });
+            Globals.LastBlock = new Block { Height = tip };
+            VBTCValidatorRegistry.InvalidateCache();
+            // The registry lists it at the same address now and a window ago.
+            Assert.Equal(IpAt(tip), VBTCValidatorRegistry.GetValidatorAt(cycler, tip)!.IPAddress);
+            Assert.Equal(IpAt(tip), VBTCValidatorRegistry.GetValidatorAt(cycler, tip - window)!.IPAddress);
+
+            var addresses = FrostConnectionLimits.FundedValidatorAddresses()!;
+            Assert.All(Enumerable.Range(0, window), i => Assert.DoesNotContain(IpAt(i), addresses));
+            // Its address now is counted with its network: a neighbour holding that network's places leaves it none.
+            var limits = ServerLimits();
+            Assert.Equal(FrostConnectionLimits.PerOtherSource, ConnectMany(limits, Enumerable.Repeat("100.64.50.8", 40)).Count);
+            Assert.Equal("100.64.50.1", IpAt(tip));
+            Assert.False(Connect(limits, IpAt(tip)).Admitted);
+            // A validator that kept its address keeps the room.
+            Assert.Contains(ValidatorIp, addresses);
+        }
+
+        /// <summary>
+        /// A connection whose address lost the validator room while it served a request is not kept counted for as long as
+        /// that request takes: at the next read of the validators that still finds it serving, it is closed and its place
+        /// given back.
+        /// </summary>
+        [Fact]
+        public async Task A_place_whose_address_lost_the_room_is_closed_at_the_next_read_if_it_is_still_serving()
+        {
+            var limits = ServerLimits();
+            var connections = ConnectMany(limits, Enumerable.Repeat(ValidatorIp, FrostConnectionLimits.PerValidator));
+            Assert.Equal(FrostConnectionLimits.PerValidator, connections.Count);
+            foreach (var c in connections) c.StartRequest(); // each serving a request that is read slowly
+
+            BlockchainData.GetBlocks().InsertSafe(new Block { Height = 11, Hash = "h11", Transactions = new List<Transaction> { Register("xConnValidator", "198.51.100.77", "r11a") } });
+            VBTCValidatorRegistry.InvalidateCache();
+            limits.ReadValidators();
+            // The read that finds the address moved lets the requests being served finish.
+            Assert.All(connections, c => Assert.False(c.ClosedByServer));
+            Assert.Equal(FrostConnectionLimits.PerValidator, limits.Counts().Held);
+
+            // The next read finds them still serving: they are closed and hold nothing.
+            limits.ReadValidators();
+            foreach (var c in connections) Assert.True(await c.ClosedByServerWithin(5000));
+            Assert.Equal(0, limits.Counts().Held);
+        }
+
         /// <summary>
         /// Funded validators holding their own limit each, forty of them (more than the old room for every validator
         /// together), leave another funded validator its own room.
@@ -288,8 +353,12 @@ namespace VerifiedXCore.Tests
             Assert.True(await serving.ClosedByServerWithin(5000));
             Assert.True(SpinWait.SpinUntil(() => limits.Counts().Held == 0, TimeSpan.FromSeconds(5)));
 
-            // The old address is now counted with its network; the new one has the validator's room.
+            // The old address is now counted with its network; the new one has the validator's room once it has held it
+            // for the window.
             Assert.Equal(FrostConnectionLimits.PerOtherSource, ConnectMany(limits, Enumerable.Repeat(ValidatorIp, 40)).Count);
+            Globals.LastBlock = new Block { Height = 11 + FrostConnectionLimits.AddressSettleBlocks };
+            VBTCValidatorRegistry.InvalidateCache();
+            limits.ReadValidators();
             var atNewAddress = ConnectMany(limits, Enumerable.Repeat(newIp, 40));
             Assert.Equal(FrostConnectionLimits.PerValidator, atNewAddress.Count);
 

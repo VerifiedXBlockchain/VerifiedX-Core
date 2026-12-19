@@ -88,9 +88,10 @@ namespace VerifiedXCore.Tests
         public async Task AWideEntryForThisValidator_IsRefusedUnparsed_AndTheNonceStaysUnconsumed()
         {
             var wide = "[" + string.Join(",", Enumerable.Repeat("{}", 200_000)) + "]";
+            // Longer than this session's signers can send: refused before any of it is read.
             var (code, body, session) = await Round2(JsonConvert.SerializeObject(new Dictionary<string, string> { [_me] = wide, [Peer] = MyCommitment }));
-            Assert.Equal(System.Net.HttpStatusCode.BadRequest, code);
-            Assert.Contains("larger than this session's signers can send", body);
+            Assert.Equal(System.Net.HttpStatusCode.RequestEntityTooLarge, code);
+            Assert.Contains("longer than this route takes", body);
             Assert.False(session.NonceConsumed);
 
             // Under the body cap, one entry over a commitment's length is refused the same way.

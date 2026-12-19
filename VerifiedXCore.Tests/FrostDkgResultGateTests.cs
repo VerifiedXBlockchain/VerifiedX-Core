@@ -169,9 +169,11 @@ namespace VerifiedXCore.Tests
         public void ALeadersSignedResultRequest_HasPlacesOfItsOwn_WhateverNetworkItComesFrom()
         {
             var prior = Globals.CeremonyStartSignedHeight;
+            var priorValidator = Globals.ValidatorAddress;
             try
             {
                 Globals.CeremonyStartSignedHeight = 0;
+                Globals.ValidatorAddress = "xThisValidator";
                 var key = new EllipticCurve.PrivateKey("secp256k1");
                 var pub = "04" + Convert.ToHexString(key.publicKey().toString()).ToLowerInvariant();
                 var leader = VerifiedXCore.Data.AccountData.GetHumanAddress(pub);
@@ -180,10 +182,10 @@ namespace VerifiedXCore.Tests
                 var session = Held();
                 session.LeaderAddress = leader;
                 session.StartRemoteIp = "192.0.2.10";
-                IHeaderDictionary Signed(string caller, EllipticCurve.PrivateKey k, string p)
+                IHeaderDictionary Signed(string caller, EllipticCurve.PrivateKey k, string p, string? receiver = "xThisValidator")
                 {
                     using var request = new System.Net.Http.HttpRequestMessage(System.Net.Http.HttpMethod.Get, "http://x/");
-                    FrostReadAuth.Sign(request, FrostReadAuth.DkgResult, session.SessionId, caller, m => VerifiedXCore.Services.SignatureService.CreateSignature(m, k, p));
+                    FrostReadAuth.Sign(request, FrostReadAuth.DkgResult, session.SessionId, caller, m => VerifiedXCore.Services.SignatureService.CreateSignature(m, k, p), receiver);
                     var headers = new HeaderDictionary();
                     foreach (var h in request.Headers) headers[h.Key] = h.Value.First();
                     return headers;
@@ -202,8 +204,87 @@ namespace VerifiedXCore.Tests
                 var otherAddress = VerifiedXCore.Data.AccountData.GetHumanAddress(otherPub);
                 Assert.Equal(network, FrostStartup.ResultAskSource(session, neighbour, Signed(otherAddress, other, otherPub), session.SessionId));
                 Assert.Equal(network, FrostStartup.ResultAskSource(session, neighbour, Signed(leader, other, otherPub), session.SessionId));
+                // Signed by the leader for another validator, or for none: the network's count.
+                Assert.Equal(network, FrostStartup.ResultAskSource(session, neighbour, Signed(leader, key, pub, "xAnotherValidator"), session.SessionId));
+                Assert.Equal(network, FrostStartup.ResultAskSource(session, neighbour, Signed(leader, key, pub, null), session.SessionId));
+                // Named for this validator, but the second signature is another's.
+                var forged = Signed(leader, key, pub, "xAnotherValidator");
+                forged[FrostReadAuth.ReceiverHeader] = "xThisValidator";
+                Assert.Equal(network, FrostStartup.ResultAskSource(session, neighbour, forged, session.SessionId));
             }
-            finally { Globals.CeremonyStartSignedHeight = prior; }
+            finally { Globals.CeremonyStartSignedHeight = prior; Globals.ValidatorAddress = priorValidator; }
+        }
+
+        /// <summary>
+        /// The read a leader sends one participant passes the read check at any other participant too. Copies of it sent to
+        /// this validator, their answers left unread, do not hold the places of the leader's own read of this validator:
+        /// that one names this validator under a second signature, and is answered.
+        /// </summary>
+        [Fact]
+        public async Task CopiesOfTheReadTheLeaderSentAnotherParticipant_DoNotHoldTheLeadersPlacesHere()
+        {
+            var prior = Globals.CeremonyStartSignedHeight;
+            var priorValidator = Globals.ValidatorAddress;
+            Globals.CeremonyStartSignedHeight = 0;
+            Globals.ValidatorAddress = "xV2";
+            var bodies = new List<UnreadBody>();
+            try
+            {
+                using var server = new TestServer(new WebHostBuilder().UseStartup<FrostStartup>());
+                var key = new EllipticCurve.PrivateKey("secp256k1");
+                var pub = "04" + Convert.ToHexString(key.publicKey().toString()).ToLowerInvariant();
+                var leader = VerifiedXCore.Data.AccountData.GetHumanAddress(pub);
+                var session = Held();
+                session.LeaderAddress = leader;
+                void SignAs(HttpContext context, string? receiver)
+                {
+                    using var request = new System.Net.Http.HttpRequestMessage(System.Net.Http.HttpMethod.Get, "http://x/");
+                    FrostReadAuth.Sign(request, FrostReadAuth.DkgResult, session.SessionId, leader, m => VerifiedXCore.Services.SignatureService.CreateSignature(m, key, pub), receiver);
+                    foreach (var h in request.Headers) context.Request.Headers[h.Key] = h.Value.First();
+                }
+
+                // The read the leader sent participant xV1, sent here twice; neither answer is read.
+                var copies = Enumerable.Range(0, DKGSession.MAX_RESULT_ASKS_PER_SOURCE).Select(_ =>
+                {
+                    var body = new UnreadBody();
+                    bodies.Add(body);
+                    return server.SendAsync(context =>
+                    {
+                        context.Request.Method = "GET";
+                        context.Request.Path = $"/frost/dkg/result/{session.SessionId}";
+                        SignAs(context, "xV1");
+                        context.Response.Body = body;
+                    });
+                }).ToList();
+                foreach (var body in bodies) await body.WriteBegan.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+                // The leader's own read of this validator is answered.
+                var own = await server.SendAsync(context =>
+                {
+                    context.Request.Method = "GET";
+                    context.Request.Path = $"/frost/dkg/result/{session.SessionId}";
+                    SignAs(context, "xV2");
+                }).WaitAsync(TimeSpan.FromSeconds(10));
+                Assert.Equal(StatusCodes.Status202Accepted, own.Response.StatusCode);
+
+                // A copy past the places its own count has is refused, as any request is.
+                var over = await server.SendAsync(context =>
+                {
+                    context.Request.Method = "GET";
+                    context.Request.Path = $"/frost/dkg/result/{session.SessionId}";
+                    SignAs(context, "xV1");
+                }).WaitAsync(TimeSpan.FromSeconds(10));
+                Assert.Equal(StatusCodes.Status429TooManyRequests, over.Response.StatusCode);
+
+                foreach (var body in bodies) body.Read.TrySetResult();
+                foreach (var copy in copies) Assert.Equal(StatusCodes.Status202Accepted, (await copy).Response.StatusCode);
+            }
+            finally
+            {
+                foreach (var body in bodies) body.Read.TrySetResult();
+                Globals.CeremonyStartSignedHeight = prior;
+                Globals.ValidatorAddress = priorValidator;
+            }
         }
     }
 }

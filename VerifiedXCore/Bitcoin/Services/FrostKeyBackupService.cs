@@ -956,9 +956,11 @@ namespace VerifiedXCore.Bitcoin.Services
         public static readonly TimeSpan AnswerDeadline = TimeSpan.FromSeconds(60);
         /// <summary>
         /// Items one answer may carry under ids that name no contract on chain (a ceremony's id before its vault exists):
-        /// as many as a peer keeps for one owner.
+        /// as many as a peer keeps for one owner, the recent ones and those it keeps for each ceremony leader. Read up to
+        /// the recent ones only, an answer could leave out a backup the peer held and still be taken as complete.
         /// </summary>
-        public const int MaxUnboundItemsPerAnswer = VerifiedXCore.Bitcoin.FROST.Models.FrostPeerKeyBackup.MaxUnboundBackupsWithinGrace;
+        public const int MaxUnboundItemsPerAnswer = VerifiedXCore.Bitcoin.FROST.Models.FrostPeerKeyBackup.MaxUnboundBackupsWithinGrace
+            + VerifiedXCore.Bitcoin.FROST.Models.FrostPeerKeyBackup.MaxReservedLeaders * VerifiedXCore.Bitcoin.FROST.Models.FrostPeerKeyBackup.MaxReservedBackupsPerLeader;
 
         /// <summary>
         /// A recovery request signed now for one peer, which it names (<see cref="BuildRecoverySignMessage"/>); null when
@@ -999,6 +1001,7 @@ namespace VerifiedXCore.Bitcoin.Services
             var items = new List<BackupRecoveryItem>();
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var unbound = 0;
+            var skippedUnbound = false;
             var read = 0;
             using var limited = new BoundedReadStream(body, maxBytes ?? MaxAnswerBytes, deadline);
             using var text = new StreamReader(limited, Encoding.UTF8);
@@ -1045,7 +1048,7 @@ namespace VerifiedXCore.Bitcoin.Services
                             || (item.PlaintextHash?.Length ?? 0) > VerifiedXCore.Bitcoin.FROST.Models.FrostPeerKeyBackup.PlaintextHashChars) continue;
                         if (!IsPlainId(item.SmartContractUID)) continue;
                         if (!seen.Add(item.SmartContractUID)) continue; // one a contract from one peer
-                        if (!namesAContract(item.SmartContractUID) && ++unbound > MaxUnboundItemsPerAnswer) continue;
+                        if (!namesAContract(item.SmartContractUID) && ++unbound > MaxUnboundItemsPerAnswer) { skippedUnbound = true; continue; }
                         if (taken == null) { items.Add(item); continue; }
                         items.Add(new BackupRecoveryItem { SmartContractUID = item.SmartContractUID, Version = item.Version });
                         taken(item);
@@ -1053,7 +1056,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 }
             }
             catch (BoundedReadStream.LimitReached) { return new RecoveryAnswer(items, Complete: false); } // longer than any honest one: what came first is kept
-            return success == false ? null : new RecoveryAnswer(items, Complete: true);
+            // More under ids that name no contract than a peer keeps: those past the count were left out, so the answer is not whole.
+            return success == false ? null : new RecoveryAnswer(items, Complete: !skippedUnbound);
         }
 
         /// <summary>Whether an id is written in printable ASCII with no space, as every contract's and ceremony's id is.</summary>

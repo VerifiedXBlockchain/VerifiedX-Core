@@ -1136,7 +1136,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 {
                     var url = $"http://{validator.IPAddress}:{Globals.FrostValidatorPort}/frost/dkg/result/{sessionId}";
                     var asReader = reader ?? ReadSigner(leaderAddress, null);
-                    var response = await SendRetryingBusy(_httpClient, () => SignedRead(url, VerifiedXCore.Bitcoin.FROST.FrostReadAuth.DkgResult, sessionId, asReader));
+                    var response = await SendRetryingBusy(_httpClient, () => SignedRead(url, VerifiedXCore.Bitcoin.FROST.FrostReadAuth.DkgResult, sessionId, asReader, validator.ValidatorAddress));
                     if (!response.IsSuccessStatusCode)
                         return;
                     var json = JObject.Parse(await response.Content.ReadAsStringAsync());
@@ -1587,10 +1587,11 @@ namespace VerifiedXCore.Bitcoin.Services
         internal static (string Caller, Func<string, string?> Sign) ReadSigner(string leaderAddress, PreSignedLeaderAuth? auth) =>
             auth?.Coordinator is { } coordinator ? (coordinator.Address, coordinator.Sign) : (leaderAddress, m => LocalLeaderSignature(leaderAddress, m));
 
-        private static HttpRequestMessage SignedRead(string url, string op, string sessionId, (string Caller, Func<string, string?> Sign)? reader)
+        /// <summary>A read of a session's round data, signed by <paramref name="reader"/>, and for <paramref name="receiver"/> when it is named.</summary>
+        private static HttpRequestMessage SignedRead(string url, string op, string sessionId, (string Caller, Func<string, string?> Sign)? reader, string? receiver = null)
         {
             var request = new HttpRequestMessage(HttpMethod.Get, url);
-            if (reader is { } r) VerifiedXCore.Bitcoin.FROST.FrostReadAuth.Sign(request, op, sessionId, r.Caller, r.Sign);
+            if (reader is { } r) VerifiedXCore.Bitcoin.FROST.FrostReadAuth.Sign(request, op, sessionId, r.Caller, r.Sign, receiver);
             return request;
         }
 

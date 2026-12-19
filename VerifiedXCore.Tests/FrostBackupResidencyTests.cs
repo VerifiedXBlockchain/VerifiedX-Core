@@ -753,6 +753,45 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A peer holding an owner's recent backups and the newest of every leader's ceremonies sends them all on a
+        /// recovery request, and the owner's reader keeps them all: it read only as many as the recent ones, so a backup
+        /// the peer wrote after them was left out of an answer still taken as complete.
+        /// </summary>
+        [Fact]
+        public async Task A_recovery_reads_every_backup_a_peer_keeps_before_its_vault_exists()
+        {
+            try
+            {
+                for (var i = 0; i < FrostPeerKeyBackup.MaxUnboundBackupsWithinGrace; i++)
+                    Assert.Equal(HttpStatusCode.OK, await StoreAt(PublicA, "ceremony-of-no-known-leader:" + i));
+                for (var leader = 0; leader < FrostPeerKeyBackup.MaxReservedLeaders; leader++)
+                    for (var i = 0; i < FrostPeerKeyBackup.MaxReservedBackupsPerLeader; i++)
+                        Assert.Equal(HttpStatusCode.OK, await StoreAfterCeremony($"ceremony-of-leader:{leader}:{i}", "xLeader" + leader));
+                var most = FrostPeerKeyBackup.MaxUnboundBackupsWithinGrace + FrostPeerKeyBackup.MaxReservedLeaders * FrostPeerKeyBackup.MaxReservedBackupsPerLeader;
+                Assert.Equal(most, Held().Count);
+                Assert.Equal(most, (await RecoveredFrom(PublicA)).Length);
+
+                // The owner's reader, as recovery reads a peer's answer; none of the ids names a contract yet.
+                Globals.ValidatorAddress = PublicA;
+                var timestamp = TimeUtil.GetTime();
+                var nonce = FrostKeyBackupService.NewRecoveryNonce();
+                var request = JsonConvert.SerializeObject(new
+                {
+                    RequesterAddress = _me, PeerAddress = PublicA, Timestamp = timestamp, Nonce = nonce,
+                    Signature = SignatureService.CreateSignature(FrostKeyBackupService.BuildRecoverySignMessage(_me, PublicA, timestamp, nonce), _key, _pub),
+                });
+                using var server = new TestServer(new WebHostBuilder().UseStartup<FrostStartup>());
+                using var answer = await server.CreateClient().PostAsync("/frost/backup/recover", new StringContent(request, Encoding.UTF8, "application/json"));
+                Assert.Equal(HttpStatusCode.OK, answer.StatusCode);
+                var read = (await FrostKeyBackupService.ReadRecoveryAnswerAsync(await answer.Content.ReadAsStreamAsync(), default, _ => false))!;
+                Assert.True(read.Complete);
+                Assert.Equal(Held().OrderBy(u => u, StringComparer.Ordinal), read.Items.Select(i => i.SmartContractUID).OrderBy(u => u, StringComparer.Ordinal));
+                Assert.Contains(read.Items, i => i.SmartContractUID == $"ceremony-of-leader:{FrostPeerKeyBackup.MaxReservedLeaders - 1}:{FrostPeerKeyBackup.MaxReservedBackupsPerLeader - 1}");
+            }
+            finally { ForgetCeremonies(); }
+        }
+
+        /// <summary>
         /// A vault minted after its ceremony whose backup was never sent again still reads here as awaiting a contract.
         /// It does not hold a leader's room against a ceremony that does await one.
         /// </summary>
