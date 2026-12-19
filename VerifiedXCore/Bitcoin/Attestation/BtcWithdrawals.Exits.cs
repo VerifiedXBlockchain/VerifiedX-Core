@@ -735,7 +735,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
             var anyOpen = parts.Any(p => p.State == VaultWithdrawalState.Pinned);
             var anyPaid = parts.Any(p => p.State == VaultWithdrawalState.Settled || RefundedByRule(p));
-            if (!anyOpen && !anyPaid && !exit.IsComplete && !feeBooked)
+            // From Globals.BridgeBurnOutcomeHeight a part that pays its own vault is refunded, and its exit kept paying, also with
+            // no fee booked while another part still holds a signed transaction waiting on its voiding spend's burial: failed
+            // here, the burn was exitable again in full while that part's transaction could still be paid after a deep reorg.
+            var refundsInstead = feeBooked
+                || vfxHeight >= Globals.BridgeBurnOutcomeHeight && neverPayable && vfxHeight >= Globals.ExitPartUnpaidRefundHeight
+                   && !string.IsNullOrEmpty(exit.BaseBurner) && !exit.IsComplete
+                   && others.Any(p => p.State == VaultWithdrawalState.Waiting && p.Pins.Count > 0);
+            if (!anyOpen && !anyPaid && !exit.IsComplete && !refundsInstead)
             {
                 // A part fixed again earlier (waiting, with dead pins) goes with the exit: it is made again from other locks.
                 foreach (var refixed in others.Where(p => p.State == VaultWithdrawalState.Waiting && p.Pins.Count > 0))

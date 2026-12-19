@@ -491,11 +491,22 @@ namespace VerifiedXCore.Services
             var move = ContractFunctionTypes.Contains(tx.TransactionType) && function == "Transfer()";
             if (!sale && !move) return null;
             uid = SmartContractStateTrei.GetSmartContractHeader(uid)?.SmartContractUID ?? uid;
-            if (!VerifiedXCore.Bitcoin.Attestation.BtcAttestBalance.IsAttestedVault(uid)) return null;
-            var young = VerifiedXCore.Bitcoin.Attestation.BtcDepositMaturity.YoungSats(uid);
-            return young > VerifiedXCore.Bitcoin.Attestation.BtcDepositMaturity.UsualTierSats
+            return YoungCoinsHoldBackAChangeOfHands(uid) is long young
                 ? $"Vault {uid} holds {young} sats of deposits not yet buried as deep as their value asks; it changes hands once they are."
                 : null;
+        }
+
+        /// <summary>
+        /// The sats of deposits not yet buried as deep as their value asks that a watched vault holds, when they are more than
+        /// <see cref="VerifiedXCore.Bitcoin.Attestation.BtcDepositMaturity.UsualTierSats"/> (the vault does not change hands
+        /// then); null otherwise. The rule <see cref="VaultChangesHandsWithMatureCoins"/> and a reserve's delayed transfer as it
+        /// settles (StateData.UpdateTreiFromReserve) read it alike.
+        /// </summary>
+        public static long? YoungCoinsHoldBackAChangeOfHands(string uid)
+        {
+            if (!VerifiedXCore.Bitcoin.Attestation.BtcAttestBalance.IsAttestedVault(uid)) return null;
+            var young = VerifiedXCore.Bitcoin.Attestation.BtcDepositMaturity.YoungSats(uid);
+            return young > VerifiedXCore.Bitcoin.Attestation.BtcDepositMaturity.UsualTierSats ? young : null;
         }
 
         /// <summary>
@@ -1012,13 +1023,11 @@ namespace VerifiedXCore.Services
             if (string.IsNullOrEmpty(body)) return (null, false);
             var bodyDigest = BodyDigest(body);
             // A body whose only outside call is the clock (dateProc) gives the same features for the same clock: in a block
-            // the block's time and the height it is handed; at admission this node's tip (an answer there is at most one
-            // block behind the clock, as admission and blocks already read different clocks). Kept by that clock too.
+            // the block's time and the height it is handed, and it is kept by that clock too. At admission the clock is this
+            // node's own, which moves between blocks, so such a body is read each time there, as before.
             var timeless = FeaturesAreTimeless(body, bodyDigest);
-            var clockOnly = !timeless && FeaturesAreClockOnly(body, bodyDigest);
-            var digest = !clockOnly ? bodyDigest
-                : ContractClock.IsSet ? $"{bodyDigest}|block|{ContractClock.BlockTime}|{ContractClock.HeightNow()}"
-                : $"{bodyDigest}|tip|{ContractClock.HeightNow()}";
+            var clockOnly = !timeless && ContractClock.IsSet && FeaturesAreClockOnly(body, bodyDigest);
+            var digest = !clockOnly ? bodyDigest : $"{bodyDigest}|block|{ContractClock.BlockTime}|{ContractClock.HeightNow()}";
             var budgeted = VerifiedXCore.Trillium.ContractReadScope.IsOpen;
             var runLimited = !(ContractClock.BlockHeight is long judged && judged < Globals.ContractRunLimitsHeight);
             if (_storedFeatureReads.TryGet(digest, out var kept)

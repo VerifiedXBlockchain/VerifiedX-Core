@@ -701,7 +701,7 @@ namespace VerifiedXCore.Bitcoin.Services
         internal static async Task<bool> WaitsForItsAttestation(ProcessedBurnRecord record)
         {
             var next = VBTCService.NextBlockHeight;
-            var claim = BurnAttestations.Active(next) ? ClaimOf(record, RefundReasonFor(record, next) != null) : null;
+            var claim = BurnAttestations.Active(next) ? ClaimOf(record, RefundReasonFor(record, next) != null, next) : null;
             if (claim == null || await BurnAttestations.EnsureAttestedAsync(claim) is not { } waits)
             {
                 record.AwaitedAttestation = "";
@@ -758,6 +758,10 @@ namespace VerifiedXCore.Bitcoin.Services
             // not made again: it could not be paid at that minimum.
             if (nextHeight >= Globals.ExitMinPayoutHeight && BridgeBurnRefundRules.FailedMinPayoutExit(r.BaseBurnTxHash) != null)
                 return VBTCBridgeRefundState.MinPayoutExitFailedReason;
+            // From Globals.BridgeBurnOutcomeHeight one no plan can pay, judged as validators judge its refund (the same rule).
+            if (nextHeight >= Globals.BridgeBurnOutcomeHeight
+                && BridgeBurnRefundRules.NoPlanCanPay(r.BaseBurnTxHash, vfxExit: false, (long)(r.Amount * 100_000_000M), r.BtcDestination, nextHeight) == null)
+                return VBTCBridgeRefundState.NoExitPlanReason;
             return null;
         }
 
@@ -784,7 +788,10 @@ namespace VerifiedXCore.Bitcoin.Services
                 var credited = nextHeight >= Globals.PoolUnlockCreditsAddressHeight ? BridgeTxRules.ResolveVfxDestination(destination) : destination;
                 cannotPay = !string.IsNullOrEmpty(credited) && (small
                     ? BridgePoolUnlockService.ComputeUnlockAllocationPlan(amount, nextHeight, credited, r.BaseBurnTxHash) is not { Count: > 0 }
-                    : BridgePoolUnlockService.UnlockBlockedByMinimums((long)(amount * 100_000_000M) / 100_000_000M, nextHeight, credited));
+                    : BridgePoolUnlockService.UnlockBlockedByMinimums((long)(amount * 100_000_000M) / 100_000_000M, nextHeight, credited)
+                      // From Globals.BridgeBurnOutcomeHeight also one no plan pays for any reason, once old enough (the validators' rule).
+                      || nextHeight >= Globals.BridgeBurnOutcomeHeight
+                         && BridgeBurnRefundRules.NoPlanCanPay(r.BaseBurnTxHash, vfxExit: true, (long)(amount * 100_000_000M), credited, nextHeight) == null);
             }
             catch (Exception ex)
             {
@@ -1522,7 +1529,17 @@ namespace VerifiedXCore.Bitcoin.Services
         /// Execute the exit transaction: VFX unlock or BTC exit + FROST.
         /// </summary>
         /// <summary>What the seats are asked to attest for <paramref name="r"/>'s burn: a refund, a pool unlock or an exit to Bitcoin.</summary>
-        internal static BurnAttestations.Claim ClaimOf(ProcessedBurnRecord r, bool refund) => new()
+        /// <summary>
+        /// The attestation a burn's next round needs. From Globals.BridgeBurnOutcomeHeight a refund is judged on the row of the
+        /// burn's own exit kind (BridgeBurnRefundRules), so the same claim serves an exit round and a refund round.
+        /// </summary>
+        internal static BurnAttestations.Claim ClaimOf(ProcessedBurnRecord r, bool refund, long height = 0)
+        {
+            if (height >= Globals.BridgeBurnOutcomeHeight) refund = false;
+            return ClaimOfKind(r, refund);
+        }
+
+        private static BurnAttestations.Claim ClaimOfKind(ProcessedBurnRecord r, bool refund) => new()
         {
             BurnHash = r.BaseBurnTxHash,
             BurnType = refund ? BurnAttestations.Refund : r.ExitType == BurnExitType.VfxPoolUnlock ? BurnAttestations.PoolExit : BurnAttestations.BtcExit,
@@ -1546,7 +1563,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 // From the seats' roles height two thirds of P attest the burn before it pays out (TM-X2). Its attestation is
                 // recorded before the round (WaitsForItsAttestation); asked here again for what the round agreed to pay.
                 if (BurnAttestations.Active(next)
-                    && await BurnAttestations.EnsureAttestedAsync(ClaimOf(record, RefundReasonFor(record, next) != null)) is { } waits)
+                    && await BurnAttestations.EnsureAttestedAsync(ClaimOf(record, RefundReasonFor(record, next) != null, next)) is { } waits)
                 {
                     var wait = NoteShortRound(record, TimeUtil.GetTime());
                     LogUtility.Log($"[BurnExitConsensus] Exit for burn {record.BaseBurnTxHash} waits: {waits}; planned again in {wait} s.", "BurnExitConsensusService");

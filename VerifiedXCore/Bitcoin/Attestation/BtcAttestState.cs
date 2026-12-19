@@ -293,6 +293,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
     public sealed class VaultPin
     {
         public string Txid { get; set; } = "";
+        /// <summary>
+        /// From Globals.VaultAccountingV3Height: true when the pin is a Bitcoin transaction the chain did not fix for the row,
+        /// that paid it (BtcWithdrawals.SettleByPayment); its rate is the requested one. Null otherwise and before the height.
+        /// </summary>
+        public bool? ByUnfixedPayment { get; set; }
         /// <summary>The unsigned transaction without witness data: what the vault's signers sign.</summary>
         public string TxHex { get; set; } = "";
         public List<string> Inputs { get; set; } = new();
