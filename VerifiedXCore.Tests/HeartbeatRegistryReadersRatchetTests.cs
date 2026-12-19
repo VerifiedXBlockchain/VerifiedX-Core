@@ -29,6 +29,7 @@ namespace VerifiedXCore.Tests
                                                                 // room's leaders below it and S3C holders from it (node-local)
             "Bitcoin/FROST/FrostHolderEndpoints.cs",
             "Bitcoin/FROST/FrostKeyShareBinding.cs",
+            "Bitcoin/FROST/FrostRound2Delivery.cs",             // where to reach a commitment's origin (node-local; never the leader's word)
             "Bitcoin/FROST/FrostServer.cs",
             "Bitcoin/FROST/FrostStartup.cs",                    // a participant's own checks of a start
             "Bitcoin/FROST/Models/FrostValidatorKeyStore.cs",
