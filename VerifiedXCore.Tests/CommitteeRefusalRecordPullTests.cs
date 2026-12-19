@@ -293,6 +293,43 @@ namespace VerifiedXCore.Tests
             Assert.Equal(block.Height, Tip);
         }
 
+        /// <summary>
+        /// A pool unlock whose allocation amount no rule can read (an integer past the decimal range: the strict reader admits
+        /// it, the typed read throws). The block is refused for its own contents, so its producer can be left out at that
+        /// height, and the refusal counts towards no restore of this node's state. At admission it is refused, not thrown on.
+        /// </summary>
+        [Theory]
+        [InlineData("79228162514264337593543950336")]
+        [InlineData("-79228162514264337593543950336")]
+        public async Task AnUnlockWhoseAmountNoRuleCanRead_IsRefusedForItsContents_AndCountsTowardNoRestore(string amount)
+        {
+            await StartWithTheRecordBeforeTheChange();
+            Assert.True(CasterMembershipStore.TryAppend(_new, out var why, fromSync: true), why);
+            var honest = Unlock(_casters.Take(2));
+            var data = JObject.Parse(honest.Data);
+            data["Allocations"]![0]!["UnlockAmount"] = JToken.Parse(amount);
+            var sender = _casters[0];
+            var unlock = new VfxTx
+            {
+                Timestamp = honest.Timestamp, FromAddress = sender.Address, ToAddress = sender.Address, Amount = 0.0M, Fee = 0.0M, Nonce = 0,
+                TransactionType = TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK, Data = data.ToString(Formatting.None),
+            };
+            unlock.Build();
+            unlock.Signature = SignatureService.CreateSignature(unlock.Hash, sender.Key, sender.Pub);
+
+            var (admitted, reason) = await TransactionValidatorService.VerifyTX(unlock);
+            Assert.False(admitted);
+            Assert.StartsWith(TransactionValidatorService.UnreadableDataPrefix, reason);
+            Assert.False(BlockValidatorService.IsStateCorruptionSignal(reason));
+
+            var block = NextBlock(_casters.Take(3), unlock);
+            var counted = BlockValidatorService.ConsecutiveTxFailures;
+            Assert.False(await BlockValidatorService.ValidateBlock(block, false));
+            Assert.True(BlockValidatorService.WasRefusedForItsContents(block.Height, block.Hash));
+            Assert.Equal(counted, BlockValidatorService.ConsecutiveTxFailures);
+            Assert.Equal(block.Height - 1, Tip);
+        }
+
         private static VerifiedXCore.P2P.P2PValidatorServer ValidatorHubCalledFrom(string ip)
         {
             var context = new Moq.Mock<Microsoft.AspNetCore.SignalR.HubCallerContext>();
