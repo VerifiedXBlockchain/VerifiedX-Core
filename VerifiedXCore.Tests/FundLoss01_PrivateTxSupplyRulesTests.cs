@@ -6,6 +6,7 @@ using System.Threading.Tasks;
 using VerifiedXCore;
 using VerifiedXCore.Data;
 using VerifiedXCore.EllipticCurve;
+using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
 using VerifiedXCore.Models.Privacy;
 using VerifiedXCore.Privacy;
@@ -218,6 +219,72 @@ namespace VerifiedXCore.Tests
             await TransactionData.ProcessTxPool();
             Assert.Null(TransactionData.GetPool().FindOne(x => x.Hash == dropped.Hash));
             Assert.True(MempoolNullifierTracker.TryRegisterForMempool("rebuilt-" + Guid.NewGuid().ToString("N"), "VFX", new List<string> { nullifier }, out var why), why);
+        }
+
+        /// <summary>
+        /// Every ZK-authorized private transaction is sent by Shielded_Pool at nonce 0 and fee 0, and no nonce rule applies
+        /// to it in a block. With nonces enforced, the block builder still takes all of them that pass: each later one met
+        /// the first as a copy at the same nonce and was deleted from the pool, so a block held one. A block takes them all.
+        /// </summary>
+        [Fact]
+        public async Task WithNoncesEnforced_TheBuilderProposesEveryPendingPrivateTransaction_AndABlockTakesThemAll()
+        {
+            var priorNonceRule = Globals.TXHeightRule4;
+            try
+            {
+                TipAtGate();
+                Globals.TXHeightRule4 = Globals.LastBlock.Height - 1;
+                var pending = new[] { PrivateTransfer(), PrivateTransfer(), Unshield(NewAddress(), 0.1M) };
+                foreach (var tx in pending)
+                {
+                    tx.TransactionRating = TransactionRating.A; // rated, as admission does
+                    TransactionData.GetPool().Insert(tx);
+                }
+
+                var proposed = await TransactionData.ProcessTxPool();
+
+                Assert.Equal(pending.Select(t => t.Hash).OrderBy(h => h), proposed.Select(t => t.Hash).OrderBy(h => h));
+                foreach (var tx in pending)
+                    Assert.NotNull(TransactionData.GetPool().FindOne(x => x.Hash == tx.Hash));
+                // Judged as block validation judges each of a block's transactions: its nullifiers against the block's, then VerifyTX.
+                var nonces = new System.Collections.Generic.Dictionary<string, long>();
+                var blockNullifiers = new System.Collections.Generic.HashSet<string>();
+                Assert.True(proposed.Count <= Globals.MaxPrivateTxPerBlock);
+                foreach (var tx in proposed)
+                {
+                    Assert.True(MempoolNullifierTracker.TryAddBlockScopedNullifiers(tx, blockNullifiers, out var nullifierWhy, Globals.LastBlock.Height + 1), nullifierWhy);
+                    var (ok, why) = await TransactionValidatorService.VerifyTX(tx, false, true, false, nonces, false, Globals.LastBlock.Height + 1);
+                    Assert.True(ok, why);
+                }
+
+                // A transparent sender's second transaction at one nonce is still a copy: the builder keeps one.
+                var key = new PrivateKey("secp256k1");
+                var pub = "04" + Convert.ToHexString(key.publicKey().toString()).ToLowerInvariant();
+                var sender = AccountData.GetHumanAddress(pub);
+                StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = sender, Balance = 10M, Nonce = 0 });
+                Transaction Send(long ts)
+                {
+                    var tx = new Transaction { Timestamp = ts, FromAddress = sender, ToAddress = NewAddress(), Amount = 1M.ToNormalizeDecimal(), Fee = 0M, Nonce = 0, TransactionType = TransactionType.TX };
+                    tx.Fee = FeeCalcService.CalculateTXFee(tx);
+                    tx.Build();
+                    tx.Signature = SignatureService.CreateSignature(tx.Hash, key, pub);
+                    tx.TransactionRating = TransactionRating.A;
+                    return tx;
+                }
+                TransactionData.GetPool().DeleteAll();
+                var now = TimeUtil.GetTime();
+                var first = Send(now - 2);
+                var (sendOk, sendWhy) = await TransactionValidatorService.VerifyTX(first);
+                Assert.True(sendOk, sendWhy);
+                TransactionData.GetPool().Insert(first);
+                TransactionData.GetPool().Insert(Send(now - 1));
+                Assert.Single(await TransactionData.ProcessTxPool(), t => t.FromAddress == sender);
+            }
+            finally
+            {
+                Globals.TXHeightRule4 = priorNonceRule;
+                TransactionData.GetPool().DeleteAll();
+            }
         }
 
         [Fact]

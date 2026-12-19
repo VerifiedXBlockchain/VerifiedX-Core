@@ -218,6 +218,25 @@ namespace VerifiedXCore.Bitcoin.Services
             catch { return true; }
         }
 
+        /// <summary>
+        /// Node-local (the mempool and the block builder): why <paramref name="tx"/> can never be in a block at
+        /// <paramref name="height"/> (by default the next) because of its own Allocations array, which <see cref="TryRegister"/>
+        /// refuses whatever else the block holds; null otherwise. A bridge refund or unlock does not read Allocations, so its
+        /// own rules let such a transaction into the pool, where it waited unmined and was checked again for every block.
+        /// </summary>
+        public static string? UnreadableAllocationsRefusal(Transaction tx, long? height = null)
+        {
+            if (tx == null || !AppliesTo(tx.TransactionType) || string.IsNullOrWhiteSpace(tx.Data)) return null;
+            if (tx.TransactionType is TransactionType.VBTC_V2_BRIDGE_LOCK or TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_COMPLETE
+                or TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_FAIL) return null; // TryRegister reads no Allocations for these
+            var at = height ?? ((Globals.LastBlock?.Height ?? -1) + 1);
+            if (at < Globals.BridgeAllocationsDrawnHeight) return null;
+            JObject jobj;
+            try { jobj = at >= Globals.CanonicalReadsHeight ? ConsensusData.ParseObjectNoDates(tx.Data) : JObject.Parse(tx.Data); }
+            catch (Exception) { return null; } // as TryRegister: unreadable data is refused by the transaction's own rules
+            return UnreadableAllocations(jobj) ? $"{UnreadableAllocationsPrefix}: its Allocations array cannot be read as allocations." : null;
+        }
+
         /// <summary>A lock id as the lock look-up matches it: trimmed, any case.</summary>
         public static string NormalizeLockId(string? lockId) => (lockId ?? string.Empty).Trim().ToLowerInvariant();
 
