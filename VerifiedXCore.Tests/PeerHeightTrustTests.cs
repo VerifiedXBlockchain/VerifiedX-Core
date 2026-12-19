@@ -468,14 +468,14 @@ namespace VerifiedXCore.Tests
                 Assert.True(time > 0);
 
                 // Accepted: its length as measured here, and no more time; refused: nothing more.
-                P2PClient.JudgedDownload(block, node.NodeIP, accepted: true);
+                P2PClient.JudgedDownload(block, accepted: true);
                 Assert.Equal(BlockStaging.LocalSize(block), node.TotalDataSent);
                 Assert.True(node.TotalDataSent < 10_000);
-                P2PClient.JudgedDownload(refused, node.NodeIP, accepted: false);
+                P2PClient.JudgedDownload(refused, accepted: false);
                 Assert.Equal(BlockStaging.LocalSize(block), node.TotalDataSent);
                 Assert.Equal(time, node.SendingBlockTime);
                 // Judged once.
-                P2PClient.JudgedDownload(block, node.NodeIP, accepted: true);
+                P2PClient.JudgedDownload(block, accepted: true);
                 Assert.Equal(BlockStaging.LocalSize(block), node.TotalDataSent);
             }
             finally

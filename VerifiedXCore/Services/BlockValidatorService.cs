@@ -573,7 +573,7 @@ namespace VerifiedXCore.Services
                         stopwatch1.Start();
                         var result = await ValidateBlock(block, false, startupDownload, false, false, skipCasterCheck, source: CarriedRecordCompletion.DownloadSource(ipAddress));
                         stopwatch1.Stop();
-                        P2PClient.JudgedDownload(block, ipAddress, result);
+                        P2PClient.JudgedDownload(block, result);
                         if (!result && block.Height == Globals.LastBlock.Height + 1)
                         {
                             // A pin naming the block just refused at our tip is withdrawn, whichever path pinned it (the

@@ -441,7 +441,6 @@ namespace VerifiedXCore.Services
                                         if (Globals.Nodes.TryRemove(staleTask.ipAddress, out var staleNode) && staleNode.Connection != null)
                                             _ = staleNode.Connection.DisposeAsync();
                                         taskDict.TryRemove(staleHeight, out _);
-                                        staleTask.task.Dispose();
                                         heightToDownload = Math.Min(heightToDownload, staleHeight);
                                         coolDownTime = TimeUtil.GetTime();
                                     }

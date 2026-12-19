@@ -250,5 +250,63 @@ namespace VerifiedXCore.Tests
             Assert.Equal(BlockStaging.LocalSize(Relayed(listed)), honest.TotalDataSent);
             Assert.Equal(0, padder.TotalDataSent);
         }
+
+        /// <summary>The next block, valid, with a certificate padded by one attestation whose signature is far too long.</summary>
+        private VfxBlock PaddedCertificate()
+        {
+            var block = Relayed(NextBlock(null, null));
+            block.ConsensusCertificate = new ConsensusCertificate
+            {
+                BlockHeight = block.Height, BlockHash = block.Hash, WinnerAddress = block.Validator, PrevHash = block.PrevHash,
+                Attestations = new List<CasterAttestation> { new() { CasterAddress = Casters[0].Address, Signature = new string('s', 300_000) } },
+            };
+            return block;
+        }
+
+        [Fact]
+        public async Task Two_peers_serving_accepted_blocks_with_a_padded_certificate_do_not_get_the_honest_peer_dropped()
+        {
+            await Start();
+            await using var scene = new Scene();
+            PeerHeightTrustTests.BlockPeerHub.Answer = (peer, height) => peer == "10.0.0.1" ? Relayed(NextBlock(null, null)) : PaddedCertificate();
+            var honest = await scene.Connect("10.0.0.1", Tip + 1);
+            var padders = new[] { await scene.Connect("10.0.0.2", Tip + 1), await scene.Connect("10.0.0.3", Tip + 1) };
+            var start = Tip;
+            foreach (var peer in new[] { honest, padders[0], honest, padders[1] })
+                await DownloadNextAsync(new[] { peer });
+            Assert.Equal(start + 4, Tip); // every block was taken, the padded ones too
+
+            // Each block counts as what staging kept: the padded attestation was cut off, so no padder counts its 300 KB.
+            Assert.All(padders, p => Assert.InRange(p.TotalDataSent, 1, 50_000));
+            Assert.InRange(honest.TotalDataSent, 1, 100_000);
+
+            Globals.Nodes.Clear();
+            foreach (var peer in padders.Prepend(honest)) Globals.Nodes[peer.NodeIP] = peer;
+            P2PClient.BandwidthSampleFloorMs = 0;
+            await P2PClient.DropLowBandwidthPeers();
+            Assert.True(Globals.Nodes.ContainsKey("10.0.0.1"));
+        }
+
+        [Fact]
+        public async Task A_blocks_bytes_go_to_the_peer_record_that_carried_its_request_not_to_a_newer_one_for_that_address()
+        {
+            await Start();
+            await using var scene = new Scene();
+            PeerHeightTrustTests.BlockPeerHub.Answer = (peer, height) => Relayed(NextBlock(null, null));
+            var asked = await scene.Connect("10.0.0.1", Tip + 1);
+            var block = await P2PClient.GetBlock(Tip + 1, asked);
+            Assert.NotNull(block);
+
+            // The peer reconnects before the block is judged: a new record takes its address.
+            var reconnected = await scene.Connect("10.0.0.1", Tip + 1);
+            Globals.Nodes.Clear();
+            Globals.Nodes[reconnected.NodeIP] = reconnected;
+            Assert.True(BlockStaging.Stage(block, "10.0.0.1"));
+            await BlockValidatorService.ValidateBlocks(true);
+
+            Assert.Equal(block.Height, Tip);
+            Assert.Equal(BlockStaging.StagedSize(block.Hash), asked.TotalDataSent);
+            Assert.Equal(0, reconnected.TotalDataSent);
+        }
     }
 }
