@@ -358,6 +358,29 @@ namespace VerifiedXCore.P2P
             return highest.Count == 0 ? -1 : highest[highest.Count - 1];
         }
 
+        /// <summary>The fewest peers reporting a height for the startup sync check to measure against <see cref="SyncCheckHeight"/>.</summary>
+        public const int SyncCheckMinReporters = 3;
+
+        /// <summary>
+        /// How far the highest report may be above the second-highest before the startup sync check passes over it as one
+        /// peer's outlier: the check's own margin (a node within 2 blocks of the height counts as synced), so a peer that
+        /// reports no more than this above the others cannot keep a node that is at their height from counting as synced.
+        /// </summary>
+        public const long SyncCheckOutlierBlocks = 2;
+
+        /// <summary>
+        /// The height the startup sync check measures against when at least <see cref="SyncCheckMinReporters"/> peers report
+        /// (failed probes, -1, do not count): the highest report, or the second-highest when the highest is more than
+        /// <see cref="SyncCheckOutlierBlocks"/> above it; -1 when fewer report. Lag eviction and the choice of a download
+        /// source keep <see cref="NetworkHeight"/>.
+        /// </summary>
+        public static long SyncCheckHeight(IEnumerable<long> reported)
+        {
+            var highest = reported.Where(h => h >= 0).OrderByDescending(h => h).ToList();
+            if (highest.Count < SyncCheckMinReporters) return -1;
+            return highest[0] - highest[1] > SyncCheckOutlierBlocks ? highest[1] : highest[0];
+        }
+
         #endregion
 
         #region Hub Dispose
