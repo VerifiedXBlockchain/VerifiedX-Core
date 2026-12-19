@@ -1265,6 +1265,8 @@ namespace VerifiedXCore.Services
             long stood;
             if (effective == tip.Height + 1)
             {
+                // As BindingRefusal reads a stall, and only on a node that is not behind: a node stuck or downloading reads one at any tip.
+                if (!Globals.IsChainSynced) return $"this node is not synced at {tip.Height}";
                 stood = StallSeconds();
                 if (stood < ElectSeconds) return $"the chain is not stalled at {tip.Height}: it has stood {stood}s, and an election opens at {ElectSeconds}s";
                 var openNow = ClockRungAt(TipTimestampAgeSeconds(), rotation);
@@ -1287,15 +1289,19 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// What a route taking records from peers (an announce, a caster's probe, a membership pull, a history check) refuses
-        /// before any of its signatures is verified: an election record taking effect at or below the next block that carries fewer
-        /// signatures than any election ratifies with (<see cref="MinElectors"/>), for a rung that never opened
-        /// (<see cref="NeverOpenedRefusal"/>). A record that could ratify goes on to be judged as before, so what a node adopts
-        /// never rests on a block's time; a record above the next block is left to the rules that judge it there (a block that
-        /// carries it, CarriedRecordCompletion).
+        /// before any of its signatures is verified: an election record taking effect at or below the next block that carries
+        /// fewer signatures than any election ratifies with (<see cref="MinElectors"/>), for a rung that never opened
+        /// (<see cref="NeverOpenedRefusal(CasterMembershipRecord?)"/>), unless the evidence watcher holds a first text of one of
+        /// its signers for that epoch and rung: then it may be that signer's second text, and goes on to be judged. A record
+        /// that could ratify is judged as before, so what a node adopts never rests on a block's time; a record above the next
+        /// block is left to the rules that judge it there (a block that carries it, CarriedRecordCompletion).
         /// </summary>
-        public static string? IncomingRefusal(CasterMembershipRecord? r) =>
-            r != null && IsElectionRecord(r) && (r.Signatures?.Count ?? 0) < MinElectors && r.EffectiveFromHeight <= (Globals.LastBlock?.Height ?? -1) + 1
-                ? NeverOpenedRefusal(r) : null;
+        public static string? IncomingRefusal(CasterMembershipRecord? r)
+        {
+            if (r == null || !IsElectionRecord(r) || (r.Signatures?.Count ?? 0) >= MinElectors || r.EffectiveFromHeight > (Globals.LastBlock?.Height ?? -1) + 1) return null;
+            if (r.Signatures!.Any(s => EvidenceWatcher.HoldsElectionText(s?.SignerAddress, r.EpochHash, r.Rung))) return null;
+            return NeverOpenedRefusal(r);
+        }
 
         // ── The record a block carries ──────────────────────────────────────────────────────────
 

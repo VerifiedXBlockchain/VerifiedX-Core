@@ -526,6 +526,97 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The store at its production size. 106 electors, a stall of 50 minutes (rung 46 is still signed): the electors' lone
+        /// texts for every rung fill 4,935 rows, past 4,096 and short of the 5,088 the epoch holds room for. One elector's text
+        /// for rung 46 comes through the probe route, then its lone text for a later, short stall (whose own room is 848). The
+        /// store's size is that of the epochs it holds, not of the text that came last, so nothing gives way; its second text
+        /// for rung 46 pairs.
+        /// </summary>
+        [Fact]
+        public async Task AStoreFullOfOneLongStallsTexts_KeepsThemWhenATextOfAShortStallComes()
+        {
+            var restore = SchemeTwo();
+            try
+            {
+                await StartTheChain(3);
+                var start = Tip;
+                await Craft(Ordinary(16).Concat(new[] { 1L, 3_000L }).Concat(Ordinary(4)).Concat(new[] { 1L, 360L }).Concat(Ordinary(4)));
+                EvidenceWatcher.ForgetForTests();
+                var (longStall, shortStall) = (Tip - 12, Tip - 6);
+                ElectionsFrom(start + 10);
+                var extra = Enumerable.Range(0, 100).Select(_ => NewKey()).ToList();
+                var own = VrfSeed.ActiveAt;
+                VrfSeed.ActiveAt = h => own(h).Concat(extra.Select((v, i) => new VerifiedXCore.Bitcoin.Models.VBTCValidator
+                    { ValidatorAddress = v.Address, IPAddress = $"10.0.{1 + i / 200}.{1 + i % 200}", RegistrationBlockHeight = 1, IsActive = true })).ToList();
+                VreeElection.ClearCachesForTests();
+                foreach (var v in extra) Bond(new ValidatorBondRow { Address = v.Address, BondedAtHeight = 1 });
+                var culprit = Signers[1];
+                var fillers = new[] { Signers[2], Signers[3], Casters[3], Casters[4] }.Concat(extra).ToList();
+                await AsValidator(Signers[0], async () =>
+                {
+                    var effective = longStall + 1;
+                    var (epoch, prev) = (EpochOf(effective), MembershipChain.ChainBefore(effective)!.Last());
+                    Assert.Equal(106, epoch.Electors.Count);
+                    CasterMembershipRecord Rung(int rung, int place = 0) => epoch.Build(prev, rung, effective, rung == 0 ? null : new List<string> { epoch.Ranked[place] });
+                    Assert.Null(VreeElection.NeverOpenedRefusal(Rung(46)));
+                    Assert.NotNull(VreeElection.NeverOpenedRefusal(Rung(47)));
+                    for (var rung = 0; rung <= 46; rung++)
+                    {
+                        var r = Rung(rung);
+                        foreach (var v in fillers) VreeElection.ContentRefusal(epoch, prev, SignedBy(r, v));
+                        if (rung < 46) VreeElection.ContentRefusal(epoch, prev, SignedBy(r, culprit));
+                    }
+                    await Probe(SignedBy(Rung(46), culprit));
+                    Assert.Equal(4_935, ElectionTexts().Count);
+
+                    await Probe(SignedBy(RungOf(shortStall + 1, 0), culprit));
+                    Assert.Equal(4_936, ElectionTexts().Count);
+                    await Probe(SignedBy(Rung(46, 1), culprit));
+                });
+                PairOf(culprit, longStall, 46);
+            }
+            finally { restore(); }
+        }
+
+        /// <summary>
+        /// A lone text kept while the chain stalled at the tip, after which the chain moved on in a second: the blocks read no
+        /// stall there (as when the producers after a stall stamp their blocks at its start). After a restart the store still
+        /// holds it, as this version kept it, and the signer's second text for the rung is let through the probe route, as
+        /// the store holds its first, and pairs.
+        /// </summary>
+        [Fact]
+        public async Task AHeldFirstText_SurvivesARestart_AndLetsItsSecondThroughTheRoutes()
+        {
+            var priorAdded = Globals.LastBlockAddedTimestamp;
+            var restore = SchemeTwo();
+            try
+            {
+                await StartTheChain(3);
+                var start = Tip;
+                await Craft(Ordinary(16), ending: StoodSeconds);
+                EvidenceWatcher.ForgetForTests();
+                ElectionsFrom(start + 10);
+                Globals.LastBlockAddedTimestamp -= StoodSeconds;   // this node took the tip as it was crafted, and has waited since
+                var culprit = Signers[2];
+                var stall = Tip;
+                await AsValidator(Signers[0], async () =>
+                {
+                    await Probe(SignedBy(Passing(stall + 1, 1, 0), culprit));
+                    Assert.Equal(1, ElectionTextsOf(culprit));
+                    for (var i = 0; i < 3; i++) Assert.True(await Take(Next()));
+                    var second = SignedBy(Passing(stall + 1, 1, 1), culprit);
+                    Assert.Contains($"did not stall at {stall}", VreeElection.NeverOpenedRefusal(second));
+                    EvidenceWatcher.ForgetForTests();   // as a restart
+                    Assert.Equal(1, EvidenceWatcher.ElectionTextsHeldForTests());
+                    Assert.Null(VreeElection.IncomingRefusal(second));
+                    await Probe(second);
+                });
+                PairOf(culprit, stall, 1);
+            }
+            finally { restore(); Globals.LastBlockAddedTimestamp = priorAdded; }
+        }
+
+        /// <summary>
         /// An elector's first text for one stall's epoch stays when it then signs ten lone texts for a later stall's epoch: they
         /// take room only of a full store. Its second text for the first rung then pairs.
         /// </summary>
