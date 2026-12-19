@@ -615,7 +615,10 @@ namespace VerifiedXCore.Commands
                     {
                         BanService.BanPeer(peer, "Manual Ban", "BaseCommandService.BanPeer()");
                         StartupService.MainMenu();
-                        Console.WriteLine("Success! Peer has been Banned.");
+                        if (Globals.BannedIPs.ContainsKey(peer))
+                            Console.WriteLine("Success! Peer has been Banned.");
+                        else
+                            Console.WriteLine("Peer was not banned: its IP is a known validator, caster or adjudicator IP, which this node does not ban.");
                         Console.WriteLine("Returned to main menu...");
                     }
                     else

@@ -661,6 +661,8 @@ namespace VerifiedXCore.Services
         /// </summary>
         private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> _refusedForItsContents = new(StringComparer.Ordinal);
         private const long RefusedForItsContentsKeptBlocks = 100;
+        /// <summary>The longest hash noted: a block hash, SHA-256 written as hex.</summary>
+        private const int MaxNotedHashLength = 64;
 
         /// <summary>
         /// Notes a refusal for a fault in the block's own contents. Called only after its producer's signature over its hash
@@ -670,6 +672,8 @@ namespace VerifiedXCore.Services
         private static void NoteRefusedForItsContents(Block block)
         {
             if (block.Height == 0 || string.IsNullOrEmpty(block.Hash) || block.PrevHash != Globals.LastBlock.Hash) return;
+            // A block's hash is 64 hex characters: a longer one is no block's, and is not kept.
+            if (block.Hash.Length > MaxNotedHashLength) return;
             _refusedForItsContents[block.Hash] = block.Height;
             foreach (var stale in _refusedForItsContents.Where(kv => kv.Value < block.Height - RefusedForItsContentsKeptBlocks).Select(kv => kv.Key).ToList())
                 _refusedForItsContents.TryRemove(stale, out _);
