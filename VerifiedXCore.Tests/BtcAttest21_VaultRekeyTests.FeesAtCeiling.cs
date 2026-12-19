@@ -90,6 +90,13 @@ namespace VerifiedXCore.Tests
                 var sweepOfBoth = System.Math.Min(BtcCanonicalWithdrawal.VSize(2) * BtcCanonicalWithdrawal.MaxFeeRate, 1_200_000 - BtcCanonicalWithdrawal.DustSats);
                 Assert.Equal(sweepOfBoth, BtcWithdrawals.SweepFeesAhead(vault.Uid, null, Tip + 1));
                 Assert.True(sweepOfBoth > BtcCanonicalWithdrawal.VSize(1) * BtcCanonicalWithdrawal.MaxFeeRate);   // more than one coin's
+
+                // A second payment holding the same coins (as a takeover leaves two) books them once: they are two coins.
+                var twin = Newtonsoft.Json.JsonConvert.DeserializeObject<VaultWithdrawalRow>(Newtonsoft.Json.JsonConvert.SerializeObject(Part(partRef)))!;
+                twin.Ref = partRef + "-twin";
+                twin.IsBridgeExit = false;
+                BtcAttestStore.SaveWithdrawal(twin);
+                Assert.Equal(sweepOfBoth, BtcWithdrawals.SweepFeesAhead(vault.Uid, null, Tip + 1));
             }
             finally
             {
