@@ -23,7 +23,7 @@ namespace VerifiedXCore.Tests
     /// Driven through VerifyTX and UpdateTreis (the seats' step runs in the change point's block).
     /// </summary>
     [Collection("DbContextSequential")]
-    public class BtcAttest27_AttestationOutageTests : BtcAttestTestBase
+    public partial class BtcAttest27_AttestationOutageTests : BtcAttestTestBase
     {
         private const long Checkpoint = 4032;
         private const long ChangePoints = 1_200;
