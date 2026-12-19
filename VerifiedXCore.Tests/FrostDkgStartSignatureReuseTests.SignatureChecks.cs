@@ -131,13 +131,17 @@ namespace VerifiedXCore.Tests
             for (var i = 0; i < 2 * FrostSignatureChecks.FailuresPerSourceAMinute; i++)
                 Assert.Equal(HttpStatusCode.Forbidden, (await SendFrom(server, "192.0.2.1", "GET", path, Junk(TimeUtil.GetTime() - FrostReadAuth.MaxSkewSeconds - 60))).Status);
 
-            // Other networks share one count: more addresses do not buy more checks.
+            // A held session's reads are counted by their network alone, never in the count other networks share: past
+            // their counts, networks are refused unchecked one by one, and a participant on another network is still read.
             var networks = FrostSignatureChecks.FailuresAMinuteFromOthers / FrostSignatureChecks.FailuresPerSourceAMinute;
             for (var n = 1; n < networks; n++)
                 for (var i = 0; i < FrostSignatureChecks.FailuresPerSourceAMinute; i++)
                     Assert.Equal(HttpStatusCode.Forbidden, (await SendFrom(server, $"203.0.{114 + n}.1", "GET", path, Junk())).Status);
-            Assert.Equal(HttpStatusCode.TooManyRequests, (await SendFrom(server, "192.0.2.1", "GET", path, Junk())).Status);
-            Assert.Equal(HttpStatusCode.TooManyRequests, (await SendFrom(server, "192.0.2.1", "GET", path, Signed(Holder))).Status);   // a participant elsewhere waits too
+            Assert.Equal(HttpStatusCode.TooManyRequests, (await SendFrom(server, "203.0.115.1", "GET", path, Junk())).Status);
+            Assert.Equal(HttpStatusCode.Forbidden, (await SendFrom(server, "192.0.2.1", "GET", path, Junk())).Status);
+            var elsewhere = await SendFrom(server, "192.0.2.1", "GET", path, Signed(Holder));
+            Assert.NotEqual(HttpStatusCode.Forbidden, elsewhere.Status);
+            Assert.NotEqual(HttpStatusCode.TooManyRequests, elsewhere.Status);
             Assert.Empty(Globals.BannedIPs);
 
             // The leader's node, at the address it started the session from, has a count of its own, and its read is answered.

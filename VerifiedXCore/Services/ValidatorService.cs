@@ -27,6 +27,25 @@ namespace VerifiedXCore.Services
         static SemaphoreSlim ValidatorCountServiceLock = new SemaphoreSlim(1, 1);
         static bool _processExitCasterDepartureRegistered;
 
+        /// <summary>
+        /// The validator port's Kestrel: its listener and connection limits (<see cref="P2PConnectionLimits.ConfigureValidatorKestrel"/>),
+        /// request limits and timeouts.
+        /// </summary>
+        internal static void ConfigureValidatorPort(Microsoft.AspNetCore.Server.Kestrel.Core.KestrelServerOptions options, int port, P2PConnectionLimits limits)
+        {
+            options.Limits.MaxRequestBodySize = 10 * 1024 * 1024; // 10MB
+            options.Limits.RequestHeadersTimeout = TimeSpan.FromSeconds(30);
+
+            // Configure connection timeouts
+            options.Limits.KeepAliveTimeout = TimeSpan.FromMinutes(2);
+
+            // Configure backpressure
+            options.Limits.MinRequestBodyDataRate = null;
+            options.Limits.MinResponseDataRate = null;
+
+            P2PConnectionLimits.ConfigureValidatorKestrel(options, port, limits);
+        }
+
         public static async Task StartValidatorServer()
         {
             try
@@ -38,28 +57,7 @@ namespace VerifiedXCore.Services
                     var builder = Host.CreateDefaultBuilder()
                     .ConfigureWebHostDefaults(webBuilder =>
                     {
-                        webBuilder.UseKestrel(options =>
-                        {
-                            // Configure Kestrel with specific limits
-                            options.Limits.MaxConcurrentConnections = 100;
-                            options.Limits.MaxConcurrentUpgradedConnections = 100;
-                            options.Limits.MaxRequestBodySize = 10 * 1024 * 1024; // 10MB
-                            options.Limits.RequestHeadersTimeout = TimeSpan.FromSeconds(30);
-
-                            // Configure connection timeouts
-                            options.Limits.KeepAliveTimeout = TimeSpan.FromMinutes(2);
-                            options.Limits.RequestHeadersTimeout = TimeSpan.FromSeconds(30);
-
-                            // Configure backpressure
-                            options.Limits.MinRequestBodyDataRate = null;
-                            options.Limits.MinResponseDataRate = null;
-
-                            // Listen settings
-                            options.ListenAnyIP(Globals.ValPort, listenOptions =>
-                            {
-                                listenOptions.Protocols = Microsoft.AspNetCore.Server.Kestrel.Core.HttpProtocols.Http1AndHttp2;
-                            });
-                        })
+                        webBuilder.UseKestrel(options => ConfigureValidatorPort(options, Globals.ValPort, P2PConnectionLimits.ValidatorPort))
                         .UseStartup<StartupP2PValidator>()
                         .UseUrls(url)
                         .ConfigureLogging(loggingBuilder =>

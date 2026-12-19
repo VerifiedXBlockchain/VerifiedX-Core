@@ -119,14 +119,16 @@ namespace VerifiedXCore.Services
             {
                 if (pool.Count() > 25)
                 {
-                    var txs = pool.Find(x => x.Hash != tx.Hash && x.FromAddress == tx.FromAddress &&
+                    var waiting = TransactionData.WaitingRows(pool, x => x.Hash != tx.Hash && x.FromAddress == tx.FromAddress &&
                     (x.TransactionType == TransactionType.NFT_MINT ||
                         x.TransactionType == TransactionType.NFT_SALE ||
                         x.TransactionType == TransactionType.NFT_BURN ||
-                        x.TransactionType == TransactionType.NFT_TX)).ToList();
-                    if (txs.Count() > 25)
+                        x.TransactionType == TransactionType.NFT_TX));
+                    if (waiting.Count > 25)
                     {
                         rating = TransactionRating.F; // Fail. Too many tx's being broadcasted from that address. 
+                        // Read whole only to lower their rating, and only those not lowered yet.
+                        var txs = TransactionData.WholeRows(pool, waiting.Where(x => x.TransactionRating != TransactionRating.E));
                         txs.ForEach(x =>
                         {
                             x.TransactionRating = TransactionRating.E; // current TXs in mempool have been lowered to protect against spammers
@@ -158,13 +160,15 @@ namespace VerifiedXCore.Services
             {
                 if (pool.Count() > 25)
                 {
-                    var txs = pool.Find(x => x.Hash != tx.Hash && x.FromAddress == tx.FromAddress &&
+                    var waiting = TransactionData.WaitingRows(pool, x => x.Hash != tx.Hash && x.FromAddress == tx.FromAddress &&
                     (x.TransactionType == TransactionType.SC_MINT ||
                         x.TransactionType == TransactionType.SC_BURN ||
-                        x.TransactionType == TransactionType.SC_TX)).ToList();
-                    if (txs.Count() > 25)
+                        x.TransactionType == TransactionType.SC_TX));
+                    if (waiting.Count > 25)
                     {
                         rating = TransactionRating.F; // Fail. Too many tx's being broadcasted from that address. 
+                        // Read whole only to lower their rating, and only those not lowered yet.
+                        var txs = TransactionData.WholeRows(pool, waiting.Where(x => x.TransactionRating != TransactionRating.E));
                         txs.ForEach(x =>
                         {
                             x.TransactionRating = TransactionRating.E; // current TXs in mempool have been lowered to protect against spammers
@@ -195,13 +199,15 @@ namespace VerifiedXCore.Services
             {
                 if (pool.Count() > 25)
                 {
-                    var txs = pool.Find(x => x.Hash != tx.Hash && x.FromAddress == tx.FromAddress &&
+                    var waiting = TransactionData.WaitingRows(pool, x => x.Hash != tx.Hash && x.FromAddress == tx.FromAddress &&
                     (x.TransactionType == TransactionType.TKNZ_MINT ||
                         x.TransactionType == TransactionType.TKNZ_BURN ||
-                        x.TransactionType == TransactionType.TKNZ_TX)).ToList();
-                    if (txs.Count() > 25)
+                        x.TransactionType == TransactionType.TKNZ_TX));
+                    if (waiting.Count > 25)
                     {
                         rating = TransactionRating.F; // Fail. Too many tx's being broadcasted from that address. 
+                        // Read whole only to lower their rating, and only those not lowered yet.
+                        var txs = TransactionData.WholeRows(pool, waiting.Where(x => x.TransactionRating != TransactionRating.E));
                         txs.ForEach(x =>
                         {
                             x.TransactionRating = TransactionRating.E; // current TXs in mempool have been lowered to protect against spammers
@@ -233,13 +239,15 @@ namespace VerifiedXCore.Services
             {
                 if (pool.Count() > 25)
                 {
-                    var txs = pool.Find(x => x.Hash != tx.Hash && x.FromAddress == tx.FromAddress &&
+                    var waiting = TransactionData.WaitingRows(pool, x => x.Hash != tx.Hash && x.FromAddress == tx.FromAddress &&
                     (x.TransactionType == TransactionType.FTKN_MINT ||
                         x.TransactionType == TransactionType.FTKN_BURN ||
-                        x.TransactionType == TransactionType.FTKN_TX)).ToList();
-                    if (txs.Count() > 25)
+                        x.TransactionType == TransactionType.FTKN_TX));
+                    if (waiting.Count > 25)
                     {
                         rating = TransactionRating.F; // Fail. Too many tx's being broadcasted from that address. 
+                        // Read whole only to lower their rating, and only those not lowered yet.
+                        var txs = TransactionData.WholeRows(pool, waiting.Where(x => x.TransactionRating != TransactionRating.E));
                         txs.ForEach(x =>
                         {
                             x.TransactionRating = TransactionRating.E; // current TXs in mempool have been lowered to protect against spammers
@@ -270,8 +278,8 @@ namespace VerifiedXCore.Services
             {
                 if (pool.Count() > 0)
                 {
-                    var txs = pool.Find(x => x.Hash != tx.Hash && x.FromAddress == tx.FromAddress && x.TransactionType == TransactionType.DSTR).ToList();
-                    if (txs.Count() > 0)
+                    var waiting = TransactionData.WaitingRows(pool, x => x.Hash != tx.Hash && x.FromAddress == tx.FromAddress && x.TransactionType == TransactionType.DSTR);
+                    if (waiting.Count > 0)
                     {
                         rating = TransactionRating.F; // Fail. you can only have 1 dec shop mempool item per address 
                     }
@@ -328,7 +336,8 @@ namespace VerifiedXCore.Services
             {
                 if (pool.Count() > 0)
                 {
-                    var txs = pool.Find(x => x.Hash != tx.Hash && x.FromAddress == tx.FromAddress && x.TransactionType == TransactionType.RESERVE).ToList();
+                    // Only the sender's reserve transactions are read whole: their Data is compared below.
+                    var txs = TransactionData.WholeRows(pool, TransactionData.WaitingRows(pool, x => x.Hash != tx.Hash && x.FromAddress == tx.FromAddress && x.TransactionType == TransactionType.RESERVE));
                     if (txs.Count() > 0)
                     {
                         var dupFoundOrFail = false;
@@ -403,8 +412,8 @@ namespace VerifiedXCore.Services
             {
                 if (pool.Count() > 0)
                 {
-                    var txs = pool.Find(x => x.Hash != tx.Hash && x.FromAddress == tx.FromAddress && x.TransactionType == TransactionType.ADNR).ToList();
-                    if (txs.Count() > 0)
+                    var waiting = TransactionData.WaitingRows(pool, x => x.Hash != tx.Hash && x.FromAddress == tx.FromAddress && x.TransactionType == TransactionType.ADNR);
+                    if (waiting.Count > 0)
                     {
                         rating = TransactionRating.F; // Fail. you can only have 1 ADNR per address 
                     }
@@ -431,13 +440,15 @@ namespace VerifiedXCore.Services
             {
                 if (pool.Count() >= 2)
                 {
-                    var txs = pool.Find(x => x.Hash != tx.Hash && x.FromAddress == tx.FromAddress &&
+                    var waiting = TransactionData.WaitingRows(pool, x => x.Hash != tx.Hash && x.FromAddress == tx.FromAddress &&
                     (x.TransactionType == TransactionType.VOTE ||
-                        x.TransactionType == TransactionType.VOTE_TOPIC)).ToList();
+                        x.TransactionType == TransactionType.VOTE_TOPIC));
 
-                    if (txs.Count() > 1)
+                    if (waiting.Count > 1)
                     {
                         rating = TransactionRating.F; // Fail. Too many tx's being broadcasted from that address. 
+                        // Read whole only to lower their rating, and only those not lowered yet.
+                        var txs = TransactionData.WholeRows(pool, waiting.Where(x => x.TransactionRating != rating));
                         txs.ForEach(x =>
                         {
                             x.TransactionRating = rating;
@@ -469,13 +480,15 @@ namespace VerifiedXCore.Services
             {
                 if (pool.Count() >= 2)
                 {
-                    var txs = pool.Find(x => x.Hash != tx.Hash && x.FromAddress == tx.FromAddress &&
+                    var waiting = TransactionData.WaitingRows(pool, x => x.Hash != tx.Hash && x.FromAddress == tx.FromAddress &&
                     (x.TransactionType == TransactionType.VOTE ||
-                        x.TransactionType == TransactionType.VOTE_TOPIC)).ToList();
+                        x.TransactionType == TransactionType.VOTE_TOPIC));
 
-                    if (txs.Count() > 1)
+                    if (waiting.Count > 1)
                     {
                         rating = TransactionRating.F; // Fail. Too many tx's being broadcasted from that address. 
+                        // Read whole only to lower their rating, and only those not lowered yet.
+                        var txs = TransactionData.WholeRows(pool, waiting.Where(x => x.TransactionRating != rating));
                         txs.ForEach(x =>
                         {
                             x.TransactionRating = rating; 
@@ -526,10 +539,12 @@ namespace VerifiedXCore.Services
             {
                 if (pool.Count() > 50)
                 {
-                    var txs = pool.Find(x => x.Hash != tx.Hash && x.FromAddress == tx.FromAddress && x.TransactionType == TransactionType.TX).ToList();
-                    if (txs.Count() > 50)
+                    var waiting = TransactionData.WaitingRows(pool, x => x.Hash != tx.Hash && x.FromAddress == tx.FromAddress && x.TransactionType == TransactionType.TX);
+                    if (waiting.Count > 50)
                     {
                         rating = TransactionRating.F; // Fail. Too many tx's being broadcasted from that address. 
+                        // Read whole only to lower their rating, and only those not lowered yet.
+                        var txs = TransactionData.WholeRows(pool, waiting.Where(x => x.TransactionRating != TransactionRating.E));
                         txs.ForEach(x =>
                         {
                             x.TransactionRating = TransactionRating.E; // current TXs in mempool have been lowered to protect against spammers

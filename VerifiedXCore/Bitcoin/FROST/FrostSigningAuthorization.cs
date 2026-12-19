@@ -666,7 +666,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             if (!watched && !SameLeaderEndpoint(session.LeaderRemoteIp, NormalizeRemoteIp(context.Connection.RemoteIpAddress)))
             { reason = "Round message did not come from the endpoint that started the session"; return false; }
 
-            var source = FrostSignatureChecks.Of(context, session.LeaderRemoteIp);
+            var source = FrostSignatureChecks.OfHeldSession(context, session.LeaderRemoteIp);
             var msg = $"{session.SessionId}.{leader}.{ts}";
             if (!string.Equals(sig, session.LeaderStartSignature, StringComparison.Ordinal) && !Checked(source, leader, msg, sig, out reason, "Invalid leader signature"))
                 return false;

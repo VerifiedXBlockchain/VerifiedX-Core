@@ -17,6 +17,8 @@ namespace VerifiedXCore.Tests
     public class NetworkHeightsTests : IDisposable
     {
         private readonly bool _priorTestNet = Globals.IsTestNet;
+        // A property, not a field: the field restore below does not put it back, and ApplyNetworkHeights sets it.
+        private readonly long _priorVbtcPrivacyGate = Globals.VbtcPrivacyDisableHeight;
         private readonly Dictionary<FieldInfo, object?> _priorFields;
         private readonly Dictionary<string, decimal> _priorBurns = new(Globals.ForgedVfxBurns, StringComparer.Ordinal);
         private readonly Dictionary<string, decimal> _priorCorrections = new(Globals.ShieldedSupplyCorrections, StringComparer.Ordinal);
@@ -32,6 +34,7 @@ namespace VerifiedXCore.Tests
         {
             foreach (var (field, value) in _priorFields)
                 field.SetValue(null, value);
+            Globals.VbtcPrivacyDisableHeight = _priorVbtcPrivacyGate;
             Globals.IsTestNet = _priorTestNet;
             Globals.ForgedVfxBurns.Clear();
             foreach (var kv in _priorBurns) Globals.ForgedVfxBurns[kv.Key] = kv.Value;

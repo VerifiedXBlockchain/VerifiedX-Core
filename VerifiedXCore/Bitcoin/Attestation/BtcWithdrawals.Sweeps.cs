@@ -368,17 +368,44 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     {
                         var exit = VBTCBridgeBtcExitState.GetByBurnHash(row.ExitBurnHash ?? "");
                         if (exit == null || !IsPartOf(row, exit)) break; // nothing later is paid ahead of it
-                        var restored = 0L;
-                        foreach (var allocation in GivenBackAllocationsOf(exit, vfxHeight).Where(a => VaultOfLock(a) == row.SmartContractUID).OrderBy(a => a.LockId, StringComparer.Ordinal))
+                        // One pass: what each lock takes back is read before any is given back. Below BridgeGiveBackMinimumHeight
+                        // a lock gives back no more than it has drawn now, and the rest lapses to the owner. From it each lock is
+                        // asked for what the part drew there, whatever another give-back left drawn on it: the pass gives what a
+                        // lock took in for others back to them, places a give-back too small to reopen its lock by its rule (on
+                        // this part's own locks too, recorded there), and the share is given back whole or stays owed. A
+                        // blacklisted lock takes nothing on either side of the height; what it would have taken lapses, as before.
+                        var whole = vfxHeight >= Globals.BridgeGiveBackMinimumHeight && BtcAttestBalance.IsAttestedVault(row.SmartContractUID, db);
+                        var plan = new List<(string LockId, long Sats)>();
+                        var planned = 0L;
+                        var onItsLocks = GivenBackAllocationsOf(exit, vfxHeight).Where(a => VaultOfLock(a) == row.SmartContractUID);
+                        if (whole) onItsLocks = LessSharesGivenBack(onItsLocks, new[] { row }); // what it drew, less a share already given back
+                        foreach (var allocation in onItsLocks.OrderBy(a => a.LockId, StringComparer.Ordinal))
                         {
                             var held = VBTCBridgeLockState.GetByLockId(allocation.LockId);
                             if (held == null || held.IsBlacklisted) continue;
-                            var sats = Math.Min(back - restored, Math.Min(SatsOf(allocation.UnlockAmount), held.UnlockedAmountSats));
-                            if (sats <= 0 || !VBTCBridgeLockState.RestoreUnlock(allocation.LockId, sats / BtcAttestBalance.SatsPerBtc, sats, vfxHeight, VBTCBridgeLockState.LocksDrawnBy(exit, vfxHeight))) continue;
-                            restored += sats;
+                            var sats = Math.Min(back - planned, whole ? SatsOf(allocation.UnlockAmount) : Math.Min(SatsOf(allocation.UnlockAmount), held.UnlockedAmountSats));
+                            if (sats <= 0) continue;
+                            plan.Add((allocation.LockId, sats));
+                            planned += sats;
+                        }
+                        var givenOnLocks = VBTCBridgeLockState.RestoreUnlocks(plan.Select(p => (p.LockId, p.Sats / BtcAttestBalance.SatsPerBtc, p.Sats)).ToList(), vfxHeight, allOrNothing: whole,
+                            outstandingByVault: whole ? OutstandingOnVaults(exit, new[] { row }, vfxHeight) : null);
+                        if (whole && givenOnLocks.Any(g => !g))
+                        {
+                            // Its locks could not take it back: it stays owed and is tried again at the next look. Those after it
+                            // are not held up by it, as they are by one the vault's surplus does not cover.
+                            ErrorLogUtility.LogError($"Bridge exit for burn {exit.BaseBurnTxHash}: the {back} sats its part on vault {row.SmartContractUID} was not paid could not be given back on the vault's locks at block {vfxHeight}; it stays owed.",
+                                "BtcWithdrawals.PayBackShares()");
+                            continue;
+                        }
+                        var restored = 0L;
+                        for (var i = 0; i < plan.Count; i++)
+                        {
+                            if (!givenOnLocks[i]) continue;
+                            restored += plan[i].Sats;
                             if (vfxHeight >= Globals.ExitShareGivenBackHeight)
                                 (row.ShareGivenBackOnLocks ??= new()).Add(new PoolUnlockAllocation
-                                    { LockId = allocation.LockId, SmartContractUID = row.SmartContractUID, UnlockAmount = sats / BtcAttestBalance.SatsPerBtc });
+                                    { LockId = plan[i].LockId, SmartContractUID = row.SmartContractUID, UnlockAmount = plan[i].Sats / BtcAttestBalance.SatsPerBtc });
                         }
                         if (restored > 0)
                         {

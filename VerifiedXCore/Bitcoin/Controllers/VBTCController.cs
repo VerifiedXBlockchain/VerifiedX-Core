@@ -4243,9 +4243,13 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 // own session signed by the owner. Signing these is optional; without them the ceremony runs once.
                 // From the signed-start height (TM-K1) every start is signed in full: the owner signs once more for each attempt,
                 // delegating its starts and round messages to a single-use key this node makes for the ceremony. Each rerun
-                // runs under its own vault UID, given here so the owner's delegation for it can name it.
+                // runs under its own vault UID, given here so the owner's delegation for it can name it. Below the height the
+                // delegation is offered too, while half the store is free (FrostCoordinatorKeys.OptionalKeepFree): an owner that
+                // signs it has its starts signed in full (where every participant takes such a start), so they rank for a
+                // place in a full room; one that does not runs its ceremony signed by the owner alone, as before.
                 var signedStarts = VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.StartSignedActive(VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight);
-                var coordinatorAddress = signedStarts ? VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKeys.NewFor(ceremonyId)?.Address : null;
+                var coordinatorAddress = VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKeys.NewFor(ceremonyId,
+                    signedStarts ? 0 : VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKeys.OptionalKeepFree)?.Address;
                 if (signedStarts && coordinatorAddress == null)
                     return JsonConvert.SerializeObject(new { Success = false, Message = CoordinatorKeysFull });
                 string? DelegationFor(string uid) => coordinatorAddress == null ? null
@@ -4255,7 +4259,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 {
                     var retrySessionId = RawCeremonySessionId(payload.OwnerAddress, VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight);
                     var retryStart = startTimestamp + 2 * i;
-                    var retryUid = signedStarts ? FrostDkgAttestation.NewContractUid(payload.OwnerAddress) : null;
+                    var retryUid = coordinatorAddress != null ? FrostDkgAttestation.NewContractUid(payload.OwnerAddress) : null;
                     return new
                     {
                         SessionId = retrySessionId,
@@ -4341,15 +4345,19 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     });
                 }
 
-                // From the signed-start height (TM-K1): the owner's delegation to the coordinator key made at Prepare.
+                // From the signed-start height (TM-K1): the owner's delegation to the coordinator key made at Prepare. Below it,
+                // when the owner gave one: its starts are then signed in full where every participant takes such a start.
                 (VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKey Key, string Signature)? delegation = null;
-                if (VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.StartSignedActive(VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight))
+                var startsSigned = VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.StartSignedActive(VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight);
+                var coordinator = startsSigned || !string.IsNullOrEmpty(payload.DelegationSignature)
+                    ? VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKeys.Peek(payload.CeremonyId) : null;
+                if (startsSigned && string.IsNullOrEmpty(payload.DelegationSignature))
+                    return JsonConvert.SerializeObject(new { Success = false, Message = "DelegationSignature is required: sign the DelegationMessage PrepareMPCCeremonyRaw returned." });
+                if (startsSigned && coordinator == null)
+                    return JsonConvert.SerializeObject(new { Success = false, Message = "No coordinator key is waiting for this ceremony: call PrepareMPCCeremonyRaw again (a key is kept for an hour)." });
+                // Below the height, a delegation with no key waiting for it runs the ceremony signed by the owner alone.
+                if (coordinator != null && !string.IsNullOrEmpty(payload.DelegationSignature))
                 {
-                    if (string.IsNullOrEmpty(payload.DelegationSignature))
-                        return JsonConvert.SerializeObject(new { Success = false, Message = "DelegationSignature is required: sign the DelegationMessage PrepareMPCCeremonyRaw returned." });
-                    var coordinator = VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKeys.Peek(payload.CeremonyId);
-                    if (coordinator == null)
-                        return JsonConvert.SerializeObject(new { Success = false, Message = "No coordinator key is waiting for this ceremony: call PrepareMPCCeremonyRaw again (a key is kept for an hour)." });
                     if (!SignatureService.VerifySignature(payload.OwnerAddress,
                             VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.DelegationMessage(VerifiedXCore.Services.ConsensusMessageFormatter.NetworkName, payload.CeremonyId, coordinator.Address),
                             payload.DelegationSignature))
@@ -4430,7 +4438,9 @@ namespace VerifiedXCore.Bitcoin.Controllers
                             return;
                         }
 
-                        var activeValidators = await Services.FrostMPCService.ProbeValidatorReachability(allValidators);
+                        var takesDelegatedStarts = new System.Collections.Concurrent.ConcurrentDictionary<string, bool>(StringComparer.Ordinal);
+                        var activeValidators = await Services.FrostMPCService.ProbeValidatorReachability(allValidators, takesDelegatedStarts);
+                        Services.FrostMPCService.DelegateOnlyWhereTaken(new[] { preSignedAuth }.Concat(retryAuths), activeValidators, takesDelegatedStarts, startsSigned);
                         if (activeValidators.Count < 3)
                         {
                             ceremony.Status = CeremonyStatus.Failed;

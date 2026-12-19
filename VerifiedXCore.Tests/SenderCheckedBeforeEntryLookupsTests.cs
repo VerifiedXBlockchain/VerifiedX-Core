@@ -642,6 +642,144 @@ namespace VerifiedXCore.Tests
             await RefusedAfterHeaderReads(Shield(Minter, Naming(misspelt, 0)), InexactUid);
         }
 
+        /// <summary>A shield as a wallet makes it: a VFX shield of <paramref name="amount"/>, or a vBTC shield of it from <paramref name="vault"/>.</summary>
+        private static VfxTx ValidShield(V from, decimal amount, string? vault = null)
+        {
+            var units = (ulong)(amount * 100_000_000M);
+            var blinding = VerifiedXCore.Privacy.PrivacyField.RandomCanonical();
+            var commitment = new byte[VerifiedXCore.Privacy.PlonkNative.G1CompressedSize];
+            VerifiedXCore.Privacy.PlonkNative.pedersen_commit(units, blinding, commitment);
+            var payload = new VerifiedXCore.Models.Privacy.PrivateTxPayload
+            {
+                Version = 1, Kind = "shield", Asset = vault == null ? "VFX" : "VBTC:" + vault, TransparentInput = from.Address,
+                Outs = { new VerifiedXCore.Models.Privacy.PrivateShieldedOutput { Index = 0, CommitmentB64 = Convert.ToBase64String(commitment), NoteHashB64 = Convert.ToBase64String(VerifiedXCore.Privacy.PoseidonV1.NoteHash(units, blinding)) } },
+            };
+            if (vault == null) payload.TransparentAmount = amount;
+            else { payload.VbtcContractUid = vault; payload.VbtcTransparentAmount = amount; }
+            var tx = new VfxTx
+            {
+                Timestamp = TimeUtil.GetTime(), FromAddress = from.Address, ToAddress = VerifiedXCore.Privacy.PrivacyConstants.ShieldedPoolAddress,
+                Amount = LedgerIntegrityRules.AsWrittenInABlock(vault == null ? amount : 0M), Fee = LedgerIntegrityRules.AsWrittenInABlock(0.00001M), Nonce = 0,
+                TransactionType = vault == null ? TransactionType.VFX_SHIELD : TransactionType.VBTC_V2_SHIELD,
+                Data = VerifiedXCore.Privacy.PrivateTxPayloadCodec.SerializeToJson(payload),
+            };
+            tx.BuildPrivate(Tip + 1);
+            tx.Signature = SignatureService.CreateSignature(tx.Hash, from.Key, from.Pub);
+            return tx;
+        }
+
+        /// <summary>
+        /// The controls: a VFX shield and a vBTC shield as a wallet makes them are accepted in a block and at admission, with
+        /// the shield's account check, its input cap and its contract cap in force and with them not yet in force.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task AShieldAsAWalletMakesIt_IsAccepted_OnBothSidesOfTheShieldRules(bool rulesInForce)
+        {
+            var prior = (Globals.ShieldContractsNamedHeight, Globals.TransferInputsCapHeight);
+            var priorPrivacyGate = Globals.VbtcPrivacyDisableHeight;
+            try
+            {
+                Globals.VbtcPrivacyDisableHeight = long.MaxValue; // vBTC privacy on, whatever a test before set
+                await Start();
+                var vault = await CreateVault(H1 + 1);
+                await Deposit(vault.Script, 500_000);
+                (Globals.ShieldContractsNamedHeight, Globals.TransferInputsCapHeight) = rulesInForce ? (Tip + 1, Tip + 1) : (Tip + 2, Tip + 2);
+                foreach (var shield in new[] { ValidShield(Minter, 1M), ValidShield(Minter, 0.002M, vault.Uid) })
+                {
+                    var (inBlock, blockWhy) = await Verify(shield, Tip + 1);
+                    Assert.True(inBlock, $"{shield.TransactionType} in a block: {blockWhy}");
+                    var (admitted, admittedWhy) = await TransactionValidatorService.VerifyTX(shield);
+                    Assert.True(admitted, $"{shield.TransactionType} at admission: {admittedWhy}");
+                }
+            }
+            finally
+            {
+                (Globals.ShieldContractsNamedHeight, Globals.TransferInputsCapHeight) = prior;
+                Globals.VbtcPrivacyDisableHeight = priorPrivacyGate;
+            }
+        }
+
+        [Fact]
+        public async Task AShieldFromAKeyWithNoAccount_IsRefusedForTheAccount_BeforeAnyContractItNamesIsLookedUp()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1);
+            var misspelt = vault.Uid.ToUpperInvariant();
+            var fresh = NewKey();
+
+            // Signed by its sender, a fresh key: refused in the words its own validator uses, and not one contract read.
+            var many = Shield(fresh, Naming(misspelt, 400));
+            Assert.True(many.Data!.Length <= Globals.MaxPrivateTxDataSize);
+            await RefusedWithoutHeaderReads(many, TransactionValidatorService.NewAccountNoBalanceReason);
+            // Its sender with an account: judged by the rule that looks the contracts up, as before.
+            await RefusedAfterHeaderReads(Shield(Minter, Naming(misspelt, 0)), InexactUid);
+        }
+
+        [Fact]
+        public async Task FromTheHeight_AShieldNamingMoreContractsThanItsCap_IsRefusedForTheCount_BeforeAnyIsLookedUp()
+        {
+            var prior = Globals.ShieldContractsNamedHeight;
+            try
+            {
+                await Start();
+                var vault = await CreateVault(H1 + 1);
+                var misspelt = vault.Uid.ToUpperInvariant();
+                var max = VerifiedXCore.Privacy.PrivateTransactionValidatorService.MaxContractsNamed;
+                var tooMany = VerifiedXCore.Privacy.PrivateTransactionValidatorService.TooManyShieldContractsNamedReason;
+                var atTheCap = Shield(Minter, Naming(misspelt, max - 1));
+                Assert.Equal(max, LedgerIntegrityRules.ReferencedContractUids(atTheCap).Count);
+                var overTheCap = Shield(Minter, Naming(misspelt, max));
+                Assert.Equal(max + 1, LedgerIntegrityRules.ReferencedContractUids(overTheCap).Count);
+                var hundreds = Shield(Minter, Naming(misspelt, 400));
+
+                // From the height: over the cap, refused for the count without one contract read; at the cap, judged as before.
+                Globals.ShieldContractsNamedHeight = Tip + 1;
+                await RefusedWithoutHeaderReads(overTheCap, tooMany);
+                await RefusedWithoutHeaderReads(hundreds, tooMany);
+                await RefusedAfterHeaderReads(atTheCap, InexactUid);
+
+                // Below it the count is not judged: each is refused, as before, after the contracts it names were read.
+                Globals.ShieldContractsNamedHeight = Tip + 2;
+                await RefusedAfterHeaderReads(overTheCap, InexactUid);
+                await RefusedAfterHeaderReads(hundreds, InexactUid);
+            }
+            finally { Globals.ShieldContractsNamedHeight = prior; }
+        }
+
+        [Fact]
+        public async Task FromTheHeight_AShieldCarryingMoreInputsThanATransferTakes_IsRefused_BeforeItsVaultsAreLookedUp()
+        {
+            var prior = Globals.TransferInputsCapHeight;
+            try
+            {
+                await Start();
+                await CreateVault(H1 + 1);
+                // A transfer's function and inputs carried by a shield: the holder limit reads them, as it reads a transfer's.
+                object Carrying(int inputs) => new
+                {
+                    Function = "TransferVBTCV2()",
+                    Inputs = Enumerable.Range(0, inputs).Select(i => new { SCUID = $"{i:x}:1", Amount = 0.00001M }).ToArray(),
+                };
+                var cap = $"carries at most {VBTCService.MaxMultiTransferInputs} inputs";
+                var over = Shield(Minter, Carrying(VBTCService.MaxMultiTransferInputs + 1));
+
+                Globals.TransferInputsCapHeight = Tip + 1;
+                await RefusedWithoutHeaderReads(over, cap);
+                var (_, atTheCapWhy) = await Verify(Shield(Minter, Carrying(VBTCService.MaxMultiTransferInputs)), Tip + 1);
+                Assert.DoesNotContain(cap, atTheCapWhy ?? "");
+
+                // Below the height it is not refused for its inputs.
+                Globals.TransferInputsCapHeight = Tip + 2;
+                var (_, belowWhy) = await Verify(over, Tip + 1);
+                Assert.DoesNotContain(cap, belowWhy ?? "");
+                var (_, admittedBelowWhy) = await TransactionValidatorService.VerifyTX(over);
+                Assert.DoesNotContain(cap, admittedBelowWhy ?? "");
+            }
+            finally { Globals.TransferInputsCapHeight = prior; }
+        }
+
         private static VfxTx PrivateTransfer(object data)
         {
             var tx = new VfxTx
@@ -688,6 +826,53 @@ namespace VerifiedXCore.Tests
                 await RefusedAfterHeaderReads(hundreds, InexactUid);
             }
             finally { Globals.PrivateTxContractsNamedHeight = prior; }
+        }
+
+        /// <summary>
+        /// From Globals.PrivateTxEntryLimitsHeight an unshield or private transfer is held, before any lookup, to the inputs a
+        /// transfer may carry and to the contracts it may name counted whatever their fields' values: numbers in contract
+        /// fields passed the count by name, and the holder limit read them as inputs and looked up a vault for each. Below
+        /// the height each is judged as before.
+        /// </summary>
+        [Fact]
+        public async Task FromTheHeight_AProofAuthorizedPrivateTransaction_IsHeldToTheInputCapAndANumericContractCount_BeforeAnyLookup()
+        {
+            var prior = (Globals.PrivateTxEntryLimitsHeight, Globals.PrivateTxContractsNamedHeight);
+            try
+            {
+                await Start();
+                await CreateVault(H1 + 1);
+                var cap = $"carries at most {VBTCService.MaxMultiTransferInputs} inputs";
+                var tooMany = VerifiedXCore.Privacy.PrivateTransactionValidatorService.TooManyContractsNamedReason;
+                var max = VerifiedXCore.Privacy.PrivateTransactionValidatorService.MaxContractsNamed;
+                var inputs = PrivateTransfer(new
+                {
+                    Function = VBTCService.MultiTransferFunction,
+                    Inputs = Enumerable.Range(0, 200).Select(i => new { SCUID = i, Amount = 0.00001M }).ToArray(),
+                });
+                Assert.True(inputs.Data!.Length <= Globals.MaxPrivateTxDataSize);
+                var numbers = PrivateTransfer(new { Entries = Enumerable.Range(0, max + 1).Select(i => new { SCUID = i }).ToArray() });
+                // The count by name passes over both: numbers are not names.
+                Globals.PrivateTxContractsNamedHeight = 1;
+                Assert.True(LedgerIntegrityRules.ReferencedContractUids(numbers).Count <= max);
+
+                Globals.PrivateTxEntryLimitsHeight = Tip + 1;
+                await RefusedWithoutHeaderReads(inputs, cap);
+                await RefusedWithoutHeaderReads(numbers, tooMany);
+
+                // Below the height: not refused for either (their own rules judge them, as before).
+                Globals.PrivateTxEntryLimitsHeight = Tip + 2;
+                foreach (var tx in new[] { inputs, numbers })
+                {
+                    var (_, inBlock) = await Verify(tx, Tip + 1);
+                    var (_, atAdmission) = await TransactionValidatorService.VerifyTX(tx);
+                    Assert.DoesNotContain(cap, inBlock);
+                    Assert.DoesNotContain(cap, atAdmission);
+                    Assert.NotEqual(tooMany, inBlock);
+                    Assert.NotEqual(tooMany, atAdmission);
+                }
+            }
+            finally { (Globals.PrivateTxEntryLimitsHeight, Globals.PrivateTxContractsNamedHeight) = prior; }
         }
     }
 }
