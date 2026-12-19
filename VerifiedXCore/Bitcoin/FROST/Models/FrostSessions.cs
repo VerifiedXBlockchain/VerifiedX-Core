@@ -387,8 +387,10 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// </summary>
         public static int RekeyRoomSize() => Math.Max(MAX_REKEY_DKG_SESSIONS, MAX_REKEY_DKG_SESSIONS_PER_LEADER * DueKeysNow());
 
-        /// <summary>Tests only: how many keys are due, in place of the store.</summary>
+        /// <summary>Tests only: how many keys are due, in place of the store and of the count kept for the block.</summary>
         internal static Func<int>? DueKeysForTests;
+        /// <summary>Tests only: a read of the store that fails.</summary>
+        internal static Func<int>? DueKeysReadForTests;
         private static readonly object DueKeysGate = new();
         private static (long Tip, int Count)? _dueKeys;
 
@@ -402,8 +404,11 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 if (_dueKeys is { } known && known.Tip == tip) return known.Count;
                 try
                 {
-                    var count = VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Db?.GetCollection<VerifiedXCore.Bitcoin.Attestation.VaultDepositScriptRow>(VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Scripts)
-                        .Count(x => x.RetiredAtVfxHeight == 0 && x.RekeyDueSinceVfxHeight > 0) ?? 0;
+                    // A store not open is a read that failed, not a count of none.
+                    var count = DueKeysReadForTests?.Invoke()
+                        ?? (VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Db ?? throw new InvalidOperationException("the attestation store is not open"))
+                            .GetCollection<VerifiedXCore.Bitcoin.Attestation.VaultDepositScriptRow>(VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Scripts)
+                            .Count(x => x.RetiredAtVfxHeight == 0 && x.RekeyDueSinceVfxHeight > 0);
                     _dueKeys = (tip, count);
                     return count;
                 }
