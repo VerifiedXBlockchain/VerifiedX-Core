@@ -335,10 +335,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>
         /// Words one recorded holder may have checked and kept in a minute from an address that is not the one held for it
-        /// and from a connection not placed as a validator's: a holder says where it is once in ten minutes, and asks a few
-        /// validators again when one answered "too many".
+        /// and from a connection not placed as a validator's. A holder says where it is to each validator once a round (ten
+        /// minutes), signs a second word in the same round when a validator tells it the address its request came from, and
+        /// a validator that lost its record has it at the next word: a few a round, with margin.
         /// </summary>
-        public const int HolderWordsAMinute = 4;
+        public const int HolderWordsAMinute = 10;
 
         /// <summary>A check of a holder's word taken by <see cref="TryTakeForHolderWord"/>, settled once its signature has been checked.</summary>
         public sealed class HolderWordCheck

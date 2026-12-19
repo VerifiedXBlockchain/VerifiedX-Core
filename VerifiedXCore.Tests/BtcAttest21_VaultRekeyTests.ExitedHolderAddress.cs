@@ -661,18 +661,21 @@ namespace VerifiedXCore.Tests
             var at = TimeUtil.GetTime();
             var now = 1_000_000L;
             var priorNow = BtcReportSignatureBudget.NowMs;
+            var priorChecksNow = FrostSignatureChecks.NowMs;
             BtcReportSignatureBudget.Clear();
+            FrostSignatureChecks.Clear();
             BtcReportSignatureBudget.NowMs = () => now;
+            FrostSignatureChecks.NowMs = () => now;
             FrostHolderIdentity.ForgetForTests();
             using var server = new TestServer(new WebHostBuilder().UseStartup<FrostStartup>());
             try
             {
                 // A request that is refused before its signature is read takes nothing from its source's minute.
-                for (var i = 0; i < 2 * BtcReportSignatureBudget.ChecksPerSourceAMinute; i++)
+                for (var i = 0; i < 2 * FrostSignatureChecks.FailuresPerSourceAMinute; i++)
                     Assert.Equal(HttpStatusCode.Forbidden, (await Announce(server, AnnounceQuery(holder, busy, at - 2 * FrostHolderEndpoints.FreshSeconds), busy)).Code);
 
-                // One source has a minute's signatures checked: none is the holder's.
-                for (var i = 0; i < BtcReportSignatureBudget.ChecksPerSourceAMinute; i++)
+                // One source has a minute's signatures that do not verify checked (its network's count): none is the holder's.
+                for (var i = 0; i < FrostSignatureChecks.FailuresPerSourceAMinute; i++)
                 {
                     var forged = await Announce(server, AnnounceQuery(holder, busy, at, signedBy: Signers[0]), busy);
                     Assert.Equal(HttpStatusCode.Forbidden, forged.Code);
@@ -699,6 +702,8 @@ namespace VerifiedXCore.Tests
             finally
             {
                 BtcReportSignatureBudget.NowMs = priorNow;
+                FrostSignatureChecks.NowMs = priorChecksNow;
+                FrostSignatureChecks.Clear();
                 BtcReportSignatureBudget.Clear();
                 FrostHolderIdentity.ForgetForTests();
             }

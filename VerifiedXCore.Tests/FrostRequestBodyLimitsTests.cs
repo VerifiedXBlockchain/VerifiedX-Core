@@ -466,18 +466,22 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        /// <summary>
+        /// A held ceremony's large bodies are no longer counted in the room their kind of caller shares: each is read in its
+        /// ceremony's own room, one without headers at a time for the ceremony, so the bodies one kind of caller sends for a
+        /// ceremony can neither fill that kind's room nor take another kind's. (The rooms kinds share still bound the
+        /// signing routes' bodies and a backup's, as the tests of those routes show.)
+        /// </summary>
         [Fact]
-        public async Task One_kind_of_caller_holds_a_bounded_amount_of_large_bodies_and_cannot_take_another_kinds_room()
+        public async Task A_held_ceremonys_large_bodies_are_read_in_its_own_room_and_take_no_kinds_room()
         {
             var limits = Limits();
             var served = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var inProgress = new List<Task>();
-            var perSource = (int)(PerSource / Largest);
-            var sourcesToFill = (int)(PerKind / PerSource);
 
             // A request from the address whose body the route reads whole and which is then served until the test
             // ends: null while it is being served, or its status when it was answered without the route.
-            int? Request(string ip, int bytes = Largest)
+            int? Request(string ip, int bytes)
             {
                 var context = new DefaultHttpContext();
                 context.Features.Set(limits.TryAdmit(IPAddress.Parse(ip))!);
@@ -496,32 +500,18 @@ namespace VerifiedXCore.Tests
                 return null;
             }
 
-            // Sources that are not validators, each in its own network, fill what their kind may hold.
-            for (var network = 0; network < sourcesToFill; network++)
-            {
-                for (var i = 0; i < perSource; i++) Assert.Null(Request($"203.0.{network}.9"));
-                // One source holds no more than its part, whatever the size.
-                Assert.Equal(StatusCodes.Status503ServiceUnavailable, Request($"203.0.{network}.9", Small + 1));
-            }
-            Assert.Equal(PerKind, limits.Bodies.Counted());
+            var set = FrostRequestBodyLimits.MaxBytesFor(_round2);
+            Assert.Null(Request("203.0.0.9", set));
+            Assert.Equal(0, limits.Bodies.CountedInSharedRooms());
+            // A second for the ceremony, from any kind of caller, waits for the first: answered "busy" unread.
+            Assert.Equal(StatusCodes.Status503ServiceUnavailable, Request("203.0.1.9", set));
+            Assert.Equal(StatusCodes.Status503ServiceUnavailable, Request(ValidatorIps[0], set));
+            Assert.Equal(0, limits.Bodies.CountedInSharedRooms());
 
-            // A source of that kind which holds nothing is told to ask again; its short bodies are taken.
-            Assert.Equal(StatusCodes.Status503ServiceUnavailable, Request("203.0.200.9"));
-            Assert.Equal(StatusCodes.Status503ServiceUnavailable, Request("203.0.200.9", Small + 1));
-            Assert.Null(Request("203.0.200.9", Small));
-
-            // Validators and the operator at the machine have their own room.
-            foreach (var validator in ValidatorIps.Take(sourcesToFill))
-                for (var i = 0; i < perSource; i++) Assert.Null(Request(validator));
-            Assert.Equal(StatusCodes.Status503ServiceUnavailable, Request(ValidatorIps[sourcesToFill]));
-            Assert.Null(Request("127.0.0.1"));
-            Assert.Equal(2 * PerKind + Largest, limits.Bodies.Counted());
-
-            // Served requests give their room back.
             served.SetResult();
             await Task.WhenAll(inProgress);
             Assert.Equal(0, limits.Bodies.Counted());
-            Assert.Equal(StatusCodes.Status200OK, Request("203.0.200.9"));
+            Assert.Equal(StatusCodes.Status200OK, Request("203.0.200.9", set));
         }
 
         /// <summary>
