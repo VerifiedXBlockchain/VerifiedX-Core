@@ -105,6 +105,14 @@ namespace VerifiedXCore.Utilities
         }
 
         /// <summary>
+        /// A field read as a JSON boolean only: true or false for a JSON true or false, null for an absent field, a JSON null
+        /// or anything else (a number, a string, an object). Never throws: a typed read of a number throws for one past the
+        /// range it converts through.
+        /// </summary>
+        public static bool? StrictBool(JToken? token) =>
+            token?.Type == JTokenType.Boolean ? (bool)token : null;
+
+        /// <summary>
         /// Data as an object, read exactly as <c>JObject.Parse</c> reads it except that a string stays the string it is, at
         /// any height (see <see cref="ParseObjectNoDates(string?, long)"/>).
         /// </summary>

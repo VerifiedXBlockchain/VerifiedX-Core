@@ -608,7 +608,12 @@ namespace VerifiedXCore.Services
         private static bool? DeclaredS3C(string? data, long height)
         {
             if (string.IsNullOrEmpty(data)) return null;
-            try { return ConsensusData.ParseObjectNoDates(data, height)["IsS3C"]?.ToObject<bool?>(); }
+            try
+            {
+                var flag = ConsensusData.ParseObjectNoDates(data, height)["IsS3C"];
+                // From the rule a JSON boolean only, which never throws; below it as it was read.
+                return height >= Globals.CsReportV3RulesHeight ? ConsensusData.StrictBool(flag) : flag?.ToObject<bool?>();
+            }
             catch (Exception ex) when (ex is Newtonsoft.Json.JsonException or InvalidCastException or FormatException or ArgumentException) { return null; }
         }
 

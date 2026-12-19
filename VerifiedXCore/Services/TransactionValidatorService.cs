@@ -34,6 +34,18 @@ namespace VerifiedXCore.Services
         /// </summary>
         public const string UnreadableDataPrefix = "The transaction's data could not be read: ";
 
+        /// <summary>
+        /// From <see cref="Globals.CsReportV3RulesHeight"/>: why a registration's or heartbeat's IsS3C is refused (present
+        /// and neither a JSON boolean nor null), or null. Read as a typed boolean, an integer past its range threw.
+        /// </summary>
+        internal static string? DeclaredS3CRefusal(JObject data, long height)
+        {
+            if (height < Globals.CsReportV3RulesHeight) return null;
+            var flag = data["IsS3C"];
+            if (flag == null || flag.Type == JTokenType.Null || flag.Type == JTokenType.Boolean) return null;
+            return "IsS3C must be true, false or absent.";
+        }
+
         /// <summary>The start of the refusal of a transaction whose nonce is not the one its sender's state expects (TXHeightRule4).</summary>
         public const string InvalidNonceReason = "Invalid transaction nonce";
 
@@ -3578,6 +3590,8 @@ namespace VerifiedXCore.Services
                         var jobj = ConsensusData.ParseObjectNoDates(txData, dataReaderHeight);
                         var validatorAddress = jobj["ValidatorAddress"]?.ToObject<string>();
                         var ipAddress = jobj["IPAddress"]?.ToObject<string>();
+                        if (DeclaredS3CRefusal(jobj, dataReaderHeight) is { } s3cRefusal)
+                            return (txResult, s3cRefusal);
                         
                         if (string.IsNullOrEmpty(validatorAddress) || string.IsNullOrEmpty(ipAddress))
                             return (txResult, "Validator address and IP address cannot be null.");
@@ -3725,6 +3739,8 @@ namespace VerifiedXCore.Services
                         var jobj = ConsensusData.ParseObjectNoDates(txData, dataReaderHeight);
                         var validatorAddress = jobj["ValidatorAddress"]?.ToObject<string>();
                         var ipAddress = jobj["IPAddress"]?.ToObject<string>();
+                        if (DeclaredS3CRefusal(jobj, dataReaderHeight) is { } s3cRefusal)
+                            return (txResult, s3cRefusal);
 
                         if (string.IsNullOrEmpty(validatorAddress) || string.IsNullOrEmpty(ipAddress))
                             return (txResult, "Validator address and IP address cannot be null.");
