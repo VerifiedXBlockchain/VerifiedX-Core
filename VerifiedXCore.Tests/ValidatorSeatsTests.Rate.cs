@@ -85,5 +85,33 @@ namespace VerifiedXCore.Tests
             }
             finally { (Globals.CsReportV3RulesHeight, Globals.LastBlock) = prior; }
         }
+
+        /// <summary>
+        /// The live testnet: heartbeats have rewritten the epoch's signer-set row there since the endorsement height, and the caps
+        /// on them (one registration or heartbeat per sender a block, one per 100 blocks) come with the release that sets
+        /// CsReportV3RulesTestnetHeight (22 Dec 2026, 420,700). Binaries before that release have no cap at all, so from the
+        /// release no block of the testnet takes the row's rewrites uncapped. Checked at the height: two heartbeats of one
+        /// sender at it, one refused; at the block before it, both taken, as every binary before the release takes them.
+        /// </summary>
+        [Fact]
+        public void OnTheTestnet_TheHeartbeatCapsComeWithTheRelease_AndBindFromItsHeight()
+        {
+            Assert.Equal(420_700L, Globals.CsReportV3RulesTestnetHeight);
+            Assert.True(Globals.SignerEndorsementTestnetHeight < Globals.CsReportV3RulesTestnetHeight);
+            var prior = Globals.CsReportV3RulesHeight;
+            try
+            {
+                Globals.CsReportV3RulesHeight = Globals.CsReportV3RulesTestnetHeight;
+                var who = _old[4];
+                var at = new LedgerIntegrityRules.NftStepState();
+                Assert.Null(LedgerIntegrityRules.RegisterNftStepInBlock(LifecycleTx(who, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT), at, 420_700L));
+                Assert.StartsWith(LedgerIntegrityRules.ValidatorTxTwiceInBlock,
+                    LedgerIntegrityRules.RegisterNftStepInBlock(LifecycleTx(who, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT), at, 420_700L));
+                var before = new LedgerIntegrityRules.NftStepState();
+                Assert.Null(LedgerIntegrityRules.RegisterNftStepInBlock(LifecycleTx(who, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT), before, 420_699L));
+                Assert.Null(LedgerIntegrityRules.RegisterNftStepInBlock(LifecycleTx(who, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT), before, 420_699L));
+            }
+            finally { Globals.CsReportV3RulesHeight = prior; }
+        }
     }
 }
