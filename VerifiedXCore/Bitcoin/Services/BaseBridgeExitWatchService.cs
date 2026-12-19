@@ -964,7 +964,7 @@ namespace VerifiedXCore.Bitcoin.Services
                         var log = ev.Log;
                         var burner = ev.Event?.Burner ?? "";
                         var amount = ev.Event?.Amount ?? BigInteger.Zero;
-                        var vfxDest = ev.Event?.VfxDestinationAddress?.Trim() ?? "";
+                        var vfxDest = BaseBridgeService.BoundedDestination(ev.Event?.VfxDestinationAddress);
                         if (string.IsNullOrEmpty(burner) || string.IsNullOrEmpty(vfxDest)) continue;
                         if (amount > long.MaxValue || amount <= 0) continue;
 
@@ -1019,7 +1019,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     var log = ev.Log;
                     var burner = ev.Event?.Burner ?? "";
                     var amount = ev.Event?.Amount ?? BigInteger.Zero;
-                    var btcDest = ev.Event?.BtcDestination?.Trim() ?? "";
+                    var btcDest = BaseBridgeService.BoundedDestination(ev.Event?.BtcDestination);
                     if (string.IsNullOrEmpty(burner)) continue;
                     // A destination that is empty once trimmed is no address: from Globals.BridgeUnpayableBurnRefundHeight its
                     // burn goes to the casters, who refund it; before, it is passed over as it always was.
