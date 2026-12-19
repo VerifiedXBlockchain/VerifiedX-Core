@@ -594,7 +594,7 @@ namespace VerifiedXCore.Tests
         /// <summary>The validator port's limits with the running numbers, where <paramref name="known"/> names the known validators.</summary>
         private static P2PConnectionLimits ValidatorPortLimits(Func<string, bool> known) =>
             new(P2PConnectionLimits.PerSource, P2PConnectionLimits.PerIPv6Site, P2PConnectionLimits.ValidatorPortTotal,
-                P2PConnectionLimits.ValidatorPortKnownTotal, known, admitsBannedKnown: true);
+                P2PConnectionLimits.ValidatorPortKnownTotal, known);
 
         [Fact]
         public void The_validator_port_is_held_to_its_limits_before_Kestrel_decides()
@@ -676,7 +676,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public async Task A_known_validators_banned_address_still_reaches_the_validator_port_and_an_outsiders_does_not()
+        public async Task A_banned_address_reaches_no_socket_on_the_validator_port_known_validator_or_not()
         {
             var limits = ValidatorPortLimits(address => address == "::1");
             Globals.BannedIPs["::1"] = new VerifiedXCore.Models.Peers { PeerIP = "::1" };
@@ -685,13 +685,36 @@ namespace VerifiedXCore.Tests
             try
             {
                 Assert.Null(await OpenSocketAsync("127.0.0.1", port, "/consensus"));
-                using var validator = await OpenSocketAsync("[::1]", port, "/consensus");
-                Assert.NotNull(validator);
+                Assert.Null(await OpenSocketAsync("[::1]", port, "/consensus"));
+                Assert.Equal(0, limits.HeldCount());
             }
             finally
             {
                 await host.StopAsync(TimeSpan.FromSeconds(2));
             }
+        }
+
+        /// <summary>The guard's own judgement of a connection from an address that is not this machine's.</summary>
+        private static async Task<bool> GuardLetsThrough(P2PConnectionLimits limits, string remote)
+        {
+            var reached = false;
+            var connection = new Microsoft.AspNetCore.Connections.DefaultConnectionContext { RemoteEndPoint = new IPEndPoint(IPAddress.Parse(remote), 40_000) };
+            await limits.Guard(_ => { reached = true; return Task.CompletedTask; })(connection);
+            return reached;
+        }
+
+        [Fact]
+        public async Task From_a_public_address_a_banned_known_validator_is_refused_like_anyone_and_an_unbanned_one_is_admitted()
+        {
+            var limits = ValidatorPortLimits(address => address is "203.0.113.20" or "203.0.113.21");
+            Globals.BannedIPs["203.0.113.20"] = new VerifiedXCore.Models.Peers { PeerIP = "203.0.113.20" };
+            Globals.BannedIPs["198.51.100.20"] = new VerifiedXCore.Models.Peers { PeerIP = "198.51.100.20" };
+
+            Assert.False(await GuardLetsThrough(limits, "203.0.113.20"));   // banned, known validator
+            Assert.False(await GuardLetsThrough(limits, "198.51.100.20"));  // banned outsider
+            Assert.True(await GuardLetsThrough(limits, "203.0.113.21"));    // known validator
+            Assert.True(await GuardLetsThrough(limits, "198.51.100.21"));   // outsider
+            Assert.Equal(0, limits.HeldCount()); // each place was given back when its connection ended
         }
 
         /// <summary>

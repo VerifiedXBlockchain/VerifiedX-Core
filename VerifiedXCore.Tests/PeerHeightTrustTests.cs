@@ -196,12 +196,20 @@ namespace VerifiedXCore.Tests
             public static TimeSpan SlowBy;
             /// <summary>The Size the answered block claims for itself (0: none).</summary>
             public static long ClaimedSize;
+            /// <summary>When set, what each peer answers for a height instead (after <see cref="Delay"/>).</summary>
+            public static Func<string, long, Block>? Answer;
+            public static TimeSpan Delay;
 
             public async Task<Block> SendBlock(long previous)
             {
                 var peer = Microsoft.AspNetCore.SignalR.GetHttpContextExtensions.GetHttpContext(Context)!.Request.Query["peer"].ToString();
                 var height = previous + 1;
                 Asked.Enqueue((peer, height));
+                if (Answer != null)
+                {
+                    await Task.Delay(Delay);
+                    return Answer(peer, height);
+                }
                 if (height != AnsweredAtOnce)
                     await Held.Task;
                 else if (peer == Slow)
@@ -397,7 +405,7 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>Peers' hubs on one loopback port (<see cref="BlockPeerHub"/>), and a way to dial one as the node does.</summary>
-        private static (Microsoft.AspNetCore.Hosting.IWebHost Host, Func<string, long, Task<NodeInfo>> Connect, List<HubConnection> Connections) BlockPeers()
+        internal static (Microsoft.AspNetCore.Hosting.IWebHost Host, Func<string, long, Task<NodeInfo>> Connect, List<HubConnection> Connections) BlockPeers()
         {
             var host = new Microsoft.AspNetCore.Hosting.WebHostBuilder()
                 .UseKestrel(options => options.Listen(System.Net.IPAddress.Loopback, 0))
@@ -424,23 +432,40 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public async Task What_a_peer_sent_counts_by_its_measured_length_not_by_the_size_its_block_claims()
+        public async Task A_downloaded_block_counts_once_judged_by_its_measured_length_not_by_the_size_it_claims()
         {
             BlockPeerHub.AnsweredAtOnce = 3_001;
             BlockPeerHub.ClaimedSize = 2_000_000;
+            var priorNodes = Globals.Nodes.ToArray();
             var (host, connect, connections) = BlockPeers();
             try
             {
+                Globals.Nodes.Clear();
                 var node = await connect("10.0.0.1", 3_001);
+                Globals.Nodes[node.NodeIP] = node;
                 var block = await P2PClient.GetBlock(3_001, node);
+                var refused = await P2PClient.GetBlock(3_001, node);
 
                 Assert.NotNull(block);
                 Assert.Equal(2_000_000, block.Size);
+                // Nothing counts before the block is judged.
+                Assert.Equal(0, node.TotalDataSent);
+                Assert.Equal(0, node.SendingBlockTime);
+
+                // Accepted: its length as measured here; refused: its time only.
+                P2PClient.JudgedDownload(block, node.NodeIP, accepted: true);
                 Assert.Equal(BlockStaging.LocalSize(block), node.TotalDataSent);
                 Assert.True(node.TotalDataSent < 10_000);
+                P2PClient.JudgedDownload(refused, node.NodeIP, accepted: false);
+                Assert.Equal(BlockStaging.LocalSize(block), node.TotalDataSent);
+                // Judged once.
+                P2PClient.JudgedDownload(block, node.NodeIP, accepted: true);
+                Assert.Equal(BlockStaging.LocalSize(block), node.TotalDataSent);
             }
             finally
             {
+                Globals.Nodes.Clear();
+                foreach (var (ip, n) in priorNodes) Globals.Nodes[ip] = n;
                 BlockPeerHub.ClaimedSize = 0;
                 foreach (var connection in connections) await connection.DisposeAsync();
                 await host.StopAsync(TimeSpan.FromSeconds(2));

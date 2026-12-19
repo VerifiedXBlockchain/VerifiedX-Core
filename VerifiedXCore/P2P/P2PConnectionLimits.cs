@@ -55,18 +55,17 @@ namespace VerifiedXCore.P2P
         public const int ValidatorPortKnownTotal = 100;
 
         /// <summary>
-        /// The limits the running validator port enforces. A known validator's or caster's banned address is still
-        /// admitted there: the validator hub lifts such a ban when the address connects (P2PValidatorServer).
+        /// The limits the running validator port enforces. A banned address gets no connection there, whoever it is, as
+        /// the port's request pipeline already refused it (UseQuietCutOffBodies).
         /// </summary>
         public static readonly P2PConnectionLimits ValidatorPort = new(PerSource, PerIPv6Site, ValidatorPortTotal, ValidatorPortKnownTotal,
-            IsKnownValidatorOrCaster, admitsBannedKnown: true);
+            IsKnownValidatorOrCaster);
 
         private readonly int _perSource;
         private readonly int _perIPv6Site;
         private readonly Budget _others;
         private readonly Budget _known;
         private readonly Func<string, bool> _isKnown;
-        private readonly bool _admitsBannedKnown;
         private readonly object _gate = new();
         private readonly Dictionary<string, List<Held>> _bySource = new(StringComparer.Ordinal);
         private readonly Dictionary<string, int> _bySite = new(StringComparer.Ordinal);
@@ -93,10 +92,8 @@ namespace VerifiedXCore.P2P
         /// <param name="total">Connections every source that is not known may hold together.</param>
         /// <param name="knownTotal">Connections the addresses <paramref name="isKnown"/> names may hold together.</param>
         /// <param name="isKnown">Whether an address (<see cref="RemoteIp.Text"/> form) is a known validator's or caster's.</param>
-        /// <param name="admitsBannedKnown">Whether a banned address that <paramref name="isKnown"/> names is still admitted.</param>
-        internal P2PConnectionLimits(int perSource, int perIPv6Site, int total, int knownTotal, Func<string, bool>? isKnown = null, bool admitsBannedKnown = false)
+        internal P2PConnectionLimits(int perSource, int perIPv6Site, int total, int knownTotal, Func<string, bool>? isKnown = null)
         {
-            _admitsBannedKnown = admitsBannedKnown;
             _perSource = perSource;
             _perIPv6Site = perIPv6Site;
             _others = new Budget(total);
@@ -161,13 +158,12 @@ namespace VerifiedXCore.P2P
             var source = RemoteIp.Group(remote, v4Bits: 32, v6Bits: 64)!;
             var site = remote!.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6 && !remote.IsIPv4MappedToIPv6
                 ? RemoteIp.Group(remote, v6Bits: 48) : null;
-            var known = _isKnown(address);
-            var budget = known ? _known : _others;
+            var budget = _isKnown(address) ? _known : _others;
             lock (_gate)
             {
                 // Read under the gate CloseAll takes: a ban recorded before this is seen here, and a connection admitted
                 // before it is in the list CloseAll closes.
-                if (Globals.BannedIPs?.ContainsKey(address) == true && !(known && _admitsBannedKnown)) return null;
+                if (Globals.BannedIPs?.ContainsKey(address) == true) return null;
                 if (budget.Held >= budget.Total) return null;
                 _bySource.TryGetValue(source, out var places);
                 if (places?.Count >= _perSource) return null;

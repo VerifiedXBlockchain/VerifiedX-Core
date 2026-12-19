@@ -431,7 +431,7 @@ namespace VerifiedXCore.Services
                             var AvailableNode = Globals.Nodes.Values.Where(x => x.IsSendingBlock == 0 && RecoverySourcePolicy.IsEligible(x)).OrderByDescending(x => x.NodeHeight).FirstOrDefault();
                             if (AvailableNode != null)
                             {
-                                var DownloadBuffer = BlockDict.AsParallel().Sum(x => x.Value.Sum(b => b.block.Size));
+                                var DownloadBuffer = BlockStaging.StagedBytes();
                                 if (DownloadBuffer > MaxDownloadBuffer)
                                 {
                                     if (TimeUtil.GetTime() - coolDownTime > 30 && taskDict.Keys.Any())
