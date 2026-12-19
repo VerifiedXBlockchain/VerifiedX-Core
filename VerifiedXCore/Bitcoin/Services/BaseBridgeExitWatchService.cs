@@ -234,6 +234,7 @@ namespace VerifiedXCore.Bitcoin.Services
             _behind = false;
             _catchUpSpan = new SpanState();
             _cursorBehind = false;
+            _lastFinal = 0;
             _catchUpFailingBlock = -1;
             _catchUpBlockFailures = 0;
         }
@@ -335,7 +336,7 @@ namespace VerifiedXCore.Bitcoin.Services
             try { return await PollOnceInternal(); }
             finally
             {
-                Volatile.Write(ref _cursorBehind, _behind);
+                Volatile.Write(ref _cursorBehind, CursorBehindBase());
                 PollGate.Release();
                 StartCatchUpIfDue();
             }
@@ -349,8 +350,20 @@ namespace VerifiedXCore.Bitcoin.Services
         internal static int CatchUpReadIntervalMs = 1_000;
         private static int _catchUpRunning;
         private static Task _catchUp = Task.CompletedTask;
-        /// <summary>Whether the cursor was behind Base when the last poll ended (<see cref="_behind"/> as it left it): the catch-up reader yields to it.</summary>
+        /// <summary>
+        /// Whether the cursor was behind Base when the last poll ended: below the newest block the providers held final at
+        /// that poll (<see cref="_lastFinal"/>), whatever the poll made of its range (a failed range leaves it behind). The
+        /// catch-up reader yields to it.
+        /// </summary>
         private static bool _cursorBehind;
+        /// <summary>The newest block BaseRpc.RequiredAgreement providers held final at the last poll that asked them.</summary>
+        private static long _lastFinal;
+
+        private static bool CursorBehindBase()
+        {
+            try { return BridgeExitSyncState.GetOrCreate().LastScannedBlock < Interlocked.Read(ref _lastFinal); }
+            catch (Exception) { return true; } // not read: the reader waits for the next poll
+        }
         /// <summary>The span the catch-up reader reads at: never wider than the cursor's (<see cref="SpanFor"/>), narrowed by its own failures.</summary>
         private static SpanState _catchUpSpan = new();
         private static long _catchUpFailingBlock = -1;
@@ -430,8 +443,11 @@ namespace VerifiedXCore.Bitcoin.Services
         {
             // Newest first: the last stretch a restart reads again is read before an older range kept with it (a burn left
             // out long ago, an old open burn), so a block of that range the providers cannot serve does not hold it up.
+            // The newer range a restart added above the remainder's place is read first, then the remainder from its place.
             var snapshot = BridgeExitSyncState.GetOrCreate();
-            if (snapshot.CatchUpFromBlock is not { } lowest || snapshot.CatchUpToBlock is not { } to) return false;
+            var recent = snapshot.CatchUpRecentToBlock != null;
+            if ((recent ? snapshot.CatchUpRecentFromBlock : snapshot.CatchUpFromBlock) is not { } lowest
+                || (recent ? snapshot.CatchUpRecentToBlock : snapshot.CatchUpToBlock) is not { } to) return false;
             var providers = await BaseRpc.AuthorizingWatchProvidersAsync();
             if (providers.Count < BaseRpc.RequiredAgreement) return false;
             var latest = providers.Select(p => p.Final.Number).OrderByDescending(n => n).ElementAt(BaseRpc.RequiredAgreement - 1);
@@ -440,7 +456,7 @@ namespace VerifiedXCore.Bitcoin.Services
             var from = Math.Max(lowest, to - span + 1);
             var notHandedOn = !Globals.IsBlockCaster;
             var read = await ReadRangeAsync(providers, from, to, span, retrying: false, _ => new SpanState());
-            var step = await ApplyCatchUpAsync(from, to, read, notHandedOn);
+            var step = await ApplyCatchUpAsync(from, to, read, notHandedOn, recent);
             if (step is CatchUpStep.Moved or CatchUpStep.Done)
             {
                 _catchUpSpan.Span = _catchUpSpan.AfterSuccess(span);
@@ -462,7 +478,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 _catchUpBlockFailures = SingleBlockFailuresBeforeSkip - 1;
                 return false;
             }
-            return await ApplyCatchUpAsync(from, to, null, notHandedOn) == CatchUpStep.Moved;
+            return await ApplyCatchUpAsync(from, to, null, notHandedOn, recent) == CatchUpStep.Moved;
         }
 
         /// <summary>
@@ -471,7 +487,7 @@ namespace VerifiedXCore.Bitcoin.Services
         /// kept and handed on; with no <paramref name="read"/>, passes block <paramref name="to"/> to the blocks read
         /// again on their own and moves below it. Nothing moves when the range was changed since it was read.
         /// </summary>
-        private static async Task<CatchUpStep> ApplyCatchUpAsync(long from, long to, RangeRead? read, bool notHandedOn)
+        private static async Task<CatchUpStep> ApplyCatchUpAsync(long from, long to, RangeRead? read, bool notHandedOn, bool recent)
         {
             await PollGate.WaitAsync();
             try
@@ -484,7 +500,8 @@ namespace VerifiedXCore.Bitcoin.Services
                     (_, handlingFailed, readNotHandedOn) = HandOnBurns(state, read);
                     notHandedOn |= readNotHandedOn;
                 }
-                if (state.CatchUpToBlock != to || state.CatchUpFromBlock is not { } lowest)
+                if ((recent ? state.CatchUpRecentToBlock : state.CatchUpToBlock) != to
+                    || (recent ? state.CatchUpRecentFromBlock : state.CatchUpFromBlock) is not { } lowest)
                 {
                     SaveCursorFromPoll(state);
                     return state.CatchUpFromBlock != null ? CatchUpStep.Changed : CatchUpStep.Done;
@@ -512,13 +529,24 @@ namespace VerifiedXCore.Bitcoin.Services
                 }
                 else state.UnreadBlocks.RemoveAll(b => b >= from && b <= to);
 
-                if (from <= lowest)
+                if (from > lowest)
+                {
+                    if (recent) state.CatchUpRecentToBlock = from - 1;
+                    else state.CatchUpToBlock = from - 1;
+                }
+                else if (recent) state.CatchUpRecentFromBlock = state.CatchUpRecentToBlock = null;
+                else if (state.CatchUpRecentToBlock != null)
+                {
+                    // A restart added newer blocks while this range was read to its end: they are what is left.
+                    (state.CatchUpFromBlock, state.CatchUpToBlock) = (state.CatchUpRecentFromBlock, state.CatchUpRecentToBlock);
+                    state.CatchUpRecentFromBlock = state.CatchUpRecentToBlock = null;
+                }
+                else
                 {
                     state.CatchUpFromBlock = state.CatchUpToBlock = null;
-                    _leftOutRereadAt = TimeUtil.GetTime(); // the next look at the left-out range waits from here (ConsumeLeftOut)
+                    _leftOutRereadAt = LeftOutClock(); // the next look at the left-out range waits from here (ConsumeLeftOut)
                     LogUtility.Log($"[BaseBridgeExit] Caught up: Base has been read again down to block {lowest}.", "BaseBridgeExitWatchService.CatchUpAsync");
                 }
-                else state.CatchUpToBlock = from - 1;
                 SaveCursorFromPoll(state);
                 return state.CatchUpFromBlock != null ? CatchUpStep.Moved : CatchUpStep.Done;
             }
@@ -532,7 +560,7 @@ namespace VerifiedXCore.Bitcoin.Services
             try
             {
                 var state = BridgeExitSyncState.GetOrCreate();
-                state.CatchUpFromBlock = state.CatchUpToBlock = null;
+                state.CatchUpFromBlock = state.CatchUpToBlock = state.CatchUpRecentFromBlock = state.CatchUpRecentToBlock = null;
                 BridgeExitSyncState.Save(state);
             }
             catch (Exception) { /* no database open: no reader can be reading one */ }
@@ -646,17 +674,34 @@ namespace VerifiedXCore.Bitcoin.Services
             // Read again by the catch-up reader, not by the cursor: the cursor stays where it is and reads new burns at
             // the head meanwhile, however long the stretch behind it takes.
             AddToCatchUp(state, back + 1, state.LastScannedBlock);
-            LogUtility.Log($"[BaseBridgeExit] Now handling burns: reading Base blocks {state.CatchUpFromBlock} to {state.CatchUpToBlock} again in the background (the cursor stays at {state.LastScannedBlock}).",
+            LogUtility.Log($"[BaseBridgeExit] Now handling burns: reading Base blocks {back + 1} to {state.LastScannedBlock} again in the background (the cursor stays at {state.LastScannedBlock}).",
                 "BaseBridgeExitWatchService.PollOnceInternal");
             SaveCursorFromPoll(state);
         }
 
-        /// <summary>Adds Base blocks <paramref name="from"/> to <paramref name="to"/> to what the catch-up reader reads, as one range with what it has yet to read.</summary>
+        /// <summary>
+        /// Adds Base blocks <paramref name="from"/> to <paramref name="to"/> to what the catch-up reader reads, keeping the
+        /// place it got to. With nothing left to read they are the range (<see cref="BridgeExitSyncState.CatchUpFromBlock"/>).
+        /// Otherwise blocks below that range extend it down, and blocks above its place (its newest block still to read)
+        /// go to a second range read first (<see cref="BridgeExitSyncState.CatchUpRecentFromBlock"/>), joined with any such
+        /// range still unread: the blocks between that place and the cursor that the reader has read are not read again
+        /// unless the new blocks name them. Two ranges at most.
+        /// </summary>
         internal static void AddToCatchUp(BridgeExitSyncState state, long from, long to)
         {
             if (to < from) return;
-            state.CatchUpFromBlock = Math.Min(state.CatchUpFromBlock ?? from, from);
-            state.CatchUpToBlock = Math.Max(state.CatchUpToBlock ?? to, to);
+            if (state.CatchUpFromBlock is not { } lowest || state.CatchUpToBlock is not { } top)
+            {
+                state.CatchUpFromBlock = from;
+                state.CatchUpToBlock = to;
+                state.CatchUpRecentFromBlock = state.CatchUpRecentToBlock = null;
+                return;
+            }
+            if (from < lowest) state.CatchUpFromBlock = from;
+            if (to <= top) return;
+            var above = Math.Max(from, top + 1);
+            state.CatchUpRecentFromBlock = Math.Min(state.CatchUpRecentFromBlock ?? above, above);
+            state.CatchUpRecentToBlock = Math.Max(state.CatchUpRecentToBlock ?? to, to);
         }
 
         /// <summary>
@@ -668,6 +713,10 @@ namespace VerifiedXCore.Bitcoin.Services
         internal static long LeftOutRereadSeconds = 600;
         private static long _leftOutRereadAt;
         private static int _leftOutRereads;
+        /// <summary>The newest block of the left-out range when it was last handed to the reader: the range the wait doubled for.</summary>
+        private static long _leftOutRereadTo = -1;
+        /// <summary>The clock the wait before the left-out range is read again is counted on, in seconds.</summary>
+        internal static Func<long> LeftOutClock = () => TimeUtil.GetTime();
 
         /// <summary>
         /// While the node handles burns and the catch-up reader has nothing left to read, hands it the range of burns left
@@ -686,11 +735,15 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (state.CatchUpFromBlock == null) _leftOutRereads = 0;
                 return;
             }
+            // A burn left out after the range was last handed over (a newer block than it then had) starts the wait over:
+            // the wait doubled for the burns then in it, which stayed open, not for this one.
+            if ((state.LeftOutToBlock ?? from) > _leftOutRereadTo) _leftOutRereads = 0;
             if (!handling || state.CatchUpFromBlock != null) return;
             var wait = Math.Min(RetakeMaxWaitSeconds, LeftOutRereadSeconds << Math.Clamp(_leftOutRereads, 0, 10));
             if (from > state.LastScannedBlock || now - _leftOutRereadAt < wait) return; // above the cursor: the cursor reads it
             _leftOutRereadAt = now;
             _leftOutRereads++;
+            _leftOutRereadTo = state.LeftOutToBlock ?? from;
             var to = Math.Min(state.LeftOutToBlock ?? from, state.LastScannedBlock);
             state.LeftOutFromBlock = state.LeftOutToBlock = null;
             AddToCatchUp(state, from, to);
@@ -989,6 +1042,7 @@ namespace VerifiedXCore.Bitcoin.Services
             _openBurnsPrunedAt = 0;
             _leftOutRereadAt = 0;
             _leftOutRereads = 0;
+            _leftOutRereadTo = -1;
         }
 
         /// <summary>A burn log's place: its transaction and its index (logs of one transaction share a block).</summary>
@@ -1025,6 +1079,7 @@ namespace VerifiedXCore.Bitcoin.Services
             if (providers.Count < BaseRpc.RequiredAgreement)
                 throw new BaseProviderException($"Base cannot be read: {providers.Count} of the configured providers can be read from, and {BaseRpc.RequiredAgreement} are needed");
             var latest = providers.Select(p => p.Final.Number).OrderByDescending(n => n).ElementAt(BaseRpc.RequiredAgreement - 1);
+            Interlocked.Exchange(ref _lastFinal, latest);
             _behind = false;
 
             var state = ReadCursorForPoll();
@@ -1067,7 +1122,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 _openBurnsPrunedAt = pruneNow;
             }
             ConsumeRewind(state, Globals.IsBlockCaster && Globals.IsChainSynced);
-            ConsumeLeftOut(state, Globals.IsBlockCaster && Globals.IsChainSynced, pruneNow);
+            ConsumeLeftOut(state, Globals.IsBlockCaster && Globals.IsChainSynced, LeftOutClock());
             ConsumeRulesFlip(state);
 
             // The cursor says which block was read last, by its hash. When the chain holds another block at that height,

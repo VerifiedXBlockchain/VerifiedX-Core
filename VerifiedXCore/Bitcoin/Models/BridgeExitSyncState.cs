@@ -81,6 +81,14 @@ namespace VerifiedXCore.Bitcoin.Models
         public long? CatchUpToBlock { get; set; }
 
         /// <summary>
+        /// Blocks added above the place the catch-up reader had got to in <see cref="CatchUpFromBlock"/> (a restart's last
+        /// stretch while an older range was being read), oldest and newest; null when there are none. Read first, newest
+        /// first; the older range then goes on from its place (BaseBridgeExitWatchService.AddToCatchUp).
+        /// </summary>
+        public long? CatchUpRecentFromBlock { get; set; }
+        public long? CatchUpRecentToBlock { get; set; }
+
+        /// <summary>
         /// Base blocks the cursor moved past without their logs being read: the providers failed on the block alone many
         /// times while they read the next. Each is read again on its own until enough providers read it, and is cleared
         /// only by a read made while the node is a caster that kept and handed on every burn in it (that read, or the
