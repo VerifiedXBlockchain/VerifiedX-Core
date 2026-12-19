@@ -1850,6 +1850,66 @@ namespace VerifiedXCore.Data
             }
         }
 
+        /// <summary>
+        /// From Globals.CsReportV3RulesHeight: a recovery's VFX and token balances move from the reserve to the recovery
+        /// address, the reserve's row written first and the recovery row once, so a write that fails can never leave the
+        /// credit standing beside the reserve's balance. The tokens the recovery address already holds merge first, then new
+        /// ones in UID order while it holds fewer than LedgerIntegrityRules.MaxTokenAccounts, its entries that hold nothing
+        /// making room once it is full: the rest stay on the reserve, balances kept, for a later Recover() once the address
+        /// has sent tokens on (refusing the recovery would let anyone who fills the address with dust tokens
+        /// hold the VFX back). A reserve that names itself moves nothing.
+        /// </summary>
+        /// <summary>Runs between a recovery's debit of the reserve and its credit of the recovery address, in tests.</summary>
+        internal static Action? BeforeRecoveryCreditForTests;
+
+        private static async Task MoveReserveBalancesDebitFirst(AccountStateTrei rsrv, AccountStateTrei? recovery, string recoveryAddress, string stateRoot,
+            long height, LiteDB.ILiteCollection<AccountStateTrei> stDb)
+        {
+            if (string.Equals(rsrv.Key, recoveryAddress, StringComparison.Ordinal)) return;
+            var credit = rsrv.Balance;
+            List<TokenAccount>? tokens = recovery?.TokenAccounts;
+            if (height >= Globals.PathAuditRulesHeight && rsrv.TokenAccounts?.Count > 0)
+            {
+                tokens ??= new List<TokenAccount>();
+                var moving = rsrv.TokenAccounts.Where(t => t != null && t.Balance > 0M)
+                    .OrderBy(t => tokens.Any(h => h.SmartContractUID == t.SmartContractUID) ? 0 : 1)
+                    .ThenBy(t => t.SmartContractUID, StringComparer.Ordinal).ToList();
+                foreach (var token in moving)
+                {
+                    var held = tokens.FirstOrDefault(h => h.SmartContractUID == token.SmartContractUID);
+                    // Full: entries the recovery address holds nothing in (sent on, burned) make room first. A transfer or
+                    // burn leaves its entry, so without this a full address could never take the rest.
+                    if (held == null && tokens.Count >= LedgerIntegrityRules.MaxTokenAccounts)
+                        tokens.RemoveAll(h => h != null && h.Balance == 0M && h.LockedBalance == 0M);
+                    if (held != null)
+                        held.Balance += token.Balance;
+                    else if (tokens.Count < LedgerIntegrityRules.MaxTokenAccounts)
+                        tokens.Add(TokenAccount.CreateTokenAccount(token.SmartContractUID, token.TokenName, token.TokenTicker, token.Balance, token.DecimalPlaces));
+                    else
+                        continue;                                                   // no room: it stays on the reserve
+                    token.Balance = 0M;
+                }
+            }
+
+            rsrv.Balance = 0.0M;
+            rsrv.LockedBalance = 0.0M;
+            await Written(stDb.UpdateSafeAsync(rsrv), "rsrvAccount");
+            BeforeRecoveryCreditForTests?.Invoke();
+
+            if (recovery != null)
+            {
+                recovery.Balance += credit;
+                recovery.TokenAccounts = tokens;
+                await Written(stDb.UpdateSafeAsync(recovery), "_stateTreiRecovery");
+            }
+            else
+            {
+                var row = new AccountStateTrei { Key = recoveryAddress, Nonce = 0, Balance = credit, StateRoot = stateRoot };
+                if (tokens != null) row.TokenAccounts = tokens;
+                await Written(stDb.InsertSafeAsync(row), "acctStateTreiTo");
+            }
+        }
+
         private static async Task RecoverReserveAccountTx(string? _recoveryAddress, string _fromAddress, string stateRoot, bool keepTransfersPending = false, long height = 0, long blockTimestamp = 0)
         {
             try
@@ -2063,51 +2123,57 @@ namespace VerifiedXCore.Data
                 var rsrvAccount = GetSpecificAccountStateTrei(_fromAddress);
                 var _stateTreiRecovery = GetSpecificAccountStateTrei(_recoveryAddress);
 
-                if (_stateTreiRecovery != null)
-                {
-                    _stateTreiRecovery.Balance += rsrvAccount.Balance;
-                    if (stDb != null)
-                        await Written(stDb.UpdateSafeAsync(_stateTreiRecovery), "_stateTreiRecovery");
-                }
+                if (height >= Globals.CsReportV3RulesHeight)
+                    await MoveReserveBalancesDebitFirst(rsrvAccount, _stateTreiRecovery, _recoveryAddress!, stateRoot, height, stDb);
                 else
                 {
-                    var acctStateTreiTo = new AccountStateTrei
-                    {
-                        Key = _recoveryAddress,
-                        Nonce = 0,
-                        Balance = rsrvAccount.Balance, //subtract from the address
-                        StateRoot = stateRoot
-                    };
 
-                    if (stDb != null)
-                        await Written(stDb.InsertSafeAsync(acctStateTreiTo), "acctStateTreiTo");
-                }
-
-                // From the path-audit rules a reserve moves no token (round 9's rule), so its token balances go with the
-                // recovery too, or they were frozen for good (fifth review, round 28).
-                if (height >= Globals.PathAuditRulesHeight && rsrvAccount.TokenAccounts?.Count > 0)
-                {
-                    var recoveryRow = GetSpecificAccountStateTrei(_recoveryAddress);
-                    if (recoveryRow != null)
+                    if (_stateTreiRecovery != null)
                     {
-                        recoveryRow.TokenAccounts ??= new List<TokenAccount>();
-                        foreach (var token in rsrvAccount.TokenAccounts.Where(t => t != null && t.Balance > 0M))
-                        {
-                            var held = recoveryRow.TokenAccounts.FirstOrDefault(t => t.SmartContractUID == token.SmartContractUID);
-                            if (held == null)
-                                recoveryRow.TokenAccounts.Add(TokenAccount.CreateTokenAccount(token.SmartContractUID, token.TokenName, token.TokenTicker, token.Balance, token.DecimalPlaces));
-                            else
-                                held.Balance += token.Balance;
-                            token.Balance = 0M;
-                        }
-                        await Written(stDb.UpdateSafeAsync(recoveryRow), "recoveryRow tokens");
+                        _stateTreiRecovery.Balance += rsrvAccount.Balance;
+                        if (stDb != null)
+                            await Written(stDb.UpdateSafeAsync(_stateTreiRecovery), "_stateTreiRecovery");
                     }
+                    else
+                    {
+                        var acctStateTreiTo = new AccountStateTrei
+                        {
+                            Key = _recoveryAddress,
+                            Nonce = 0,
+                            Balance = rsrvAccount.Balance, //subtract from the address
+                            StateRoot = stateRoot
+                        };
+
+                        if (stDb != null)
+                            await Written(stDb.InsertSafeAsync(acctStateTreiTo), "acctStateTreiTo");
+                    }
+
+                    // From the path-audit rules a reserve moves no token (round 9's rule), so its token balances go with the
+                    // recovery too, or they were frozen for good (fifth review, round 28).
+                    if (height >= Globals.PathAuditRulesHeight && rsrvAccount.TokenAccounts?.Count > 0)
+                    {
+                        var recoveryRow = GetSpecificAccountStateTrei(_recoveryAddress);
+                        if (recoveryRow != null)
+                        {
+                            recoveryRow.TokenAccounts ??= new List<TokenAccount>();
+                            foreach (var token in rsrvAccount.TokenAccounts.Where(t => t != null && t.Balance > 0M))
+                            {
+                                var held = recoveryRow.TokenAccounts.FirstOrDefault(t => t.SmartContractUID == token.SmartContractUID);
+                                if (held == null)
+                                    recoveryRow.TokenAccounts.Add(TokenAccount.CreateTokenAccount(token.SmartContractUID, token.TokenName, token.TokenTicker, token.Balance, token.DecimalPlaces));
+                                else
+                                    held.Balance += token.Balance;
+                                token.Balance = 0M;
+                            }
+                            await Written(stDb.UpdateSafeAsync(recoveryRow), "recoveryRow tokens");
+                        }
+                    }
+
+                    rsrvAccount.Balance = 0.0M;
+                    rsrvAccount.LockedBalance = 0.0M;
+
+                    await Written(stDb.UpdateSafeAsync(rsrvAccount), "rsrvAccount");
                 }
-
-                rsrvAccount.Balance = 0.0M;
-                rsrvAccount.LockedBalance = 0.0M;
-
-                await Written(stDb.UpdateSafeAsync(rsrvAccount), "rsrvAccount");
 
                 var _scDb = SmartContractStateTrei.GetSCST();
 
