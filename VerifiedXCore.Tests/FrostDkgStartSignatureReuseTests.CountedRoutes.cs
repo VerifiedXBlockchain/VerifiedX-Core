@@ -350,25 +350,54 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// Uses the count every network without one of its own shares: bad reads of a held session from four networks.
-        /// Returns the session's id.
+        /// Uses the count every network without one of its own shares, as failed checks from four networks would: no route
+        /// for a session this node holds counts there any more, so it is filled here. Returns the id of a ceremony held here.
         /// </summary>
         private async Task<string> SharedCountUsed(TestServer server)
         {
             var id = (await StartedCeremony(server)).SessionId;
-            var path = $"/frost/dkg/result/{id}";
-            Action<IHeaderDictionary> Bad() => h =>
+            for (var n = 0; n < FrostSignatureChecks.FailuresAMinuteFromOthers / FrostSignatureChecks.FailuresPerSourceAMinute; n++)
+                for (var i = 0; i < FrostSignatureChecks.FailuresPerSourceAMinute; i++)
+                    Assert.NotNull(FrostSignatureChecks.TryReserve(new FrostSignatureChecks.Source($"net:203.0.{200 + n}.0/24", Shared: true)));
+            Assert.Null(FrostSignatureChecks.TryReserve(new FrostSignatureChecks.Source("net:192.0.2.0/24", Shared: true)));
+            return id;
+        }
+
+        /// <summary>
+        /// A session kept from a copy of its leader's start sent from another address: bad reads naming the leader, from
+        /// four networks, are each refused past their own network's count, and use no count another network has. The
+        /// leader's node, from its own address, then has its Round 1 read checked and answered, so it is not left out.
+        /// </summary>
+        [Fact]
+        public async Task ASessionKeptFromACopy_TheLeadersRound1ReadIsAnswered_AfterBadReadsFromFourNetworks()
+        {
+            using var server = await ParticipantServer();
+            using var gate = new SignedStartsFrom(Globals.LastBlock.Height + 1);
+            using var checks = new CountedChecks();
+            var start = NetworkStart(FrostDkgAttestation.NewContractUid(Leader.Address));
+            Assert.Equal(HttpStatusCode.OK, (await SendFrom(server, "198.18.0.77", "POST", "/frost/dkg/start", body: JsonConvert.SerializeObject(start))).Status);
+            _opened.Add(start.SessionId);
+            Assert.Equal(HttpStatusCode.OK, (await SendFrom(server, StartedFrom, "POST", "/frost/dkg/start", body: JsonConvert.SerializeObject(start))).Status);
+            var id = start.SessionId;
+            var path = $"/frost/dkg/round1/{id}";
+            Action<IHeaderDictionary> Read(V signer) => h =>
             {
                 var t = TimeUtil.GetTime();
                 h[FrostReadAuth.CallerHeader] = Leader.Address; h[FrostReadAuth.TimestampHeader] = t.ToString();
-                h[FrostReadAuth.SignatureHeader] = SignedBy(Unfunded, FrostReadAuth.Message(FrostReadAuth.DkgResult, id, Leader.Address, t));
+                h[FrostReadAuth.SignatureHeader] = SignedBy(signer, FrostReadAuth.Message(FrostReadAuth.DkgRound1, id, Leader.Address, t));
                 h["Sec-Fetch-Site"] = "cross-site";
             };
-            for (var n = 0; n < FrostSignatureChecks.FailuresAMinuteFromOthers / FrostSignatureChecks.FailuresPerSourceAMinute; n++)
+
+            var networks = FrostSignatureChecks.FailuresAMinuteFromOthers / FrostSignatureChecks.FailuresPerSourceAMinute;
+            for (var n = 0; n < networks; n++)
+            {
                 for (var i = 0; i < FrostSignatureChecks.FailuresPerSourceAMinute; i++)
-                    Assert.Equal(HttpStatusCode.Forbidden, (await SendFrom(server, $"203.0.{200 + n}.1", "GET", path, Bad())).Status);
-            Assert.Equal(HttpStatusCode.TooManyRequests, (await SendFrom(server, "192.0.2.1", "GET", path, Bad())).Status);
-            return id;
+                    Assert.Equal(HttpStatusCode.Forbidden, (await SendFrom(server, $"203.0.{200 + n}.1", "GET", path, Read(Unfunded))).Status);
+                Assert.Equal(HttpStatusCode.TooManyRequests, (await SendFrom(server, $"203.0.{200 + n}.2", "GET", path, Read(Unfunded))).Status);
+            }
+
+            var leaders = await SendFrom(server, StartedFrom, "GET", path, Read(Leader));
+            Assert.True(leaders.Status == HttpStatusCode.OK, $"{leaders.Status} {leaders.Body}");
         }
 
         private const string Shared = "192.0.2.1";
@@ -453,8 +482,8 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A connection the FROST server placed as a funded validator's (FrostConnectionLimits) has a count of its own: its
-        /// reads are checked while every other network shares a count that is used, and once its own is used they are
-        /// refused unchecked. The same address without that place is counted with the others.
+        /// reads are checked while its network's count is used by another of its addresses, and once its own is used they
+        /// are refused unchecked. The same address without that place is counted with its network.
         /// </summary>
         [Fact]
         public async Task AConnectionPlacedAsAFundedValidators_HasItsOwnCount()
@@ -468,17 +497,17 @@ namespace VerifiedXCore.Tests
             using var place = limits.TryAdmit(IPAddress.Parse(validatorIp));
             Assert.NotNull(place);
             Assert.NotNull(place!.ValidatorAddress);
-            var id = await SharedCountUsed(server);
+            var id = (await StartedCeremony(server)).SessionId;
             var path = $"/frost/dkg/result/{id}";
 
-            async Task<(HttpStatusCode Status, string Body)> BadRead(bool placed)
+            async Task<(HttpStatusCode Status, string Body)> BadRead(bool placed, string from = validatorIp)
             {
                 var context = await server.SendAsync(c =>
                 {
                     var t = TimeUtil.GetTime();
                     c.Request.Method = "GET";
                     c.Request.Path = path;
-                    c.Connection.RemoteIpAddress = IPAddress.Parse(validatorIp);
+                    c.Connection.RemoteIpAddress = IPAddress.Parse(from);
                     if (placed) c.Features.Set(place);
                     c.Request.Headers[FrostReadAuth.CallerHeader] = Leader.Address;
                     c.Request.Headers[FrostReadAuth.TimestampHeader] = t.ToString();
@@ -489,6 +518,8 @@ namespace VerifiedXCore.Tests
                 return ((HttpStatusCode)context.Response.StatusCode, await reader.ReadToEndAsync());
             }
 
+            for (var i = 0; i < FrostSignatureChecks.FailuresPerSourceAMinute; i++)
+                Assert.Equal(HttpStatusCode.Forbidden, (await BadRead(placed: false, from: "198.51.100.31")).Status);
             Assert.Equal(HttpStatusCode.TooManyRequests, (await BadRead(placed: false)).Status);
             for (var i = 0; i < FrostSignatureChecks.FailuresPerSourceAMinute; i++)
                 Assert.Equal(HttpStatusCode.Forbidden, (await BadRead(placed: true)).Status);
