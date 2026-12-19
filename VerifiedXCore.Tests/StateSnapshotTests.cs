@@ -1259,11 +1259,12 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// The bridge's locks, exits, redeemed burns and refunds are kept for good: a cycle copies only the rows written since
-        /// its slot was taken, a failed exit's record deleted later leaves the slot by its deletion record, and the slot
-        /// restores the rows as they stood.
+        /// its slot was taken; a failed exit's record, deleted and written again under its burn when the burn is exited
+        /// again (as the exit's apply does, in one block), is in the slot as written again, not removed by its deletion
+        /// record; and the slot restores the rows as they stood.
         /// </summary>
         [Fact]
-        public async Task BridgeRows_AreCopiedByStamp_AndADeletedExitRecordLeavesTheSlot()
+        public async Task BridgeRows_AreCopiedByStamp_AndAFailedExitsRecordWrittenAgainByItsReExit_IsTheOneTheSlotHolds()
         {
             var priorBlocks = DbContext.DB;
             DbContext.DB = _live;
@@ -1295,13 +1296,16 @@ namespace VerifiedXCore.Tests
             marked["EvmDestination"] = "left in place";
             locksInSlot.Update(marked);
 
-            // Block 65 draws on one lock, adds one, redeems a burn and re-exits the failed burn's record away.
+            // Block 65 draws on one lock, adds one, redeems a burn and exits the failed burn again: the exit's apply deletes the
+            // failed record and writes the new exit's record under the same burn.
             WriteAt(65, () =>
             {
                 Assert.True(Bitcoin.Models.VBTCBridgeLockState.ApplyPartialUnlock("drawn-later", 0.0004M, 40_000));
                 Assert.Equal(Bitcoin.Models.VBTCBridgeLockState.LockInsert.Inserted, InsertLock("new-at-65"));
                 Assert.True(Bitcoin.Models.VBTCBridgeConsumedBurn.TryMarkConsumed("0x" + new string('c', 64), "POOL", "vfx-c", 65));
                 Assert.True(Bitcoin.Models.VBTCBridgeBtcExitState.DeleteFailedRecord(failedBurn));
+                Assert.True(Bitcoin.Models.VBTCBridgeBtcExitState.TryInsert(new Bitcoin.Models.VBTCBridgeBtcExitState
+                    { BaseBurnTxHash = failedBurn, LockId = "drawn-later", ExitTxHash = "re-exit-at-65" }));
             });
 
             await AnchoredCycle(70);
@@ -1312,11 +1316,13 @@ namespace VerifiedXCore.Tests
             Assert.Equal("left in place", locksInSlot.FindById("untouched")["EvmDestination"].AsString); // not copied again
             Assert.Equal(40_000, locksInSlot.FindById("drawn-later")["UnlockedAmountSats"].AsInt64);
             Assert.NotNull(locksInSlot.FindById("new-at-65"));
-            Assert.Equal(0, _snap.GetCollection($"s{rolled.SlotId}_bridgeexits").Count());
+            var exitInSlot = Assert.Single(_snap.GetCollection($"s{rolled.SlotId}_bridgeexits").FindAll());
+            Assert.Equal("re-exit-at-65", exitInSlot["ExitTxHash"].AsString);              // the record written again, not the failed one
             Assert.Equal(2, _snap.GetCollection($"s{rolled.SlotId}_bridgeburns").Count());
             Assert.Equal(1, _snap.GetCollection($"s{rolled.SlotId}_bridgerefunds").Count());
             // The slot that did not roll still holds block 50's rows.
-            Assert.Equal(1, _snap.GetCollection($"s{stale.SlotId}_bridgeexits").Count());
+            Assert.StartsWith(Bitcoin.Models.VBTCBridgeBtcExitState.FailedMarkerPrefix,
+                Assert.Single(_snap.GetCollection($"s{stale.SlotId}_bridgeexits").FindAll())["BtcTxHash"].AsString); // still the failed one
             Assert.Equal(0, _snap.GetCollection($"s{stale.SlotId}_bridgelocks").FindById("drawn-later")["UnlockedAmountSats"].AsInt64);
 
             // Restored, the bridge holds the rows block 70 left (the mark aside).
@@ -1327,7 +1333,10 @@ namespace VerifiedXCore.Tests
             Assert.True(StateSnapshotService.RestoreSlotToLive(rolled.SlotId));
             Assert.Equal(3, liveLocks.Count());
             Assert.Equal(40_000, Bitcoin.Models.VBTCBridgeLockState.GetByLockId("drawn-later")!.UnlockedAmountSats);
-            Assert.Null(Bitcoin.Models.VBTCBridgeBtcExitState.GetByBurnHash(failedBurn));
+            var restoredExit = Bitcoin.Models.VBTCBridgeBtcExitState.GetByBurnHash(failedBurn);
+            Assert.NotNull(restoredExit);
+            Assert.False(restoredExit!.IsFailedRecord);
+            Assert.Equal("re-exit-at-65", restoredExit.ExitTxHash);
             Assert.True(Bitcoin.Models.VBTCBridgeConsumedBurn.IsConsumed("0x" + new string('c', 64)));
             Assert.NotNull(Bitcoin.Models.VBTCBridgeRefundState.Get("refund-1"));
             }

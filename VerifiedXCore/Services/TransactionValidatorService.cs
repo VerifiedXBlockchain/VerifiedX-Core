@@ -411,12 +411,37 @@ namespace VerifiedXCore.Services
                         return (false, "This transactions hash is not equal to the private hash.");
                     if (SignatureError(txRequest) is { } shieldSignatureError)
                         return (false, shieldSignatureError);
+                    // ... its sender has an account, which its own validator refuses it without in the same words (so only
+                    // the order of refusals changes), and it names no more inputs than a transfer may (EntryLimitRefusal,
+                    // from Globals.TransferInputsCapHeight) and, from Globals.ShieldContractsNamedHeight, no more contracts
+                    // than an unshield or private transfer may (a new rule): a shield from a fresh key or carrying many
+                    // entries no longer has what its data names looked up first.
+                    if (StateData.GetSpecificAccountStateTrei(txRequest.FromAddress) == null)
+                        return (false, NewAccountNoBalanceReason);
+                    if (EntryLimitRefusal(txRequest, dataReaderHeight) is { } shieldEntryLimitRefusal)
+                        return (false, shieldEntryLimitRefusal);
+                    if (dataReaderHeight >= Globals.ShieldContractsNamedHeight
+                        && LedgerIntegrityRules.ReferencedContractUids(txRequest, anyValue: true).Count > PrivateTransactionValidatorService.MaxContractsNamed)
+                        return (false, PrivateTransactionValidatorService.TooManyShieldContractsNamedReason);
                 }
                 // An unshield or private transfer is authorized only by its proof, checked last: from the height, the
                 // contracts its Data names are counted before any is looked up (a new rule, not a reordering).
-                else if (dataReaderHeight >= Globals.PrivateTxContractsNamedHeight
-                    && LedgerIntegrityRules.ReferencedContractUids(txRequest).Count > PrivateTransactionValidatorService.MaxContractsNamed)
-                    return (false, PrivateTransactionValidatorService.TooManyContractsNamedReason);
+                else
+                {
+                    // From Globals.PrivateTxEntryLimitsHeight, before any lookup: no more inputs than a transfer may carry
+                    // (the holder limit reads them as a transfer's and looks up the vault of each), and the contracts counted
+                    // whatever their fields' values (a number is read as a UID and looked up). New rules.
+                    if (dataReaderHeight >= Globals.PrivateTxEntryLimitsHeight)
+                    {
+                        if (TransferInputsRead(txRequest) is { Count: > Bitcoin.Services.VBTCService.MaxMultiTransferInputs })
+                            return (false, $"A vBTC transfer carries at most {Bitcoin.Services.VBTCService.MaxMultiTransferInputs} inputs.");
+                        if (LedgerIntegrityRules.ReferencedContractUids(txRequest, anyValue: true).Count > PrivateTransactionValidatorService.MaxContractsNamed)
+                            return (false, PrivateTransactionValidatorService.TooManyContractsNamedReason);
+                    }
+                    if (dataReaderHeight >= Globals.PrivateTxContractsNamedHeight
+                        && LedgerIntegrityRules.ReferencedContractUids(txRequest).Count > PrivateTransactionValidatorService.MaxContractsNamed)
+                        return (false, PrivateTransactionValidatorService.TooManyContractsNamedReason);
+                }
             }
             else if (VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(txRequest.TransactionType))
             {
@@ -1360,7 +1385,7 @@ namespace VerifiedXCore.Services
                                             if (blockHeight == null && !blockDownloads && !blockVerify
                                                 && (Globals.LastBlock?.Height ?? 0) + 1 >= Globals.VoteTopicRulesHeight
                                                 && LedgerIntegrityRules.TokenVoteKey(txRequest, dataReaderHeight) is { } voteKey
-                                                && TransactionData.GetPool().Find(x => x.FromAddress == txRequest.FromAddress && x.Hash != txRequest.Hash).Any(p => LedgerIntegrityRules.TokenVoteKey(p, dataReaderHeight) == voteKey))
+                                                && TransactionData.WaitingTokenVoteKeys(txRequest, dataReaderHeight).Contains(voteKey))
                                                 return (txResult, $"{LedgerIntegrityRules.TokenVotedTwiceInBlock}: this holder's vote on this topic is already pending.");
 
                                             break;
