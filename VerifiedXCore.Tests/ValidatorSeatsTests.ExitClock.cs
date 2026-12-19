@@ -99,5 +99,45 @@ namespace VerifiedXCore.Tests
             }
             finally { Globals.CeremonyLivenessHeight = prior; }
         }
+
+        /// <summary>
+        /// A seat suspended at 900 that returns, enters, and is suspended again before it has served a whole exit time keeps
+        /// its clock from 900: silent from there, it is out at 1,100 from the height, not 200 blocks after the later suspension.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ASeatSuspendedAgainAfterItReturned_ExitsOnItsFirstSuspensionsClock_FromTheHeight(bool rule)
+        {
+            var prior = Globals.CeremonyLivenessHeight;
+            try
+            {
+                Globals.CeremonyLivenessHeight = rule ? Seats : long.MaxValue;
+                await EightSeats();
+                var flapping = _old[7];
+                await Apply(850, Heartbeats(_old.Take(7)));
+                await Apply(900);                                         // suspended
+                await Apply(950, Heartbeats(_old.Take(8)));
+                await Apply(1_000, Heartbeats(_old.Take(7)));             // back in the queue
+                var row = ValidatorSeats.Row(flapping.Address)!;
+                // Suspended again (as at a later change point), its earlier clock kept.
+                row.State = SeatState.Suspended;
+                row.SuspendedAtHeight = 1_000;
+                row.Returning = false;
+                Data.DbContext.DB_BtcAttest.GetCollection<ValidatorSeatRow>(ValidatorSeats.Collection).Upsert(row);
+                Assert.Equal(rule ? 900 : (long?)null, row.ExitClockFromHeight);
+                await Apply(1_050, Heartbeats(_old.Take(7)));
+                await Apply(1_100, Heartbeats(_old.Take(7)));
+                var after = ValidatorSeats.Row(flapping.Address)!;
+                Assert.Equal(rule ? SeatState.Out : SeatState.Suspended, after.State);
+                if (!rule)
+                {
+                    await Apply(1_150, Heartbeats(_old.Take(7)));
+                    await Apply(1_200, Heartbeats(_old.Take(7)));
+                    Assert.Equal(SeatState.Out, ValidatorSeats.Row(flapping.Address)!.State);   // 200 after the later suspension
+                }
+            }
+            finally { Globals.CeremonyLivenessHeight = prior; }
+        }
     }
 }

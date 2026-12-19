@@ -442,9 +442,12 @@ namespace VerifiedXCore.Services
                             row.Returning = true;
                             Save(row, db);
                         }
-                        else if (row.State == SeatState.Suspended && row.LeaveRequestedAtHeight == 0 && height - row.SuspendedAtHeight >= Globals.SeatSuspendedExitBlocks)
+                        else if (row.State == SeatState.Suspended && row.LeaveRequestedAtHeight == 0
+                                 && (height - row.SuspendedAtHeight >= Globals.SeatSuspendedExitBlocks || ExitClockRanOut(row, height)))
                         {
-                            // Silent this long after its suspension: treated as an exit, and only now off the reference.
+                            // Silent this long after its suspension: treated as an exit, and only now off the reference. From
+                            // the liveness height the time is counted from its first suspension when it returned since and was
+                            // suspended again (ExitClockFromHeight): a later suspension does not push its exit back.
                             row.State = SeatState.Out;
                             Save(row, db);
                         }
