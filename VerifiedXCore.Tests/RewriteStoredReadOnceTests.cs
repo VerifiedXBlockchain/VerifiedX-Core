@@ -605,6 +605,18 @@ namespace VerifiedXCore.Tests
                 var kept = LedgerIntegrityRules.WithinContractReadBudget(rewrites.Append(plain).ToList(), Gate);
                 Assert.Equal(new[] { rewrites[0].Hash, rewrites[1].Hash }, kept.Select(t => t.Hash));
                 Assert.Equal(rewrites, LedgerIntegrityRules.WithinContractReadBudget(rewrites, Gate - 1));    // below the height: all
+
+                // A body under a key spelled with escapes is read, and counted, as validation reads it.
+                var escaped = new Transaction { FromAddress = _stranger.Address, Hash = "escaped", TransactionType = rewrites[0].TransactionType, Data = rewrites[0].Data.Replace("\"Data\"", "\"\\u0044ata\"") };
+                Assert.DoesNotContain("\"Data\"", escaped.Data);
+                var priorSpelling = Globals.ContractBodyKeySpellingHeight;
+                Globals.ContractBodyKeySpellingHeight = Gate;                                // as blocks read the key from its height
+                try
+                {
+                    Globals.MaxBlockContractReadWork = each[0] * 10 / 9 - 10;               // nine tenths of it: less than one body
+                    Assert.Empty(LedgerIntegrityRules.WithinContractReadBudget(new List<Transaction> { escaped }, Gate));
+                }
+                finally { Globals.ContractBodyKeySpellingHeight = priorSpelling; }
             }
             finally { (Globals.ContractBlockReadBudgetHeight, Globals.MaxBlockContractReadWork) = prior; }
         }
