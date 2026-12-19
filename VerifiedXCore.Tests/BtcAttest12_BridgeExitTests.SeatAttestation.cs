@@ -218,7 +218,7 @@ namespace VerifiedXCore.Tests
                 reads = 0;
                 var together = await Task.WhenAll(Task.Run(() => BurnAttestations.SignAsync(claim, 1, spent)), Task.Run(() => BurnAttestations.SignAsync(claim, 1, Signers[2].Address)));
                 // The spent asker is refused, or shares the other's read when that began first: it costs a read either way.
-                Assert.True(together[0].Signature != null || (together[0].Refusal ?? "").Contains("this asker's requests"), together[0].Refusal);
+                Assert.True(together[0].Signature != null || (together[0].Refusal ?? "").Contains("this asker's"), together[0].Refusal); // its share, or its misses
                 Assert.True(together[1].Signature != null, together[1].Refusal);
                 Assert.Equal(1, reads);
             }
