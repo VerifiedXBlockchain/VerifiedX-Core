@@ -385,56 +385,51 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// At the ceiling (512 participants, commitments as long as a two-thirds threshold makes them), with every participant
-        /// serving its own commitment, every participant is served by its manifest within the manifest's part of Round 2 over
-        /// a leader uplink of 20 Mbit/s, where posting the whole set to each (about 6 GB) needs about 570 Mbit/s within the
-        /// 90 s client timeout. The uplink is one pipe the leader's posts share; the test runs ten times faster than the real
-        /// case (200 Mbit/s against a 2 s part). Each member that serves no commitment of its own is carried in every
-        /// manifest (about 25 KB each at this size), so the uplink this needs grows with those members.
+        /// serving its own commitment, what the leader posts in Round 2 goes out over a 20 Mbit/s uplink within the 20 s
+        /// manifest part of the round: every participant is served by one manifest and none by the whole set, where posting
+        /// the whole set to each (about 6 GB) needs about 570 Mbit/s within the 90 s client timeout. Measured on the bytes the
+        /// leader actually posts, sent one after another through one pipe at that rate (simulated time, so the result does not
+        /// depend on the machine's load). Each member that serves no commitment of its own is carried in every manifest
+        /// (about 25 KB each at this size), so the uplink this needs grows with those members.
         /// </summary>
         [Fact]
         public async Task AtTheCeiling_WithEveryParticipantServingItsOwn_EveryParticipantIsServedByItsManifest_OverAConstrainedLeaderUplink()
         {
             const int n = VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.MaxParticipants;
             const int t = n * 2 / 3 + 1;
-            const double bytesPerSecond = 200_000_000 / 8.0;                     // 20 Mbit/s, ten times faster
-            var priorBudget = FrostMPCService.ManifestShareOfDkgRound2;
-            FrostMPCService.ManifestShareOfDkgRound2 = TimeSpan.FromSeconds(2);   // the real 20 s, ten times faster
-            try
+            const double uplinkBytesPerSecond = 20_000_000 / 8.0;                // 20 Mbit/s
+            var manifestPart = TimeSpan.FromSeconds(20);                          // FrostMPCService.ManifestShareOfDkgRound2
+            Assert.Equal(manifestPart, FrostMPCService.ManifestShareOfDkgRound2);
+
+            var addresses = Enumerable.Range(0, n).Select(i => $"xParticipant{i:D22}").ToList();
+            var commitment = "{\"c\":\"" + new string('a', t * FrostRequestBodyLimits.CoefficientBytes) + "\"}";
+            var set = addresses.ToDictionary(a => a, a => commitment.Replace("aaaa", a.Substring(a.Length - 4)), StringComparer.Ordinal);
+            var wholeSetBytes = (long)JsonConvert.SerializeObject(set).Length;
+            var validators = addresses.Select((a, i) => new VBTCValidator { ValidatorAddress = a, IPAddress = $"peer-{i}" }).ToList();
+
+            long piped = 0;
+            var manifests = new ConcurrentDictionary<string, int>();
+            var wholeSets = new ConcurrentDictionary<string, int>();
+            FrostMPCService.CeremonyHttpForTests = new HttpClient(new Handler(async request =>
             {
-                var addresses = Enumerable.Range(0, n).Select(i => $"xParticipant{i:D22}").ToList();
-                var commitment = "{\"c\":\"" + new string('a', t * FrostRequestBodyLimits.CoefficientBytes) + "\"}";
-                var set = addresses.ToDictionary(a => a, a => commitment.Replace("aaaa", a.Substring(a.Length - 4)), StringComparer.Ordinal);
-                var wholeSetBytes = (long)JsonConvert.SerializeObject(set).Length;
-                var validators = addresses.Select((a, i) => new VBTCValidator { ValidatorAddress = a, IPAddress = $"peer-{i}" }).ToList();
+                var length = (await request.Content!.ReadAsByteArrayAsync()).LongLength;
+                Interlocked.Add(ref piped, length);
+                var manifest = request.Headers.TryGetValues(FrostRound2Delivery.FormHeader, out var form) && form.Single() == FrostRound2Delivery.ManifestForm;
+                (manifest ? manifests : wholeSets).AddOrUpdate(request.RequestUri!.Host, 1, (_, c) => c + 1);
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"Success\":true,\"GeneratedShares\":\"shares\"}") };
+            }));
 
-                var clock = System.Diagnostics.Stopwatch.StartNew();
-                long piped = 0;
-                var manifests = new ConcurrentDictionary<string, int>();
-                var wholeSets = new ConcurrentDictionary<string, int>();
-                var answeredBy = new ConcurrentBag<TimeSpan>();
-                FrostMPCService.CeremonyHttpForTests = new HttpClient(new Handler(async request =>
-                {
-                    var length = (await request.Content!.ReadAsByteArrayAsync()).LongLength;
-                    // One pipe: a post is through when every byte posted before it, and its own, have gone at the uplink's rate.
-                    var through = TimeSpan.FromSeconds(Interlocked.Add(ref piped, length) / bytesPerSecond);
-                    if (through > clock.Elapsed) await Task.Delay(through - clock.Elapsed);
-                    var manifest = request.Headers.TryGetValues(FrostRound2Delivery.FormHeader, out var form) && form.Single() == FrostRound2Delivery.ManifestForm;
-                    (manifest ? manifests : wholeSets).AddOrUpdate(request.RequestUri!.Host, 1, (_, c) => c + 1);
-                    answeredBy.Add(clock.Elapsed);
-                    return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"Success\":true,\"GeneratedShares\":\"shares\"}") };
-                }));
+            await FrostMPCService.CoordinateShareDistribution("sid-" + Guid.NewGuid().ToString("N"), validators, set, "xLeader", new PreSignedLeaderAuth(),
+                new Dictionary<string, string>(), pullsRound2: new HashSet<string>(addresses, StringComparer.Ordinal));
 
-                await FrostMPCService.CoordinateShareDistribution("sid-" + Guid.NewGuid().ToString("N"), validators, set, "xLeader", new PreSignedLeaderAuth(),
-                    new Dictionary<string, string>(), pullsRound2: new HashSet<string>(addresses, StringComparer.Ordinal));
-
-                Assert.Empty(wholeSets);                                                    // nobody needed the whole set
-                Assert.Equal(n, manifests.Count);
-                Assert.All(manifests.Values, c => Assert.Equal(1, c));
-                Assert.True(answeredBy.Max() < FrostMPCService.ManifestShareOfDkgRound2, answeredBy.Max().ToString());
-                // What the leader uploaded is a small part of what the whole set to everyone would have been.
-                Assert.True(piped * 100 < wholeSetBytes * n, $"{piped} bytes against {wholeSetBytes * n}");
-            }
-            finally { FrostMPCService.ManifestShareOfDkgRound2 = priorBudget; }
+            Assert.Empty(wholeSets);                                                    // nobody needed the whole set
+            Assert.Equal(n, manifests.Count);
+            Assert.All(manifests.Values, c => Assert.Equal(1, c));
+            // Everything the leader posted, through one 20 Mbit/s pipe, is out within the manifest part of the round.
+            var uploadTime = TimeSpan.FromSeconds(piped / uplinkBytesPerSecond);
+            Assert.True(uploadTime < manifestPart, $"{piped} bytes take {uploadTime} at 20 Mbit/s");
+            // What the leader uploaded is a small part of what the whole set to everyone would have been.
+            Assert.True(piped * 100 < wholeSetBytes * n, $"{piped} bytes against {wholeSetBytes * n}");
         }
 
         /// <summary>A manifest is linear in the participants: at a real ceremony size it is far smaller than the set it stands for.</summary>
