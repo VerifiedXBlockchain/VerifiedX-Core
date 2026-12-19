@@ -87,6 +87,76 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// Each kept validator transaction is read (parsed) once: the scan at the next height reads only the new block's, a
+        /// rewritten tail is read again, and what the scans give is the same as reading every transaction afresh, on both
+        /// sides of the height that changes how IsS3C is read (a JSON boolean only from CsReportV3RulesHeight).
+        /// </summary>
+        [Fact]
+        public void EachKeptValidatorTransaction_IsReadOnce_AndTheScanGivesWhatAFreshReadGives()
+        {
+            var prior = Globals.CsReportV3RulesHeight;
+            try
+            {
+                Globals.CsReportV3RulesHeight = 30;
+                var v = Enumerable.Range(0, 6).Select(_ => NewKey()).ToList();
+                Transaction With(TransactionType type, (string Pub, string Address) who, long h, object data) => new()
+                {
+                    TransactionType = type, FromAddress = who.Address, ToAddress = who.Address, Hash = $"{type}-{h}-{Guid.NewGuid():N}",
+                    Data = JsonConvert.SerializeObject(data),
+                };
+                var odd = new Dictionary<long, Transaction>
+                {
+                    [2] = Validator(TransactionType.VBTC_V2_VALIDATOR_REGISTER, v[0], 2),
+                    [3] = With(TransactionType.VBTC_V2_VALIDATOR_REGISTER, v[1], 3, new { ValidatorAddress = v[1].Address, FrostPublicKey = v[1].Pub, IsS3C = "yes" }),   // typed read throws
+                    [4] = With(TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, v[2], 4, new { ValidatorAddress = v[2].Address, FrostPublicKey = v[2].Pub, IsS3C = "true" }),
+                    [5] = With(TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, v[3], 5, new { ValidatorAddress = new { x = 1 } }),                                        // not a string
+                    [6] = new Transaction { TransactionType = TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, FromAddress = v[4].Address, ToAddress = v[4].Address, Hash = "bad", Data = "{not json" },
+                    [7] = With(TransactionType.VBTC_V2_VALIDATOR_REGISTER, v[5], 7, new { ValidatorAddress = v[5].Address, IPAddress = "10.0.0.9", FrostPublicKey = v[5].Pub, RegistrationBlockHeight = 1, IsS3C = true }),
+                    [8] = With(TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, v[5], 8, new { ValidatorAddress = v[5].Address }),                                         // keeps the IP and key
+                    [9] = With(TransactionType.VBTC_V2_VALIDATOR_EXIT, v[0], 9, new { ValidatorAddress = v[0].Address, ExitBlockHeight = 9 }),
+                };
+                Chain(0, 40, "m", h => odd.TryGetValue(h, out var tx) ? tx : null);
+
+                // The scan itself, not the per-height cache in front of it.
+                List<VerifiedXCore.Bitcoin.Models.VBTCValidator> Scan(long at) => VBTCValidatorRegistry.GetValidatorsSeenWithin(at, 1_000);
+                string Seen(long at) => JsonConvert.SerializeObject(Scan(at).OrderBy(x => x.ValidatorAddress, StringComparer.Ordinal));
+                string Fresh(long at)
+                {
+                    VBTCValidatorRegistry.MemoOffForTests = true;
+                    try { return Seen(at); }
+                    finally { VBTCValidatorRegistry.MemoOffForTests = false; }
+                }
+                foreach (var gate in new long[] { 1, 4, 30, 100 })                          // the IsS3C rule at, between and past the odd ones
+                {
+                    Globals.CsReportV3RulesHeight = gate;
+                    foreach (var at in new long[] { 6, 20, 40 })
+                        Assert.Equal(Fresh(at), Seen(at));
+                }
+                // Below the rule the typed read of "yes" passes the registration over; from it, it counts (IsS3C unread).
+                Globals.CsReportV3RulesHeight = 1;
+                Assert.Contains(Scan(40), x => x.ValidatorAddress == v[1].Address);
+                Globals.CsReportV3RulesHeight = 100;
+                Assert.DoesNotContain(Scan(40), x => x.ValidatorAddress == v[1].Address);
+                var kept = Scan(40).Single(x => x.ValidatorAddress == v[5].Address);
+                Assert.Equal(("10.0.0.9", v[5].Pub, 1L, true), (kept.IPAddress, kept.FrostPublicKey, kept.RegistrationBlockHeight, kept.IsS3C));
+
+                // The next height reads only its new block's transaction.
+                Chain(41, 41, "m", h => Validator(TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, v[2], h));
+                var before = VBTCValidatorRegistry.ReadsOnThisThread;
+                Scan(41);
+                Assert.Equal(1, VBTCValidatorRegistry.ReadsOnThisThread - before);
+
+                // A rewritten tail is read again.
+                BlockchainData.GetBlocks().DeleteMany(b => b.Height >= 8);
+                Chain(8, 41, "n", h => odd.TryGetValue(h, out var tx) ? With(tx.TransactionType, h == 9 ? v[0] : v[5], h, JsonConvert.DeserializeObject(tx.Data)!) : null);
+                before = VBTCValidatorRegistry.ReadsOnThisThread;
+                Assert.Equal(Fresh(41), Seen(41));
+                Assert.True(VBTCValidatorRegistry.ReadsOnThisThread - before >= 2);
+            }
+            finally { Globals.CsReportV3RulesHeight = prior; VBTCValidatorRegistry.MemoOffForTests = false; }
+        }
+
+        /// <summary>
         /// Two windows are asked at every new tip, the last 1,000 blocks and the two days a Base seat is judged over, and
         /// the 1,000 before an epoch boundary below the tip in between. On a chain whose blocks name the one before them,
         /// each of them reads only the block it has not seen: the short scan does not drop what the long one reuses, and a
@@ -129,6 +199,24 @@ namespace VerifiedXCore.Tests
                 Assert.InRange(Reads(() => VBTCValidatorRegistry.GetActiveValidatorsAt(boundary)), 0, 1);   // a scan below the tip: its own top block at most
                 Assert.Equal(1, Reads(() => Long(tip)));                               // and the tip's blocks are still kept
             }
+        }
+
+        /// <summary>
+        /// The summaries kept for a long window are let go once no scan has asked for that window over the last scan window
+        /// of blocks: the kept window shrinks to what is still read.
+        /// </summary>
+        [Fact]
+        public void ALongWindowNoLongerAsked_IsLetGo()
+        {
+            VBTCValidatorRegistry.ResetWindowForTests();
+            var v = NewKey();
+            Chain(0, 3_200, "w", h => h % 50 == 0 ? Validator(TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, v, h) : null);
+            VBTCValidatorRegistry.GetValidatorsSeenWithin(2_000, 2_000);                    // a long window, once
+            var afterLong = VBTCValidatorRegistry.KeptSummariesForTests;
+            Assert.True(afterLong > 1_500, $"{afterLong} kept");
+            for (long h = 2_001; h <= 3_200; h++) VBTCValidatorRegistry.GetValidatorsSeenWithin(h, 100);   // only short ones
+            Assert.True(VBTCValidatorRegistry.KeptSummariesForTests < 2_200, $"{VBTCValidatorRegistry.KeptSummariesForTests} kept");
+            Assert.True(VBTCValidatorRegistry.KeptSummariesForTests < afterLong + 1_200);
         }
     }
 }
