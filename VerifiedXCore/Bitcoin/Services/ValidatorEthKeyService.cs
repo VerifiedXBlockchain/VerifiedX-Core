@@ -170,11 +170,60 @@ namespace VerifiedXCore.Bitcoin.Services
                 }
                 Globals.ValidatorBaseAddress = DeriveBaseAddressFromAccount(Globals.ValidatorAddress) ?? string.Empty;
                 LogUtility.Log("Validator Base Address: " + Globals.ValidatorBaseAddress, "ValidatorEthKeyService.TryInitializeGlobalsValidatorBaseAddress");
+                LogMovedSenderAddressOnce();
             }
             catch
             {
                 Globals.ValidatorBaseAddress = string.Empty;
             }
+        }
+
+        private static readonly object MovedSenderLock = new();
+        private static readonly HashSet<string> MovedSenderLogged = new(StringComparer.Ordinal);
+
+        /// <summary>
+        /// The Base address builds before this one sent this key's own Base transactions from (gas paid there), when it is
+        /// not the address the key now sends from; null when they are the same or the text is not a stored key. Those builds
+        /// read the stored hex as raw key bytes; an account an older wallet mis-imported stores its key as a negative number,
+        /// whose hex read that way is another key.
+        /// </summary>
+        public static string? PreviousSenderAddress(string? storedKeyHex)
+        {
+            try
+            {
+                var current = KeyParsing.SigningKeyBytesFromStored(storedKeyHex);
+                if (current == null) return null;
+                var hex = storedKeyHex!.Trim();
+                if (hex.Length % 2 != 0) hex = "0" + hex;
+                var previous = new EthECKey(BoundedDecode.Hex(hex, 33), true).GetPublicAddress();
+                return string.Equals(previous, DeriveBaseAddress(current), StringComparison.OrdinalIgnoreCase) ? null : previous;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// Once per validator address in a run: when the validator's stored key is in a spelling earlier builds sent Base
+        /// transactions from another address for, logs both addresses and which one needs ETH for gas now. Returns the line
+        /// logged, or null.
+        /// </summary>
+        internal static string? LogMovedSenderAddressOnce()
+        {
+            var validator = Globals.ValidatorAddress;
+            if (string.IsNullOrEmpty(validator)) return null;
+            var account = AccountData.GetSingleAccount(validator);
+            if (account == null || PreviousSenderAddress(account.GetKey) is not { } previous) return null;
+            var current = KeyParsing.SigningKeyBytesFromStored(account.GetKey) is { } key ? DeriveBaseAddress(key) : null;
+            if (current == null) return null;
+            lock (MovedSenderLock)
+                if (!MovedSenderLogged.Add(validator)) return null;
+            var line = $"[vBTC Bridge V2] This validator's Base sender address is now {current}, the address listed for it: fund {current} with ETH for gas. "
+                + $"Builds before this one sent from {previous} instead, because of the way this key is stored; this node no longer sends from {previous}, and ETH left there stays there.";
+            LogUtility.Log(line, "ValidatorEthKeyService.LogMovedSenderAddressOnce");
+            Console.WriteLine(line);
+            return line;
         }
 
         /// <summary>
