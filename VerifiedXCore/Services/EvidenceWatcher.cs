@@ -197,8 +197,8 @@ namespace VerifiedXCore.Services
         /// <summary>The rows of the finality store, counted once when it is opened and kept with every insert and delete.</summary>
         private static long _finalityVotesHeld;
         private static long _sameHashAlarms, _pairsFound, _submissions;
-        /// <summary>The pairs held of signers slashed as of the next block, as the last prune counted them.</summary>
-        private static long _pairsOfSlashed;
+        /// <summary>The pairs held of signers slashed as of the next block, as last counted, and the tip it was counted at (-1: not yet).</summary>
+        private static long _pairsOfSlashed, _pairsOfSlashedCountedAt = -1;
         private static readonly HashSet<string> AlarmsRaised = new(StringComparer.Ordinal);
 
         private static ILiteCollection<WatchedPair>? Pairs() => DbContext.DB_Config?.GetCollection<WatchedPair>(Collection);
@@ -712,7 +712,20 @@ namespace VerifiedXCore.Services
             var pairs = Pairs();
             if (pairs == null || ValidatorBond.SlashedBefore(signer, Tip + 1)) return false;
             lock (PairLock)
-                return pairs.Count() - Interlocked.Read(ref _pairsOfSlashed) < PairsCap && pairs.Count(p => p.Signer == signer) < SlashingEvidence.MaxRowsPerSigner;
+            {
+                var held = pairs.Count();
+                // Full as last counted: counted again, at most once a block (after a start nothing is counted yet).
+                if (held - Interlocked.Read(ref _pairsOfSlashed) >= PairsCap && Interlocked.Read(ref _pairsOfSlashedCountedAt) != Tip)
+                    CountPairsOfSlashed(pairs.FindAll());
+                return held - Interlocked.Read(ref _pairsOfSlashed) < PairsCap && pairs.Count(p => p.Signer == signer) < SlashingEvidence.MaxRowsPerSigner;
+            }
+        }
+
+        /// <summary>Counts the pairs of <paramref name="held"/> whose signer is slashed as of the next block, at this tip.</summary>
+        private static void CountPairsOfSlashed(IEnumerable<WatchedPair> held)
+        {
+            Interlocked.Exchange(ref _pairsOfSlashed, held.LongCount(p => ValidatorBond.SlashedBefore(p.Signer, Tip + 1)));
+            Interlocked.Exchange(ref _pairsOfSlashedCountedAt, Tip);
         }
 
         /// <summary>
@@ -807,7 +820,8 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// Drops what the window has passed; counts the pairs of signers slashed as of the next block (<see cref="Room"/> does
-        /// not count them as taking room); marks what the chain has recorded (and takes this node's own evidence of it out
+        /// not count them as taking room, and counts them itself when the store looks full and they were not counted at this
+        /// tip, as after a start); marks what the chain has recorded (and takes this node's own evidence of it out
         /// of the pool: it is not mined now), and makes due again at once what it no longer records (a rollback undid it);
         /// forgets texts, election texts and alarms outside the window.
         /// </summary>
@@ -815,7 +829,6 @@ namespace VerifiedXCore.Services
         {
             var floor = Tip + 1 - SlashingEvidence.WindowBlocks;
             var pairs = Pairs();
-            var ofSlashed = 0L;
             if (pairs != null)
                 lock (PairLock)
                     foreach (var pair in pairs.FindAll().ToList())
@@ -826,7 +839,6 @@ namespace VerifiedXCore.Services
                             LogUtility.Log($"Evidence {pair.Key} is outside the window: no longer sent.", "EvidenceWatcher.Prune()");
                             continue;
                         }
-                        if (ValidatorBond.SlashedBefore(pair.Signer, Tip + 1)) ofSlashed++;
                         var recorded = SlashingEvidence.RecordedUnderAnySpelling(pair.Key);
                         if (recorded == pair.Recorded) continue;
                         pair.Recorded = recorded;
@@ -843,7 +855,9 @@ namespace VerifiedXCore.Services
                         }
                         pairs.Update(pair);
                     }
-            Interlocked.Exchange(ref _pairsOfSlashed, ofSlashed);
+            if (pairs != null)
+                lock (PairLock)
+                    CountPairsOfSlashed(pairs.FindAll().ToList());
             var texts = Texts();
             if (texts != null)
                 lock (TextLock)
@@ -982,6 +996,7 @@ namespace VerifiedXCore.Services
             Interlocked.Exchange(ref _pairsFound, 0);
             Interlocked.Exchange(ref _submissions, 0);
             Interlocked.Exchange(ref _pairsOfSlashed, 0);
+            Interlocked.Exchange(ref _pairsOfSlashedCountedAt, -1);
             Interlocked.Exchange(ref _finalityVotesNotKept, 0);
             // As a restart: the finality store's row count is read from disk again when it is next opened.
             _finalityIndexedIn = null;

@@ -33,7 +33,7 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// A signer's pairs kept before it is slashed: the next tick sends another signer's newer pair and spends no try on
         /// them; a new conflict of the slashed signer is not kept. Its pairs stay, past any reorg depth (a deeper recovery may
-        /// undo the slash), but take no room: in a full store a new pair takes the place of the oldest of them.
+        /// undo the slash), but take no room: in a full store, after a restart too, a new pair takes the place of the oldest of them.
         /// </summary>
         [Fact]
         public async Task PairsOfASlashedSigner_NeitherHoldTheSendSlot_NorAreKept_AndGiveWayOnlyInAFullStore()
@@ -69,11 +69,14 @@ namespace VerifiedXCore.Tests
             await EvidenceWatcher.TickAsync(DateTime.UtcNow.AddMinutes(1));
             Assert.Equal(3, PairsOf(slashed).Count);
 
-            // A full store: a new pair takes the place of the slashed signer's oldest.
+            // A full store, after a restart and before any tick: a new pair takes the place of the slashed signer's oldest.
             var oldest = PairsOf(slashed).OrderBy(p => p.MessageHeight).First().Key;
             EvidenceWatcher.MaxPairsForTests = EvidenceWatcher.HeldPairs().Count;
             try
             {
+                EvidenceWatcher.ForgetForTests();
+                DbContext.CloseDB();
+                DbContext.Initialize();
                 Conflict(honest, Tip - 1, 90);
                 Assert.Equal(2, PairsOf(honest).Count);
                 Assert.Equal(2, PairsOf(slashed).Count);
