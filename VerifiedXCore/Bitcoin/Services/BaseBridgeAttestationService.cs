@@ -216,10 +216,12 @@ namespace VerifiedXCore.Bitcoin.Services
                     return Task.FromResult<(bool, string?, string?)>((false, null, "Validator account not loaded"));
                 }
 
-                var privHex = account.GetKey;
-                if (privHex.Length % 2 != 0)
-                    privHex = "0" + privHex;
-                var privBytes = HexByteUtility.HexToByte(privHex);
+                var privBytes = KeyParsing.SigningKeyBytesFromStored(account.GetKey);
+                if (privBytes == null)
+                {
+                    LogUtility.Log($"[BridgeAttest] REJECT: the validator key of {Globals.ValidatorAddress} cannot be read", TAG);
+                    return Task.FromResult<(bool, string?, string?)>((false, null, ValidatorKeyUnreadable));
+                }
                 var derivedBaseAddr = ValidatorEthKeyService.DeriveBaseAddressFromAccount(Globals.ValidatorAddress);
                 
                 LogUtility.Log($"[BridgeAttest] All checks passed. Signing message hash. ValidatorVFX={Globals.ValidatorAddress}, ValidatorBase={derivedBaseAddr}, lockId={request.LockId}", TAG);
@@ -297,10 +299,10 @@ namespace VerifiedXCore.Bitcoin.Services
 
                 var account = AccountData.GetSingleAccount(Globals.ValidatorAddress);
                 if (account == null) return (false, null, "Validator account not loaded");
-                var privHex = account.GetKey;
-                if (privHex.Length % 2 != 0) privHex = "0" + privHex;
+                var privBytes = KeyParsing.SigningKeyBytesFromStored(account.GetKey);
+                if (privBytes == null) return (false, null, ValidatorKeyUnreadable);
                 var digest = VbtcbTypedData.RefundDigest(refund.BaseBurner, refund.AmountSats, refund.RefundId, request.ChainId, BaseBridgeService.ContractAddress, request.MessageVersion);
-                var sigHex = ValidatorEthKeyService.SignDigestHex(digest, BoundedDecode.Hex(privHex, 33));
+                var sigHex = ValidatorEthKeyService.SignDigestHex(digest, privBytes);
                 LogUtility.Log($"[BridgeAttest] Signed refund {refund.RefundId}: to={refund.BaseBurner}, amount={refund.AmountSats}", SignedRefundLogSource);
                 return (true, sigHex, null);
             }
@@ -310,6 +312,9 @@ namespace VerifiedXCore.Bitcoin.Services
                 return (false, null, ApiErrorText.For(ex));
             }
         }
+
+        /// <summary>Why nothing is signed when the validator's stored key is not a key (a locked wallet's encrypted record).</summary>
+        internal const string ValidatorKeyUnreadable = "The validator's key cannot be read (is the wallet locked?)";
 
         internal const string BurnNotOnBaseReason = "The refund's burn is not a BTC exit burn on Base";
         internal const string BurnDoesNotMatchRefundReason = "The refund does not match its burn on Base";

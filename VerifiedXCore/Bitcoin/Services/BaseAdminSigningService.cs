@@ -156,9 +156,8 @@ namespace VerifiedXCore.Bitcoin.Services
 
             var account = AccountData.GetSingleAccount(Globals.ValidatorAddress);
             if (account == null) return Fail("Validator account not loaded");
-            var privHex = account.GetKey;
-            if (privHex.Length % 2 != 0) privHex = "0" + privHex;
-            var priv = HexByteUtility.HexToByte(privHex);
+            var priv = KeyParsing.SigningKeyBytesFromStored(account.GetKey);
+            if (priv == null) return Fail(BaseBridgeAttestationService.ValidatorKeyUnreadable);
             // Written before the signature is made: a proposal signed for must not be one this node then vetoes.
             beforeSigning?.Invoke();
             var signature = v3 ? ValidatorEthKeyService.EthSignMessageHex(digest, priv) : ValidatorEthKeyService.SignDigestHex(digest, priv);

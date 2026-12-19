@@ -507,9 +507,9 @@ namespace VerifiedXCore.Bitcoin.Services
             if (auth == null) return (null, reason);
             var account = AccountData.GetSingleAccount(Globals.ValidatorAddress);
             if (account == null) return (null, "Validator account not loaded");
-            var privHex = account.GetKey;
-            if (privHex.Length % 2 != 0) privHex = "0" + privHex;
-            var signature = ValidatorEthKeyService.SignDigestHex(auth.Digest, HexByteUtility.HexToByte(privHex));
+            var priv = KeyParsing.SigningKeyBytesFromStored(account.GetKey);
+            if (priv == null) return (null, BaseBridgeAttestationService.ValidatorKeyUnreadable);
+            var signature = ValidatorEthKeyService.SignDigestHex(auth.Digest, priv);
             if (auth.LogKey != null) BaseSignerSignLog.Save(auth.LogKey, auth.Epoch, auth.LogAdded ?? Array.Empty<string>(), auth.LogRemoved ?? Array.Empty<string>());
             LogUtility.Log($"[BaseValidatorSync] Signed {auth.Action} of {(req!.TargetAddresses?.Length ?? 0) + (req.RemoveAddresses?.Length ?? 0)} for epoch {auth.Epoch} at admin nonce {auth.AdminNonce}", "BaseValidatorSyncService");
             return (signature, "");
@@ -1484,9 +1484,9 @@ namespace VerifiedXCore.Bitcoin.Services
             {
                 var account = AccountData.GetSingleAccount(Globals.ValidatorAddress);
                 if (account == null) return (false, null);
-                var privHex = account.GetKey;
-                if (privHex.Length % 2 != 0) privHex = "0" + privHex;
-                var ethAccount = new Nethereum.Web3.Accounts.Account(new Nethereum.Signer.EthECKey(HexByteUtility.HexToByte(privHex), true), BaseBridgeService.BaseChainId);
+                var priv = KeyParsing.SigningKeyBytesFromStored(account.GetKey);
+                if (priv == null) return (false, null);
+                var ethAccount = new Nethereum.Web3.Accounts.Account(new Nethereum.Signer.EthECKey(priv, true), BaseBridgeService.BaseChainId);
                 var (ethOk, eth, _) = await BaseBridgeService.GetEthBalanceAsync(ethAccount.Address);
                 if (!ethOk || eth <= 0)
                 {

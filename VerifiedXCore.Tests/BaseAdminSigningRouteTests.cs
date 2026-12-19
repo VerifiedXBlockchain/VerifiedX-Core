@@ -149,6 +149,21 @@ namespace VerifiedXCore.Tests
                 "0xeb13d078200ad88fb09073f25064b4cc7ae225e724fde6897cefe01af2269e55", personal: false);
         }
 
+        /// <summary>
+        /// A validator whose account an older wallet's import stored (its key as a negative number) signs as the Base address
+        /// its public key lists, the one the contract counts, as it does on a correctly stored record.
+        /// </summary>
+        [Fact]
+        public async Task TheOperator_OnALegacyStoredKey_SignsAsItsListedBaseAddress()
+        {
+            LegacyStoredKey.Store(Globals.ValidatorAddress);
+            AssertSignedBy((await Sign(new { Action = "cancel_pending" })).Body,
+                "0x60b2be5f3ad61d24cce4698888a6f7d469245106c4fe285b4cde24e009ba635c", personal: false);
+            Contract(version: 3, nonce: 0);
+            AssertSignedBy((await Sign(new { Action = "UPGRADE", Implementation })).Body,
+                "0x7e9be30dd6e5cc5e6f9b93990bbee27dca0433f445e15dcac26d5ccc6d57ecc5", personal: true);
+        }
+
         [Fact]
         public async Task TheOperator_SignsTheV3Upgrade_OnlyOnAV3Contract()
         {

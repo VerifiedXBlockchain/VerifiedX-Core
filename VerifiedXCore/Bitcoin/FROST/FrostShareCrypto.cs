@@ -171,16 +171,11 @@ namespace VerifiedXCore.Bitcoin.FROST
             catch { return false; }
         }
 
-        /// <summary>This validator's own private key as 32 big-endian bytes (for opening shares), or null.</summary>
-        public static byte[]? LocalValidatorPrivateKey()
-        {
-            var secret = VerifiedXCore.Data.AccountData.GetLocalValidator()?.GetPrivKey?.secret;
-            if (secret == null) return null;
-            var bytes = secret.Value.ToByteArray(isUnsigned: true, isBigEndian: true);
-            if (bytes.Length > 32) return null;
-            var padded = new byte[32];
-            Buffer.BlockCopy(bytes, 0, padded, 32 - bytes.Length, bytes.Length);
-            return padded;
-        }
+        /// <summary>
+        /// This validator's own private key as 32 big-endian bytes (for opening shares), or null: the key its public key
+        /// is made from, whatever spelling its account stores (<see cref="VerifiedXCore.Utilities.KeyParsing.SigningKeyBytesFromStored"/>).
+        /// </summary>
+        public static byte[]? LocalValidatorPrivateKey() =>
+            VerifiedXCore.Utilities.KeyParsing.SigningKeyBytesFromStored(VerifiedXCore.Data.AccountData.GetLocalValidator()?.GetKey);
     }
 }
