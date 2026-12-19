@@ -1742,6 +1742,15 @@ namespace VerifiedXCore
         public static long ContractBlockReadBudgetHeight = long.MaxValue;
         public const long ContractBlockReadBudgetTestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this height a vault's books follow what can happen to them: a coin credited by a backfill in a Bitcoin block
+        /// whose credits ask more than the usual depth waits the most depth (later blocks were fixed without its credit); a
+        /// payment settled by a transaction the chain did not fix adds nothing to the sweep-rate ring; and the fees a sweep
+        /// will pay are booked at the most a sweep can be fixed or raised to, and never paid back as surplus. Unset
+        /// (long.MaxValue) on mainnet and testnet. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long VaultAccountingV3Height = long.MaxValue;
+        public const long VaultAccountingV3TestnetHeight = long.MaxValue;
+        /// <summary>
         /// The most carried-body read units a block may hold from <see cref="ContractBlockReadBudgetHeight"/>: about four
         /// seconds on the reference node at the worst. The largest block in the census of the chains (testnet to 108,753,
         /// mainnet to 923) held 228,532; a typical NFT mint is 20,000 to 120,000, the node's largest template about 1,600,000.
