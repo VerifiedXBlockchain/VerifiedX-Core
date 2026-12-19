@@ -265,6 +265,25 @@ namespace VerifiedXCore.Bitcoin.Services
             await processPending();
         }
 
+        /// <summary>Blocks the catch-up sync reads at a time.</summary>
+        internal const long CatchUpChunkBlocks = 5_000;
+
+        /// <summary>
+        /// The first block the catch-up sync reads: the last <see cref="RedemptionWatchBlocks"/>, and from
+        /// Globals.FinalityEnforceHeight every block above the last final one too, since a redemption is watched until its
+        /// block is final (<see cref="RedemptionWatchOver"/>). Read from 500 back alone, a caster restarted during a stall of
+        /// finality lost every unlock older than that, and a reorganisation removing one left its holder unpaid. With no
+        /// final height to read, the state's last final checkpoint.
+        /// </summary>
+        internal static long CatchUpScanFrom(long currentHeight)
+        {
+            var from = Math.Max(0, currentHeight - RedemptionWatchBlocks);
+            if (currentHeight + 1 < Globals.FinalityEnforceHeight) return from;
+            var final = VerifiedXCore.Services.Finality.FinalThrough()
+                ?? (VerifiedXCore.Services.Finality.LastFinal() is { } last ? VerifiedXCore.Services.FinalityVote.HeightOf(last.Epoch) : -1);
+            return Math.Max(0, Math.Min(from, final + 1));
+        }
+
         /// <summary>
         /// Catch-up sync on startup. Scans recent VFX blocks for already-processed burns
         /// to prevent duplicate handling after a caster restart.
@@ -274,14 +293,16 @@ namespace VerifiedXCore.Bitcoin.Services
             try
             {
                 var currentHeight = Globals.LastBlock?.Height ?? 0;
-                var scanFrom = Math.Max(0, currentHeight - 500);
+                var scanFrom = CatchUpScanFrom(currentHeight);
                 var blocksDb = BlockData.GetBlocks();
                 if (blocksDb == null) return;
-                var recentBlocks = blocksDb.Find(b => b.Height >= scanFrom && b.Height <= currentHeight).ToList();
-                if (!recentBlocks.Any()) return;
+                if (currentHeight - scanFrom > RedemptionWatchBlocks)
+                    LogUtility.Log($"[BurnExitConsensus] Catch-up sync reads {currentHeight - scanFrom + 1} blocks, from {scanFrom}: those above the last final one.", "BurnExitConsensusService");
 
                 int syncedCount = 0;
-                foreach (var block in recentBlocks)
+                // Read a chunk at a time: a stall of finality can leave many blocks to read.
+                for (var chunkFrom = scanFrom; chunkFrom <= currentHeight; chunkFrom += CatchUpChunkBlocks)
+                foreach (var block in blocksDb.Find(b => b.Height >= chunkFrom && b.Height < chunkFrom + CatchUpChunkBlocks && b.Height <= currentHeight).ToList())
                 {
                     if (block.Transactions == null || !block.Transactions.Any()) continue;
                     foreach (var tx in block.Transactions)
@@ -2416,6 +2437,16 @@ namespace VerifiedXCore.Bitcoin.Services
         internal const long RedemptionMissingBlocks = 3;
 
         /// <summary>
+        /// Whether the watch of a redemption seen at <paramref name="seenAt"/> is over. Below Globals.FinalityEnforceHeight
+        /// (<paramref name="finalThrough"/> null there) after <see cref="RedemptionWatchBlocks"/>. From it, once the block it
+        /// was seen at is final (Finality.FinalThrough): nothing rolls the node back below that, while a fixed count ended
+        /// the watch during a stall of finality and a reorganisation deeper than it left the holder unpaid. A final height
+        /// that cannot be read ends nothing (<paramref name="finalThrough"/> is then <see cref="long.MinValue"/>).
+        /// </summary>
+        internal static bool RedemptionWatchOver(long seenAt, long currentBlock, long? finalThrough) =>
+            finalThrough is long final ? seenAt <= final : currentBlock - seenAt > RedemptionWatchBlocks;
+
+        /// <summary>
         /// Pool unlocks and refunds this node holds as complete whose redemption the chain no longer has: a
         /// reorganisation removed the block that paid them. Each goes back to pending, to be voted on and paid again from
         /// the burn as Base has it. Only a pool unlock or a refund (a Bitcoin exit may already have paid on Bitcoin), only
@@ -2424,19 +2455,21 @@ namespace VerifiedXCore.Bitcoin.Services
         /// holds it: a node whose tip passed the end of the watch while it caught up, after a stall, still reads the
         /// chain it caught up to before it lets the record go. Never while the node is restoring or replaying its state
         /// (the record of redeemed burns is emptied and refilled then), never on a read that failed, and only when the
-        /// redemption is found missing again <see cref="RedemptionMissingBlocks"/> blocks after it was first. Returns how
-        /// many were reopened.
+        /// redemption is found missing again <see cref="RedemptionMissingBlocks"/> blocks after it was first. From
+        /// Globals.FinalityEnforceHeight the watch lasts until the block it was seen at is final (<see cref="RedemptionWatchOver"/>).
+        /// Returns how many were reopened.
         /// </summary>
         internal static int ReopenUnlocksTheChainLost(long currentBlock, Func<string, bool?>? redeemed = null, Func<string, bool>? inMempool = null, Func<bool>? stateIsSettled = null)
         {
             if (!(stateIsSettled ?? StateIsSettled)()) return 0;
             var reopened = 0;
+            long? finalThrough = currentBlock + 1 >= Globals.FinalityEnforceHeight ? VerifiedXCore.Services.Finality.FinalThrough() ?? long.MinValue : null;
             foreach (var record in _processedBurns.Values.ToList())
             {
                 if (!(record.ExitType == BurnExitType.VfxPoolUnlock || record.IsRefund) || record.Status != BurnExitStatus.Complete
                     || record.CompletionBroadcastAtBlock > 0 || record.RedemptionSeenAtBlock <= 0)
                     continue;
-                var watchOver = currentBlock - record.RedemptionSeenAtBlock > RedemptionWatchBlocks;
+                var watchOver = RedemptionWatchOver(record.RedemptionSeenAtBlock, currentBlock, finalThrough);
                 var has = (redeemed ?? RedeemedOrUnknown)(record.BaseBurnTxHash);
                 if (has == null) continue; // not read: nothing is concluded
                 if (has == true || (inMempool ?? InThisMempool)(record.CompletionVfxTxHash)) // held, or back in the mempool to be mined again
