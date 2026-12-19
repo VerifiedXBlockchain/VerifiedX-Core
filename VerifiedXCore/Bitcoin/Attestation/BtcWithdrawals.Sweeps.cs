@@ -164,7 +164,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// They do when a shortfall is shared (a young coin is the vault's, it is no shortfall), and not when the surplus pays
         /// back what is owed: a payback becomes spendable at once, and a young deposit could still be undone.
         /// </remarks>
-        private static decimal? OwnerFigure(string scUID, LiteDatabase? db = null, bool withYoungCoins = true)
+        private static decimal? OwnerFigure(string scUID, LiteDatabase? db = null, bool withYoungCoins = true, bool withSweepFees = true)
         {
             System.Threading.Interlocked.Increment(ref _ownerFigureReads);
             var state = SmartContractStateTrei.GetSmartContractState(scUID);
@@ -174,7 +174,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // The sweep fees kept back from what the owner can spend are not paid yet: until they are, they are no shortfall.
             return VBTCService.AttestedOwnerSpendable(state, state.OwnerAddress, height)
                    + BtcAttestBalance.OwedBackBtc(scUID, db) + (withYoungCoins ? BtcAttestBalance.YoungBtc(scUID, db) : 0M)
-                   + (height >= Globals.VaultFeesBookedHeight ? SweepFeesAhead(scUID, db, height) / BtcAttestBalance.SatsPerBtc : 0M);
+                   + (withSweepFees && height >= Globals.VaultFeesBookedHeight ? SweepFeesAhead(scUID, db, height) / BtcAttestBalance.SatsPerBtc : 0M);
         }
 
         /// <summary>
@@ -211,6 +211,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var currentDue = current.RekeyDueSinceVfxHeight > 0;
             if (keys.Count < 2 && !currentDue) return 0;
             long fees = 0;
+            // From VaultAccountingV3Height at the most a sweep can be fixed or raised to (SweepMaxFeeRate): kept back at the
+            // floor, a sweep fixed or raised above it took the difference from the holders after the owner had spent it.
+            var atCeiling = vfxHeight >= Globals.VaultAccountingV3Height;
+            var rate = atCeiling ? SweepMaxFeeRate : SweepFeeRate;
             var fixedFor = new HashSet<string>(StringComparer.Ordinal);
             var toMove = new Dictionary<string, List<long>>(StringComparer.Ordinal);
             void Add(string script, long sats)
@@ -226,7 +230,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (live == null) continue;
                 if (pinned.IsSweep)
                 {
-                    fees += live.FeeSats;
+                    fees += atCeiling ? Math.Max(live.FeeSats, BtcCanonicalWithdrawal.VSize(live.Inputs.Count) * SweepMaxFeeRate) : live.FeeSats;
                     fixedFor.UnionWith(live.Inputs);
                     continue;
                 }
@@ -248,11 +252,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (movableOnly)
                 {
                     foreach (var (inputs, _) in BtcCanonicalWithdrawal.MovableSweeps(values, SweepFeeRate))
-                        fees += BtcCanonicalWithdrawal.VSize(inputs) * SweepFeeRate;
+                        fees += BtcCanonicalWithdrawal.VSize(inputs) * rate;
                     continue;
                 }
                 for (var left = values.Count; left > 0; left -= BtcCanonicalWithdrawal.MaxInputs)
-                    fees += BtcCanonicalWithdrawal.VSize(Math.Min(left, BtcCanonicalWithdrawal.MaxInputs)) * SweepFeeRate;
+                    fees += BtcCanonicalWithdrawal.VSize(Math.Min(left, BtcCanonicalWithdrawal.MaxInputs)) * rate;
             }
             return fees;
         }
@@ -319,7 +323,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var through = BtcAttestStore.GetMeta(db)?.EventsThroughHeight ?? 0;
             foreach (var vault in BtcAttestStore.ShareReturnsDue(through, db).GroupBy(r => r.SmartContractUID, StringComparer.Ordinal).OrderBy(g => g.Key, StringComparer.Ordinal))
             {
-                if (OwnerFigure(vault.Key, db, withYoungCoins: false) is not { } owner || owner <= 0M) continue;
+                // From VaultAccountingV3Height the sweep fees kept back are spoken for: no surplus to pay back from. Counted as
+                // the owner's, a payback spent them, and the sweep's fee then fell on the holders.
+                if (OwnerFigure(vault.Key, db, withYoungCoins: false, withSweepFees: vfxHeight < Globals.VaultAccountingV3Height) is not { } owner || owner <= 0M) continue;
                 var surplus = (long)Math.Floor(owner * BtcAttestBalance.SatsPerBtc);
                 foreach (var due in vault.OrderBy(r => r.ShareReturnDueBitcoinHeight).ThenBy(r => r.Ref, StringComparer.Ordinal))
                 {
