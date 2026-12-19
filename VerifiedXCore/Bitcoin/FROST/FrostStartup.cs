@@ -2253,9 +2253,11 @@ namespace VerifiedXCore.Bitcoin.FROST
                         string dkgAbortRefusal = "";
                         if (dkgAbortInDate)
                         {
-                            dkgAbortVerified = FrostSignatureChecks.Checked(dkgAbortSource, request.LeaderAddress, abortMessage, request.LeaderSignature, out dkgAbortRefusal, "Invalid or old leader signature", session);
-                            if (!dkgAbortVerified && dkgAbortRefusal != FrostSignatureChecks.Busy && !string.IsNullOrEmpty(session.ContentSigner) && session.ContentSigner != request.LeaderAddress)
-                                dkgAbortVerified = FrostSignatureChecks.Checked(dkgAbortSource, session.ContentSigner, abortMessage, request.LeaderSignature, out dkgAbortRefusal, "Invalid or old leader signature", session);
+                            // The coordinator first when there is one (it is the one that gives up a delegated ceremony), and both
+                            // under one place: an abort signed by the coordinator is never charged as a leader's that did not verify.
+                            var abortSigners = !string.IsNullOrEmpty(session.ContentSigner) && session.ContentSigner != request.LeaderAddress
+                                ? new[] { session.ContentSigner!, request.LeaderAddress } : new[] { request.LeaderAddress };
+                            dkgAbortVerified = FrostSignatureChecks.CheckedByAny(dkgAbortSource, abortSigners, abortMessage, request.LeaderSignature, out dkgAbortRefusal, "Invalid or old leader signature", session);
                         }
                         if (dkgAbortRefusal == FrostSignatureChecks.Busy)
                         {

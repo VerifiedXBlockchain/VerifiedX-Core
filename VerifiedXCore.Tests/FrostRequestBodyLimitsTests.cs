@@ -485,6 +485,7 @@ namespace VerifiedXCore.Tests
             {
                 var context = new DefaultHttpContext();
                 context.Features.Set(limits.TryAdmit(IPAddress.Parse(ip))!);
+                context.Connection.RemoteIpAddress = IPAddress.Parse(ip);
                 context.Request.Method = "POST";
                 context.Request.Path = _round2;
                 context.Request.ContentLength = bytes;
@@ -501,17 +502,20 @@ namespace VerifiedXCore.Tests
             }
 
             var set = FrostRequestBodyLimits.MaxBytesFor(_round2);
+            FrostSessionStorage.DKGSessions[_sessionId].StartRemoteIp = "203.0.0.9";
             Assert.Null(Request("203.0.0.9", set));
             Assert.Equal(0, limits.Bodies.CountedInSharedRooms());
-            // A second for the ceremony, from any kind of caller, waits for the first: answered "busy" unread.
-            Assert.Equal(StatusCodes.Status503ServiceUnavailable, Request("203.0.1.9", set));
-            Assert.Equal(StatusCodes.Status503ServiceUnavailable, Request(ValidatorIps[0], set));
+            // A second for the ceremony waits for the first: answered "busy" unread. From any other caller, of any kind,
+            // a body without its leader's headers is refused unread.
+            Assert.Equal(StatusCodes.Status503ServiceUnavailable, Request("203.0.0.9", set));
+            Assert.Equal(StatusCodes.Status403Forbidden, Request("203.0.1.9", set));
+            Assert.Equal(StatusCodes.Status403Forbidden, Request(ValidatorIps[0], set));
             Assert.Equal(0, limits.Bodies.CountedInSharedRooms());
 
             served.SetResult();
             await Task.WhenAll(inProgress);
             Assert.Equal(0, limits.Bodies.Counted());
-            Assert.Equal(StatusCodes.Status200OK, Request("203.0.200.9", set));
+            Assert.Equal(StatusCodes.Status200OK, Request("203.0.0.9", set));
         }
 
         /// <summary>

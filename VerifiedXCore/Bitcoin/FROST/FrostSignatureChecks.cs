@@ -34,8 +34,13 @@ namespace VerifiedXCore.Bitcoin.FROST
         private const string OthersKey = "others";
         private static readonly Dictionary<string, (long WindowStartMs, int Failed)> _failed = new(StringComparer.Ordinal);
 
-        /// <summary>The count a request's failed checks go to, and whether it also takes from the count every other caller shares.</summary>
-        public readonly record struct Source(string Key, bool Shared);
+        /// <summary>
+        /// The count a request's failed checks go to, and whether it also takes from the count every other caller shares.
+        /// <paramref name="Network"/>: the count its checks for held sessions go to whether they verify or not
+        /// (<see cref="ChecksPerNetworkAMinute"/>): the session's start endpoint's network, or the sender's; null for a
+        /// bonded validator's connection, which is counted by its signer.
+        /// </summary>
+        public readonly record struct Source(string Key, bool Shared, string? Network = null);
 
         /// <summary>
         /// The source a request is counted as. <paramref name="startEndpoint"/> is the address the session was started from,
@@ -50,7 +55,9 @@ namespace VerifiedXCore.Bitcoin.FROST
             var own = context.Features.Get<FrostConnectionLimits.Place>()?.ValidatorAddress != null
                 || (!string.IsNullOrEmpty(startEndpoint)
                     && FrostSigningAuthorization.SameLeaderEndpoint(startEndpoint, FrostSigningAuthorization.NormalizeRemoteIp(remote)));
-            return own ? new Source("own:" + text, Shared: false) : new Source("net:" + RemoteIp.Group(remote), Shared: true);
+            var validator = context.Features.Get<FrostConnectionLimits.Place>()?.ValidatorAddress != null;
+            if (own) return new Source("own:" + text, Shared: false, validator ? null : "start:" + RemoteIp.Group(remote));
+            return new Source("net:" + RemoteIp.Group(remote), Shared: true, "net:" + RemoteIp.Group(remote));
         }
 
         /// <summary>
@@ -122,8 +129,8 @@ namespace VerifiedXCore.Bitcoin.FROST
         {
             // The same signature found to verify for this session this minute (a copy sent again, by anyone) costs nothing.
             if (session != null && KnownForSession(session, signer, message, signature)) { reason = ""; return true; }
-            if (session != null && !TryTakeForSession(session, signer)) { reason = Busy; return false; }
-            if (TryReserve(source, checkedWhenFull) is not { } reserved) { GiveBackForSession(session, signer); reason = Busy; return false; }
+            if (session != null && !TryTakeForSession(session, signer, source.Network)) { reason = Busy; return false; }
+            if (TryReserve(source, checkedWhenFull) is not { } reserved) { GiveBackForSession(session, signer, source.Network); reason = Busy; return false; }
             if (VerifiedXCore.Services.SignatureService.VerifySignature(signer, message, signature))
             {
                 Release(reserved);
@@ -131,7 +138,32 @@ namespace VerifiedXCore.Bitcoin.FROST
                 reason = "";
                 return true;
             }
-            GiveBackForSession(session, signer);
+            GiveBackForSession(session, signer, source.Network);
+            reason = refusal;
+            return false;
+        }
+
+        /// <summary>
+        /// <see cref="Checked"/> for a signature any one of <paramref name="signers"/> may have made (a leader's, or the
+        /// coordinator its owner delegated to): under one place in each count, so a signature made by the second is not
+        /// first charged as one of the first's that did not verify.
+        /// </summary>
+        public static bool CheckedByAny(Source source, IReadOnlyList<string> signers, string message, string signature, out string reason, string refusal, object? session = null)
+        {
+            if (signers.Count == 0) { reason = refusal; return false; }
+            if (session != null && signers.Any(s => KnownForSession(session, s, message, signature))) { reason = ""; return true; }
+            var first = signers[0];
+            if (session != null && !TryTakeForSession(session, first, source.Network)) { reason = Busy; return false; }
+            if (TryReserve(source) is not { } reserved) { GiveBackForSession(session, first, source.Network); reason = Busy; return false; }
+            foreach (var signer in signers)
+                if (VerifiedXCore.Services.SignatureService.VerifySignature(signer, message, signature))
+                {
+                    Release(reserved);
+                    if (session != null) NoteVerifiedForSession(session, first, message, signature);
+                    reason = "";
+                    return true;
+                }
+            GiveBackForSession(session, first, source.Network);
             reason = refusal;
             return false;
         }
@@ -189,6 +221,26 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// </summary>
         public const int ChecksPerLeaderAMinute = 240;
 
+        /// <summary>
+        /// Checks of one participant's signatures over all the sessions held for it, a minute. A participant is a bonded
+        /// validator, and its own node pulls each other participant's Round 1 once a session (FrostRound2Delivery): any leader
+        /// can name it in sessions for nothing, so at the leader's figure junk sessions used it up and the participant's
+        /// honest pulls were refused. Far above the sessions this node holds (FrostSessionStorage: 200 creations and the
+        /// re-key room) times the few reads each takes from one participant.
+        /// </summary>
+        public const int ChecksPerParticipantAMinute = 2_400;
+
+        /// <summary>
+        /// Checks for held sessions, a minute, whether they verify or not, from one network (a /24 or /64), and apart from
+        /// it from the network of the endpoints sessions were started from. A leader costs nothing to make, so a count per
+        /// leader alone let many leaders, each keeping one finished session here, have their reads checked without end. A
+        /// network starts at most eight key ceremonies here at once (FrostSessionStorage.MAX_DKG_SESSIONS_PER_SOURCE), and a
+        /// web wallet's node leads eight signings of its owners' as well (MAX_SIGNING_SESSIONS_PER_LEADER): sixteen
+        /// ceremonies, each asking at most every 2 s (30 a minute), is 480. Eight checks a second for a network at most. A
+        /// bonded validator's connection is not counted here: its checks are counted by its signer.
+        /// </summary>
+        public const int ChecksPerNetworkAMinute = 480;
+
         /// <summary>The counts over sessions, by leader (or by participant), each in its own minute.</summary>
         private static readonly Dictionary<string, (long WindowStartMs, int Used)> _acrossSessions = new(StringComparer.Ordinal);
         /// <summary>Names counted over sessions at once before finished minutes are dropped.</summary>
@@ -219,7 +271,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                             _acrossSessions.Remove(done);
                     entry = (now, 0);
                 }
-                if (entry.Used >= ChecksPerLeaderAMinute) return false;
+                if (entry.Used >= (key.StartsWith("leader:", StringComparison.Ordinal) ? ChecksPerLeaderAMinute
+                        : key.StartsWith("signer:", StringComparison.Ordinal) ? ChecksPerParticipantAMinute : ChecksPerNetworkAMinute)) return false;
                 _acrossSessions[key] = (entry.WindowStartMs, entry.Used + 1);
                 return true;
             }
@@ -276,7 +329,7 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// is used. A caller only names a signer the session allows (its
         /// leader, its coordinator, a participant), so each session holds a count for a bounded set of names.
         /// </summary>
-        public static bool TryTakeForSession(object session, string signer)
+        public static bool TryTakeForSession(object session, string signer, string? network = null)
         {
             var checks = _bySession.GetOrCreateValue(session);
             lock (checks)
@@ -288,21 +341,24 @@ namespace VerifiedXCore.Bitcoin.FROST
                     checks.Verified.Remove(signer); // a new minute: what verified in the last is checked again
                 }
                 if (entry.Used >= ChecksPerSessionSignerAMinute) return false;
-                // Within the leader's (or participant's) count over all its sessions too.
-                if (!TryTakeAcross(AcrossKey(session, signer))) return false;
+                // Within the leader's (or participant's) count over all its sessions too, and its network's.
+                var across = AcrossKey(session, signer);
+                if (!TryTakeAcross(across)) return false;
+                if (network != null && !TryTakeAcross("network " + network)) { GiveBackAcross(across); return false; }
                 checks.BySigner[signer] = (entry.WindowStartMs, entry.Used + 1);
                 return true;
             }
         }
 
         /// <summary>Gives back a check taken by <see cref="TryTakeForSession"/> whose signature did not verify, or that was not made.</summary>
-        public static void GiveBackForSession(object? session, string signer)
+        public static void GiveBackForSession(object? session, string signer, string? network = null)
         {
             if (session == null || !_bySession.TryGetValue(session, out var checks)) return;
             lock (checks)
                 if (checks.BySigner.TryGetValue(signer, out var entry) && entry.Used > 0)
                 {
                     GiveBackAcross(AcrossKey(session, signer));
+                    if (network != null) GiveBackAcross("network " + network);
                     // An entry back at nothing is dropped: a name that never verified holds no place in the session.
                     if (entry.Used == 1 && !checks.Verified.ContainsKey(signer)) checks.BySigner.Remove(signer);
                     else checks.BySigner[signer] = (entry.WindowStartMs, entry.Used - 1);

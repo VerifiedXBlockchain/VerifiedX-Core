@@ -37,13 +37,15 @@ namespace VerifiedXCore.Tests
         /// A key ceremony held here, its leader's start signed in full, with <paramref name="participants"/> participants (this
         /// validator one of them): its commitment set is as long as they make it.
         /// </summary>
-        private DKGSession HeldCeremony(int participants)
+        private DKGSession HeldCeremony(int participants, V? leader = null, string? alsoParticipating = null)
         {
-            var id = FrostDkgLeaderAuth.NewSessionId(Leader.Address);
+            leader ??= Leader;
+            var id = FrostDkgLeaderAuth.NewSessionId(leader.Address);
             var addresses = Enumerable.Range(0, participants - 1).Select(i => $"xParticipant{i:D4}{Guid.NewGuid():N}").Append(Globals.ValidatorAddress).ToList();
+            if (alsoParticipating != null) addresses[0] = alsoParticipating;
             var session = new DKGSession
             {
-                SessionId = id, SmartContractUID = FrostDkgAttestation.NewContractUid(Leader.Address), LeaderAddress = Leader.Address,
+                SessionId = id, SmartContractUID = FrostDkgAttestation.NewContractUid(leader.Address), LeaderAddress = leader.Address,
                 ParticipantAddresses = addresses, RequiredThreshold = 51, LeaderSigned = true, StartRemoteIp = StartedFrom, SourceIp = StartedFrom,
                 StartTimestamp = TimeUtil.GetTime(), LastProgressTimestamp = TimeUtil.GetTime(),
             };
@@ -146,8 +148,9 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A held ceremony of 160 participants (a commitment set of about 2 MB), driven through the FROST server. A body
-        /// without headers, sent slowly from anyone, is read in the ceremony's own room, not in the room callers that are not
-        /// validators share, and a second while it is read is refused unread. A body whose headers are signed by another key,
+        /// without headers from another network than the one the ceremony was started from is refused unread. One from the
+        /// start endpoint, sent slowly, is read in the ceremony's own room, not in the room callers that are not validators
+        /// share, and a second while it is read is refused unread. A body whose headers are signed by another key,
         /// or by the leader for another validator, is refused unread. The leader's own signed body is read meanwhile, and a
         /// copy of its headers is refused unread, while it is read and after. Bodies without headers are taken only while
         /// the ceremony still needs one beside the leader's own: past that they are refused unread, and the leader's next
@@ -171,10 +174,14 @@ namespace VerifiedXCore.Tests
             void Read(bool r) => wasRead = r;
             try
             {
-                // Without headers, from anyone: read in the ceremony's room; nothing in the room outsiders share.
-                Assert.Null(await Post(server, limits, "203.0.0.1", path, body, null));
+                // Without headers, from another network than the one the ceremony was started from: refused unread.
+                Assert.Equal(StatusCodes.Status403Forbidden, await Post(server, limits, "203.0.0.1", path, body, null, Read));
+                Assert.False(wasRead);
+                // From the endpoint it was started from (a leader on an earlier build): read in the ceremony's room, nothing
+                // in the room outsiders share; a second while it is read is refused unread.
+                Assert.Null(await Post(server, limits, StartedFrom, path, body, null));
                 Assert.Equal(0, limits.Bodies.CountedInSharedRooms());
-                Assert.Equal(StatusCodes.Status503ServiceUnavailable, await Post(server, limits, "203.0.1.1", path, body, null, Read));
+                Assert.Equal(StatusCodes.Status503ServiceUnavailable, await Post(server, limits, StartedFrom, path, body, null, Read));
                 Assert.False(wasRead);
                 // Signed by another key, or by the leader for another validator: refused unread.
                 Assert.Equal(StatusCodes.Status403Forbidden, await Post(server, limits, "203.0.9.1", path, body, PostHeaders(step, session.SessionId, Unfunded), Read));
@@ -193,10 +200,10 @@ namespace VerifiedXCore.Tests
             // Without headers, one after another, until the ceremony has what it needs beside the leader's one: then refused unread.
             for (var i = 2; i < need; i++)
             {
-                await Post(server, limits, $"203.0.{20 + i}.1", path, body, null, Read, hold: false);
+                await Post(server, limits, StartedFrom, path, body, null, Read, hold: false);
                 Assert.True(wasRead, $"body {i}");
             }
-            Assert.Equal(StatusCodes.Status429TooManyRequests, await Post(server, limits, "203.0.50.1", path, body, null, Read, hold: false));
+            Assert.Equal(StatusCodes.Status429TooManyRequests, await Post(server, limits, StartedFrom, path, body, null, Read, hold: false));
             Assert.False(wasRead);
             // The leader's signed bodies are not held to what bodies without headers took.
             await Post(server, limits, StartedFrom, path, body, PostHeaders(step, session.SessionId, Leader), Read, hold: false);
@@ -246,8 +253,8 @@ namespace VerifiedXCore.Tests
             }
             Assert.Equal(StatusCodes.Status429TooManyRequests, await Post(server, limits, StartedFrom, path, body, PostHeaders(step, session.SessionId, Leader), Read, hold: false));
             Assert.False(wasRead);
-            // Nor one without headers.
-            Assert.Equal(StatusCodes.Status429TooManyRequests, await Post(server, limits, "203.0.7.1", path, body, null, Read, hold: false));
+            // Nor one without headers, even from where the ceremony was started.
+            Assert.Equal(StatusCodes.Status429TooManyRequests, await Post(server, limits, StartedFrom, path, body, null, Read, hold: false));
             Assert.False(wasRead);
         }
 
@@ -271,9 +278,9 @@ namespace VerifiedXCore.Tests
             var wasRead = true;
             try
             {
-                Assert.Null(await Post(server, limits, "203.0.0.1", path, body, null));
+                Assert.Null(await Post(server, limits, StartedFrom, path, body, null));
                 Assert.Equal(0, limits.Bodies.CountedInSharedRooms());
-                Assert.Equal(StatusCodes.Status503ServiceUnavailable, await Post(server, limits, "203.0.1.1", path, body, null, r => wasRead = r));
+                Assert.Equal(StatusCodes.Status503ServiceUnavailable, await Post(server, limits, StartedFrom, path, body, null, r => wasRead = r));
                 Assert.False(wasRead);
             }
             finally { ServePosts(); }
@@ -484,6 +491,136 @@ namespace VerifiedXCore.Tests
             Assert.True(answered < ids.Count * perSession);
             Assert.Equal(HttpStatusCode.TooManyRequests, (await SendFrom(server, StartedFrom, "GET", $"/frost/dkg/result/{ids[0]}", Read(Leader, ids[0]))).Status);
             Assert.NotEqual(HttpStatusCode.TooManyRequests, (await SendFrom(server, "198.51.100.40", "GET", $"/frost/dkg/result/{ids[2]}", Read(Holder, ids[2]))).Status);
+        }
+
+        /// <summary>A leader's read of its ceremony's result, signed afresh (its two signatures over a time of its own).</summary>
+        private Action<IHeaderDictionary> FreshResultRead(V reader, string session, long at) => h =>
+        {
+            var request = new HttpRequestMessage(HttpMethod.Get, "http://x/");
+            FrostReadAuth.Sign(request, FrostReadAuth.DkgResult, session, reader.Address, m => SignedBy(reader, m), Globals.ValidatorAddress);
+            foreach (var header in request.Headers) h[header.Key] = header.Value.Single();
+            h[FrostReadAuth.TimestampHeader] = at.ToString();
+            h[FrostReadAuth.SignatureHeader] = SignedBy(reader, FrostReadAuth.Message(FrostReadAuth.DkgResult, session, reader.Address, at));
+            h[FrostReadAuth.ReceiverSignatureHeader] = SignedBy(reader, FrostReadAuth.ReceiverMessage(FrostReadAuth.DkgResult, session, reader.Address, at, Globals.ValidatorAddress, h[FrostReadAuth.NonceHeader].ToString()));
+        };
+
+        /// <summary>
+        /// Leaders cost nothing to make: many of them, each keeping one ceremony here and reading it afresh from one network,
+        /// are capped together by that network's count of checks for held sessions (FrostSignatureChecks.ChecksPerNetworkAMinute),
+        /// well below what each leader's own counts allow; another network's reads are still checked.
+        /// </summary>
+        [Fact]
+        public async Task ManyLeadersReadingFromOneNetwork_AreCappedByThatNetwork()
+        {
+            using var server = await ParticipantServer();
+            using var gate = new SignedStartsFrom(Globals.LastBlock.Height + 1);
+            using var checks = new CountedChecks();
+            var leaders = Enumerable.Range(0, 8).Select(_ => NewKey()).ToList();
+            var sessions = leaders.Select(l => HeldCeremony(4, l)).ToList();
+            var now = TimeUtil.GetTime();
+            var perSession = FrostSignatureChecks.ChecksPerSessionSignerAMinute / 2;
+            Assert.True(leaders.Count * perSession > FrostSignatureChecks.ChecksPerNetworkAMinute / 2);
+            var answered = 0;
+            for (var l = 0; l < leaders.Count; l++)
+                for (var i = 0; i < perSession; i++)
+                {
+                    var (status, _) = await SendFrom(server, "203.0.113.5", "GET", $"/frost/dkg/result/{sessions[l].SessionId}", FreshResultRead(leaders[l], sessions[l].SessionId, now - i));
+                    if (status == HttpStatusCode.Accepted) answered++;
+                    else Assert.Equal(HttpStatusCode.TooManyRequests, status);
+                }
+            Assert.Equal(FrostSignatureChecks.ChecksPerNetworkAMinute / 2, answered);
+            // The last leader, from another network: checked and answered.
+            Assert.Equal(HttpStatusCode.Accepted, (await SendFrom(server, "198.18.7.5", "GET", $"/frost/dkg/result/{sessions[^1].SessionId}", FreshResultRead(leaders[^1], sessions[^1].SessionId, now - perSession))).Status);
+        }
+
+        /// <summary>
+        /// A busy coordinator's node (a web wallet's) running sixteen ceremonies of sixteen owners at once, from the endpoint
+        /// it started them from, each read every 2 s for a minute: every read is answered. That is all the network's count;
+        /// its next read waits for the minute, and reads from another network than the start endpoint's are counted apart.
+        /// </summary>
+        [Fact]
+        public async Task HonestConcurrentCeremoniesFromOneNetwork_AtTheCaps_AllPass()
+        {
+            using var server = await ParticipantServer();
+            using var gate = new SignedStartsFrom(Globals.LastBlock.Height + 1);
+            using var checks = new CountedChecks();
+            var owners = Enumerable.Range(0, 16).Select(_ => NewKey()).ToList();
+            var sessions = owners.Select(o => HeldCeremony(4, o)).ToList();
+            var now = TimeUtil.GetTime();
+            for (var poll = 0; poll < 15; poll++)
+                for (var c = 0; c < owners.Count; c++)
+                {
+                    var (status, body) = await SendFrom(server, StartedFrom, "GET", $"/frost/dkg/result/{sessions[c].SessionId}", FreshResultRead(owners[c], sessions[c].SessionId, now - poll));
+                    Assert.True(status == HttpStatusCode.Accepted, $"poll {poll}, ceremony {c}: {status} {body}");
+                }
+            Assert.Equal(15 * 2 * owners.Count, FrostSignatureChecks.ChecksPerNetworkAMinute);
+            Assert.Equal(HttpStatusCode.TooManyRequests, (await SendFrom(server, StartedFrom, "GET", $"/frost/dkg/result/{sessions[0].SessionId}", FreshResultRead(owners[0], sessions[0].SessionId, now - 20))).Status);
+            Assert.Equal(HttpStatusCode.Accepted, (await SendFrom(server, "198.18.7.5", "GET", $"/frost/dkg/result/{sessions[0].SessionId}", FreshResultRead(owners[0], sessions[0].SessionId, now - 21))).Status);
+            checks.Now += 60_000;
+            Assert.Equal(HttpStatusCode.Accepted, (await SendFrom(server, StartedFrom, "GET", $"/frost/dkg/result/{sessions[0].SessionId}", FreshResultRead(owners[0], sessions[0].SessionId, now - 22))).Status);
+        }
+
+        /// <summary>
+        /// An abort of a delegated ceremony, signed by the coordinator the owner delegated to, is checked once and costs
+        /// its sender's network none of its count of signatures that did not verify.
+        /// </summary>
+        [Fact]
+        public async Task ADelegatedAbort_IsNotChargedAFailure()
+        {
+            using var server = await ParticipantServer();
+            using var gate = new SignedStartsFrom(Globals.LastBlock.Height + 1);
+            using var checks = new CountedChecks();
+            var session = HeldCeremony(4);
+            var coordinator = FrostCoordinatorKeys.NewFor(session.SmartContractUID)!;
+            session.ContentSigner = coordinator.Address;
+            var t = TimeUtil.GetTime();
+            var abort = new FrostDKGAbortRequest
+            {
+                SessionId = session.SessionId, LeaderAddress = Leader.Address, Timestamp = t,
+                LeaderSignature = coordinator.Sign(FrostDKGAbortRequest.Message(session.SessionId, Leader.Address, t)),
+            };
+            var (status, body) = await SendFrom(server, Junk, "POST", "/frost/dkg/abort", body: JsonConvert.SerializeObject(abort));
+            Assert.True(status == HttpStatusCode.OK, body);
+            Assert.True(session.IsAborted);
+            var network = new FrostSignatureChecks.Source("net:" + RemoteIp.Group(IPAddress.Parse(Junk)), Shared: false);
+            for (var i = 0; i < FrostSignatureChecks.FailuresPerSourceAMinute; i++) Assert.NotNull(FrostSignatureChecks.TryReserve(network));
+        }
+
+        /// <summary>
+        /// Junk ceremonies naming a participant make its node pull from this one once each: more of them in a minute than a
+        /// leader's count over its sessions do not use up the participant's own, and its honest pull of a real ceremony is
+        /// still checked and answered.
+        /// </summary>
+        [Fact]
+        public async Task JunkSessionsNamingAParticipant_DoNotUseUpItsHonestPulls()
+        {
+            using var server = await ParticipantServer();
+            using var gate = new SignedStartsFrom(Globals.LastBlock.Height + 1);
+            using var checks = new CountedChecks();
+            const string participantIp = "198.51.100.33";
+            var limits = new FrostConnectionLimits(() => new[] { participantIp });
+            limits.ReadValidators();
+            var junk = Enumerable.Range(0, FrostSignatureChecks.ChecksPerLeaderAMinute + 10).Select(_ => HeldCeremony(4, NewKey(), alsoParticipating: Holder.Address)).ToList();
+            var honest = HeldCeremony(4, alsoParticipating: Holder.Address);
+            async Task<HttpStatusCode> Pull(DKGSession session)
+            {
+                using var place = limits.TryAdmit(IPAddress.Parse(participantIp));
+                var request = new HttpRequestMessage(HttpMethod.Get, "http://x/");
+                FrostReadAuth.Sign(request, FrostReadAuth.DkgRound1, session.SessionId, Holder.Address, m => SignedBy(Holder, m));
+                var context = await server.SendAsync(c =>
+                {
+                    c.Features.Set(place!);
+                    c.Request.Method = "GET";
+                    c.Request.Path = $"/frost/dkg/round1/{session.SessionId}";
+                    c.Connection.RemoteIpAddress = IPAddress.Parse(participantIp);
+                    foreach (var h in request.Headers) c.Request.Headers[h.Key] = h.Value.Single();
+                });
+                return (HttpStatusCode)context.Response.StatusCode;
+            }
+            foreach (var session in junk) Assert.NotEqual(HttpStatusCode.TooManyRequests, await Pull(session));
+            var status = await Pull(honest);
+            Assert.NotEqual(HttpStatusCode.TooManyRequests, status);
+            Assert.NotEqual(HttpStatusCode.Forbidden, status);
         }
 
         /// <summary>
