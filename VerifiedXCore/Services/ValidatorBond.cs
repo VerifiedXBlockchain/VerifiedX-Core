@@ -127,6 +127,14 @@ namespace VerifiedXCore.Services
         /// (<see cref="WaitAfter"/>).
         /// </summary>
         public const int ExitWaitBlocks = 1_200;
+
+        /// <summary>
+        /// The most closed spans a bond row keeps (<see cref="ValidatorBondRow.ClosedSpans"/>), from Globals.CsReportV3RulesHeight:
+        /// each exit a heartbeat or registration resumes or follows adds one, and the row is one stored document. A registration
+        /// or heartbeat that would close another is refused (<see cref="SpansFullRefusal"/>) and, applied anyway, changes nothing:
+        /// the exit stands. Far above any operator's own exits and returns; far below the store's document size.
+        /// </summary>
+        public const int MaxClosedSpans = 1_024;
         /// <summary>Blocks the hold runs past the evidence window, for evidence carried at the window's end to be mined.</summary>
         public const int HoldMarginBlocks = 100;
 
@@ -655,6 +663,8 @@ namespace VerifiedXCore.Services
                     // in the wait (which admission and blocks refuse; one after the exit in the exit's own block reaches here)
                     // changes nothing. A mined exit ends the address's roles for good, and its stake is held through the wait.
                     if (row != null && Holds(row, height, db) && ExitIsFinal(height)) return;
+                    // A row that keeps no more closed spans (refused at admission and in a block): applied anyway, the exit stands.
+                    if (SpansFull(row, height)) return;
                     if (row != null && Holds(row, height, db))
                     {
                         // ... but its age starts again (from the path-audit rules): a validator could leave in the middle of
@@ -724,6 +734,27 @@ namespace VerifiedXCore.Services
         /// its wait is then refused, and resumes nothing. Read from the height alone.
         /// </summary>
         private static bool ExitIsFinal(long height) => ValidatorSeats.Active(height) || BurnActive(height);
+
+        /// <summary>
+        /// Whether a registration or heartbeat from the address of <paramref name="row"/> mined at <paramref name="height"/>
+        /// would close a span the row has no room for (<see cref="MaxClosedSpans"/>): it has an exit not released, and holds
+        /// as many spans already. Never below Globals.CsReportV3RulesHeight.
+        /// </summary>
+        private static bool SpansFull(ValidatorBondRow? row, long height) =>
+            height >= Globals.CsReportV3RulesHeight && row != null && row.ExitHeight != 0 && !row.Released
+            && (row.ClosedSpans?.Count ?? 0) >= MaxClosedSpans;
+
+        /// <summary>
+        /// Why a registration or heartbeat mined at <paramref name="height"/> is refused because its bond row keeps no more
+        /// closed spans (<see cref="MaxClosedSpans"/>), or null. Read from the state, at admission and in a block alike.
+        /// </summary>
+        public static string? SpansFullRefusal(string? address, long height)
+        {
+            if (height < Globals.CsReportV3RulesHeight) return null;
+            return SpansFull(Row(address), height)
+                ? $"This validator has exited and come back {MaxClosedSpans} times, the most its bond keeps: it cannot register or send a heartbeat after its exit again."
+                : null;
+        }
 
         /// <summary>
         /// Why a registration or heartbeat mined at <paramref name="height"/> is refused by the bond, or null: from the seats'
