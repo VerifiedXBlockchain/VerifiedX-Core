@@ -122,8 +122,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 {
                     if (!BtcReport.TryParse(tx.Data, out var stalled, out var parseReason) || stalled == null)
                         return (false, parseReason ?? "The stalled Bitcoin report does not parse.");
-                    // One copy of a stalled report waits in the mempool, as one of a report does.
-                    if (admission && CopyInMempool(tx, stalled.Hash(), height))
+                    // One copy of a stalled report waits in the mempool, as one of a report does; under the evidence rule one
+                    // report of a block, replaced only by one bringing more signers with no credit yet (checked before it is verified).
+                    if (admission && (BtcReportOutage.EvidenceRule(height) ? !HeldInMempool(tx) && StalledCoverInMempool(tx, stalled, height) : CopyInMempool(tx, stalled.Hash(), height)))
                         return (false, "This stalled Bitcoin report is already in the mempool.");
                     var refusal = BtcReportOutage.Refusal(stalled, height, tx.Timestamp);
                     if (refusal != null)
@@ -200,7 +201,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     ? "An attestation of this burn is already in the mempool." : null;
             if (ReportHashOf(tx) is not { } reportHash)
                 return null;
-            if (CopyInMempool(tx, reportHash, (Globals.LastBlock?.Height ?? 0) + 1))
+            var next = (Globals.LastBlock?.Height ?? 0) + 1;
+            if (tx.TransactionType == TransactionType.VBTC_V2_BTC_STALLED_REPORT && BtcReportOutage.EvidenceRule(next))
+                return BtcReport.TryParse(tx.Data, out var stalled, out _) && stalled != null && StalledCoverInMempool(tx, stalled, next)
+                    ? "This stalled Bitcoin report is already in the mempool." : null;
+            if (CopyInMempool(tx, reportHash, next))
                 return tx.TransactionType switch
                 {
                     TransactionType.VBTC_V2_BTC_REPORT => "This Bitcoin report is already in the mempool.",
@@ -217,8 +222,56 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         internal static void DropCopiesReplacedBy(Transaction tx)
         {
-            if (ReportHashOf(tx) is { } reportHash)
-                DropOtherCopies(tx, reportHash);
+            if (ReportHashOf(tx) is not { } reportHash) return;
+            if (tx.TransactionType == TransactionType.VBTC_V2_BTC_STALLED_REPORT && BtcReportOutage.EvidenceRule((Globals.LastBlock?.Height ?? 0) + 1))
+            {
+                DropOtherStalledOfTheBlock(tx);
+                return;
+            }
+            DropOtherCopies(tx, reportHash);
+        }
+
+        /// <summary>The covering (BtcReportOutage.CoverageKey) of a pooled stalled report on the state as it stands, or null.</summary>
+        private static string? CoverOf(Transaction tx, AttestationMetaRow meta) =>
+            BtcReport.TryParse(tx.Data, out var report, out _) && report != null ? BtcReportOutage.CoverageKey(meta, report) : null;
+
+        /// <summary>
+        /// Under the evidence rule: whether the mempool holds another stalled report of the same block that brings at least as
+        /// many signers with no credit yet. Without signature checks, so a flood of variants of one block costs a node one
+        /// full check each only while each brings more; the honest record, with most honest seats, is taken at once.
+        /// </summary>
+        private static bool StalledCoverInMempool(Transaction tx, BtcReport report, long height)
+        {
+            try
+            {
+                var meta = BtcAttestStore.GetMeta();
+                if (meta == null) return false;
+                var cover = BtcReportOutage.CoverageKey(meta, report);
+                var brings = BtcReportOutage.FreshSignerCount(report, height);
+                foreach (var other in TransactionData.GetPool().Find(x => x.TransactionType == TransactionType.VBTC_V2_BTC_STALLED_REPORT).ToList())
+                {
+                    if (string.Equals(other.Hash, tx.Hash, StringComparison.Ordinal)) continue;
+                    if (!BtcReport.TryParse(other.Data, out var held, out _) || held == null) continue;
+                    if (BtcReportOutage.CoverageKey(meta, held) == cover && BtcReportOutage.FreshSignerCount(held, height) >= brings) return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        /// <summary>Takes out the other stalled reports of the same block once one that brings more is in the mempool.</summary>
+        private static void DropOtherStalledOfTheBlock(Transaction tx)
+        {
+            try
+            {
+                var meta = BtcAttestStore.GetMeta();
+                if (meta == null || CoverOf(tx, meta) is not { } cover) return;
+                var pool = TransactionData.GetPool();
+                foreach (var other in pool.Find(x => x.TransactionType == TransactionType.VBTC_V2_BTC_STALLED_REPORT).ToList())
+                    if (!string.Equals(other.Hash, tx.Hash, StringComparison.Ordinal) && CoverOf(other, meta) == cover)
+                        pool.DeleteManySafe(x => x.Hash == other.Hash);
+            }
+            catch { }
         }
 
         /// <summary>The hash of the report or rewind <paramref name="tx"/> carries; null for any other transaction.</summary>
