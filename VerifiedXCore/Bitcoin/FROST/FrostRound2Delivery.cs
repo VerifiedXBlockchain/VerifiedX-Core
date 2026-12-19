@@ -54,8 +54,13 @@ namespace VerifiedXCore.Bitcoin.FROST
         public const string SigningManifestTag = "SIGN-ROUND2M";
         /// <summary>Most origins read at once.</summary>
         public const int ParallelPulls = 32;
-        /// <summary>The longest origin answer read: one commitment with room for its envelope.</summary>
-        public const int MaxOriginAnswerChars = 2 * Models.FrostSessionStorage.MAX_COMMITMENT_DATA_LENGTH + 4096;
+        /// <summary>
+        /// The longest one commitment may be: one coefficient per participant of the largest ceremony the chain allows, each
+        /// written out with its quotes and separator, and its header and proof (FrostRequestBodyLimits' own figures).
+        /// </summary>
+        public const int MaxCommitmentChars = FrostDkgAttestation.MaxParticipants * FrostRequestBodyLimits.CoefficientBytes + FrostRequestBodyLimits.CommitmentEntryBytes;
+        /// <summary>The longest origin answer read: one commitment, escaped inside its envelope, with room for the envelope.</summary>
+        public const int MaxOriginAnswerChars = 2 * MaxCommitmentChars + 4096;
 
         /// <summary>A manifest: a hash for every member, and the commitments carried in it.</summary>
         public sealed class Manifest
@@ -67,11 +72,15 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// <summary>The shape a manifest is held to before it is read: two maps of at most one entry per participant.</summary>
         public static readonly VerifiedXCore.Utilities.JsonShape ManifestShape = new(MaxDepth: 4,
             MaxItems: Models.FrostSessionStorage.MAX_PARTICIPANTS + 16, MaxContainers: 8,
-            MaxStringBytes: Models.FrostSessionStorage.MAX_COMMITMENT_DATA_LENGTH, ObjectRoot: true);
+            MaxStringBytes: MaxCommitmentChars, ObjectRoot: true);
 
         /// <summary>The shape a participant's answer naming what it needs is held to: one entry per participant at most.</summary>
         public static readonly VerifiedXCore.Utilities.JsonShape AnswerShape = new(MaxDepth: 4,
             MaxItems: Models.FrostSessionStorage.MAX_PARTICIPANTS + 16, MaxContainers: 8, MaxStringBytes: 64 * 1024, ObjectRoot: true);
+
+        /// <summary>The shape an origin's answer is held to: its own commitment, whole, in a small envelope.</summary>
+        public static readonly VerifiedXCore.Utilities.JsonShape OriginAnswerShape = new(MaxDepth: 8, MaxItems: 64, MaxContainers: 16,
+            MaxStringBytes: MaxCommitmentChars, ObjectRoot: true);
 
         /// <summary>The hash a manifest gives for a commitment: SHA-256 of its text, lower-case hex.</summary>
         public static string Hash(string commitment) =>
@@ -215,7 +224,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             if (!response.IsSuccessStatusCode) return null;
             var text = await ReadAtMostAsync(response, MaxOriginAnswerChars, cancel);
             if (text == null) return null;
-            var answer = VerifiedXCore.Utilities.BoundedJson.Parse(text, VerifiedXCore.Utilities.BoundedJson.ValidatorApi);
+            var answer = VerifiedXCore.Utilities.BoundedJson.Parse(text, OriginAnswerShape);
             return answer["Success"]?.Type == JTokenType.Boolean && answer["Success"]!.Value<bool>()
                 && answer["SessionId"]?.Value<string>() == sessionId
                 && answer[field] is JObject commitments && commitments[origin]?.Type == JTokenType.String

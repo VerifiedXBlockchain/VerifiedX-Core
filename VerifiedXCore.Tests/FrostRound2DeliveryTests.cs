@@ -310,6 +310,21 @@ namespace VerifiedXCore.Tests
             Assert.True(manifest.Length < n * 120);
         }
 
+        /// <summary>A manifest carrying a commitment as long as the largest ceremony makes one is read, not refused.</summary>
+        [Fact]
+        public void AManifestCarryingTheLongestCommitment_IsRead()
+        {
+            var members = new[] { "xA", "xB" };
+            var longest = "{\"c\":\"" + new string('a', FrostRound2Delivery.MaxCommitmentChars - 16) + "\"}";
+            Assert.True(longest.Length > VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.MAX_COMMITMENT_DATA_LENGTH);
+            var set = new Dictionary<string, string> { ["xA"] = "{}", ["xB"] = longest };
+
+            var (manifest, refusal) = FrostRound2Delivery.Parse(FrostRound2Delivery.Build(set, new[] { "xB" }), members);
+
+            Assert.Null(refusal);
+            Assert.Equal(longest, manifest!.Commitments["xB"]);
+        }
+
         private sealed class Handler : HttpMessageHandler
         {
             private readonly Func<HttpRequestMessage, Task<HttpResponseMessage>> _answer;
