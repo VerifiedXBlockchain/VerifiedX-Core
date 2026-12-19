@@ -213,6 +213,11 @@ namespace VerifiedXCore.Tests
                 var enough = new BaseBridgeService.PendingRemoval(silent.Select(Base).ToList(), Array.Empty<string>(), 1) { Nonce = 1 };
                 Assert.NotNull(BaseValidatorSyncService.LiveTargetOf(tooMany, Tip, 1, contract));
                 Assert.Null(BaseValidatorSyncService.LiveTargetOf(enough, Tip, 1, contract));
+
+                // Beside a standing validator change that removes another seat, the removal that leaves seven by itself would
+                // leave six once both run: cancelled. A change that removes the same seats takes nothing more off.
+                Assert.NotNull(BaseValidatorSyncService.LiveTargetOf(enough, Tip, 1, contract, new[] { Base(outage[0]) }));
+                Assert.Null(BaseValidatorSyncService.LiveTargetOf(enough, Tip, 1, contract, new[] { Base(silent[0]) }));
             }
             finally
             {

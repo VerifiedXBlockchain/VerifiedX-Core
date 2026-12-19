@@ -505,6 +505,67 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// From the Base list rule the operator's signature on a removal may not leave fewer than the floor on the contract,
+        /// counting a standing validator change beside it: both can run, in either order. Unreadable, the change refuses it.
+        /// </summary>
+        [Fact]
+        public async Task FromTheListRule_TheOperatorsRemoval_CountsTheStandingChangeAgainstTheFloor()
+        {
+            await Start();
+            for (var i = 0; i < BaseSignerSetPolicy.SettleBlocks + 2; i++) await Apply(Tip + 1);
+            using var seats = new SeatsInForce(Signers.Take(3), rolesHeight: 1);
+            using var v6 = new V6From(1);
+            var me = Signers[0];
+            var contract = ContractFor(nameof(FromTheListRule_TheOperatorsRemoval_CountsTheStandingChangeAgainstTheFloor));
+            using var asValidator = new AsValidator(me, contract);
+            string Base(V v) => BaseSignerSetPolicy.BaseAddressOf(v.Pub).ToLowerInvariant();
+            var outsider = "0x" + new string('d', 40);
+            BaseBridgeService.ReadSignerViewForTests = () => Task.FromResult<BaseBridgeService.SignerView?>(
+                new BaseBridgeService.SignerView(new[] { Base(me), Base(Signers[1]), Base(Signers[3]), outsider }, VbtcbTypedData.MessageVersionV6, 2, 2));
+            var priorRule = Globals.BaseListReferenceRuleHeight;
+            BaseValidatorSyncService.PendingChangeV6? change = null;
+            var readable = true;
+            BaseValidatorSyncService.PendingChangeForTests = () => Task.FromResult(readable ? change ?? new BaseValidatorSyncService.PendingChangeV6(Array.Empty<string>(), Array.Empty<string>(), 0) : null);
+            try
+            {
+                Globals.BaseListReferenceRuleHeight = 1;
+                Assert.Equal(3, BaseSignerSetPolicy.FloorV6(VerifiedXCore.Services.ValidatorSeats.ChangePointAtOrBelow(Tip)));
+                Task<BaseAdminSigningService.Result> Sign() => BaseAdminSigningService.SignAsync(new BaseAdminSigningService.Request
+                {
+                    Action = BaseAdminSigningService.ProposeRemoval, Validators = new[] { outsider }, VfxBlockHeight = 1_234,
+                });
+
+                // By itself the removal leaves three: signed.
+                BaseValidatorSyncService.PendingChangeCache = null;
+                var alone = await Sign();
+                Assert.True(alone.Success, alone.Error);
+
+                // A standing change removes another: the two leave two. Refused.
+                change = new BaseValidatorSyncService.PendingChangeV6(Array.Empty<string>(), new[] { Base(Signers[3]) }, VerifiedXCore.Utilities.TimeUtil.GetTime() + 3_600);
+                BaseValidatorSyncService.PendingChangeCache = null;
+                var beside = await Sign();
+                Assert.False(beside.Success);
+                Assert.Contains("counting the pending validator change", beside.Error);
+
+                // A change past its grace period can no longer run: signed again. An unreadable one refuses it.
+                change = new BaseValidatorSyncService.PendingChangeV6(Array.Empty<string>(), new[] { Base(Signers[3]) }, 1);
+                BaseValidatorSyncService.PendingChangeCache = null;
+                Assert.True((await Sign()).Success);
+                readable = false;
+                BaseValidatorSyncService.PendingChangeCache = null;
+                var unread = await Sign();
+                Assert.False(unread.Success);
+                Assert.Contains("Could not read the Base contract's pending validator change", unread.Error);
+            }
+            finally
+            {
+                Globals.BaseListReferenceRuleHeight = priorRule;
+                BaseValidatorSyncService.PendingChangeForTests = null;
+                BaseValidatorSyncService.PendingChangeCache = null;
+            }
+        }
+
+        /// <summary>
         /// A chain whose Base contract starts at V6 never sets the V4 height. The veto loop still runs from the V6 height there:
         /// a pending removal of a seat is vetoed with the V4 height left unset.
         /// </summary>

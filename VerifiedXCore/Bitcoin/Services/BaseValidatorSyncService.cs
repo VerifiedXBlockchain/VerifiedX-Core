@@ -157,7 +157,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 var pending = await PendingForSigningAsync();
                 if (pending == null) return (null, "Could not read the Base contract");
                 // Judged on what this node already knows of the pending removal: a request never makes it read Base for more.
-                if (LiveTargetOf(pending, tip, view.AdminNonce, view.Validators) == null) return (null, "No pending removal names a validator or caster that is still live");
+                if (LiveTargetOf(pending, tip, view.AdminNonce, view.Validators, await StandingChangeRemovesForVetoAsync(view)) == null)
+                    return (null, "No pending removal names a validator or caster that is still live");
                 return (new Authorized(VetoDigest(pending, view.AdminNonce, chainId, BaseBridgeService.ContractAddress), action, null, epoch, view.AdminNonce.ToString()), "");
             }
 
@@ -297,7 +298,8 @@ namespace VerifiedXCore.Bitcoin.Services
             if (!view.Validators.Contains(myBase, StringComparer.OrdinalIgnoreCase)) return (null, "Only a validator on the contract signs a cancellation");
             var pending = await PendingForSigningAsync();
             if (pending == null) return (null, "Could not read the Base contract");
-            if (LiveTargetOf(pending, tip, view.AdminNonce, view.Validators) == null) return (null, "No pending removal names a seat the list keeps");
+            if (LiveTargetOf(pending, tip, view.AdminNonce, view.Validators, await StandingChangeRemovesForVetoAsync(view)) == null)
+                return (null, "No pending removal names a seat the list keeps");
             return (new Authorized(VetoDigest(pending, view.AdminNonce, BaseBridgeService.BaseChainId, BaseBridgeService.ContractAddress), "CANCEL", null, epoch, view.AdminNonce.ToString()), "");
         }
 
@@ -428,6 +430,25 @@ namespace VerifiedXCore.Bitcoin.Services
 
         internal static (DateTime At, string Contract, Task<PendingChangeV6?> Change)? PendingChangeCache;
 
+        /// <summary>
+        /// The validators the contract's pending V6 change removes while it can still run (empty when none stands), read as
+        /// SignValidatorUpdate reads it; null when the providers do not agree on it. A pending removal and the change can both
+        /// run, in either order, so the floor counts the two together.
+        /// </summary>
+        /// <summary>
+        /// <see cref="StandingChangeRemovesAsync"/> for a veto, read only on a V6 contract: when the change cannot be read the
+        /// removal is judged without it, as it was before the rule.
+        /// </summary>
+        private static async Task<IReadOnlyCollection<string>?> StandingChangeRemovesForVetoAsync(BaseBridgeService.SignerView view) =>
+            view.MessageVersion == VbtcbTypedData.MessageVersionV6 ? await StandingChangeRemovesAsync() : null;
+
+        internal static async Task<IReadOnlyCollection<string>?> StandingChangeRemovesAsync()
+        {
+            var change = await PendingChangeForSigningAsync();
+            if (change == null) return null;
+            return change.Stands(TimeUtil.GetTime()) ? change.Remove : Array.Empty<string>();
+        }
+
         /// <summary>The contract's pending validator change as SignValidatorUpdate judges it, shared like the signer view.</summary>
         private static Task<PendingChangeV6?> PendingChangeForSigningAsync()
         {
@@ -454,7 +475,7 @@ namespace VerifiedXCore.Bitcoin.Services
         /// for a removal proposed before V5: the contract never executes it.
         /// </summary>
         internal static string? LiveTargetOf(BaseBridgeService.PendingRemoval pending, long tip, System.Numerics.BigInteger adminNonce,
-            IReadOnlyCollection<string>? contractValidators = null)
+            IReadOnlyCollection<string>? contractValidators = null, IReadOnlyCollection<string>? changeRemoves = null)
         {
             if (pending.Eta == 0 || pending.Nonce == 0) return null;
             // V6 (TM-B2): the Base list is the seats and seats in their hold. A removal naming one of them is hostile, unless
@@ -474,7 +495,9 @@ namespace VerifiedXCore.Bitcoin.Services
                     var ejected = BaseSignerSetPolicy.EjectionsAt(tip).Keys.ToHashSet(StringComparer.Ordinal);
                     var targets = pending.Validators.Select(v => (v ?? "").Trim().ToLowerInvariant())
                         .Where(v => contractValidators.Contains(v, StringComparer.OrdinalIgnoreCase)).Distinct().ToList();
-                    if (contractValidators.Count - targets.Count < floor
+                    // A standing validator change runs beside it, before or after: what it removes is gone too.
+                    var alsoGone = BaseSignerSetPolicy.AlsoRemoved(contractValidators, targets, changeRemoves);
+                    if (contractValidators.Count - targets.Count - alsoGone < floor
                         && targets.FirstOrDefault(v => !ejected.Contains(v) && !overridden.Contains(v)) is { } belowFloor)
                         return belowFloor;
                 }
@@ -521,9 +544,9 @@ namespace VerifiedXCore.Bitcoin.Services
             if (auth == null) return (null, reason);
             var account = AccountData.GetSingleAccount(Globals.ValidatorAddress);
             if (account == null) return (null, "Validator account not loaded");
-            var privHex = account.GetKey;
-            if (privHex.Length % 2 != 0) privHex = "0" + privHex;
-            var signature = ValidatorEthKeyService.SignDigestHex(auth.Digest, HexByteUtility.HexToByte(privHex));
+            var priv = KeyParsing.SigningKeyBytesFromStored(account.GetKey);
+            if (priv == null) return (null, BaseBridgeAttestationService.ValidatorKeyUnreadable);
+            var signature = ValidatorEthKeyService.SignDigestHex(auth.Digest, priv);
             if (auth.LogKey != null) BaseSignerSignLog.Save(auth.LogKey, auth.Epoch, auth.LogAdded ?? Array.Empty<string>(), auth.LogRemoved ?? Array.Empty<string>());
             LogUtility.Log($"[BaseValidatorSync] Signed {auth.Action} of {(req!.TargetAddresses?.Length ?? 0) + (req.RemoveAddresses?.Length ?? 0)} for epoch {auth.Epoch} at admin nonce {auth.AdminNonce}", "BaseValidatorSyncService");
             return (signature, "");
@@ -621,7 +644,7 @@ namespace VerifiedXCore.Bitcoin.Services
             // while a removal this node's operator signed waits on it).
             if (VerifiedXCore.Bitcoin.Models.BaseRemovalOverride.WaitsOnTheProposalsNonce(BaseBridgeService.ContractAddress, pending, view.AdminNonce))
                 await BaseRemovalProposal.SearchAsync(pending);
-            if (LiveTargetOf(pending, tip, view.AdminNonce, view.Validators) is not { } live) return;
+            if (LiveTargetOf(pending, tip, view.AdminNonce, view.Validators, await StandingChangeRemovesForVetoAsync(view)) is not { } live) return;
 
             var seed = pending.Eta.ToString();
             var turn = members.OrderBy(m => BaseSignerSetPolicy.RankOf(seed, m), StringComparer.Ordinal).ToList().IndexOf(myBase.ToLowerInvariant());
@@ -1500,9 +1523,9 @@ namespace VerifiedXCore.Bitcoin.Services
             {
                 var account = AccountData.GetSingleAccount(Globals.ValidatorAddress);
                 if (account == null) return (false, null);
-                var privHex = account.GetKey;
-                if (privHex.Length % 2 != 0) privHex = "0" + privHex;
-                var ethAccount = new Nethereum.Web3.Accounts.Account(new Nethereum.Signer.EthECKey(HexByteUtility.HexToByte(privHex), true), BaseBridgeService.BaseChainId);
+                var priv = KeyParsing.SigningKeyBytesFromStored(account.GetKey);
+                if (priv == null) return (false, null);
+                var ethAccount = new Nethereum.Web3.Accounts.Account(new Nethereum.Signer.EthECKey(priv, true), BaseBridgeService.BaseChainId);
                 var (ethOk, eth, _) = await BaseBridgeService.GetEthBalanceAsync(ethAccount.Address);
                 if (!ethOk || eth <= 0)
                 {

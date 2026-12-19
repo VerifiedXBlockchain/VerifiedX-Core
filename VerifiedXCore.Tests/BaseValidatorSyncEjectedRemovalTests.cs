@@ -250,6 +250,21 @@ namespace VerifiedXCore.Tests
             await Signed(Ejecting(Slash, ejected.Base));
         }
 
+        /// <summary>
+        /// This node's account stored as an older wallet's import stored it (its key as a negative number): the removal is
+        /// signed by the Base address its public key lists, the one on the contract.
+        /// </summary>
+        [Fact]
+        public async Task AValidatorOnALegacyStoredKey_SignsTheRemovalAsItsListedBaseAddress()
+        {
+            LegacyStoredKey.Store(_v[0].Address);
+            var ejected = _v[3];
+            Slashed(ejected, Slash);
+            _certified.Add(Slash + 1);
+            At(Slash + BaseSignerSetPolicy.EjectionRemovalDepth);
+            await Signed(Ejecting(Slash, ejected.Base));
+        }
+
         [Fact]
         public async Task AnEjectionWithoutACertifiedBlockAboveIt_IsNotSigned()
         {
