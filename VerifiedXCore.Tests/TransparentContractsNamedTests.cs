@@ -21,9 +21,9 @@ using VfxTx = VerifiedXCore.Models.Transaction;
 namespace VerifiedXCore.Tests
 {
     /// <summary>
-    /// From Globals.TransparentContractsNamedHeight a transaction that is neither private nor an attestation names no more
-    /// contracts than its kind does when a wallet makes it: a multi-vault transfer 25, a multi-vault withdrawal request 10,
-    /// every other kind 4. The count is taken before the exactness rule looks up each contract, which comes before the
+    /// A transaction that is neither private nor an attestation names no more contracts than its kind does when a wallet
+    /// makes it: a multi-vault transfer 25, a multi-vault withdrawal request 10, every other kind 4. Admission and the block
+    /// builder judge it at every height, a block from Globals.TransparentContractsNamedHeight. The count is taken before the exactness rule looks up each contract, which comes before the
     /// sender's nonce and balance are checked, so a sender with an account cannot have hundreds of made-up contracts looked
     /// up for a transaction that is then refused without a fee. Each test drives VerifyTX as block validation, admission and
     /// the block builder call it, and counts the contract headers read.
@@ -62,7 +62,8 @@ namespace VerifiedXCore.Tests
         /// <summary>The rule in force from the next block, or from the one after it (so not for the next block).</summary>
         private static void RuleFromNextBlock(bool inForce) => Globals.TransparentContractsNamedHeight = inForce ? Tip + 1 : Tip + 2;
 
-        private static string CountReason(TransactionType type, int limit) => $"A {type} transaction names at most {limit} contracts.";
+        private static string CountReason(TransactionType type, int limit) =>
+            $"{TransactionValidatorService.ContractsNamedPrefix}a {type} transaction names at most {limit} contracts.";
 
         private static VfxTx SignedBy(V signer, string to, TransactionType type, object data, long nonce = 0)
         {
@@ -95,33 +96,38 @@ namespace VerifiedXCore.Tests
             finally { SmartContractStateTrei.HeaderReadForTests = prior; }
         }
 
-        /// <summary>Block validation's and admission's verdicts on <paramref name="tx"/>, each with the contract headers it read.</summary>
-        private static async Task<((bool Ok, string Why) Verdict, int Reads)[]> Judged(VfxTx tx) => new[]
+        private static async Task<((bool Ok, string Why) Verdict, int Reads)> InABlock(VfxTx tx, long? height = null) =>
+            await CountingHeaderReads(() => Verify(tx, height ?? Tip + 1));
+
+        private static async Task<((bool Ok, string Why) Verdict, int Reads)> AtAdmission(VfxTx tx) =>
+            await CountingHeaderReads(async () => { var (ok, why) = await TransactionValidatorService.VerifyTX(tx); return (ok, why); });
+
+        private static void RefusedWithoutReads(((bool Ok, string Why) Verdict, int Reads) judged, string because, string where)
         {
-            await CountingHeaderReads(() => Verify(tx, Tip + 1)),
-            await CountingHeaderReads(async () => { var (ok, why) = await TransactionValidatorService.VerifyTX(tx); return (ok, why); }),
-        };
+            Assert.False(judged.Verdict.Ok, $"accepted {where}; expected: {because}");
+            Assert.Contains(because, judged.Verdict.Why);
+            Assert.Equal(0, judged.Reads);
+        }
+
+        private static void RefusedAfterReads(((bool Ok, string Why) Verdict, int Reads) judged, string because, string where, int atLeast = 1)
+        {
+            Assert.False(judged.Verdict.Ok, $"accepted {where}; expected: {because}");
+            Assert.Contains(because, judged.Verdict.Why);
+            Assert.True(judged.Reads >= atLeast, $"{judged.Reads} header reads {where}, expected at least {atLeast}");
+        }
 
         /// <summary>Refused for <paramref name="because"/> in a block and at admission, without one contract header read.</summary>
         private static async Task RefusedWithoutHeaderReads(VfxTx tx, string because)
         {
-            foreach (var ((ok, why), reads) in await Judged(tx))
-            {
-                Assert.False(ok, $"accepted; expected: {because}");
-                Assert.Contains(because, why);
-                Assert.Equal(0, reads);
-            }
+            RefusedWithoutReads(await InABlock(tx), because, "in a block");
+            RefusedWithoutReads(await AtAdmission(tx), because, "at admission");
         }
 
-        /// <summary>Refused for <paramref name="because"/> in a block and at admission, after at least <paramref name="atLeast"/> header reads.</summary>
-        private static async Task RefusedAfterHeaderReads(VfxTx tx, string because, int atLeast = 1)
+        /// <summary>Refused for <paramref name="because"/> in a block and at admission, after contract header reads.</summary>
+        private static async Task RefusedAfterHeaderReads(VfxTx tx, string because)
         {
-            foreach (var ((ok, why), reads) in await Judged(tx))
-            {
-                Assert.False(ok, $"accepted; expected: {because}");
-                Assert.Contains(because, why);
-                Assert.True(reads >= atLeast, $"{reads} header reads, expected at least {atLeast}");
-            }
+            RefusedAfterReads(await InABlock(tx), because, "in a block");
+            RefusedAfterReads(await AtAdmission(tx), because, "at admission");
         }
 
         private static void AcceptedInABlockAndAtAdmission((bool Ok, string Why) inBlock, (bool Ok, string Why) admitted, string what)
@@ -133,7 +139,7 @@ namespace VerifiedXCore.Tests
         // ── Over the count ──────────────────────────────────────────────────────────────────────────────────
 
         [Fact]
-        public async Task FromTheHeight_ATransactionFromAnAccountNamingAThousandMadeUpContracts_IsRefusedForTheCount_BeforeAnyIsLookedUp()
+        public async Task ATransactionFromAnAccountNamingAThousandMadeUpContracts_IsRefusedForTheCount_BeforeAnyIsLookedUp()
         {
             await Start();
             await CreateVault(H1 + 1);
@@ -144,22 +150,24 @@ namespace VerifiedXCore.Tests
             Assert.True(TransactionValidatorService.VerifyTXSize(tx, LedgerIntegrityRules.DefaultMaxTxSizeBytes));
             Assert.NotNull(StateData.GetSpecificAccountStateTrei(Minter.Address));
 
-            // Below the height every one of them is looked up before the transaction is refused for something else.
-            RuleFromNextBlock(false);
-            foreach (var ((ok, why), reads) in await Judged(tx))
-            {
-                Assert.False(ok);
-                Assert.DoesNotContain(TooMany, why);
-                Assert.True(reads >= named, $"{reads} header reads below the height: {why}");
-            }
+            var count = CountReason(TransactionType.VBTC_V2_TRANSFER, VBTCService.MaxMultiTransferInputs);
 
-            // From the height: refused for the count, not one read.
+            // Below the height a block's copy has every one looked up before it is refused for something else; admission, a
+            // choice of this node, refuses it for the count at every height.
+            RuleFromNextBlock(false);
+            var ((belowOk, belowWhy), belowReads) = await InABlock(tx);
+            Assert.False(belowOk);
+            Assert.DoesNotContain(TooMany, belowWhy);
+            Assert.True(belowReads >= named, $"{belowReads} header reads below the height: {belowWhy}");
+            RefusedWithoutReads(await AtAdmission(tx), count, "at admission below the height");
+
+            // From the height: refused for the count in a block too, not one read.
             RuleFromNextBlock(true);
-            await RefusedWithoutHeaderReads(tx, CountReason(TransactionType.VBTC_V2_TRANSFER, VBTCService.MaxMultiTransferInputs));
+            await RefusedWithoutHeaderReads(tx, count);
         }
 
         [Fact]
-        public async Task FromTheHeight_EachKindIsRefusedOneContractOverItsCount_AndJudgedAsBeforeAtIt()
+        public async Task EachKindIsRefusedOneContractOverItsCount_AndJudgedAsBeforeAtIt()
         {
             await Start();
             var vault = await CreateVault(H1 + 1);
@@ -185,9 +193,10 @@ namespace VerifiedXCore.Tests
                 await RefusedWithoutHeaderReads(overTheCount, CountReason(type, limit));
                 await RefusedAfterHeaderReads(atTheCount, InexactUid);
 
-                // Below the height the count is not judged.
+                // Below the height a block does not judge the count; admission does.
                 RuleFromNextBlock(false);
-                await RefusedAfterHeaderReads(overTheCount, InexactUid);
+                RefusedAfterReads(await InABlock(overTheCount), InexactUid, "in a block below the height");
+                RefusedWithoutReads(await AtAdmission(overTheCount), CountReason(type, limit), "at admission below the height");
             }
         }
 
@@ -210,35 +219,89 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public async Task FromTheHeight_TheBlockBuilderLeavesOutATransactionOverTheCount_WithoutLookingUpItsContracts()
+        public async Task TheBlockBuilderLeavesOutATransactionOverTheCount_WithoutLookingUpItsContracts_OnBothSidesOfTheHeight()
         {
             await Start();
             var vault = await CreateVault(H1 + 1);
             const int named = 1_100;
             // Made-up contracts, then the vault under another spelling: the builder judges it (its nonce and fee are right),
-            // and below the height looks up every one before the last is refused for its spelling.
+            // and a block below the height looks up every one before the last is refused for its spelling.
             var data = new
             {
                 Function = "Transfer()",
                 Entries = Enumerable.Range(0, named - 1).Select(i => new { SCUID = $"{i:x}:1" }).Append(new { SCUID = vault.Uid.ToUpperInvariant() }).ToArray(),
             };
+            var count = CountReason(TransactionType.VBTC_V2_TRANSFER, VBTCService.MaxMultiTransferInputs);
 
             foreach (var inForce in new[] { false, true })
             {
                 RuleFromNextBlock(inForce);
                 var tx = SignedBy(Minter, Minter.Address, TransactionType.VBTC_V2_TRANSFER, data);
-                var (inBlock, why) = await Verify(tx, Tip + 1);
-                Assert.Contains(inForce ? CountReason(TransactionType.VBTC_V2_TRANSFER, VBTCService.MaxMultiTransferInputs) : InexactUid, why);
                 Assert.True(TransactionValidatorService.VerifyTXSize(tx, LedgerIntegrityRules.DefaultMaxTxSizeBytes));
-                // In the pool as admission rates it (taken in before the height, or by a node without the rule).
+                if (inForce) RefusedWithoutReads(await InABlock(tx), count, "in a block");
+                else RefusedAfterReads(await InABlock(tx), InexactUid, "in a block below the height", named);
+                // In the pool as a node without the rule would keep it; the builder is this node's choice, so it judges the
+                // count at every height and proposes nothing that names too many.
                 tx.TransactionRating = TransactionRating.A;
                 TransactionData.GetPool().InsertSafe(tx);
                 var (proposed, reads) = await CountingHeaderReads(TransactionData.ProcessTxPool);
                 Assert.DoesNotContain(proposed, t => t.Hash == tx.Hash);
+                Assert.Equal(0, reads);
                 TransactionData.GetPool().DeleteMany(t => t.Hash == tx.Hash);
-                if (inForce) Assert.Equal(0, reads);
-                else Assert.True(reads >= named, $"{reads} header reads below the height");
             }
+        }
+
+        [Fact]
+        public async Task BelowTheHeight_ATransactionOverTheCountIsRefusedAtAdmission_AndAcceptedInABlock()
+        {
+            await Start();
+            RuleFromNextBlock(false);
+            var limit = PrivateTransactionValidatorService.MaxContractsNamed;
+            // A payment whose Data names five contracts nobody made: nothing else refuses it.
+            var payment = SignedBy(Minter, NewKey().Address, TransactionType.TX, Naming(null, limit + 1));
+            var ((inBlock, inBlockWhy), _) = await InABlock(payment);
+            Assert.True(inBlock, inBlockWhy);
+            RefusedWithoutReads(await AtAdmission(payment), CountReason(TransactionType.TX, limit), "at admission");
+            // Read from the transaction alone: in a block it says nothing of this node's state.
+            Assert.False(BlockValidatorService.IsStateCorruptionSignal(CountReason(TransactionType.TX, limit)));
+
+            // Raw submission is admission too: refused and not kept, while the same payment at the count is taken.
+            async Task<string?> Raw(VfxTx tx)
+            {
+                var body = Newtonsoft.Json.Linq.JObject.Parse(JsonConvert.SerializeObject(tx));
+                body["Data"] = Newtonsoft.Json.Linq.JToken.Parse(tx.Data!);
+                return Newtonsoft.Json.Linq.JObject.Parse(await new VerifiedXCore.Controllers.TXV1Controller().SendRawTransaction(body))["Result"]?.ToString();
+            }
+            Assert.Equal("Fail", await Raw(payment));
+            Assert.Null(TransactionData.GetPool().FindOne(t => t.Hash == payment.Hash));
+            var atTheCount = SignedBy(Minter, NewKey().Address, TransactionType.TX, Naming(null, limit));
+            Assert.Equal("Success", await Raw(atTheCount));
+            TransactionData.GetPool().DeleteMany(t => t.Hash == atTheCount.Hash);
+
+            // From the height a block refuses it too.
+            RuleFromNextBlock(true);
+            RefusedWithoutReads(await InABlock(payment), CountReason(TransactionType.TX, limit), "in a block");
+        }
+
+        [Fact]
+        public async Task ABlockIsJudgedByItsOwnHeight_NotByThisNodesTip()
+        {
+            await Start();
+            var limit = PrivateTransactionValidatorService.MaxContractsNamed;
+            var payment = SignedBy(Minter, NewKey().Address, TransactionType.TX, Naming(null, limit + 1));
+            var count = CountReason(TransactionType.TX, limit);
+
+            // The rule starts five blocks above the tip: a block at that height refuses it, though this node's next block is below.
+            Globals.TransparentContractsNamedHeight = Tip + 5;
+            RefusedWithoutReads(await InABlock(payment, Tip + 5), count, "in a block at the height");
+            var ((before, beforeWhy), _) = await InABlock(payment, Tip + 4);
+            Assert.True(before, beforeWhy);
+
+            // The rule started at this node's next block: a block below it (a block from before, judged again) takes it.
+            Globals.TransparentContractsNamedHeight = Tip + 1;
+            var ((older, olderWhy), _) = await InABlock(payment, Tip);
+            Assert.True(older, olderWhy);
+            RefusedWithoutReads(await InABlock(payment, Tip + 1), count, "in the next block");
         }
 
         // ── At the count, as a wallet makes them ────────────────────────────────────────────────────────────

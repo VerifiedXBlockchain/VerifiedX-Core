@@ -478,10 +478,11 @@ namespace VerifiedXCore.Services
                 if (!string.IsNullOrEmpty(txRequest.Data) && txRequest.TransactionType != TransactionType.TKNZ_WD_ARB
                     && StateData.GetSpecificAccountStateTrei(txRequest.FromAddress) == null)
                     return (txResult, NewAccountNoBalanceReason);
-                // ... and, from Globals.TransparentContractsNamedHeight, it names no more contracts than its kind does when a wallet
-                // or caster makes it, counted whatever the value of each contract field (a new rule): a sender with an account
-                // no longer has hundreds of made-up contracts looked up before its nonce and balance are checked.
-                if (dataReaderHeight >= Globals.TransparentContractsNamedHeight
+                // ... and it names no more contracts than its kind does when a wallet or caster makes it, counted whatever the
+                // value of each contract field: a sender with an account no longer has hundreds of made-up contracts looked up
+                // before its nonce and balance are checked. Outside block validation (admission, raw submission, the block
+                // builder: choices of this node) at every height; in a block from Globals.TransparentContractsNamedHeight.
+                if ((blockHeight == null || dataReaderHeight >= Globals.TransparentContractsNamedHeight)
                     && ContractsNamedRefusal(txRequest, dataReaderHeight) is { } contractsNamedRefusal)
                     return (txResult, contractsNamedRefusal);
             }
@@ -5290,16 +5291,19 @@ namespace VerifiedXCore.Services
             return null;
         }
 
+        /// <summary>The start of every refusal <see cref="ContractsNamedRefusal"/> gives: it reads the transaction alone.</summary>
+        internal const string ContractsNamedPrefix = "Too many contracts named: ";
+
         /// <summary>
         /// Why a transaction that is neither private nor an attestation names more contracts than its kind does when a wallet
-        /// or caster makes it, or null (from Globals.TransparentContractsNamedHeight). Contracts are counted as
-        /// LedgerIntegrityRules.ReferencedContractUids counts them with every value (a number too), before any is looked up.
-        /// A multi-vault transfer draws on at most MaxMultiTransferInputs contracts and a multi-vault withdrawal request on at
-        /// most MaxMultiWithdrawalInputs; every other kind names one or none, so it is held to the count an unshield or private
-        /// transfer is held to (PrivateTransactionValidatorService.MaxContractsNamed). A pool unlock or an exit to Bitcoin
-        /// names a vault for each of its locks, as many as fit in the transaction, and its completion or failure names them
-        /// again: one of these is not counted when its sender is a caster of the bridge's committee, the only sender the
-        /// rules further down take it from.
+        /// or caster makes it, or null. Contracts are counted as LedgerIntegrityRules.ReferencedContractUids counts them with
+        /// every value (a number too), before any is looked up. A multi-vault transfer draws on at most MaxMultiTransferInputs
+        /// contracts and a multi-vault withdrawal request on at most MaxMultiWithdrawalInputs; every other kind names one or
+        /// none, so it is held to the count an unshield or private transfer is held to
+        /// (PrivateTransactionValidatorService.MaxContractsNamed). A pool unlock, an exit to Bitcoin, and an exit's completion
+        /// or failure name the vault of each lock they draw on: one of these naming more is judged first by its sender, a
+        /// caster of the bridge's committee (the refusal is the committee check's own, so a node behind on its membership
+        /// record asks for a newer one), and then by <see cref="BridgeVaultsNamedRefusal"/>.
         /// </summary>
         internal static string? ContractsNamedRefusal(Transaction txRequest, long height)
         {
@@ -5311,21 +5315,74 @@ namespace VerifiedXCore.Services
                 TransactionType.VBTC_V2_WITHDRAWAL_REQUEST => Bitcoin.Services.VBTCService.MaxMultiWithdrawalInputs,
                 _ => PrivateTransactionValidatorService.MaxContractsNamed,
             };
-            if (LedgerIntegrityRules.ReferencedContractUids(txRequest, anyValue: true).Count <= limit)
+            var named = LedgerIntegrityRules.ReferencedContractUids(txRequest, anyValue: true);
+            if (named.Count <= limit)
                 return null;
-            var refusal = $"A {txRequest.TransactionType} transaction names at most {limit} contracts.";
             if (!NamesAVaultForEachLock(txRequest.TransactionType))
-                return refusal;
+                return $"{ContractsNamedPrefix}a {txRequest.TransactionType} transaction names at most {limit} contracts.";
             try
             {
-                return BridgeTxRules.CheckSubmitter(txRequest.FromAddress, BridgeCasterConsensus.CountingCommitteeForHeight(height)).Ok ? null : refusal;
+                var (member, notMember) = BridgeTxRules.CheckSubmitter(txRequest.FromAddress, BridgeCasterConsensus.CountingCommitteeForHeight(height));
+                if (!member)
+                    return notMember;
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is not VerifiedXCore.Data.NodeStateFaultException)
             {
-                // As the bridge's own committee checks answer a fault in reading the committee: refused.
+                // No committee read: refused as the bridge's committee checks refuse when none can be read.
                 ErrorLogUtility.LogError($"Failed to read the bridge committee for a {txRequest.TransactionType} transaction: {ex}", "TransactionValidatorService.ContractsNamedRefusal()");
-                return refusal;
+                return BridgeTxRules.CommitteeUnavailableReason;
             }
+            return BridgeVaultsNamedRefusal(txRequest, named, height);
+        }
+
+        /// <summary>
+        /// Why a bridge transaction from a committee caster names a contract that is not the vault of one of its entries, or
+        /// more vaults than its kind can draw on, or null. The entries are a pool unlock's or an exit's Allocations, a
+        /// failure's FailedAllocations, a completion's BtcWithdrawals. A plan is bounded only by its bytes: the casters'
+        /// planner (BridgePoolUnlockService) makes none whose allocations take more than MaxPlanBytes, so an unlock's, an
+        /// exit's or a failure's allocations take no more (a failure's are part of its exit's plan). A completion names a
+        /// vault for each Bitcoin transaction it records, and from the path-audit rules at most one Bitcoin transaction for
+        /// each vault its exit draws on: it names no more vaults than that, read from the exit's record (one read).
+        /// </summary>
+        private static string? BridgeVaultsNamedRefusal(Transaction txRequest, HashSet<string> named, long height)
+        {
+            var type = txRequest.TransactionType;
+            var outside = $"{ContractsNamedPrefix}a {type} transaction names only the vaults of its entries.";
+            JObject jobj;
+            try { jobj = ConsensusData.ParseObjectNoDates(txRequest.Data, height); }
+            catch (Exception ex) when (ex is Newtonsoft.Json.JsonException or ArgumentException or FormatException or InvalidCastException)
+            { return outside; }
+            var vaults = new HashSet<string>(StringComparer.Ordinal);
+            if (type == TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_COMPLETE)
+            {
+                List<BtcExitWithdrawalRecord>? records;
+                try { records = jobj["BtcWithdrawals"] is JArray listed ? ConsensusData.ToObject<List<BtcExitWithdrawalRecord>>(listed, height) : null; }
+                catch (Exception ex) when (ex is Newtonsoft.Json.JsonException or ArgumentException or FormatException or InvalidCastException)
+                { records = null; }
+                foreach (var record in records ?? new List<BtcExitWithdrawalRecord>())
+                    if (!string.IsNullOrEmpty(record?.SmartContractUID)) vaults.Add(record.SmartContractUID);
+                if (!named.IsSubsetOf(vaults))
+                    return outside;
+                var exit = VBTCBridgeBtcExitState.GetByBurnHash(jobj["BaseBurnTxHash"]?.ToObject<string>() ?? "");
+                if (exit == null || exit.IsComplete)
+                    return "No pending bridge exit to BTC for this burn hash.";
+                var drawnOn = BridgeTxRules.VaultsInPlan(exit.AllocationsJson, exit.SmartContractUID);
+                return vaults.Count > drawnOn
+                    ? $"{ContractsNamedPrefix}a completion names at most the {drawnOn} vaults its exit draws on."
+                    : null;
+            }
+            var entries = jobj[type == TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_FAIL ? "FailedAllocations" : "Allocations"];
+            List<PoolUnlockAllocation>? allocations;
+            try { allocations = entries is JArray array ? ConsensusData.ToObject<List<PoolUnlockAllocation>>(array, height) : null; }
+            catch (Exception ex) when (ex is Newtonsoft.Json.JsonException or ArgumentException or FormatException or InvalidCastException)
+            { allocations = null; }
+            if (allocations == null || allocations.Any(a => a == null))
+                return outside;
+            if (BridgePoolUnlockService.PlanBytes(allocations) > BridgePoolUnlockService.MaxPlanBytes)
+                return $"{ContractsNamedPrefix}a {type} transaction's allocations take at most {BridgePoolUnlockService.MaxPlanBytes} bytes, as the largest plan the casters make.";
+            foreach (var allocation in allocations)
+                if (!string.IsNullOrEmpty(allocation.SmartContractUID)) vaults.Add(allocation.SmartContractUID);
+            return named.IsSubsetOf(vaults) ? null : outside;
         }
 
         /// <summary>The bridge transactions a committee caster sends that name the vault of each lock they draw on.</summary>

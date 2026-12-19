@@ -1,6 +1,11 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
+using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
+using VerifiedXCore.Bitcoin.Models;
+using VerifiedXCore.Bitcoin.Services;
 using VerifiedXCore.Data;
 using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
@@ -13,10 +18,11 @@ using VfxTx = VerifiedXCore.Models.Transaction;
 namespace VerifiedXCore.Tests
 {
     /// <summary>
-    /// From Globals.TransparentContractsNamedHeight a transaction names no more contracts than its kind does when a wallet
-    /// or caster makes it (TransactionValidatorService.ContractsNamedRefusal). An exit to Bitcoin or a pool unlock names the
-    /// vault of each lock it draws on, as many as fit: it is not counted when a caster of the bridge's committee sends it,
-    /// and from anybody else it is held to the count every other kind is held to, before one contract is looked up.
+    /// A transaction names no more contracts than its kind does when a wallet or caster makes it
+    /// (TransactionValidatorService.ContractsNamedRefusal). A pool unlock, an exit to Bitcoin, and an exit's completion or
+    /// failure name the vault of each lock they draw on. One of these naming more than another kind may is judged first by
+    /// its sender, refused for it in the committee check's own words when the sender is not a committee caster; from a
+    /// caster it names only the vaults of its own entries, and no more than its kind can draw on, before any is looked up.
     /// </summary>
     public partial class BtcAttest12_BridgeExitTests
     {
@@ -31,69 +37,166 @@ namespace VerifiedXCore.Tests
             finally { SmartContractStateTrei.HeaderReadForTests = prior; }
         }
 
+        /// <summary>Refused for <paramref name="because"/> in a block and at admission, without one contract header read.</summary>
+        private async Task RefusedForNamesWithoutReads(VfxTx tx, string because)
+        {
+            foreach (var work in new Func<Task<(bool, string)>>[] { () => Verify(tx, Tip + 1), () => TransactionValidatorService.VerifyTX(tx) })
+            {
+                var ((ok, why), reads) = await HeaderReadsOf(work);
+                Assert.False(ok, $"accepted; expected: {because}");
+                Assert.Contains(because, why);
+                Assert.Equal(0, reads);
+            }
+        }
+
+        /// <summary>Accepted at admission and in a block, and proposed by the block builder.</summary>
+        private async Task AcceptedEverywhere(VfxTx tx, string what)
+        {
+            var (admitted, admittedWhy) = await TransactionValidatorService.VerifyTX(tx);
+            Assert.True(admitted, $"{what} at admission: {admittedWhy}");
+            var (inBlock, inBlockWhy) = await Verify(tx, Tip + 1);
+            Assert.True(inBlock, $"{what} in a block: {inBlockWhy}");
+            tx.TransactionRating = TransactionRating.A;
+            TransactionData.GetPool().InsertSafe(tx);
+            try { Assert.Contains(await TransactionData.ProcessTxPool(), t => t.Hash == tx.Hash); }
+            finally { TransactionData.GetPool().DeleteMany(t => t.Hash == tx.Hash); }
+        }
+
+        /// <summary><paramref name="tx"/>'s Data with one more contract field, naming a contract nobody made, signed again by <paramref name="by"/>.</summary>
+        private static VfxTx NamingOneMore(VfxTx tx, V by)
+        {
+            var data = JObject.Parse(tx.Data!);
+            data["Memo"] = new JObject { ["SmartContractUID"] = "abc:1" };
+            return SignedBy(by, by.Address, tx.TransactionType, data, free: true);
+        }
+
+        private static VfxTx Resigned(VfxTx tx, V by) => SignedBy(by, by.Address, tx.TransactionType, JObject.Parse(tx.Data!), free: true);
+
+        private static string NamesAtMost(TransactionType type) =>
+            $"{TransactionValidatorService.ContractsNamedPrefix}a {type} transaction names at most {PrivateTransactionValidatorService.MaxContractsNamed} contracts.";
+
+        private static string OnlyItsVaults(TransactionType type) =>
+            $"{TransactionValidatorService.ContractsNamedPrefix}a {type} transaction names only the vaults of its entries.";
+
+        /// <summary>Six vaults (more than the count of four), a lock of <paramref name="each"/> on each.</summary>
+        private async Task<(string LockId, string Vault, decimal Amount)[]> LocksOnSixVaults(bool watched, decimal each)
+        {
+            var count = PrivateTransactionValidatorService.MaxContractsNamed + 2;
+            var vaults = new List<string>();
+            for (var i = 0; i < count; i++)
+            {
+                var vault = await CreateVault(watched ? H1 + 1 + i : H1 - 50 + i);
+                if (watched) await Deposit(vault.Script, 1_000_000);
+                vaults.Add(vault.Uid);
+            }
+            if (!watched) await Start();
+            var allocations = new (string LockId, string Vault, decimal Amount)[count];
+            for (var i = 0; i < count; i++)
+                allocations[i] = (await Lock(vaults[i], each), vaults[i], each);
+            return allocations;
+        }
+
         [Fact]
-        public async Task FromTheHeight_AnExitOnMoreVaultsThanTheCount_IsTakenFromACaster_AndRefusedFromAnyoneElse_BeforeAnyIsLookedUp()
+        public async Task AnExitAndAPoolUnlockOnSixVaults_AreTakenFromACaster_AndRefusedFromAnyoneElseForTheSender_BeforeAnyIsLookedUp()
         {
             try
             {
                 await Start();
-                var vaultCount = PrivateTransactionValidatorService.MaxContractsNamed + 2;
-                var allocations = new (string LockId, string Vault, decimal Amount)[vaultCount];
-                for (var i = 0; i < vaultCount; i++)
-                {
-                    var vault = await CreateVault(H1 + 1 + i);
-                    await Deposit(vault.Script, 1_000_000);
-                    allocations[i] = (await Lock(vault.Uid, 0.002M), vault.Uid, 0.002M);
-                }
+                var allocations = await LocksOnSixVaults(watched: true, 0.002M);
                 var outsider = NewKey();
                 StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = outsider.Address, Balance = 1M, Nonce = 0 });
-                VfxTx From(V sender, string burn)
-                {
-                    var exit = Exit(burn, BtcDest, allocations);
-                    return SignedBy(sender, sender.Address, TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC, Newtonsoft.Json.JsonConvert.DeserializeObject(exit.Data!)!, free: true);
-                }
-                var countReason = $"A {TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC} transaction names at most {PrivateTransactionValidatorService.MaxContractsNamed} contracts.";
-                Assert.Equal(vaultCount, LedgerIntegrityRules.ReferencedContractUids(From(outsider, NewBurn()), anyValue: true).Count);
-
-                // Below the height an exit from outside the committee is not judged by the count.
-                Globals.TransparentContractsNamedHeight = Tip + 2;
-                var below = From(outsider, NewBurn());
-                foreach (var work in new Func<Task<(bool, string)>>[] { () => Verify(below, Tip + 1), () => TransactionValidatorService.VerifyTX(below) })
-                {
-                    var ((_, why), reads) = await HeaderReadsOf(work);
-                    Assert.DoesNotContain(countReason, why ?? "");
-                    Assert.True(reads > 0);
-                }
-
-                // From the height: from outside the committee, refused for the count with not one contract read.
                 Globals.TransparentContractsNamedHeight = Tip + 1;
-                var outside = From(outsider, NewBurn());
-                foreach (var work in new Func<Task<(bool, string)>>[] { () => Verify(outside, Tip + 1), () => TransactionValidatorService.VerifyTX(outside) })
+
+                var exit = Exit(NewBurn(), BtcDest, allocations);
+                Assert.Equal(allocations.Length, LedgerIntegrityRules.ReferencedContractUids(exit, anyValue: true).Count);
+                var unlock = SignedBy(Caster, Caster.Address, TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK, new
                 {
-                    var ((ok, why), reads) = await HeaderReadsOf(work);
-                    Assert.False(ok);
-                    Assert.Contains(countReason, why);
-                    Assert.Equal(0, reads);
-                }
-                // A pool unlock on the same locks, from outside the committee, the same.
-                var unlock = SignedBy(outsider, outsider.Address, TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK, new
-                {
-                    Function = "VBTCBridgePoolUnlock()", TotalAmount = 0.002M * vaultCount, TotalAmountSats = 200_000L * vaultCount, VfxDestinationAddress = outsider.Address,
-                    ExitBurnTxHash = NewBurn(), Allocations = allocations.Select(a => new { a.LockId, UnlockAmount = a.Amount, SmartContractUID = a.Vault }).ToArray(),
+                    Function = "VBTCBridgePoolUnlock()", TotalAmount = 0.001M * allocations.Length, TotalAmountSats = 100_000L * allocations.Length,
+                    VfxDestinationAddress = Minter.Address, ExitBurnTxHash = NewBurn(),
+                    Allocations = allocations.Select(a => new PoolUnlockAllocation { LockId = a.LockId, SmartContractUID = a.Vault, UnlockAmount = 0.001M }).ToList(),
                 }, free: true);
-                foreach (var work in new Func<Task<(bool, string)>>[] { () => Verify(unlock, Tip + 1), () => TransactionValidatorService.VerifyTX(unlock) })
+
+                // From outside the committee: refused for its sender, in the committee check's words, with not one contract read.
+                foreach (var tx in new[] { Resigned(exit, outsider), Resigned(unlock, outsider) })
                 {
-                    var ((ok, why), reads) = await HeaderReadsOf(work);
-                    Assert.False(ok);
-                    Assert.Contains($"A {TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK} transaction names at most", why);
-                    Assert.Equal(0, reads);
+                    await RefusedForNamesWithoutReads(tx, BridgeTxRules.SubmitterNotInCommitteeReason);
+                    var (_, why) = await Verify(tx, Tip + 1);
+                    Assert.Equal(BridgeTxRules.SubmitterNotInCommitteeReason, why);
+                    Assert.True(BridgeCasterConsensus.IsCommitteeRefusal(why));
                 }
 
-                // From the committee's caster the exit is taken, at admission and in a block, and mined.
-                var fromCaster = From(Caster, NewBurn());
-                var (admitted, admittedWhy) = await TransactionValidatorService.VerifyTX(fromCaster);
-                Assert.True(admitted, admittedWhy);
-                await Mine(fromCaster);
+                // From the caster, naming a contract outside its allocations: refused with not one read.
+                await RefusedForNamesWithoutReads(NamingOneMore(exit, Caster), OnlyItsVaults(TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC));
+                await RefusedForNamesWithoutReads(NamingOneMore(unlock, Caster), OnlyItsVaults(TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK));
+
+                // From the caster as it makes them: taken at admission, in a block and by the builder.
+                await AcceptedEverywhere(unlock, "the pool unlock");
+                await AcceptedEverywhere(exit, "the exit");
+                await Mine(exit);
+            }
+            finally { Globals.TransparentContractsNamedHeight = _priorContractsNamed; }
+        }
+
+        [Fact]
+        public async Task AnExitsCompletionAndFailureOnSixVaults_AreTakenFromItsCaster_AndRefusedNamingAnotherContract_BeforeAnyIsLookedUp()
+        {
+            try
+            {
+                var allocations = await LocksOnSixVaults(watched: false, 0.002M);
+                Globals.TransparentContractsNamedHeight = Tip + 1;
+                var paidBurn = NewBurn();
+                var paid = await Mine(Exit(paidBurn, BtcDest, allocations));
+                var failedBurn = NewBurn();
+                var failedExit = await Mine(Exit(failedBurn, BtcDest, allocations.Select(a => (a.LockId, a.Vault, 0.001M)).ToArray()));
+
+                // The completion records one Bitcoin transaction per vault, as the handler sends it.
+                var withdrawals = allocations.Select(a => new BtcExitWithdrawalRecord
+                {
+                    SmartContractUID = a.Vault, Amount = a.Amount, AmountSats = (long)(a.Amount * 100_000_000M), BtcTxHash = Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N"),
+                }).ToList();
+                var completion = SignedBy(Caster, Caster.Address, TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_COMPLETE, new
+                {
+                    Function = "VBTCBridgeExitToBTCComplete()", BaseBurnTxHash = paidBurn, BtcTxHash = string.Join(",", withdrawals.Select(w => w.BtcTxHash)),
+                    BtcWithdrawals = withdrawals,
+                }, free: true);
+                var failure = ExitFail(failedBurn, failedExit, allocations.Select(a => (a.LockId, a.Vault, 0.001M)).ToArray());
+                Assert.True(LedgerIntegrityRules.ReferencedContractUids(completion, anyValue: true).Count > PrivateTransactionValidatorService.MaxContractsNamed);
+                Assert.True(LedgerIntegrityRules.ReferencedContractUids(failure, anyValue: true).Count > PrivateTransactionValidatorService.MaxContractsNamed);
+
+                // Naming a contract outside its entries: refused with not one read.
+                await RefusedForNamesWithoutReads(NamingOneMore(completion, Caster), OnlyItsVaults(TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_COMPLETE));
+                await RefusedForNamesWithoutReads(NamingOneMore(failure, Caster), OnlyItsVaults(TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_FAIL));
+                // A completion recording more vaults than its exit draws on: refused, not one read.
+                var more = withdrawals.Append(new BtcExitWithdrawalRecord { SmartContractUID = "abc:1", Amount = 0.001M, AmountSats = 100_000, BtcTxHash = new string('e', 64) }).ToList();
+                await RefusedForNamesWithoutReads(SignedBy(Caster, Caster.Address, TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_COMPLETE, new
+                {
+                    Function = "VBTCBridgeExitToBTCComplete()", BaseBurnTxHash = paidBurn, BtcTxHash = string.Join(",", more.Select(w => w.BtcTxHash)), BtcWithdrawals = more,
+                }, free: true), $"completion names at most the {allocations.Length} vaults its exit draws on");
+
+                // As the caster makes them: taken at admission, in a block and by the builder.
+                await AcceptedEverywhere(completion, "the completion");
+                await AcceptedEverywhere(failure, "the failure");
+            }
+            finally { Globals.TransparentContractsNamedHeight = _priorContractsNamed; }
+        }
+
+        [Fact]
+        public async Task APoolUnlockWhoseAllocationsTakeMoreThanTheLargestPlan_IsRefused_BeforeAnyIsLookedUp()
+        {
+            try
+            {
+                await Start();
+                Globals.TransparentContractsNamedHeight = Tip + 1;
+                // Hundreds of allocations on made-up vaults, each just a vault: more bytes than any plan the casters make.
+                var allocations = Enumerable.Range(0, 360).Select(i => new PoolUnlockAllocation { LockId = "l", SmartContractUID = $"{i:x}:1", UnlockAmount = 0.00000001M }).ToList();
+                Assert.True(BridgePoolUnlockService.PlanBytes(allocations) > BridgePoolUnlockService.MaxPlanBytes);
+                var unlock = SignedBy(Caster, Caster.Address, TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK, new
+                {
+                    Function = "VBTCBridgePoolUnlock()", TotalAmount = 0.0000036M, TotalAmountSats = 360L, VfxDestinationAddress = Minter.Address, ExitBurnTxHash = NewBurn(),
+                    Allocations = allocations,
+                }, free: true);
+                Assert.True(TransactionValidatorService.VerifyTXSize(unlock, LedgerIntegrityRules.DefaultMaxTxSizeBytes));
+                await RefusedForNamesWithoutReads(unlock, $"allocations take at most {BridgePoolUnlockService.MaxPlanBytes} bytes");
             }
             finally { Globals.TransparentContractsNamedHeight = _priorContractsNamed; }
         }
