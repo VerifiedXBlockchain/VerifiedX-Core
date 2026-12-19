@@ -46,6 +46,32 @@ namespace VerifiedXCore.Services
             return "IsS3C must be true, false or absent.";
         }
 
+        /// <summary>From <see cref="Globals.CsReportV3RulesHeight"/>: the fewest blocks between one sender's registrations and heartbeats.</summary>
+        public const long ValidatorTxMinBlocks = 100;
+
+        /// <summary>
+        /// From <see cref="Globals.CsReportV3RulesHeight"/>: why a registration or heartbeat judged for the block at
+        /// <paramref name="height"/> is refused because its sender sent one in the <see cref="ValidatorTxMinBlocks"/> - 1 blocks
+        /// before it, or null. Both are free, and each one mined rewrote the epoch's signer-set row and was parsed again by
+        /// every scan of the window, so one address could fill blocks with them. Read from the committed blocks below the
+        /// height (the registry's kept window), not from a seat's sign of life, which finality votes raise too. A sender's
+        /// second in one block is refused by the block's own rule (LedgerIntegrityRules.RegisterNftStepInBlock). An exit is
+        /// never limited.
+        /// </summary>
+        internal static string? ValidatorTxRateRefusal(Transaction tx, long height)
+        {
+            if (height < Globals.CsReportV3RulesHeight || string.IsNullOrEmpty(tx.FromAddress)) return null;
+            if (tx.TransactionType != TransactionType.VBTC_V2_VALIDATOR_REGISTER && tx.TransactionType != TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT) return null;
+            if (height - 1 < 0 || ValidatorTxMinBlocks < 2) return null;
+            var last = VBTCValidatorRegistry.ValidatorTxsWithin(height - 1, (int)(ValidatorTxMinBlocks - 2))
+                .Where(x => (x.Tx.TransactionType == TransactionType.VBTC_V2_VALIDATOR_REGISTER || x.Tx.TransactionType == TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT)
+                    && string.Equals(x.Tx.FromAddress, tx.FromAddress, StringComparison.Ordinal))
+                .Select(x => (long?)x.Height).LastOrDefault();
+            return last is long at
+                ? $"A validator sends one registration or heartbeat every {ValidatorTxMinBlocks} blocks; {tx.FromAddress} sent one at block {at}."
+                : null;
+        }
+
         /// <summary>The start of the refusal of a transaction whose nonce is not the one its sender's state expects (TXHeightRule4).</summary>
         public const string InvalidNonceReason = "Invalid transaction nonce";
         /// <summary>Why a transaction from an address with no account is refused.</summary>
@@ -3615,6 +3641,8 @@ namespace VerifiedXCore.Services
             // VBTC V2 Validator Registration
             if (txRequest.TransactionType == TransactionType.VBTC_V2_VALIDATOR_REGISTER)
             {
+                if (ValidatorTxRateRefusal(txRequest, dataReaderHeight) is { } tooSoon)
+                    return (txResult, tooSoon);
                 var txData = txRequest.Data;
                 if (txData != null)
                 {
@@ -3764,6 +3792,8 @@ namespace VerifiedXCore.Services
             // or when the validator's IP address has changed since last registration.
             if (txRequest.TransactionType == TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT)
             {
+                if (ValidatorTxRateRefusal(txRequest, dataReaderHeight) is { } tooSoon)
+                    return (txResult, tooSoon);
                 var txData = txRequest.Data;
                 if (txData != null)
                 {
