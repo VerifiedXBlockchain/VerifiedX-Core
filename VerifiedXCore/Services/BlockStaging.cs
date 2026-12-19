@@ -271,9 +271,6 @@ namespace VerifiedXCore.Services
             }
         }
 
-        /// <summary>The length a staged block was measured at when it was staged (after its certificate was trimmed), or null.</summary>
-        public static long? StagedSize(string? hash) => hash != null && _meta.TryGetValue(hash, out var m) ? m.Size : null;
-
         /// <summary>The bytes staged now, each block by its length as measured when it was staged (not its own Size).</summary>
         public static long StagedBytes()
         {

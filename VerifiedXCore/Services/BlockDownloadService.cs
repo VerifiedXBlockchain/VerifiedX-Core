@@ -195,7 +195,7 @@ namespace VerifiedXCore.Services
                         
                         Console.WriteLine($"Block Processing time: {stopwatch2.ElapsedMilliseconds}");
 
-                        _ = P2PClient.DropLowBandwidthPeers();
+                        _ = P2PClient.DropDisconnectedPeers();
                         var AvailableNode = Globals.Nodes.Values.Where(x => x.IsSendingBlock == 0).OrderByDescending(x => x.NodeHeight).FirstOrDefault();
 
                         if (AvailableNode != null)
@@ -427,7 +427,7 @@ namespace VerifiedXCore.Services
                                 _ = BlockValidatorService.ValidateBlocks(true);
                             }
 
-                            _ = P2PClient.DropLowBandwidthPeers();
+                            _ = P2PClient.DropDisconnectedPeers();
                             var AvailableNode = Globals.Nodes.Values.Where(x => x.IsSendingBlock == 0 && RecoverySourcePolicy.IsEligible(x)).OrderByDescending(x => x.NodeHeight).FirstOrDefault();
                             if (AvailableNode != null)
                             {

@@ -1,6 +1,5 @@
 using VerifiedXCore.Controllers;
 using VerifiedXCore.Data;
-using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
 using VerifiedXCore.P2P;
 using VerifiedXCore.Services;
@@ -195,40 +194,17 @@ namespace VerifiedXCore.Tests
             /// <summary>A peer that answers the tip's next block correctly but only after <see cref="SlowBy"/>.</summary>
             public static string? Slow;
             public static TimeSpan SlowBy;
-            /// <summary>The Size the answered block claims for itself (0: none).</summary>
-            public static long ClaimedSize;
-            /// <summary>When set, what each peer answers for a height instead (after <see cref="Delay"/>).</summary>
-            public static Func<string, long, Block>? Answer;
-            public static TimeSpan Delay;
-
-            /// <summary>When set, the blocks a peer's block list holds for a span (the list path, GetAllBlocksV2).</summary>
-            public static Func<string, long, long, List<Block>>? ListAnswer;
-
-            public long? SendBlockSpan(long start, long buffer) => ListAnswer == null ? null : start;
-
-            public string SendBlockList(long start, long end)
-            {
-                var peer = Microsoft.AspNetCore.SignalR.GetHttpContextExtensions.GetHttpContext(Context)!.Request.Query["peer"].ToString();
-                Asked.Enqueue((peer, start));
-                var blocks = ListAnswer?.Invoke(peer, start, end);
-                return blocks == null || blocks.Count == 0 ? "0" : Newtonsoft.Json.JsonConvert.SerializeObject(blocks).ToCompress();
-            }
 
             public async Task<Block> SendBlock(long previous)
             {
                 var peer = Microsoft.AspNetCore.SignalR.GetHttpContextExtensions.GetHttpContext(Context)!.Request.Query["peer"].ToString();
                 var height = previous + 1;
                 Asked.Enqueue((peer, height));
-                if (Answer != null)
-                {
-                    await Task.Delay(Delay);
-                    return Answer(peer, height);
-                }
                 if (height != AnsweredAtOnce)
                     await Held.Task;
                 else if (peer == Slow)
                     await Task.Delay(SlowBy);
-                return new Block { Height = height, Hash = $"refused-{peer}-{Guid.NewGuid():N}", PrevHash = "0", ChainRefId = "x", Size = ClaimedSize, Transactions = new List<Transaction>() };
+                return new Block { Height = height, Hash = $"refused-{peer}-{Guid.NewGuid():N}", PrevHash = "0", ChainRefId = "x", Transactions = new List<Transaction>() };
             }
         }
 
@@ -446,77 +422,54 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public async Task A_downloaded_block_counts_once_judged_by_its_measured_length_not_by_the_size_it_claims()
+        public async Task The_download_loop_drops_no_peer_for_its_bandwidth()
         {
-            BlockPeerHub.AnsweredAtOnce = 3_001;
-            BlockPeerHub.ClaimedSize = 2_000_000;
+            const long tip = 4_000;
             var priorNodes = Globals.Nodes.ToArray();
+            var priorTip = Globals.LastBlock;
+            var priorMax = P2PClient.MaxHeight();
+            var priorSynced = Globals.IsChainSynced;
+            BlockPeerHub.Asked.Clear();
+            BlockPeerHub.AnsweredAtOnce = tip + 1;
+            BlockPeerHub.Held = new(TaskCreationOptions.RunContinuationsAsynchronously);
             var (host, connect, connections) = BlockPeers();
             try
             {
+                // Samples as answers build them over more than a minute each: one peer at a tenth of the others' bandwidth.
+                var peers = new List<NodeInfo>();
+                foreach (var (ip, bytes) in new[] { ("10.0.0.1", 10_000_000L), ("10.0.0.2", 12_000_000L), ("10.0.0.3", 11_000_000L), ("10.0.0.4", 1_000_000L) })
+                {
+                    var peer = await connect(ip, tip + 1);
+                    peer.SendingBlockTime = 61_000;
+                    peer.TotalDataSent = bytes;
+                    peers.Add(peer);
+                }
                 Globals.Nodes.Clear();
-                var node = await connect("10.0.0.1", 3_001);
-                Globals.Nodes[node.NodeIP] = node;
-                var block = await P2PClient.GetBlock(3_001, node);
-                var refused = await P2PClient.GetBlock(3_001, node);
+                foreach (var peer in peers) Globals.Nodes[peer.NodeIP] = peer;
+                Globals.LastBlock = new Block { Height = tip, Hash = "tip" };
+                Globals.IsChainSynced = false;
+                BlockDownloadService.BlockDict.Clear();
+                P2PClient.UpdateMaxHeight(tip + 1);
 
-                Assert.NotNull(block);
-                Assert.Equal(2_000_000, block.Size);
-                // Each answer's time counts when it comes; no bytes before the block is judged.
-                Assert.Equal(0, node.TotalDataSent);
-                var time = node.SendingBlockTime;
-                Assert.True(time > 0);
+                await BlockDownloadService.GetAllBlocks().WaitAsync(TimeSpan.FromSeconds(60));
 
-                // Accepted: its length as measured here, and no more time; refused: nothing more.
-                P2PClient.JudgedDownload(block, accepted: true);
-                Assert.Equal(BlockStaging.LocalSize(block), node.TotalDataSent);
-                Assert.True(node.TotalDataSent < 10_000);
-                P2PClient.JudgedDownload(refused, accepted: false);
-                Assert.Equal(BlockStaging.LocalSize(block), node.TotalDataSent);
-                Assert.Equal(time, node.SendingBlockTime);
-                // Judged once.
-                P2PClient.JudgedDownload(block, accepted: true);
-                Assert.Equal(BlockStaging.LocalSize(block), node.TotalDataSent);
+                // The loop ran its course (every fetch of the refused block), and every peer is still there.
+                Assert.Equal(BlockDownloadService.MAX_TIP_REFETCHES_WITHOUT_PROGRESS, BlockPeerHub.Asked.Count(a => a.Height == tip + 1));
+                Assert.Equal(new[] { "10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4" }, Globals.Nodes.Keys.OrderBy(x => x, StringComparer.Ordinal));
             }
             finally
             {
-                Globals.Nodes.Clear();
-                foreach (var (ip, n) in priorNodes) Globals.Nodes[ip] = n;
-                BlockPeerHub.ClaimedSize = 0;
+                BlockPeerHub.Held.TrySetResult();
                 foreach (var connection in connections) await connection.DisposeAsync();
                 await host.StopAsync(TimeSpan.FromSeconds(2));
                 host.Dispose();
-            }
-        }
-
-        [Fact]
-        public async Task With_an_odd_number_of_peers_sampled_the_one_below_half_the_median_bandwidth_is_dropped()
-        {
-            var priorNodes = Globals.Nodes.ToArray();
-            var (host, connect, connections) = BlockPeers();
-            try
-            {
-                Globals.Nodes.Clear();
-                // Bandwidth as GetBlock accumulates it: bytes received over the milliseconds the answers took.
-                foreach (var (ip, bytes) in new[] { ("10.0.0.1", 10_000_000L), ("10.0.0.2", 12_000_000L), ("10.0.0.3", 1_000_000L) })
-                {
-                    var node = await connect(ip, 1_000);
-                    node.SendingBlockTime = 61_000;
-                    node.TotalDataSent = bytes;
-                    Globals.Nodes[ip] = node;
-                }
-
-                await P2PClient.DropLowBandwidthPeers();
-
-                Assert.Equal(new[] { "10.0.0.1", "10.0.0.2" }, Globals.Nodes.Keys.OrderBy(x => x, StringComparer.Ordinal));
-            }
-            finally
-            {
+                BlockDownloadService.BlockDict.Clear();
+                await BlockValidatorService.ValidateBlocks(true);
                 Globals.Nodes.Clear();
                 foreach (var (ip, node) in priorNodes) Globals.Nodes[ip] = node;
-                foreach (var connection in connections) await connection.DisposeAsync();
-                await host.StopAsync(TimeSpan.FromSeconds(2));
-                host.Dispose();
+                Globals.LastBlock = priorTip;
+                Globals.IsChainSynced = priorSynced;
+                P2PClient.UpdateMaxHeight(priorMax);
             }
         }
 
