@@ -3501,23 +3501,30 @@ namespace VerifiedXCore.Bitcoin.Services
         }
 
         /// <summary>
-        /// Polls until <see cref="VBTCBridgeLockState"/> exists (lock included in a block) or the timeout elapses.
-        /// Used before relay mint on Base so the VFX lock is consensus-valid.
+        /// Polls until this lock's <see cref="VBTCBridgeLockState"/> exists (lock included in a block) or the timeout elapses.
+        /// Used before relay mint on Base so the VFX lock is consensus-valid. The row must be one
+        /// <paramref name="ownerAddress"/> locked (its signed sender): another address may have taken the same lock id first,
+        /// and its lock is not this one (false at once). Any of the owner's own transactions for the id counts, a lock sent
+        /// again under the same id included.
         /// </summary>
-        public static async Task<bool> WaitForBridgeLockInStateAsync(string lockId, int timeoutMs = 120_000)
+        public static async Task<bool> WaitForBridgeLockInStateAsync(string lockId, string ownerAddress, int timeoutMs = 120_000)
         {
             var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
             while (DateTime.UtcNow < deadline)
             {
-                if (VBTCBridgeLockState.GetByLockId(lockId) != null)
-                    return true;
+                if (VBTCBridgeLockState.GetByLockId(lockId) is { } stored)
+                    return IsOwnersLock(stored, ownerAddress);
                 var rec = BridgeLockRecord.GetByLockId(lockId);
                 if (rec?.VfxLockConfirmedOnChain == true)
                     return true;
                 await Task.Delay(400);
             }
-            return VBTCBridgeLockState.GetByLockId(lockId) != null;
+            return VBTCBridgeLockState.GetByLockId(lockId) is { } last && IsOwnersLock(last, ownerAddress);
         }
+
+        /// <summary>Whether a stored lock was locked by <paramref name="ownerAddress"/>.</summary>
+        internal static bool IsOwnersLock(VBTCBridgeLockState stored, string ownerAddress) =>
+            string.Equals(stored.OwnerAddress, ownerAddress, StringComparison.Ordinal);
 
         /// <summary>
         /// Create and broadcast a VBTC_V2_BRIDGE_UNLOCK transaction on the VFX chain.

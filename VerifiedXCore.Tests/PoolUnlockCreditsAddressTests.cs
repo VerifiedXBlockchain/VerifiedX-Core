@@ -155,18 +155,19 @@ namespace VerifiedXCore.Tests
             Globals.PoolUnlockCreditsAddressHeight = gate;
             var lockId = Lock(0.004M);
             var other = NewKey().Address;
-            foreach (var (destination, credit) in new (string, string?)[]
+            foreach (var (destination, credit, because) in new (string, string?, string)[]
             {
-                (Name, null),               // no address carried
-                (Name, Name),               // the name itself
-                (Name, other),              // an address the name does not name
-                (Minter.Address, other),    // an address destination credits only itself
-                ("nobody.vfx", other),      // a name that names nothing
+                (Name, null, "VfxCreditAddress"),               // no address carried
+                (Name, Name, "VfxCreditAddress"),               // the name itself
+                (Name, other, "VfxCreditAddress"),              // an address the name does not name
+                (Minter.Address, other, "VfxCreditAddress"),    // an address destination credits only itself
+                // A name that names nothing: the unlock's shape (checked with its submitter, first) refuses its destination.
+                ("nobody.vfx", other, "VfxDestinationAddress is not a valid VFX address"),
             })
             {
                 var (ok, why) = await Verify(Unlock(NewBurn(), lockId, 0.004M, destination, credit), gate + 1);
                 Assert.False(ok, $"accepted {destination} crediting {credit}");
-                Assert.Contains("VfxCreditAddress", why);
+                Assert.Contains(because, why);
             }
             // An address destination credits itself.
             var (selfOk, selfWhy) = await Verify(Unlock(NewBurn(), lockId, 0.004M, Minter.Address, Minter.Address), gate);

@@ -1589,6 +1589,7 @@ namespace VerifiedXCore.Tests
             await Mine(SignedBy(Minter, holder.Address, TransactionType.VBTC_V2_TRANSFER,
                 new { Function = "TransferVBTCV2()", ContractUID = vault.Uid, FromAddress = Minter.Address, ToAddress = holder.Address, Amount = 0.001M }));
             var helper = NewKey();
+            StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = helper.Address, Balance = 1M, Nonce = 0 }); // a sender with an account
             await Mine(SignedBy(Minter, helper.Address, TransactionType.VBTC_V2_TRANSFER,
                 new { Function = "TransferVBTCV2()", ContractUID = vault.Uid, FromAddress = Minter.Address, ToAddress = helper.Address, Amount = 0.0001M }));
 
@@ -1640,6 +1641,7 @@ namespace VerifiedXCore.Tests
             var vault = await CreateVault(H1 + 1, keyHolders: Signers);
             await Deposit(vault.Script, 500_000);
             var holder = NewKey();
+            StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = holder.Address, Balance = 1M, Nonce = 0 }); // a sender with an account
             await Mine(SignedBy(Minter, holder.Address, TransactionType.VBTC_V2_TRANSFER,
                 new { Function = "TransferVBTCV2()", ContractUID = vault.Uid, FromAddress = Minter.Address, ToAddress = holder.Address, Amount = 0.001M }));
             var state = SmartContractStateTrei.GetSmartContractState(vault.Uid)!;
