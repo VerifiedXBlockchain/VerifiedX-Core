@@ -133,6 +133,34 @@ namespace VerifiedXCore.Tests
             finally { FrostSessionStorage.DKGSessions.TryRemove(session.SessionId, out _); }
         }
 
+        /// <summary>
+        /// A validator whose account an older wallet's import stored (its key as a negative number) opens a share sealed to
+        /// its public key: it is taken and checked against its commitment, not reported as unopenable.
+        /// </summary>
+        [Fact]
+        public async Task AValidatorOnALegacyStoredKey_OpensAShareSealedToIt()
+        {
+            LegacyStoredKey.Store(_me.Address);
+            using var server = new TestServer(new WebHostBuilder().UseStartup<FrostStartup>());
+            var session = NewSession();
+            var myId = FrostStartup.BuildAddressToIdentifierMap(session.ParticipantAddresses)[_me.Address];
+            var share = new JObject
+            {
+                ["header"] = new JObject { ["version"] = 0, ["ciphersuite"] = "FROST-secp256k1-SHA256-TR-v1" },
+                ["signing_share"] = new string('1', 64),
+            };
+            var entry = new JObject { [myId] = FrostShareCrypto.Seal(share.ToString(Formatting.None), _me.PublicKey, session.SessionId, myId) };
+            Assert.True(FrostSessionStorage.DKGSessions.TryAdd(session.SessionId, session));
+            try
+            {
+                var response = await Post(server, session, new JObject { ["xV2"] = entry.ToString(Formatting.None) });
+                Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+                var accusations = (JObject)JObject.Parse(await response.Content.ReadAsStringAsync())["Accusations"]!;
+                Assert.Equal(FrostDkgBlame.AccusationInvalidShare, (string?)accusations["xV2"]);
+            }
+            finally { FrostSessionStorage.DKGSessions.TryRemove(session.SessionId, out _); }
+        }
+
         [Fact]
         public async Task AnOpenedShareWiderThanAPackage_IsNotTaken()
         {
