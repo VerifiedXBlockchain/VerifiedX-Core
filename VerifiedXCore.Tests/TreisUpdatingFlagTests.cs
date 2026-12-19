@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Threading.Tasks;
 using VerifiedXCore;
 using VerifiedXCore.Data;
@@ -143,6 +144,38 @@ namespace VerifiedXCore.Tests
 
             var block = new Block { Height = 10, StateRoot = "sr", Transactions = new List<Transaction> { new Transaction { Hash = "t10", FromAddress = "xA", ToAddress = "xDamaged", Amount = 1M } } };
             Assert.False(await StateData.UpdateTreis(block));
+        }
+
+        /// <summary>
+        /// A stored row that no longer reads back into its class is a fault of this node, whichever reader meets it: its
+        /// exception came from the store's decoding. Inside a block's apply the block is then incomplete; taken for the
+        /// transaction's own fault, the step counted as done though its write was skipped. The same exception type thrown for
+        /// a transaction's data is still the transaction's fault.
+        /// </summary>
+        [Fact]
+        public async Task AStateRowThatNoLongerReads_IsAFaultOfThisNode_AtAnyReader()
+        {
+            DbContext.DB_SmartContractStateTrei.GetCollection(DbContext.RSRV_SCSTATE_TREI)
+                .Insert(new LiteDB.BsonDocument { ["SmartContractUID"] = "damaged:uid", ["Nonce"] = "not a number" });
+            var thrown = Record.Exception(() => SmartContractStateTrei.GetSmartContractState("damaged:uid"));
+            Assert.NotNull(thrown);
+            Assert.True(StateData.IsNodeLocalFault(thrown));
+            Assert.False(StateData.IsTransactionDataFault(thrown));
+            Assert.True(StateData.IsTransactionDataFault(new FormatException("what the transaction says")));
+
+            var prior = StateData.BlockStartFailedAtHeight;
+            try
+            {
+                StateData.TxApplyForTests = _ => SmartContractStateTrei.GetSmartContractState("damaged:uid");
+                var block = new Block { Height = 11, StateRoot = "sr", Transactions = new List<Transaction> { new Transaction { Hash = "t11", FromAddress = "xA", ToAddress = "xB", Amount = 1M } } };
+                Assert.False(await StateData.UpdateTreis(block));
+            }
+            finally
+            {
+                StateData.TxApplyForTests = null;
+                StateData.BlockStartFailedAtHeight = prior;
+            }
+
         }
 
         /// <summary>
