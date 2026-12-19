@@ -183,6 +183,7 @@ namespace VerifiedXCore
             Globals.BaseBurnFloorHeight = Globals.IsTestNet ? Globals.BaseBurnFloorTestnetHeight : Globals.BaseBurnFloorHeight;
             Globals.BaseBurnFloorBlock = Globals.IsTestNet ? Globals.BaseBurnFloorTestnetBlock : Globals.BaseBurnFloorBlock;
             Globals.ReportV3RemainderRulesHeight = Globals.IsTestNet ? Globals.ReportV3RemainderRulesTestnetHeight : Globals.ReportV3RemainderRulesHeight;
+            Globals.BlockHashV2Height = Globals.IsTestNet ? Globals.BlockHashV2TestnetHeight : Globals.BlockHashV2Height;
             Globals.BridgeGiveBackMinimumHeight = Globals.IsTestNet ? Globals.BridgeGiveBackMinimumTestnetHeight : Globals.BridgeGiveBackMinimumHeight;
             Globals.SweepAndStepAgreeHeight = Globals.IsTestNet ? Globals.SweepAndStepAgreeTestnetHeight : Globals.SweepAndStepAgreeHeight;
             Globals.BtcOwnNodeRequiredHeight = Globals.IsTestNet ? Globals.BtcOwnNodeRequiredTestnetHeight : Globals.BtcOwnNodeRequiredHeight;
@@ -690,6 +691,7 @@ namespace VerifiedXCore
             Globals.BaseBurnFloorHeight = CustomTestNetReportV3RulesHeight;
             Globals.BaseBurnFloorBlock = 0;                                        // the rule live, no burn below it on the custom testnet
             Globals.ReportV3RemainderRulesHeight = CustomTestNetReportV3RulesHeight;
+            Globals.BlockHashV2Height = CustomTestNetReportV3RulesHeight;
             Globals.NoPlanRefundWaitBlocks = 600;                                // a shorter wait on the custom testnet
             Globals.BridgeGiveBackMinimumHeight = CustomTestNetReportV3RulesHeight;
             Globals.SweepAndStepAgreeHeight = CustomTestNetSecondCheckRulesHeight;
