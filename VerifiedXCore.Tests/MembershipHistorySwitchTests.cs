@@ -143,6 +143,30 @@ namespace VerifiedXCore.Tests
 
         // ── Tests ────────────────────────────────────────────────────────────────────────────────
 
+        /// <summary>
+        /// An election rung is signed once per epoch block for each epoch of the chain: after a release raises the chain's epoch,
+        /// an election re-run on the same epoch block signs its rung again (the mark from before held it back, a rung lost),
+        /// once. Below any raise the mark keeps the key marks on disk already have, so an upgraded node finds the rungs it signed.
+        /// </summary>
+        [Fact]
+        public void AnElectionRung_IsSignedOncePerChainEpoch_AndMarksFromBeforeKeepTheirKey()
+        {
+            var prior = Globals.ChainEpochList;
+            try
+            {
+                Assert.True(CasterMembershipStore.TryMarkElectionSigned("an-epoch", 0, "record-a", 1, 2, 1));
+                Assert.False(CasterMembershipStore.TryMarkElectionSigned("an-epoch", 0, "record-b", 1, 2, 1));   // signed already
+                var marks = DbContext.DB_Config!.GetCollection("rsrv_vree_signed");
+                Assert.NotNull(marks.FindById("an-epoch|0"));                                                    // the key on disk today
+
+                Globals.ChainEpochList = ChainEpochs.Parse("2:1");                                               // raised at the record's height
+                Assert.True(CasterMembershipStore.TryMarkElectionSigned("an-epoch", 0, "record-b", 1, 2, 1));
+                Assert.False(CasterMembershipStore.TryMarkElectionSigned("an-epoch", 0, "record-c", 1, 2, 1));   // once in the new epoch too
+                Assert.NotNull(marks.FindById("e1|an-epoch|0"));
+            }
+            finally { Globals.ChainEpochList = prior; }
+        }
+
         [Fact]
         public async Task ANodeOnAnOlderHistory_TakesItsPeers_OnceTheyHaveContradictedItForFiveMinutes_AndKeepsWhatItSigned()
         {

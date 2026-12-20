@@ -408,7 +408,8 @@ namespace VerifiedXCore.Services
             if (fx!.Height != height || fy!.Height != height || !InWindow(height)) return false;
             if (fx.Block == fy.Block)
             {
-                if (Signed(signer, x) && Signed(signer, y)) SameHashAlarm(height, signer, fx.Block);
+                // The same block signed again under another chain epoch (after a release raised it) is an honest re-sign.
+                if (fx.Chain == fy.Chain && Signed(signer, x) && Signed(signer, y)) SameHashAlarm(height, signer, fx.Block);
                 return false;
             }
             var (a, b, fa, fb) = string.CompareOrdinal(fx.Block, fy.Block) < 0 ? (x, y, fx, fy) : (y, x, fy, fx);
@@ -671,6 +672,10 @@ namespace VerifiedXCore.Services
             if (Held(key) || !Room(vote.Voter)) return;
             if (TextOf(kept) is not { } other || !FinalityVote.TryParse(other.Text, out var otherVote, out _)) return;
             if (SlashingEvidence.FinalityOffenceKey(vote.Voter, kind, otherVote!, vote) != key) return;
+            // A vote naming another epoch of this chain than its target's (one made before a release raised the chain's epoch)
+            // is never evidence with any vote on this release. Kept as a pair, it held the offence's place: a seat's vote and its
+            // re-vote after the raise were kept, and a real double vote of the re-traversed epoch was passed over as held.
+            if (!NamesItsTargetsChain(otherVote) || !NamesItsTargetsChain(vote)) return;
             var evidence = new JObject
             {
                 ["Kind"] = kind, ["Signer"] = vote.Voter,
@@ -686,6 +691,10 @@ namespace VerifiedXCore.Services
             var (lower, higher) = (Math.Min(otherVote!.TargetEpoch, vote.TargetEpoch), Math.Max(otherVote.TargetEpoch, vote.TargetEpoch));
             Keep(key, vote.Voter, kind, FinalityVote.HeightOf(lower), FinalityVote.HeightOf(higher), evidence, finding == null ? refusal : null);
         }
+
+        /// <summary>Whether a finality vote names the chain (and its epoch) of its target's checkpoint height, as evidence requires.</summary>
+        private static bool NamesItsTargetsChain(FinalityVote v) =>
+            v.ChainId == ConsensusMessageFormatter.ChainIdAt(FinalityVote.HeightOf(v.TargetEpoch));
 
         /// <summary>Test seam: how many finality votes are kept on disk, and how many of them keep their text.</summary>
         internal static (int Kept, int WithText) FinalityVotesHeldForTests()

@@ -193,7 +193,11 @@ namespace VerifiedXCore.Services
             {
                 var col = DbContext.DB_Config?.GetCollection<ElectionSignMark>("rsrv_vree_signed");
                 if (col == null) return false;
-                var id = $"{epochHash}|{rung}";
+                // Keyed by the chain's epoch at the record's height too: after a release raised it, an election re-run on the same
+                // epoch block is another chain's, and the mark from before held its rung back. Epoch 0 keeps the key marks
+                // already on disk have, so an upgraded node still finds the rungs it signed.
+                var chainEpoch = ChainEpochs.EpochAt(Globals.ChainEpochList, effectiveHeight);
+                var id = chainEpoch == 0 ? $"{epochHash}|{rung}" : $"e{chainEpoch}|{epochHash}|{rung}";
                 var existing = col.FindById(id);
                 // The same record again: signed only once the mark is known to be on disk (an earlier flush may have failed).
                 if (existing != null) return string.Equals(existing.RecordHash, recordHash, StringComparison.OrdinalIgnoreCase) && SigningRecord.Durable();

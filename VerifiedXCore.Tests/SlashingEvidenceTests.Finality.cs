@@ -565,6 +565,37 @@ namespace VerifiedXCore.Tests
         /// per voter and target (a third is still compared), and forgets what the window passed. A carried vote whose block
         /// is gone (not yet settled) still pairs from its own text.
         /// </summary>
+        /// <summary>
+        /// A release raised the chain's epoch below a target: a seat's vote for it from before and its re-vote after are never
+        /// evidence together (the first names another epoch than its target's), so the watcher keeps no pair of them. Kept, the
+        /// pair held the double vote's place, and a real double vote of the re-traversed epoch was passed over as held.
+        /// </summary>
+        [Fact]
+        public async Task AfterTheChainsEpochIsRaised_AVoteAndItsReVote_AreNoPair_AndARealDoubleVoteIsKept()
+        {
+            await StartFinality(4);
+            await AdvanceThrough(At(F + 4));
+            UseWatcherAccount(Signers[1]);
+            FinalityVote Parsed(string text) { Assert.True(FinalityVote.TryParse(text, out var v, out var e), e); return v!; }
+            string Sig(string text) => SignatureService.CreateSignature(text, _voter.Key, _voter.Pub);
+            var prior = Globals.ChainEpochList;
+            try
+            {
+                var before = FinalityText(_voter, F + 1, F + 3);                         // epoch 0
+                EvidenceWatcher.SawFinalityVote(Parsed(before), Sig(before));
+                Globals.ChainEpochList = ChainEpochs.Parse($"{At(F + 2)}:1");           // raised below the target
+                var revote = FinalityText(_voter, F + 1, F + 3, fork: 1);               // the same target, the new epoch
+                Assert.NotEqual(Parsed(before).ChainId, Parsed(revote).ChainId);
+                EvidenceWatcher.SawFinalityVote(Parsed(revote), Sig(revote));
+                Assert.Empty(EvidenceWatcher.HeldPairs());
+
+                var doubled = FinalityText(_voter, F + 1, F + 3, fork: 2);              // a real double vote of the new epoch
+                EvidenceWatcher.SawFinalityVote(Parsed(doubled), Sig(doubled));
+                Assert.Contains(EvidenceWatcher.HeldPairs(), p => p.Key == DoubleKey(_voter, F + 3));
+            }
+            finally { Globals.ChainEpochList = prior; }
+        }
+
         [Fact]
         public async Task TheWatcher_PairsGossipAndCarriedVotes_ReadsCarriedOnesBackFromTheirBlock_AndSendsThePair()
         {
