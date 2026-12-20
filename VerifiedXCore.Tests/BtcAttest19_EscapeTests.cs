@@ -806,6 +806,32 @@ namespace VerifiedXCore.Tests
             await AssertBacked(vault.Uid, _holder, _other);
         }
 
+        /// <summary>
+        /// A block's expiry pass reads a vault's pins for takeover once, however many waiting requests the vault has: read per
+        /// waiting request, every input of every pin was looked up again for each of them, on every block. The verdicts are
+        /// those of reading per request.
+        /// </summary>
+        [Fact]
+        public async Task TheExpiryPass_ReadsAVaultsPinsForTakeoverOnce_WhateverItsWaitingRequests()
+        {
+            var (vault, _, slow) = await VaultHeldByASlowWithdrawal();
+            var waiting = new List<VfxTx>();
+            for (var i = 0; i < 6; i++) waiting.Add(await Mine(Request(vault.Uid, 0.0001M, feeRate: 10)));   // each pays more: kept
+            var past = waiting.Max(w => w.Height) + VBTCWithdrawalRequest.EXPIRY_BLOCKS + 1;
+            while (past % BtcAttestRules.TakeRetryBlocks == 0) past++;                                    // not a retry block
+            await AdvanceTo(past - 1);
+            var pinned = BtcAttestStore.WithdrawalsOf(vault.Uid, VaultWithdrawalState.Pinned);
+            var expected = waiting.Select(w => BtcWithdrawals.KeptForTakeoverUntil(Row(w, vault.Uid), pinned, past)).ToList();   // read per request
+
+            var before = BtcVaultKeys.KeyOfCoinsCallsForTests;
+            BtcWithdrawals.OnBlockStart(past);
+            var lookups = BtcVaultKeys.KeyOfCoinsCallsForTests - before;
+            Assert.True(lookups <= pinned.Count, $"{lookups} key lookups for {pinned.Count} pin(s) and {waiting.Count} waiting requests");
+            Assert.All(waiting, w => Assert.Equal(VaultWithdrawalState.Waiting, Row(w, vault.Uid).State));
+            Assert.All(expected, until => Assert.True(until >= past));
+            _ = slow;
+        }
+
         [Fact]
         public async Task ARequestKeptForATakeover_ThatStillCannotBePaid_IsRefundedOnceItHasHadItsTurn()
         {

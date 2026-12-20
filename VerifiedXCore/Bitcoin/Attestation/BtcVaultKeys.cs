@@ -115,9 +115,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static string? GroupKey(VaultDepositScriptRow key) =>
             !string.IsNullOrEmpty(key.GroupKeyHex) ? key.GroupKeyHex : VBTCChainView.GetVault(key.SmartContractUID)?.Feature.FrostGroupPublicKey;
 
+        /// <summary>Calls of <see cref="KeyOfCoins"/> (tests).</summary>
+        internal static long KeyOfCoinsCallsForTests => Interlocked.Read(ref _keyOfCoinsCalls);
+        private static long _keyOfCoinsCalls;
+
         /// <summary>The one key the given coins are all held under; null when they are not (or there are none).</summary>
         public static VaultDepositScriptRow? KeyOfCoins(IEnumerable<string> outpoints, LiteDatabase? db = null)
         {
+            Interlocked.Increment(ref _keyOfCoinsCalls);
             VaultDepositScriptRow? key = null;
             foreach (var outpoint in outpoints)
             {

@@ -189,28 +189,54 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         internal static long KeptForTakeoverUntil(VaultWithdrawalRow waiting, IEnumerable<VaultWithdrawalRow> pinnedOnItsVault, long? atHeight = null)
         {
-            if (waiting.IsBridgeExit || waiting.State != VaultWithdrawalState.Waiting || string.IsNullOrEmpty(waiting.DestinationScriptHex)) return 0;
-            if (OwnVaultDestination(waiting, atHeight ?? (Globals.LastBlock?.Height ?? 0) + 1, null) != null) return 0;
-            long until = 0;
-            var pinnedRows = pinnedOnItsVault.ToList();
-            var current = BtcAttestStore.ScriptRowForVault(waiting.SmartContractUID);
             var height = atHeight ?? (Globals.LastBlock?.Height ?? 0) + 1;
-            foreach (var pinned in pinnedRows)
+            return KeptForTakeoverUntil(waiting, TakeablePins(waiting.SmartContractUID, pinnedOnItsVault, height), height);
+        }
+
+        /// <summary>
+        /// <see cref="KeptForTakeoverUntil(VaultWithdrawalRow, IEnumerable{VaultWithdrawalRow}, long?)"/> against a vault's pins
+        /// already read for takeover (<see cref="TakeablePins"/>): a block's expiry pass reads them once per vault, and each
+        /// waiting request of the vault only compares fee rates. Read per waiting request, every input of every pin was looked
+        /// up again for each of them, on every block.
+        /// </summary>
+        internal static long KeptForTakeoverUntil(VaultWithdrawalRow waiting, IReadOnlyList<TakeablePin> takeable, long height)
+        {
+            if (waiting.IsBridgeExit || waiting.State != VaultWithdrawalState.Waiting || string.IsNullOrEmpty(waiting.DestinationScriptHex)) return 0;
+            if (OwnVaultDestination(waiting, height, null) != null) return 0;
+            long until = 0;
+            foreach (var pin in takeable)
+            {
+                if (pin.Pays >= waiting.FeeRate) continue; // never takeable by this one
+                until = Math.Max(until, pin.From + BtcAttestRules.StuckPinBlocks + BtcAttestRules.TakeRetryBlocks);
+            }
+            return until;
+        }
+
+        /// <summary>A pinned withdrawal a waiting one could take the coins of: the fee rate it pays, and the block it counts from.</summary>
+        internal readonly record struct TakeablePin(long Pays, long From);
+
+        /// <summary>
+        /// The vault's pinned withdrawals whose coins a waiting withdrawal paying more could take at <paramref name="height"/>:
+        /// not a sweep, pinned, an exit part only from Globals.ExitPartTakeoverHeight, its newest live transaction on the
+        /// vault's current key (coins of a replaced key are never a withdrawal's to take; a sweep takes them). Each with the
+        /// rate it pays and the block it counts from: an exit part from its newest transaction (it is either raised, and
+        /// counted again from the raise, or can be raised no further and is taken), any other from when it started moving.
+        /// </summary>
+        internal static List<TakeablePin> TakeablePins(string scUID, IEnumerable<VaultWithdrawalRow> pinnedOnItsVault, long height)
+        {
+            var takeable = new List<TakeablePin>();
+            var current = BtcAttestStore.ScriptRowForVault(scUID);
+            foreach (var pinned in pinnedOnItsVault)
             {
                 if (pinned.IsSweep || pinned.State != VaultWithdrawalState.Pinned) continue;
                 if (pinned.IsBridgeExit && height < Globals.ExitPartTakeoverHeight) continue;
                 var newest = pinned.Pins.LastOrDefault(p => !p.Dead);
                 if (newest == null) continue;
-                // Coins of a replaced key are never a withdrawal's to take (a sweep takes them).
                 if (current != null && BtcVaultKeys.KeyOfCoins(newest.Inputs)?.ScriptHex != current.ScriptHex) continue;
                 var pays = newest.FeeRate > 0 ? newest.FeeRate : pinned.FeeRate;
-                if (pays >= waiting.FeeRate) continue; // never takeable by this one
-                // An exit part counts from its newest transaction: then it is either raised (and counted again from the
-                // raise) or can be raised no further and is taken.
-                var from = pinned.IsBridgeExit ? newest.PinnedAtVfxHeight : MovingSince(pinned);
-                until = Math.Max(until, from + BtcAttestRules.StuckPinBlocks + BtcAttestRules.TakeRetryBlocks);
+                takeable.Add(new TakeablePin(pays, pinned.IsBridgeExit ? newest.PinnedAtVfxHeight : MovingSince(pinned)));
             }
-            return until;
+            return takeable;
         }
 
         /// <summary>The first block at which a waiting withdrawal is closed and refunded if it is still not pinned.</summary>
