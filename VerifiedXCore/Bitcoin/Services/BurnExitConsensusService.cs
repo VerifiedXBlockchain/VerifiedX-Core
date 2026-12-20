@@ -1495,10 +1495,11 @@ namespace VerifiedXCore.Bitcoin.Services
         /// or the votes aged while it waited) returns to its rounds, and the casters that had agreed took part only once the
         /// stuck-exit check found the burn stuck, about 50 blocks later. Rejoined only for a proposal of the agreed handler
         /// made after this node's consensus, while this node holds the burn as agreed, has sent nothing for it, and the chain
-        /// does not hold it redeemed; at most once every <see cref="RejoinSpacingSeconds"/> for one handler. Capped at three
-        /// rejoins, a handler whose fourth send was refused waited for the stuck-exit check again. The stuck-exit clock is
+        /// does not hold it redeemed; as often as the handler holds a new round, but no sooner than
+        /// <see cref="RejoinSpacingSeconds"/> after the last rejoin of that handler. No count limits them (with one, a send
+        /// refused once more than it allowed left the other casters waiting for the stuck-exit check): the stuck-exit clock is
         /// kept from the first rejoin (<see cref="StuckClockFrom"/>), so a handler that keeps holding rounds and sends nothing
-        /// is passed over when it would have been: that bounds the rejoins, not a count.
+        /// is passed over when it would have been, and that ends them.
         /// </summary>
         internal static bool RejoinsItsHandlersRound(ProcessedBurnRecord r, BurnExitProposal p, long? now = null)
         {
