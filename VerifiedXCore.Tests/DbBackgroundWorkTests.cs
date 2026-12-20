@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using VerifiedXCore.Data;
 using VerifiedXCore.Models;
 using Xunit;
@@ -49,6 +51,48 @@ namespace VerifiedXCore.Tests
             Assert.True(DbBackgroundWork.Run(() => ran = true));
             Assert.True(ran);
             Assert.Equal(0, DbBackgroundWork.InsideForTests);
+        }
+
+        /// <summary>
+        /// A membership pull asks its peers outside the gate, so a close does not wait on the network; what it then reads
+        /// and adopts is inside it, so nothing is adopted onto closed stores.
+        /// </summary>
+        [Fact]
+        public async System.Threading.Tasks.Task A_membership_pull_does_not_hold_the_close_while_it_asks_peers_and_adopts_nothing_after()
+        {
+            var priorFetch = VerifiedXCore.Services.CasterDiscoveryService.FetchMembershipResponse;
+            var priorHeads = VerifiedXCore.Services.CasterDiscoveryService.LastObservedPeerHeads;
+            using var asked = new System.Threading.ManualResetEventSlim(false);
+            using var answer = new System.Threading.ManualResetEventSlim(false);
+            VerifiedXCore.Services.CasterDiscoveryService.FetchMembershipResponse = async (ip, since) =>
+            {
+                asked.Set();
+                await System.Threading.Tasks.Task.Run(() => answer.Wait(TimeSpan.FromSeconds(30)));
+                return new MembershipRecordResponse { HeadSeq = 7, Records = new() };
+            };
+            try
+            {
+                VerifiedXCore.Services.CasterDiscoveryService.SetObservedPeerHeadsForTests();
+                var pull = System.Threading.Tasks.Task.Run(() => VerifiedXCore.Services.CasterDiscoveryService.FetchAndAdoptMembershipAsync(new List<string> { "10.0.0.1" }, observeHeads: true));
+                Assert.True(asked.Wait(TimeSpan.FromSeconds(30)));
+                var close = System.Threading.Tasks.Task.Run(DbContext.CloseDB);
+                Assert.True(close.Wait(TimeSpan.FromSeconds(10)));                     // not held by the peer's answer
+                answer.Set();
+                Assert.Null(await pull);
+                Assert.Empty(VerifiedXCore.Services.CasterDiscoveryService.LastObservedPeerHeads);   // nothing taken in
+                Assert.Equal(0, DbBackgroundWork.InsideForTests);
+
+                DbContext.Initialize();                                                  // open: the same pull takes it in
+                answer.Set();
+                await VerifiedXCore.Services.CasterDiscoveryService.FetchAndAdoptMembershipAsync(new List<string> { "10.0.0.1" }, observeHeads: true);
+                Assert.Equal(new long[] { 7 }, VerifiedXCore.Services.CasterDiscoveryService.LastObservedPeerHeads.ToArray());
+            }
+            finally
+            {
+                answer.Set();
+                VerifiedXCore.Services.CasterDiscoveryService.FetchMembershipResponse = priorFetch;
+                VerifiedXCore.Services.CasterDiscoveryService.SetObservedPeerHeadsForTests(priorHeads.ToArray());
+            }
         }
 
         [Fact]

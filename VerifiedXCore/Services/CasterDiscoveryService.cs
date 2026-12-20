@@ -1606,7 +1606,12 @@ namespace VerifiedXCore.Services
                     _ = Task.Run(async () =>
                     {
                         await Task.Delay(TimeSpan.FromSeconds(60));
-                        var head = CasterMembershipStore.GetCurrent();
+                        CasterMembershipRecord? head;
+                        using (var reading = DbBackgroundWork.Enter())   // detached: closing the stores waits for the read
+                        {
+                            if (!reading.Entered) return;
+                            head = CasterMembershipStore.GetCurrent();
+                        }
                         var stillInRecord = head?.Casters.Any(c => c.Address == departing) ?? false;
                         var stillInBag = Globals.BlockCasters.Any(c => c.ValidatorAddress == departing);
                         if (stillInRecord && stillInBag)
@@ -2558,7 +2563,15 @@ namespace VerifiedXCore.Services
         internal static async Task<List<Peers>?> FetchAndAdoptMembershipAsync(List<string> peerIPs, bool reconcileWhenUnchanged = true, bool observeHeads = false,
             (string Ip, long HeadSeq, List<CasterMembershipRecord> Records)? carried = null)
         {
-            var localHead = CasterMembershipStore.GetCurrent();
+            // Run detached as well (after a promotion, a VREE survey or probe): what reads and writes the stores is inside
+            // DbBackgroundWork, so closing them waits for it; the peers are asked outside it. While the stores are closing or
+            // closed nothing is adopted.
+            CasterMembershipRecord? localHead;
+            using (var reading = DbBackgroundWork.Enter())
+            {
+                if (!reading.Entered) return null;
+                localHead = CasterMembershipStore.GetCurrent();
+            }
             var localHeadSeq = localHead?.RecordSeq ?? -1;
 
             var responses = new System.Collections.Concurrent.ConcurrentBag<(string Ip, long HeadSeq, List<CasterMembershipRecord> Records)>();
@@ -2577,6 +2590,8 @@ namespace VerifiedXCore.Services
                 catch { /* unreachable */ }
             });
             await Task.WhenAll(tasks);
+            using var adopting = DbBackgroundWork.Enter();
+            if (!adopting.Entered) return null;
             if (observeHeads && !responses.IsEmpty)
                 LastObservedPeerHeads = responses.Select(x => x.HeadSeq).ToList();
 

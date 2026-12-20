@@ -48,6 +48,20 @@ namespace VerifiedXCore.Data
             }
         }
 
+        /// <summary>
+        /// Enters a unit for a <c>using</c> scope: <see cref="Scope.Entered"/> is false while the stores are closing or closed,
+        /// and the scope must then not touch them. Leaves when disposed.
+        /// </summary>
+        public static Scope Enter() => new(TryEnter());
+
+        /// <summary>A unit entered by <see cref="Enter"/>; leaves when disposed, if it entered.</summary>
+        public readonly struct Scope : IDisposable
+        {
+            public bool Entered { get; }
+            internal Scope(bool entered) => Entered = entered;
+            public void Dispose() { if (Entered) Leave(); }
+        }
+
         /// <summary>Runs one unit inside the gate. False when the stores are closing or closed: the unit did not run.</summary>
         public static bool Run(Action unit)
         {
