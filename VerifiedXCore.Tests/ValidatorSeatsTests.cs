@@ -290,6 +290,36 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A new seat queued ahead of a kept seat that comes back at the same change point (an older bond, aged first) is not
+        /// passed over for it: the returning seat is taken first, and with it back the new one enters at that change point.
+        /// </summary>
+        [Fact]
+        public async Task ANewSeatAheadOfAReturningKeptSeat_EntersAtTheSameChangePoint()
+        {
+            var prior = Globals.KeptSeatsHoldJoinsHeight;
+            try
+            {
+                Globals.KeptSeatsHoldJoinsHeight = Seats;
+                await EightSeats();
+                await Apply(650, _late.Take(1).Select(v => LifecycleTx(v, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT)).Concat(Heartbeats(_old.Take(8))).ToArray());
+                var kept = ValidatorSeats.Row(_old[7].Address)!;
+                kept.State = SeatState.Queued;                                 // on its way back, kept on the Base list
+                kept.Returning = true;
+                kept.SuspendedForFinality = true;
+                DbContext.DB_BtcAttest.GetCollection<ValidatorSeatRow>(ValidatorSeats.Collection).Upsert(kept);
+                // A newcomer aged before the returning seat: it sorts ahead of it.
+                var newcomer = ValidatorSeats.Row(_late[0].Address)!;            // it queues at the change point
+                newcomer.AgedAtHeight = Math.Max(1, kept.AgedAtHeight - 1);
+                DbContext.DB_BtcAttest.GetCollection<ValidatorSeatRow>(ValidatorSeats.Collection).Upsert(newcomer);
+
+                await Apply(700, Heartbeats(_old.Take(8)).Append(LifecycleTx(_late[0], TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT)).ToArray());
+                Assert.Equal(SeatState.Seat, ValidatorSeats.Row(_old[7].Address)!.State);
+                Assert.Equal(SeatState.Seat, ValidatorSeats.Row(_late[0].Address)!.State);
+            }
+            finally { Globals.KeptSeatsHoldJoinsHeight = prior; }
+        }
+
+        /// <summary>
         /// The first P is seeded with at most the ceiling: the longest aged first, then by address. The eight validators from
         /// before the bonds count as aged at the first look; two that registered after the grandfather height wait the full
         /// time, so they come last, and between them the lower address wins. The rest queue, and a full P takes none.
