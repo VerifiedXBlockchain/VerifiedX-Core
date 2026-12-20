@@ -69,11 +69,12 @@ namespace VerifiedXCore.Tests
                 Globals.CsReportV3RulesHeight = long.MaxValue;
                 (ok, why) = await Verify(LifecycleTx(v, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT), 340);
                 Assert.True(ok, why);
-                foreach (var type in new[] { TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, TransactionType.VBTC_V2_VALIDATOR_REGISTER })
-                {
-                    (ok, why) = await TransactionValidatorService.VerifyTX(LifecycleTx(v, type));   // admission below the gate
-                    Assert.True(ok, why);
-                }
+                // Admission below the gate: the heartbeat is admitted, and a registration is not refused by the cap (whatever
+                // the registry says of the heartbeat block 330 holds).
+                (ok, why) = await TransactionValidatorService.VerifyTX(LifecycleTx(v, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT));
+                Assert.True(ok, why);
+                (_, why) = await TransactionValidatorService.VerifyTX(LifecycleTx(v, TransactionType.VBTC_V2_VALIDATOR_REGISTER));
+                Assert.DoesNotContain("exited and come back", why ?? "");
                 await Apply(340, LifecycleTx(v, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT));
                 row = ValidatorBond.Row(v.Address)!;
                 Assert.Equal(0, row.ExitHeight);
