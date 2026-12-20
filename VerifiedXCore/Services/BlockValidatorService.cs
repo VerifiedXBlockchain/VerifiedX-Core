@@ -505,7 +505,9 @@ namespace VerifiedXCore.Services
         /// records, which can differ from the ones that signed, so the exemption stays there.
         /// </summary>
         internal static bool DownloadNeedsCertificate(Block block)
-            => block.Height >= Globals.DownloadCertificateHeight && MembershipChain.ActiveAt(block.Height);
+            => block.Height >= Globals.DownloadCertificateHeight && MembershipChain.ActiveAt(block.Height)
+               // and the block that starts the chain by carrying the shipped anchor, judged by the anchor's committee
+               || MembershipChain.AnchorStartedBy(block) != null;
 
         /// <summary>
         /// A caster's commit rule (pure). With an agreed hash for the height, the block must match it — at the live tip

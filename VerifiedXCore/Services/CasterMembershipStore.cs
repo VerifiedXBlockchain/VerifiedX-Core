@@ -555,6 +555,10 @@ namespace VerifiedXCore.Services
                     onChain = before[^1];
                 return MembershipChain.CarriedByJudgedBlock(height, onChain) ?? onChain;
             }
+            // The block that starts the chain by carrying the shipped anchor is judged by the anchor's committee, not by a record
+            // this node holds (MembershipChain.AnchorStartedBy).
+            if (MembershipChain.JudgedHeight == height && MembershipChain.AnchorStartedBy(MembershipChain.JudgedBlock) is { } anchor)
+                return anchor;
             return HeldForHeight(height);
         }
 

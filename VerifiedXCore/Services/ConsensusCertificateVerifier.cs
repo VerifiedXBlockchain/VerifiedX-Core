@@ -492,7 +492,7 @@ namespace VerifiedXCore.Services
         /// </summary>
         public static bool Required(Block block) =>
             ConsensusCertificateRules.SupportsConsensusCertificate(block.Version)
-            && (block.Height >= Globals.CertEnforceHeight || MembershipChain.ActiveAt(block.Height));
+            && (block.Height >= Globals.CertEnforceHeight || MembershipChain.ActiveAt(block.Height) || MembershipChain.AnchorStartedBy(block) != null);
 
         /// <summary>Whether a certificate is for this block: its height, hash, producer and parent.</summary>
         private static bool NamesBlock(ConsensusCertificate cert, Block block) =>
