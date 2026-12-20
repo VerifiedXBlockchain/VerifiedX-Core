@@ -770,10 +770,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>
         /// The fee rate a coin credited at <paramref name="vfxHeight"/> must be worth its input at to back the vault: the sweep
         /// rate, and from <see cref="Globals.ReportV3RemainderRulesHeight"/> the most an exit part bears (its starting rate
-        /// doubled <see cref="BtcWithdrawals.ExitPartBearsDoublings"/> times: 160 sat/vB, so a coin of more than 9,200 sats).
+        /// doubled <see cref="BtcWithdrawals.ExitPartBearsDoublings"/> times: 160 sat/vB, so a coin of more than 9,200 sats). From
+        /// <see cref="Globals.BackingFourInputsHeight"/> four times that (a coin of more than 36,800 sats): at the floor a coin
+        /// paid only its own input, and an exit part drawn from such coins could not pay its fee.
         /// </summary>
         public static long BackingFeeRate(long vfxHeight) =>
-            vfxHeight >= Globals.ReportV3RemainderRulesHeight ? BtcWithdrawals.ExitFeeRate << BtcWithdrawals.ExitPartBearsDoublings : BtcWithdrawals.SweepFeeRate;
+            vfxHeight >= Globals.BackingFourInputsHeight ? (BtcWithdrawals.ExitFeeRate << BtcWithdrawals.ExitPartBearsDoublings) * 4
+            : vfxHeight >= Globals.ReportV3RemainderRulesHeight ? BtcWithdrawals.ExitFeeRate << BtcWithdrawals.ExitPartBearsDoublings
+            : BtcWithdrawals.SweepFeeRate;
 
         /// <summary>
         /// Sats of the vault's held coins credited as backing nothing (<see cref="VaultDepositTotalRow.UnbackedSats"/>, one
