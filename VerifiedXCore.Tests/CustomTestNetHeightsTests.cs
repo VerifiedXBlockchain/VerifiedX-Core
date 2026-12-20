@@ -678,6 +678,31 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The Base burn floor (#936) refuses burns below its block from its height: set without a block (0), it refuses none,
+        /// and a height below the seat roles' is raised to theirs without a word, so burns before it are unprotected. On
+        /// mainnet and testnet a height that is set names a floor block above 0 and is not moved by that raise. Unset, as
+        /// today, nothing is checked; the release that sets it for the restarted mainnet must set both.
+        /// </summary>
+        [Fact]
+        public void ABaseBurnFloorSetOnMainnetOrTestnet_NamesItsFloorBlock_AndIsNotRaisedToTheSeatRoles()
+        {
+            foreach (var testnet in new[] { false, true })
+            {
+                var declared = testnet ? Globals.BaseBurnFloorTestnetHeight : Globals.BaseBurnFloorHeight;
+                if (testnet) StartTestnetNode(new Config.Config { TestNet = true });
+                else
+                {
+                    Globals.IsTestNet = false;
+                    Globals.IsCustomTestNet = false;
+                    Globals.ApplyNetworkHeights();
+                }
+                if (declared == long.MaxValue) continue;
+                Assert.True(Globals.BaseBurnFloorBlock > 0, $"{(testnet ? "testnet" : "mainnet")}: the Base burn floor is set at {declared} with no floor block");
+                Assert.Equal(declared, Globals.BaseBurnFloorHeight);
+            }
+        }
+
+        /// <summary>
         /// The bridge rule of Globals.TypeDefinedFieldsHeight reads Data as BridgeIntraBlockGuard.TryRegister read it, which keeps
         /// date-shaped values as written only from Globals.CanonicalReadsHeight: on every network it starts no earlier.
         /// </summary>
