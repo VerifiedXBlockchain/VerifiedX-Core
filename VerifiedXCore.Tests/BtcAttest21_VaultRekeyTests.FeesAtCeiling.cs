@@ -44,6 +44,37 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A vault with an open bridge lock can have an exit part pinned on its moving key at any block, and a sweep then outbids
+        /// it up to BtcCanonicalWithdrawal.MaxFeeRate once it stalls: from the height its sweeps are kept back at that ceiling
+        /// from the start (never more than the coins can pay), not only once a part is pinned. Kept back lower until then, an
+        /// owner that spent its surplus first left the difference to the holders. A vault no lock draws on keeps the sweep ceiling.
+        /// </summary>
+        [Fact]
+        public async Task FromTheHeight_AVaultWithAnOpenBridgeLock_KeepsItsSweepsBackAtTheExitOutbidCeiling()
+        {
+            var prior = (Globals.VaultFeesBookedHeight, Globals.VaultAccountingV3Height, Globals.SweepAndStepAgreeHeight);
+            Globals.VaultFeesBookedHeight = 1;
+            Globals.VaultAccountingV3Height = 1;
+            Globals.SweepAndStepAgreeHeight = 1;   // below the accounting height on every network that sets it
+            try
+            {
+                var (vault, _, _, _) = await DueWithCeremonies(1);
+                var held = BtcAttestStore.Total(vault).HeldSats;
+                Assert.Equal(System.Math.Min(BtcCanonicalWithdrawal.VSize(1) * BtcWithdrawals.SweepMaxFeeRate, held - BtcCanonicalWithdrawal.DustSats), BtcWithdrawals.SweepFeesAhead(vault, null, Tip + 1));
+
+                // A lock made before the key fell due (a due vault takes no new one) is still open.
+                VerifiedXCore.Bitcoin.Models.VBTCBridgeLockState.GetCollection().Insert(new VerifiedXCore.Bitcoin.Models.VBTCBridgeLockState
+                {
+                    LockId = "a-lock", SmartContractUID = vault, Amount = 0.0005M, OwnerAddress = Minter.Address,
+                });
+                var ceiling = System.Math.Min(BtcCanonicalWithdrawal.VSize(1) * BtcCanonicalWithdrawal.MaxFeeRate, held - BtcCanonicalWithdrawal.DustSats);
+                Assert.Equal(ceiling, BtcWithdrawals.SweepFeesAhead(vault, null, Tip + 1));
+                Assert.Equal(0.002M - ceiling / 100_000_000M, await Spendable(vault, Minter));
+            }
+            finally { (Globals.VaultFeesBookedHeight, Globals.VaultAccountingV3Height, Globals.SweepAndStepAgreeHeight) = prior; }
+        }
+
+        /// <summary>
         /// A reserve's delayed vBTC send settles in the block it falls due at, and the sender's figure was judged at the block
         /// after: in the block just below VaultAccountingV3Height the ceiling's fee was already kept back, and a send the old
         /// rules covered was refused a block early. That block is judged at its own height now; from the height, at the ceiling.

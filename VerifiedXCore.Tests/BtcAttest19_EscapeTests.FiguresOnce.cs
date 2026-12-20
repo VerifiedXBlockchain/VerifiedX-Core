@@ -57,5 +57,66 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(2, VaultFigureReads.ReadsInScope);
             }
         }
+
+        /// <summary>
+        /// A vault's young sats are kept through a block's pins: a coin saved with nothing changed but its pins (unspent and
+        /// pinned are both held) and a withdrawal row saved do not read them again, as each withdrawal a block fixed made it read
+        /// every recent coin of the vault once more. Any other write does: a coin's value, a new coin, the meta, a key row.
+        /// </summary>
+        [Fact]
+        public async Task AVaultsYoungSats_AreKeptThroughPins_AndReadAgainOnAnyOtherWrite()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1, keyHolders: Signers);
+            await Deposit(vault.Script, 200_000);
+            var coin = BtcAttestStore.CoinsOf(vault.Uid).Single(c => c.ValueSats == 200_000);
+            // Credited, and needing more depth than its block has: young.
+            var young0 = BtcAttestStore.Coin(coin.Outpoint)!;
+            young0.CreditedAtVfxHeight = Tip;
+            young0.RequiredDepthAtCredit = BtcDepositMaturity.MostRequired;
+            BtcAttestStore.SaveCoin(young0, BtcAttestStore.Coin(coin.Outpoint));
+
+            VaultCoinRow Copy(VaultCoinRow c) => BtcAttestStore.Coin(c.Outpoint)!;
+            using (VaultFigureReads.Open())
+            {
+                var young = BtcDepositMaturity.YoungSats(vault.Uid);
+                Assert.True(young > 0);
+                Assert.Equal(1, VaultFigureReads.ReadsInScope);
+
+                // Pinned, released, and the withdrawal saved: kept.
+                var before = Copy(coin);
+                var pinned = Copy(coin);
+                pinned.Status = VaultCoinStatus.Pinned;
+                pinned.PinnedToRef = "a-withdrawal";
+                BtcAttestStore.SaveCoin(pinned, before);
+                var released = Copy(coin);
+                released.Status = VaultCoinStatus.Unspent;
+                released.PinnedToRef = null;
+                BtcAttestStore.SaveCoin(released, Copy(coin));
+                BtcAttestStore.SaveWithdrawal(new VaultWithdrawalRow { Ref = "a-withdrawal", SmartContractUID = vault.Uid, State = VaultWithdrawalState.Pinned });
+                Assert.Equal(young, BtcDepositMaturity.YoungSats(vault.Uid));
+                Assert.Equal(1, VaultFigureReads.ReadsInScope);
+
+                // A held coin's value changed: read again.
+                var resized = Copy(coin);
+                resized.ValueSats += 1;
+                BtcAttestStore.SaveCoin(resized, Copy(coin));
+                Assert.Equal(young + 1, BtcDepositMaturity.YoungSats(vault.Uid));
+                Assert.Equal(2, VaultFigureReads.ReadsInScope);
+
+                // A coin spent (no longer held), the meta, a key row: each read again.
+                var spent = Copy(coin);
+                spent.Status = VaultCoinStatus.Spent;
+                BtcAttestStore.SaveCoin(spent, Copy(coin));
+                BtcDepositMaturity.YoungSats(vault.Uid);
+                Assert.Equal(3, VaultFigureReads.ReadsInScope);
+                BtcAttestStore.SaveMeta(BtcAttestStore.GetMeta()!);
+                BtcDepositMaturity.YoungSats(vault.Uid);
+                Assert.Equal(4, VaultFigureReads.ReadsInScope);
+                BtcAttestStore.SaveScript(BtcAttestStore.ScriptRowForVault(vault.Uid)!);
+                BtcDepositMaturity.YoungSats(vault.Uid);
+                Assert.Equal(5, VaultFigureReads.ReadsInScope);
+            }
+        }
     }
 }

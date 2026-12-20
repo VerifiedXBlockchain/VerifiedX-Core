@@ -100,13 +100,21 @@ namespace VerifiedXCore.Tests
 
         private static async Task<bool> Take(VfxBlock block) => await BlockValidatorService.ValidateBlock(Relayed(block), false);
 
+        /// <summary>Blocks are dated after their parent, not now (a chain dated in the past, <see cref="DateTheChainBack"/>).</summary>
+        private bool _blocksOneSecondApart;
+        /// <summary>
+        /// Seconds after its parent each of the next blocks is dated, as a validator crafts it: once, as soon as its parent is
+        /// the tip, or later (a recovery block). One second when none is queued.
+        /// </summary>
+        private readonly Queue<long> _datedAfterParent = new();
+
         /// <summary>The next block with <paramref name="txs"/>, after its parent's time and certified by every member in the V2 text.</summary>
         private VfxBlock Next(params Transaction[] txs)
         {
             var block = NextBlock(null, null, txs);
-            if (block.Timestamp <= Globals.LastBlock.Timestamp)
+            if (_blocksOneSecondApart || block.Timestamp <= Globals.LastBlock.Timestamp)
             {
-                block.Timestamp = Globals.LastBlock.Timestamp + 1;
+                block.Timestamp = Globals.LastBlock.Timestamp + (_blocksOneSecondApart && _datedAfterParent.TryDequeue(out var gap) ? gap : 1);
                 block.Hash = block.GetBlockHash();
                 block.ValidatorSignature = SignatureService.CreateSignature(block.Hash, Producer.Key, Producer.Pub);
             }

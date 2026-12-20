@@ -802,6 +802,9 @@ namespace VerifiedXCore.Services
         /// </summary>
         public static async Task<bool> ValidateBlock(Block block, bool ignoreAdjSignatures, bool blockDownloads = false, bool validateOnly = false, bool updateCLI = false, bool skipCasterCheck = false, string? source = null)
         {
+            // Judged with no read budget of an API request this work may have been started from (each transaction's judgment
+            // opens its own): every node judges a block's reads alike.
+            using var noRequestBudget = VerifiedXCore.Trillium.ContractReadScope.Suspend();
             var refusal = new CommitteeRefusal();
             var result = await ValidateBlockOnce(block, ignoreAdjSignatures, blockDownloads, validateOnly, updateCLI, skipCasterCheck, source, refusal);
             if (result || !refusal.Noted || validateOnly)
@@ -2381,6 +2384,7 @@ namespace VerifiedXCore.Services
         //This method does not add block or update any treis
         public static async Task<bool> ValidateBlockForTask(Block block, bool ignoreAdjSignatures, bool blockDownloads = false)
         {
+            using var noRequestBudget = VerifiedXCore.Trillium.ContractReadScope.Suspend(); // as ValidateBlock
             using var judging = MembershipChain.Judging(block);
             using var nodeFaults = NodeStateFaultException.Watching();
             // A vault's figures, read once per vault for the block's transactions (VaultFigureReads), not once per transaction.

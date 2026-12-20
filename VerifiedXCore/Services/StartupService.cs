@@ -620,6 +620,8 @@ namespace VerifiedXCore.Services
 
         internal static void SetLastBlock()
         {
+            // When this node took the blocks it holds is known only for the chain this process follows.
+            VreeElection.ForgetArrivalsFrom(0);
             if(Globals.LastBlock.Height != -1)
             {
                 Globals.LastBlock = BlockchainData.GetLastBlock();

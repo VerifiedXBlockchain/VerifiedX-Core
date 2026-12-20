@@ -546,6 +546,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             VerifiedXCore.Bitcoin.Services.BurnAttestations.EnsureIndexes(db); // and the burns the seats attested
             VerifiedXCore.Services.CommitteeSeed.EnsureIndexes(db); // and the seeds the committees are drawn with
             VerifiedXCore.Services.CheckpointCommitment.EnsureIndexes(db); // and the finality checkpoints' state commitments
+            VerifiedXCore.Services.CheckpointAccumulator.EnsureIndexes(db); // and the set hash they take the state by
             BtcWithdrawals.EnsureExitControlIndexes(db); // and the holders' controls of their exits
             VerifiedXCore.Services.Finality.EnsureIndexes(db); // and the finality votes and checkpoints
         }
@@ -642,7 +643,39 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public static long WritesVersion => Interlocked.Read(ref _writesVersion);
         private static long _writesVersion;
-        internal static void NoteWritten() => Interlocked.Increment(ref _writesVersion);
+
+        /// <summary>
+        /// Moves with <see cref="WritesVersion"/>, except for the writes no figure of a vault's held coins reads: a coin saved
+        /// with nothing changed but its pins (unspent and pinned are both held), and a withdrawal row. A vault's young sats
+        /// (BtcDepositMaturity.YoungSats) are kept under it: kept under every write, a block's pins read them again for each
+        /// withdrawal the block fixed, every coin of the vault's recent ones each time. Every other write moves it.
+        /// Node-local; never stored.
+        /// </summary>
+        public static long HeldCoinsVersion => Interlocked.Read(ref _heldCoinsVersion);
+        private static long _heldCoinsVersion;
+
+        internal static void NoteWritten() => NoteWritten(keepsHeldCoins: false);
+
+        private static void NoteWritten(bool keepsHeldCoins)
+        {
+            if (!keepsHeldCoins) Interlocked.Increment(ref _heldCoinsVersion);
+            Interlocked.Increment(ref _writesVersion);
+        }
+
+        /// <summary>The fields a pin or its release changes on a held coin, and the write height.</summary>
+        private static readonly string[] PinFields =
+            { nameof(VaultCoinRow.Status), nameof(VaultCoinRow.PinnedToRef), nameof(VaultCoinRow.AlsoPinnedTo), nameof(VaultCoinRow.FreeOf), nameof(VaultCoinRow.LastModifiedHeight) };
+
+        /// <summary>Whether <paramref name="coin"/> differs from <paramref name="previous"/> only in its pins, held before and after.</summary>
+        private static bool PinsOnly(VaultCoinRow coin, VaultCoinRow? previous, LiteDatabase d)
+        {
+            static bool Held(VaultCoinStatus s) => s is VaultCoinStatus.Unspent or VaultCoinStatus.Pinned;
+            if (previous == null || !Held(previous.Status) || !Held(coin.Status)) return false;
+            var before = d.Mapper.ToDocument(previous);
+            var after = d.Mapper.ToDocument(coin);
+            foreach (var field in PinFields) { before.Remove(field); after.Remove(field); }
+            return LiteDB.JsonSerializer.Serialize(before) == LiteDB.JsonSerializer.Serialize(after);
+        }
 
         // ── Coins and totals ────────────────────────────────────────────────────────────────────────────────
 
@@ -685,10 +718,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
             coin.Outpoint = coin.Outpoint.ToLowerInvariant();
             coin.FreeOf = coin.Status == VaultCoinStatus.Unspent ? coin.SmartContractUID : null;
             coin.LastModifiedHeight = StateWriteContext.StampHeight;
-            NoteWritten();
+            var pinsOnly = PinsOnly(coin, previous, d);
+            NoteWritten(pinsOnly);
             d.GetCollection<VaultCoinRow>(Coins).Upsert(coin);
             VaultFigures.OnCoinSaved(coin, previous, d);
-            NoteWritten(); // and after: a figure read meanwhile by another flow is read again
+            NoteWritten(pinsOnly); // and after: a figure read meanwhile by another flow is read again
 
             long unspent = 0, pinned = 0, unbacked = 0;
             if (previous != null)
@@ -707,9 +741,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             total.PinnedSats += pinned;
             total.UnbackedSats += unbacked;
             total.LastModifiedHeight = StateWriteContext.StampHeight;
-            NoteWritten();
+            NoteWritten(pinsOnly);
             d.GetCollection<VaultDepositTotalRow>(Totals).Upsert(total);
-            NoteWritten(); // and after: a figure read meanwhile by another flow is read again
+            NoteWritten(pinsOnly); // and after: a figure read meanwhile by another flow is read again
         }
 
         public static void AddSettledExit(string scUID, long sats, LiteDatabase? db = null)
@@ -801,13 +835,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public static void SaveWithdrawal(VaultWithdrawalRow row, LiteDatabase? db, bool reasonOnly)
         {
-            if (!(reasonOnly && row.State == VaultWithdrawalState.Waiting)) NoteWritten();
+            // No figure of a vault's held coins reads a withdrawal row (HeldCoinsVersion).
+            if (!(reasonOnly && row.State == VaultWithdrawalState.Waiting)) NoteWritten(keepsHeldCoins: true);
             row.LastModifiedHeight = StateWriteContext.StampHeight;
             var col = (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals);
             var before = VaultFigures.Built(db) ? col.FindById(row.Ref) : null; // what it claimed, for the holder count (VaultClaims)
             col.Upsert(row);
             VaultClaims.OnWithdrawalSaved(before, row);
-            if (!(reasonOnly && row.State == VaultWithdrawalState.Waiting)) NoteWritten(); // and after, as for a coin
+            if (!(reasonOnly && row.State == VaultWithdrawalState.Waiting)) NoteWritten(keepsHeldCoins: true); // and after, as for a coin
         }
 
         /// <summary>
@@ -1079,6 +1114,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 foreach (var name in AllCollections)
                     d.GetCollection(name).DeleteAll();
+                VerifiedXCore.Services.CheckpointAccumulator.Wipe(d);
             }
             finally { NoteScriptsWritten(); BtcReportSignatures.ForgetSignerSets(); }
         }

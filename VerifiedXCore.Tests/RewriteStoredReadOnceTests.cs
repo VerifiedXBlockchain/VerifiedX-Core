@@ -257,7 +257,7 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// Code that calls something outside it besides the clock (a random number here) may answer differently on another
         /// node or later, so its features are read every time, as before. (Code whose one outside call is the clock is kept
-        /// per block clock: AClockOnlyBody_IsReadOncePerBlockClockInABlock_AndEachTimeAtAdmission.)
+        /// per block clock: AClockOnlyBody_IsReadOncePerBlockClockInABlock_AndOncePerSecondAtAdmission.)
         /// </summary>
         [Fact]
         public async Task AStoredBodyThatIsNotTimeless_IsReadEachTime()
@@ -518,23 +518,28 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A body whose one outside call is the clock is read once per block clock in a block (its features are the same for
-        /// the same clock; two blocks with different times each read it), and each time at admission, whose clock moves.
+        /// the same clock; two blocks with different times each read it), and at admission once per second of the node's
+        /// clock: kept for the tip, a date passing before the next block left an old answer; read every time, each refused
+        /// rewrite re-read it.
         /// </summary>
         [Fact]
-        public async Task AClockOnlyBody_IsReadOncePerBlockClockInABlock_AndEachTimeAtAdmission()
+        public async Task AClockOnlyBody_IsReadOncePerBlockClockInABlock_AndOncePerSecondAtAdmission()
         {
             var uid = NewUid();
             var source = NEW29_ContractCodeTests.Source(Evolving(uid, "clock")).Replace("\r\n", "\n");
             var body = Stored(uid, NEW29_ContractCodeTests.Body(source + "\nfunction Clock() : bool\n{\n   return dateProc(\"1\")\n}\n"));
             Assert.False(LedgerIntegrityRules.ContractCodeIsTimeless(body));
             TipAtGate();
+            var from = TimeUtil.GetTime();
             for (var i = 0; i < 5; i++)
             {
                 var (ok, why) = await Admit(Call("Update()", uid, "", _owner, _owner.Address));
                 Assert.False(ok);
                 Assert.StartsWith(RoyaltyRefusal, why);
             }
-            Assert.Equal(5, Reads(body));                                                  // admission reads it each time: its clock moves
+            var seconds = TimeUtil.GetTime() - from + 1;                                   // the seconds of the node's clock the five spanned
+            var atAdmission = Reads(body);
+            Assert.InRange(atAdmission, 1, Math.Min(5, seconds));                          // once per second of the node's clock
 
             var update = Call("Update()", uid, "", _owner, _owner.Address);
             var t = TimeUtil.GetTime();
@@ -544,7 +549,7 @@ namespace VerifiedXCore.Tests
                 Assert.False(ok);
                 Assert.StartsWith(RoyaltyRefusal, why);
             }
-            Assert.Equal(7, Reads(body));                                                  // then one read per block time
+            Assert.Equal(atAdmission + 2, Reads(body));                                    // then one read per block time
         }
 
         // ── The block's carried-body read work ─────────────────────────────────────────────────────────────────
@@ -576,6 +581,8 @@ namespace VerifiedXCore.Tests
                     each.Add(alone.Units);
                 }
                 Assert.All(each, u => Assert.True(u > 0));
+                // Each body counts for every read it gets in validation and apply, not the one judged here alone.
+                Assert.All(each, u => Assert.Equal(0, u % LedgerIntegrityRules.CarriedBodyReads));
                 using (var block = VerifiedXCore.Trillium.ContractReadWork.Begin())
                 {
                     foreach (var tx in rewrites) Assert.True((await InBlock(tx, Gate)).Item1);

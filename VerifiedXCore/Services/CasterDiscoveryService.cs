@@ -2570,8 +2570,9 @@ namespace VerifiedXCore.Services
                     // ROTATION-LIVENESS: GetSince is exclusive; ask from head-1 so the peer also returns its record
                     // AT our head seq — a canonical sibling (same set, lower hash) is adopted by TryAppend.
                     var parsed = await FetchMembershipResponse(ip, localHeadSeq - 1);
+                    // A lone election text for a rung that never opened here is left out before any of its signatures is verified.
                     if (parsed != null)
-                        responses.Add((ip, parsed.HeadSeq, parsed.Records ?? new List<CasterMembershipRecord>()));
+                        responses.Add((ip, parsed.HeadSeq, (parsed.Records ?? new List<CasterMembershipRecord>()).Where(r => VreeElection.IncomingRefusal(r) == null).ToList()));
                 }
                 catch { /* unreachable */ }
             });

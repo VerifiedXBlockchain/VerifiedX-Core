@@ -153,7 +153,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// it is taken off the vault's backing already (<see cref="BtcVaultKeys.StrandedSats"/>).
         /// </summary>
         public static long YoungSats(string? scUID, LiteDatabase? db = null) =>
-            string.IsNullOrEmpty(scUID) ? 0 : VaultFigureReads.Read("young", scUID, 0, db, () => ReadYoungSats(scUID, db)); // once per vault in an operation
+            string.IsNullOrEmpty(scUID) ? 0 : VaultFigureReads.Read("young", scUID, 0, db, () => ReadYoungSats(scUID, db), // once per vault in an operation,
+                () => BtcAttestStore.HeldCoinsVersion);                    // a block's pins do not read it again
 
         private static long ReadYoungSats(string scUID, LiteDatabase? db)
         {

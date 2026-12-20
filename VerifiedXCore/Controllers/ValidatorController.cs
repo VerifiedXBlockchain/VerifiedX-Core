@@ -140,12 +140,44 @@ namespace VerifiedXCore.Controllers
             }
         }
 
+        /// <summary>How long an answer of <see cref="GetBaseContractState"/> is given again without asking Base, from when its read finished.</summary>
+        internal static int BaseContractStateKeepSeconds = 30;
+        private static readonly object BaseContractStateLock = new();
+        private static Task<(long DoneAt, ActionResult<string> Answer)>? _baseContractState;
+
         /// <summary>
-        /// Returns the current Base contract state: validators, nonce, thresholds.
+        /// Returns the current Base contract state: validators, nonce, thresholds. Open to anyone, so one answer is read from
+        /// Base and given to every request for <see cref="BaseContractStateKeepSeconds"/> seconds (requests meanwhile share
+        /// the read): each anonymous request made five calls on the first provider, and enough of them used up its quota.
         /// </summary>
         [HttpGet]
         [Route("GetBaseContractState")]
         public async Task<ActionResult<string>> GetBaseContractState()
+        {
+            Task<(long DoneAt, ActionResult<string> Answer)> read;
+            lock (BaseContractStateLock)
+            {
+                // A read still running is shared however long it takes; a finished one for its keep time from when it finished.
+                var kept = _baseContractState;
+                if (kept != null && (!kept.IsCompleted
+                        || (kept.IsCompletedSuccessfully && kept.Result.Answer.Result is OkObjectResult
+                            && Utilities.TimeUtil.GetTime() - kept.Result.DoneAt < BaseContractStateKeepSeconds)))
+                    read = kept;
+                else
+                    _baseContractState = read = ReadStamped();
+            }
+            return (await read).Answer;
+
+            static async Task<(long, ActionResult<string>)> ReadStamped()
+            {
+                var answer = await ReadBaseContractState();
+                return (Utilities.TimeUtil.GetTime(), answer);
+            }
+        }
+
+        internal static void ForgetBaseContractStateForTests() { lock (BaseContractStateLock) _baseContractState = null; }
+
+        private static async Task<ActionResult<string>> ReadBaseContractState()
         {
             try
             {
@@ -153,7 +185,7 @@ namespace VerifiedXCore.Controllers
                 var contractAddr = Bitcoin.Services.BaseBridgeService.ContractAddress;
 
                 if (string.IsNullOrEmpty(rpcUrl) || string.IsNullOrEmpty(contractAddr))
-                    return Ok(JsonConvert.SerializeObject(new { Success = false, Message = "Base bridge not configured" }));
+                    return new OkObjectResult(JsonConvert.SerializeObject(new { Success = false, Message = "Base bridge not configured" }));
 
                 var abi = @"[
                     {""inputs"":[],""name"":""getValidators"",""outputs"":[{""internalType"":""address[]"",""name"":"""",""type"":""address[]""}],""stateMutability"":""view"",""type"":""function""},
@@ -174,7 +206,7 @@ namespace VerifiedXCore.Controllers
                         await contract.GetFunction("requiredRemoveSignatures").CallAsync<System.Numerics.BigInteger>());
                 });
 
-                return Ok(JsonConvert.SerializeObject(new
+                return new OkObjectResult(JsonConvert.SerializeObject(new
                 {
                     Success = true,
                     Validators = validators,
@@ -187,7 +219,7 @@ namespace VerifiedXCore.Controllers
             }
             catch (Exception ex)
             {
-                return BadRequest(JsonConvert.SerializeObject(new { Success = false, Message = ApiErrorText.Generic(ex) }));
+                return new BadRequestObjectResult(JsonConvert.SerializeObject(new { Success = false, Message = ApiErrorText.Generic(ex) }));
             }
         }
 
@@ -1663,6 +1695,9 @@ namespace VerifiedXCore.Controllers
         {
             if (record == null)
                 return BadRequest();
+            // A lone election text for a rung that never opened here: refused before any of its signatures is verified.
+            if (VreeElection.IncomingRefusal(record) is { } neverOpened)
+                return Conflict(neverOpened);
 
             // Wave 6: a valid seed-signed GENESIS is accepted even when the local store is empty —
             // this is how adopting the record arms a node's era. TryAppend validates everything.

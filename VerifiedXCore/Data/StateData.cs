@@ -328,6 +328,7 @@ namespace VerifiedXCore.Data
         internal static void NoteStateAppliedThrough(long height)
         {
             if (height > StateAppliedThrough && Services.StateTreiStatusService.HoldsStateAppliedThroughDown()) return;
+            if (height < StateAppliedThrough || height < 0) Services.CheckpointAccumulator.StateTakenBackTo(height); // before the state is taken back
             Volatile.Write(ref _stateAppliedThrough, height);
         }
 
@@ -339,7 +340,11 @@ namespace VerifiedXCore.Data
         internal static void HoldStateAppliedThroughBelowTip()
         {
             var belowTip = (Globals.LastBlock?.Height ?? 0) - 1;
-            if (StateAppliedThrough > belowTip) Volatile.Write(ref _stateAppliedThrough, belowTip);
+            if (StateAppliedThrough > belowTip)
+            {
+                Services.CheckpointAccumulator.StateTakenBackTo(belowTip);
+                Volatile.Write(ref _stateAppliedThrough, belowTip);
+            }
         }
 
         /// <summary>A completed rebuild or restore (the state marked synced at <paramref name="height"/>): applied through it.</summary>
@@ -367,6 +372,9 @@ namespace VerifiedXCore.Data
         public static async Task<bool> UpdateTreis(Block block)
         {
             using var spelling = Services.SignatureSpelling.Judging(block.Height); // a signature read while applying is judged at the block's height
+            // A block is applied with no read budget of an API request this work may have been started from: every node reads
+            // its contract bodies alike (a transaction's own judgment opens its own).
+            using var noRequestBudget = Trillium.ContractReadScope.Suspend();
             Globals.TreisUpdating = true;
             try
             {
@@ -1935,6 +1943,36 @@ namespace VerifiedXCore.Data
             }
         }
 
+        /// <summary>
+        /// From VaultAccountingV3Height a recovery does not hand over a watched vault holding more young deposits than the usual
+        /// depth covers, as a Transfer() of it is not: it is locked to the recovery address at once, so the reserve's key can no
+        /// longer move it or its owner's vBTC, and a delayed transfer row, due already so it cannot be called back, hands it over
+        /// once the coins are buried (UpdateTreiFromReserve waits on them). A later Recover() takes the row back and locks the
+        /// vault again. True when the vault was locked so.
+        /// </summary>
+        private static async Task<bool> LockedForHandoverWhileYoung(SmartContractStateTrei sc, LiteDB.ILiteCollection<SmartContractStateTrei> scDb, string from, string? recovery, long height, long blockTimestamp)
+        {
+            if (height < Globals.VaultAccountingV3Height || string.IsNullOrEmpty(recovery) || recovery == from
+                || LedgerIntegrityRules.YoungCoinsHoldBackAChangeOfHands(sc.SmartContractUID) is not long young)
+                return false;
+            sc.OwnerAddress = from;
+            sc.NextOwner = recovery;
+            sc.IsLocked = true;
+            await WriteContractStateAsync(scDb, sc);
+            var handover = new ReserveTransactions
+            {
+                Hash = $"recover-handover:{height}:{from}:{sc.SmartContractUID}",
+                FromAddress = from, ToAddress = recovery, TransactionType = TransactionType.SC_TX,
+                Data = JsonConvert.SerializeObject(new[] { new { Function = "Transfer()", ContractUID = sc.SmartContractUID } }),
+                Height = height, Timestamp = blockTimestamp, ConfirmTimestamp = blockTimestamp - 1, UnlockTime = blockTimestamp - 1,
+                ReserveTransactionStatus = ReserveTransactionStatus.Pending,
+            };
+            if (!ReserveTransactions.SaveReserveTx(handover))
+                NoteApplyStepFailed(height, new System.IO.IOException($"The recovery's handover row of vault {sc.SmartContractUID} was not written on this node."));
+            LogUtility.Log($"Recover() from {from}: vault {sc.SmartContractUID} holds {young} sats of young deposits; locked to {recovery}, handed over once they are buried.", "StateData.RecoverReserveAccountTx()");
+            return true;
+        }
+
         private static async Task RecoverReserveAccountTx(string? _recoveryAddress, string _fromAddress, string stateRoot, bool keepTransfersPending = false, long height = 0, long blockTimestamp = 0)
         {
             try
@@ -2089,7 +2127,8 @@ namespace VerifiedXCore.Data
                                     // leftover row of a transfer long since made must not take the contract back.
                                     if (scDb != null && (height < Globals.PathAuditRulesHeight || scStateTrei.OwnerAddress == rTX.FromAddress))
                                     {
-                                        if (recoveryAddress != null)
+                                        if (recoveryAddress != null
+                                            && !await LockedForHandoverWhileYoung(scStateTrei, scDb, rTX.FromAddress, recoveryAddress, height, blockTimestamp))
                                         {
                                             CarryOwnerPosition(scStateTrei, recoveryAddress);
                                             scStateTrei.OwnerAddress = recoveryAddress;
@@ -2209,6 +2248,7 @@ namespace VerifiedXCore.Data
                     {
                         foreach(var sc in scList)
                         {
+                            if (await LockedForHandoverWhileYoung(sc, _scDb, _fromAddress, _recoveryAddress, height, blockTimestamp)) continue;
                             CarryOwnerPosition(sc, _recoveryAddress);
                             sc.OwnerAddress = _recoveryAddress;
                             sc.NextOwner = null;

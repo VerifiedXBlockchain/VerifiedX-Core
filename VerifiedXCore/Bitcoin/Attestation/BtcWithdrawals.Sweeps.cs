@@ -141,6 +141,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return new VaultShortfall(owner, BtcVaultKeys.BackingSats(scUID, db));
         }
 
+        /// <summary>The sats the vault holds less than it owes, as payments fixed or settled at <paramref name="vfxHeight"/> share it; 0 when none is shared.</summary>
+        internal static long ShortfallSatsOf(string scUID, long vfxHeight, LiteDatabase? db = null) =>
+            ShortfallOf(scUID, vfxHeight, db).Owner is decimal owner && owner < 0M ? (long)Math.Ceiling(-owner * BtcAttestBalance.SatsPerBtc) : 0;
+
         /// <summary>A payment's share of the shortfall <paramref name="figure"/> describes (<see cref="ShortfallShare"/>).</summary>
         internal static long ShareOf(VaultShortfall figure, long amountSats, long paidOutSats = 0)
         {
@@ -218,7 +222,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // spent it.
             var atCeiling = vfxHeight >= Globals.VaultAccountingV3Height;
             var exitHeld = new HashSet<string>(StringComparer.Ordinal);
-            long CeilingOf(string script) => exitHeld.Contains(script) ? BtcCanonicalWithdrawal.MaxFeeRate : SweepMaxFeeRate;
+            // A vault with an open bridge lock can have an exit part pinned on a moving key's coins at any block, and a sweep then
+            // outbids it up to BtcCanonicalWithdrawal.MaxFeeRate once it stalls: its moving keys are kept back at that ceiling
+            // from the start. Kept back at SweepMaxFeeRate until a part was pinned, an owner that spent its surplus first left
+            // the difference to the holders. A vault no lock draws on keeps SweepMaxFeeRate.
+            var exitsCanDraw = atCeiling && VerifiedXCore.Bitcoin.Models.VBTCBridgeLockState.OpenLocksOf(scUID).Any(l => l.RemainingAmount > 0);
+            long CeilingOf(string script) => exitsCanDraw || exitHeld.Contains(script) ? BtcCanonicalWithdrawal.MaxFeeRate : SweepMaxFeeRate;
             long Payable(long feeSats, long sats) => Math.Max(0, Math.Min(feeSats, sats - BtcCanonicalWithdrawal.DustSats));
             var fixedFor = new HashSet<string>(StringComparer.Ordinal);
             var toMove = new Dictionary<string, List<long>>(StringComparer.Ordinal);
@@ -286,8 +295,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         fees += atCeiling ? Payable(BtcCanonicalWithdrawal.VSize(inputs) * rate, sats) : BtcCanonicalWithdrawal.VSize(inputs) * rate;
                     continue;
                 }
-                for (var left = values.Count; left > 0; left -= BtcCanonicalWithdrawal.MaxInputs)
-                    fees += BtcCanonicalWithdrawal.VSize(Math.Min(left, BtcCanonicalWithdrawal.MaxInputs)) * rate;
+                for (var from = 0; from < values.Count; from += BtcCanonicalWithdrawal.MaxInputs)
+                {
+                    var inputs = Math.Min(values.Count - from, BtcCanonicalWithdrawal.MaxInputs);
+                    // At the ceiling never more than the coins can pay: kept back beyond them, the owner's figure went below
+                    // zero and every holder's payment was cut by a shortfall no sweep would take.
+                    fees += atCeiling ? Payable(BtcCanonicalWithdrawal.VSize(inputs) * rate, values.Skip(from).Take(inputs).Sum())
+                        : BtcCanonicalWithdrawal.VSize(inputs) * rate;
+                }
             }
             return fees;
         }

@@ -38,12 +38,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>Figures read (not taken from the memo) in this flow's scope (tests).</summary>
         internal static long ReadsInScope => _scope.Value?.Reads ?? 0;
 
-        public static long Read(string kind, string? scUID, long height, LiteDatabase? db, Func<long> read)
+        public static long Read(string kind, string? scUID, long height, LiteDatabase? db, Func<long> read, Func<long>? versionOf = null)
         {
             var scope = _scope.Value;
             if (scope == null || OffForTests || string.IsNullOrEmpty(scUID)) { if (scope != null) scope.Reads++; return read(); }
             var key = (kind, scUID, height);
-            var version = BtcAttestStore.WritesVersion;
+            // Kept under the store's write version, or one that moves on every write the figure can read (versionOf).
+            var version = versionOf?.Invoke() ?? BtcAttestStore.WritesVersion;
             if (scope.Kept.TryGetValue(key, out var kept) && kept.Version == version && ReferenceEquals(kept.Db, db)) return kept.Value;
             scope.Reads++;
             var value = read();

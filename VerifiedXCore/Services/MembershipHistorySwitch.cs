@@ -136,7 +136,10 @@ namespace VerifiedXCore.Services
                 try
                 {
                     var answer = await CasterDiscoveryService.FetchMembershipResponse(ip, -1);
-                    if (answer?.Records is { Count: > 0 } records && answer.HeadSeq >= 0) answers.Add((ip, records));
+                    // A lone election text for a rung that never opened here is left out before any of its signatures is verified:
+                    // the history it was in has a gap there, and is no history (AsHistory).
+                    if (answer?.Records is { Count: > 0 } records && answer.HeadSeq >= 0)
+                        answers.Add((ip, records.Where(r => VreeElection.IncomingRefusal(r) == null).ToList()));
                 }
                 catch { /* unreachable */ }
                 finally { gate.Release(); }
