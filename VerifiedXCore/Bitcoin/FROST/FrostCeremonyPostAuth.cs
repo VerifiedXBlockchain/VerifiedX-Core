@@ -190,7 +190,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             var signedPostsOnly = FrostDkgLeaderAuth.StartSignedActive((Globals.LastBlock?.Height ?? 0) + 1);
             if (signature.Length == 0) return signedPostsOnly ? new Outcome(StatusCodes.Status403Forbidden, Unsigned, null) : Unverified;
 
-            var source = FrostSignatureChecks.OfHeldSession(context, session.StartRemoteIp);
+            var source = FrostSignatureChecks.OfHeldSession(context, session.StartRemoteIp, session);
             var receiver = headers[ForHeader].ToString();
             var nonce = headers[NonceHeader].ToString();
             // Refused without a check, and so not counted as one: only signatures checked and found wrong use a network's count.

@@ -37,16 +37,18 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// <summary>
         /// The count a request's failed checks go to, and whether it also takes from the count every other caller shares.
         /// <paramref name="Network"/>: where the request arrived from, for the checks of a signer that costs nothing to make
-        /// (<see cref="TryTakeForSession"/>): a bonded validator's connection by its address (<see cref="ChecksPerValidatorAMinute"/>),
-        /// any other by its network (<see cref="ChecksPerNetworkAMinute"/>).
+        /// (<see cref="TakeForSession"/>): a bonded validator's connection by its address (<see cref="ChecksPerValidatorAMinute"/>),
+        /// any other by its network (<see cref="ChecksPerNetworkAMinute"/>). <paramref name="Exact"/>: the sender's own address.
         /// </summary>
-        public readonly record struct Source(string Key, bool Shared, string? Network = null);
+        public readonly record struct Source(string Key, bool Shared, string? Network = null, string? Exact = null);
 
         /// <summary>
         /// The source a request is counted as. <paramref name="startEndpoint"/> is the address the session was started from,
-        /// when it is known: its failed checks have a count of their own, as a bonded validator's connection's do.
+        /// when it is known: its failed checks have a count of their own, as a bonded validator's connection's do, and so do
+        /// those of an address that delivered a signature of the delegated coordinator key of <paramref name="session"/>
+        /// (<see cref="NoteKeyEndpoint"/>).
         /// </summary>
-        public static Source Of(HttpContext context, string? startEndpoint = null)
+        public static Source Of(HttpContext context, string? startEndpoint = null, object? session = null)
         {
             var remote = context.Connection.RemoteIpAddress;
             // Kestrel names the address of every connection it serves; only a host in this process (tests) names none.
@@ -55,18 +57,70 @@ namespace VerifiedXCore.Bitcoin.FROST
             var validator = context.Features.Get<FrostConnectionLimits.Place>()?.ValidatorAddress;
             var own = validator != null
                 || (!string.IsNullOrEmpty(startEndpoint)
-                    && FrostSigningAuthorization.SameLeaderEndpoint(startEndpoint, FrostSigningAuthorization.NormalizeRemoteIp(remote)));
+                    && FrostSigningAuthorization.SameLeaderEndpoint(startEndpoint, FrostSigningAuthorization.NormalizeRemoteIp(remote)))
+                || IsKeyEndpoint(session, text);
             var arrival = validator != null ? "via:" + text : "net:" + RemoteIp.Group(remote);
-            return own ? new Source("own:" + text, Shared: false, arrival) : new Source("net:" + RemoteIp.Group(remote), Shared: true, arrival);
+            return own ? new Source("own:" + text, Shared: false, arrival, text) : new Source("net:" + RemoteIp.Group(remote), Shared: true, arrival, text);
         }
 
         /// <summary>
         /// The source a request for a session this node holds is counted as: the address the session was started from and a
         /// funded validator's connection by their own address, as <see cref="Of"/>; any other sender by its network alone,
         /// never in the count every other network shares. A session may be kept from a copy of its leader's start sent from
-        /// another address, so the leader's node can be any sender: bad requests from other networks never refuse it.
+        /// another address, so the leader's node can be any sender: bad requests from other networks never refuse it. For a
+        /// key ceremony a web wallet's owner delegated (<paramref name="session"/>), an address that delivered a signature of
+        /// its coordinator key has a count of its own too.
         /// </summary>
-        public static Source OfHeldSession(HttpContext context, string? startEndpoint) => Of(context, startEndpoint) with { Shared = false };
+        public static Source OfHeldSession(HttpContext context, string? startEndpoint, object? session = null) => Of(context, startEndpoint, session) with { Shared = false };
+
+        /// <summary>
+        /// Addresses kept for one delegated key ceremony as its coordinator's: each delivered a signature of the coordinator
+        /// key that verified here. Its failed checks are counted by that address alone, so a neighbour on its /24 or /64
+        /// sending signatures that do not verify fills its own network's count, not the coordinator's. A start's signature
+        /// is the same in every copy of it, so an address that delivered one is kept only while there is room; one that
+        /// delivered a signature made for this validator after the start (a read, a post) takes the place of one kept for a
+        /// start alone. A copier can only gain a count of its own this way.
+        /// </summary>
+        public const int KeyEndpointsPerCeremony = 8;
+
+        private sealed class KeyEndpoints
+        {
+            public readonly List<(string Address, bool Fresh)> Kept = new();
+        }
+
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Models.DKGSession, KeyEndpoints> _keyEndpoints = new();
+
+        /// <summary>The ceremony's delegated coordinator key, or null when its leader signs its own content.</summary>
+        private static string? DelegatedKey(object? session) =>
+            session is Models.DKGSession d && !string.IsNullOrEmpty(d.ContentSigner) && !string.Equals(d.ContentSigner, d.LeaderAddress, StringComparison.Ordinal)
+                ? d.ContentSigner : null;
+
+        private static bool IsKeyEndpoint(object? session, string? address)
+        {
+            if (string.IsNullOrEmpty(address) || DelegatedKey(session) == null || !_keyEndpoints.TryGetValue((Models.DKGSession)session!, out var kept)) return false;
+            lock (kept) return kept.Kept.Any(k => string.Equals(k.Address, address, StringComparison.Ordinal));
+        }
+
+        /// <summary>
+        /// Notes that <paramref name="source"/>'s address delivered a signature of <paramref name="signer"/> that verified for
+        /// <paramref name="session"/>: kept as the coordinator's when <paramref name="signer"/> is the ceremony's delegated
+        /// key. <paramref name="atStart"/>: the signature was the start's own, the same in every copy of it.
+        /// </summary>
+        public static void NoteKeyEndpoint(object? session, string signer, Source? source, bool atStart = false)
+        {
+            var address = source?.Exact;
+            if (string.IsNullOrEmpty(address) || DelegatedKey(session) is not { } key || !string.Equals(signer, key, StringComparison.Ordinal)) return;
+            var kept = _keyEndpoints.GetOrCreateValue((Models.DKGSession)session!);
+            lock (kept)
+            {
+                var at = kept.Kept.FindIndex(k => string.Equals(k.Address, address, StringComparison.Ordinal));
+                if (at >= 0) { if (!atStart) kept.Kept[at] = (address, true); return; }
+                if (kept.Kept.Count < KeyEndpointsPerCeremony) { kept.Kept.Add((address, !atStart)); return; }
+                if (atStart) return;
+                var startOnly = kept.Kept.FindIndex(k => !k.Fresh);
+                if (startOnly >= 0) kept.Kept[startOnly] = (address, true);
+            }
+        }
 
         /// <summary>A request with no network address: served only by a host in this process, and not counted.</summary>
         private static readonly Source Uncounted = new("", Shared: false);
@@ -121,7 +175,7 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// while <paramref name="source"/> has room and counted there when it does not verify. <paramref name="reason"/> is
         /// <see cref="Busy"/> when it was not checked, <paramref name="refusal"/> when it did not verify. With
         /// <paramref name="session"/> (a session this node holds), a check is also made only while the signer has room in
-        /// that session's own count (<see cref="TryTakeForSession"/>), and one that verifies stays counted there.
+        /// that session's own count (<see cref="TakeForSession"/>), and one that verifies stays counted there.
         /// <paramref name="checkedWhenFull"/>: as for <see cref="TryReserve"/>.
         /// </summary>
         public static bool Checked(Source source, string signer, string message, string signature, out string reason, string refusal,
@@ -129,16 +183,17 @@ namespace VerifiedXCore.Bitcoin.FROST
         {
             // The same signature found to verify for this session this minute (a copy sent again, by anyone) costs nothing.
             if (session != null && KnownForSession(session, signer, message, signature)) { reason = ""; return true; }
-            if (session != null && !TryTakeForSession(session, signer, source.Network)) { reason = Busy; return false; }
-            if (TryReserve(source, checkedWhenFull) is not { } reserved) { GiveBackForSession(session, signer, source.Network); reason = Busy; return false; }
+            SessionCheck? taken = null;
+            if (session != null && (taken = TakeForSession(session, signer, source.Network)) == null) { reason = Busy; return false; }
+            if (TryReserve(source, checkedWhenFull) is not { } reserved) { GiveBack(taken); reason = Busy; return false; }
             if (VerifiedXCore.Services.SignatureService.VerifySignature(signer, message, signature))
             {
                 Release(reserved);
-                if (session != null) NoteVerifiedForSession(session, signer, message, signature);
+                if (session != null) NoteVerifiedForSession(session, signer, message, signature, source);
                 reason = "";
                 return true;
             }
-            GiveBackForSession(session, signer, source.Network);
+            GiveBack(taken);
             reason = refusal;
             return false;
         }
@@ -153,17 +208,22 @@ namespace VerifiedXCore.Bitcoin.FROST
             if (signers.Count == 0) { reason = refusal; return false; }
             if (session != null && signers.Any(s => KnownForSession(session, s, message, signature))) { reason = ""; return true; }
             var first = signers[0];
-            if (session != null && !TryTakeForSession(session, first, source.Network)) { reason = Busy; return false; }
-            if (TryReserve(source) is not { } reserved) { GiveBackForSession(session, first, source.Network); reason = Busy; return false; }
+            SessionCheck? taken = null;
+            if (session != null && (taken = TakeForSession(session, first, source.Network)) == null) { reason = Busy; return false; }
+            if (TryReserve(source) is not { } reserved) { GiveBack(taken); reason = Busy; return false; }
             foreach (var signer in signers)
                 if (VerifiedXCore.Services.SignatureService.VerifySignature(signer, message, signature))
                 {
                     Release(reserved);
-                    if (session != null) NoteVerifiedForSession(session, first, message, signature);
+                    if (session != null)
+                    {
+                        NoteVerifiedForSession(session, first, message, signature);
+                        NoteKeyEndpoint(session, signer, source);
+                    }
                     reason = "";
                     return true;
                 }
-            GiveBackForSession(session, first, source.Network);
+            GiveBack(taken);
             reason = refusal;
             return false;
         }
@@ -238,7 +298,7 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// (FrostSessionStorage.MAX_DKG_SESSIONS_PER_SOURCE), and a node leads eight signings of its owners' as well
         /// (MAX_SIGNING_SESSIONS_PER_LEADER): sixteen ceremonies, each asking at most every 2 s (30 a minute), is 480. Eight
         /// checks a second for a network at most. A bonded validator and a web wallet's delegated coordinator are counted by
-        /// their own key instead, never by the network they arrive from (<see cref="TryTakeForSession"/>).
+        /// their own key instead, never by the network they arrive from (<see cref="TakeForSession"/>).
         /// </summary>
         public const int ChecksPerNetworkAMinute = 480;
 
@@ -329,6 +389,12 @@ namespace VerifiedXCore.Bitcoin.FROST
             }
         }
 
+        /// <summary>Tests only: what a count over sessions holds in its current minute.</summary>
+        internal static int AcrossUsedForTests(string key)
+        {
+            lock (_acrossSessions) return _acrossSessions.TryGetValue(key, out var entry) && NowMs() - entry.WindowStartMs < 60_000 ? entry.Used : 0;
+        }
+
         private static void GiveBackAcross(string key)
         {
             lock (_acrossSessions)
@@ -339,16 +405,11 @@ namespace VerifiedXCore.Bitcoin.FROST
                 }
         }
 
-        private sealed class SessionChecks
+        internal sealed class SessionChecks
         {
             public readonly Dictionary<string, (long WindowStartMs, int Used)> BySigner = new(StringComparer.Ordinal);
             /// <summary>The checks that verified, by signer, in that signer's current minute: at most its count of them.</summary>
             public readonly Dictionary<string, HashSet<string>> Verified = new(StringComparer.Ordinal);
-            /// <summary>
-            /// The counts over sessions each signer's checks still being made were taken from, one entry a check: a check given
-            /// back gives back one entry's, and one that verifies drops one, so each count is given back as often as it was taken.
-            /// </summary>
-            public readonly Dictionary<string, Stack<(string Role, string? Beside)>> InFlight = new(StringComparer.Ordinal);
         }
 
         /// <summary>What a check is remembered by: a hash of its message and signature, each preceded by its length.</summary>
@@ -365,15 +426,18 @@ namespace VerifiedXCore.Bitcoin.FROST
                     && checks.Verified.TryGetValue(signer, out var verified) && verified.Contains(CheckKey(message, signature));
         }
 
-        /// <summary>Remembers a check taken by <see cref="TryTakeForSession"/> that verified, for the rest of the signer's minute.</summary>
-        public static void NoteVerifiedForSession(object session, string signer, string message, string signature)
+        /// <summary>
+        /// Remembers a check taken by <see cref="TakeForSession"/> that verified, for the rest of the signer's minute; with
+        /// <paramref name="from"/>, notes where it came from (<see cref="NoteKeyEndpoint"/>).
+        /// </summary>
+        public static void NoteVerifiedForSession(object session, string signer, string message, string signature, Source? from = null)
         {
+            NoteKeyEndpoint(session, signer, from);
             if (!_bySession.TryGetValue(session, out var checks)) return;
             lock (checks)
             {
                 if (!checks.Verified.TryGetValue(signer, out var verified)) checks.Verified[signer] = verified = new HashSet<string>(StringComparer.Ordinal);
                 verified.Add(CheckKey(message, signature));
-                if (checks.InFlight.TryGetValue(signer, out var inFlight) && inFlight.Count > 0) inFlight.Pop(); // stays counted
             }
         }
 
@@ -381,18 +445,42 @@ namespace VerifiedXCore.Bitcoin.FROST
         private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<object, SessionChecks> _bySession = new();
 
         /// <summary>
-        /// Takes one check of <paramref name="signer"/>'s signature for <paramref name="session"/>; false when its minute's
+        /// One check taken by <see cref="TakeForSession"/>: the counts it took, and the minute of the session's count it took
+        /// its place in. Given back once at most (<see cref="GiveBack"/>), and only its own counts: checks of one signer made
+        /// at the same time from different places each give back what they took.
+        /// </summary>
+        public sealed class SessionCheck
+        {
+            internal readonly SessionChecks Checks;
+            internal readonly string Signer;
+            internal readonly string Role;
+            internal readonly string? Beside;
+            internal readonly long WindowStartMs;
+            internal int GivenBack;
+
+            internal SessionCheck(SessionChecks checks, string signer, (string Role, string? Beside) keys, long windowStartMs)
+            {
+                Checks = checks;
+                Signer = signer;
+                (Role, Beside) = keys;
+                WindowStartMs = windowStartMs;
+            }
+        }
+
+        /// <summary>
+        /// Takes one check of <paramref name="signer"/>'s signature for <paramref name="session"/>; null when its minute's
         /// count (<see cref="ChecksPerSessionSignerAMinute"/>), or a count over all sessions (<see cref="AcrossKeys"/>), is
         /// used. <paramref name="network"/> is where the request arrived from (<see cref="Source.Network"/>), counted only for
         /// a signer that costs nothing to make. A caller only names a signer the session allows (its leader, its coordinator, a
-        /// participant), so each session holds a count for a bounded set of names.
+        /// participant), so each session holds a count for a bounded set of names. A check that verifies stays counted; one
+        /// that does not, or that is not made, is given back with <see cref="GiveBack"/>.
         /// </summary>
-        public static bool TryTakeForSession(object session, string signer, string? network = null)
+        public static SessionCheck? TakeForSession(object session, string signer, string? network = null)
         {
             var checks = _bySession.GetOrCreateValue(session);
             // The session's own count first: a signer past it costs no read of the state.
             lock (checks)
-                if (checks.BySigner.TryGetValue(signer, out var seen) && NowMs() - seen.WindowStartMs < 60_000 && seen.Used >= ChecksPerSessionSignerAMinute) return false;
+                if (checks.BySigner.TryGetValue(signer, out var seen) && NowMs() - seen.WindowStartMs < 60_000 && seen.Used >= ChecksPerSessionSignerAMinute) return null;
             var keys = AcrossKeys(session, signer, network); // outside the session's lock: a bond is read from the state
             lock (checks)
             {
@@ -402,33 +490,27 @@ namespace VerifiedXCore.Bitcoin.FROST
                     entry = (now, 0);
                     checks.Verified.Remove(signer); // a new minute: what verified in the last is checked again
                 }
-                if (entry.Used >= ChecksPerSessionSignerAMinute) return false;
-                if (!TryTakeAcross(keys.Role)) return false;
-                if (keys.Beside != null && !TryTakeAcross(keys.Beside)) { GiveBackAcross(keys.Role); return false; }
-                if (!checks.InFlight.TryGetValue(signer, out var inFlight)) checks.InFlight[signer] = inFlight = new Stack<(string, string?)>();
-                if (entry.Used == 0) inFlight.Clear(); // a new minute: checks of the last one that were never settled stay counted there
-                inFlight.Push(keys);
+                if (entry.Used >= ChecksPerSessionSignerAMinute) return null;
+                if (!TryTakeAcross(keys.Role)) return null;
+                if (keys.Beside != null && !TryTakeAcross(keys.Beside)) { GiveBackAcross(keys.Role); return null; }
                 checks.BySigner[signer] = (entry.WindowStartMs, entry.Used + 1);
-                return true;
+                return new SessionCheck(checks, signer, keys, entry.WindowStartMs);
             }
         }
 
-        /// <summary>Gives back a check taken by <see cref="TryTakeForSession"/> whose signature did not verify, or that was not made.</summary>
-        public static void GiveBackForSession(object? session, string signer, string? network = null)
+        /// <summary>Gives back a check taken by <see cref="TakeForSession"/> whose signature did not verify, or that was not made: its own counts, once.</summary>
+        public static void GiveBack(SessionCheck? check)
         {
-            if (session == null || !_bySession.TryGetValue(session, out var checks)) return;
+            if (check == null || Interlocked.Exchange(ref check.GivenBack, 1) == 1) return;
+            GiveBackAcross(check.Role);
+            if (check.Beside != null) GiveBackAcross(check.Beside);
+            var checks = check.Checks;
             lock (checks)
-                if (checks.BySigner.TryGetValue(signer, out var entry) && entry.Used > 0)
+                if (checks.BySigner.TryGetValue(check.Signer, out var entry) && entry.WindowStartMs == check.WindowStartMs && entry.Used > 0)
                 {
-                    if (checks.InFlight.TryGetValue(signer, out var inFlight) && inFlight.Count > 0)
-                    {
-                        var keys = inFlight.Pop();
-                        GiveBackAcross(keys.Role);
-                        if (keys.Beside != null) GiveBackAcross(keys.Beside);
-                    }
                     // An entry back at nothing is dropped: a name that never verified holds no place in the session.
-                    if (entry.Used == 1 && !checks.Verified.ContainsKey(signer)) { checks.BySigner.Remove(signer); checks.InFlight.Remove(signer); }
-                    else checks.BySigner[signer] = (entry.WindowStartMs, entry.Used - 1);
+                    if (entry.Used == 1 && !checks.Verified.ContainsKey(check.Signer)) checks.BySigner.Remove(check.Signer);
+                    else checks.BySigner[check.Signer] = (entry.WindowStartMs, entry.Used - 1);
                 }
         }
 

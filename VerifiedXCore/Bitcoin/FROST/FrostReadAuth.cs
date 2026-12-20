@@ -59,12 +59,13 @@ namespace VerifiedXCore.Bitcoin.FROST
             var message = ReceiverMessage(op, sessionId, caller, timestamp, receiver, nonce);
             if (WasVerified(caller, message, signature, now) || (session != null && FrostSignatureChecks.KnownForSession(session, caller, message, signature))) return true;
             var network = source?.Network;
-            if (session != null && !FrostSignatureChecks.TryTakeForSession(session, caller, network)) return false;
+            FrostSignatureChecks.SessionCheck? taken = null;
+            if (session != null && (taken = FrostSignatureChecks.TakeForSession(session, caller, network)) == null) return false;
             FrostSignatureChecks.Reservation? reserved = null;
-            if (source is { } counted && (reserved = FrostSignatureChecks.TryReserve(counted)) == null) { FrostSignatureChecks.GiveBackForSession(session, caller, network); return false; }
-            if (!VerifiedXCore.Services.SignatureService.VerifySignature(caller, message, signature)) { FrostSignatureChecks.GiveBackForSession(session, caller, network); return false; }
+            if (source is { } counted && (reserved = FrostSignatureChecks.TryReserve(counted)) == null) { FrostSignatureChecks.GiveBack(taken); return false; }
+            if (!VerifiedXCore.Services.SignatureService.VerifySignature(caller, message, signature)) { FrostSignatureChecks.GiveBack(taken); return false; }
             if (reserved is { } place) FrostSignatureChecks.Release(place);
-            if (session != null) FrostSignatureChecks.NoteVerifiedForSession(session, caller, message, signature);
+            if (session != null) FrostSignatureChecks.NoteVerifiedForSession(session, caller, message, signature, source);
             RememberVerified(caller, message, signature, timestamp, now);
             return true;
         }
@@ -140,12 +141,13 @@ namespace VerifiedXCore.Bitcoin.FROST
             var message = Message(op, sessionId, caller, timestamp);
             if (WasVerified(caller, message, signature, now) || (session != null && FrostSignatureChecks.KnownForSession(session, caller, message, signature))) return null;
             var network = source?.Network;
-            if (session != null && !FrostSignatureChecks.TryTakeForSession(session, caller, network)) return FrostSignatureChecks.Busy;
+            FrostSignatureChecks.SessionCheck? taken = null;
+            if (session != null && (taken = FrostSignatureChecks.TakeForSession(session, caller, network)) == null) return FrostSignatureChecks.Busy;
             FrostSignatureChecks.Reservation? reserved = null;
-            if (source is { } counted && (reserved = FrostSignatureChecks.TryReserve(counted)) == null) { FrostSignatureChecks.GiveBackForSession(session, caller, network); return FrostSignatureChecks.Busy; }
-            if (!VerifiedXCore.Services.SignatureService.VerifySignature(caller, message, signature)) { FrostSignatureChecks.GiveBackForSession(session, caller, network); return "the read's signature does not verify"; }
+            if (source is { } counted && (reserved = FrostSignatureChecks.TryReserve(counted)) == null) { FrostSignatureChecks.GiveBack(taken); return FrostSignatureChecks.Busy; }
+            if (!VerifiedXCore.Services.SignatureService.VerifySignature(caller, message, signature)) { FrostSignatureChecks.GiveBack(taken); return "the read's signature does not verify"; }
             if (reserved is { } place) FrostSignatureChecks.Release(place);
-            if (session != null) FrostSignatureChecks.NoteVerifiedForSession(session, caller, message, signature);
+            if (session != null) FrostSignatureChecks.NoteVerifiedForSession(session, caller, message, signature, source);
             RememberVerified(caller, message, signature, timestamp, now);
             return null;
         }

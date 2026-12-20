@@ -499,7 +499,10 @@ namespace VerifiedXCore.Bitcoin.Services
         /// answered "busy" just inside that limit each time was otherwise waited for three times over, and one that stays
         /// inside it is never the one left out. <paramref name="cancel"/> ends them sooner (the caller's own deadline).
         /// </summary>
-        internal static async Task<HttpResponseMessage> SendRetryingBusy(HttpClient client, Func<HttpRequestMessage> make, int tries = 3, CancellationToken cancel = default)
+        /// <param name="completion">When the answer is returned: <see cref="HttpCompletionOption.ResponseHeadersRead"/> for a
+        /// caller that reads the body itself within a bound, so a peer's long reply is never held whole first.</param>
+        internal static async Task<HttpResponseMessage> SendRetryingBusy(HttpClient client, Func<HttpRequestMessage> make, int tries = 3, CancellationToken cancel = default,
+            HttpCompletionOption completion = HttpCompletionOption.ResponseContentRead)
         {
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancel);
             deadline.CancelAfter(client.Timeout);
@@ -507,7 +510,7 @@ namespace VerifiedXCore.Bitcoin.Services
             {
                 using var request = make();
                 HttpResponseMessage response;
-                try { response = await client.SendAsync(request, deadline.Token); }
+                try { response = await client.SendAsync(request, completion, deadline.Token); }
                 catch (HttpRequestException) when (i < tries && !deadline.IsCancellationRequested)
                 {
                     // A connection reset or refused: asked again, as a "busy" answer is, within the same deadline.

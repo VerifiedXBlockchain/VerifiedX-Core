@@ -328,9 +328,11 @@ namespace VerifiedXCore.Bitcoin.FROST
                 {
                     // Asked again on "too many" (429) and "busy" (503), as a ceremony's posts are (FrostMPCService.SendRetryingBusy):
                     // a validator's count of checks full a moment is no answer about this holder.
-                    using var client = FrostPeerHttp.ForShortRequests(System.Threading.Timeout.InfiniteTimeSpan);
+                    // The reply is read here within NodeHttp.MaxPeerReplyBytes, as it arrives: never held whole first.
+                    using var client = FrostPeerHttp.ForShortRequests(System.Threading.Timeout.InfiniteTimeSpan, NodeHttp.MaxPeerReplyBytes);
                     using var response = await VerifiedXCore.Bitcoin.Services.FrostMPCService.SendRetryingBusy(client,
-                        () => new HttpRequestMessage(HttpMethod.Post, Url(peer, route)) { Content = new StringContent("", System.Text.Encoding.UTF8, "application/json") }, cancel: ct);
+                        () => new HttpRequestMessage(HttpMethod.Post, Url(peer, route)) { Content = new StringContent("", System.Text.Encoding.UTF8, "application/json") }, cancel: ct,
+                        completion: HttpCompletionOption.ResponseHeadersRead);
                     var text = response.IsSuccessStatusCode ? await VerifiedXCore.Bitcoin.Attestation.Net.BtcValidatorSource.ReadBoundedAsync(response.Content, NodeHttp.MaxPeerReplyBytes, ct) : null;
                     if (text == null) return (Kept: false, SeenAt: "");
                     var answer = BoundedJson.Parse(text, FrostRequestBodyLimits.SmallShape);

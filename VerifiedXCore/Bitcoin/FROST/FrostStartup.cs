@@ -829,6 +829,9 @@ namespace VerifiedXCore.Bitcoin.FROST
                                     await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = LeaderPlacesFullReason }));
                                     return;
                                 }
+                                // The coordinator's start may come here after a copy of it: the address it came from, its signature good, keeps
+                                // a count of failed checks of its own (FrostSignatureChecks.NoteKeyEndpoint).
+                                if (leaderSignedStart) FrostSignatureChecks.NoteKeyEndpoint(alreadyOpen, contentSigner, FrostSignatureChecks.Of(context), atStart: true);
                                 context.Response.StatusCode = StatusCodes.Status200OK;
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new
                                 {
@@ -1122,6 +1125,9 @@ namespace VerifiedXCore.Bitcoin.FROST
                                         await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = LeaderPlacesFullReason }));
                                         return;
                                     }
+                                    // The coordinator's start may come here after a copy of it: the address it came from, its signature good, keeps
+                                    // a count of failed checks of its own (FrostSignatureChecks.NoteKeyEndpoint).
+                                    if (leaderSignedStart) FrostSignatureChecks.NoteKeyEndpoint(raced, contentSigner, FrostSignatureChecks.Of(context), atStart: true);
                                     context.Response.StatusCode = StatusCodes.Status200OK;
                                     await context.Response.WriteAsync(JsonConvert.SerializeObject(new
                                     {
@@ -1477,7 +1483,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                             // from has its own, and any other sender is counted by its network alone, never in the count other
                             // networks share. The session's start may have been kept from a copy sent from another address, so
                             // its leader's node can be any sender here: bad bodies from other networks never refuse it.
-                            if (session.LeaderSigned && !FrostSignatureChecks.Checked(FrostSignatureChecks.OfHeldSession(context, session.StartRemoteIp), session.ContentSigner ?? session.LeaderAddress,
+                            if (session.LeaderSigned && !FrostSignatureChecks.Checked(FrostSignatureChecks.OfHeldSession(context, session.StartRemoteIp, session), session.ContentSigner ?? session.LeaderAddress,
                                     FrostDkgLeaderAuth.ContentMessage(asManifest ? FrostRound2Delivery.ManifestTag : "ROUND2", sessionId, body), context.Request.Headers[FrostDkgLeaderAuth.ContentSignatureHeader].ToString(),
                                     out var round2SignatureRefusal, "This session's Round 2 set is signed by its leader.", session))
                             {
@@ -1913,7 +1919,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                         // The leader's signature is checked before the lock, and the lock is waited for a bounded time:
                         // unsigned bodies queued behind it were hashed one by one while the leader's batch waited (round 13).
                         // Within the sender's own counts, as Round 2's set is (FrostSignatureChecks).
-                        if (session.LeaderSigned && !FrostSignatureChecks.Checked(FrostSignatureChecks.OfHeldSession(context, session.StartRemoteIp), session.ContentSigner ?? session.LeaderAddress,
+                        if (session.LeaderSigned && !FrostSignatureChecks.Checked(FrostSignatureChecks.OfHeldSession(context, session.StartRemoteIp, session), session.ContentSigner ?? session.LeaderAddress,
                                 FrostDkgLeaderAuth.ContentMessage("SHARES", sessionId, body), context.Request.Headers[FrostDkgLeaderAuth.ContentSignatureHeader].ToString(),
                                 out var sharesSignatureRefusal, "This session's shares are sent by its leader, signed.", session))
                         {
@@ -1952,7 +1958,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                         // The answer is made with the gate held and written once it is given back: a caller that does not read
                         // its answer would otherwise keep the gate, and the leader's request for this session's result would time out.
                         (int Status, string Answer) batchAnswer;
-                        try { batchAnswer = ShareBatchAnswer(session, sessionId, body, FrostSignatureChecks.OfHeldSession(context, session.StartRemoteIp)); }
+                        try { batchAnswer = ShareBatchAnswer(session, sessionId, body, FrostSignatureChecks.OfHeldSession(context, session.StartRemoteIp, session)); }
                         finally { session.Gate.Release(); }
                         context.Response.StatusCode = batchAnswer.Status;
                         await context.Response.WriteAsync(batchAnswer.Answer);
@@ -2276,7 +2282,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                         // (FrostSignatureChecks).
                         // Every check is counted, a completed ceremony's too, and within the leader's count for the session; a copy
                         // of an abort that verified this minute is not checked again.
-                        var dkgAbortSource = FrostSignatureChecks.OfHeldSession(context, session.StartRemoteIp);
+                        var dkgAbortSource = FrostSignatureChecks.OfHeldSession(context, session.StartRemoteIp, session);
                         var dkgAbortInDate = Math.Abs(TimeUtil.GetTime() - request.Timestamp) <= FrostSessionStorage.DKG_START_MAX_AGE_SECONDS;
                         var dkgAbortVerified = false;
                         string dkgAbortRefusal = "";
@@ -2353,7 +2359,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                         // The report's signature is checked within the sender's counts (FrostSignatureChecks): the accuser's key is public.
                         var revealRefusal = "Not a signed report of this share's recipient";
                         if (string.IsNullOrEmpty(accuserCommitment) || string.IsNullOrEmpty(myCommitment)
-                            || !FrostSignatureChecks.Checked(FrostSignatureChecks.OfHeldSession(context, session.StartRemoteIp), accuser,
+                            || !FrostSignatureChecks.Checked(FrostSignatureChecks.OfHeldSession(context, session.StartRemoteIp, session), accuser,
                                 FrostDkgBlame.AccusationMessage(sessionId, session.StartBodyHash, accuser, myAddress, accuserCommitment, myCommitment), signature, out revealRefusal, revealRefusal, session))
                         {
                             context.Response.StatusCode = revealRefusal == FrostSignatureChecks.Busy ? StatusCodes.Status429TooManyRequests : StatusCodes.Status403Forbidden;
@@ -2417,7 +2423,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                         // One network's requests for a session's result, a few at a time: each takes the session's gate in turn.
                         // The endpoint that started the session (its coordinator) has places of its own: others in its
                         // network holding theirs with requests they do not read left the coordinator none.
-                        var resultSource = ResultAskSource(session, context.Connection.RemoteIpAddress, context.Request.Headers, sessionId, FrostSignatureChecks.OfHeldSession(context, session.StartRemoteIp));
+                        var resultSource = ResultAskSource(session, context.Connection.RemoteIpAddress, context.Request.Headers, sessionId, FrostSignatureChecks.OfHeldSession(context, session.StartRemoteIp, session));
                         if (!session.EnterResultAsk(resultSource))
                         {
                             context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
@@ -4083,7 +4089,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             if (!FrostDkgLeaderAuth.StartSignedActive((Globals.LastBlock?.Height ?? 0) + 1)) return false;
             // A read is checked only while its source has room (FrostSignatureChecks), whatever headers it carries: the ban
             // below applies to the node's other ports, not this one.
-            var source = FrostSignatureChecks.OfHeldSession(context, startEndpoint);
+            var source = FrostSignatureChecks.OfHeldSession(context, startEndpoint, session);
             // With the held session, each caller's checks for it are counted in the session's own count too, those that verify included.
             if (FrostReadAuth.Refusal(context.Request.Headers, op, sessionId, allowed, TimeUtil.GetTime(), source, session) is not { } refusal) return false;
             if (refusal == FrostSignatureChecks.Busy)
