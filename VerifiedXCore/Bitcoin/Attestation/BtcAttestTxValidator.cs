@@ -181,6 +181,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         return (false, $"Finality votes refused: {refusal}");
                     return (true, "Transaction has been verified.");
                 }
+                case TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL:
+                {
+                    var control = BtcWithdrawals.ParseExitControl(tx.Data, height);
+                    // One control of a burn waits in the mempool; a copy is refused before its signature is checked.
+                    if (admission && control != null && BtcWithdrawals.ExitControlInMempool(control.BurnHash, tx.Hash))
+                        return (false, "A control of this burn's exit is already in the mempool.");
+                    if (BtcWithdrawals.ExitControlRefusal(control, height) is { } refusal)
+                        return (false, $"Exit control refused: {refusal}");
+                    return (true, "Transaction has been verified.");
+                }
                 default:
                     return (false, "This Bitcoin attestation transaction type is not enabled yet.");
             }
@@ -198,6 +208,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (tx.TransactionType == TransactionType.FINALITY_VOTES)
                 return VerifiedXCore.Services.Finality.Parse(tx.Data, (Globals.LastBlock?.Height ?? 0) + 1) is { } votes && FinalityVotesInMempool(votes, tx.Hash)
                     ? "A vote this transaction carries is already in the mempool." : null;
+            // One control of a burn's exit waits in the mempool, as one attestation of a burn does.
+            if (tx.TransactionType == TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL)
+                return BtcWithdrawals.ParseExitControl(tx.Data, (Globals.LastBlock?.Height ?? 0) + 1) is { } control && BtcWithdrawals.ExitControlInMempool(control.BurnHash, tx.Hash)
+                    ? "A control of this burn's exit is already in the mempool." : null;
             // One attestation of a burn waits in the mempool: two copies arriving together both passed the check before it.
             if (tx.TransactionType == TransactionType.VBTC_V2_BURN_ATTESTATION)
                 return VerifiedXCore.Bitcoin.Services.BurnAttestations.Parse(tx.Data, (Globals.LastBlock?.Height ?? 0) + 1) is { } burn
@@ -590,6 +604,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public readonly HashSet<string> OwnerChangedContracts = new(StringComparer.Ordinal);
             /// <summary>The addresses a reserve callback or recovery of this block may move contracts away from.</summary>
             public readonly HashSet<string> OwnersMovingAway = new(StringComparer.Ordinal);
+            /// <summary>The burns a holder's exit control of this block names.</summary>
+            public readonly HashSet<string> ControlledBurns = new(StringComparer.Ordinal);
+            /// <summary>The burns an exit to Bitcoin of this block redeems.</summary>
+            public readonly HashSet<string> ExitedBurns = new(StringComparer.Ordinal);
         }
 
         public const string OneReportReason = "A block carries at most one Bitcoin report or rewind.";
@@ -601,6 +619,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public const string OneBookingReason = "A block books a payment at most once.";
         public const string RequestOnceReason = "A block mines or books a withdrawal request's part on a vault at most once.";
         public const string MoveAndOwnerChangeReason = "A block does not carry an S3C vault's move request or re-key beside a change of its owner.";
+        public const string ExitControlOnceReason = "A block carries at most one control of a burn's exit, and none beside the burn's exit itself.";
 
         /// <summary>
         /// What a transaction may change of who owns contracts within its block, as block apply runs it: one contract's owner (a
@@ -662,6 +681,21 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         if (state.MovingVaults.ContainsValue(allOf)) return (false, MoveAndOwnerChangeReason);
                         state.OwnersMovingAway.Add(allOf);
                     }
+                }
+            }
+            // Each control is judged against the burn's exit and controls before the block: a second, or the burn's exit beside it,
+            // would find what the first changed (a cancelled burn's exit is refused; a rate below one just asked for).
+            if (BtcWithdrawals.ExitControlActive((Globals.LastBlock?.Height ?? 0) + 1))
+            {
+                if (tx.TransactionType == TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL)
+                {
+                    var burn = VerifiedXCore.Bitcoin.Models.VBTCBridgeBtcExitState.NormalizeBurn(BtcWithdrawals.ParseExitControl(tx.Data, (Globals.LastBlock?.Height ?? 0) + 1)?.BurnHash ?? tx.Hash);
+                    return !state.ExitedBurns.Contains(burn) && state.ControlledBurns.Add(burn) ? (true, "") : (false, ExitControlOnceReason);
+                }
+                if (BtcWithdrawals.ExitBurnOf(tx) is { Length: > 0 } exited)
+                {
+                    if (state.ControlledBurns.Contains(exited)) return (false, ExitControlOnceReason);
+                    state.ExitedBurns.Add(exited);
                 }
             }
             // Each votes transaction is judged against a state without this block's other votes: a voter and target once a block.

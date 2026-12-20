@@ -264,8 +264,8 @@ namespace VerifiedXCore.Tests
             var final = Burn(30);
             var notFinal = Burn(31);
             Assert.True(VBTCBridgeConsumedBurn.TryMarkConsumed(final, "VBTC_V2_BRIDGE_POOL_UNLOCK", "vfx-tx-final", 400));
-            Globals.LastBlock = new Block { Height = 1_000 };
-            Assert.True(VBTCBridgeConsumedBurn.TryMarkConsumed(notFinal, "VBTC_V2_BRIDGE_POOL_UNLOCK", "vfx-tx-new", 1_000));
+            Globals.LastBlock = new Block { Height = 400 + BurnExitConsensusService.RedemptionWatchBlocks + 2 };   // past the first's watch
+            Assert.True(VBTCBridgeConsumedBurn.TryMarkConsumed(notFinal, "VBTC_V2_BRIDGE_POOL_UNLOCK", "vfx-tx-new", Globals.LastBlock.Height));
             // The first was recorded with a write height at the tip of its time: as old as its block.
             var n = VBTCBridgeConsumedBurn.Normalize(final);
             var row = VBTCBridgeConsumedBurn.GetCollection().FindOne(x => x.BaseBurnTxHash == n);

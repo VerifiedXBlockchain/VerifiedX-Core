@@ -1217,6 +1217,8 @@ namespace VerifiedXCore.Data
                         VerifiedXCore.Services.Finality.Apply(tx, block.Height);
                     if (tx.TransactionType == TransactionType.VBTC_V2_BTC_STALLED_REPORT)
                         VerifiedXCore.Bitcoin.Attestation.BtcReportOutage.Apply(tx, block.Height);
+                    if (tx.TransactionType == TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL)
+                        VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ApplyExitControl(tx, block.Height);
 
                     if (txFaults.Seen is { } swallowed) throw swallowed;
                     txTreiUpdateSuccessCount += 1;

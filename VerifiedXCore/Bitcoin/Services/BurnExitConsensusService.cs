@@ -80,6 +80,8 @@ namespace VerifiedXCore.Bitcoin.Services
             public string RejoinedHandler { get; set; } = "";
             public int Rejoins { get; set; }
             public long RejoinClockFrom { get; set; }
+            /// <summary>When (unix seconds, this node's clock) this node last rejoined that handler's round; 0 for never.</summary>
+            public long LastRejoinAt { get; set; }
             public DateTime DetectedAt { get; set; } = DateTime.UtcNow;
             public string HandlerCasterAddress { get; set; } = "";
             public List<CasterConsensusVote> ConsensusVotes { get; set; } = new();
@@ -787,6 +789,8 @@ namespace VerifiedXCore.Bitcoin.Services
                     ? (BelowSmallestPosition(r) ? VBTCBridgeRefundState.BelowSmallestPositionReason : VBTCBridgeRefundState.NoUnlockPlanReason)
                     : null;
             if (r.ExitType != BurnExitType.BtcExit) return null;
+            // From Globals.ExitHolderControlHeight an exit its holder cancelled is refunded (the validators' rule, the same state).
+            if (Attestation.BtcWithdrawals.ExitCancelledByHolder(r.BaseBurnTxHash, nextHeight)) return VBTCBridgeRefundState.HolderCancelledReason;
             if ((long)(r.Amount * 100_000_000M) < BtcWithdrawalsMinExitPartSats) return VBTCBridgeRefundState.BelowSmallestExitReason;
             // No exit to a destination that is not a Bitcoin address on this network is accepted (BtcWithdrawals.ExitRefusal).
             if (nextHeight >= Globals.BridgeUnpayableBurnRefundHeight && !Attestation.BtcCanonicalWithdrawal.TryDestinationScript(r.BtcDestination, out _))
@@ -1484,8 +1488,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 });
         }
 
-        /// <summary>How many of its handler's later rounds a caster rejoins for one burn.</summary>
-        internal const int MostRejoinsOfAHandler = 3;
+        /// <summary>The least time between two rejoins of a handler's rounds for one burn (<see cref="RejoinsItsHandlersRound"/>).</summary>
+        internal const long RejoinSpacingSeconds = RetryBackoffBaseSeconds;
 
         /// <summary>
         /// Whether the burn goes back to a round because the handler this node agreed on holds one again. A handler whose
@@ -1493,11 +1497,13 @@ namespace VerifiedXCore.Bitcoin.Services
         /// or the votes aged while it waited) returns to its rounds, and the casters that had agreed took part only once the
         /// stuck-exit check found the burn stuck, about 50 blocks later. Rejoined only for a proposal of the agreed handler
         /// made after this node's consensus, while this node holds the burn as agreed, has sent nothing for it, and the chain
-        /// does not hold it redeemed; at most <see cref="MostRejoinsOfAHandler"/> times for one handler. The stuck-exit
-        /// clock is kept from the first rejoin (<see cref="StuckClockFrom"/>), so a handler that keeps holding rounds and
-        /// sends nothing is passed over when it would have been.
+        /// does not hold it redeemed; as often as the handler holds a new round, but no sooner than
+        /// <see cref="RejoinSpacingSeconds"/> after the last rejoin of that handler. No count limits them (with one, a send
+        /// refused once more than it allowed left the other casters waiting for the stuck-exit check): the stuck-exit clock is
+        /// kept from the first rejoin (<see cref="StuckClockFrom"/>), so a handler that keeps holding rounds and sends nothing
+        /// is passed over when it would have been, and that ends them.
         /// </summary>
-        internal static bool RejoinsItsHandlersRound(ProcessedBurnRecord r, BurnExitProposal p)
+        internal static bool RejoinsItsHandlersRound(ProcessedBurnRecord r, BurnExitProposal p, long? now = null)
         {
             if (!Globals.IsBlockCaster || r.Status != BurnExitStatus.ConsensusReached) return false;
             try { if (VBTCBridgeConsumedBurn.IsBurnUsedAnywhere(r.BaseBurnTxHash)) return false; }
@@ -1511,12 +1517,14 @@ namespace VerifiedXCore.Bitcoin.Services
                     return false;
                 var clockFrom = Math.Max(r.DetectedAtBlock, r.StateSinceBlock);
                 if (r.RejoinedHandler != handler || r.RejoinClockFrom < r.DetectedAtBlock)
-                    (r.RejoinedHandler, r.Rejoins, r.RejoinClockFrom) = (handler, 0, clockFrom);
-                if (r.Rejoins >= MostRejoinsOfAHandler) return false;
+                    (r.RejoinedHandler, r.Rejoins, r.RejoinClockFrom, r.LastRejoinAt) = (handler, 0, clockFrom, 0);
+                var at = now ?? TimeUtil.GetTime();
+                if (r.LastRejoinAt > 0 && at - r.LastRejoinAt < RejoinSpacingSeconds) return false;
                 r.Rejoins++;
+                r.LastRejoinAt = at;
                 StartAFreshRound(r);
             }
-            LogUtility.Log($"[BurnExitConsensus] {r.BaseBurnTxHash}: its handler {p.ProposerCasterAddress} holds a round again; this caster takes part ({r.Rejoins} of {MostRejoinsOfAHandler}).", "BurnExitConsensusService");
+            LogUtility.Log($"[BurnExitConsensus] {r.BaseBurnTxHash}: its handler {p.ProposerCasterAddress} holds a round again; this caster takes part (rejoin {r.Rejoins}).", "BurnExitConsensusService");
             return true;
         }
 
@@ -2452,8 +2460,13 @@ namespace VerifiedXCore.Bitcoin.Services
         private static bool InThisMempool(string txHash) =>
             !string.IsNullOrEmpty(txHash) && TransactionData.GetPool().FindOne(x => x.Hash == txHash) != null;
 
-        /// <summary>VFX blocks after a pool unlock's redemption was seen on chain during which it is watched for a reorganisation.</summary>
-        internal const long RedemptionWatchBlocks = 500;
+        /// <summary>
+        /// VFX blocks after a pool unlock's redemption was seen on chain during which it is watched for a reorganisation, below
+        /// Globals.FinalityEnforceHeight (from it the watch lasts until the block is final). About a day: no rule bounds how deep
+        /// a reorganisation goes there, and 500 left a redemption a deeper one removed unpaid. The startup catch-up reads this
+        /// many blocks back.
+        /// </summary>
+        internal const long RedemptionWatchBlocks = 7_200;
 
         /// <summary>VFX blocks the chain must be found without a redemption, twice, before its unlock is voted on again.</summary>
         internal const long RedemptionMissingBlocks = 3;
@@ -2481,19 +2494,29 @@ namespace VerifiedXCore.Bitcoin.Services
         /// Globals.FinalityEnforceHeight the watch lasts until the block it was seen at is final (<see cref="RedemptionWatchOver"/>).
         /// Returns how many were reopened.
         /// </summary>
-        internal static int ReopenUnlocksTheChainLost(long currentBlock, Func<string, bool?>? redeemed = null, Func<string, bool>? inMempool = null, Func<bool>? stateIsSettled = null)
+        internal static int ReopenUnlocksTheChainLost(long currentBlock, Func<string, bool?>? redeemed = null, Func<string, bool>? inMempool = null, Func<bool>? stateIsSettled = null, Func<string, long?>? redeemedAt = null)
         {
             if (!(stateIsSettled ?? StateIsSettled)()) return 0;
             var reopened = 0;
             long? finalThrough = currentBlock + 1 >= Globals.FinalityEnforceHeight ? VerifiedXCore.Services.Finality.FinalThrough() ?? long.MinValue : null;
-            foreach (var record in _processedBurns.Values.ToList())
+            var watched = _processedBurns.Values.Where(record => (record.ExitType == BurnExitType.VfxPoolUnlock || record.IsRefund)
+                && record.Status == BurnExitStatus.Complete && record.CompletionBroadcastAtBlock <= 0 && record.RedemptionSeenAtBlock > 0).ToList();
+            if (watched.Count == 0) return 0;
+            // The blocks that hold the watched redemptions now, read once for all of them.
+            var heightOf = redeemedAt ?? RedeemedAtOrUnknownFor(watched.Select(r => r.BaseBurnTxHash));
+            foreach (var record in watched)
             {
-                if (!(record.ExitType == BurnExitType.VfxPoolUnlock || record.IsRefund) || record.Status != BurnExitStatus.Complete
-                    || record.CompletionBroadcastAtBlock > 0 || record.RedemptionSeenAtBlock <= 0)
-                    continue;
-                var watchOver = RedemptionWatchOver(record.RedemptionSeenAtBlock, currentBlock, finalThrough);
                 var has = (redeemed ?? RedeemedOrUnknown)(record.BaseBurnTxHash);
                 if (has == null) continue; // not read: nothing is concluded
+                // Watched from the block that holds the redemption now: one a reorganisation removed and a later block mined
+                // again is watched from that block, not from where it was first seen, whose finality says nothing of it. A
+                // height that could not be read concludes nothing either: the block it was seen at may no longer hold it.
+                if (has == true)
+                {
+                    if (heightOf(record.BaseBurnTxHash) is not long holdsAt) continue;
+                    if (holdsAt > record.RedemptionSeenAtBlock) record.RedemptionSeenAtBlock = holdsAt;
+                }
+                var watchOver = RedemptionWatchOver(record.RedemptionSeenAtBlock, currentBlock, finalThrough);
                 if (has == true || (inMempool ?? InThisMempool)(record.CompletionVfxTxHash)) // held, or back in the mempool to be mined again
                 {
                     record.RedemptionMissingSinceBlock = 0;
@@ -2528,6 +2551,18 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>Whether the node's state is as its chain has it: not being restored, replayed or caught up, and not downloading a replacement branch.</summary>
         private static bool StateIsSettled() =>
             Globals.IsChainSynced && !Globals.IsResyncing && !Globals.StopAllTimers && !VerifiedXCore.Utilities.ForkRecoveryUtility.IsInDownloadPhase;
+
+        /// <summary>
+        /// For the burns given, the VFX block that holds each one's redemption now (VBTCBridgeConsumedBurn.RedeemedAtHeights,
+        /// one read for all): null for a burn none holds, and for every burn when the read failed.
+        /// </summary>
+        private static Func<string, long?> RedeemedAtOrUnknownFor(IEnumerable<string> baseBurnTxHashes)
+        {
+            Dictionary<string, long>? heights;
+            try { heights = VBTCBridgeConsumedBurn.RedeemedAtHeights(baseBurnTxHashes); }
+            catch { heights = null; }
+            return hash => heights != null && heights.TryGetValue(hash, out var at) ? at : null;
+        }
 
         /// <summary>Whether the chain's record of redeemed burns holds this burn; null when it could not be read.</summary>
         private static bool? RedeemedOrUnknown(string baseBurnTxHash)

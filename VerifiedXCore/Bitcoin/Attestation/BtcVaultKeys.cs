@@ -756,11 +756,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// its input at the most an exit part bears (<see cref="BackingFeeRate"/>): a coin just above the sweep rate's floor
         /// counted at its face value while it could not pay its own input at the rates exits are raised to, so the vBTC it
         /// backed could not all be redeemed. A smaller coin is still held and swept, and backs once a sweep brings it into a
-        /// coin that does.
+        /// coin that does. From the same height that holds for a coin the vault made too: a withdrawal's change of a few
+        /// hundred sats counted at its face value while it could not pay its own input either (a sweep's output, or larger
+        /// change, backs as before).
         /// </summary>
-        public static bool Backs(VaultCoinRow coin, VaultDepositScriptRow? key, bool madeFromBacking, long vfxHeight = 0) =>
-            madeFromBacking
-            || (!(key?.RetiredAtVfxHeight > 0) && BtcCanonicalWithdrawal.WorthItsInput(coin.ValueSats, BackingFeeRate(vfxHeight)));
+        public static bool Backs(VaultCoinRow coin, VaultDepositScriptRow? key, bool madeFromBacking, long vfxHeight = 0)
+        {
+            var worth = BtcCanonicalWithdrawal.WorthItsInput(coin.ValueSats, BackingFeeRate(vfxHeight));
+            if (madeFromBacking) return worth || vfxHeight < Globals.ReportV3RemainderRulesHeight;
+            return !(key?.RetiredAtVfxHeight > 0) && worth;
+        }
 
         /// <summary>
         /// The fee rate a coin credited at <paramref name="vfxHeight"/> must be worth its input at to back the vault: the sweep

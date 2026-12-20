@@ -1716,6 +1716,15 @@ namespace VerifiedXCore
         public static long CommitmentFormatV3Height = long.MaxValue;
         public const long CommitmentFormatV3TestnetHeight = 420_700L;
         /// <summary>
+        /// From this height the holder of a Base burn to Bitcoin controls its exit by a control signed with the burning key
+        /// (VBTC_V2_BRIDGE_EXIT_CONTROL, Bitcoin.Attestation.BtcWithdrawals.ExitControlRefusal): a higher fee rate (the start rate
+        /// before the exit is recorded, a replacement at once after), or a cancellation before any of its transactions can be
+        /// signed, refunded as VBTCBridgeRefundState.HolderCancelledReason.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long ExitHolderControlHeight = long.MaxValue;
+        public const long ExitHolderControlTestnetHeight = 420_700L;
+        /// <summary>
         /// From this checkpoint the finality commitment takes the committed collections by a set hash kept up to date by the rows
         /// written since the checkpoint before (Services.CheckpointAccumulator), not by reading every row at every checkpoint, whose
         /// work grew with every account ever made. The first checkpoint from the height chains from nothing.

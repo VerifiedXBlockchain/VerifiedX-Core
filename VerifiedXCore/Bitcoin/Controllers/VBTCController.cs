@@ -5664,6 +5664,56 @@ namespace VerifiedXCore.Bitcoin.Controllers
             }
         }
 
+        /// <summary>
+        /// The 32 bytes the holder of a Base burn to Bitcoin signs, with the Base key that burned and as an EIP-191 message
+        /// (personal_sign of these bytes), to set its exit's fee rate (action Rate, a rate in sat/vB) or cancel it (action
+        /// Cancel). Submit the signature with SubmitBridgeExitControl.
+        /// </summary>
+        [HttpGet("GetBridgeExitControlDigest/{baseBurnTxHash}/{action}/{feeRate?}")]
+        [ProducesResponseType(typeof(object), StatusCodes.Status200OK)]
+        public Task<string> GetBridgeExitControlDigest(string baseBurnTxHash, string action, long feeRate = 0)
+        {
+            if (action is not (VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.RateAction or VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.CancelAction))
+                return Task.FromResult(JsonConvert.SerializeObject(new { Success = false, Message = "The action is Rate or Cancel." }));
+            var digest = VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ExitControlDigest(baseBurnTxHash, action, feeRate);
+            return Task.FromResult(JsonConvert.SerializeObject(new { Success = true, Message = "Sign these bytes with personal_sign (EIP-191) using the burning Base key.", Digest = "0x" + Convert.ToHexString(digest).ToLowerInvariant() }));
+        }
+
+        /// <summary>A holder's signed control of its exit (GetBridgeExitControlDigest), carried to the chain by this node.</summary>
+        public sealed class BridgeExitControlRequest
+        {
+            public string BaseBurnTxHash { get; set; } = "";
+            public string Action { get; set; } = "";
+            public long FeeRate { get; set; }
+            public string Signature { get; set; } = "";
+        }
+
+        /// <summary>
+        /// Carries a holder's signed control of its exit to the chain: a higher fee rate, or a cancellation before any of the
+        /// exit's transactions can be signed (refunded on Base). Checked as the chain checks it before it is sent.
+        /// </summary>
+        [HttpPost("SubmitBridgeExitControl")]
+        [ProducesResponseType(typeof(object), StatusCodes.Status200OK)]
+        public async Task<string> SubmitBridgeExitControl([FromBody] BridgeExitControlRequest req)
+        {
+            try
+            {
+                if (req == null) return JsonConvert.SerializeObject(new { Success = false, Message = "A control carries BaseBurnTxHash, Action, FeeRate and Signature." });
+                var control = new VerifiedXCore.Bitcoin.Attestation.ExitControl(req.BaseBurnTxHash ?? "", req.Action ?? "", req.FeeRate, req.Signature ?? "");
+                var next = (Globals.LastBlock?.Height ?? 0) + 1;
+                if (VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ExitControlRefusal(control, next) is { } refusal)
+                    return JsonConvert.SerializeObject(new { Success = false, Message = refusal });
+                var tx = VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.Create(TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL,
+                    VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ExitControlData(control));
+                var (ok, why) = await VerifiedXCore.Bitcoin.Attestation.BtcReportService.SubmitAsync(tx);
+                return JsonConvert.SerializeObject(new { Success = ok, Message = ok ? "The exit control was sent." : why, Hash = ok ? tx.Hash : null });
+            }
+            catch (Exception ex)
+            {
+                return JsonConvert.SerializeObject(new { Success = false, Message = $"Error: {ApiErrorText.For(ex)}" });
+            }
+        }
+
         #endregion
 
         #region Privacy (vBTC shielded pool, Phase 7)

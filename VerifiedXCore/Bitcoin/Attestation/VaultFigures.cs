@@ -41,6 +41,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             [BsonId(false)] public long BitcoinHeight { get; set; }
             public long Sats { get; set; }
+            /// <summary>What the block's coins credited at the usual depth from its shallow budget hold (VaultCoinRow.ShallowBudget).</summary>
+            public long ShallowSats { get; set; }
             public long LastModifiedHeight { get; set; }
         }
 
@@ -210,6 +212,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             rows.Upsert(row);
         }
 
+        /// <summary>Whether a coin holds part of its block's shallow budget: it took it and it stands.</summary>
+        private static bool Shallow(VaultCoinRow c) => c.ShallowBudget == true && c.Status != VaultCoinStatus.Orphaned;
+
         /// <summary>What a coin adds to its Bitcoin block's credits (<see cref="BtcDepositMaturity.BlockCreditSats"/>): its value, unless the vault made it or it was orphaned.</summary>
         private static long Credit(VaultCoinRow c) => !c.VaultMade && c.Status != VaultCoinStatus.Orphaned ? c.ValueSats : 0;
 
@@ -217,6 +222,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
         internal static void OnCoinSaved(VaultCoinRow coin, VaultCoinRow? previous, LiteDatabase d)
         {
             if (!Built(d)) return;
+            // The block's shallow budget holds what its coins that took it hold while they stand: a rewind that orphans one
+            // gives its share back, and the coin confirmed again takes a share again (BtcAttestApply).
+            var wasShallow = previous != null && Shallow(previous);
+            if (wasShallow != Shallow(coin))
+                AddShallow(wasShallow ? previous!.CreatedInHeight : coin.CreatedInHeight, wasShallow ? -previous!.ValueSats : coin.ValueSats, d);
             var before = previous == null ? 0 : Credit(previous);
             var after = Credit(coin);
             if (previous != null && previous.CreatedInHeight != coin.CreatedInHeight)
@@ -235,6 +245,21 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var row = credits.FindById(bitcoinHeight) ?? new BlockCreditRow { BitcoinHeight = bitcoinHeight };
             row.Sats += sats;
             row.LastModifiedHeight = StateWriteContext.StampHeight;
+            credits.Upsert(row);
+        }
+
+        /// <summary>What the Bitcoin block's coins credited from its shallow budget hold, once built; null before.</summary>
+        public static long? ShallowSats(long bitcoinHeight, LiteDatabase? db = null) =>
+            Built(db) ? Credits(db).FindById(bitcoinHeight)?.ShallowSats ?? 0 : null;
+
+        /// <summary>A coin of the Bitcoin block took <paramref name="sats"/> of its shallow budget.</summary>
+        internal static void AddShallow(long bitcoinHeight, long sats, LiteDatabase? db = null)
+        {
+            var credits = Credits(db);
+            var row = credits.FindById(bitcoinHeight) ?? new BlockCreditRow { BitcoinHeight = bitcoinHeight };
+            row.ShallowSats += sats;
+            row.LastModifiedHeight = StateWriteContext.StampHeight;
+            BtcAttestStore.NoteWritten();
             credits.Upsert(row);
         }
 

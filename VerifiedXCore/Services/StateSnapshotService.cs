@@ -157,6 +157,9 @@ namespace VerifiedXCore.Services
             // the attested state moves on, so copied whole. Derived from blocks; outside the state commitment.
             new SnapColl { Tag = "btcstalled", SourceDb = () => DbContext.DB_BtcAttest, SourceColl = VerifiedXCore.Bitcoin.Attestation.BtcReportOutage.StalledReports },
             new SnapColl { Tag = "btcattsusp", SourceDb = () => DbContext.DB_BtcAttest, SourceColl = VerifiedXCore.Bitcoin.Attestation.BtcReportOutage.Suspended },
+            // Holders' controls of their exits (Globals.ExitHolderControlHeight): one row a burn, never deleted. Outside the
+            // state commitment.
+            new SnapColl { Tag = "exitctl", SourceDb = () => DbContext.DB_BtcAttest, SourceColl = VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ExitControlCollection, DiffTracked = true },
             // Shielded pool chain state (~229 KB today). CommitmentRecord mutates (IsSpent), so
             // full-copy is required for correctness anyway; promote to diff-tracking if the pool
             // ever grows into the tens of MB.

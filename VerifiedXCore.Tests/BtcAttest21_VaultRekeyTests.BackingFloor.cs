@@ -45,5 +45,42 @@ namespace VerifiedXCore.Tests
             }
             finally { (Globals.CoinBacksHeight, Globals.ReportV3RemainderRulesHeight) = prior; }
         }
+
+        /// <summary>
+        /// From the same height the change a withdrawal leaves backs only when it too can pay its input at the exit ceiling: a
+        /// few hundred sats of change counted at face value, as CS's dust deposits did. Below the height it backs, as before.
+        /// Larger change backs either way.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task FromTheHeight_AWithdrawalsSmallChange_BacksOnlyWhenItCanPayItsInput(bool rule)
+        {
+            var prior = (Globals.CoinBacksHeight, Globals.ReportV3RemainderRulesHeight);
+            Globals.CoinBacksHeight = 1;
+            Globals.ReportV3RemainderRulesHeight = rule ? 1 : long.MaxValue;
+            try
+            {
+                await Start();
+                var vault = await CreateVault(H1 + 1, keyHolders: Signers);
+                await Deposit(vault.Script, 30_000);
+                Assert.Equal(0, BtcVaultKeys.UnbackedSats(vault.Uid));
+                var request = await Mine(Request(vault.Uid, 0.00029M));                  // leaves about a thousand sats of change
+                var pin = Assert.Single(Row(request, vault.Uid).Pins);
+                Assert.InRange(pin.ChangeSats, 547, 9_199);
+                await SignAndConfirm(pin);
+                Assert.Equal(rule ? pin.ChangeSats : 0, BtcVaultKeys.UnbackedSats(vault.Uid));
+
+                // A withdrawal leaving large change: it backs either way.
+                var big = await CreateVault(Tip + 1, keyHolders: Signers);
+                await Deposit(big.Script, 100_000);
+                var bigRequest = await Mine(Request(big.Uid, 0.0005M));
+                var bigPin = Assert.Single(Row(bigRequest, big.Uid).Pins);
+                Assert.True(bigPin.ChangeSats > 9_200);
+                await SignAndConfirm(bigPin);
+                Assert.Equal(0, BtcVaultKeys.UnbackedSats(big.Uid));
+            }
+            finally { (Globals.CoinBacksHeight, Globals.ReportV3RemainderRulesHeight) = prior; }
+        }
     }
 }
