@@ -184,17 +184,22 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>
-        /// At a block's start (from Globals.VaultPinBudgetHeight): the vaults whose withdrawals the last block held back are
-        /// tried again within this block's budget, before this block's own requests. Waiting only for the retry of every
-        /// waiting withdrawal (every BtcAttestRules.TakeRetryBlocks blocks), a vault of many coins was fixed a few withdrawals
-        /// a pass, and the rest of a long queue reached its expiry and was refunded instead of paid.
+        /// At a block's start (from Globals.VaultPinBudgetHeight): the withdrawals the last block held back are tried again,
+        /// themselves only and in the order of every retry, within this block's budget and before this block's own requests.
+        /// Waiting only for the retry of every waiting withdrawal (every BtcAttestRules.TakeRetryBlocks blocks), a vault of
+        /// many coins was fixed a few withdrawals a pass, and the rest of a long queue reached its expiry and was refunded
+        /// instead of paid. Not every waiting row of their vaults: one that cannot be built, ahead of them by its fee rate,
+        /// would spend the block's budget on its own failed read every block and hold them back again.
         /// </summary>
         private static void RetryHeldByPinBudget(long vfxHeight, LiteDatabase? db)
         {
             if (_pinBudget == null || vfxHeight % BtcAttestRules.TakeRetryBlocks == 0) return; // that block retries every waiting row
-            var vaults = BtcAttestStore.WithdrawalsHeldByPinBudget(db).Select(w => w.SmartContractUID)
-                .Where(v => !string.IsNullOrEmpty(v)).Distinct(StringComparer.Ordinal).OrderBy(v => v, StringComparer.Ordinal).ToList();
-            if (vaults.Count > 0) RetryWaiting(vaults, vfxHeight, db);
+            using (RetryReadsOnce(db))
+                foreach (var held in InTurn(BtcAttestStore.WithdrawalsHeldByPinBudget(db).Where(w => !w.IsBridgeExit)))
+                {
+                    BeginRowReads();
+                    TryPin(held, vfxHeight, db);
+                }
         }
 
         /// <summary>Tests only: what this block's budget has counted (-1 with none open).</summary>
