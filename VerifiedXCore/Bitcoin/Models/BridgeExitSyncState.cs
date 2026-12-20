@@ -152,11 +152,10 @@ namespace VerifiedXCore.Bitcoin.Models
         public bool CanBeRetaken => ExitType != null && Amount > 0 && !string.IsNullOrEmpty(Burner);
 
         /// <summary>
-        /// This node's VFX tip when it first found the chain holding the burn's redemption (or, for one older than a day of
-        /// Base blocks, its refund); 0 while it does not. The tip is at or above the block that holds it, so the burn is
-        /// dropped once that tip is final and the chain still holds it (BurnExitConsensusService.RedemptionWatchOver); a
-        /// reorganisation that removes the redemption clears it and the burn stays open.
+        /// The VFX block that holds the burn's redemption (or, for one older than a day of Base blocks, its refund) as this
+        /// node last read it; 0 while the chain holds none. The burn is dropped once that block is final
+        /// (BaseBridgeExitWatchService.PruneOpenBurns), and is not handed back while it is held.
         /// </summary>
-        public long SettledSeenAtVfx { get; set; }
+        public long SettledAtVfx { get; set; }
     }
 }

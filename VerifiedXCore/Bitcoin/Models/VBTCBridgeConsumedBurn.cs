@@ -96,6 +96,40 @@ namespace VerifiedXCore.Bitcoin.Models
             return false;
         }
 
+        /// <summary>
+        /// The VFX block that holds the burn's redemption as <see cref="IsBurnUsedAnywhere"/> finds it, or null when no record
+        /// does: the highest height among the records that hold it, each the higher of its own block and its write height, so
+        /// at or above the block that put it in its current state. A redemption removed and mined again in a later block reads
+        /// at the later one. A store that cannot be read throws, as there.
+        /// </summary>
+        public static long? RedeemedAtHeight(string? hash)
+        {
+            var n = Normalize(hash);
+            if (n.Length == 0 || DbContext.DB_VBTCWithdrawalRequests == null) return null;
+            long? at = null;
+            void Take(long h) => at = Math.Max(at ?? 0, Math.Max(0, h));
+            foreach (var h in NodeStateFaultException.OnRead("the record of redeemed burns", () =>
+            {
+                var c = GetCollection();
+                var colon = n.IndexOf(':');
+                var bare = colon >= 0 ? n[..colon] : null;
+                var positioned = n + ":";
+                return c.Find(x => x.BaseBurnTxHash == n)
+                    .Concat(bare != null ? c.Find(x => x.BaseBurnTxHash == bare) : c.Find(x => x.BaseBurnTxHash.StartsWith(positioned)))
+                    .Select(x => Math.Max(x.BlockHeight, x.LastModifiedHeight)).ToList();
+            }))
+                Take(h);
+            foreach (var h in NodeStateFaultException.OnRead("the bridge exit records", () => VBTCBridgeBtcExitState.GetCollection().FindAll()
+                         .Where(x => Overlaps(Normalize(x.BaseBurnTxHash), n) && !x.IsFailedRecord)
+                         .Select(x => Math.Max(x.ExitVfxHeight, x.LastModifiedHeight)).ToList()))
+                Take(h);
+            foreach (var h in NodeStateFaultException.OnRead("the bridge locks", () => VBTCBridgeLockState.GetCollection().Find(LiteDB.Query.GT(nameof(VBTCBridgeLockState.ExitBurnTxHash), ""))
+                         .Where(x => !string.IsNullOrEmpty(x.ExitBurnTxHash) && Overlaps(Normalize(x.ExitBurnTxHash), n))
+                         .Select(x => x.LastModifiedHeight).ToList()))
+                Take(h);
+            return at;
+        }
+
         public static bool TryMarkConsumed(string? hash, string txType, string vfxTxHash, long blockHeight)
         {
             var n = Normalize(hash);

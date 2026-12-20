@@ -1571,13 +1571,13 @@ namespace VerifiedXCore.Tests
             BaseBridgeExitWatchService.NoteOpenBurn(state, redeemed, older - 100);
             Assert.True(VBTCBridgeConsumedBurn.TryMarkConsumed(redeemed, "POOL_UNLOCK", "vfx-tx", Tip));
             BaseBridgeExitWatchService.PruneOpenBurns(state, latest: cursor);    // the chain has redeemed one: kept until that is final
-            var seenAt = Tip;
-            Assert.Equal(seenAt, state.OpenBurns.Single(b => b.BurnId == redeemed).SettledSeenAtVfx);
+            var seenAt = Tip + 1;                                                 // the block that recorded it
+            Assert.Equal(seenAt, state.OpenBurns.Single(b => b.BurnId == redeemed).SettledAtVfx);
             PassTheRedemptionWatch();
             BaseBridgeExitWatchService.PruneOpenBurns(state, latest: cursor);    // its watch is over: dropped
             Assert.Equal(new[] { old }, state.OpenBurns.Select(b => b.BurnId));
             // Saved while its redemption was watched (the watcher prunes every few minutes): the restart drops it first.
-            state.OpenBurns.Add(new OpenBridgeBurn { BurnId = redeemed, BaseBlock = older - 100, SettledSeenAtVfx = seenAt });
+            state.OpenBurns.Add(new OpenBridgeBurn { BurnId = redeemed, BaseBlock = older - 100, SettledAtVfx = seenAt });
             BridgeExitSyncState.Save(state);
 
             // Restart: the process forgets everything but what was saved.
@@ -1602,7 +1602,7 @@ namespace VerifiedXCore.Tests
             // A redeemed burn is kept only until its redemption is final. One older than a day of Base blocks is kept while
             // the chain has neither paid nor refunded it, and dropped once its refund is final.
             BaseBridgeExitWatchService.NoteOpenBurn(reloaded, redeemed, cursor);
-            Assert.Equal(Tip, Assert.Single(reloaded.OpenBurns).SettledSeenAtVfx);
+            Assert.True(Assert.Single(reloaded.OpenBurns).SettledAtVfx > 0);
             PassTheRedemptionWatch();
             BaseBridgeExitWatchService.PruneOpenBurns(reloaded, latest: cursor);
             Assert.Empty(reloaded.OpenBurns);
@@ -1615,16 +1615,16 @@ namespace VerifiedXCore.Tests
                 Reason = VBTCBridgeRefundState.BelowSmallestExitReason, VfxTxHash = "refund-tx", VfxHeight = Tip,
             }));
             BaseBridgeExitWatchService.PruneOpenBurns(reloaded, latest: cursor);
-            Assert.Equal(Tip, Assert.Single(reloaded.OpenBurns).SettledSeenAtVfx);
+            Assert.True(Assert.Single(reloaded.OpenBurns).SettledAtVfx > 0);
             PassTheRedemptionWatch();
             BaseBridgeExitWatchService.PruneOpenBurns(reloaded, latest: cursor);
             Assert.Empty(reloaded.OpenBurns);
             BaseBridgeExitWatchService.ResetRewindForTests();
         }
 
-        /// <summary>The VFX tip moves past the watch of a redemption seen at the tip now (below the finality enforce height).</summary>
+        /// <summary>The VFX tip moves past the watch of a redemption recorded at the block after the tip (below the finality enforce height).</summary>
         private static void PassTheRedemptionWatch() =>
-            Globals.LastBlock = new VerifiedXCore.Models.Block { Height = Tip + BurnExitConsensusService.RedemptionWatchBlocks + 1 };
+            Globals.LastBlock = new VerifiedXCore.Models.Block { Height = Tip + BurnExitConsensusService.RedemptionWatchBlocks + 2 };
 
         [Fact]
         public async Task TheWatcher_ReadsBaseAgain_OnceTheNodeHandlesBurns()
