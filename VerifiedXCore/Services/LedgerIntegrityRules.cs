@@ -2569,7 +2569,38 @@ namespace VerifiedXCore.Services
             catch { return long.MaxValue; }
         }
 
+        /// <summary>
+        /// Whether judging <paramref name="tx"/> at <paramref name="height"/> may read contract code the block's read allowance
+        /// counts: it carries a contract body, or it is a sale completion or a rewrite or evolution of a stored body
+        /// (<see cref="StoredReadUnitsAsJudged"/>). A vote, a name registration or a payment with data reads none. One whose data
+        /// cannot be read is taken as reading (the producer then leaves it for a later block, never takes more than fits).
+        /// </summary>
+        internal static bool MayReadContractCode(Transaction tx, long height)
+        {
+            if (tx?.Data == null || VerifiedXCore.Privacy.PrivateTransactionTypes.IsPrivateTransaction(tx.TransactionType)
+                || VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType)) return false;
+            try
+            {
+                if (CarriedContractBodies(tx.Data).Any()) return true;
+                if (tx.TransactionType == TransactionType.NFT_SALE) return true;
+                var function = SmartContractDeployBinding.ReadPayload(tx.Data, height).Function;
+                return function != null && (ContractRewritingFunctions.Contains(function) || EvolutionFunctions.Contains(function));
+            }
+            catch { return true; }
+        }
+
         public const string CarriedReadOverBudget = "The contract code the block's transactions carry costs more to read than a block may";
+
+        /// <summary>
+        /// At admission, from <see cref="Globals.ContractBlockReadBudgetHeight"/>: why one transaction's carried-body read work
+        /// of <paramref name="units"/> is more than a block's producer takes (nine tenths of the cap,
+        /// <see cref="WithinContractReadBudget"/>); null when it is not. Admitted up to the whole cap, one between the two was
+        /// never taken into a block and was verified again on every block until it aged out. Blocks keep the whole cap.
+        /// </summary>
+        public static string? CarriedReadOverAdmissionRoom(long units, long height) =>
+            height >= Globals.ContractBlockReadBudgetHeight && units > Globals.MaxBlockContractReadWork / 10 * 9
+                ? $"{CarriedReadOverBudget}: {units} units, at most {Globals.MaxBlockContractReadWork / 10 * 9} for one transaction to be admitted (a block's producer takes nine tenths of {Globals.MaxBlockContractReadWork})."
+                : null;
 
         /// <summary>
         /// From <see cref="Globals.ContractBlockReadBudgetHeight"/>: why carried-body read work of <paramref name="units"/>

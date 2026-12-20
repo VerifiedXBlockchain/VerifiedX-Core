@@ -629,6 +629,91 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The producer spends the block's read allowance as it verifies the pool: once a body does not fit what is left, the
+        /// allowance counts as spent and later transactions carrying contract data stay in the pool for a later block without
+        /// being verified (a plain payment is still taken). Applied only after the whole pool was verified, a pool of heavy
+        /// bodies cost every producer the reading of all of them, on every block.
+        /// </summary>
+        [Fact]
+        public async Task ThePoolPass_StopsVerifyingContractData_OnceTheBlocksReadAllowanceIsSpent()
+        {
+            var prior = (Globals.ContractBlockReadBudgetHeight, Globals.MaxBlockContractReadWork);
+            try
+            {
+                TipAtGate();
+                var uids = Enumerable.Range(0, 3).Select(_ => NewUid()).ToList();
+                foreach (var uid in uids) Stored(uid, Evolving(uid, "first"));
+                var rewrites = uids.Select((uid, i) => Call("Update()", uid, Evolving(uid, "second"), _owner, _owner.Address)).ToList();
+                long each;
+                using (var alone = VerifiedXCore.Trillium.ContractReadWork.Begin()) { Assert.True((await Admit(rewrites[0])).Item1); each = alone.Units; }
+
+                Globals.ContractBlockReadBudgetHeight = Gate;
+                Globals.MaxBlockContractReadWork = (each + each / 2) * 10 / 9;                 // room for one and a half
+                // A plain payment from another sender, after them in the pool: it reads no contract code and is still taken.
+                var payment = new Transaction { FromAddress = _stranger.Address, ToAddress = _minter.Address, Amount = 0.5M, Fee = 0M, Nonce = 0, Timestamp = TimeUtil.GetTime() + 1, TransactionType = TransactionType.TX };
+                payment.Fee = FeeCalcService.CalculateTXFee(payment);
+                payment.Build();
+                payment.Signature = SignatureService.CreateSignature(payment.Hash, _stranger.Key, _stranger.Pub);
+                var (paymentOk, paymentWhy) = await Admit(payment);
+                Assert.True(paymentOk, "payment: " + paymentWhy);
+                foreach (var tx in rewrites.Append(payment)) { tx.TransactionRating = TransactionRating.A; TransactionData.GetPool().InsertSafe(tx); }   // rated, as admission rates them
+                var leftBefore = TransactionData.LeftForReadsForTests;
+                var taken = await TransactionData.ProcessTxPool();
+                Assert.True(taken.Count(t => rewrites.Any(r => r.Hash == t.Hash)) == 1, $"taken {taken.Count(t => rewrites.Any(r => r.Hash == t.Hash))} of 3; left {TransactionData.LeftForReadsForTests - leftBefore}; pooled {rewrites.Count(r => TransactionData.GetPool().FindOne(p => p.Hash == r.Hash) != null)}");   // the first fits
+                Assert.Equal(2, TransactionData.LeftForReadsForTests - leftBefore);            // the second did not fit; the third is not verified
+                Assert.All(rewrites, r => Assert.NotNull(TransactionData.GetPool().FindOne(p => p.Hash == r.Hash)));   // all still pooled
+                Assert.Contains(taken, t => t.Hash == payment.Hash);
+            }
+            finally { (Globals.ContractBlockReadBudgetHeight, Globals.MaxBlockContractReadWork) = prior; }
+        }
+
+        /// <summary>
+        /// What the producer leaves for a later block once the read allowance is spent: a transaction that carries a contract
+        /// body, a sale completion, a rewrite or evolution of a stored body. A vote, a name registration or any other data
+        /// that is no contract call reads no contract code and is still taken.
+        /// </summary>
+        [Fact]
+        public void OnlyTransactionsThatMayReadContractCode_WaitForTheReadAllowance()
+        {
+            var uid = NewUid();
+            Assert.True(LedgerIntegrityRules.MayReadContractCode(Call("Update()", uid, Evolving(uid, "second"), _owner, _owner.Address), Gate));
+            Assert.True(LedgerIntegrityRules.MayReadContractCode(Call("Update()", uid, "", _owner, _owner.Address), Gate));     // a rewrite reads the stored body
+            Assert.True(LedgerIntegrityRules.MayReadContractCode(new Transaction { TransactionType = TransactionType.NFT_SALE, Data = JsonConvert.SerializeObject(new { Function = "Sale_Complete()", ContractUID = uid }) }, Gate));
+            Assert.False(LedgerIntegrityRules.MayReadContractCode(new Transaction { TransactionType = TransactionType.ADNR, Data = JsonConvert.SerializeObject(new { Function = "AdnrCreate()", Name = "somename" }) }, Gate));
+            Assert.False(LedgerIntegrityRules.MayReadContractCode(new Transaction { TransactionType = TransactionType.VOTE, Data = JsonConvert.SerializeObject(new { TopicUID = "t1", VoteType = 1 }) }, Gate));
+            Assert.False(LedgerIntegrityRules.MayReadContractCode(new Transaction { TransactionType = TransactionType.TX, Data = null }, Gate));
+        }
+
+        /// <summary>
+        /// Admission refuses one transaction carrying more read work than a block's producer takes (nine tenths of the cap): it
+        /// would never be taken into a block and was verified again on every block until it aged out. A block still holds it
+        /// up to the whole cap.
+        /// </summary>
+        [Fact]
+        public async Task Admission_RefusesOneTransactionOverTheProducersRoom_ABlockStillTakesItUpToTheCap()
+        {
+            var prior = (Globals.ContractBlockReadBudgetHeight, Globals.MaxBlockContractReadWork);
+            try
+            {
+                TipAtGate();
+                var uid = NewUid();
+                Stored(uid, Evolving(uid, "first"));
+                var rewrite = Call("Update()", uid, Evolving(uid, "second"), _owner, _owner.Address);
+                long each;
+                using (var alone = VerifiedXCore.Trillium.ContractReadWork.Begin()) { Assert.True((await Admit(rewrite)).Item1); each = alone.Units; }
+
+                Globals.ContractBlockReadBudgetHeight = Gate;
+                Globals.MaxBlockContractReadWork = each * 10 / 9 - 1;                          // nine tenths of it under the body; the whole cap over it
+                Assert.True(each > Globals.MaxBlockContractReadWork / 10 * 9 && each <= Globals.MaxBlockContractReadWork);
+                var (admitted, why) = await Admit(rewrite);
+                Assert.False(admitted);
+                Assert.StartsWith(LedgerIntegrityRules.CarriedReadOverBudget, why);
+                Assert.True((await InBlock(rewrite, Gate)).Item1);
+            }
+            finally { (Globals.ContractBlockReadBudgetHeight, Globals.MaxBlockContractReadWork) = prior; }
+        }
+
+        /// <summary>
         /// A wallet or API read of contract code runs within a budget per read: a body costing more than a read may is
         /// stopped there, where it ran with no limit before. The budget comes from the request's scope
         /// (ContractReadBudgetFilter); without one the read runs as it always did.

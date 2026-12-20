@@ -892,7 +892,8 @@ namespace VerifiedXCore.Services
                 return (txResult, contractBodyError);
             // From ContractBlockReadBudgetHeight one transaction never carries more read work than a whole block may hold:
             // selectable then means it fits a block.
-            if (LedgerIntegrityRules.CarriedReadOverBlockBudget(carriedReadUnits, dataReaderHeight) is { } overBudget)
+            if ((blockHeight == null ? LedgerIntegrityRules.CarriedReadOverAdmissionRoom(carriedReadUnits, dataReaderHeight)
+                    : LedgerIntegrityRules.CarriedReadOverBlockBudget(carriedReadUnits, dataReaderHeight)) is { } overBudget)
                 return (txResult, overBudget);
 
             // NEW-26 (follow-up): a vBTC V2 vault's code (deposit address, DKG data) never changes after creation.
