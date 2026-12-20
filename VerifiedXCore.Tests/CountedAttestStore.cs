@@ -1,0 +1,112 @@
+using System;
+using System.Collections.Concurrent;
+using System.IO;
+using System.Reflection;
+using LiteDB;
+using LiteDB.Engine;
+using VerifiedXCore.Bitcoin.Attestation;
+using VerifiedXCore.Data;
+using VerifiedXCore.Utilities;
+
+namespace VerifiedXCore.Tests
+{
+    /// <summary>
+    /// The attestation database reopened over an engine that counts what is asked of it: every query per collection (a
+    /// FindById, a Find, a FindAll) and every document those queries hand back. The node's code is unchanged and runs
+    /// against the same file, with the same mapper and indexes; only the engine underneath is wrapped. For the timing
+    /// tests, which report how many coin and key lookups a pass makes (no counter of its own exists in the store).
+    /// </summary>
+    internal sealed class CountedAttestStore : IDisposable
+    {
+        private readonly ConcurrentDictionary<string, long> _queries = new(StringComparer.Ordinal);
+        private readonly ConcurrentDictionary<string, long> _documents = new(StringComparer.Ordinal);
+
+        private CountedAttestStore() { }
+
+        /// <summary>Closes DbContext.DB_BtcAttest and opens the same file again behind a counting engine. DbContext.CloseDB disposes it.</summary>
+        public static CountedAttestStore Install()
+        {
+            var counts = new CountedAttestStore();
+            var mapper = DbContext.DB_BtcAttest.Mapper;
+            DbContext.DB_BtcAttest.Dispose();
+            var engine = new LiteEngine(new EngineSettings { Filename = GetPathUtility.GetDatabasePath() + DbContext.RSRV_DB_BTC_ATTEST });
+            var counted = DispatchProxy.Create<ILiteEngine, CountingEngine>();
+            ((CountingEngine)(object)counted).Init(engine, counts);
+            DbContext.DB_BtcAttest = new LiteDatabase(counted, mapper);
+            BtcAttestStore.EnsureIndexes(DbContext.DB_BtcAttest);
+            return counts;
+        }
+
+        public long Queries(string collection) => _queries.TryGetValue(collection, out var n) ? n : 0;
+        public long Documents(string collection) => _documents.TryGetValue(collection, out var n) ? n : 0;
+
+        public void Reset()
+        {
+            _queries.Clear();
+            _documents.Clear();
+        }
+
+        public void Dispose() { }
+
+        /// <summary>Forwards every call to the real engine; counts Query and the documents its reader returns.</summary>
+        public class CountingEngine : DispatchProxy
+        {
+            private ILiteEngine _inner = null!;
+            private CountedAttestStore _counts = null!;
+
+            internal void Init(ILiteEngine inner, CountedAttestStore counts)
+            {
+                _inner = inner;
+                _counts = counts;
+            }
+
+            protected override object? Invoke(MethodInfo? method, object?[]? args)
+            {
+                object? result;
+                try { result = method!.Invoke(_inner, args); }
+                catch (TargetInvocationException ex) when (ex.InnerException != null)
+                {
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex.InnerException).Throw();
+                    throw;
+                }
+                if (method.Name == nameof(ILiteEngine.Query) && args?[0] is string collection && result is IBsonDataReader reader)
+                {
+                    _counts._queries.AddOrUpdate(collection, 1, (_, n) => n + 1);
+                    var counted = DispatchProxy.Create<IBsonDataReader, CountingReader>();
+                    ((CountingReader)(object)counted).Init(reader, collection, _counts);
+                    return counted;
+                }
+                return result;
+            }
+        }
+
+        /// <summary>Counts the documents a query's reader hands back.</summary>
+        public class CountingReader : DispatchProxy
+        {
+            private IBsonDataReader _inner = null!;
+            private string _collection = "";
+            private CountedAttestStore _counts = null!;
+
+            internal void Init(IBsonDataReader inner, string collection, CountedAttestStore counts)
+            {
+                _inner = inner;
+                _collection = collection;
+                _counts = counts;
+            }
+
+            protected override object? Invoke(MethodInfo? method, object?[]? args)
+            {
+                object? result;
+                try { result = method!.Invoke(_inner, args); }
+                catch (TargetInvocationException ex) when (ex.InnerException != null)
+                {
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex.InnerException).Throw();
+                    throw;
+                }
+                if (method.Name == nameof(IBsonDataReader.Read) && result is true)
+                    _counts._documents.AddOrUpdate(_collection, 1, (_, n) => n + 1);
+                return result;
+            }
+        }
+    }
+}
