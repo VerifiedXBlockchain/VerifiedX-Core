@@ -165,5 +165,40 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(5, VaultFigureReads.ReadsInScope);
             }
         }
+
+        /// <summary>
+        /// Withdrawals applied in one block on a vault of many free coins: each one reads the vault's free coins again (the
+        /// one before it set some aside), and each read looked up every coin's key. A read now looks up each script's key
+        /// once, so the lookups no longer grow with the coins times the withdrawals. Through the node's own block apply.
+        /// </summary>
+        [Fact]
+        public async Task WithdrawalsInOneBlock_LookUpACoinsKeyOncePerScript_NotOncePerCoinForEachWithdrawal()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1, keyHolders: Signers);
+            var deposit = await Deposit(vault.Script, 200_000);
+            var model = BtcAttestStore.Coin(Outpoint(deposit, 0))!;
+            const int coinCount = 2_000;
+            var coins = Enumerable.Range(0, coinCount).Select(i =>
+            {
+                var c = BtcAttestStore.Coin(model.Outpoint)!;
+                c.Outpoint = $"{i:x64}:7";
+                c.ValueSats = 10_000;
+                return c;
+            }).ToList();
+            BtcAttestStore.Db.GetCollection<VaultCoinRow>(BtcAttestStore.Coins).InsertBulk(coins);
+            BtcAttestStore.NoteWritten();
+            Assert.True(BtcAttestStore.FreeCoinsOf(vault.Uid).Count >= coinCount);
+
+            var requests = Enumerable.Range(0, 7).Select(_ => Request(vault.Uid, 0.0001M, feeRate: 10)).ToList();
+            foreach (var r in requests) Assert.True((await Verify(r, Tip + 1)).Ok);
+            var before = BtcAttestStore.ScriptRowOfCoinCallsForTests;
+            await Apply(Tip + 1, requests.ToArray());
+            var lookups = BtcAttestStore.ScriptRowOfCoinCallsForTests - before;
+
+            Assert.All(requests, r => Assert.Equal(VaultWithdrawalState.Pinned, Row(r, vault.Uid).State));
+            // Seven reads of over 2,000 coins looked up over 14,000 keys; now a few for each withdrawal.
+            Assert.True(lookups < coinCount, $"{lookups} key lookups for 7 withdrawals over {coinCount} coins");
+        }
     }
 }

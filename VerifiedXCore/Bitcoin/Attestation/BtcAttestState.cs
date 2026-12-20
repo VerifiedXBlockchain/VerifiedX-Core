@@ -607,8 +607,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     .OrderBy(r => r.Generation).ThenBy(r => r.SiblingOfScriptHex == null ? 1 : 0).ThenBy(r => r.ScriptHex, StringComparer.Ordinal).ToList();
 
         /// <summary>The key a coin is held under: the script it pays (the vault's first script for a coin recorded without one).</summary>
-        public static VaultDepositScriptRow? ScriptRowOfCoin(VaultCoinRow? coin, LiteDatabase? db = null) =>
-            coin == null ? null : (coin.ScriptHex != null ? ScriptRow(coin.ScriptHex, db) : ScriptRowsForVault(coin.SmartContractUID, db).FirstOrDefault());
+        public static VaultDepositScriptRow? ScriptRowOfCoin(VaultCoinRow? coin, LiteDatabase? db = null)
+        {
+            Interlocked.Increment(ref _scriptRowOfCoinCalls);
+            return coin == null ? null : (coin.ScriptHex != null ? ScriptRow(coin.ScriptHex, db) : ScriptRowsForVault(coin.SmartContractUID, db).FirstOrDefault());
+        }
+        private static long _scriptRowOfCoinCalls;
+        /// <summary>Tests only: how many times a coin's key was looked up.</summary>
+        internal static long ScriptRowOfCoinCallsForTests => Interlocked.Read(ref _scriptRowOfCoinCalls);
 
         public static void SaveScript(VaultDepositScriptRow row, LiteDatabase? db = null)
         {
