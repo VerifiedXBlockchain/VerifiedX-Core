@@ -101,6 +101,18 @@ namespace VerifiedXCore.Tests
             Assert.True(false, $"the catch-up reader did not read its range in {maxPolls} polls (it is at block {BridgeExitSyncState.GetOrCreate().CatchUpFromBlock})");
         }
 
+        /// <summary>
+        /// The VFX tip moves past the redemption watch of the block that holds <paramref name="burn"/>'s redemption, as the
+        /// chain holds it now (below the finality enforce height): from here that redemption is final, and the watch lets
+        /// the burn go.
+        /// </summary>
+        protected static void PassTheRedemptionWatchOf(string burn)
+        {
+            var at = VBTCBridgeConsumedBurn.RedeemedAtHeight(burn);
+            Assert.NotNull(at);
+            Globals.LastBlock = new Block { Height = at!.Value + BurnExitConsensusService.RedemptionWatchBlocks + 1, Timestamp = Globals.LastBlock.Timestamp };
+        }
+
         protected FakeBaseRpc Provider(long? chainId = null)
         {
             var p = new FakeBaseRpc { ChainId = chainId };
