@@ -1,0 +1,185 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Net;
+using System.Threading.Tasks;
+using VerifiedXCore.Bitcoin.FROST;
+using VerifiedXCore.Bitcoin.FROST.Models;
+using VerifiedXCore.Bitcoin.Models;
+using VerifiedXCore.Bitcoin.Services;
+using VerifiedXCore.Data;
+using VerifiedXCore.Extensions;
+using VerifiedXCore.Models;
+using VerifiedXCore.Services;
+using VerifiedXCore.Utilities;
+using Xunit;
+
+namespace VerifiedXCore.Tests
+{
+    /// <summary>
+    /// A full creation room's places went to whoever paid more in fees for each place than the owner, and an ordinary owner had
+    /// paid next to nothing: keeping every owner out cost a few thousandths of a VFX. Now a full room's place goes only to a
+    /// leader that paid the priority fee (1 VFX) for each place it would hold over the last 50 blocks; above it, by fees for
+    /// each place, then by what it holds for each place. A start kept out for want of it is told so, and a web wallet's
+    /// coordinator holding the owner's signed fee sends it then, once, and runs the ceremony again with those validators.
+    /// </summary>
+    public partial class FrostDkgCreationRoomTests
+    {
+        [Fact]
+        public void AFullRoomsPlace_GoesOnlyToALeaderThatPaidThePriorityFeeForEachPlace_ThenByFees_ThenByHoldings()
+        {
+            FrostSessionStorage.DkgPriorityFeePerPlace = 1M;
+            var now = TimeUtil.GetTime();
+            var sessions = new List<DKGSession>();
+            DKGSession Open(string leader)
+            {
+                var s = new DKGSession { SessionId = Guid.NewGuid().ToString(), LeaderAddress = leader, StartTimestamp = now, LastProgressTimestamp = now };
+                sessions.Add(s);
+                return s;
+            }
+            var tickets = new Dictionary<string, decimal> { ["xSquatter"] = 2M };                // 0.5 for each of four places
+            var balances = new Dictionary<string, decimal> { ["xSquatter"] = 10M, ["xOwner"] = 1M };
+            decimal Spent(string a) => tickets.TryGetValue(a, out var t) ? t : 0M;
+            decimal Of(string a) => balances.TryGetValue(a, out var b) ? b : 0M;
+            var squatted = Enumerable.Range(0, 4).Select(_ => Open("xSquatter")).ToList();
+
+            // Below the floor: no place, and told why.
+            tickets["xOwner"] = 0.9M;
+            Assert.Null(FrostSessionStorage.DkgPlaceToTake(sessions, now, "xOwner", Of, Spent));
+            Assert.StartsWith(DkgPriorityFee.Marker, FrostSessionStorage.DkgFullRoomRefusal(sessions, now, "xOwner", Spent));
+            // At it: a place held below the floor is given up first.
+            tickets["xOwner"] = 1M;
+            Assert.Contains(FrostSessionStorage.DkgPlaceToTake(sessions, now, "xOwner", Of, Spent), squatted);
+
+            // A leader holding a place here already needs the fee for each place it would hold.
+            Open("xOwner");
+            Assert.Null(FrostSessionStorage.DkgPlaceToTake(sessions, now, "xOwner", Of, Spent));
+            Assert.Contains("2", FrostSessionStorage.DkgFullRoomRefusal(sessions, now, "xOwner", Spent));
+            tickets["xOwner"] = 2M;
+            Assert.Contains(FrostSessionStorage.DkgPlaceToTake(sessions, now, "xOwner", Of, Spent), squatted);
+
+            // Above the floor: by fees for each place, then by holdings for each place.
+            tickets["xSquatter"] = 4M;                                                          // 1 for each of its four places
+            Assert.Null(FrostSessionStorage.DkgPlaceToTake(sessions, now, "xOwner", Of, Spent));             // 1 each; it holds 0.5 a place against 2.5
+            Assert.Equal(FrostSessionStorage.DkgRoomFullReason, FrostSessionStorage.DkgFullRoomRefusal(sessions, now, "xOwner", Spent)); // it paid: room full, no fee asked
+            balances["xOwner"] = 6M;                                                            // 3 held for each of its two places
+            Assert.Contains(FrostSessionStorage.DkgPlaceToTake(sessions, now, "xOwner", Of, Spent), squatted);
+        }
+
+        /// <summary>Through /frost/dkg/start: a full room tells a leader that has not paid the priority fee that it is needed, and lets it in once paid.</summary>
+        [Fact]
+        public async Task AFullRoom_AsksForThePriorityFee_AndLetsInALeaderThatPaidIt()
+        {
+            FrostSessionStorage.DkgPriorityFeePerPlace = 1M;
+            var client = await Participant();
+            FrostSessionStorage.DKGSessions.Clear();
+            var fillers = new List<DKGSession>();
+            for (var i = 0; i < FrostSessionStorage.MAX_DKG_SESSIONS; i++)
+            {
+                var leader = "xFill" + (i / FrostSessionStorage.MAX_DKG_SESSIONS_PER_LEADER);
+                if (i % FrostSessionStorage.MAX_DKG_SESSIONS_PER_LEADER == 0) Holds(leader, 1_000M);
+                fillers.Add(Place(leader, $"10.0.{i / FrostSessionStorage.MAX_DKG_SESSIONS_PER_LEADER}.0/24"));
+            }
+            var owner = NewKey();
+            Holds(owner.Address, 10M);
+            try
+            {
+                FrostSessionStorage.TicketFeesForTests = a => a == owner.Address ? 0.01M : 0.5M;
+                var (status, body) = await Post(client, StartBy(owner));
+                Assert.Equal(HttpStatusCode.TooManyRequests, status);
+                Assert.Contains(DkgPriorityFee.Marker, body);
+                Assert.All(fillers, f => Assert.False(f.IsAborted));
+
+                FrostSessionStorage.TicketFeesForTests = a => a == owner.Address ? 1M : 0.5M;
+                (status, body) = await Post(client, StartBy(owner));
+                Assert.True(status == HttpStatusCode.OK, body);
+                Assert.Single(fillers, f => f.IsAborted);
+            }
+            finally { FrostSessionStorage.TicketFeesForTests = null; }
+        }
+
+        /// <summary>
+        /// The coordinator: validators that refuse the start for want of the priority fee are not left out while the owner's
+        /// signed fee is held; it is sent once and the ceremony runs again with them. With free places it is never sent; with
+        /// no fee held they are left out, as any refusal.
+        /// </summary>
+        [Theory]
+        [InlineData(true, true)]
+        [InlineData(true, false)]
+        [InlineData(false, true)]
+        public async Task TheCoordinator_SendsTheHeldPriorityFeeOnce_OnlyWhenAskedForIt(bool roomsFull, bool feeHeld)
+        {
+            var validators = Enumerable.Range(0, 20).Select(i => new VBTCValidator { ValidatorAddress = $"xV{i:D2}", IPAddress = "127.0.0.1" }).ToList();
+            var asking = validators.Take(5).Select(v => v.ValidatorAddress).ToHashSet(StringComparer.Ordinal);
+            var sent = 0;
+            FrostMPCService.AttemptRunnerForTests = (uid, session, participants, auth) =>
+            {
+                var attempt = new FrostMPCService.DkgAttempt();
+                if (roomsFull && sent == 0 && participants.Any(p => asking.Contains(p.ValidatorAddress)))
+                {
+                    foreach (var p in participants.Where(p => asking.Contains(p.ValidatorAddress)))
+                    {
+                        attempt.Failed[p.ValidatorAddress] = FrostMPCService.PriorityFeeNeededFailure;
+                        attempt.Busy.Add(p.ValidatorAddress);
+                    }
+                    attempt.Error = "places full";
+                }
+                else attempt.Result = new FrostDKGResult { TaprootAddress = "tb1q" + uid, ParticipantAddresses = participants.Select(p => p.ValidatorAddress).ToList() };
+                return Task.FromResult(attempt);
+            };
+            try
+            {
+                var run = await FrostMPCService.CoordinateDKGCeremony("c", "xOwner", validators, 51,
+                    participantShortfall: n => n >= 15 ? null : $"Only {n} validator(s) are reachable",
+                    payPriorityFee: feeHeld ? () => { sent++; return Task.FromResult(true); } : null);
+                Assert.NotNull(run.Result);
+                Assert.Equal(roomsFull && feeHeld ? 1 : 0, sent);
+                if (roomsFull && !feeHeld) Assert.Equal(asking, run.Excluded.Keys.ToHashSet(StringComparer.Ordinal));   // left out, as any refusal
+                else
+                {
+                    Assert.Empty(run.Excluded);
+                    Assert.Equal(20, run.Result!.ParticipantAddresses.Count);
+                }
+            }
+            finally { FrostMPCService.AttemptRunnerForTests = null; }
+        }
+
+        /// <summary>
+        /// The fee an owner signs is a plain transfer of nothing from its address to itself with the priority fee as its fee: what
+        /// the prepare route gives is that, signed it passes, and it is admitted as any transaction; changed, it is refused.
+        /// </summary>
+        [Fact]
+        public async Task ThePriorityFeeTransaction_IsTheOwnersPlainFee_AndPassesAsAnyTransaction()
+        {
+            FrostSessionStorage.DkgPriorityFeePerPlace = 1M;
+            var owner = NewKey();
+            Holds(owner.Address, 10M);
+            var tx = DkgPriorityFee.Template(owner.Address);
+            Assert.Equal(owner.Address, tx.FromAddress);
+            Assert.Equal(owner.Address, tx.ToAddress);
+            Assert.Equal(0M, tx.Amount);
+            Assert.Equal(1M, tx.Fee);
+            Assert.Equal("No priority fee transaction.", DkgPriorityFee.Refusal(null, owner.Address));
+            Assert.Contains("not signed", DkgPriorityFee.Refusal(tx, owner.Address));
+            tx.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(tx.Hash, owner.Key, owner.Pub);
+            Assert.Null(DkgPriorityFee.Refusal(tx, owner.Address));
+            var (ok, why) = await TransactionValidatorService.VerifyTX(tx);
+            Assert.True(ok, "VerifyTX: " + why);
+
+            var cheaper = DkgPriorityFee.Template(owner.Address);
+            cheaper.Fee = 0.5M;
+            cheaper.Build();
+            cheaper.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(cheaper.Hash, owner.Key, owner.Pub);
+            Assert.Contains("at least", DkgPriorityFee.Refusal(cheaper, owner.Address));
+            var toAnother = DkgPriorityFee.Template(owner.Address);
+            toAnother.ToAddress = NewKey().Address;
+            toAnother.Build();
+            toAnother.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(toAnother.Hash, owner.Key, owner.Pub);
+            Assert.Contains("to itself", DkgPriorityFee.Refusal(toAnother, owner.Address));
+            var edited = DkgPriorityFee.Template(owner.Address);
+            edited.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(edited.Hash, owner.Key, owner.Pub);
+            edited.Fee = 2M;                                                                   // its hash no longer its content's
+            Assert.Contains("hash", DkgPriorityFee.Refusal(edited, owner.Address));
+        }
+    }
+}
