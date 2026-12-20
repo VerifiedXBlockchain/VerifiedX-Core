@@ -254,8 +254,8 @@ namespace VerifiedXCore.Bitcoin.Services
             if (LockMintedOnBaseForTests != null) return await LockMintedOnBaseForTests(lockId);
             if (!BaseBridgeService.IsBridgeConfigured) return null;
             // Advisory: it settles this node's own record of the lock; the contract mints a lock once whatever is read here.
-            // The first provider that answers gives it; one that fails is passed over for the next.
-            var used = await BaseRpc.AdvisoryFirstAsync(web3 =>
+            // Minted only when every provider that answers says so: one provider's yes does not stop the mint.
+            var used = await BaseRpc.AdvisoryEveryYesAsync(web3 =>
                 web3.Eth.GetContract(BaseBridgeService.CONTRACT_ABI, BaseBridgeService.ContractAddress).GetFunction("isLockIdUsed").CallAsync<bool>(lockId));
             return used.Answered ? used.Value : null;
         }
@@ -858,8 +858,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 // 1. Check if the lock has already been minted on the Base contract (avoid wasting gas)
                 try
                 {
-                    // Advisory: it only spares a retry the gas of a mint the contract would refuse.
-                    var alreadyUsed = await BaseRpc.AdvisoryFirstAsync(web3 =>
+                    // Advisory: it only spares a retry the gas of a mint the contract would refuse (every provider that answers must say so).
+                    var alreadyUsed = await BaseRpc.AdvisoryEveryYesAsync(web3 =>
                         web3.Eth.GetContract(BaseBridgeService.CONTRACT_ABI, BaseBridgeService.ContractAddress).GetFunction("isLockIdUsed").CallAsync<bool>(lockId));
                     if (alreadyUsed.Answered && alreadyUsed.Value)
                     {

@@ -807,6 +807,29 @@ namespace VerifiedXCore.Bitcoin.Services
             FirstAsync<T>(async web3 => BaseAnswer<T>.Yes(await read(web3)));
 
         /// <summary>
+        /// An advisory yes or no that keeps this node from acting (a lock already minted, a burn already refunded): asked of
+        /// every provider on Base at once, yes only when every one that answers says yes, no as soon as one says no. Taken
+        /// from the first provider that answered, one provider saying yes stopped every mint or refund through this node; an
+        /// honest no now overrules it, and a false no only sends what the contract refuses. No answer when none answered.
+        /// </summary>
+        public static async Task<BaseAnswer<bool>> AdvisoryEveryYesAsync(Func<Web3, Task<bool>> read)
+        {
+            var answers = await Task.WhenAll(DistinctProviders().Select(async url =>
+            {
+                try
+                {
+                    var (check, reason) = await CheckChainAsync(url);
+                    if (check != BaseProviderCheck.OnBase) return BaseAnswer<bool>.No(reason);
+                    return BaseAnswer<bool>.Yes(await read(Client(url)));
+                }
+                catch (Exception ex) { return BaseAnswer<bool>.No(ex.Message); }
+            }));
+            var given = answers.Where(a => a.Answered).ToList();
+            if (given.Count == 0) return BaseAnswer<bool>.No(answers.Select(a => a.Reason).FirstOrDefault(r => !string.IsNullOrEmpty(r)) ?? NoProviderReason);
+            return BaseAnswer<bool>.Yes(given.All(a => a.Value));
+        }
+
+        /// <summary>
         /// An advisory read asked of the first configured provider only. Throws when that provider is not on Base, or
         /// when the read does.
         /// </summary>

@@ -82,5 +82,27 @@ namespace VerifiedXCore.Tests
             third.Answers["eth_estimateGas"] = () => new HexBigInteger(new BigInteger(61_000));
             Assert.Equal(new BigInteger(61_000), (await Ask<HexBigInteger>(fanOut, first, "eth_estimateGas")).Value);
         }
+
+        /// <summary>
+        /// A send's fee is worked out from the latest block's base fee: the block given is the one whose base fee is the
+        /// median of the providers'. From the first provider alone, one naming a huge base fee priced every send beyond the
+        /// sender's balance, and the honest providers refused it.
+        /// </summary>
+        [Fact]
+        public async Task TheBlockASendsFeeIsWorkedOutFrom_CarriesTheMedianBaseFee()
+        {
+            var (fanOut, first, second, third) = ThreeProviders();
+            Nethereum.RPC.Eth.DTOs.BlockWithTransactionHashes Block(long baseFee) => new() { BaseFeePerGas = new HexBigInteger(new BigInteger(baseFee)), Number = new HexBigInteger(1) };
+            first.Answers["eth_getBlockByNumber"] = () => Block(1_000_000_000_000);       // a lying first provider
+            second.Answers["eth_getBlockByNumber"] = () => Block(50_000_000);
+            third.Answers["eth_getBlockByNumber"] = () => Block(51_000_000);
+            var block = await Ask<Nethereum.RPC.Eth.DTOs.BlockWithTransactionHashes>(fanOut, first, "eth_getBlockByNumber");
+            Assert.Equal(new BigInteger(51_000_000), block.BaseFeePerGas.Value);
+
+            // A block with no base fee (before London) is taken as found.
+            var (plain, a, _, _) = ThreeProviders();
+            a.Answers["eth_getBlockByNumber"] = () => new Nethereum.RPC.Eth.DTOs.BlockWithTransactionHashes { Number = new HexBigInteger(2) };
+            Assert.Equal(new BigInteger(2), (await Ask<Nethereum.RPC.Eth.DTOs.BlockWithTransactionHashes>(plain, a, "eth_getBlockByNumber")).Number.Value);
+        }
     }
 }
