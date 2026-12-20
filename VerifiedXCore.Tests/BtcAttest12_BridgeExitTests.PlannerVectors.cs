@@ -58,9 +58,10 @@ namespace VerifiedXCore.Tests
                 var seen = new StringBuilder();
                 foreach (var amount in new[] { 0.0002M, 0.00026M, 0.0005M, 0.00095186M, 0.001M, 0.0013M, 0.0035M, 0.006M, 0.0066M, 0.0067M })
                 {
-                    seen.Append($"exit {amount}: {Plan(BridgePoolUnlockService.ComputeExitAllocationPlan(amount, null, height, BtcDest))};");
+                    var text = amount.ToString(System.Globalization.CultureInfo.InvariantCulture);   // whatever the runner's culture
+                    seen.Append($"exit {text}: {Plan(BridgePoolUnlockService.ComputeExitAllocationPlan(amount, null, height, BtcDest))};");
                     seen.Append($" none={BridgePoolUnlockService.NoExitPlanOnChain(amount, height, BtcDest)};");
-                    seen.Append($" unlock {amount}: {Plan(BridgePoolUnlockService.ComputeUnlockAllocationPlan(amount, height, Minter.Address))};");
+                    seen.Append($" unlock {text}: {Plan(BridgePoolUnlockService.ComputeUnlockAllocationPlan(amount, height, Minter.Address))};");
                     seen.Append($" none={BridgePoolUnlockService.NoUnlockPlanOnChain(amount, height, Minter.Address)}\n");
                 }
                 Assert.Equal(PlannerVectors, seen.ToString());
