@@ -1794,11 +1794,11 @@ namespace VerifiedXCore
         /// request (VBTC_V2_S3C_VAULT_MOVE, refused while a withdrawal of the vault is pinned) makes the key due, the owner
         /// leads the key ceremony, the chain records the new key as it records any re-key, and the old key's holders sweep
         /// its coins to it (BtcVaultKeys.MoveRequestRefusal, Refusal). Below it an S3C vault's key is never replaced, so a
-        /// retiring pool left its vault with no way out once the pool's bonds released. Unset (long.MaxValue) on mainnet
-        /// and testnet; on a restarted mainnet its genesis. Testnet value in GlobalsNetworkHeights.
+        /// retiring pool left its vault with no way out once the pool's bonds released. Unset (long.MaxValue) on mainnet;
+        /// on a restarted mainnet its genesis. On testnet with the report-v3 rules. Testnet value in GlobalsNetworkHeights.
         /// </summary>
         public static long S3CVaultMoveHeight = long.MaxValue;
-        public const long S3CVaultMoveTestnetHeight = long.MaxValue;
+        public const long S3CVaultMoveTestnetHeight = 420_700L;
         /// <summary>
         /// The membership anchor record itself, as JSON, shipped in the release beside its hash
         /// (<see cref="MembershipAnchorRecordHash"/>): every producer can carry it (MembershipChain.AttachPending), so the

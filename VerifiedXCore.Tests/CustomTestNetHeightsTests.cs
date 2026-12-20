@@ -671,7 +671,7 @@ namespace VerifiedXCore.Tests
             Globals.ApplyNetworkHeights();
             foreach (var gate in gates) Assert.Equal(long.MaxValue, Gate(gate));
             StartTestnetNode(new Config.Config { TestNet = true });
-            foreach (var gate in gates) Assert.Equal(gate is nameof(Globals.BaseBurnFloorHeight) or nameof(Globals.S3CVaultMoveHeight) ? long.MaxValue : 420_700L, Gate(gate));
+            foreach (var gate in gates) Assert.Equal(gate == nameof(Globals.BaseBurnFloorHeight) ? long.MaxValue : 420_700L, Gate(gate));
             StartTestnetNode(new Config.Config { TestNet = true, TestNetName = "marigold" });
             foreach (var gate in gates) Assert.Equal(Globals.CustomTestNetReportV3RulesHeight, Gate(gate));
             Assert.True(Globals.CustomTestNetReportV3RulesHeight > Globals.CustomTestNetSecondCheckRulesHeight);
