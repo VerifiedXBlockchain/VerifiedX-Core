@@ -172,7 +172,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>Why a bridge exit transaction is refused under these rules; null when it is not refused here.</summary>
-        public static string? ExitRefusal(Transaction tx)
+        public static string? ExitRefusal(Transaction tx, long? height = null)
         {
             try
             {
@@ -185,7 +185,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         if (data["Allocations"] is JArray && AllocationFieldsRefusal(data["Allocations"]) is { } fields) return fields;
                         // From ExitHolderControlHeight a burn whose holder cancelled its exit is refunded, never exited.
                         if (data["BaseBurnTxHash"]?.Type == JTokenType.String
-                            && ExitCancelledByHolder(data["BaseBurnTxHash"]!.ToObject<string>(), (Globals.LastBlock?.Height ?? 0) + 1))
+                            && ExitCancelledByHolder(data["BaseBurnTxHash"]!.ToObject<string>(), height ?? (Globals.LastBlock?.Height ?? 0) + 1))
                             return "The holder of this burn cancelled its exit: it is refunded, not exited.";
                         var allocations = data["Allocations"]?.ToObject<List<PoolUnlockAllocation>>();
                         if (allocations == null || allocations.Count == 0)
