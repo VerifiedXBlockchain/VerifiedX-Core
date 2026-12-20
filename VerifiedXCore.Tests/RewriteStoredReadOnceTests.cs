@@ -251,16 +251,24 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(5, Reads(stored));
             }
 
-            // Through VerifyTX: refused by the budget on every attempt, at admission and in a block.
+            // Through VerifyTX: refused by the budget on every attempt, at admission and in a block. Every rule that reads the
+            // body (whether it is a vault's, before its royalty) takes the kept stop at admission: the body is read at most
+            // once at admission over all the attempts, and in a block on each one.
             TipAtGate();
+            long admissionReads = 0;
             for (var attempt = 0; attempt < 3; attempt++)
             {
+                var before = Reads(stored);
                 var (ok, why) = await Admit(Call("Update()", uid, "", _owner, _owner.Address));
                 Assert.False(ok, $"attempt {attempt}");
                 Assert.StartsWith(BudgetRefusal, why);
+                admissionReads += Reads(stored) - before;
+                Assert.True(admissionReads <= 1, $"read {admissionReads} times at admission by attempt {attempt}");
+                before = Reads(stored);
                 var (okBlock, whyBlock) = await InBlock(Call("Update()", uid, "", _owner, _owner.Address), Gate);
                 Assert.False(okBlock, $"attempt {attempt} in a block");
                 Assert.StartsWith(BudgetRefusal, whyBlock);
+                Assert.True(Reads(stored) > before, $"not read in a block on attempt {attempt}");
             }
         }
 
