@@ -147,19 +147,17 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// A held ceremony of 160 participants (a commitment set of about 2 MB), driven through the FROST server. A body
-        /// without headers from another network than the one the ceremony was started from is refused unread. One from the
-        /// start endpoint, sent slowly, is read in the ceremony's own room, not in the room callers that are not validators
-        /// share, and a second while it is read is refused unread. A body whose headers are signed by another key,
-        /// or by the leader for another validator, is refused unread. The leader's own signed body is read meanwhile, and a
-        /// copy of its headers is refused unread, while it is read and after. Bodies without headers are taken only while
-        /// the ceremony still needs one beside the leader's own: past that they are refused unread, and the leader's next
-        /// signed body is still read.
+        /// A held ceremony of 160 participants (a commitment set of about 2 MB), its start signed in full, driven through the
+        /// FROST server. A body without headers is refused unread, from any network, the one the ceremony was started from
+        /// too. A body whose headers are signed by another key, or by the leader for another validator, is refused unread.
+        /// The leader's own signed body is read in the ceremony's own room, not in the room callers that are not validators
+        /// share, and a copy of its headers is refused unread, while it is read and after. The leader's signed bodies are
+        /// taken up to what the ceremony needs, and past that refused unread.
         /// </summary>
         [Theory]
         [InlineData("round2", FrostCeremonyPostAuth.Round2Step, FrostCeremonyPostAuth.Round2BodiesPerSession)]
         [InlineData("shares", FrostCeremonyPostAuth.SharesStep, FrostCeremonyPostAuth.ShareBatchesPerSession)]
-        public async Task CeremonyBodiesWithOrWithoutHeaders_AreHeldToTheCeremonysNeedAndRoom_AndTheLeadersSignedBodyIsRead(string route, string step, int need)
+        public async Task CeremonyBodies_AreReadOnlyFoundSignedByTheCeremonysKey_AndHeldToItsNeedAndRoom(string route, string step, int need)
         {
             using var server = await ParticipantServer();
             using var gate = new SignedStartsFrom(Globals.LastBlock.Height + 1);
@@ -174,22 +172,19 @@ namespace VerifiedXCore.Tests
             void Read(bool r) => wasRead = r;
             try
             {
-                // Without headers, from another network than the one the ceremony was started from: refused unread.
+                // Without headers, from another network or from the one the ceremony was started from: refused unread.
                 Assert.Equal(StatusCodes.Status403Forbidden, await Post(server, limits, "203.0.0.1", path, body, null, Read));
                 Assert.False(wasRead);
-                // From the endpoint it was started from (a leader on an earlier build): read in the ceremony's room, nothing
-                // in the room outsiders share; a second while it is read is refused unread.
-                Assert.Null(await Post(server, limits, StartedFrom, path, body, null));
-                Assert.Equal(0, limits.Bodies.CountedInSharedRooms());
-                Assert.Equal(StatusCodes.Status503ServiceUnavailable, await Post(server, limits, StartedFrom, path, body, null, Read));
+                Assert.Equal(StatusCodes.Status403Forbidden, await Post(server, limits, StartedFrom, path, body, null, Read));
                 Assert.False(wasRead);
                 // Signed by another key, or by the leader for another validator: refused unread.
                 Assert.Equal(StatusCodes.Status403Forbidden, await Post(server, limits, "203.0.9.1", path, body, PostHeaders(step, session.SessionId, Unfunded), Read));
                 Assert.False(wasRead);
                 Assert.Equal(StatusCodes.Status403Forbidden, await Post(server, limits, "203.0.10.1", path, body, PostHeaders(step, session.SessionId, Leader, receiver: "xAnotherValidator"), Read));
                 Assert.False(wasRead);
-                // The leader's own, signed for this validator: read meanwhile; a copy of its headers is refused unread.
+                // The leader's own, signed for this validator: read in the ceremony's room; a copy of its headers is refused unread.
                 Assert.Null(await Post(server, limits, "192.0.2.7", path, body, leaders));
+                Assert.Equal(0, limits.Bodies.CountedInSharedRooms());
                 Assert.Equal(StatusCodes.Status409Conflict, await Post(server, limits, "198.18.0.1", path, body, leaders, Read));
                 Assert.False(wasRead);
             }
@@ -197,17 +192,13 @@ namespace VerifiedXCore.Tests
             Assert.Equal(StatusCodes.Status409Conflict, await Post(server, limits, "198.18.0.2", path, body, leaders, Read, hold: false));
             Assert.False(wasRead);
 
-            // Without headers, one after another, until the ceremony has what it needs beside the leader's one: then refused unread.
-            for (var i = 2; i < need; i++)
+            for (var i = 1; i < need; i++)
             {
-                await Post(server, limits, StartedFrom, path, body, null, Read, hold: false);
+                await Post(server, limits, StartedFrom, path, body, PostHeaders(step, session.SessionId, Leader), Read, hold: false);
                 Assert.True(wasRead, $"body {i}");
             }
-            Assert.Equal(StatusCodes.Status429TooManyRequests, await Post(server, limits, StartedFrom, path, body, null, Read, hold: false));
+            Assert.Equal(StatusCodes.Status429TooManyRequests, await Post(server, limits, StartedFrom, path, body, PostHeaders(step, session.SessionId, Leader), Read, hold: false));
             Assert.False(wasRead);
-            // The leader's signed bodies are not held to what bodies without headers took.
-            await Post(server, limits, StartedFrom, path, body, PostHeaders(step, session.SessionId, Leader), Read, hold: false);
-            Assert.True(wasRead);
             Assert.Equal(0, limits.Bodies.Counted());
         }
 
@@ -254,14 +245,14 @@ namespace VerifiedXCore.Tests
             Assert.Equal(StatusCodes.Status429TooManyRequests, await Post(server, limits, StartedFrom, path, body, PostHeaders(step, session.SessionId, Leader), Read, hold: false));
             Assert.False(wasRead);
             // Nor one without headers, even from where the ceremony was started.
-            Assert.Equal(StatusCodes.Status429TooManyRequests, await Post(server, limits, StartedFrom, path, body, null, Read, hold: false));
+            Assert.Equal(StatusCodes.Status403Forbidden, await Post(server, limits, StartedFrom, path, body, null, Read, hold: false));
             Assert.False(wasRead);
         }
 
         /// <summary>
         /// Once this validator has made its Round 2 the route answers with what it made, but the body's shape is still read
-        /// before the route runs: such a body is held as any other, in the ceremony's room and one at a time, and none of it
-        /// is counted in the room outsiders share.
+        /// before the route runs: such a body is held as any other, found signed, in the ceremony's room and one at a time,
+        /// and none of it is counted in the room outsiders share.
         /// </summary>
         [Fact]
         public async Task ARound2PostAfterRound2WasMadeHere_IsHeldAsAnyOther_OutsideTheSharedRoom()
@@ -278,16 +269,16 @@ namespace VerifiedXCore.Tests
             var wasRead = true;
             try
             {
-                Assert.Null(await Post(server, limits, StartedFrom, path, body, null));
+                Assert.Null(await Post(server, limits, StartedFrom, path, body, PostHeaders(FrostCeremonyPostAuth.Round2Step, session.SessionId, Leader)));
                 Assert.Equal(0, limits.Bodies.CountedInSharedRooms());
-                Assert.Equal(StatusCodes.Status503ServiceUnavailable, await Post(server, limits, StartedFrom, path, body, null, r => wasRead = r));
+                Assert.Equal(StatusCodes.Status503ServiceUnavailable, await Post(server, limits, StartedFrom, path, body, PostHeaders(FrostCeremonyPostAuth.Round2Step, session.SessionId, Leader), r => wasRead = r));
                 Assert.False(wasRead);
             }
             finally { ServePosts(); }
         }
 
         /// <summary>
-        /// A control, not a test of an attack: the leader's real Round 2 set carrying the post headers, on a connection placed
+        /// A control: the leader's real Round 2 set carrying the post headers, on a connection placed
         /// as an outsider's, is taken by the route as before, and this validator makes its Round 2 from it.
         /// </summary>
         [Fact]
@@ -534,9 +525,10 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// A busy coordinator's node (a web wallet's) running sixteen ceremonies of sixteen owners at once, from the endpoint
-        /// it started them from, each read every 2 s for a minute: every read is answered. That is all the network's count;
-        /// its next read waits for the minute, and reads from another network than the start endpoint's are counted apart.
+        /// A busy node running sixteen ceremonies of sixteen leaders at once, each leader's own key on it (no delegated
+        /// coordinator, no bond), each read every 2 s for a minute: every read is answered. That is all the network's count
+        /// for signers that cost nothing to make; its next read waits for the minute, and reads from another network are
+        /// counted apart.
         /// </summary>
         [Fact]
         public async Task HonestConcurrentCeremoniesFromOneNetwork_AtTheCaps_AllPass()
@@ -695,50 +687,6 @@ namespace VerifiedXCore.Tests
                 });
                 Assert.True(status != HttpStatusCode.TooManyRequests && status != HttpStatusCode.Forbidden, $"{status} {body}");
             }
-        }
-
-        /// <summary>
-        /// A web wallet's attempt its owner signed alone (below the signed-start height): a copy of its start, sent by
-        /// someone that received it, arrives here first. The coordinator's own start is then the same start again, from
-        /// another endpoint: its Round 2 set is still taken, and this validator makes its Round 2 from it. From then on the
-        /// ceremony's endpoint is the coordinator's, and the copier's share batch is refused.
-        /// </summary>
-        [Fact]
-        public async Task ACopiedStartArrivingFirst_DoesNotKeepTheCoordinatorOfAnOwnerSignedAttemptOut()
-        {
-            using var server = await ParticipantServer();
-            using var gate = new SignedStartsFrom(Globals.LastBlock.Height + 1_000);
-            const string copier = "198.18.9.9";
-            var owner = Signers[3];
-            var start = UnsignedStart(Guid.NewGuid().ToString(), FrostDkgAttestation.NewContractUid(owner.Address), owner);
-            var (copyStatus, copyBody) = await SendFrom(server, copier, "POST", "/frost/dkg/start", body: JsonConvert.SerializeObject(start));
-            Assert.True(copyStatus == HttpStatusCode.OK, copyBody);
-            _opened.Add(start.SessionId);
-            var (ownStatus, ownBody) = await SendFrom(server, StartedFrom, "POST", "/frost/dkg/start", body: JsonConvert.SerializeObject(start));
-            Assert.True(ownStatus == HttpStatusCode.OK, ownBody);
-            var session = FrostSessionStorage.DKGSessions[start.SessionId];
-            Assert.False(session.LeaderSigned);
-            Assert.Equal(copier, session.StartRemoteIp);
-
-            // The coordinator's Round 2 set, without a signature (its owner signed nothing more).
-            var sorted = session.ParticipantAddresses.OrderBy(a => a, StringComparer.Ordinal).ToList();
-            var minSigners = (ushort)FrostDkgAttestation.CeremonyThreshold(sorted.Count, session.RequiredThreshold, session.RekeyOf);
-            var set = new Dictionary<string, string>(StringComparer.Ordinal);
-            for (var i = 0; i < sorted.Count; i++)
-            {
-                if (sorted[i] == Globals.ValidatorAddress) { set[sorted[i]] = session.Round1Commitments[sorted[i]]; continue; }
-                var (commitment, _, error) = FrostNative.DKGRound1Generate((ushort)(i + 1), (ushort)sorted.Count, minSigners);
-                Assert.Equal(FrostNative.SUCCESS, error);
-                set[sorted[i]] = commitment;
-            }
-            var (round2Status, round2Body) = await SendFrom(server, StartedFrom, "POST", $"/frost/dkg/round2/{start.SessionId}", body: JsonConvert.SerializeObject(set));
-            Assert.True(round2Status == HttpStatusCode.OK, round2Body);
-            Assert.False(string.IsNullOrEmpty(session.Round2Secret));
-            Assert.Equal(StartedFrom, session.StartRemoteIp);
-
-            var (copierStatus, copierBody) = await SendFrom(server, copier, "POST", $"/frost/dkg/shares/{start.SessionId}", body: "{}");
-            Assert.True(copierStatus == HttpStatusCode.Forbidden, copierBody);
-            Assert.Contains("endpoint that started it", copierBody);
         }
 
         /// <summary>
