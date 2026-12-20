@@ -665,7 +665,7 @@ namespace VerifiedXCore.Tests
         [Fact]
         public void ReportV3Rules_AreUnsetOnMainnet_SetOnTestnetButTheBaseBurnFloor_AndStartTogetherOnMarigold()
         {
-            var gates = new[] { nameof(Globals.CsReportV3RulesHeight), nameof(Globals.BridgeLockIdClaimHeight), nameof(Globals.TransferInputsCapHeight), nameof(Globals.StalledReportEvidenceHeight), nameof(Globals.CommitmentFormatV3Height), nameof(Globals.BaseListReferenceRuleHeight), nameof(Globals.CeremonyLivenessHeight), nameof(Globals.ContractBlockReadBudgetHeight), nameof(Globals.VaultAccountingV3Height), nameof(Globals.BridgeBurnOutcomeHeight), nameof(Globals.BridgeGiveBackMinimumHeight), nameof(Globals.BaseBurnFloorHeight), nameof(Globals.ReportV3RemainderRulesHeight), nameof(Globals.BlockHashV2Height), nameof(Globals.ShieldContractsNamedHeight), nameof(Globals.PrivateTxEntryLimitsHeight), nameof(Globals.TransparentContractsNamedHeight), nameof(Globals.TypeDefinedFieldsHeight), nameof(Globals.S3CVaultMoveHeight), nameof(Globals.CommitmentAccumulatorHeight), nameof(Globals.ExitHolderControlHeight), nameof(Globals.ClockedReturnReferenceHeight), nameof(Globals.StoredBodyReadCountHeight), nameof(Globals.BackingFourInputsHeight), nameof(Globals.KeptSeatsHoldJoinsHeight) };
+            var gates = new[] { nameof(Globals.CsReportV3RulesHeight), nameof(Globals.BridgeLockIdClaimHeight), nameof(Globals.TransferInputsCapHeight), nameof(Globals.StalledReportEvidenceHeight), nameof(Globals.CommitmentFormatV3Height), nameof(Globals.BaseListReferenceRuleHeight), nameof(Globals.CeremonyLivenessHeight), nameof(Globals.ContractBlockReadBudgetHeight), nameof(Globals.VaultAccountingV3Height), nameof(Globals.BridgeBurnOutcomeHeight), nameof(Globals.BridgeGiveBackMinimumHeight), nameof(Globals.BaseBurnFloorHeight), nameof(Globals.ReportV3RemainderRulesHeight), nameof(Globals.BlockHashV2Height), nameof(Globals.ShieldContractsNamedHeight), nameof(Globals.PrivateTxEntryLimitsHeight), nameof(Globals.TransparentContractsNamedHeight), nameof(Globals.TypeDefinedFieldsHeight), nameof(Globals.S3CVaultMoveHeight), nameof(Globals.CommitmentAccumulatorHeight), nameof(Globals.ExitHolderControlHeight) };
             Globals.IsTestNet = false;
             Globals.IsCustomTestNet = false;
             Globals.ApplyNetworkHeights();
@@ -675,6 +675,26 @@ namespace VerifiedXCore.Tests
             StartTestnetNode(new Config.Config { TestNet = true, TestNetName = "marigold" });
             foreach (var gate in gates) Assert.Equal(Globals.CustomTestNetReportV3RulesHeight, Gate(gate));
             Assert.True(Globals.CustomTestNetReportV3RulesHeight > Globals.CustomTestNetSecondCheckRulesHeight);
+        }
+
+        /// <summary>
+        /// The report-v3 follow-up rules merged after Marigold's build rolled out at the V3 height: unset on mainnet, with the
+        /// other report-v3 rules on testnet (420,700, not yet released), and on Marigold from a height of their own above the
+        /// V3 height, so no block Marigold made before running them is judged by them.
+        /// </summary>
+        [Fact]
+        public void ReportV3FollowUpRules_StartOnMarigoldAboveTheV3Height_AndWithTheOthersOnTestnet()
+        {
+            var gates = new[] { nameof(Globals.StoredBodyReadCountHeight), nameof(Globals.ClockedReturnReferenceHeight), nameof(Globals.KeptSeatsHoldJoinsHeight), nameof(Globals.BackingFourInputsHeight) };
+            Globals.IsTestNet = false;
+            Globals.IsCustomTestNet = false;
+            Globals.ApplyNetworkHeights();
+            foreach (var gate in gates) Assert.Equal(long.MaxValue, Gate(gate));
+            StartTestnetNode(new Config.Config { TestNet = true });
+            foreach (var gate in gates) Assert.Equal(420_700L, Gate(gate));
+            StartTestnetNode(new Config.Config { TestNet = true, TestNetName = "marigold" });
+            foreach (var gate in gates) Assert.Equal(Globals.CustomTestNetReportV3FollowUpRulesHeight, Gate(gate));
+            Assert.True(Globals.CustomTestNetReportV3FollowUpRulesHeight > Globals.CustomTestNetReportV3RulesHeight);
         }
 
         /// <summary>
