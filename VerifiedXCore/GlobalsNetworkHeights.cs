@@ -496,9 +496,10 @@ namespace VerifiedXCore
         public const long CustomTestNetSecondCheckRulesHeight = 145_000;
         /// <summary>
         /// The rules answering the third report of the outside review (Version 3): one height on Marigold for all of them.
-        /// Provisional: set from Marigold's tip on the day the release that carries them ships.
+        /// Set on 20 December 2026 from Marigold's tip (about 171,000, some 290 blocks an hour), so every node runs them
+        /// before the block they start at, ahead of the testnet release at 420,700. A seat change point (107,500 + 110 x 600).
         /// </summary>
-        public const long CustomTestNetReportV3RulesHeight = 200_000;
+        public const long CustomTestNetReportV3RulesHeight = 173_500;
         /// <summary>
         /// Marigold's height for the limits on reading a transaction's contract bodies (Globals.ContractReadLimitsHeight).
         /// Added with Marigold's tip about 111,500 on 11 December 2026, so a later block again: 120,000 leaves about a day
