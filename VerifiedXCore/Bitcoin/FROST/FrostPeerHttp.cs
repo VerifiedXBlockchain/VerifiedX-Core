@@ -1,11 +1,12 @@
 namespace VerifiedXCore.Bitcoin.FROST
 {
     /// <summary>
-    /// The HTTP clients this node uses to reach other validators' FROST servers. They share two connection pools, so
+    /// The HTTP clients this node uses to reach other validators' FROST servers. They share three connection pools, so
     /// that one node never opens more connections to one validator than <see cref="FrostConnectionLimits"/> gives a
     /// source: a request beyond a pool's size waits its turn here instead of being turned away there. Ceremony requests
-    /// (key generation and signing rounds, which can take long) have one pool; short requests (reachability, pins,
-    /// backups, Bitcoin reports and headers) have the other, so they never wait behind a ceremony. The wait counts
+    /// (key generation and signing rounds, which can take long) have one pool; short requests (pins, backups, Bitcoin
+    /// reports and headers) have another, so they never wait behind a ceremony; the reachability probe has its own, so it
+    /// never waits behind a slow short request and marks a working validator unreachable. The wait counts
     /// against the request's timeout: a node leading more ceremonies at once than a pool has connections may see the
     /// requests at the back of the line time out, where the validator would otherwise have turned them away.
     /// </summary>
@@ -15,9 +16,12 @@ namespace VerifiedXCore.Bitcoin.FROST
         public const int CeremonyConnectionsPerValidator = 10;
         /// <summary>Connections to one validator that short requests share.</summary>
         public const int ShortConnectionsPerValidator = 4;
+        /// <summary>Connections to one validator the reachability probe has to itself: a probe asks one cheap question.</summary>
+        public const int ProbeConnectionsPerValidator = 1;
 
         private static readonly SocketsHttpHandler Ceremonies = new() { MaxConnectionsPerServer = CeremonyConnectionsPerValidator, AllowAutoRedirect = false };
         private static readonly SocketsHttpHandler Short = new() { MaxConnectionsPerServer = ShortConnectionsPerValidator, AllowAutoRedirect = false };
+        private static readonly SocketsHttpHandler Probes = new() { MaxConnectionsPerServer = ProbeConnectionsPerValidator, AllowAutoRedirect = false };
 
         /// <summary>Tests only: the handler that short-request clients made while it is set go through, in place of the pool.</summary>
         internal static HttpMessageHandler? ShortHandlerForTests;
@@ -43,6 +47,13 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// </summary>
         public static HttpClient ForCeremonies(TimeSpan timeout, long maxResponseBytes = AnswerBytes) =>
             new HttpClient(Ceremonies, disposeHandler: false) { Timeout = timeout, MaxResponseContentBufferSize = maxResponseBytes };
+
+        /// <summary>
+        /// A client for the reachability probe (/health), on a pool of its own. Its timeout covers the wait for a free
+        /// connection, which only another probe can hold. An answer longer than <see cref="ShortAnswerBytes"/> fails it.
+        /// </summary>
+        public static HttpClient ForProbes(TimeSpan timeout) =>
+            new HttpClient(Probes, disposeHandler: false) { Timeout = timeout, MaxResponseContentBufferSize = ShortAnswerBytes };
 
         /// <summary>
         /// A client for short requests. Its timeout covers the wait for a free connection. With
