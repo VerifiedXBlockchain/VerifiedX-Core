@@ -26,8 +26,8 @@ namespace VerifiedXCore.Tests
     /// next request read the vault's free coins again), and the admission of one owner debit (it reads the vault's recent
     /// coins for what is not yet deep enough). Reports wall times and the coin rows read, through <see cref="CountedAttestStore"/>.
     ///
-    /// A measurement, run only when asked: set VFX_TIMING=1 (VFX_TIMING_COINS changes the 20,000). Without it the test
-    /// returns at once.
+    /// A measurement, run only when asked: set VFX_TIMING=1 (VFX_TIMING_COINS changes the 20,000, VFX_TIMING_WITHDRAWALS
+    /// the seven withdrawals of the block). Without it the test returns at once.
     /// </summary>
     [Collection("DbContextSequential")]
     public class TimingVaultCoinScanTests : BtcAttestTestBase
@@ -113,6 +113,7 @@ namespace VerifiedXCore.Tests
             if (Environment.GetEnvironmentVariable("VFX_TIMING") != "1")
                 return; // a measurement, run on request
             var coins = int.TryParse(Environment.GetEnvironmentVariable("VFX_TIMING_COINS"), out var asked) && asked > 0 ? asked : 20_000;
+            var withdrawals = int.TryParse(Environment.GetEnvironmentVariable("VFX_TIMING_WITHDRAWALS"), out var askedWithdrawals) && askedWithdrawals > 0 ? askedWithdrawals : 7;
             var counts = CountedAttestStore.Install();
             await Start();
             var vault = await CreateVault(H1 + 1, keyHolders: Signers);
@@ -126,8 +127,8 @@ namespace VerifiedXCore.Tests
             Assert.Equal(coins, BtcAttestStore.FreeCoinsOf(vault.Uid).Count);
             Assert.All(BtcAttestStore.FreeCoinsOf(vault.Uid).Take(3), c => Assert.True(c.RequiredDepthAtCredit > 0));
 
-            // ── Seven requests, each paid by one coin, in one block ──────────────────────────────────────────
-            var requests = Enumerable.Range(0, 7).Select(_ => Request(vault.Uid, 0.0001M)).ToArray();
+            // ── The requests (seven unless asked), each paid by one coin, in one block ────────────────────────
+            var requests = Enumerable.Range(0, withdrawals).Select(_ => Request(vault.Uid, 0.0001M)).ToArray();
             var height = Tip + 1;
             counts.Reset();
             var judge = Stopwatch.StartNew();
@@ -137,19 +138,19 @@ namespace VerifiedXCore.Tests
                 Assert.True(ok, why);
             }
             judge.Stop();
-            Report("block validation of the seven requests", judge, counts);
+            Report($"block validation of the {withdrawals} requests", judge, counts);
             counts.Reset();
             var apply = Stopwatch.StartNew();
             await Apply(height, requests);
             apply.Stop();
-            Report("block apply of the seven requests (each pinned on one coin)", apply, counts);
+            Report($"block apply of the {withdrawals} requests (each pinned on one coin)", apply, counts);
             foreach (var tx in requests)
             {
                 var row = BtcAttestStore.Withdrawal(BtcWithdrawals.RefOf(tx.Hash, vault.Uid))!;
                 Assert.Equal(VaultWithdrawalState.Pinned, row.State);
                 Assert.Single(Assert.Single(row.Pins).Inputs);
             }
-            Assert.Equal(coins - 7, BtcAttestStore.FreeCoinsOf(vault.Uid).Count);
+            Assert.Equal(coins - withdrawals, BtcAttestStore.FreeCoinsOf(vault.Uid).Count);
 
             // ── One owner debit at admission: first after the block's writes, then again with nothing written ───
             var debit = Transfer(vault.Uid, 0.0001M);
