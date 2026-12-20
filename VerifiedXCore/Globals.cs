@@ -1759,6 +1759,14 @@ namespace VerifiedXCore
         public static long ContractBlockReadBudgetHeight = long.MaxValue;
         public const long ContractBlockReadBudgetTestnetHeight = 420_700L;
         /// <summary>
+        /// From this height a seat that comes back into P with its exit clock still running (one that went out and queued
+        /// again on the same clock) is counted in the seats' reference as it sits in P, and does not raise it as a new seat
+        /// does: raised, a coalition taking turns through the queue held the reference above P, and ceremonies stopped for
+        /// good. Unset (long.MaxValue) on mainnet and testnet. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long ClockedReturnReferenceHeight = long.MaxValue;
+        public const long ClockedReturnReferenceTestnetHeight = 420_700L;
+        /// <summary>
         /// From this height a vault's books follow what can happen to them: a coin credited by a backfill in a Bitcoin block
         /// whose credits ask more than the usual depth waits the most depth (later blocks were fixed without its credit); a
         /// payment settled by a transaction the chain did not fix adds nothing to the sweep-rate ring; and the fees a sweep
