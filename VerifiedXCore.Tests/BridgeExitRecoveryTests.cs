@@ -152,14 +152,15 @@ namespace VerifiedXCore.Tests
         [Fact]
         public void OnlyAPoolUnlockTheChainHasSurelyLost_IsReopened()
         {
-            void Seen(ProcessedBurnRecord r) { r.RedemptionSeenAtBlock = 990; r.CompletionVfxTxHash = "tx-" + r.BaseBurnTxHash[^2..]; }
+            var B = RedemptionWatchBlocks + 1_000;                               // the checks, far enough up that a watch can be over
+            void Seen(ProcessedBurnRecord r) { r.RedemptionSeenAtBlock = B - 10; r.CompletionVfxTxHash = "tx-" + r.BaseBurnTxHash[^2..]; }
             var lost = Track(20, BurnExitType.VfxPoolUnlock, BurnExitStatus.Complete, Seen);
             var held = Track(21, BurnExitType.VfxPoolUnlock, BurnExitStatus.Complete, Seen);
             var backInMempool = Track(22, BurnExitType.VfxPoolUnlock, BurnExitStatus.Complete, Seen);
             var unread = Track(23, BurnExitType.VfxPoolUnlock, BurnExitStatus.Complete, Seen);
             var bitcoinExit = Track(24, BurnExitType.BtcExit, BurnExitStatus.Complete, Seen);
-            var ownSendWaiting = Track(25, BurnExitType.VfxPoolUnlock, BurnExitStatus.Complete, r => { Seen(r); r.CompletionBroadcastAtBlock = 998; });
-            var settled = Track(26, BurnExitType.VfxPoolUnlock, BurnExitStatus.Complete, r => { Seen(r); r.RedemptionSeenAtBlock = 1_000 - RedemptionWatchBlocks - 1; });
+            var ownSendWaiting = Track(25, BurnExitType.VfxPoolUnlock, BurnExitStatus.Complete, r => { Seen(r); r.CompletionBroadcastAtBlock = B - 2; });
+            var settled = Track(26, BurnExitType.VfxPoolUnlock, BurnExitStatus.Complete, r => { Seen(r); r.RedemptionSeenAtBlock = B - RedemptionWatchBlocks - 1; });
             var missingOnce = Track(27, BurnExitType.VfxPoolUnlock, BurnExitStatus.Complete, Seen);
 
             var missingOnceIsBack = false;
@@ -168,13 +169,13 @@ namespace VerifiedXCore.Tests
                 inMempool: tx => tx == backInMempool.CompletionVfxTxHash,
                 stateIsSettled: () => true);
 
-            Assert.Equal(0, Check(1_000)); // first found missing: noted only
+            Assert.Equal(0, Check(B)); // first found missing: noted only
             missingOnceIsBack = true;      // a read that came back empty once, the redemption is there again
-            Assert.Equal(1, Check(1_000 + RedemptionMissingBlocks));
+            Assert.Equal(1, Check(B + RedemptionMissingBlocks));
 
             Assert.Equal(BurnExitStatus.Pending, lost.Status);
             Assert.All(new[] { held, backInMempool, unread, bitcoinExit, ownSendWaiting, settled, missingOnce }, r => Assert.Equal(BurnExitStatus.Complete, r.Status));
-            Assert.Equal(0, Check(1_010 + RedemptionMissingBlocks));
+            Assert.Equal(0, Check(B + 10 + RedemptionMissingBlocks));
             Assert.Equal(BurnExitStatus.Complete, missingOnce.Status); // its count started over
             Assert.Equal(0, settled.RedemptionSeenAtBlock);              // its watch over, read held once more: let go
         }
@@ -262,7 +263,7 @@ namespace VerifiedXCore.Tests
             {
                 if (BlockchainData.GetBlockByHeight(0) == null)                       // the chain is named by its block 0
                     BlockData.GetBlocks().Insert(new Block { Height = 0, Hash = "genesis-" + _run, Transactions = new List<Transaction>() });
-                Globals.LastBlock = new Block { Height = 3_000 };
+                Globals.LastBlock = new Block { Height = 1_000 + RedemptionWatchBlocks + 2_000 };   // the unlock is past the plain watch
                 var burn = Burn(33);
                 var unlock = new Transaction
                 {
@@ -275,18 +276,19 @@ namespace VerifiedXCore.Tests
                 var record = ProcessedBurnForTests(burn);
                 if (!enforced)
                 {
-                    Assert.Null(record);                                             // 2,000 blocks back: not read
+                    Assert.Null(record);                                             // past the plain watch: not read
                     return;
                 }
                 Assert.NotNull(record);
                 Assert.Equal(1_000, record!.RedemptionSeenAtBlock);                  // watched again
-                Assert.Equal(0, CatchUpScanFrom(3_000));
+                var far = 2_001 + RedemptionWatchBlocks + 1_000;
+                Assert.Equal(0, CatchUpScanFrom(far));
 
                 // With block 2,000 final, the reading starts above it.
                 VerifiedXCore.Services.Finality.NoteFinal(2_000, "final-2000");
-                Assert.Equal(2_001, CatchUpScanFrom(3_000));
-                Assert.Equal(2_001, CatchUpScanFrom(3_000 + 2_000));                 // every block above it, however many
-                Assert.Equal(2_300 - RedemptionWatchBlocks, CatchUpScanFrom(2_300));   // and never fewer than the last 500
+                Assert.Equal(2_001, CatchUpScanFrom(far));
+                Assert.Equal(2_001, CatchUpScanFrom(far + 2_000));                   // every block above it, however many
+                Assert.Equal(Math.Max(0, 2_300 - RedemptionWatchBlocks), CatchUpScanFrom(2_300));   // and never fewer than the plain watch
             }
             finally { (Globals.FinalityEnforceHeight, DbContext.DB_Config) = (prior, priorConfig); }
         }

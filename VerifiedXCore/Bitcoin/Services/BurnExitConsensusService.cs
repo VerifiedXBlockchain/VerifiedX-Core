@@ -2458,8 +2458,13 @@ namespace VerifiedXCore.Bitcoin.Services
         private static bool InThisMempool(string txHash) =>
             !string.IsNullOrEmpty(txHash) && TransactionData.GetPool().FindOne(x => x.Hash == txHash) != null;
 
-        /// <summary>VFX blocks after a pool unlock's redemption was seen on chain during which it is watched for a reorganisation.</summary>
-        internal const long RedemptionWatchBlocks = 500;
+        /// <summary>
+        /// VFX blocks after a pool unlock's redemption was seen on chain during which it is watched for a reorganisation, below
+        /// Globals.FinalityEnforceHeight (from it the watch lasts until the block is final). About a day: no rule bounds how deep
+        /// a reorganisation goes there, and 500 left a redemption a deeper one removed unpaid. The startup catch-up reads this
+        /// many blocks back.
+        /// </summary>
+        internal const long RedemptionWatchBlocks = 7_200;
 
         /// <summary>VFX blocks the chain must be found without a redemption, twice, before its unlock is voted on again.</summary>
         internal const long RedemptionMissingBlocks = 3;
