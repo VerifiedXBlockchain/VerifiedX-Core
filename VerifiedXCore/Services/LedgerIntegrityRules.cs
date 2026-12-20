@@ -2572,6 +2572,17 @@ namespace VerifiedXCore.Services
         public const string CarriedReadOverBudget = "The contract code the block's transactions carry costs more to read than a block may";
 
         /// <summary>
+        /// At admission, from <see cref="Globals.ContractBlockReadBudgetHeight"/>: why one transaction's carried-body read work
+        /// of <paramref name="units"/> is more than a block's producer takes (nine tenths of the cap,
+        /// <see cref="WithinContractReadBudget"/>); null when it is not. Admitted up to the whole cap, one between the two was
+        /// never taken into a block and was verified again on every block until it aged out. Blocks keep the whole cap.
+        /// </summary>
+        public static string? CarriedReadOverAdmissionRoom(long units, long height) =>
+            height >= Globals.ContractBlockReadBudgetHeight && units > Globals.MaxBlockContractReadWork / 10 * 9
+                ? $"{CarriedReadOverBudget}: {units} units, at most {Globals.MaxBlockContractReadWork / 10 * 9} for one transaction to be admitted (a block's producer takes nine tenths of {Globals.MaxBlockContractReadWork})."
+                : null;
+
+        /// <summary>
         /// From <see cref="Globals.ContractBlockReadBudgetHeight"/>: why carried-body read work of <paramref name="units"/>
         /// (one transaction's, or a block's so far) is more than a block at <paramref name="height"/> may hold; null when it is not.
         /// </summary>

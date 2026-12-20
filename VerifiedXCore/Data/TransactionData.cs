@@ -785,6 +785,10 @@ namespace VerifiedXCore.Data
             return result;
         }
 
+        /// <summary>Transactions a pool pass left for a later block because the block's contract read allowance was spent (tests).</summary>
+        internal static long LeftForReadsForTests => Interlocked.Read(ref _leftForReadsForTests);
+        private static long _leftForReadsForTests;
+
         public static async Task<List<Transaction>> ProcessTxPool()
         {
             // Block proposal: an owner debit whose Bitcoin deposit no Electrum server can confirm is left out of this
@@ -866,6 +870,18 @@ namespace VerifiedXCore.Data
             var adnrNameList = new List<string>();
             var btcNameAddressList = new HashSet<string>(StringComparer.OrdinalIgnoreCase); // as the name table matches addresses
 
+            // The block's contract read allowance (Globals.ContractBlockReadBudgetHeight: nine tenths of the cap, as
+            // LedgerIntegrityRules.WithinContractReadBudget takes it), spent as the pool is verified: once it is used up, a
+            // transaction carrying contract data is left in the pool for a later block without being verified, and so is
+            // every later one of a sender with one left. Applied only after the whole pool was verified, a pool of heavy
+            // contract bodies cost every producer the reading of all of them, on every block.
+            var readRoom = (Globals.LastBlock?.Height ?? 0) + 1 >= Globals.ContractBlockReadBudgetHeight ? Globals.MaxBlockContractReadWork / 10 * 9 : long.MaxValue;
+            long readUsed = 0;
+            var readLeftSenders = new HashSet<string>(StringComparer.Ordinal);
+            static bool CarriesContractData(Transaction t) => t.Data != null
+                && !PrivateTransactionTypes.IsPrivateTransaction(t.TransactionType)
+                && !VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(t.TransactionType);
+
             if(sizedMempoolList.Count() > 0)
             {
                 foreach (var tx in sizedMempoolList)
@@ -874,6 +890,14 @@ namespace VerifiedXCore.Data
                     {
                         var txExist = approvedMemPoolList.Exists(x => x.Hash == tx.Hash);
                         var queuedTxExist = queuedMempoolTxList.Exists(x => x.Hash == tx.Hash);
+
+                        if (!txExist && !queuedTxExist && readRoom != long.MaxValue
+                            && (readLeftSenders.Contains(tx.FromAddress ?? "") || (readUsed >= readRoom && CarriesContractData(tx))))
+                        {
+                            readLeftSenders.Add(tx.FromAddress ?? "");
+                            Interlocked.Increment(ref _leftForReadsForTests);
+                            continue; // stays in the pool for a later block
+                        }
 
                         if (!txExist && !queuedTxExist)
                         {
@@ -1347,7 +1371,28 @@ namespace VerifiedXCore.Data
                                     // which defers); here it would DELETE a valid transaction whose sibling overspends.
                                     var dblspndChk = await DoubleSpendReplayCheck(tx, skipDebitGuard: true);
                                     var isCraftedIntoBlock = await HasTxBeenCraftedIntoBlock(tx);
-                                    var txVerify = await TransactionValidatorService.VerifyTX(tx);
+                                    (bool, string) txVerify;
+                                    long txReadUnits;
+                                    using (var readWork = VerifiedXCore.Trillium.ContractReadWork.Begin())
+                                    {
+                                        txVerify = await TransactionValidatorService.VerifyTX(tx);
+                                        txReadUnits = readWork.Units;
+                                    }
+                                    // Its contract reads take from the block's allowance; one that does not fit what is left
+                                    // waits in the pool for a later block, with the sender's later ones.
+                                    if (txVerify.Item1 && txReadUnits > 0 && readRoom != long.MaxValue)
+                                    {
+                                        if (txReadUnits > readRoom - readUsed)
+                                        {
+                                            // And the allowance counts as spent: verifying each later one only to find it does not
+                                            // fit either would read the whole pool again.
+                                            readUsed = readRoom;
+                                            readLeftSenders.Add(tx.FromAddress ?? "");
+                                            Interlocked.Increment(ref _leftForReadsForTests);
+                                            continue;
+                                        }
+                                        readUsed += txReadUnits;
+                                    }
 
                                     if (txVerify.Item1 && !dblspndChk && !isCraftedIntoBlock)
                                     {
