@@ -138,8 +138,13 @@ namespace VerifiedXCore.Services
                     var answer = await CasterDiscoveryService.FetchMembershipResponse(ip, -1);
                     // A lone election text for a rung that never opened here is left out before any of its signatures is verified:
                     // the history it was in has a gap there, and is no history (AsHistory).
+                    // That reads the stores: inside DbBackgroundWork once the answer is in (a close waits for it, not for the peer).
                     if (answer?.Records is { Count: > 0 } records && answer.HeadSeq >= 0)
-                        answers.Add((ip, records.Where(r => VreeElection.IncomingRefusal(r) == null).ToList()));
+                    {
+                        using var filtering = VerifiedXCore.Data.DbBackgroundWork.Enter();
+                        if (filtering.Entered)
+                            answers.Add((ip, records.Where(r => VreeElection.IncomingRefusal(r) == null).ToList()));
+                    }
                 }
                 catch { /* unreachable */ }
                 finally { gate.Release(); }

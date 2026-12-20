@@ -46,19 +46,16 @@ namespace VerifiedXCore.Privacy
             var caughtUp = false;
             await foreach (var block in _queue.Reader.ReadAllAsync())
             {
-                // Each block reads and writes the stores: inside DbBackgroundWork, so closing them waits for it. A block
-                // taken while a close is under way is passed over; the node closes them only at a chain-reference migration,
-                // before any block is applied.
-                if (!DbBackgroundWork.TryEnter()) continue;
-                try
+                // Each block scanned, queued or caught up, reads and writes the stores: inside DbBackgroundWork one block at a
+                // time, so closing them waits only for the block under way. A block taken while a close is under way is
+                // passed over, as is the rest of a catch-up; the next block catches up again from the last one scanned.
+                if (!caughtUp)
                 {
-                    if (!caughtUp)
-                    {
-                        caughtUp = true;
-                        CatchUp(block.Height);
-                    }
-                    Process(block);
+                    if (!CatchUp(block.Height)) continue;
+                    caughtUp = true;
                 }
+                if (!DbBackgroundWork.TryEnter()) { caughtUp = false; continue; }
+                try { Process(block); }
                 finally { DbBackgroundWork.Leave(); }
             }
         }
@@ -76,19 +73,27 @@ namespace VerifiedXCore.Privacy
         /// <summary>
         /// Blocks queued when the node stopped were never scanned, and wallets' LastScannedBlock moved on past them with
         /// later blocks (round 26 moved the scan off the block thread; round 27). After a restart the blocks between the
-        /// last one scanned and the first one queued are scanned first.
+        /// last one scanned and the first one queued are scanned first. False when a close of the stores stopped it.
         /// </summary>
-        private static void CatchUp(long firstQueued)
+        private static bool CatchUp(long firstQueued)
         {
-            var from = ProcessedThrough();
-            if (from < 0) return; // first run of this scanner: nothing recorded to catch up from
+            long from;
+            using (var reading = DbBackgroundWork.Enter())
+            {
+                if (!reading.Entered) return false;
+                from = ProcessedThrough();
+            }
+            if (from < 0) return true; // first run of this scanner: nothing recorded to catch up from
             for (var h = from + 1; h < firstQueued; h++)
             {
+                using var unit = DbBackgroundWork.Enter();
+                if (!unit.Entered) return false;
                 Block? block;
                 try { block = BlockchainData.GetBlockByHeight(h); } catch { block = null; }
                 if (block?.Transactions != null && block.Transactions.Any(t => t != null && PrivateTransactionTypes.IsPrivateTransaction(t.TransactionType)))
                     Process(block);
             }
+            return true;
         }
 
         private const string StateCollection = "priv_scanner_state";
