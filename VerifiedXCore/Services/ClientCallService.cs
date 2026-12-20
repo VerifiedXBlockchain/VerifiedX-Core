@@ -289,9 +289,12 @@ namespace VerifiedXCore.Services
         /// Downloads the assets of every accepted download that is due. Each pass over a download counts as one attempt and is
         /// saved with the time of the next one, so the wait between attempts grows and holds across restarts. A download
         /// still missing files after <see cref="AssetQueue.MaxDownloadAttempts"/> attempts, or one whose asset this node
-        /// refuses (its kind, its length, or no room to keep it), is parked: it is not attempted again on its own until the
-        /// owner asks for the download again.
+        /// refuses (its kind or its length), is parked: it is not attempted again on its own until the owner asks for the
+        /// download again. One refused only for want of room is tried again every <see cref="NoRoomRetry"/>, without counting
+        /// an attempt: parked, it stayed parked after the room was freed.
         /// </summary>
+        internal static TimeSpan NoRoomRetry = TimeSpan.FromMinutes(30);
+
         internal static async Task DownloadAcceptedAssetsAsync(LiteDB.ILiteCollection<AssetQueue> aqDB, DateTime now)
         {
             var aqCompleteList = aqDB.Find(x => x.IsComplete == true && x.IsDownloaded == false &&
@@ -312,6 +315,7 @@ namespace VerifiedXCore.Services
                     // Counted before the beacon is asked, so a pass the node does not live through still counts.
                     aqDB.UpdateSafe(aq);
                     var refused = false;
+                    var noRoomOnly = true;
                     //attempt to get file again. call out to beacon
                     var assetList = aq.MediaListJson != null ? JsonConvert.DeserializeObject<List<string>>(aq.MediaListJson) : null;
                     foreach (string asset in assetList ?? new List<string>())
@@ -330,6 +334,7 @@ namespace VerifiedXCore.Services
                             if (rsp.Refused)
                             {
                                 refused = true;
+                                noRoomOnly &= rsp.NoRoom;
                                 SCLogUtility.Log($"Asset download of {aq.SmartContractUID} parked: {asset} was refused ({rsp.Description}).", "ClientCallService.DownloadAcceptedAssetsAsync()");
                             }
                         }
@@ -344,7 +349,14 @@ namespace VerifiedXCore.Services
                     if (aq.IsDownloaded)
                         continue;
 
-                    if (refused)
+                    if (refused && noRoomOnly)
+                    {
+                        // No room to keep it: taken once room is freed, so tried again later; this pass is not counted.
+                        aq.Attempts = Math.Max(0, aq.Attempts - 1);
+                        aq.NextAttempt = DateTime.UtcNow.Add(NoRoomRetry);
+                        SCLogUtility.Log($"Asset download of {aq.SmartContractUID} waits for room in the node's asset storage; tried again at {aq.NextAttempt:u}.", "ClientCallService.DownloadAcceptedAssetsAsync()");
+                    }
+                    else if (refused)
                         aq.Attempts = AssetQueue.MaxDownloadAttempts;
                     else if (aq.Attempts >= AssetQueue.MaxDownloadAttempts)
                         SCLogUtility.Log($"Asset download of {aq.SmartContractUID} parked after {aq.Attempts} attempts.", "ClientCallService.DownloadAcceptedAssetsAsync()");

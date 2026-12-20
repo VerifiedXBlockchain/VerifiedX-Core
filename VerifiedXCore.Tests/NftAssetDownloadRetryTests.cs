@@ -206,18 +206,31 @@ namespace VerifiedXCore.Tests
             Assert.False(File.Exists(NFTAssetFileUtility.CreateNFTAssetPath("art.png", contract)));
         }
 
+        /// <summary>
+        /// With no room to keep the asset the beacon is not asked, and the download is not parked: it waits for room, is tried
+        /// again later without counting an attempt, and completes once room is freed. Parked, it stayed parked after the room
+        /// was freed.
+        /// </summary>
         [Fact]
-        public async Task NoRoomToKeepTheAsset_ParksTheDownloadAtOnce_WithoutAskingTheBeacon()
+        public async Task NoRoomToKeepTheAsset_WaitsForRoomWithoutAskingTheBeacon_AndCompletesOnceRoomIsFreed()
         {
             BeaconClient.MaxStoredAssetBytes = 0;
             AssetStorage.ForgetCount();
-            var (id, _) = Accepted();
+            var (id, contract) = Accepted();
 
-            await PassWhenDue();
+            for (var pass = 0; pass < AssetQueue.MaxDownloadAttempts + 2; pass++)
+                await PassWhenDue();
 
-            Assert.Equal(AssetQueue.MaxDownloadAttempts, Row(id).Attempts);
+            Assert.Equal(0, Row(id).Attempts);                                           // never counted, never parked
+            Assert.True(Row(id).NextAttempt > DateTime.UtcNow.AddMinutes(20));
             Assert.False(Row(id).IsDownloaded);
             Assert.Equal(0, _beacon.Requests);
+
+            BeaconClient.MaxStoredAssetBytes = long.MaxValue / 4;                        // room freed
+            AssetStorage.ForgetCount();
+            await PassWhenDue();
+            Assert.Equal(1, _beacon.Requests);
+            Assert.True(File.Exists(NFTAssetFileUtility.CreateNFTAssetPath("art.png", contract)));
         }
 
         [Fact]

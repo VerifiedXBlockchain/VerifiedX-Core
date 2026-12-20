@@ -428,7 +428,7 @@ namespace VerifiedXCore.Beacon
                     {
                         const string noRoom = "The node's NFT asset storage is full (NFTAssetStorageMaxMB, or the disk's free space)";
                         SCLogUtility.Log($"{noRoom}: {fileName} of {scUID} was not downloaded.", "BeaconClient.Receive_New()");
-                        return new BeaconResponse { Status = -1, Description = noRoom, Refused = true };
+                        return new BeaconResponse { Status = -1, Description = noRoom, Refused = true, NoRoom = true };
                     }
                     // Every byte written, and the file's and its folder's entries, are taken first from the count all
                     // downloads share (AssetStorage); nothing is asked of the beacon when the node keeps no more assets.
