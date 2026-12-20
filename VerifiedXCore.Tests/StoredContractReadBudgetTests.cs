@@ -323,6 +323,52 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A block whose carried bodies fit the cap but whose stored reads take it past is refused from the height, whether
+        /// this node had kept the stored bodies' features (warm) or reads them now (cold); the producer takes only what fits,
+        /// and the set it takes is within the cap.
+        /// </summary>
+        [Fact]
+        public async Task FromTheHeight_StoredReadsPastTheBlockCap_RefuseTheBlock_AndTheProducerTakesWhatFits()
+        {
+            var prior = (Globals.StoredBodyReadCountHeight, Globals.ContractBlockReadBudgetHeight, Globals.MaxBlockContractReadWork);
+            try
+            {
+                Globals.ContractBlockReadBudgetHeight = Gate;
+                TipAtGate();
+                var uids = Enumerable.Range(0, 2).Select(_ => NewUid()).ToList();
+                foreach (var uid in uids) Stored(EvolvingWithRoyalty(uid, "first"), uid, _owner.Address);
+                var evolves = uids.Select(uid => Evolve(uid, EvolvingWithRoyalty(uid, "evolved"))).ToList();
+
+                async Task<long> BlockOf(IEnumerable<Transaction> txs)
+                {
+                    using var block = VerifiedXCore.Trillium.ContractReadWork.Begin();
+                    foreach (var tx in txs) await InBlock(tx, Gate);
+                    return block.Units;
+                }
+
+                Globals.StoredBodyReadCountHeight = Gate + 1;
+                var carried = await BlockOf(evolves);                                        // the carried bodies alone
+                Globals.StoredBodyReadCountHeight = Gate;
+                foreach (var warm in new[] { false, true })
+                {
+                    if (!warm) LedgerIntegrityRules.ForgetStoredFeatureReads();
+                    var total = await BlockOf(evolves);
+                    Assert.True(total > carried);
+                    Globals.MaxBlockContractReadWork = (carried + total) / 2;                // the carried fit, the stored reads take it past
+                    Assert.Null(LedgerIntegrityRules.CarriedReadOverBlockBudget(carried, Gate));
+                    Assert.StartsWith(LedgerIntegrityRules.CarriedReadOverBudget, LedgerIntegrityRules.CarriedReadOverBlockBudget(total, Gate));
+
+                    if (!warm) LedgerIntegrityRules.ForgetStoredFeatureReads();
+                    var taken = LedgerIntegrityRules.WithinContractReadBudget(evolves, Gate);
+                    Assert.Single(taken);
+                    Assert.Null(LedgerIntegrityRules.CarriedReadOverBlockBudget(await BlockOf(taken), Gate));
+                    Globals.MaxBlockContractReadWork = prior.MaxBlockContractReadWork;
+                }
+            }
+            finally { (Globals.StoredBodyReadCountHeight, Globals.ContractBlockReadBudgetHeight, Globals.MaxBlockContractReadWork) = prior; }
+        }
+
+        /// <summary>
         /// A completion is read against the stored body only once the sale is shown to be its sender's: one from anyone but
         /// the buyer the listing names is refused on the listing alone, at admission and in a block, and the body is never
         /// run for it. The buyer's own completion still reads it (and is refused here for what the body costs).
