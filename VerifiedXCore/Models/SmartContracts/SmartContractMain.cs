@@ -550,12 +550,25 @@ namespace VerifiedXCore.Models.SmartContracts
         /// runs within a budget of its own (<see cref="VerifiedXCore.Trillium.ContractReadScope"/>), and a limit that stops
         /// it, of the budget or of a run, is thrown as ContractReadLimitException and refuses the transaction.
         /// </summary>
-        public static SmartContractMain GenerateSmartContractInMemory(string scText)
+        public static SmartContractMain GenerateSmartContractInMemory(string scText) => GenerateSmartContractInMemory(scText, out _);
+
+        /// <summary>
+        /// As <see cref="GenerateSmartContractInMemory(string)"/>, giving the read work its budget counted
+        /// (<see cref="VerifiedXCore.Trillium.ContractReadWork.UnitsOf"/>): 0 when it ran without one (no read budget open).
+        /// </summary>
+        internal static SmartContractMain GenerateSmartContractInMemory(string scText, out long readUnits)
         {
+            readUnits = 0;
             using var budget = VerifiedXCore.Trillium.ContractReadScope.BudgetForRead();
             if (budget == null)
                 return ReadInMemory(scText, null);
-            try { return ReadInMemory(scText, budget); }
+            try
+            {
+                var read = ReadInMemory(scText, budget);
+                var spent = budget.Spent;
+                readUnits = VerifiedXCore.Trillium.ContractReadWork.UnitsOf(spent.CompileWork, spent.CallWork, spent.Steps);
+                return read;
+            }
             catch (VerifiedXCore.Trillium.ContractReadLimitException ex) { throw VerifiedXCore.Trillium.ContractReadScope.Note(ex.Message); }
             catch (global::Trillium.CodeAnalysis.EvaluationLimitException ex) { throw VerifiedXCore.Trillium.ContractReadScope.Note(ex.Message); }
         }

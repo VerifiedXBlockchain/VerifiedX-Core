@@ -295,9 +295,12 @@ namespace VerifiedXCore.Bitcoin.Services
         /// Attempts of a web wallet's ceremony whose owner delegated it to a coordinator key on this node (from the signed-start
         /// height): that key gives each failed attempt up on the participants, as a leader's own key does, so the attempts are
         /// bounded by what the owner signs beforehand (three signatures each), not by the room. Six validators taking turns
-        /// spent all six attempts there was.
+        /// spent all six attempts there was. As many as a node's own ceremony has (<see cref="MaxDkgAttempts"/>): with 32,
+        /// above about 320 participants fewer validators than the participation floor leaves room for, taking turns to fail
+        /// one attempt each, spent every attempt before the floor ended the ceremony, and no public vault could be created
+        /// from a web wallet.
         /// </summary>
-        public const int MaxDelegatedDkgAttempts = 32;
+        public const int MaxDelegatedDkgAttempts = MaxDkgAttempts;
 
         /// <summary>A signer's answer to Round 2: a few flat fields, the share among them.</summary>
         private static readonly VerifiedXCore.Utilities.JsonShape Round2ShareAnswerShape = new(MaxDepth: 2, MaxItems: 16, MaxContainers: 2, MaxStringBytes: 4096, ObjectRoot: true);
