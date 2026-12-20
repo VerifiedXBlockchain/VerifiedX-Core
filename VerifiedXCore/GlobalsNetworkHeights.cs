@@ -505,6 +505,14 @@ namespace VerifiedXCore
         /// </summary>
         public const long CustomTestNetReportV3RulesHeight = 173_500;
         /// <summary>
+        /// The report-v3 follow-up rules merged on 20 December 2026 after the build Marigold rolled to that morning
+        /// (StoredBodyReadCountHeight, ClockedReturnReferenceHeight, KeptSeatsHoldJoinsHeight, BackingFourInputsHeight): at
+        /// <see cref="CustomTestNetReportV3RulesHeight"/> the blocks from 173,500 until every node ran them were made without
+        /// them. A placeholder above Marigold's tip, to be set from the tip on the day the build carrying them rolls out. A
+        /// seat change point (107,500 + 155 x 600), as two of them act at change points.
+        /// </summary>
+        public const long CustomTestNetReportV3FollowUpRulesHeight = 200_500;
+        /// <summary>
         /// Marigold's height for the limits on reading a transaction's contract bodies (Globals.ContractReadLimitsHeight).
         /// Added with Marigold's tip about 111,500 on 11 December 2026, so a later block again: 120,000 leaves about a day
         /// (7,200 blocks a day) to upgrade every Marigold node first. Move it if the devnet is near it before the rollout.
@@ -700,10 +708,10 @@ namespace VerifiedXCore
             Globals.BaseListReferenceRuleHeight = CustomTestNetReportV3RulesHeight;
             Globals.CeremonyLivenessHeight = CustomTestNetReportV3RulesHeight;
             Globals.ContractBlockReadBudgetHeight = CustomTestNetReportV3RulesHeight;
-            Globals.BackingFourInputsHeight = CustomTestNetReportV3RulesHeight;
-            Globals.KeptSeatsHoldJoinsHeight = CustomTestNetReportV3RulesHeight;
-            Globals.StoredBodyReadCountHeight = CustomTestNetReportV3RulesHeight;
-            Globals.ClockedReturnReferenceHeight = CustomTestNetReportV3RulesHeight;
+            Globals.BackingFourInputsHeight = CustomTestNetReportV3FollowUpRulesHeight;
+            Globals.KeptSeatsHoldJoinsHeight = CustomTestNetReportV3FollowUpRulesHeight;
+            Globals.StoredBodyReadCountHeight = CustomTestNetReportV3FollowUpRulesHeight;
+            Globals.ClockedReturnReferenceHeight = CustomTestNetReportV3FollowUpRulesHeight;
             Globals.VaultAccountingV3Height = CustomTestNetReportV3RulesHeight;
             Globals.BridgeBurnOutcomeHeight = CustomTestNetReportV3RulesHeight;
             Globals.BaseBurnFloorHeight = CustomTestNetReportV3RulesHeight;
