@@ -347,8 +347,9 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A synced node that fell behind takes the tip while its peers are five blocks past it, long after the block before was
-        /// made. The tip is read up to its own time, not to when this node took it: the lag of a node catching up is no stall,
-        /// and a lone text for that block's election, through the probe route, is not kept.
+        /// made, and then loses that peer before the next block. The tip is read up to its own time, not to when this node took
+        /// it: the lag of a node catching up is no stall, and a lone text for that block's election, through the probe route,
+        /// is not kept.
         /// </summary>
         [Fact]
         public async Task AtTheTip_ANodeCatchingUpReadsNoStall()
@@ -362,7 +363,10 @@ namespace VerifiedXCore.Tests
                 ElectionsFrom(start + 10);
                 Globals.Nodes[peer] = new NodeInfo { NodeIP = peer, NodeHeight = Tip + 5 };
                 Assert.True(await Take(Next()));
-                Assert.Equal(Tip, Globals.LastBlockAddedHeight);
+                Assert.Null(VreeElection.ArrivalAt(Tip));
+                // The peer is then lost (a disconnect, or a height poll that timed out) before the next block: the tip was
+                // still taken while behind.
+                Globals.Nodes[peer].NodeHeight = -1;
                 var elector = Signers[2];
                 await AsValidator(Signers[0], async () =>
                 {
@@ -407,51 +411,41 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// For the block at the tip, the stand is read up to when this process took it. A node that restarted holds no such
-        /// time (the one it has is its start): a lone text for the block before the tip is then read up to the tip's own time,
-        /// and a chain that moved on there in a second is no stall, however long the node was down. Once this process has
-        /// taken the tip itself, long after the block before it, the same text is kept.
+        /// For the block at the tip, the stand is read up to when this node took it, as it noted that while following the chain.
+        /// A node that restarted holds no such time (startup forgets them): a lone text for the block before the tip is then read
+        /// up to the tip's own time, and a chain that moved on there in a second is no stall, however long the node was down.
+        /// Once this node has taken the tip itself, long after the block before it, the same text is kept. A rollback forgets the
+        /// time of the block it rolls back to.
         /// </summary>
         [Fact]
         public async Task AtTheTip_ARestartedNodeReadsNoStall_AndOneThatTookTheTipLateDoes()
         {
-            var (priorAdded, priorHeight, priorSynced) = (Globals.LastBlockAddedTimestamp, Globals.LastBlockAddedHeight, Globals.IsChainSynced);
-            try
+            await StartTheChain(3);
+            var start = Tip;
+            await Craft(Ordinary(16), ending: 1_000);
+            EvidenceWatcher.ForgetForTests();
+            ElectionsFrom(start + 10);
+            var (first, second) = (Signers[2], Signers[3]);
+            await AsValidator(Signers[0], async () =>
             {
-                await StartTheChain(3);
-                var start = Tip;
-                await Craft(Ordinary(16), ending: 1_000);
-                EvidenceWatcher.ForgetForTests();
-                ElectionsFrom(start + 10);
-                var (first, second) = (Signers[2], Signers[3]);
-                await AsValidator(Signers[0], async () =>
-                {
-                    // As at a start: the time is the start's, and no block was added since.
-                    Globals.LastBlockAddedTimestamp = TimeUtil.GetTime();
-                    Globals.LastBlockAddedHeight = -1;
-                    Assert.Contains($"did not stall at {Tip - 1}", VreeElection.NeverOpenedRefusal(RungOf(Tip, 0)));
-                    await Probe(SignedBy(RungOf(Tip, 0), first));
-                    Assert.Equal(0, ElectionTextsOf(first));
+                VreeElection.ForgetArrivalsFrom(0);   // as at a start (StartupService.SetLastBlock)
+                Assert.Contains($"did not stall at {Tip - 1}", VreeElection.NeverOpenedRefusal(RungOf(Tip, 0)));
+                await Probe(SignedBy(RungOf(Tip, 0), first));
+                Assert.Equal(0, ElectionTextsOf(first));
 
-                    // This process took the tip now, 1,000 s after the block before it was crafted, but is still downloading:
-                    // a node behind takes each block late, so that is no stall.
-                    Globals.LastBlockAddedHeight = Tip;
-                    Globals.IsChainSynced = false;
-                    Assert.Contains($"did not stall at {Tip - 1}", VreeElection.NeverOpenedRefusal(RungOf(Tip, 0)));
-                    Globals.IsChainSynced = true;
-                    await Probe(SignedBy(RungOf(Tip, 0), second));
-                    Assert.Equal(1, ElectionTextsOf(second));
+                // This node took the tip now, following the chain, 1,000 s after the block before it was crafted.
+                VreeElection.NoteArrival(Tip, TimeUtil.GetTime());
+                await Probe(SignedBy(RungOf(Tip, 0), second));
+                Assert.Equal(1, ElectionTextsOf(second));
 
-                    // A rollback moves the tip to a block taken at a time no longer known: read as after a restart.
-                    var rolledBack = Tip;
-                    Assert.NotNull(VreeElection.ArrivalAt(rolledBack));
-                    Assert.True(await BlockRollbackUtility.RollbackBlocksFast(1));
-                    Assert.Equal(-1, Globals.LastBlockAddedHeight);
-                    Assert.Null(VreeElection.ArrivalAt(rolledBack));
-                    Assert.Contains($"did not stall at {Tip - 1}", VreeElection.NeverOpenedRefusal(RungOf(Tip, 0)));
-                });
-            }
-            finally { (Globals.LastBlockAddedTimestamp, Globals.LastBlockAddedHeight, Globals.IsChainSynced) = (priorAdded, priorHeight, priorSynced); }
+                // A rollback forgets the time of the block it moves the tip to: read as after a restart.
+                var rolledBack = Tip;
+                Assert.NotNull(VreeElection.ArrivalAt(rolledBack));
+                Assert.True(await BlockRollbackUtility.RollbackBlocksFast(1));
+                Assert.Null(VreeElection.ArrivalAt(rolledBack));
+                Assert.Null(VreeElection.ArrivalAt(Tip));
+                Assert.Contains($"did not stall at {Tip - 1}", VreeElection.NeverOpenedRefusal(RungOf(Tip, 0)));
+            });
         }
 
         /// <summary>

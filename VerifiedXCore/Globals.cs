@@ -91,8 +91,6 @@ namespace VerifiedXCore
         public static BeaconReference BeaconReference = new BeaconReference();
         public static Beacons? SelfBeacon = null;
         public static long LastBlockAddedTimestamp = TimeUtil.GetTime();
-        /// <summary>The height of the block <see cref="LastBlockAddedTimestamp"/> is the time of; -1 until this process adds one (the timestamp is then the start time).</summary>
-        public static long LastBlockAddedHeight = -1;
         public static long BlockTimeDiff = 0;
         public static Block? LastWonBlock = null;
         public static Process GUIProcess;
