@@ -352,6 +352,7 @@ namespace VerifiedXCore.Data
             DB_DST.Pragma("UTC_DATE", true);
 
             MigrateLegacyAssetTypeNames();
+            DbBackgroundWork.Opened(); // the stores are open: background work may enter again
         }
 
         /// <summary>
@@ -681,6 +682,7 @@ namespace VerifiedXCore.Data
             DB_SmartContractStateTrei.Pragma("UTC_DATE", true);
             DB_TopicTrei.Pragma("UTC_DATE", true);
             DB_Vote.Pragma("UTC_DATE", true);
+            DbBackgroundWork.Opened(); // reopened: background work may enter again
         }
 
         /// <summary>Copies a secret-bearing DB file to a timestamp-free "_premigration" sibling
@@ -703,6 +705,7 @@ namespace VerifiedXCore.Data
         public static void CloseDB()
         {
             Services.StateSnapshotService.StopRebuild(); // no background snapshot copy may read a store being closed
+            DbBackgroundWork.CloseAndWait(); // nor any other background work (DbBackgroundWork): its open reads would outlive the stores
             DB.Dispose();
             DB_Mempool.Dispose();
             DB_Wallet.Dispose();
