@@ -712,7 +712,7 @@ namespace VerifiedXCore.Bitcoin.Services
             if (_cursorWhenNotHandling is not { } since) return;
             _cursorWhenNotHandling = null;
             PruneOpenBurns(state, state.LastScannedBlock); // what the chain redeemed since they were saved is not read again
-            // The last stretch, and back to the oldest burn this node handed on that the chain has not redeemed: its work
+            // The last stretch, and back to the oldest burn this node handed on that the chain has not redeemed for good: its work
             // was in memory only, and the stretch alone missed it once it was older. A burn older than a day whose fields
             // were saved is handed back from them (RetakeOpenBurns), so Base is not read back that far for it; one saved
             // without them is read again however old it is.
@@ -857,51 +857,100 @@ namespace VerifiedXCore.Bitcoin.Services
                 }
                 return;
             }
-            if (Redeemed(burnId)) return;
+            var (tip, finalThrough) = VfxFinality();
+            long? refundedAt;
+            try { refundedAt = VBTCBridgeRefundState.RefundedAtHeight(burnId); }
+            catch { refundedAt = null; } // read again rather than lost
+            var settledAt = SettledAt(burnId, refundedAt);
             if (state.OpenBurns.Count >= MaxOpenBurns)
             {
                 // Not kept, but still read again after a restart: the burns that fill the list do not push it out of reach.
-                // One the chain has refunded is not.
-                if (Refunded(burnId)) return;
+                // One the chain has redeemed or refunded in a final block is not; one whose block is not final yet is.
+                if (SettledFinal(settledAt, tip, finalThrough)) return;
                 state.LeftOutFromBlock = Math.Min(state.LeftOutFromBlock ?? baseBlock, baseBlock);
                 state.LeftOutToBlock = Math.Max(state.LeftOutToBlock ?? baseBlock, baseBlock);
                 return;
             }
+            // One the chain has redeemed already is kept until the block that holds it is final (PruneOpenBurns, SettledFinal).
             state.OpenBurns.Add(new OpenBridgeBurn
             {
                 BurnId = burnId, BaseBlock = baseBlock,
                 ExitType = exitType, Amount = amount, Burner = burner ?? "", Destination = destination ?? "",
+                SettledAtVfx = settledAt ?? 0,
             });
         }
 
         /// <summary>
-        /// Drops the open burns the chain has redeemed (a pool unlock, or an exit that has not failed: a failed one may be
-        /// exited again), those older than <see cref="MaxOpenBurnAgeBlocks"/> behind Base block <paramref name="latest"/>
-        /// that the chain has refunded, and any kept with a field longer than a burn alert carries. No burn is dropped for
-        /// its age alone: one still unpaid stays until the chain pays or refunds it. The burns left out of a full list are
-        /// read again after a restart however old they are (<see cref="ConsumeRewind"/>).
+        /// Drops the open burns the chain has settled for good: redeemed (a pool unlock, or an exit that has not failed: a
+        /// failed one may be exited again) or, for those older than <see cref="MaxOpenBurnAgeBlocks"/> behind Base block
+        /// <paramref name="latest"/>, refunded, once the VFX block that holds it is final (<see cref="SettledFinal"/>); and any
+        /// kept with a field longer than a burn alert carries. No burn is dropped for its age alone: one still unpaid stays
+        /// until the chain pays or refunds it. The burns left out of a full list are read again after a restart however old
+        /// they are (<see cref="ConsumeRewind"/>).
         /// </summary>
         internal static void PruneOpenBurns(BridgeExitSyncState state, long latest)
         {
-            state.OpenBurns.RemoveAll(b => !FitsAnAlert(b.BurnId, b.Burner, b.Destination) || Redeemed(b.BurnId));
+            state.OpenBurns.RemoveAll(b => !FitsAnAlert(b.BurnId, b.Burner, b.Destination));
             var old = state.OpenBurns.Where(b => latest - b.BaseBlock > MaxOpenBurnAgeBlocks).Select(b => b.BurnId).ToList();
-            if (old.Count == 0) return;
-            var refunded = RefundedAmong(old);
-            state.OpenBurns.RemoveAll(b => refunded.Contains(b.BurnId));
+            var refunded = old.Count == 0 ? new Dictionary<string, long>(StringComparer.Ordinal) : RefundedAmong(old);
+            Dictionary<string, long> redeemed;
+            try { redeemed = VBTCBridgeConsumedBurn.RedeemedAtHeights(state.OpenBurns.Select(b => b.BurnId)); }
+            catch { return; } // not read: every burn kept as it was, and read again
+            var (tip, finalThrough) = VfxFinality();
+            state.OpenBurns.RemoveAll(b =>
+            {
+                long? at = redeemed.TryGetValue(b.BurnId, out var r) ? r : null;
+                if (refunded.TryGetValue(b.BurnId, out var f)) at = Math.Max(at ?? 0, f);
+                b.SettledAtVfx = at ?? 0;
+                return SettledFinal(at, tip, finalThrough);
+            });
         }
 
-        /// <summary>Which of <paramref name="burnIds"/> the chain has refunded, as VBTCBridgeRefundState.IsBurnRefunded judges each, with the refunds read once.</summary>
-        private static HashSet<string> RefundedAmong(IReadOnlyCollection<string> burnIds)
+        /// <summary>
+        /// The VFX block that holds a burn's redemption (VBTCBridgeConsumedBurn.RedeemedAtHeight), or its refund when one is
+        /// given, the higher of them; null when the chain holds neither, or when it cannot be read (kept, read again).
+        /// </summary>
+        private static long? SettledAt(string burnId, long? refundedAt)
         {
-            var refunded = new HashSet<string>(StringComparer.Ordinal);
+            long? redeemedAt;
+            try { redeemedAt = VBTCBridgeConsumedBurn.RedeemedAtHeight(burnId); }
+            catch { return null; } // kept: read again rather than lost
+            return redeemedAt is long a ? Math.Max(a, refundedAt ?? 0) : refundedAt;
+        }
+
+        /// <summary>
+        /// Whether a redemption or refund held at VFX block <paramref name="at"/> is final, so the burn is dropped: as a
+        /// redemption is watched (BurnExitConsensusService.RedemptionWatchOver), from the finality enforce height once that
+        /// block is final, below it after the redemption watch. Dropped at once, a reorganisation that removed the block left
+        /// the burn in no list, and a restart read Base back only <see cref="RestartRewindBlocks"/>: it was neither paid nor
+        /// refunded. Read from the record the chain holds now, so one removed and mined again later is watched from its new block.
+        /// </summary>
+        private static bool SettledFinal(long? at, long tip, long? finalThrough) =>
+            at is long h && BurnExitConsensusService.RedemptionWatchOver(h, tip, finalThrough);
+
+        /// <summary>This node's VFX tip, and from Globals.FinalityEnforceHeight the height through which it holds the chain final (long.MinValue when that cannot be read, which ends no watch).</summary>
+        private static (long Tip, long? FinalThrough) VfxFinality()
+        {
+            var tip = Globals.LastBlock?.Height ?? 0;
+            long? finalThrough = tip + 1 >= Globals.FinalityEnforceHeight ? VerifiedXCore.Services.Finality.FinalThrough() ?? long.MinValue : null;
+            return (tip, finalThrough);
+        }
+
+        /// <summary>Which of <paramref name="burnIds"/> the chain has refunded, as VBTCBridgeRefundState.IsBurnRefunded judges each, with the block that holds each refund (the higher of its own and its write height), the refunds read once.</summary>
+        private static Dictionary<string, long> RefundedAmong(IReadOnlyCollection<string> burnIds)
+        {
+            var refunded = new Dictionary<string, long>(StringComparer.Ordinal);
             try
             {
                 var refunds = VBTCBridgeRefundState.GetCollection().FindAll()
-                    .Where(r => r.RefundId == r.BaseBurnTxHash).Select(r => VBTCBridgeConsumedBurn.Normalize(r.BaseBurnTxHash)).ToList();
+                    .Where(r => r.RefundId == r.BaseBurnTxHash)
+                    .Select(r => (Id: VBTCBridgeConsumedBurn.Normalize(r.BaseBurnTxHash), At: Math.Max(r.VfxHeight, r.LastModifiedHeight))).ToList();
                 foreach (var id in burnIds)
                 {
                     var n = VBTCBridgeConsumedBurn.Normalize(id);
-                    if (n.Length > 0 && refunds.Any(r => VBTCBridgeConsumedBurn.Overlaps(r, n))) refunded.Add(id);
+                    if (n.Length == 0) continue;
+                    var held = refunds.Where(r => VBTCBridgeConsumedBurn.Overlaps(r.Id, n)).Select(r => r.At).ToList();
+                    if (held.Count > 0) refunded[id] = held.Max();
                 }
             }
             catch (Exception ex)
@@ -921,19 +970,6 @@ namespace VerifiedXCore.Bitcoin.Services
             (burnId?.Length ?? 0) <= BurnExitConsensusService.MaxAlertFieldLength
             && (burner?.Length ?? 0) <= BurnExitConsensusService.MaxAlertFieldLength
             && (destination?.Length ?? 0) <= BurnExitConsensusService.MaxAlertFieldLength;
-
-        private static bool Redeemed(string burnId)
-        {
-            try { return VBTCBridgeConsumedBurn.IsBurnUsedAnywhere(burnId); }
-            catch { return false; } // kept: read again rather than lost
-        }
-
-        /// <summary>Whether the chain has refunded the burn.</summary>
-        private static bool Refunded(string burnId)
-        {
-            try { return VBTCBridgeRefundState.IsBurnRefunded(burnId); }
-            catch { return false; } // kept: read again rather than lost
-        }
 
         /// <summary>The wait after a burn is handed back before it is handed back again: it doubles with each, up to <see cref="RetakeMaxWaitSeconds"/>.</summary>
         internal const long RetakeFirstWaitSeconds = 600;
@@ -1044,7 +1080,7 @@ namespace VerifiedXCore.Bitcoin.Services
         /// no pool liquidity or no lock its plan could draw, the exit transaction not built) is pruned about an hour later
         /// (BurnExitConsensusService.PruneExpiredRecords), and nothing took the burn up again until the node restarted
         /// and read Base back to it (<see cref="ConsumeRewind"/>). Called right after <see cref="PruneOpenBurns"/>, so
-        /// every burn left is one the chain has not redeemed, however old; a burn the chain has refunded, or
+        /// a burn left is one the chain has not redeemed or whose redemption is not final yet (that one is left alone); a burn the chain has refunded, or
         /// one this node still holds a record of (a round under way, an exit sent, a failure not yet pruned), is left
         /// alone. Each burn is handed back at most once a pass and waits <see cref="RetakeWaitSeconds"/> before the next,
         /// so one that keeps failing for a lasting reason does not loop. Only this node's caster is affected.
@@ -1062,6 +1098,7 @@ namespace VerifiedXCore.Bitcoin.Services
             {
                 if (retaken.Count >= MaxRetakesPerPass) break;
                 if (burn.ExitType is not { } exitType || !burn.CanBeRetaken) continue; // kept before its fields were: see OpenBridgeBurn
+                if (burn.SettledAtVfx > 0) continue;                                    // the chain holds it: kept only until that is final
                 if (retaken.Contains(burn.BurnId) || BurnExitConsensusService.Tracks(burn.BurnId)) continue;
                 Retakes.TryGetValue(burn.BurnId, out var earlier);
                 if (earlier != null && now < earlier.NextAt) continue;
