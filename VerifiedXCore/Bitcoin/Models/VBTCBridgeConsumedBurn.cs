@@ -98,36 +98,69 @@ namespace VerifiedXCore.Bitcoin.Models
 
         /// <summary>
         /// The VFX block that holds the burn's redemption as <see cref="IsBurnUsedAnywhere"/> finds it, or null when no record
-        /// does: the highest height among the records that hold it, each the higher of its own block and its write height, so
-        /// at or above the block that put it in its current state. A redemption removed and mined again in a later block reads
-        /// at the later one. A store that cannot be read throws, as there.
+        /// does (<see cref="RedeemedAtHeights"/> for one burn). A store that cannot be read throws, as there.
         /// </summary>
-        public static long? RedeemedAtHeight(string? hash)
+        public static long? RedeemedAtHeight(string? hash) =>
+            RedeemedAtHeights(new[] { hash ?? "" }).TryGetValue(hash ?? "", out var at) ? at : null;
+
+        /// <summary>
+        /// For each of <paramref name="hashes"/> the chain holds as redeemed (<see cref="IsBurnUsedAnywhere"/>), the VFX block
+        /// that holds it: the highest height among the records that hold it, each the higher of its own block and its write
+        /// height, so at or above the block that put it in its current state. A redemption removed and mined again in a later
+        /// block reads at the later one. The exit records and the drawn locks are read once for all of them, the redeemed burns
+        /// by their index. Keyed by each hash as given; one the chain holds no redemption of is absent. A store that cannot be
+        /// read throws.
+        /// </summary>
+        public static Dictionary<string, long> RedeemedAtHeights(IEnumerable<string> hashes)
         {
-            var n = Normalize(hash);
-            if (n.Length == 0 || DbContext.DB_VBTCWithdrawalRequests == null) return null;
-            long? at = null;
-            void Take(long h) => at = Math.Max(at ?? 0, Math.Max(0, h));
-            foreach (var h in NodeStateFaultException.OnRead("the record of redeemed burns", () =>
+            var result = new Dictionary<string, long>(StringComparer.Ordinal);
+            var ids = hashes.Distinct(StringComparer.Ordinal).Select(h => (Id: h, N: Normalize(h))).Where(x => x.N.Length > 0).ToList();
+            if (ids.Count == 0 || DbContext.DB_VBTCWithdrawalRequests == null) return result;
+            void Take(string id, long h) => result[id] = Math.Max(result.TryGetValue(id, out var a) ? a : 0, Math.Max(0, h));
+
+            // Which of the burns a stored id names, as Overlaps judges: the same id, its bare transaction hash, or one of its
+            // burns named by position.
+            var byId = ids.ToLookup(x => x.N, x => x.Id, StringComparer.Ordinal);
+            var byBare = ids.Where(x => x.N.Contains(':')).ToLookup(x => x.N[..x.N.IndexOf(':')], x => x.Id, StringComparer.Ordinal);
+            IEnumerable<string> Named(string stored)
+            {
+                var r = Normalize(stored);
+                if (r.Length == 0) return Enumerable.Empty<string>();
+                var named = byId[r].Concat(byBare[r]);
+                var colon = r.IndexOf(':');
+                return colon >= 0 ? named.Concat(byId[r[..colon]]) : named;
+            }
+
+            NodeStateFaultException.OnRead("the record of redeemed burns", () =>
             {
                 var c = GetCollection();
-                var colon = n.IndexOf(':');
-                var bare = colon >= 0 ? n[..colon] : null;
-                var positioned = n + ":";
-                return c.Find(x => x.BaseBurnTxHash == n)
-                    .Concat(bare != null ? c.Find(x => x.BaseBurnTxHash == bare) : c.Find(x => x.BaseBurnTxHash.StartsWith(positioned)))
-                    .Select(x => Math.Max(x.BlockHeight, x.LastModifiedHeight)).ToList();
-            }))
-                Take(h);
-            foreach (var h in NodeStateFaultException.OnRead("the bridge exit records", () => VBTCBridgeBtcExitState.GetCollection().FindAll()
-                         .Where(x => Overlaps(Normalize(x.BaseBurnTxHash), n) && !x.IsFailedRecord)
-                         .Select(x => Math.Max(x.ExitVfxHeight, x.LastModifiedHeight)).ToList()))
-                Take(h);
-            foreach (var h in NodeStateFaultException.OnRead("the bridge locks", () => VBTCBridgeLockState.GetCollection().Find(LiteDB.Query.GT(nameof(VBTCBridgeLockState.ExitBurnTxHash), ""))
-                         .Where(x => !string.IsNullOrEmpty(x.ExitBurnTxHash) && Overlaps(Normalize(x.ExitBurnTxHash), n))
-                         .Select(x => x.LastModifiedHeight).ToList()))
-                Take(h);
-            return at;
+                foreach (var (id, n) in ids)
+                {
+                    var colon = n.IndexOf(':');
+                    var bare = colon >= 0 ? n[..colon] : null;
+                    var positioned = n + ":";
+                    foreach (var x in c.Find(x => x.BaseBurnTxHash == n)
+                                 .Concat(bare != null ? c.Find(x => x.BaseBurnTxHash == bare) : c.Find(x => x.BaseBurnTxHash.StartsWith(positioned))))
+                        Take(id, Math.Max(x.BlockHeight, x.LastModifiedHeight));
+                }
+                return true;
+            });
+            NodeStateFaultException.OnRead("the bridge exit records", () =>
+            {
+                foreach (var x in VBTCBridgeBtcExitState.GetCollection().FindAll().Where(x => !x.IsFailedRecord))
+                    foreach (var id in Named(x.BaseBurnTxHash))
+                        Take(id, Math.Max(x.ExitVfxHeight, x.LastModifiedHeight));
+                return true;
+            });
+            NodeStateFaultException.OnRead("the bridge locks", () =>
+            {
+                foreach (var x in VBTCBridgeLockState.GetCollection().Find(LiteDB.Query.GT(nameof(VBTCBridgeLockState.ExitBurnTxHash), ""))
+                             .Where(x => !string.IsNullOrEmpty(x.ExitBurnTxHash)))
+                    foreach (var id in Named(x.ExitBurnTxHash!))
+                        Take(id, x.LastModifiedHeight);
+                return true;
+            });
+            return result;
         }
 
         public static bool TryMarkConsumed(string? hash, string txType, string vfxTxHash, long blockHeight)

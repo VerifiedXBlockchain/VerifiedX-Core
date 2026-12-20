@@ -893,10 +893,14 @@ namespace VerifiedXCore.Bitcoin.Services
             state.OpenBurns.RemoveAll(b => !FitsAnAlert(b.BurnId, b.Burner, b.Destination));
             var old = state.OpenBurns.Where(b => latest - b.BaseBlock > MaxOpenBurnAgeBlocks).Select(b => b.BurnId).ToList();
             var refunded = old.Count == 0 ? new Dictionary<string, long>(StringComparer.Ordinal) : RefundedAmong(old);
+            Dictionary<string, long> redeemed;
+            try { redeemed = VBTCBridgeConsumedBurn.RedeemedAtHeights(state.OpenBurns.Select(b => b.BurnId)); }
+            catch { return; } // not read: every burn kept as it was, and read again
             var (tip, finalThrough) = VfxFinality();
             state.OpenBurns.RemoveAll(b =>
             {
-                var at = SettledAt(b.BurnId, refunded.TryGetValue(b.BurnId, out var r) ? r : null);
+                long? at = redeemed.TryGetValue(b.BurnId, out var r) ? r : null;
+                if (refunded.TryGetValue(b.BurnId, out var f)) at = Math.Max(at ?? 0, f);
                 b.SettledAtVfx = at ?? 0;
                 return SettledFinal(at, tip, finalThrough);
             });
