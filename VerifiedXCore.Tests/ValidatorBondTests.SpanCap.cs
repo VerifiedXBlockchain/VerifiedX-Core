@@ -45,37 +45,39 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(ValidatorBond.MaxClosedSpans, row.ClosedSpans.Count);
                 Assert.Equal(300, row.ClosedSpans.Last().ExitHeight);
 
-                // One more: refused for a heartbeat and a registration alike, at admission and in a block.
+                // One more: refused for a heartbeat and a registration alike, at admission and in a block. Judged 100 blocks
+                // after the heartbeat at 310, so the one-per-100-blocks limit on validator transactions does not answer first.
                 await Apply(320, ExitOf(v));
+                await Apply(419);
                 foreach (var type in new[] { TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, TransactionType.VBTC_V2_VALIDATOR_REGISTER })
                 {
-                    (ok, why) = await Verify(LifecycleTx(v, type), 330);
+                    (ok, why) = await Verify(LifecycleTx(v, type), 420);
                     Assert.False(ok);
                     Assert.Contains($"exited and come back {ValidatorBond.MaxClosedSpans} times", why);
-                    // Mempool admission, with no block height: judged at the block after the tip (321).
-                    Assert.Equal(320, Globals.LastBlock.Height);
+                    // Mempool admission, with no block height: judged at the block after the tip (420).
+                    Assert.Equal(419, Globals.LastBlock.Height);
                     (ok, why) = await TransactionValidatorService.VerifyTX(LifecycleTx(v, type));
                     Assert.False(ok);
                     Assert.Contains($"exited and come back {ValidatorBond.MaxClosedSpans} times", why);
                 }
 
                 // Applied anyway: the exit stands and the row keeps no more spans.
-                await Apply(330, LifecycleTx(v, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT));
+                await Apply(420, LifecycleTx(v, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT));
                 row = ValidatorBond.Row(v.Address)!;
                 Assert.Equal(320, row.ExitHeight);
                 Assert.Equal(ValidatorBond.MaxClosedSpans, row.ClosedSpans.Count);
 
                 // Below the gate the heartbeat is admitted and resumes the bond, as before.
                 Globals.CsReportV3RulesHeight = long.MaxValue;
-                (ok, why) = await Verify(LifecycleTx(v, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT), 340);
+                (ok, why) = await Verify(LifecycleTx(v, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT), 440);
                 Assert.True(ok, why);
                 // Admission below the gate: the heartbeat is admitted, and a registration is not refused by the cap (whatever
-                // the registry says of the heartbeat block 330 holds).
+                // the registry says of the heartbeat block 420 holds).
                 (ok, why) = await TransactionValidatorService.VerifyTX(LifecycleTx(v, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT));
                 Assert.True(ok, why);
                 (_, why) = await TransactionValidatorService.VerifyTX(LifecycleTx(v, TransactionType.VBTC_V2_VALIDATOR_REGISTER));
                 Assert.DoesNotContain("exited and come back", why ?? "");
-                await Apply(340, LifecycleTx(v, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT));
+                await Apply(440, LifecycleTx(v, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT));
                 row = ValidatorBond.Row(v.Address)!;
                 Assert.Equal(0, row.ExitHeight);
                 Assert.Equal(ValidatorBond.MaxClosedSpans + 1, row.ClosedSpans.Count);
