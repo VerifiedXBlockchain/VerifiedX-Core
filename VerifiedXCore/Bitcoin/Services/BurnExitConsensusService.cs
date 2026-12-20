@@ -789,6 +789,8 @@ namespace VerifiedXCore.Bitcoin.Services
                     ? (BelowSmallestPosition(r) ? VBTCBridgeRefundState.BelowSmallestPositionReason : VBTCBridgeRefundState.NoUnlockPlanReason)
                     : null;
             if (r.ExitType != BurnExitType.BtcExit) return null;
+            // From Globals.ExitHolderControlHeight an exit its holder cancelled is refunded (the validators' rule, the same state).
+            if (Attestation.BtcWithdrawals.ExitCancelledByHolder(r.BaseBurnTxHash, nextHeight)) return VBTCBridgeRefundState.HolderCancelledReason;
             if ((long)(r.Amount * 100_000_000M) < BtcWithdrawalsMinExitPartSats) return VBTCBridgeRefundState.BelowSmallestExitReason;
             // No exit to a destination that is not a Bitcoin address on this network is accepted (BtcWithdrawals.ExitRefusal).
             if (nextHeight >= Globals.BridgeUnpayableBurnRefundHeight && !Attestation.BtcCanonicalWithdrawal.TryDestinationScript(r.BtcDestination, out _))
