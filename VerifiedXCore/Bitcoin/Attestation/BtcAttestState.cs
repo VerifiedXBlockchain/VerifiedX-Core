@@ -71,6 +71,24 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public long RekeyDueSinceTimestamp { get; set; }
         /// <summary>
+        /// The block at which the owner of this S3C vault asked for its key to be moved (VBTC_V2_S3C_VAULT_MOVE): the key stays
+        /// due until replaced, however healthy its holders. Null unless asked (it is part of what a checkpoint commits).
+        /// </summary>
+        public long? MoveRequestedAtVfxHeight { get; set; }
+        /// <summary>The S3C validators the owner's move request names to hold the new key (canonical order). Null unless asked.</summary>
+        public List<string>? MoveTo { get; set; }
+        /// <summary>
+        /// The sets named for this move before the one named now, each as the owner that named it, '|', and its canonical
+        /// addresses joined with ',' (BtcVaultKeys.MoveNamed): a key one of them made on another branch, naming that owner, is
+        /// still recorded and swept, after the vault changes hands too. Null unless replaced.
+        /// </summary>
+        public List<string>? MovedToBefore { get; set; }
+        /// <summary>
+        /// The owner that named <see cref="MoveTo"/>: the key's replacement is taken only while that address still owns the
+        /// vault (a move one owner opened is not finished for the next). Null unless asked.
+        /// </summary>
+        public string? MoveRequestedBy { get; set; }
+        /// <summary>
         /// For a retired key, from <see cref="Globals.RetiredKeyHealthHeight"/>: the block from which fewer of its holders
         /// counted than sign with it, so coins under it cannot be moved; 0 while enough count. Coins under it, the ones it
         /// held and any paid to its address since, do not back the vault's vBTC meanwhile (<see cref="BtcVaultKeys.BackingSats"/>).

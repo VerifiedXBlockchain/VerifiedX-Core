@@ -150,5 +150,12 @@ namespace VerifiedXCore.Bitcoin.Models
         /// The round reads the burn's own destination from Base.
         /// </summary>
         public bool CanBeRetaken => ExitType != null && Amount > 0 && !string.IsNullOrEmpty(Burner);
+
+        /// <summary>
+        /// The VFX block that holds the burn's redemption (or, for one older than a day of Base blocks, its refund) as this
+        /// node last read it; 0 while the chain holds none. The burn is dropped once that block is final
+        /// (BaseBridgeExitWatchService.PruneOpenBurns), and is not handed back while it is held.
+        /// </summary>
+        public long SettledAtVfx { get; set; }
     }
 }

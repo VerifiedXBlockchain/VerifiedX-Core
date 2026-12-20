@@ -46,6 +46,32 @@ namespace VerifiedXCore.Services
             return "IsS3C must be true, false or absent.";
         }
 
+        /// <summary>From <see cref="Globals.CsReportV3RulesHeight"/>: the fewest blocks between one sender's registrations and heartbeats.</summary>
+        public const long ValidatorTxMinBlocks = 100;
+
+        /// <summary>
+        /// From <see cref="Globals.CsReportV3RulesHeight"/>: why a registration or heartbeat judged for the block at
+        /// <paramref name="height"/> is refused because its sender sent one in the <see cref="ValidatorTxMinBlocks"/> - 1 blocks
+        /// before it, or null. Both are free, and each one mined rewrote the epoch's signer-set row and was parsed again by
+        /// every scan of the window, so one address could fill blocks with them. Read from the committed blocks below the
+        /// height (the registry's kept window), not from a seat's sign of life, which finality votes raise too. A sender's
+        /// second in one block is refused by the block's own rule (LedgerIntegrityRules.RegisterNftStepInBlock). An exit is
+        /// never limited.
+        /// </summary>
+        internal static string? ValidatorTxRateRefusal(Transaction tx, long height)
+        {
+            if (height < Globals.CsReportV3RulesHeight || string.IsNullOrEmpty(tx.FromAddress)) return null;
+            if (tx.TransactionType != TransactionType.VBTC_V2_VALIDATOR_REGISTER && tx.TransactionType != TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT) return null;
+            if (height - 1 < 0 || ValidatorTxMinBlocks < 2) return null;
+            var last = VBTCValidatorRegistry.ValidatorTxsWithin(height - 1, (int)(ValidatorTxMinBlocks - 2))
+                .Where(x => (x.Tx.TransactionType == TransactionType.VBTC_V2_VALIDATOR_REGISTER || x.Tx.TransactionType == TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT)
+                    && string.Equals(x.Tx.FromAddress, tx.FromAddress, StringComparison.Ordinal))
+                .Select(x => (long?)x.Height).LastOrDefault();
+            return last is long at
+                ? $"A validator sends one registration or heartbeat every {ValidatorTxMinBlocks} blocks; {tx.FromAddress} sent one at block {at}."
+                : null;
+        }
+
         /// <summary>The start of the refusal of a transaction whose nonce is not the one its sender's state expects (TXHeightRule4).</summary>
         public const string InvalidNonceReason = "Invalid transaction nonce";
         /// <summary>Why a transaction from an address with no account is refused.</summary>
@@ -551,7 +577,14 @@ namespace VerifiedXCore.Services
                 return (false, vaultInTransitError);
 
             if (PrivateTransactionTypes.IsPrivateTransaction(txRequest.TransactionType))
-                return await PrivateTransactionValidatorService.VerifyPrivateTX(txRequest, blockDownloads, blockVerify, twSkipVerify, processedNonces, skipPrivatePlonkProofVerification, blockHeight, blockTimestamp);
+            {
+                var privateVerdict = await PrivateTransactionValidatorService.VerifyPrivateTX(txRequest, blockDownloads, blockVerify, twSkipVerify, processedNonces, skipPrivatePlonkProofVerification, blockHeight, blockTimestamp);
+                // Log-only, for one that passed every check: the fields its payload does not define (once per transaction,
+                // names only). Refuses nothing.
+                if (privateVerdict.Item1)
+                    PrivateTxUnknownFields.Note(txRequest);
+                return privateVerdict;
+            }
 
             // Bitcoin attestation: sender-less transactions with their own rules, judged from chain state alone. Block
             // validation passes the block's height; admission the height the transaction would be mined at.
@@ -582,6 +615,12 @@ namespace VerifiedXCore.Services
             if (txRequest.TransactionType == TransactionType.VBTC_V2_COIN_PIN
                 && !VerifiedXCore.Bitcoin.Attestation.BtcAttestRules.Recording(blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1)))
                 return (false, "A withdrawal's fee is raised only from the Bitcoin attestation's recording height.");
+            // An S3C vault's move request (type 53) is new with its height: refused before it, recording or not, so no build
+            // takes one that an older build refuses.
+            if (txRequest.TransactionType == TransactionType.VBTC_V2_S3C_VAULT_MOVE
+                && (!VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.MoveActive(blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1))
+                    || !VerifiedXCore.Bitcoin.Attestation.BtcAttestRules.Recording(blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1))))
+                return (false, "An S3C vault is moved by its owner only from the S3C vault move height.");
 
             // A bridge exit is checked against the bridge's locks and exits below only once its sender signed it: the same
             // hash and signature checks every transaction passes further down, so only the order of refusals changes.
@@ -889,14 +928,14 @@ namespace VerifiedXCore.Services
             // decompiled - run in the Trillium interpreter - by the binding checks below. Check the signature first, so a
             // transaction nobody signed (naming any funded address) never reaches the interpreter. The hash check above
             // already binds the signed hash to this content. The same signature check still ends VerifyTX.
-            if (LedgerIntegrityRules.CreatedContractUid(txRequest) != null)
+            if (LedgerIntegrityRules.CreatedContractUid(txRequest, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1)) != null)
             {
                 var creationSignatureError = senderChecks.SignatureError(txRequest);
                 if (creationSignatureError != null)
                     return (txResult, creationSignatureError);
 
                 // Nothing is created under the UID of a vault the chain watches or ever watched.
-                var watchedUidError = LedgerIntegrityRules.CreatedUidWasNeverWatched(txRequest);
+                var watchedUidError = LedgerIntegrityRules.CreatedUidWasNeverWatched(txRequest, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1));
                 if (watchedUidError != null)
                     return (txResult, watchedUidError);
 
@@ -3662,6 +3701,8 @@ namespace VerifiedXCore.Services
             // VBTC V2 Validator Registration
             if (txRequest.TransactionType == TransactionType.VBTC_V2_VALIDATOR_REGISTER)
             {
+                if (ValidatorTxRateRefusal(txRequest, dataReaderHeight) is { } tooSoon)
+                    return (txResult, tooSoon);
                 var txData = txRequest.Data;
                 if (txData != null)
                 {
@@ -3701,6 +3742,9 @@ namespace VerifiedXCore.Services
 
                         if (ValidatorBond.InExitWaitRefusal(validatorAddress, blockHeight ?? (Globals.LastBlock.Height + 1)) is { } registerInWait)
                             return (txResult, registerInWait);
+
+                        if (ValidatorBond.SpansFullRefusal(validatorAddress, blockHeight ?? (Globals.LastBlock.Height + 1)) is { } registerSpansFull)
+                            return (txResult, registerSpansFull);
 
                         // From the burn height a slashed address is ejected for good: no registration or heartbeat starts it again.
                         if (ValidatorBond.SlashedRefusal(validatorAddress, blockHeight ?? (Globals.LastBlock.Height + 1)) is { } registerSlashed)
@@ -3811,6 +3855,8 @@ namespace VerifiedXCore.Services
             // or when the validator's IP address has changed since last registration.
             if (txRequest.TransactionType == TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT)
             {
+                if (ValidatorTxRateRefusal(txRequest, dataReaderHeight) is { } tooSoon)
+                    return (txResult, tooSoon);
                 var txData = txRequest.Data;
                 if (txData != null)
                 {
@@ -3848,6 +3894,9 @@ namespace VerifiedXCore.Services
 
                         if (ValidatorBond.InExitWaitRefusal(validatorAddress, blockHeight ?? (Globals.LastBlock.Height + 1)) is { } heartbeatInWait)
                             return (txResult, heartbeatInWait);
+
+                        if (ValidatorBond.SpansFullRefusal(validatorAddress, blockHeight ?? (Globals.LastBlock.Height + 1)) is { } heartbeatSpansFull)
+                            return (txResult, heartbeatSpansFull);
 
                         // From the burn height a slashed address is ejected for good: no registration or heartbeat starts it again.
                         if (ValidatorBond.SlashedRefusal(validatorAddress, blockHeight ?? (Globals.LastBlock.Height + 1)) is { } heartbeatSlashed)

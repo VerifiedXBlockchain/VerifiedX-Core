@@ -83,6 +83,21 @@ namespace VerifiedXCore.Privacy
             return JsonConvert.SerializeObject(payload, JsonSettings);
         }
 
+        /// <summary>
+        /// The JSON text <see cref="TryDecode"/> reads from <paramref name="data"/>: the trimmed value, or its Base64 decoding when
+        /// it looks like Base64. Null when there is none. Reads nothing into a payload.
+        /// </summary>
+        internal static string? JsonTextOf(string? data)
+        {
+            if (string.IsNullOrWhiteSpace(data))
+                return null;
+            var trimmed = data.Trim();
+            if (!LooksLikeBase64Payload(trimmed))
+                return trimmed;
+            try { return Encoding.UTF8.GetString(VerifiedXCore.Utilities.BoundedDecode.Base64(trimmed, Globals.MaxPrivateTxDataSize)); }
+            catch (FormatException) { return null; }
+        }
+
         private static bool LooksLikeBase64Payload(string s)
         {
             if (s.Length < 8 || (s.Length % 4 != 0))

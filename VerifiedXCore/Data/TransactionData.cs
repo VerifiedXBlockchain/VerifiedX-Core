@@ -836,6 +836,8 @@ namespace VerifiedXCore.Data
             // txs that redeem the same burn or draw on the same lock, so an honest producer must not
             // select such a pair in the first place.
             var poolBridgeState = new VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.State();
+            // The height of the block this pass proposes, which the guard's height-gated rules are judged at.
+            var proposedHeight = (Globals.LastBlock?.Height ?? -1) + 1;
             // Bridge transactions this pass left out only because BridgeIntraBlockGuard refused them (what the block's earlier
             // selected transactions claimed): tried again when a replaced transaction gives its claims back.
             var leftOutForClaims = new List<Transaction>();
@@ -849,7 +851,7 @@ namespace VerifiedXCore.Data
                         continue;
                     if (approvedMemPoolList.Any(a => a.FromAddress == leftOut.FromAddress && a.Nonce == leftOut.Nonce))
                         continue;
-                    if (VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(leftOut, poolBridgeState).Ok)
+                    if (VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(leftOut, poolBridgeState, proposedHeight).Ok)
                     {
                         approvedMemPoolList.Add(leftOut);
                         leftOutForClaims.Remove(leftOut);
@@ -897,6 +899,7 @@ namespace VerifiedXCore.Data
                                 tx.TransactionType != TransactionType.VBTC_V2_WITHDRAWAL_COMPLETE &&
                                 tx.TransactionType != TransactionType.VBTC_V2_WITHDRAWAL_CANCEL &&
                                 tx.TransactionType != TransactionType.VBTC_V2_COIN_PIN &&
+                                tx.TransactionType != TransactionType.VBTC_V2_S3C_VAULT_MOVE &&
                                 tx.TransactionType != TransactionType.VALIDATOR_EVIDENCE &&
                                 tx.TransactionType != TransactionType.VBTC_V2_WITHDRAWAL_VOTE &&
                                 tx.TransactionType != TransactionType.VBTC_V2_BRIDGE_LOCK &&
@@ -1410,7 +1413,7 @@ namespace VerifiedXCore.Data
 
                                                     var (bridgeBatchOk, bridgeBatchReason) = approvedMemPoolList.Any(a => a.FromAddress == tx.FromAddress && a.Nonce == tx.Nonce)
                                                         ? (false, $"nonce {tx.Nonce} of {tx.FromAddress} is already taken in this block")
-                                                        : VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(tx, poolBridgeState);
+                                                        : VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(tx, poolBridgeState, proposedHeight);
 
                                                     if (bridgeBatchOk)
 
@@ -1434,7 +1437,7 @@ namespace VerifiedXCore.Data
                                             else if (tx.Nonce == expectedNonce)
                                             {
                                                 // Nonce is sequential - accept it
-                                                var (bridgeBatchOk, bridgeBatchReason) = VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(tx, poolBridgeState);
+                                                var (bridgeBatchOk, bridgeBatchReason) = VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(tx, poolBridgeState, proposedHeight);
                                                 if (bridgeBatchOk)
                                                     approvedMemPoolList.Add(tx);
                                                 else
@@ -1452,7 +1455,7 @@ namespace VerifiedXCore.Data
                                         }
                                         else
                                         {
-                                            var (bridgeBatchOk, bridgeBatchReason) = VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(tx, poolBridgeState);
+                                            var (bridgeBatchOk, bridgeBatchReason) = VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(tx, poolBridgeState, proposedHeight);
                                             if (bridgeBatchOk)
                                                 approvedMemPoolList.Add(tx);
                                             else
@@ -1608,7 +1611,7 @@ namespace VerifiedXCore.Data
             TransactionType.RESERVE, TransactionType.NFT_SALE, TransactionType.VBTC_V2_VALIDATOR_REGISTER,
             TransactionType.VBTC_V2_VALIDATOR_EXIT, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, TransactionType.VBTC_V2_CONTRACT_CREATE,
             TransactionType.VBTC_V2_TRANSFER, TransactionType.VBTC_V2_WITHDRAWAL_REQUEST, TransactionType.VBTC_V2_WITHDRAWAL_COMPLETE,
-            TransactionType.VBTC_V2_WITHDRAWAL_CANCEL, TransactionType.VBTC_V2_COIN_PIN, TransactionType.VALIDATOR_EVIDENCE, TransactionType.VBTC_V2_WITHDRAWAL_VOTE,
+            TransactionType.VBTC_V2_WITHDRAWAL_CANCEL, TransactionType.VBTC_V2_COIN_PIN, TransactionType.VBTC_V2_S3C_VAULT_MOVE, TransactionType.VALIDATOR_EVIDENCE, TransactionType.VBTC_V2_WITHDRAWAL_VOTE,
             TransactionType.VBTC_V2_BRIDGE_LOCK, TransactionType.VBTC_V2_BRIDGE_UNLOCK, TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK,
             TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC, TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_COMPLETE,
             TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_FAIL, TransactionType.VFX_SHIELD, TransactionType.VFX_UNSHIELD,
@@ -1676,9 +1679,9 @@ namespace VerifiedXCore.Data
             for (var i = 0; i < kept.Count;)
             {
                 var tx = kept[i];
-                if (tx.FromAddress != null && (blockedSenders.Contains(tx.FromAddress) || ConflictsWithContractSibling(tx, kept)))
+                if (PrivateTransactionTypes.CutSender(tx) is { } sender && (blockedSenders.Contains(sender) || ConflictsWithContractSibling(tx, kept)))
                 {
-                    blockedSenders.Add(tx.FromAddress);
+                    blockedSenders.Add(sender);
                     kept.RemoveAt(i);
                     continue;
                 }
@@ -1695,7 +1698,9 @@ namespace VerifiedXCore.Data
             var result = new List<Transaction>();
             foreach (var tx in approved)
             {
-                if (tx.FromAddress != null && blockedSenders.Contains(tx.FromAddress))
+                // Keyed by sender so the proposal has no nonce gap; a private transaction has no sender of its own (CutSender).
+                var sender = PrivateTransactionTypes.CutSender(tx);
+                if (sender != null && blockedSenders.Contains(sender))
                     continue;
                 // The same registration block validation makes (one creation per UID, and from
                 // Globals.PathAuditRulesHeight one per vault deposit address), so a proposal never carries what its own
@@ -1708,7 +1713,7 @@ namespace VerifiedXCore.Data
                                 ?? LedgerIntegrityRules.RegisterNftStepInBlock(tx, nftSteps, nextHeight);
                 if (duplicate != null)
                 {
-                    if (tx.FromAddress != null) blockedSenders.Add(tx.FromAddress);
+                    if (sender != null) blockedSenders.Add(sender);
                     LogUtility.Log($"[ProcessTxPool] Skipping tx {tx.Hash} for this block: {duplicate}", "TransactionData.ProcessTxPool()");
                     continue;
                 }
@@ -1857,6 +1862,7 @@ namespace VerifiedXCore.Data
                 tx.TransactionType != TransactionType.VBTC_V2_WITHDRAWAL_COMPLETE &&
                 tx.TransactionType != TransactionType.VBTC_V2_WITHDRAWAL_CANCEL &&
                 tx.TransactionType != TransactionType.VBTC_V2_COIN_PIN &&
+                tx.TransactionType != TransactionType.VBTC_V2_S3C_VAULT_MOVE &&
                 tx.TransactionType != TransactionType.VALIDATOR_EVIDENCE &&
                 tx.TransactionType != TransactionType.VBTC_V2_WITHDRAWAL_VOTE &&
                 tx.TransactionType != TransactionType.VBTC_V2_BRIDGE_LOCK &&

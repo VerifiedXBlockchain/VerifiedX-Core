@@ -94,6 +94,20 @@ namespace VerifiedXCore.Bitcoin.Models
             return NodeStateFaultException.OnRead("the bridge refund records", () => GetCollection().FindAll().Any(r => r.RefundId == r.BaseBurnTxHash && VBTCBridgeConsumedBurn.Overlaps(VBTCBridgeConsumedBurn.Normalize(r.BaseBurnTxHash), n)));
         }
 
+        /// <summary>
+        /// The VFX block that holds a refund of the whole burn (<see cref="IsBurnRefunded"/>), or null when none does: the higher
+        /// of its own block and its write height. A store that cannot be read throws.
+        /// </summary>
+        public static long? RefundedAtHeight(string? burnId)
+        {
+            var n = VBTCBridgeConsumedBurn.Normalize(burnId);
+            if (n.Length == 0 || DbContext.DB_VBTCWithdrawalRequests == null) return null;
+            var heights = NodeStateFaultException.OnRead("the bridge refund records", () => GetCollection().FindAll()
+                .Where(r => r.RefundId == r.BaseBurnTxHash && VBTCBridgeConsumedBurn.Overlaps(VBTCBridgeConsumedBurn.Normalize(r.BaseBurnTxHash), n))
+                .Select(r => Math.Max(r.VfxHeight, r.LastModifiedHeight)).ToList());
+            return heights.Count == 0 ? null : heights.Max();
+        }
+
         /// <summary>Records the refund unless one is recorded under its id. A storage fault stops the node as a failed apply.</summary>
         public static bool TryInsert(VBTCBridgeRefundState refund)
         {

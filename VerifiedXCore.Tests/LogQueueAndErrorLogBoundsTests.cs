@@ -78,21 +78,30 @@ namespace VerifiedXCore.Tests
                 "adjlog.txt" => (m, l) => AdjLogUtility.Log(m, l),
                 _ => (m, l) => SCLogUtility.Log(m, l),
             };
-            var dir = Path.Combine(_tempRoot, Globals.IsTestNet != true ? "RBX" : "RBXTest", Globals.IsTestNet != true ? "Databases" : "DatabasesTestNet");
+            // The full log is made in a folder no log points at yet, and only then are the logs pointed at it: a line some
+            // other work logs meanwhile (the logs are process-wide) otherwise opened the file first, and it could not be made.
+            var root = Path.Combine(_tempRoot, "full") + Path.DirectorySeparatorChar;
+            var dir = Path.Combine(root, Globals.IsTestNet != true ? "RBX" : "RBXTest", Globals.IsTestNet != true ? "Databases" : "DatabasesTestNet");
             Directory.CreateDirectory(dir);
             var path = Path.Combine(dir, file);
             using (var f = new FileStream(path, FileMode.CreateNew)) f.SetLength(101L * 1024 * 1024);
+            Globals.CustomPath = root;
 
             log("written after all", "OldCutoff.Place");
 
-            // The log is written behind the call: wait for the line itself, not for the move before it.
-            static bool Written(string at) =>
-                File.Exists(at) && File.ReadAllLines(at).Any(l => l.EndsWith("[OldCutoff.Place] : written after all"));
+            // The log is written behind the call: wait for the line itself, not for the move before it. A read while the
+            // writer holds the file open is a line not seen yet, and is tried again.
+            static bool Written(string at)
+            {
+                try { return File.Exists(at) && File.ReadAllLines(at).Any(l => l.EndsWith("[OldCutoff.Place] : written after all")); }
+                catch (IOException) { return false; }
+            }
             var deadline = DateTime.UtcNow.AddSeconds(10);
-            while (DateTime.UtcNow < deadline && !Written(path)) await Task.Delay(50);
+            var written = false;
+            while (DateTime.UtcNow < deadline && !(written = Written(path))) await Task.Delay(50);
             Assert.True(File.Exists(path + ".1"));
             Assert.Equal(101L * 1024 * 1024, new FileInfo(path + ".1").Length);
-            Assert.True(Written(path));
+            Assert.True(written);
         }
     }
 }

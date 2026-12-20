@@ -150,9 +150,20 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (string.IsNullOrEmpty(tx.FromAddress)) continue;
                 try
                 {
-                    var data = VerifiedXCore.Utilities.ConsensusData.ParseObjectNoDates(tx.Data, height);
-                    var pub = data["FrostPublicKey"]?.Type == Newtonsoft.Json.Linq.JTokenType.String ? (string?)data["FrostPublicKey"] : null;
-                    var ip = data["IPAddress"]?.Type == Newtonsoft.Json.Linq.JTokenType.String ? (string?)data["IPAddress"] : null;
+                    // Read once per kept transaction (VBTCValidatorRegistry.ReadOnce); a transaction that does not parse is passed over.
+                    var asText = height >= Globals.DataDatesAsTextHeight;
+                    var (parsed, pub, ip) = VBTCValidatorRegistry.ReadOnce(tx, asText ? "contact-text" : "contact", () =>
+                    {
+                        try
+                        {
+                            var data = VerifiedXCore.Utilities.ConsensusData.ParseObjectNoDates(tx.Data, height);
+                            return (true,
+                                data["FrostPublicKey"]?.Type == Newtonsoft.Json.Linq.JTokenType.String ? (string?)data["FrostPublicKey"] : null,
+                                data["IPAddress"]?.Type == Newtonsoft.Json.Linq.JTokenType.String ? (string?)data["IPAddress"] : null);
+                        }
+                        catch { return (false, (string?)null, (string?)null); }
+                    });
+                    if (!parsed) continue;
                     // A transaction may carry the key, the IP or both: what it carries replaces what was known, the rest stays
                     // (a heartbeat that moves a validator to a new IP without restating its key, as the registry reads it).
                     var known = latest.TryGetValue(tx.FromAddress, out var k) ? k : ("", "");

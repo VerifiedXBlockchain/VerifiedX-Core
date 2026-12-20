@@ -30,6 +30,13 @@ namespace VerifiedXCore.Privacy
             || t == TransactionType.VBTC_V2_PRIVATE_TRANSFER;
 
         /// <summary>
+        /// The sender a block builder's per-sender cuts hold back, or null for a ZK-authorized private transaction: all of
+        /// them are sent by Shielded_Pool at nonce 0 and no nonce rule applies to them in a block, so one left out of a block
+        /// leaves no nonce gap and says nothing of the others. Node-local (what this node proposes).
+        /// </summary>
+        public static string? CutSender(Transaction tx) => IsZkAuthorizedPrivate(tx.TransactionType) ? null : tx.FromAddress;
+
+        /// <summary>
         /// The order block validation checks a block's transactions in (FromAddress, Nonce, Hash). Not the order they are
         /// applied in: application, and so the privacy rebuild, takes the block's own order (round 21).
         /// </summary>

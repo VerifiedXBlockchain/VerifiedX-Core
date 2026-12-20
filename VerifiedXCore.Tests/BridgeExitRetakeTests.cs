@@ -181,7 +181,7 @@ namespace VerifiedXCore.Tests
             var open = Open(state, 16);
 
             Assert.True(VBTCBridgeConsumedBurn.TryMarkConsumed(redeemed, "VBTC_V2_BRIDGE_POOL_UNLOCK", "vfx-tx", 900));
-            VBTCBridgeBtcExitState.GetCollection().Insert(new VBTCBridgeBtcExitState { BaseBurnTxHash = exitOpen, ExitTxHash = "exit-tx" });
+            VBTCBridgeBtcExitState.GetCollection().Insert(new VBTCBridgeBtcExitState { BaseBurnTxHash = exitOpen, ExitTxHash = "exit-tx", ExitVfxHeight = 950 });
             Assert.True(VBTCBridgeRefundState.TryInsert(new VBTCBridgeRefundState
             {
                 RefundId = refunded, BaseBurnTxHash = refunded, BaseBurner = Burner, AmountSats = 100_000,
@@ -201,12 +201,81 @@ namespace VerifiedXCore.Tests
             foreach (var burn in new[] { redeemed, exitOpen, refunded })
                 Assert.Null(ProcessedBurnForTests(burn));
             Assert.Equal(BurnExitStatus.InConsensus, ProcessedBurnForTests(stillHeld)!.Status); // its round is left to run
-            Assert.DoesNotContain(redeemed, state.OpenBurns.Select(b => b.BurnId));
-            Assert.DoesNotContain(exitOpen, state.OpenBurns.Select(b => b.BurnId));
+            // Redeemed, or with an exit open on chain: kept, not handed back, until the block that holds it is final.
+            Assert.Equal(1_001, state.OpenBurns.Single(b => b.BurnId == redeemed).SettledAtVfx);  // its write height, above its own block field
+            Assert.Equal(950, state.OpenBurns.Single(b => b.BurnId == exitOpen).SettledAtVfx);
+            Assert.Equal(2, state.OpenBurns.Count(b => b.BurnId == redeemed || b.BurnId == exitOpen));
             Assert.Contains(tooOld, state.OpenBurns.Select(b => b.BurnId));
             HandedBack(tooOld);
             HandedBack(exitFailed);
             HandedBack(open);
+        }
+
+        /// <summary>
+        /// A burn the chain redeemed in a block that was not final, and a reorganisation then removed that block: it was
+        /// dropped from the open burns at once, and nothing took it up again. It is kept until the block that holds its
+        /// redemption is final (below the finality enforce height, until the redemption watch is over). Once the redemption
+        /// is gone it is open again and handed back; one removed and mined again in a later block is watched from that block;
+        /// a redemption whose block is final is dropped.
+        /// </summary>
+        [Fact]
+        public void ABurnRedeemedInABlockAReorganisationRemoves_StaysOpen_AndIsHandedBack_AndARedemptionMinedAgainIsWatchedAgain()
+        {
+            var state = new BridgeExitSyncState();
+            var lost = Open(state, 20, BurnExitType.VfxPoolUnlock);
+            var kept = Open(state, 21, BurnExitType.VfxPoolUnlock);
+            var again = Open(state, 22, BurnExitType.VfxPoolUnlock);
+            foreach (var burn in new[] { lost, kept, again })
+                Assert.True(VBTCBridgeConsumedBurn.TryMarkConsumed(burn, "VBTC_V2_BRIDGE_POOL_UNLOCK", "vfx-tx-" + burn, 1_000));
+
+            // Redeemed in a block not yet final: all kept, none handed back.
+            Assert.Empty(BaseBridgeExitWatchService.CheckOpenBurns(state, Latest, TimeUtil.GetTime()));
+            Assert.All(state.OpenBurns, b => Assert.Equal(1_001, b.SettledAtVfx));
+
+            // A reorganisation removes the block that redeemed two; one of them is mined again in a later block.
+            foreach (var burn in new[] { lost, again })
+            {
+                var n = VBTCBridgeConsumedBurn.Normalize(burn);
+                VBTCBridgeConsumedBurn.GetCollection().DeleteMany(x => x.BaseBurnTxHash == n);
+            }
+            Globals.LastBlock = new Block { Height = 1_000 + BurnExitConsensusService.RedemptionWatchBlocks };
+            Assert.True(VBTCBridgeConsumedBurn.TryMarkConsumed(again, "VBTC_V2_BRIDGE_POOL_UNLOCK", "vfx-tx-again", Globals.LastBlock.Height + 1));
+            Globals.LastBlock = new Block { Height = 1_000 + BurnExitConsensusService.RedemptionWatchBlocks + 2 };   // past the first block's watch
+
+            var retaken = BaseBridgeExitWatchService.CheckOpenBurns(state, Latest, TimeUtil.GetTime());
+            Assert.Equal(new[] { lost }, retaken);                                      // open again, and handed back
+            Assert.DoesNotContain(kept, state.OpenBurns.Select(b => b.BurnId));         // its block's watch is over: dropped
+            Assert.Equal(0, state.OpenBurns.Single(b => b.BurnId == lost).SettledAtVfx);
+            Assert.Equal(1_000 + BurnExitConsensusService.RedemptionWatchBlocks + 1,    // mined again: watched from its new block
+                state.OpenBurns.Single(b => b.BurnId == again).SettledAtVfx);
+            HandedBack(lost);
+        }
+
+        /// <summary>
+        /// With the list full, a burn read whose redemption is in a final block is not put in the range read again after a
+        /// restart; one whose block is not final yet is.
+        /// </summary>
+        [Fact]
+        public void WithTheListFull_ABurnRedeemedInAFinalBlockIsNotReadAgain_ButOneNotFinalYetIs()
+        {
+            var state = new BridgeExitSyncState();
+            for (var i = 0; i < BaseBridgeExitWatchService.MaxOpenBurns; i++)
+                state.OpenBurns.Add(new OpenBridgeBurn { BurnId = $"0x{_run}full{i:x8}", BaseBlock = Latest - 2_000 });
+            var final = Burn(30);
+            var notFinal = Burn(31);
+            Assert.True(VBTCBridgeConsumedBurn.TryMarkConsumed(final, "VBTC_V2_BRIDGE_POOL_UNLOCK", "vfx-tx-final", 400));
+            Globals.LastBlock = new Block { Height = 1_000 };
+            Assert.True(VBTCBridgeConsumedBurn.TryMarkConsumed(notFinal, "VBTC_V2_BRIDGE_POOL_UNLOCK", "vfx-tx-new", 1_000));
+            // The first was recorded with a write height at the tip of its time: as old as its block.
+            var n = VBTCBridgeConsumedBurn.Normalize(final);
+            var row = VBTCBridgeConsumedBurn.GetCollection().FindOne(x => x.BaseBurnTxHash == n);
+            row.LastModifiedHeight = 400;
+            VBTCBridgeConsumedBurn.GetCollection().Update(row);
+
+            BaseBridgeExitWatchService.NoteOpenBurn(state, final, Latest - 500, BurnExitType.VfxPoolUnlock, 0.001M, Burner, VfxDestination);
+            Assert.Null(state.LeftOutFromBlock);
+            BaseBridgeExitWatchService.NoteOpenBurn(state, notFinal, Latest - 400, BurnExitType.VfxPoolUnlock, 0.001M, Burner, VfxDestination);
+            Assert.Equal((Latest - 400, Latest - 400), (state.LeftOutFromBlock, state.LeftOutToBlock));
         }
 
         [Theory]

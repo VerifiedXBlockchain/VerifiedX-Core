@@ -127,6 +127,14 @@ namespace VerifiedXCore.Services
         /// (<see cref="WaitAfter"/>).
         /// </summary>
         public const int ExitWaitBlocks = 1_200;
+
+        /// <summary>
+        /// The most closed spans a bond row keeps (<see cref="ValidatorBondRow.ClosedSpans"/>), from Globals.CsReportV3RulesHeight:
+        /// each exit a heartbeat or registration resumes or follows adds one, and the row is one stored document. A registration
+        /// or heartbeat that would close another is refused (<see cref="SpansFullRefusal"/>) and, applied anyway, changes nothing:
+        /// the exit stands. Far above any operator's own exits and returns; far below the store's document size.
+        /// </summary>
+        public const int MaxClosedSpans = 1_024;
         /// <summary>Blocks the hold runs past the evidence window, for evidence carried at the window's end to be mined.</summary>
         public const int HoldMarginBlocks = 100;
 
@@ -288,6 +296,30 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>Every bond row (the seeding marker left out), for read-only figures.</summary>
+        /// <summary>
+        /// The highest block any bond row was last written at, how many rows there are, and a count of the writes to them: it
+        /// moves whenever a row is written, added, taken away or put back, and when the rows are replaced from outside this
+        /// class (a snapshot slot copied back, the tables wiped, the databases' open writes rolled back; all move
+        /// BtcAttestStore.ScriptsVersion). Rows replaced by others written at the same height move it too. For a node-local
+        /// reader that keeps something worked out from every row.
+        /// </summary>
+        internal static (long Height, int Count, long Writes) WriteMark(LiteDatabase? db = null)
+        {
+            // Read before the rows: a write after this read moves the next mark.
+            var writes = Interlocked.Read(ref _writes) + VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.ScriptsVersion;
+            if (db == null && Db == null) return (-1, 0, writes);
+            try
+            {
+                var rows = Rows(db);
+                var count = rows.Count();
+                return (count == 0 ? -1 : rows.Max(x => x.LastModifiedHeight), count, writes);
+            }
+            catch { return (long.MinValue, -1, writes); }
+        }
+
+        private static long _writes;
+        private static void NoteWritten() => Interlocked.Increment(ref _writes);
+
         public static IEnumerable<ValidatorBondRow> AllRows(LiteDatabase? db = null) =>
             (db == null && Db == null) ? Enumerable.Empty<ValidatorBondRow>() : Rows(db).FindAll().Where(r => r.Address != SeededMarker);
 
@@ -295,6 +327,7 @@ namespace VerifiedXCore.Services
         {
             row.LastModifiedHeight = StateWriteContext.StampHeight;
             Rows(db).Upsert(row);
+            NoteWritten();
         }
 
         /// <summary>
@@ -499,6 +532,7 @@ namespace VerifiedXCore.Services
             row.CorrectedSlashes = prior.CorrectedSlashCount is int count ? row.CorrectedSlashes?.Take(count).ToList() : null;
             row.LastModifiedHeight = prior.ModifiedHeight;
             Rows(db).Upsert(row);
+            NoteWritten();
         }
 
         /// <summary>
@@ -528,7 +562,7 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>A correction that did not complete: the bond row goes back as it was, field for field.</summary>
-        internal static void PutBack(ValidatorBondRow prior, LiteDatabase? db) => Rows(db).Upsert(prior);
+        internal static void PutBack(ValidatorBondRow prior, LiteDatabase? db) { Rows(db).Upsert(prior); NoteWritten(); }
 
         private static ValidatorBondRow Copy(ValidatorBondRow row) => new()
         {
@@ -655,6 +689,8 @@ namespace VerifiedXCore.Services
                     // in the wait (which admission and blocks refuse; one after the exit in the exit's own block reaches here)
                     // changes nothing. A mined exit ends the address's roles for good, and its stake is held through the wait.
                     if (row != null && Holds(row, height, db) && ExitIsFinal(height)) return;
+                    // A row that keeps no more closed spans (refused at admission and in a block): applied anyway, the exit stands.
+                    if (SpansFull(row, height)) return;
                     if (row != null && Holds(row, height, db))
                     {
                         // ... but its age starts again (from the path-audit rules): a validator could leave in the middle of
@@ -724,6 +760,27 @@ namespace VerifiedXCore.Services
         /// its wait is then refused, and resumes nothing. Read from the height alone.
         /// </summary>
         private static bool ExitIsFinal(long height) => ValidatorSeats.Active(height) || BurnActive(height);
+
+        /// <summary>
+        /// Whether a registration or heartbeat from the address of <paramref name="row"/> mined at <paramref name="height"/>
+        /// would close a span the row has no room for (<see cref="MaxClosedSpans"/>): it has an exit not released, and holds
+        /// as many spans already. Never below Globals.CsReportV3RulesHeight.
+        /// </summary>
+        private static bool SpansFull(ValidatorBondRow? row, long height) =>
+            height >= Globals.CsReportV3RulesHeight && row != null && row.ExitHeight != 0 && !row.Released
+            && (row.ClosedSpans?.Count ?? 0) >= MaxClosedSpans;
+
+        /// <summary>
+        /// Why a registration or heartbeat mined at <paramref name="height"/> is refused because its bond row keeps no more
+        /// closed spans (<see cref="MaxClosedSpans"/>), or null. Read from the state, at admission and in a block alike.
+        /// </summary>
+        public static string? SpansFullRefusal(string? address, long height)
+        {
+            if (height < Globals.CsReportV3RulesHeight) return null;
+            return SpansFull(Row(address), height)
+                ? $"This validator has exited and come back {MaxClosedSpans} times, the most its bond keeps: it cannot register or send a heartbeat after its exit again."
+                : null;
+        }
 
         /// <summary>
         /// Why a registration or heartbeat mined at <paramref name="height"/> is refused by the bond, or null: from the seats'

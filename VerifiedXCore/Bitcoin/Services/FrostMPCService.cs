@@ -1382,8 +1382,9 @@ namespace VerifiedXCore.Bitcoin.Services
                 return null;
 
             // A creation's proof carries each participant's Round 1 constant term signed for this vault: that its
-            // participants hold the key (consensus asks it of an S3C vault; rounds 11-12). A re-key's proof needs none.
-            var round1Proofs = rekeyOf == null && participants.All(p => possession.ContainsKey(p))
+            // participants hold the key (consensus asks it of an S3C vault; rounds 11-12), and so does an S3C vault's move.
+            // A public re-key's proof carries none.
+            var round1Proofs = (rekeyOf == null || requirePossession) && participants.All(p => possession.ContainsKey(p))
                 ? participants.ToDictionary(p => p, p => possession[p], StringComparer.Ordinal) : null;
             // Every proof holds on its own; together they must be the group key's, as block validation will ask.
             if (requirePossession && FrostDkgAttestation.KeyPossessionRefusal(new FrostDkgAttestation.Proof { Round1Proofs = round1Proofs }, participants, groupPublicKey, contractUid, leaderAddress) is { } possessionRefusal)

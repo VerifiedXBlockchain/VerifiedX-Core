@@ -175,7 +175,7 @@ namespace VerifiedXCore.Tests
         public void TheStartRoute_JudgesTheParticipantsClass_ForARekeyToo()
         {
             var source = System.IO.File.ReadAllText(System.IO.Path.Combine(RepoRoot(), "VerifiedXCore", "Bitcoin", "FROST", "FrostStartup.cs"));
-            Assert.Contains("FrostDkgAttestation.ParticipantClassRefusal(eligibleAtTip, request.ParticipantAddresses, !string.IsNullOrEmpty(request.RekeyOf))", source);
+            Assert.Contains("FrostDkgAttestation.ParticipantClassRefusal(eligibleAtTip, request.ParticipantAddresses, !string.IsNullOrEmpty(request.RekeyOf), movesS3CVault)", source);
         }
 
         private static string RepoRoot([System.Runtime.CompilerServices.CallerFilePath] string thisFile = "") =>

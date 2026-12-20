@@ -534,7 +534,9 @@ namespace VerifiedXCore.Data
             }
             catch (Exception ex)
             {
-                // Every step of a correction is this node's own: any failure leaves its state unlike its peers'.
+                // What reaches here is this node's own: a fault reading or writing a correction's rows leaves its state unlike its
+                // peers'. From CsReportV3RulesHeight a correction whose writes cannot be worked out from its rows (the same on every
+                // node) is a logged no-op inside, and never reaches here (SlashingEvidence.PlanFaultIsNoOp).
                 blockStartFailed = true;
                 NoteApplyStepFailed(block.Height, ex as NodeStateFaultException ?? new NodeStateFaultException($"the slash corrections of block {block.Height} failed: {ex.Message}", ex));
                 ErrorLogUtility.LogError($"Block {block.Height}: the slash corrections failed: {ex}", "StateData.UpdateTreis() - block start");
@@ -548,7 +550,9 @@ namespace VerifiedXCore.Data
             }
             catch (Exception ex)
             {
-                // Every step of a held burn is this node's own: any failure leaves its state unlike its peers'.
+                // What reaches here is this node's own: a fault reading or writing a held burn's rows leaves its state unlike its
+                // peers'. From CsReportV3RulesHeight a held burn whose writes cannot be worked out from its rows (the same on every
+                // node) is a logged no-op inside, and never reaches here (SlashingEvidence.PlanFaultIsNoOp).
                 blockStartFailed = true;
                 NoteApplyStepFailed(block.Height, ex as NodeStateFaultException ?? new NodeStateFaultException($"the held burns of block {block.Height} failed: {ex.Message}", ex));
                 ErrorLogUtility.LogError($"Block {block.Height}: the held burns failed: {ex}", "StateData.UpdateTreis() - block start");
@@ -1085,6 +1089,12 @@ namespace VerifiedXCore.Data
                         if (tx.TransactionType == TransactionType.VBTC_V2_COIN_PIN)
                         {
                             VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ApplyFeeBump(tx, tx.Height);
+                        }
+
+                        // An S3C vault's owner opens the move of its key (BtcVaultKeys.S3CMove).
+                        if (tx.TransactionType == TransactionType.VBTC_V2_S3C_VAULT_MOVE)
+                        {
+                            VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.ApplyMoveRequest(tx, tx.Height, block.Timestamp);
                         }
 
                         // FIND-018 Fix: vBTC V2 Withdrawal Cancellation/Vote governance handlers
