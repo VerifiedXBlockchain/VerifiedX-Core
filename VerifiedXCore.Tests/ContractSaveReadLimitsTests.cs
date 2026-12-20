@@ -97,6 +97,38 @@ namespace VerifiedXCore.Tests
             return SmartContractMain.SmartContractData.GetSmartContract(uid);
         }
 
+        /// <summary>
+        /// The receive waits for the body's save only so long, and the save runs on: closing the stores waits for it (a store
+        /// disposed under a running read leaves that read's transaction open, whose finalizer ends the process).
+        /// </summary>
+        [Fact]
+        public async Task ClosingTheStores_WaitsForABodyStillBeingSaved_AfterTheReceiveStoppedWaiting()
+        {
+            using var hold = new System.Threading.ManualResetEventSlim(false);
+            using var running = new System.Threading.ManualResetEventSlim(false);
+            Globals.NFTTimeout = 1;
+            SmartContractMain.SmartContractData.CreateForTests = _ => { running.Set(); hold.Wait(TimeSpan.FromSeconds(30)); };
+            var uid = NewUid();
+            try
+            {
+                await Receive(Transfer("xReceiver" + Guid.NewGuid().ToString("N")[..8], uid, Plain(uid)));   // stopped waiting
+                Assert.True(running.Wait(TimeSpan.FromSeconds(30)));
+
+                var close = Task.Run(DbContext.CloseDB);
+                await Task.WhenAny(close, Task.Delay(500));
+                Assert.False(close.IsCompleted);                                     // the close waits for the save
+                hold.Set();
+                Assert.Same(close, await Task.WhenAny(close, Task.Delay(30_000)));
+                await close;
+                Assert.Equal(0, DbBackgroundWork.InsideForTests);
+            }
+            finally
+            {
+                hold.Set();
+                DbContext.Initialize();                                              // open again for Dispose
+            }
+        }
+
         [Fact]
         public async Task AnOrdinaryTransferredBody_IsStillReadAndSaved()
         {

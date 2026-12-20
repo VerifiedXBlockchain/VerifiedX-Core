@@ -238,6 +238,55 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        /// <summary>
+        /// Closing the stores waits for a batch the runner is telling: it reads the stores, and a store disposed under a
+        /// running read leaves that read's transaction open, whose finalizer ends the process later.
+        /// </summary>
+        [Fact]
+        public async System.Threading.Tasks.Task ClosingTheStores_WaitsForTheRunnersBatch()
+        {
+            var priorSynced = Globals.IsChainSynced;
+            Globals.IsChainSynced = true;
+            using var hold = new System.Threading.ManualResetEventSlim(false);
+            using var started = new System.Threading.ManualResetEventSlim(false);
+            var runs = new List<(long From, long To)>();
+            SeatNotices.BeforeRunForTests = (from, to) =>
+            {
+                lock (runs) runs.Add((from, to));
+                started.Set();
+                hold.Wait(TimeSpan.FromSeconds(30));
+            };
+            try
+            {
+                var seats = Enumerable.Range(0, 9).Select(i => $"xSeat{i}").ToArray();
+                foreach (var s in seats) { Bond(s, 100); Seat(new ValidatorSeatRow { Address = s, State = SeatState.Seat, AgedAtHeight = 900, EnteredAtHeight = 1_000 }); }
+                P(seats);
+                SeatNotices.AfterCommit(2_050);                                              // primed
+                Block At(long h) => new() { Height = h, Hash = $"b{h}", PrevHash = $"b{h - 1}", StateRoot = "r", Timestamp = VerifiedXCore.Utilities.TimeUtil.GetTime(), Transactions = new List<Transaction>() };
+
+                Bond("xNewcomer", 2_051);
+                Assert.True(await BlockValidatorService.ApplyStateAsync(At(2_051)));
+                Assert.True(started.Wait(TimeSpan.FromSeconds(30)));                       // the runner is inside its batch
+
+                var close = System.Threading.Tasks.Task.Run(DbContext.CloseDB);
+                Assert.False(close.Wait(TimeSpan.FromMilliseconds(500)));                  // the close waits for the batch
+                hold.Set();
+                Assert.True(close.Wait(TimeSpan.FromSeconds(30)));
+                await SeatNotices.WhenToldForTests();
+                Assert.Equal(0, DbBackgroundWork.InsideForTests);
+                Assert.Contains(SeatNotices.LastLinesForTests, l => l.Contains("Bond funded: xNewcomer"));   // told from the open stores
+                lock (runs) Assert.Equal(new[] { (2_051L, 2_051L) }, runs);
+                DbContext.Initialize();                                                      // open again for Dispose
+            }
+            finally
+            {
+                hold.Set();
+                SeatNotices.BeforeRunForTests = null;
+                await SeatNotices.WhenToldForTests();
+                Globals.IsChainSynced = priorSynced;
+            }
+        }
+
         [Fact]
         public void AnOperatorsAlarm_IsToldWhenItRises_NotWhenItFalls_AndAgainAfterItCleared()
         {

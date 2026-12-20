@@ -263,6 +263,54 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The catch-up reader runs beside the polls, which do not wait for it. Closing the stores is not held while it waits
+        /// on Base (that is outside DbBackgroundWork); what it read is kept inside it, once it has its answer.
+        /// </summary>
+        [Fact]
+        public async Task ClosingTheStores_IsNotHeldByACatchUpWaitingOnBase()
+        {
+            const long c = 9_500_000;
+            var all = Providers(2);
+            all.At(c + 10);
+            var state = Cursor;
+            state.LastScannedBlock = c;
+            state.CatchUpFromBlock = c - 50;
+            state.CatchUpToBlock = c - 1;
+            BridgeExitSyncState.Save(state);
+            var old = Burn();
+            all.AddBurn(old, Contract, vfxExit: false, 30_000, BtcDestination, blockNumber: c - 20);
+            using var reading = new ManualResetEventSlim(false);
+            using var release = new ManualResetEventSlim(false);
+            foreach (var p in all)
+                p.On = (method, args) =>
+                {
+                    if (method == "eth_getLogs" && Convert.ToInt64(args[0]!["fromBlock"]!.ToString(), 16) <= c - 1)
+                    {
+                        reading.Set();
+                        release.Wait(TimeSpan.FromSeconds(30));
+                    }
+                    return null;
+                };
+            try
+            {
+                await BaseBridgeExitWatchService.ReadUntilCaughtUpAsync();   // the poll starts the catch-up reader
+                Assert.True(reading.Wait(TimeSpan.FromSeconds(30)));        // it is waiting on Base
+                var close = Task.Run(VerifiedXCore.Data.DbContext.CloseDB);
+                Assert.True(close.Wait(TimeSpan.FromSeconds(10)));          // not held by Base
+                VerifiedXCore.Data.DbContext.Initialize();                  // open again before Base answers
+                release.Set();
+                await BaseBridgeExitWatchService.CatchUpTask;
+                Assert.Equal(0, VerifiedXCore.Data.DbBackgroundWork.InsideForTests);
+            }
+            finally { release.Set(); }
+
+            foreach (var p in all) p.On = null;
+            await CatchUp();
+            Assert.True(Taken(old));
+            Assert.Null(Cursor.CatchUpFromBlock);
+        }
+
+        /// <summary>
         /// A restart after the catch-up had read its range down from the cursor to a place far below it. The restart's own
         /// stretch is read first, as a range of its own, and then the older range goes on from the place it got to: the
         /// blocks between that place and the restart's stretch, read before the restart, are not read again.

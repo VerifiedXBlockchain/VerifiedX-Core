@@ -730,6 +730,9 @@ namespace VerifiedXCore.Privacy
             decimal noteAmount,
             long blockHeight)
         {
+            // Run off the thread that scanned (the auto-scanner, a wallet resync): inside DbBackgroundWork, so closing the
+            // stores waits for it. While a close is under way the record is not written.
+            if (!DbBackgroundWork.TryEnter()) return;
             try
             {
                 var txDb = TransactionData.GetAll();
@@ -761,6 +764,7 @@ namespace VerifiedXCore.Privacy
                     $"Failed to save incoming privacy TX locally: {ex.Message}",
                     "PrivacyApiHelper.SaveIncomingPrivacyTxLocally()");
             }
+            finally { DbBackgroundWork.Leave(); }
         }
 
         /// <summary>Approximate VFX shielded balance for co-shield UX warnings.</summary>

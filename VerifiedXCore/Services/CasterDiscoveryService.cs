@@ -1606,6 +1606,10 @@ namespace VerifiedXCore.Services
                     _ = Task.Run(async () =>
                     {
                         await Task.Delay(TimeSpan.FromSeconds(60));
+                        // Detached: what follows reads the stores (the record, and the pool evaluated again, whose candidate checks
+                        // are held with it), inside DbBackgroundWork, so closing them waits for it.
+                        using var unit = DbBackgroundWork.Enter();
+                        if (!unit.Entered) return;
                         var head = CasterMembershipStore.GetCurrent();
                         var stillInRecord = head?.Casters.Any(c => c.Address == departing) ?? false;
                         var stillInBag = Globals.BlockCasters.Any(c => c.ValidatorAddress == departing);
@@ -2558,7 +2562,15 @@ namespace VerifiedXCore.Services
         internal static async Task<List<Peers>?> FetchAndAdoptMembershipAsync(List<string> peerIPs, bool reconcileWhenUnchanged = true, bool observeHeads = false,
             (string Ip, long HeadSeq, List<CasterMembershipRecord> Records)? carried = null)
         {
-            var localHead = CasterMembershipStore.GetCurrent();
+            // Run detached as well (after a promotion, a VREE survey or probe): what reads and writes the stores is inside
+            // DbBackgroundWork, so closing them waits for it; the peers are asked outside it. While a close is under way
+            // nothing is adopted.
+            CasterMembershipRecord? localHead;
+            using (var reading = DbBackgroundWork.Enter())
+            {
+                if (!reading.Entered) return null;
+                localHead = CasterMembershipStore.GetCurrent();
+            }
             var localHeadSeq = localHead?.RecordSeq ?? -1;
 
             var responses = new System.Collections.Concurrent.ConcurrentBag<(string Ip, long HeadSeq, List<CasterMembershipRecord> Records)>();
@@ -2571,12 +2583,19 @@ namespace VerifiedXCore.Services
                     // AT our head seq — a canonical sibling (same set, lower hash) is adopted by TryAppend.
                     var parsed = await FetchMembershipResponse(ip, localHeadSeq - 1);
                     // A lone election text for a rung that never opened here is left out before any of its signatures is verified.
+                    // That reads the stores: inside DbBackgroundWork once the answer is in (a close waits for it, not for the peer).
                     if (parsed != null)
-                        responses.Add((ip, parsed.HeadSeq, (parsed.Records ?? new List<CasterMembershipRecord>()).Where(r => VreeElection.IncomingRefusal(r) == null).ToList()));
+                    {
+                        using var filtering = DbBackgroundWork.Enter();
+                        if (filtering.Entered)
+                            responses.Add((ip, parsed.HeadSeq, (parsed.Records ?? new List<CasterMembershipRecord>()).Where(r => VreeElection.IncomingRefusal(r) == null).ToList()));
+                    }
                 }
                 catch { /* unreachable */ }
             });
             await Task.WhenAll(tasks);
+            using var adopting = DbBackgroundWork.Enter();
+            if (!adopting.Entered) return null;
             if (observeHeads && !responses.IsEmpty)
                 LastObservedPeerHeads = responses.Select(x => x.HeadSeq).ToList();
 
