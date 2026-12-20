@@ -612,11 +612,12 @@ namespace VerifiedXCore.Tests
         [Fact]
         public void ParticipantsNotTakingTheManifest_BeyondTheUploadBudget_AreLeftOut()
         {
-            var commitments = Enumerable.Range(0, 512).ToDictionary(i => $"x{i:D4}", _ => new string('c', 25_000), StringComparer.Ordinal);
+            // Commitments as sent: JSON text, its quotes escaped in the payload.
+            var commitments = Enumerable.Range(0, 512).ToDictionary(i => $"x{i:D4}", _ => Newtonsoft.Json.JsonConvert.SerializeObject(new { header = new { version = 0 }, commitment = Enumerable.Repeat("0a1b2c3d", 3_000) }), StringComparer.Ordinal);
             var all = commitments.Keys.ToHashSet(StringComparer.Ordinal);
             var fivePullNot = all.Skip(5).ToHashSet(StringComparer.Ordinal);
             var over = FrostMPCService.OverRound2UploadBudget(commitments, fivePullNot);
-            Assert.Equal(3, over.Count);                                          // two of the five fit the budget
+            Assert.Equal(4, over.Count);                                          // one of the five fits the budget
             Assert.All(over, a => Assert.DoesNotContain(a, fivePullNot));
             Assert.Empty(FrostMPCService.OverRound2UploadBudget(commitments, all));
             Assert.Empty(FrostMPCService.OverRound2UploadBudget(commitments, new HashSet<string>(StringComparer.Ordinal)));

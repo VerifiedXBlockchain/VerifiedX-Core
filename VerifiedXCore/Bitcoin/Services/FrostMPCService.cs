@@ -935,13 +935,15 @@ namespace VerifiedXCore.Bitcoin.Services
             var notPulling = commitments.Keys.Where(a => !pullsRound2.Contains(a)).OrderBy(a => a, StringComparer.Ordinal).ToList();
             var pulling = commitments.Count - notPulling.Count;
             if (notPulling.Count == 0 || pulling == 0) return new List<string>();
+            // As sent: each commitment a JSON string under its address (escapes included), in UTF-8.
+            static long Sent(string? text) => Encoding.UTF8.GetByteCount(JsonConvert.ToString(text ?? ""));
             long wholeSet = 0;
-            foreach (var (address, commitment) in commitments) wholeSet += address.Length + (commitment?.Length ?? 0) + 8;
+            foreach (var (address, commitment) in commitments) wholeSet += Sent(address) + Sent(commitment) + 2;
             var over = new List<string>();
             long used = 0;
             foreach (var address in notPulling)
             {
-                var cost = wholeSet + (long)(commitments[address]?.Length ?? 0) * pulling;
+                var cost = wholeSet + (Sent(address) + Sent(commitments[address]) + 2) * pulling;
                 if (used + cost <= MaxRound2WholeSetUploadBytes) used += cost;
                 else over.Add(address);
             }
