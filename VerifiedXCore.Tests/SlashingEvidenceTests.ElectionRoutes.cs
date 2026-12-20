@@ -346,6 +346,35 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A synced node that fell behind takes the tip while its peers are five blocks past it, long after the block before was
+        /// made. The tip is read up to its own time, not to when this node took it: the lag of a node catching up is no stall,
+        /// and a lone text for that block's election, through the probe route, is not kept.
+        /// </summary>
+        [Fact]
+        public async Task AtTheTip_ANodeCatchingUpReadsNoStall()
+        {
+            var peer = "10.9.9.8";
+            try
+            {
+                await StartTheChain(3);
+                var start = Tip;
+                await Craft(Ordinary(15), ending: 1_000);
+                ElectionsFrom(start + 10);
+                Globals.Nodes[peer] = new NodeInfo { NodeIP = peer, NodeHeight = Tip + 5 };
+                Assert.True(await Take(Next()));
+                Assert.Equal(Tip, Globals.LastBlockAddedHeight);
+                var elector = Signers[2];
+                await AsValidator(Signers[0], async () =>
+                {
+                    Assert.Contains($"did not stall at {Tip - 1}", VreeElection.NeverOpenedRefusal(RungOf(Tip, 0)));
+                    await Probe(SignedBy(RungOf(Tip, 0), elector));
+                });
+                Assert.Equal(0, ElectionTextsOf(elector));
+            }
+            finally { Globals.Nodes.TryRemove(peer, out _); }
+        }
+
+        /// <summary>
         /// A record whose signature list is missing (JSON null) is refused on the announce route like any lone text for a block
         /// the chain moved through, and in a membership pull it is left out without the rest of the peer's answer.
         /// </summary>

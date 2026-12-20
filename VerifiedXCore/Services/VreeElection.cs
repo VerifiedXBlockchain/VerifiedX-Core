@@ -1220,8 +1220,8 @@ namespace VerifiedXCore.Services
         /// <see cref="BindingRefusal"/> reads it (<see cref="StallSeconds"/>; the rung from <see cref="TipTimestampAgeSeconds"/>).
         /// For a block this node holds, the tip stood at E - 1 from E - 1's time until E was in place, and the blocks after E
         /// are crafted once their parents are the tip: the stand is read from E - 1's time to the later of the next two
-        /// blocks' (as many as this node holds; for E at the tip, to when this process took it, and after a restart or while
-        /// downloading to E's own time, as nothing says when E arrived). Whenever E itself was crafted (just after E - 1, or
+        /// blocks' (as many as this node holds; for E at the tip, to when this process took it while following the chain, and
+        /// otherwise (after a restart, while downloading or catching up) to E's own time, as nothing says when E arrived). Whenever E itself was crafted (just after E - 1, or
         /// late, at the stall's end), that is the longest E - 1 can have been the tip, unless the two producers after it both
         /// stamped their blocks early. With no stall it is three block gaps, and a producer may stamp at most
         /// BlockValidatorService.FutureBlockAllowanceSeconds ahead of the clock, far below <see cref="ElectSeconds"/>: no block
@@ -1281,7 +1281,7 @@ namespace VerifiedXCore.Services
             long? arrived = carrier == null ? null
                 : effective < tip.Height ? (BlockAt(effective + 1)?.Timestamp is { } next
                     ? Math.Max(next, effective + 1 < tip.Height ? BlockAt(effective + 2)?.Timestamp ?? next : next) : null)
-                : Globals.LastBlockAddedHeight == tip.Height && Globals.IsChainSynced ? Math.Max(carrier.Timestamp, Globals.LastBlockAddedTimestamp) : carrier.Timestamp;
+                : Globals.LastBlockAddedHeight == tip.Height && FollowingTheChain(tip.Height) ? Math.Max(carrier.Timestamp, Globals.LastBlockAddedTimestamp) : carrier.Timestamp;
             // What this node saw itself, whatever the blocks are stamped: how long it held E - 1 as its tip before E came.
             long? seen = ArrivalAt(effective - 1) is { } tookStall && ArrivalAt(effective) is { } tookNext
                 ? Math.Min(tookNext - tookStall, SlashingEvidence.WindowBlocks * Globals.BlockTime / 1_000) : null;   // a clock jump is believed no further than the window
@@ -1315,7 +1315,7 @@ namespace VerifiedXCore.Services
         /// </summary>
         internal static void NoteArrival(long height, long at)
         {
-            if (!Globals.IsChainSynced || Globals.IsResyncing || height < 0 || PeersKnownPast(height + 1)) return;
+            if (height < 0 || !FollowingTheChain(height)) return;
             try
             {
                 var arrivals = Arrivals();
@@ -1325,6 +1325,13 @@ namespace VerifiedXCore.Services
             }
             catch (Exception ex) { ErrorLogUtility.LogError($"Noting when block {height} came: {ex.Message}", "VreeElection.NoteArrival()"); }
         }
+
+        /// <summary>
+        /// Whether this node, at <paramref name="height"/>, is following the chain as it is made, so the time it took a block is
+        /// when the chain reached it: synced, not resyncing, and with no peer known past the next block. One catching up takes
+        /// blocks as they come.
+        /// </summary>
+        private static bool FollowingTheChain(long height) => Globals.IsChainSynced && !Globals.IsResyncing && !PeersKnownPast(height + 1);
 
         /// <summary>Whether a peer this node knows reports a height past <paramref name="height"/>: this node is behind.</summary>
         private static bool PeersKnownPast(long height) =>
