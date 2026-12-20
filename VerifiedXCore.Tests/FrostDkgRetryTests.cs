@@ -605,6 +605,28 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// At the largest P, participants that do not take their Round 2 set as a manifest each cost the leader a whole set and
+        /// a commitment in every other manifest: only as many as the upload budget holds take part; the rest are left out of
+        /// the attempt. None is left out when every participant takes a manifest, or none does (earlier builds).
+        /// </summary>
+        [Fact]
+        public void ParticipantsNotTakingTheManifest_BeyondTheUploadBudget_AreLeftOut()
+        {
+            // Commitments as sent: JSON text, its quotes escaped in the payload.
+            var commitments = Enumerable.Range(0, 512).ToDictionary(i => $"x{i:D4}", _ => Newtonsoft.Json.JsonConvert.SerializeObject(new { header = new { version = 0 }, commitment = Enumerable.Repeat("0a1b2c3d", 3_000) }), StringComparer.Ordinal);
+            var all = commitments.Keys.ToHashSet(StringComparer.Ordinal);
+            var fivePullNot = all.Skip(5).ToHashSet(StringComparer.Ordinal);
+            var over = FrostMPCService.OverRound2UploadBudget(commitments, fivePullNot);
+            Assert.Equal(4, over.Count);                                          // one of the five fits the budget
+            Assert.All(over, a => Assert.DoesNotContain(a, fivePullNot));
+            Assert.Empty(FrostMPCService.OverRound2UploadBudget(commitments, all));
+            Assert.Empty(FrostMPCService.OverRound2UploadBudget(commitments, new HashSet<string>(StringComparer.Ordinal)));
+            // A small ceremony holds many more.
+            var small = commitments.Take(30).ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.Ordinal);
+            Assert.Empty(FrostMPCService.OverRound2UploadBudget(small, small.Keys.Skip(10).ToHashSet(StringComparer.Ordinal)));
+        }
+
+        /// <summary>
         /// At the most participants a ceremony takes, fewer validators than the participation floor leaves room for (40 of 512,
         /// under a tenth) refusing one attempt each in turn do not use up a delegated ceremony's attempts: it outlasts them and
         /// makes the key, as a node's own ceremony does.

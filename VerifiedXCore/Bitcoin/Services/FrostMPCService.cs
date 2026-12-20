@@ -623,6 +623,13 @@ namespace VerifiedXCore.Bitcoin.Services
                             attempt.Proven.Add(address);
                         }
                 }
+                // A participant that does not take its Round 2 set as a manifest is sent the whole set, and its commitment is
+                // carried in every other participant's manifest. A few such at the largest P brought the leader's upload back to
+                // the whole set for each participant. Beyond what the upload budget holds they are left out of this attempt,
+                // and the rerun goes on without them.
+                if (attempt.Failed.Count == 0)
+                    foreach (var address in OverRound2UploadBudget(commitments, pullsRound2))
+                        attempt.Failed[address] = "does not take its Round 2 set as a manifest, beyond what the ceremony's upload holds";
                 if (attempt.Failed.Count > 0)
                 {
                     attempt.Error = $"Round 1 failed for {attempt.Failed.Count} of {validators.Count} validators.";
@@ -913,6 +920,37 @@ namespace VerifiedXCore.Bitcoin.Services
                 "FrostMPCService.CollectDKGRound1Commitments");
             if (pullsRound2 != null) foreach (var address in pulls.Keys) pullsRound2.Add(address);
             return commitments.ToDictionary(kvp => kvp.Key, kvp => kvp.Value, StringComparer.Ordinal);
+        }
+
+        /// <summary>
+        /// The most a DKG attempt's Round 2 may add to the leader's upload for participants that do not take their set as a
+        /// manifest (each is sent the whole set, and its commitment is carried in every other participant's manifest).
+        /// </summary>
+        internal static long MaxRound2WholeSetUploadBytes = 64L * 1024 * 1024;
+
+        /// <summary>
+        /// The participants that do not take their Round 2 set as a manifest beyond what <see cref="MaxRound2WholeSetUploadBytes"/>
+        /// holds, in address order. None when no participant takes a manifest (a network on earlier builds, where every one is
+        /// sent the whole set as before manifests) or every one does.
+        /// </summary>
+        internal static List<string> OverRound2UploadBudget(IReadOnlyDictionary<string, string> commitments, IReadOnlySet<string> pullsRound2)
+        {
+            var notPulling = commitments.Keys.Where(a => !pullsRound2.Contains(a)).OrderBy(a => a, StringComparer.Ordinal).ToList();
+            var pulling = commitments.Count - notPulling.Count;
+            if (notPulling.Count == 0 || pulling == 0) return new List<string>();
+            // As sent: each commitment a JSON string under its address (escapes included), in UTF-8.
+            static long Sent(string? text) => Encoding.UTF8.GetByteCount(JsonConvert.ToString(text ?? ""));
+            long wholeSet = 0;
+            foreach (var (address, commitment) in commitments) wholeSet += Sent(address) + Sent(commitment) + 2;
+            var over = new List<string>();
+            long used = 0;
+            foreach (var address in notPulling)
+            {
+                var cost = wholeSet + (Sent(address) + Sent(commitments[address]) + 2) * pulling;
+                if (used + cost <= MaxRound2WholeSetUploadBytes) used += cost;
+                else over.Add(address);
+            }
+            return over;
         }
 
         /// <summary>
