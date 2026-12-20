@@ -501,6 +501,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>Before a block's transactions: requests that were never pinned and are past their window are closed and refunded.</summary>
         public static void OnBlockStart(long vfxHeight, LiteDatabase? db = null)
         {
+            OpenPinBudget(vfxHeight, db); // first: every try of this block counts against it
             try
             {
                 var exits = new HashSet<string>(StringComparer.Ordinal);
@@ -572,6 +573,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 return TryPinExit(row, vfxHeight, db); // with the exit's other vaults, or not at all
             }
             if (row.State != VaultWithdrawalState.Waiting || string.IsNullOrEmpty(row.DestinationScriptHex)) return false;
+            // The block's tries have read their share of vault coins (from Globals.VaultPinBudgetHeight): tried again later.
+            if (PinBudgetSpent(vfxHeight, db))
+            {
+                NoteWaiting(row, PinBudgetWaitingReason, db);
+                return false;
+            }
             VaultShortfall? figure = null; // the vault's figures, read once for this row: nothing below writes before its share is set
             if (ClaimRememberedPayment(row, vfxHeight, db, ref figure)) return true; // paid already, by a transaction the chain had not seen a request for
             // Not fixed on a key that cannot sign any more (plan 8.8): pinned, it could be neither paid nor given up; waiting,

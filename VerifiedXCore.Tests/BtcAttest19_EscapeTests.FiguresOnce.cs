@@ -1,3 +1,4 @@
+using System;
 using System.Linq;
 using System.Threading.Tasks;
 using VerifiedXCore.Bitcoin.Attestation;
@@ -199,6 +200,61 @@ namespace VerifiedXCore.Tests
             Assert.All(requests, r => Assert.Equal(VaultWithdrawalState.Pinned, Row(r, vault.Uid).State));
             // Seven reads of over 2,000 coins looked up over 14,000 keys; now a few for each withdrawal.
             Assert.True(lookups < coinCount, $"{lookups} key lookups for 7 withdrawals over {coinCount} coins");
+        }
+
+        /// <summary>
+        /// From VaultPinBudgetHeight the withdrawals a block tries to fix read a vault's free coins within a budget for the
+        /// block: a vault's coins are counted when a pass first reads them and again after each fix. Once it is spent, the
+        /// block's other requests keep waiting, with the reason, and the retry of every waiting withdrawal (every
+        /// TakeRetryBlocks blocks) fixes them in turn, each within that block's budget. Through the node's own block apply.
+        /// </summary>
+        [Fact]
+        public async Task FromItsHeight_ABlocksTriesReadFreeCoinsWithinABudget_AndTheRestAreFixedByTheRetry()
+        {
+            var prior = (Globals.VaultPinBudgetHeight, BtcWithdrawals.PinCoinReadBudgetForTests);
+            try
+            {
+                await Start();
+                var vault = await CreateVault(H1 + 1, keyHolders: Signers);
+                var deposit = await Deposit(vault.Script, 200_000);
+                var model = BtcAttestStore.Coin(Outpoint(deposit, 0))!;
+                const int coinCount = 2_000;
+                var coins = Enumerable.Range(0, coinCount).Select(i =>
+                {
+                    var c = BtcAttestStore.Coin(model.Outpoint)!;
+                    c.Outpoint = $"{i:x64}:7";
+                    c.ValueSats = 10_000;
+                    return c;
+                }).ToList();
+                BtcAttestStore.Db.GetCollection<VaultCoinRow>(BtcAttestStore.Coins).InsertBulk(coins);
+                BtcAttestStore.NoteWritten();
+
+                var requests = Enumerable.Range(0, 7).Select(_ => Request(vault.Uid, 0.0001M, feeRate: 10)).ToList();
+                foreach (var r in requests) Assert.True((await Verify(r, Tip + 1)).Ok);
+                Globals.VaultPinBudgetHeight = 0;
+                BtcWithdrawals.PinCoinReadBudgetForTests = 3_000;   // a read and a half of this vault's coins
+                await Apply(Tip + 1, requests.ToArray());
+
+                int Pinned() => requests.Count(r => Row(r, vault.Uid).State == VaultWithdrawalState.Pinned);
+                // The first try reads 2,001 coins and is fixed; the second reads them again, and then the budget is spent.
+                Assert.Equal(2, Pinned());
+                Assert.All(requests.Where(r => Row(r, vault.Uid).State != VaultWithdrawalState.Pinned),
+                    r => Assert.Equal(BtcWithdrawals.PinBudgetWaitingReason, Row(r, vault.Uid).WaitingReason));
+                Assert.True(BtcWithdrawals.PinBudgetUsedForTests >= 3_000 && BtcWithdrawals.PinBudgetUsedForTests < 3 * (coinCount + 1));
+
+                // Blocks in between try nothing (no coin of the vault moves); the retry every TakeRetryBlocks fixes two more each.
+                for (var pass = 0; pass < 3; pass++)
+                {
+                    var before = Pinned();
+                    do await Apply(Tip + 1); while ((Tip + 1) % BtcAttestRules.TakeRetryBlocks != 0);
+                    Assert.Equal(before, Pinned());
+                    await Apply(Tip + 1);
+                    Assert.Equal(Math.Min(7, before + 2), Pinned());
+                }
+                Assert.Equal(7, Pinned());
+                Assert.All(requests, r => Assert.Single(Assert.Single(Row(r, vault.Uid).Pins).Inputs));
+            }
+            finally { (Globals.VaultPinBudgetHeight, BtcWithdrawals.PinCoinReadBudgetForTests) = prior; }
         }
     }
 }

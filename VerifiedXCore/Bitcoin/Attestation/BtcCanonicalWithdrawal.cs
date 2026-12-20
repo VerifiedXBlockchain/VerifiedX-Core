@@ -173,12 +173,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         keyOfScript[script] = keyScript = BtcAttestStore.ScriptRowOfCoin(c, db)?.ScriptHex;
                     return string.Equals(keyScript, vault.ScriptHex, StringComparison.Ordinal);
                 }
-                return BtcAttestStore.FreeCoinsOf(vault.SmartContractUID, db)
+                var all = BtcAttestStore.FreeCoinsOf(vault.SmartContractUID, db);
+                return (all
                     .Where(c => c.ValueSats > 0)
                     .Where(c => !c.IsCoinbase || meta.TipHeight >= c.CreatedInHeight + BtcAttestRules.CoinbaseMaturity)
                     .Where(Under)
                     .Where(c => c.RequiredDepthAtCredit == 0 || BtcDepositMaturity.Mature(c, meta, db, credits))
-                    .ToList();
+                    .ToList(), all.Count);
             });
 
         /// <summary>Whether a coin is held under this key (script) of its vault.</summary>
