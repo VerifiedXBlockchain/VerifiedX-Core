@@ -494,6 +494,97 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// Nine copies of a web wallet's start, from nine addresses on one /64, arrive before the coordinator's own start, so
+        /// every place kept for an address that delivered the start is taken before the coordinator's arrives. A neighbour on
+        /// the coordinator's /24 then sends a large post with headers for this validator every 100 ms whose signature does
+        /// not verify: each one checked uses its network's count of failed checks, and the rest are refused unchecked. For ten
+        /// minutes the coordinator asks as its node does (FrostMPCService.SendRetryingBusy: again 2 s after a "too many"
+        /// answer; a 30 ms round trip taken here), three tries of its signed Round 2 post, then three of its signed result
+        /// read, over and over. Records what happens: every one of its tries is refused unchecked, so none of its signatures
+        /// is ever checked here and its address never earns a count of its own; the neighbour's checked posts stay at its
+        /// network's count each minute. Once the neighbour stops, the coordinator's next post, a minute on, is read.
+        /// </summary>
+        [Fact]
+        public async Task ACoordinatorWhoseStartCameAfterNineCopies_IsRefusedUncheckedForTenMinutes_WhileANeighbourKeepsItsNetworksCountUsed()
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            const string neighbour = "198.51.100.21";
+            Assert.Equal(RemoteIp.Group(IPAddress.Parse(StartedFrom)), RemoteIp.Group(IPAddress.Parse(neighbour)));
+            var copiers = Enumerable.Range(1, FrostSignatureChecks.KeyEndpointsPerCeremony + 1).Select(i => $"2001:db8:9:9::{i:x}").ToList();
+            Assert.Single(copiers.Select(c => RemoteIp.Group(IPAddress.Parse(c))).Distinct());
+            var limits = OneValidator();
+            var (start, coordinator) = WebWalletStart();
+            foreach (var copier in copiers) await SendStart(server, copier, start);
+            await SendStart(server, StartedFrom, start);
+            var id = start.SessionId;
+            var session = FrostSessionStorage.DKGSessions[id];
+            Assert.True(session.LeaderSigned);
+            Assert.Equal(coordinator.Address, session.ContentSigner);
+            Assert.Equal(copiers[0], session.StartRemoteIp);
+            Widen(session);
+            var path = $"/frost/dkg/round2/{id}";
+            var body = FrostRequestBodyLimits.MaxBytesFor(path);
+            Assert.True(body > FrostRequestBodyLimits.SmallBodyBytes);
+            var wasRead = false;
+            void Read(bool r) => wasRead = r;
+
+            const long neighbourEveryMs = 100, retryMs = 2_000, roundTripMs = 30, ceremonyMs = 10 * 60_000;
+            var origin = checks.Now;
+            var neighbourChecked = new List<long>();
+            var tries = new List<(long AtMs, string What, int Status, bool Answered)>();
+            long nextNeighbour = 0, nextCoordinator = 1_005;
+            while (nextCoordinator < ceremonyMs)
+            {
+                if (nextNeighbour <= nextCoordinator)
+                {
+                    checks.Now = origin + nextNeighbour;
+                    // One post; while it is checked (and fails), another at once, until one is refused unchecked.
+                    while (true)
+                    {
+                        var status = await Post(server, limits, neighbour, path, body, JunkSignedPostHeaders(FrostCeremonyPostAuth.Round2Step, id), Read, hold: false);
+                        Assert.False(wasRead);
+                        if (status == StatusCodes.Status429TooManyRequests) break;
+                        Assert.Equal(StatusCodes.Status403Forbidden, status);
+                        neighbourChecked.Add(nextNeighbour);
+                    }
+                    nextNeighbour += neighbourEveryMs;
+                    continue;
+                }
+                checks.Now = origin + nextCoordinator;
+                if (tries.Count / 3 % 2 == 0)
+                {
+                    var status = await Post(server, limits, StartedFrom, path, body, CoordinatorPostHeaders(FrostCeremonyPostAuth.Round2Step, id, coordinator), Read, hold: false);
+                    tries.Add((nextCoordinator, "post", status ?? 0, wasRead));
+                }
+                else
+                {
+                    var (status, _) = await SendFrom(server, StartedFrom, "GET", $"/frost/dkg/result/{id}", FreshResultReadBy(coordinator.Address, coordinator.Sign, id, TimeUtil.GetTime()));
+                    tries.Add((nextCoordinator, "read", (int)status, status != HttpStatusCode.TooManyRequests));
+                }
+                nextCoordinator += retryMs + roundTripMs;
+            }
+
+            var answered = tries.Where(t => t.Answered).ToList();
+            var summary = $"{tries.Count} tries ({tries.Count(t => t.What == "post")} posts, {tries.Count(t => t.What == "read")} reads); statuses "
+                + string.Join(", ", tries.GroupBy(t => $"{t.What} {t.Status}").Select(g => $"{g.Key} x{g.Count()}"))
+                + (answered.Count > 0 ? $"; first answered at {answered[0].AtMs} ms ({answered[0].What} {answered[0].Status})" : "; none answered");
+            Assert.True(tries.Count > 250, summary);
+            Assert.True(answered.Count == 0, summary);
+            Assert.All(tries, t => Assert.Equal(StatusCodes.Status429TooManyRequests, t.Status));
+            // The neighbour's checked posts: its network's count, in each of the ten minutes.
+            var perMinute = neighbourChecked.GroupBy(t => t / 60_000).Select(g => g.Count()).ToList();
+            Assert.Equal(10, perMinute.Count);
+            Assert.All(perMinute, n => Assert.Equal(FrostSignatureChecks.FailuresPerSourceAMinute, n));
+
+            // The neighbour stops: a minute on, the coordinator's post is checked and read.
+            checks.Now = origin + ceremonyMs + 60_000;
+            await Post(server, limits, StartedFrom, path, body, CoordinatorPostHeaders(FrostCeremonyPostAuth.Round2Step, id, coordinator), Read, hold: false);
+            Assert.True(wasRead, summary);
+        }
+
+        /// <summary>
         /// Two checks of one signer for one session, taken at the same time from two networks: the first verifies, the
         /// second, taken after it, does not. The one that did not gives back its own network's count, and the one that
         /// verified stays counted in its own. (Driven through FrostSignatureChecks itself: a route makes its check in one
