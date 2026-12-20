@@ -1656,6 +1656,7 @@ namespace VerifiedXCore.Services
                                     blkTransaction.TransactionType != TransactionType.VBTC_V2_WITHDRAWAL_COMPLETE &&
                                     blkTransaction.TransactionType != TransactionType.VBTC_V2_WITHDRAWAL_CANCEL &&
                                     blkTransaction.TransactionType != TransactionType.VBTC_V2_COIN_PIN &&
+                                    blkTransaction.TransactionType != TransactionType.VBTC_V2_S3C_VAULT_MOVE &&
                                     blkTransaction.TransactionType != TransactionType.VALIDATOR_EVIDENCE &&
                                     blkTransaction.TransactionType != TransactionType.VBTC_V2_WITHDRAWAL_VOTE &&
                                     blkTransaction.TransactionType != TransactionType.VBTC_V2_BRIDGE_LOCK &&

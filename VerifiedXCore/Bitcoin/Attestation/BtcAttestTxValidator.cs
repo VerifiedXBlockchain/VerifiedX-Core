@@ -584,15 +584,49 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public readonly HashSet<string> AttestedBurns = new(StringComparer.Ordinal);
             /// <summary>The finality votes this block carries ("target epoch|voter").</summary>
             public readonly HashSet<string> FinalityVotes = new(StringComparer.Ordinal);
+            /// <summary>The S3C vaults a move request or re-key of this block names, each with its owner before the block.</summary>
+            public readonly Dictionary<string, string> MovingVaults = new(StringComparer.Ordinal);
+            /// <summary>The contracts a transaction of this block may give a new owner.</summary>
+            public readonly HashSet<string> OwnerChangedContracts = new(StringComparer.Ordinal);
+            /// <summary>The addresses a reserve callback or recovery of this block may move contracts away from.</summary>
+            public readonly HashSet<string> OwnersMovingAway = new(StringComparer.Ordinal);
         }
 
         public const string OneReportReason = "A block carries at most one Bitcoin report or rewind.";
         public const string OneBumpReason = "A block carries at most one fee bump for a withdrawal.";
+        public const string OneMoveReason = "A block carries at most one move request or re-key for a vault.";
         public const string OneRekeyReason = "A block carries at most one re-key for a vault.";
         public const string OneBurnAttestationReason = "A block carries at most one attestation of a burn.";
         public const string OneFinalityVoteReason = "A block carries a voter's vote for a checkpoint at most once.";
         public const string OneBookingReason = "A block books a payment at most once.";
         public const string RequestOnceReason = "A block mines or books a withdrawal request's part on a vault at most once.";
+        public const string MoveAndOwnerChangeReason = "A block does not carry an S3C vault's move request or re-key beside a change of its owner.";
+
+        /// <summary>
+        /// What a transaction may change of who owns contracts within its block, as block apply runs it: one contract's owner (a
+        /// Transfer() or TokenContractOwnerChange() call, or a sale's completion), or every contract of an address (a reserve
+        /// account's callback or recovery). Both null for any other transaction.
+        /// </summary>
+        internal static (string? Contract, string? AllOf) OwnerChangeOf(Transaction tx, long height)
+        {
+            try
+            {
+                if (tx.TransactionType == TransactionType.RESERVE)
+                {
+                    var function = (string?)ConsensusData.ParseObjectNoDates(tx.Data, height)["Function"];
+                    return function is "CallBack()" or "Recover()" ? (null, tx.FromAddress) : (null, null);
+                }
+                if (tx.TransactionType == TransactionType.NFT_SALE)
+                {
+                    var data = ConsensusData.ParseObjectNoDates(tx.Data, height);
+                    var function = (string?)data["Function"];
+                    return function is "Sale_Complete()" or "M_Sale_Complete()" ? (Vault(data["ContractUID"]?.ToObject<string?>()), null) : (null, null);
+                }
+                var (called, contract) = LedgerIntegrityRules.DispatchedCall(tx.Data, height);
+                return called is "Transfer()" or "TokenContractOwnerChange()" && !string.IsNullOrEmpty(contract) ? (Vault(contract), null) : (null, null);
+            }
+            catch (Exception) { return (null, null); }   // a transaction whose data does not read changes no owner when applied
+        }
 
         /// <summary>
         /// The same holds for fee bumps of one withdrawal: each is judged against the withdrawal's newest transaction
@@ -600,6 +634,36 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public static (bool Ok, string Reason) TryRegister(Transaction tx, State state)
         {
+            // From the S3C vault move height, an S3C vault's move request or re-key is judged against its owner before the block
+            // (the move's owner, the proof's), and a change of that owner applied first in the block made the re-key apply as
+            // refused: accepted by validation, its key never recorded. The two do not share a block; the first in it stays.
+            var next = (Globals.LastBlock?.Height ?? 0) + 1;
+            if (BtcVaultKeys.MoveActive(next))
+            {
+                var moving = tx.TransactionType == TransactionType.VBTC_V2_S3C_VAULT_MOVE ? BtcVaultKeys.MoveVaultOf(tx)
+                    : tx.TransactionType == TransactionType.VBTC_V2_VAULT_REKEY && BtcRekey.TryParse(tx.Data, out var r, out _) && r != null ? r.ContractUID : null;
+                if (!string.IsNullOrEmpty(moving) && VerifiedXCore.Bitcoin.Services.VBTCChainView.GetVault(moving) is { } vault && vault.Feature.IsS3C)
+                {
+                    var uid = Vault(moving);
+                    if (state.OwnerChangedContracts.Contains(uid) || state.OwnersMovingAway.Contains(vault.OwnerAddress ?? ""))
+                        return (false, MoveAndOwnerChangeReason);
+                    state.MovingVaults[uid] = vault.OwnerAddress ?? "";
+                }
+                else
+                {
+                    var (contract, allOf) = OwnerChangeOf(tx, next);
+                    if (contract != null)
+                    {
+                        if (state.MovingVaults.ContainsKey(contract)) return (false, MoveAndOwnerChangeReason);
+                        state.OwnerChangedContracts.Add(contract);
+                    }
+                    if (!string.IsNullOrEmpty(allOf))
+                    {
+                        if (state.MovingVaults.ContainsValue(allOf)) return (false, MoveAndOwnerChangeReason);
+                        state.OwnersMovingAway.Add(allOf);
+                    }
+                }
+            }
             // Each votes transaction is judged against a state without this block's other votes: a voter and target once a block.
             if (tx.TransactionType == TransactionType.FINALITY_VOTES)
             {
@@ -621,6 +685,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 var bumped = BtcWithdrawals.FeeBumpRef(tx);
                 return bumped == null || state.BumpedWithdrawals.Add(bumped) ? (true, "") : (false, OneBumpReason);
+            }
+            // A move request is judged against the vault's key before the block, as a re-key is: a second, or a re-key of
+            // the same vault in the same block, would find the key the first one changed (a new set would refuse a re-key
+            // made for the old one). One of either a vault a block.
+            if (tx.TransactionType == TransactionType.VBTC_V2_S3C_VAULT_MOVE)
+            {
+                var moved = BtcVaultKeys.MoveVaultOf(tx) ?? tx.Hash;
+                return state.RekeyedVaults.Add(moved) ? (true, "") : (false, OneMoveReason);
             }
             // Each re-key is judged against the vault's key before the block; a second would find it replaced.
             if (tx.TransactionType == TransactionType.VBTC_V2_VAULT_REKEY)
