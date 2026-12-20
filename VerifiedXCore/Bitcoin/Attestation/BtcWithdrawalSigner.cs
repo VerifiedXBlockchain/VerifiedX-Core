@@ -89,6 +89,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// Replaceable for tests.
         /// </summary>
         internal static TimeSpan PassLeadBudget = TimeSpan.FromSeconds(LeadSliceSeconds);
+        /// <summary>The clock a pass measures its budget by. Replaceable for tests.</summary>
+        internal static Func<DateTime> PassClock = () => DateTime.UtcNow;
         /// <summary>The first row a pass whose budget ran out did not lead: the next pass begins with it.</summary>
         private static string? _resumeAt;
         /// <summary>Tests only.</summary>
@@ -155,7 +157,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var resume = _resumeAt == null ? -1 : rows.FindIndex(r => string.Equals(r.Ref, _resumeAt, StringComparison.Ordinal));
             if (resume > 0) rows = rows.Skip(resume).Concat(rows.Take(resume)).ToList();
             _resumeAt = null;
-            var passStarted = DateTime.UtcNow;
+            var passStarted = PassClock();
             foreach (var row in rows)
             {
               pinned.UnionWith(row.Pins.Where(p => !p.Dead).Select(p => p.Txid));
@@ -195,14 +197,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     continue;
                 }
 
-                // The pass's budget used up: this row and those after it are led by the next pass, which begins here.
-                if (DateTime.UtcNow - passStarted >= PassLeadBudget)
+                // The rows are led one after another: a run that does not end would keep every row after it from being led.
+                var deadline = LeadDeadline(pin.Inputs.Count);
+                // A run is begun only within what is left of the pass's budget: the first run of the pass is cut to it, and
+                // a later run that would outlast it is not begun. A row not led is where the next pass begins.
+                var remaining = PassLeadBudget - (PassClock() - passStarted);
+                if (remaining <= TimeSpan.Zero || (led.Count > 0 && deadline > remaining))
                 {
                     _resumeAt ??= row.Ref;
                     continue;
                 }
-                // The rows are led one after another: a run that does not end would keep every row after it from being led.
-                var deadline = LeadDeadline(pin.Inputs.Count);
+                if (deadline > remaining) deadline = remaining;
                 var lead = new CancellationTokenSource(deadline);
                 bool ok;
                 string detail;

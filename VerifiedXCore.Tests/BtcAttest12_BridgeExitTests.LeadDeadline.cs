@@ -71,9 +71,10 @@ namespace VerifiedXCore.Tests
             }
             finally { BtcWithdrawalSigner.LeadDeadline = priorDeadline; }
         }
-            /// <summary>
+        /// <summary>
         /// A pass leads rows for at most its budget, all together: rows that each use their slice held the rows behind them
-        /// for as long as there were rows. The rest wait for the next pass, which begins with them.
+        /// for as long as there were rows. A run that would outlast what is left of the budget is not begun, and the rows
+        /// not led wait for the next pass, which begins with them. Measured on a test clock, so a busy machine cannot move it.
         /// </summary>
         [Fact]
         public async Task APassLeadsRowsForItsBudgetOnly_AndTheNextPassBeginsWithTheRowsItDidNotReach()
@@ -87,21 +88,26 @@ namespace VerifiedXCore.Tests
             var tip = pins.Max(p => p.PinnedAtVfxHeight) + 4 * BtcWithdrawalSigner.TurnBlocks;
 
             var priorBudget = BtcWithdrawalSigner.PassLeadBudget;
-            BtcWithdrawalSigner.PassLeadBudget = TimeSpan.FromMilliseconds(300);
+            var priorClock = BtcWithdrawalSigner.PassClock;
+            var now = new DateTime(2026, 12, 20, 12, 0, 0, DateTimeKind.Utc);
+            BtcWithdrawalSigner.PassClock = () => now;
+            BtcWithdrawalSigner.PassLeadBudget = TimeSpan.FromSeconds(BtcWithdrawalSigner.LeadSliceSeconds);
             BtcWithdrawalSigner.ForgetResumePoint();
             BtcWithdrawalSigner.ForgetAttempts();
             var taken = new List<string>();
             try
             {
+                Assert.Equal(TimeSpan.FromSeconds(90), BtcWithdrawalSigner.LeadDeadline(1));
                 BtcWithdrawalSigner.SignedCopyOnBitcoin = _ => Task.FromResult<NBitcoin.Transaction?>(null);
-                BtcWithdrawalSigner.SignAndBroadcast = async (row, p) =>
+                BtcWithdrawalSigner.SignAndBroadcast = (row, p) =>
                 {
                     lock (taken) taken.Add(p.Txid);
-                    await Task.Delay(200);                                  // each run uses most of the budget
-                    return (false, "slow holders");                         // not signed: due again later
+                    now += TimeSpan.FromSeconds(120);                       // each run takes 120 s on the pass's clock
+                    return Task.FromResult((false, "slow holders"));        // not signed: due again later
                 };
                 var first = await BtcWithdrawalSigner.TickAsync(Signers[1].Address, tip);
-                Assert.Equal(2, first.Count);                               // 200 ms, then 400 ms: the budget is used up
+                // 120 s, then 240 s: 60 s are left, under the third row's 90 s, so its run is not begun.
+                Assert.Equal(2, first.Count);
                 var reached = first.ToHashSet();
                 var left = pins.Select(p => p.Txid).Single(t => !reached.Contains(t));
 
@@ -109,10 +115,12 @@ namespace VerifiedXCore.Tests
                 taken.Clear();
                 var second = await BtcWithdrawalSigner.TickAsync(Signers[1].Address, tip);
                 Assert.Equal(left, second.First());                         // the next pass begins with the row the last did not reach
+                Assert.Equal(2, second.Count);
             }
             finally
             {
                 BtcWithdrawalSigner.PassLeadBudget = priorBudget;
+                BtcWithdrawalSigner.PassClock = priorClock;
                 BtcWithdrawalSigner.ForgetResumePoint();
                 BtcWithdrawalSigner.ForgetAttempts();
             }
