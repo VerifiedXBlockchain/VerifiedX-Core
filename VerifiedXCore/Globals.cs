@@ -1759,6 +1759,15 @@ namespace VerifiedXCore
         public static long ContractBlockReadBudgetHeight = long.MaxValue;
         public const long ContractBlockReadBudgetTestnetHeight = 420_700L;
         /// <summary>
+        /// From this height a new seat waits in the queue while the Base list keeps a seat from outside P (one an outage
+        /// suspended, or one on its way back: ValidatorSeats.KeptOnBaseListOutsideP). Taking that seat's place in P put one
+        /// more address on the list than the reference counts, so a coalition just under a third of P reached the contract's
+        /// veto and could hold mints for good. Unset (long.MaxValue) on mainnet and testnet. Testnet value in
+        /// GlobalsNetworkHeights.
+        /// </summary>
+        public static long KeptSeatsHoldJoinsHeight = long.MaxValue;
+        public const long KeptSeatsHoldJoinsTestnetHeight = 420_700L;
+        /// <summary>
         /// From this height the stored contract bodies a transaction's judgment reads count toward the block's read work
         /// with the bodies it carries (<see cref="MaxBlockContractReadWork"/>): a sale completion's, and those the rewrite
         /// rules read for a stored body's Royalty and Evolving features. Each read was bounded, but nothing bounded a block of

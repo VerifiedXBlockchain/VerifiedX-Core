@@ -257,6 +257,16 @@ namespace VerifiedXCore.Services
         public static IEnumerable<ValidatorSeatRow> AllRows(LiteDatabase? db = null) =>
             (db == null && Db == null) ? Enumerable.Empty<ValidatorSeatRow>() : Rows(db).FindAll().Where(r => r.Address != SeededMarker);
 
+        /// <summary>
+        /// A seat outside P that the Base list keeps (BaseSignerSetPolicy.TargetV6, from Globals.BaseListReferenceRuleHeight):
+        /// one an outage suspended (finality, or the attestation outage), or one on its way back into P (queued, returning).
+        /// Never an S3C seat.
+        /// </summary>
+        internal static bool KeptOnBaseListOutsideP(ValidatorSeatRow r) =>
+            !r.IsS3C
+            && ((r.State == SeatState.Suspended && (r.SuspendedForFinality || VerifiedXCore.Bitcoin.Attestation.BtcReportOutage.IsSuspended(r.Address)))
+                || (r.State == SeatState.Queued && r.Returning));
+
         private static void Save(ValidatorSeatRow row, LiteDatabase? db)
         {
             row.LastModifiedHeight = StateWriteContext.StampHeight;
@@ -539,6 +549,11 @@ namespace VerifiedXCore.Services
                     }
                     continue;
                 }
+                // From KeptSeatsHoldJoinsHeight a new seat waits while the Base list keeps a seat from outside P: taking its place
+                // put one more address on the list than the reference counts, and a coalition just under a third of P reached
+                // the contract's veto. A seat on its way back still enters, and with it the hold ends.
+                if (!row.Returning && height >= Globals.KeptSeatsHoldJoinsHeight
+                    && rows.Any(r => r.State != SeatState.Seat && KeptOnBaseListOutsideP(r))) continue;
                 var outsideThePace = repaired && row.Returning && row.SuspendedForFinality;
                 if (outsideThePace ? seated >= MaxSeats : joins == 0 || seated >= MaxSeats) continue;
                 // A returning seat is counted already. From ClockedReturnReferenceHeight so is one coming back on its running exit
