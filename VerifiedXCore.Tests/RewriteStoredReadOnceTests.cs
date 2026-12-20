@@ -649,14 +649,39 @@ namespace VerifiedXCore.Tests
 
                 Globals.ContractBlockReadBudgetHeight = Gate;
                 Globals.MaxBlockContractReadWork = (each + each / 2) * 10 / 9;                 // room for one and a half
-                foreach (var tx in rewrites) { tx.TransactionRating = TransactionRating.A; TransactionData.GetPool().InsertSafe(tx); }   // rated, as admission rates them
+                // A plain payment from another sender, after them in the pool: it reads no contract code and is still taken.
+                var payment = new Transaction { FromAddress = _stranger.Address, ToAddress = _minter.Address, Amount = 0.5M, Fee = 0M, Nonce = 0, Timestamp = TimeUtil.GetTime() + 1, TransactionType = TransactionType.TX };
+                payment.Fee = FeeCalcService.CalculateTXFee(payment);
+                payment.Build();
+                payment.Signature = SignatureService.CreateSignature(payment.Hash, _stranger.Key, _stranger.Pub);
+                var (paymentOk, paymentWhy) = await Admit(payment);
+                Assert.True(paymentOk, "payment: " + paymentWhy);
+                foreach (var tx in rewrites.Append(payment)) { tx.TransactionRating = TransactionRating.A; TransactionData.GetPool().InsertSafe(tx); }   // rated, as admission rates them
                 var leftBefore = TransactionData.LeftForReadsForTests;
                 var taken = await TransactionData.ProcessTxPool();
                 Assert.True(taken.Count(t => rewrites.Any(r => r.Hash == t.Hash)) == 1, $"taken {taken.Count(t => rewrites.Any(r => r.Hash == t.Hash))} of 3; left {TransactionData.LeftForReadsForTests - leftBefore}; pooled {rewrites.Count(r => TransactionData.GetPool().FindOne(p => p.Hash == r.Hash) != null)}");   // the first fits
                 Assert.Equal(2, TransactionData.LeftForReadsForTests - leftBefore);            // the second did not fit; the third is not verified
                 Assert.All(rewrites, r => Assert.NotNull(TransactionData.GetPool().FindOne(p => p.Hash == r.Hash)));   // all still pooled
+                Assert.Contains(taken, t => t.Hash == payment.Hash);
             }
             finally { (Globals.ContractBlockReadBudgetHeight, Globals.MaxBlockContractReadWork) = prior; }
+        }
+
+        /// <summary>
+        /// What the producer leaves for a later block once the read allowance is spent: a transaction that carries a contract
+        /// body, a sale completion, a rewrite or evolution of a stored body. A vote, a name registration or any other data
+        /// that is no contract call reads no contract code and is still taken.
+        /// </summary>
+        [Fact]
+        public void OnlyTransactionsThatMayReadContractCode_WaitForTheReadAllowance()
+        {
+            var uid = NewUid();
+            Assert.True(LedgerIntegrityRules.MayReadContractCode(Call("Update()", uid, Evolving(uid, "second"), _owner, _owner.Address), Gate));
+            Assert.True(LedgerIntegrityRules.MayReadContractCode(Call("Update()", uid, "", _owner, _owner.Address), Gate));     // a rewrite reads the stored body
+            Assert.True(LedgerIntegrityRules.MayReadContractCode(new Transaction { TransactionType = TransactionType.NFT_SALE, Data = JsonConvert.SerializeObject(new { Function = "Sale_Complete()", ContractUID = uid }) }, Gate));
+            Assert.False(LedgerIntegrityRules.MayReadContractCode(new Transaction { TransactionType = TransactionType.ADNR, Data = JsonConvert.SerializeObject(new { Function = "AdnrCreate()", Name = "somename" }) }, Gate));
+            Assert.False(LedgerIntegrityRules.MayReadContractCode(new Transaction { TransactionType = TransactionType.VOTE, Data = JsonConvert.SerializeObject(new { TopicUID = "t1", VoteType = 1 }) }, Gate));
+            Assert.False(LedgerIntegrityRules.MayReadContractCode(new Transaction { TransactionType = TransactionType.TX, Data = null }, Gate));
         }
 
         /// <summary>

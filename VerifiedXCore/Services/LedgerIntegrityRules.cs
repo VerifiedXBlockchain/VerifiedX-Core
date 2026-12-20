@@ -2569,6 +2569,26 @@ namespace VerifiedXCore.Services
             catch { return long.MaxValue; }
         }
 
+        /// <summary>
+        /// Whether judging <paramref name="tx"/> at <paramref name="height"/> may read contract code the block's read allowance
+        /// counts: it carries a contract body, or it is a sale completion or a rewrite or evolution of a stored body
+        /// (<see cref="StoredReadUnitsAsJudged"/>). A vote, a name registration or a payment with data reads none. One whose data
+        /// cannot be read is taken as reading (the producer then leaves it for a later block, never takes more than fits).
+        /// </summary>
+        internal static bool MayReadContractCode(Transaction tx, long height)
+        {
+            if (tx?.Data == null || VerifiedXCore.Privacy.PrivateTransactionTypes.IsPrivateTransaction(tx.TransactionType)
+                || VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType)) return false;
+            try
+            {
+                if (CarriedContractBodies(tx.Data).Any()) return true;
+                if (tx.TransactionType == TransactionType.NFT_SALE) return true;
+                var function = SmartContractDeployBinding.ReadPayload(tx.Data, height).Function;
+                return function != null && (ContractRewritingFunctions.Contains(function) || EvolutionFunctions.Contains(function));
+            }
+            catch { return true; }
+        }
+
         public const string CarriedReadOverBudget = "The contract code the block's transactions carry costs more to read than a block may";
 
         /// <summary>

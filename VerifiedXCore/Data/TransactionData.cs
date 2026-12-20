@@ -872,15 +872,13 @@ namespace VerifiedXCore.Data
 
             // The block's contract read allowance (Globals.ContractBlockReadBudgetHeight: nine tenths of the cap, as
             // LedgerIntegrityRules.WithinContractReadBudget takes it), spent as the pool is verified: once it is used up, a
-            // transaction carrying contract data is left in the pool for a later block without being verified, and so is
+            // transaction that may read contract code (LedgerIntegrityRules.MayReadContractCode) is left in the pool for a later block without being verified, and so is
             // every later one of a sender with one left. Applied only after the whole pool was verified, a pool of heavy
             // contract bodies cost every producer the reading of all of them, on every block.
             var readRoom = (Globals.LastBlock?.Height ?? 0) + 1 >= Globals.ContractBlockReadBudgetHeight ? Globals.MaxBlockContractReadWork / 10 * 9 : long.MaxValue;
             long readUsed = 0;
             var readLeftSenders = new HashSet<string>(StringComparer.Ordinal);
-            static bool CarriesContractData(Transaction t) => t.Data != null
-                && !PrivateTransactionTypes.IsPrivateTransaction(t.TransactionType)
-                && !VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(t.TransactionType);
+            var readHeight = (Globals.LastBlock?.Height ?? 0) + 1;
 
             if(sizedMempoolList.Count() > 0)
             {
@@ -892,7 +890,7 @@ namespace VerifiedXCore.Data
                         var queuedTxExist = queuedMempoolTxList.Exists(x => x.Hash == tx.Hash);
 
                         if (!txExist && !queuedTxExist && readRoom != long.MaxValue
-                            && (readLeftSenders.Contains(tx.FromAddress ?? "") || (readUsed >= readRoom && CarriesContractData(tx))))
+                            && (readLeftSenders.Contains(tx.FromAddress ?? "") || (readUsed >= readRoom && LedgerIntegrityRules.MayReadContractCode(tx, readHeight))))
                         {
                             readLeftSenders.Add(tx.FromAddress ?? "");
                             Interlocked.Increment(ref _leftForReadsForTests);
