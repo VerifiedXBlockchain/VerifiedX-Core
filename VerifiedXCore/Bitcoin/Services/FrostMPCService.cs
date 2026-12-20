@@ -377,9 +377,11 @@ namespace VerifiedXCore.Bitcoin.Services
             IReadOnlyList<PreSignedLeaderAuth>? preSignedAuths = null,
             Func<int, string?>? participantShortfall = null,
             string? rekeyOf = null,
-            Func<string>? newContractUid = null)
+            Func<string>? newContractUid = null,
+            Func<Task<bool>>? payPriorityFee = null)
         {
             var run = new FrostDkgRun();
+            var priorityFeeSent = false;
             if (!FrostLibraryGate.Ready) { run.Error = FrostLibraryGate.Unavailable; return run; }
             var leaderAddress = ownerAddress;
             var attempts = preSignedAuths is { Count: > 0 }
@@ -449,8 +451,21 @@ namespace VerifiedXCore.Bitcoin.Services
                 }
 
                 run.Error = outcome.Error ?? "The key ceremony failed.";
+                // Validators whose places were full and that asked for the priority fee: with the owner's signed fee held, it
+                // is sent once and the ceremony runs again with them, rather than without them.
+                var askedForFee = outcome.Failed.Where(f => f.Value == PriorityFeeNeededFailure).Select(f => f.Key).ToHashSet(StringComparer.Ordinal);
+                var feePaid = false;
+                // Only with another attempt left to run with them: paid on the last one, the owner paid for nothing.
+                if (askedForFee.Count > 0 && payPriorityFee != null && !priorityFeeSent && attempt < attempts)
+                {
+                    priorityFeeSent = true;
+                    feePaid = await payPriorityFee();
+                    LogUtility.Log($"[FROST MPC] DKG attempt {attempt}: {askedForFee.Count} validator(s) asked for the priority fee; " +
+                        (feePaid ? "sent and mined, running again with them." : "it could not be paid."), "FrostMPCService.CoordinateDKGCeremony");
+                }
                 foreach (var (address, reason) in outcome.Failed)
                 {
+                    if (feePaid && askedForFee.Contains(address)) continue;
                     run.Excluded.TryAdd(address, reason);
                     // Only a fault its own output shows is remembered; any other failure sits out this ceremony only.
                     if (outcome.Proven.Contains(address) && !outcome.Busy.Contains(address))
@@ -464,6 +479,9 @@ namespace VerifiedXCore.Bitcoin.Services
             LogUtility.Log($"[FROST MPC] DKG ceremony {ceremonyId} failed after {run.Attempts} attempt(s): {run.Error}", "FrostMPCService.CoordinateDKGCeremony");
             return run;
         }
+
+        /// <summary>A validator refused the start: its places are full and the leader has not paid the priority fee (DkgPriorityFee).</summary>
+        public const string PriorityFeeNeededFailure = "refused the DKG start: its places are full and a priority fee is needed";
 
         /// <summary>
         /// Why a dealer's Round 2 output is not one sealed package for each of <paramref name="recipientIds"/>, each within
@@ -802,7 +820,10 @@ namespace VerifiedXCore.Bitcoin.Services
                         var errorBody = await response.Content.ReadAsStringAsync();
                         LogUtility.Log($"[FROST MPC] DKG Start REJECTED by {validator.ValidatorAddress}: HTTP {(int)response.StatusCode} — {errorBody}",
                             "FrostMPCService.BroadcastDKGStart");
-                        failures[validator.ValidatorAddress] = $"refused the DKG start (HTTP {(int)response.StatusCode})";
+                        // Its places full and this leader not paying for one: answered by the owner's priority fee, if held
+                        // (CoordinateDKGCeremony), not by leaving the validator out.
+                        failures[validator.ValidatorAddress] = errorBody.Contains(VerifiedXCore.Bitcoin.FROST.DkgPriorityFee.Marker, StringComparison.Ordinal)
+                            ? PriorityFeeNeededFailure : $"refused the DKG start (HTTP {(int)response.StatusCode})";
                         if (response.StatusCode == System.Net.HttpStatusCode.TooManyRequests) noRoom[validator.ValidatorAddress] = true;
                     }
                 }
