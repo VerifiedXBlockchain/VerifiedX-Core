@@ -1,4 +1,5 @@
 using System;
+using System.Threading;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -165,20 +166,22 @@ namespace VerifiedXCore.Tests
         }, _minter);
 
         /// <summary>A completion shaped the way the wallet shapes a royalty-less one: one inner payment to the seller.</summary>
-        private Transaction SaleComplete(string uid)
+        private Transaction SaleComplete(string uid) => SaleCompleteFrom(uid, _owner);
+
+        private Transaction SaleCompleteFrom(string uid, (PrivateKey Key, string Pub, string Address) buyer)
         {
             var inner = Signed(new Transaction
             {
-                FromAddress = _owner.Address, ToAddress = _minter.Address, Amount = 10M, Fee = 0.00000100M, Nonce = 0,
+                FromAddress = buyer.Address, ToAddress = _minter.Address, Amount = 10M, Fee = 0.00000100M, Nonce = 0,
                 Timestamp = TimeUtil.GetTime(), TransactionType = TransactionType.NFT_SALE,
                 Data = JsonConvert.SerializeObject(new { Function = "Sale_Complete()", ContractUID = uid, Royalty = false, TXNum = "1/1" }),
-            }, _owner);
+            }, buyer);
             return Signed(new Transaction
             {
-                FromAddress = _owner.Address, ToAddress = _minter.Address, Amount = 0M, Fee = 0.00000100M, Nonce = 0,
+                FromAddress = buyer.Address, ToAddress = _minter.Address, Amount = 0M, Fee = 0.00000100M, Nonce = 0,
                 Timestamp = TimeUtil.GetTime(), TransactionType = TransactionType.NFT_SALE,
                 Data = JsonConvert.SerializeObject(new { Function = "Sale_Complete()", ContractUID = uid, Royalty = false, Transactions = new List<Transaction> { inner }, KeySign = Guid.NewGuid().ToString("N") }),
-            }, _owner);
+            }, buyer);
         }
 
         private Transaction Burn(string uid) => Signed(new Transaction
@@ -246,6 +249,157 @@ namespace VerifiedXCore.Tests
             Assert.DoesNotContain("costs more to read", whyBelow);
             var (_, whyBlockBelow) = await InBlock(sale, Gate - 1);
             Assert.DoesNotContain("costs more to read", whyBlockBelow);
+        }
+
+        // ── Stored-body reads count toward the block (StoredBodyReadCountHeight) ───────────────────────────────
+
+        /// <summary>The units a block's loop sums for <paramref name="tx"/> judged at <paramref name="height"/> (both loops open a ContractReadWork).</summary>
+        private async Task<long> BlockUnits(Transaction tx, long height)
+        {
+            using var block = VerifiedXCore.Trillium.ContractReadWork.Begin();
+            await InBlock(tx, height);
+            return block.Units;
+        }
+
+        /// <summary>
+        /// From StoredBodyReadCountHeight the stored body a sale completion reads counts toward the block's read work, as a
+        /// carried body's does: each read was bounded, but nothing bounded a block of them. Not below the height. The
+        /// producer counts the same units for it, so what it takes a block can hold.
+        /// </summary>
+        [Fact]
+        public async Task FromTheHeight_ASaleCompletionsStoredRead_CountsTowardTheBlock_AsTheProducerCountsIt()
+        {
+            var prior = Globals.StoredBodyReadCountHeight;
+            try
+            {
+                var uid = NewUid();
+                Stored(EvolvingWithRoyalty(uid, "for sale"), uid, _minter.Address, listed: true);
+                var sale = SaleComplete(uid);
+                TipAtGate();
+
+                Globals.StoredBodyReadCountHeight = Gate + 1;
+                Assert.Equal(0, await BlockUnits(sale, Gate));                                 // below the height: not counted
+
+                Globals.StoredBodyReadCountHeight = Gate;
+                var counted = await BlockUnits(sale, Gate);
+                Assert.True(counted > 0);
+                Assert.Equal(counted, await BlockUnits(sale, Gate));                           // the same every time it is judged
+                Assert.Equal(counted, LedgerIntegrityRules.StoredReadUnitsAsJudged(sale, Gate)); // and as the producer counts it
+            }
+            finally { Globals.StoredBodyReadCountHeight = prior; }
+        }
+
+        /// <summary>
+        /// The rewrite rules read a stored body's features and keep what they read by the body's digest: from the height the
+        /// read's units count toward the block whether this node read the body or answered from what it kept, so a node
+        /// that read it before sums the block as one that never did. The producer counts the same.
+        /// </summary>
+        [Fact]
+        public async Task FromTheHeight_ARewritesStoredFeatureRead_CountsTheSame_WhetherReadOrKept()
+        {
+            var prior = Globals.StoredBodyReadCountHeight;
+            try
+            {
+                var uid = NewUid();
+                Stored(EvolvingWithRoyalty(uid, "first"), uid, _owner.Address);
+                var evolve = Evolve(uid, EvolvingWithRoyalty(uid, "evolved"));
+                TipAtGate();
+
+                Globals.StoredBodyReadCountHeight = Gate + 1;
+                LedgerIntegrityRules.ForgetStoredFeatureReads();
+                var carriedOnly = await BlockUnits(evolve, Gate);
+
+                Globals.StoredBodyReadCountHeight = Gate;
+                LedgerIntegrityRules.ForgetStoredFeatureReads();
+                var read = await BlockUnits(evolve, Gate);                                     // the stored body read
+                var kept = await BlockUnits(evolve, Gate);                                     // answered from what was kept
+                Assert.True(read > carriedOnly);
+                Assert.Equal(read, kept);
+
+                LedgerIntegrityRules.ForgetStoredFeatureReads();
+                Assert.Equal(read - carriedOnly, LedgerIntegrityRules.StoredReadUnitsAsJudged(evolve, Gate));
+            }
+            finally { Globals.StoredBodyReadCountHeight = prior; }
+        }
+
+        /// <summary>
+        /// A block whose carried bodies fit the cap but whose stored reads take it past is refused from the height, whether
+        /// this node had kept the stored bodies' features (warm) or reads them now (cold); the producer takes only what fits,
+        /// and the set it takes is within the cap.
+        /// </summary>
+        [Fact]
+        public async Task FromTheHeight_StoredReadsPastTheBlockCap_RefuseTheBlock_AndTheProducerTakesWhatFits()
+        {
+            var prior = (Globals.StoredBodyReadCountHeight, Globals.ContractBlockReadBudgetHeight, Globals.MaxBlockContractReadWork);
+            try
+            {
+                Globals.ContractBlockReadBudgetHeight = Gate;
+                TipAtGate();
+                var uids = Enumerable.Range(0, 2).Select(_ => NewUid()).ToList();
+                foreach (var uid in uids) Stored(EvolvingWithRoyalty(uid, "first"), uid, _owner.Address);
+                var evolves = uids.Select(uid => Evolve(uid, EvolvingWithRoyalty(uid, "evolved"))).ToList();
+
+                async Task<long> BlockOf(IEnumerable<Transaction> txs)
+                {
+                    using var block = VerifiedXCore.Trillium.ContractReadWork.Begin();
+                    foreach (var tx in txs) await InBlock(tx, Gate);
+                    return block.Units;
+                }
+
+                Globals.StoredBodyReadCountHeight = Gate + 1;
+                var carried = await BlockOf(evolves);                                        // the carried bodies alone
+                Globals.StoredBodyReadCountHeight = Gate;
+                foreach (var warm in new[] { false, true })
+                {
+                    if (!warm) LedgerIntegrityRules.ForgetStoredFeatureReads();
+                    var total = await BlockOf(evolves);
+                    Assert.True(total > carried);
+                    Globals.MaxBlockContractReadWork = (carried + total) / 2;                // the carried fit, the stored reads take it past
+                    Assert.Null(LedgerIntegrityRules.CarriedReadOverBlockBudget(carried, Gate));
+                    Assert.StartsWith(LedgerIntegrityRules.CarriedReadOverBudget, LedgerIntegrityRules.CarriedReadOverBlockBudget(total, Gate));
+
+                    if (!warm) LedgerIntegrityRules.ForgetStoredFeatureReads();
+                    var taken = LedgerIntegrityRules.WithinContractReadBudget(evolves, Gate);
+                    Assert.Single(taken);
+                    Assert.Null(LedgerIntegrityRules.CarriedReadOverBlockBudget(await BlockOf(taken), Gate));
+                    Globals.MaxBlockContractReadWork = prior.MaxBlockContractReadWork;
+                }
+            }
+            finally { (Globals.StoredBodyReadCountHeight, Globals.ContractBlockReadBudgetHeight, Globals.MaxBlockContractReadWork) = prior; }
+        }
+
+        /// <summary>
+        /// A completion is read against the stored body only once the sale is shown to be its sender's: one from anyone but
+        /// the buyer the listing names is refused on the listing alone, at admission and in a block, and the body is never
+        /// run for it. The buyer's own completion still reads it (and is refused here for what the body costs).
+        /// </summary>
+        [Fact]
+        public async Task ACompletionFromAnyoneButTheListedBuyer_IsRefusedBeforeTheStoredBodyIsRead()
+        {
+            var uid = NewUid();
+            var body = Grown(uid, 8, fromDate: _now - 3600);
+            Stored(body, uid, _minter.Address, listed: true); // listed for _owner
+            var stranger = NewKey();
+            StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = stranger.Address, Balance = 1000M, Nonce = 0 });
+            var reads = 0;
+            SmartContractMain.DecompileForTests = text => { if (text == body) Interlocked.Increment(ref reads); };
+            try
+            {
+                TipAtGate();
+                var (ok, why) = await Admit(SaleCompleteFrom(uid, stranger));
+                Assert.False(ok);
+                Assert.Contains("not locked for you", why);
+                var (okBlock, whyBlock) = await InBlock(SaleCompleteFrom(uid, stranger), Gate);
+                Assert.False(okBlock);
+                Assert.Contains("not locked for you", whyBlock);
+                Assert.Equal(0, reads);
+
+                var (okBuyer, whyBuyer) = await Admit(SaleComplete(uid));
+                Assert.False(okBuyer);
+                Assert.StartsWith(Refused, whyBuyer);
+                Assert.True(reads > 0);
+            }
+            finally { SmartContractMain.DecompileForTests = null; }
         }
 
         /// <summary>

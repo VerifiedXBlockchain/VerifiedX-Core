@@ -626,6 +626,34 @@ namespace VerifiedXCore.Tests
             Assert.Empty(FrostMPCService.OverRound2UploadBudget(small, small.Keys.Skip(10).ToHashSet(StringComparer.Ordinal)));
         }
 
+        /// <summary>
+        /// At the most participants a ceremony takes, fewer validators than the participation floor leaves room for (40 of 512,
+        /// under a tenth) refusing one attempt each in turn do not use up a delegated ceremony's attempts: it outlasts them and
+        /// makes the key, as a node's own ceremony does.
+        /// </summary>
+        [Fact]
+        public async Task AWebWalletsDelegatedCeremony_OutlastsRefusersInTurn_AtTheLargestP()
+        {
+            var validators = Validators(512);
+            var inTurn = validators.Take(40).Select(v => v.ValidatorAddress).ToList();
+            FrostMPCService.AttemptRunnerForTests = (uid, session, participants, auth) =>
+            {
+                var attempt = new FrostMPCService.DkgAttempt();
+                var listed = participants.Select(p => p.ValidatorAddress).ToHashSet();
+                var refuser = inTurn.FirstOrDefault(listed.Contains);
+                if (refuser != null) { attempt.Failed[refuser] = "refused the DKG start (HTTP 429)"; attempt.Busy.Add(refuser); attempt.Error = "refused"; }
+                else attempt.Result = ResultFor(uid, participants);
+                return Task.FromResult(attempt);
+            };
+            var coordinator = VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKeys.NewFor(Guid.NewGuid().ToString());
+            var auths = Enumerable.Range(0, FrostMPCService.PreSignedAttemptsFor(delegated: true))
+                .Select(i => new PreSignedLeaderAuth { SessionId = Guid.NewGuid().ToString(), StartSignature = "s" + i, StartTimestamp = 1, Coordinator = coordinator }).ToList();
+            var run = await FrostMPCService.CoordinateDKGCeremony("c", "ROwner", validators, 51, preSignedAuths: auths,
+                participantShortfall: n => n >= 461 ? null : $"Only {n} validator(s) are reachable");
+            Assert.NotNull(run.Result);
+            Assert.Equal(41, run.Attempts);
+        }
+
         [Fact]
         public async Task Reruns_StopAtTheParticipationFloor()
         {

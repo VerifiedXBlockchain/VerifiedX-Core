@@ -541,7 +541,10 @@ namespace VerifiedXCore.Services
                 }
                 var outsideThePace = repaired && row.Returning && row.SuspendedForFinality;
                 if (outsideThePace ? seated >= MaxSeats : joins == 0 || seated >= MaxSeats) continue;
-                if (!row.Returning) newSeats++;                               // a returning seat is counted already
+                // A returning seat is counted already. From ClockedReturnReferenceHeight so is one coming back on its running exit
+                // clock: it is in the reference while it sits in P, and raising it as a new seat let seats taking turns through
+                // the queue hold the reference above P for good.
+                if (!row.Returning && !(height >= Globals.ClockedReturnReferenceHeight && row.ExitClockFromHeight != null)) newSeats++;
                 row.State = SeatState.Seat;
                 row.EnteredAtHeight = height;
                 row.Returning = false;

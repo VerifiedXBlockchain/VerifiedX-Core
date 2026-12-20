@@ -180,6 +180,8 @@ namespace VerifiedXCore
             Globals.BaseListReferenceRuleHeight = Globals.IsTestNet ? Globals.BaseListReferenceRuleTestnetHeight : Globals.BaseListReferenceRuleHeight;
             Globals.CeremonyLivenessHeight = Globals.IsTestNet ? Globals.CeremonyLivenessTestnetHeight : Globals.CeremonyLivenessHeight;
             Globals.ContractBlockReadBudgetHeight = Globals.IsTestNet ? Globals.ContractBlockReadBudgetTestnetHeight : Globals.ContractBlockReadBudgetHeight;
+            Globals.StoredBodyReadCountHeight = Globals.IsTestNet ? Globals.StoredBodyReadCountTestnetHeight : Globals.StoredBodyReadCountHeight;
+            Globals.ClockedReturnReferenceHeight = Globals.IsTestNet ? Globals.ClockedReturnReferenceTestnetHeight : Globals.ClockedReturnReferenceHeight;
             Globals.VaultAccountingV3Height = Globals.IsTestNet ? Globals.VaultAccountingV3TestnetHeight : Globals.VaultAccountingV3Height;
             Globals.BridgeBurnOutcomeHeight = Globals.IsTestNet ? Globals.BridgeBurnOutcomeTestnetHeight : Globals.BridgeBurnOutcomeHeight;
             Globals.BaseBurnFloorHeight = Globals.IsTestNet ? Globals.BaseBurnFloorTestnetHeight : Globals.BaseBurnFloorHeight;
@@ -696,6 +698,8 @@ namespace VerifiedXCore
             Globals.BaseListReferenceRuleHeight = CustomTestNetReportV3RulesHeight;
             Globals.CeremonyLivenessHeight = CustomTestNetReportV3RulesHeight;
             Globals.ContractBlockReadBudgetHeight = CustomTestNetReportV3RulesHeight;
+            Globals.StoredBodyReadCountHeight = CustomTestNetReportV3RulesHeight;
+            Globals.ClockedReturnReferenceHeight = CustomTestNetReportV3RulesHeight;
             Globals.VaultAccountingV3Height = CustomTestNetReportV3RulesHeight;
             Globals.BridgeBurnOutcomeHeight = CustomTestNetReportV3RulesHeight;
             Globals.BaseBurnFloorHeight = CustomTestNetReportV3RulesHeight;
