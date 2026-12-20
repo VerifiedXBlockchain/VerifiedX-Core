@@ -36,9 +36,9 @@ namespace VerifiedXCore.Bitcoin.FROST
 
         /// <summary>
         /// The count a request's failed checks go to, and whether it also takes from the count every other caller shares.
-        /// <paramref name="Network"/>: the count its checks for held sessions go to whether they verify or not
-        /// (<see cref="ChecksPerNetworkAMinute"/>): the session's start endpoint's network, or the sender's; null for a
-        /// bonded validator's connection, which is counted by its signer.
+        /// <paramref name="Network"/>: the count its checks for held sessions go to whether they verify or not: the session's
+        /// start endpoint's network, or the sender's (<see cref="ChecksPerNetworkAMinute"/>), or for a bonded validator's
+        /// connection that validator's address (<see cref="ChecksPerValidatorAMinute"/>).
         /// </summary>
         public readonly record struct Source(string Key, bool Shared, string? Network = null);
 
@@ -55,8 +55,10 @@ namespace VerifiedXCore.Bitcoin.FROST
             var own = context.Features.Get<FrostConnectionLimits.Place>()?.ValidatorAddress != null
                 || (!string.IsNullOrEmpty(startEndpoint)
                     && FrostSigningAuthorization.SameLeaderEndpoint(startEndpoint, FrostSigningAuthorization.NormalizeRemoteIp(remote)));
-            var validator = context.Features.Get<FrostConnectionLimits.Place>()?.ValidatorAddress != null;
-            if (own) return new Source("own:" + text, Shared: false, validator ? null : "start:" + RemoteIp.Group(remote));
+            var validator = context.Features.Get<FrostConnectionLimits.Place>()?.ValidatorAddress;
+            // A bonded validator's connection: its checks for held sessions counted by that validator's address, whichever
+            // leaders it sends them for (ChecksPerValidatorAMinute).
+            if (own) return new Source("own:" + text, Shared: false, validator != null ? "validator:" + validator : "start:" + RemoteIp.Group(remote));
             return new Source("net:" + RemoteIp.Group(remote), Shared: true, "net:" + RemoteIp.Group(remote));
         }
 
@@ -237,9 +239,18 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// network starts at most eight key ceremonies here at once (FrostSessionStorage.MAX_DKG_SESSIONS_PER_SOURCE), and a
         /// web wallet's node leads eight signings of its owners' as well (MAX_SIGNING_SESSIONS_PER_LEADER): sixteen
         /// ceremonies, each asking at most every 2 s (30 a minute), is 480. Eight checks a second for a network at most. A
-        /// bonded validator's connection is not counted here: its checks are counted by its signer.
+        /// bonded validator's connection is counted by its address instead (<see cref="ChecksPerValidatorAMinute"/>).
         /// </summary>
         public const int ChecksPerNetworkAMinute = 480;
+
+        /// <summary>
+        /// Checks for held sessions, a minute, whether they verify or not, sent on one bonded validator's connection
+        /// (FrostConnectionLimits: its registered address), whichever leaders and sessions they are for. Leaders cost nothing
+        /// to make, so behind one bonded validator's connection many of them each had their own 240. An honest validator's
+        /// checks here are its pulls as a participant (at most <see cref="ChecksPerParticipantAMinute"/>) and the ceremonies
+        /// it leads (<see cref="ChecksPerLeaderAMinute"/>): twice the first, 80 a second at most for each bonded stake.
+        /// </summary>
+        public const int ChecksPerValidatorAMinute = 2 * ChecksPerParticipantAMinute;
 
         /// <summary>The counts over sessions, by leader (or by participant), each in its own minute.</summary>
         private static readonly Dictionary<string, (long WindowStartMs, int Used)> _acrossSessions = new(StringComparer.Ordinal);
@@ -272,7 +283,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                     entry = (now, 0);
                 }
                 if (entry.Used >= (key.StartsWith("leader:", StringComparison.Ordinal) ? ChecksPerLeaderAMinute
-                        : key.StartsWith("signer:", StringComparison.Ordinal) ? ChecksPerParticipantAMinute : ChecksPerNetworkAMinute)) return false;
+                        : key.StartsWith("signer:", StringComparison.Ordinal) ? ChecksPerParticipantAMinute
+                        : key.StartsWith("network validator:", StringComparison.Ordinal) ? ChecksPerValidatorAMinute : ChecksPerNetworkAMinute)) return false;
                 _acrossSessions[key] = (entry.WindowStartMs, entry.Used + 1);
                 return true;
             }

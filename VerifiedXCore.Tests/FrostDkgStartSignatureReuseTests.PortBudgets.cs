@@ -623,6 +623,124 @@ namespace VerifiedXCore.Tests
             Assert.NotEqual(HttpStatusCode.Forbidden, status);
         }
 
+        private static async Task<(HttpStatusCode Status, string Body)> SendPlaced(TestServer server, FrostConnectionLimits.Place place, string from, string method, string path,
+            Action<IHeaderDictionary>? headers = null, string? body = null)
+        {
+            var context = await server.SendAsync(c =>
+            {
+                c.Features.Set(place);
+                c.Request.Method = method;
+                c.Request.Path = path;
+                c.Connection.RemoteIpAddress = IPAddress.Parse(from);
+                headers?.Invoke(c.Request.Headers);
+                if (body != null)
+                {
+                    var bytes = System.Text.Encoding.UTF8.GetBytes(body);
+                    c.Request.Body = new MemoryStream(bytes);
+                    c.Request.ContentLength = bytes.Length;
+                    c.Request.ContentType = "application/json";
+                }
+            });
+            using var reader = new StreamReader(context.Response.Body);
+            return ((HttpStatusCode)context.Response.StatusCode, await reader.ReadToEndAsync());
+        }
+
+        /// <summary>
+        /// Leaders cost nothing to make: many of them, each keeping two ceremonies here and reading them afresh through one
+        /// bonded validator's connection, share that validator's count (FrostSignatureChecks.ChecksPerValidatorAMinute), far
+        /// below what their own counts allow together. Another bonded validator's reads, as a participant of its ceremonies,
+        /// are still checked and answered.
+        /// </summary>
+        [Fact]
+        public async Task ManyLeadersBehindOneBondedValidator_ShareItsCount_AndAnotherValidatorIsStillRead()
+        {
+            using var server = await ParticipantServer();
+            using var gate = new SignedStartsFrom(Globals.LastBlock.Height + 1);
+            using var checks = new CountedChecks();
+            const string bondedIp = "198.51.100.61", otherBondedIp = "198.51.100.62";
+            var limits = new FrostConnectionLimits(() => new[] { bondedIp, otherBondedIp });
+            limits.ReadValidators();
+            using var place = limits.TryAdmit(IPAddress.Parse(bondedIp));
+            Assert.Equal(bondedIp, place!.ValidatorAddress);
+            var perLeader = 2 * FrostSignatureChecks.ChecksPerSessionSignerAMinute;
+            Assert.True(perLeader <= FrostSignatureChecks.ChecksPerLeaderAMinute);
+            var leaders = Enumerable.Range(0, FrostSignatureChecks.ChecksPerValidatorAMinute / perLeader + 2).Select(_ => NewKey()).ToList();
+            var now = TimeUtil.GetTime();
+            var answered = 0;
+            var refused = 0;
+            foreach (var leader in leaders)
+                for (var c = 0; c < 2; c++)
+                {
+                    var session = HeldCeremony(4, leader);
+                    for (var i = 0; i < FrostSignatureChecks.ChecksPerSessionSignerAMinute / 2; i++)
+                    {
+                        var (status, _) = await SendPlaced(server, place, bondedIp, "GET", $"/frost/dkg/result/{session.SessionId}", FreshResultRead(leader, session.SessionId, now - i));
+                        if (status == HttpStatusCode.Accepted) answered++;
+                        else { Assert.Equal(HttpStatusCode.TooManyRequests, status); refused++; }
+                    }
+                }
+            Assert.Equal(FrostSignatureChecks.ChecksPerValidatorAMinute / 2, answered);
+            Assert.True(refused > 0);
+
+            // Another bonded validator, a participant of its own ceremonies here, pulling from this one: answered.
+            using var otherPlace = limits.TryAdmit(IPAddress.Parse(otherBondedIp));
+            for (var c = 0; c < 8; c++)
+            {
+                var session = HeldCeremony(4, NewKey(), alsoParticipating: Holder.Address);
+                var request = new HttpRequestMessage(HttpMethod.Get, "http://x/");
+                FrostReadAuth.Sign(request, FrostReadAuth.DkgRound1, session.SessionId, Holder.Address, m => SignedBy(Holder, m));
+                var (status, body) = await SendPlaced(server, otherPlace!, otherBondedIp, "GET", $"/frost/dkg/round1/{session.SessionId}", h =>
+                {
+                    foreach (var header in request.Headers) h[header.Key] = header.Value.Single();
+                });
+                Assert.True(status != HttpStatusCode.TooManyRequests && status != HttpStatusCode.Forbidden, $"{status} {body}");
+            }
+        }
+
+        /// <summary>
+        /// A web wallet's attempt its owner signed alone (below the signed-start height): a copy of its start, sent by
+        /// someone that received it, arrives here first. The coordinator's own start is then the same start again, from
+        /// another endpoint: its Round 2 set is still taken, and this validator makes its Round 2 from it. From then on the
+        /// ceremony's endpoint is the coordinator's, and the copier's share batch is refused.
+        /// </summary>
+        [Fact]
+        public async Task ACopiedStartArrivingFirst_DoesNotKeepTheCoordinatorOfAnOwnerSignedAttemptOut()
+        {
+            using var server = await ParticipantServer();
+            using var gate = new SignedStartsFrom(Globals.LastBlock.Height + 1_000);
+            const string copier = "198.18.9.9";
+            var owner = Signers[3];
+            var start = UnsignedStart(Guid.NewGuid().ToString(), FrostDkgAttestation.NewContractUid(owner.Address), owner);
+            var (copyStatus, copyBody) = await SendFrom(server, copier, "POST", "/frost/dkg/start", body: JsonConvert.SerializeObject(start));
+            Assert.True(copyStatus == HttpStatusCode.OK, copyBody);
+            _opened.Add(start.SessionId);
+            var (ownStatus, ownBody) = await SendFrom(server, StartedFrom, "POST", "/frost/dkg/start", body: JsonConvert.SerializeObject(start));
+            Assert.True(ownStatus == HttpStatusCode.OK, ownBody);
+            var session = FrostSessionStorage.DKGSessions[start.SessionId];
+            Assert.False(session.LeaderSigned);
+            Assert.Equal(copier, session.StartRemoteIp);
+
+            // The coordinator's Round 2 set, without a signature (its owner signed nothing more).
+            var sorted = session.ParticipantAddresses.OrderBy(a => a, StringComparer.Ordinal).ToList();
+            var minSigners = (ushort)FrostDkgAttestation.CeremonyThreshold(sorted.Count, session.RequiredThreshold, session.RekeyOf);
+            var set = new Dictionary<string, string>(StringComparer.Ordinal);
+            for (var i = 0; i < sorted.Count; i++)
+            {
+                if (sorted[i] == Globals.ValidatorAddress) { set[sorted[i]] = session.Round1Commitments[sorted[i]]; continue; }
+                var (commitment, _, error) = FrostNative.DKGRound1Generate((ushort)(i + 1), (ushort)sorted.Count, minSigners);
+                Assert.Equal(FrostNative.SUCCESS, error);
+                set[sorted[i]] = commitment;
+            }
+            var (round2Status, round2Body) = await SendFrom(server, StartedFrom, "POST", $"/frost/dkg/round2/{start.SessionId}", body: JsonConvert.SerializeObject(set));
+            Assert.True(round2Status == HttpStatusCode.OK, round2Body);
+            Assert.False(string.IsNullOrEmpty(session.Round2Secret));
+            Assert.Equal(StartedFrom, session.StartRemoteIp);
+
+            var (copierStatus, copierBody) = await SendFrom(server, copier, "POST", $"/frost/dkg/shares/{start.SessionId}", body: "{}");
+            Assert.True(copierStatus == HttpStatusCode.Forbidden, copierBody);
+            Assert.Contains("endpoint that started it", copierBody);
+        }
+
         /// <summary>
         /// A copy of a signature the leader made, which verifies, sent again and again from another network (a participant
         /// replaying the leader's batch for it to another validator): each copy is taken unchecked once the first verified,

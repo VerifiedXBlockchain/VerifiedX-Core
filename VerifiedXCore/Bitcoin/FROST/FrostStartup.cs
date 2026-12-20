@@ -829,6 +829,11 @@ namespace VerifiedXCore.Bitcoin.FROST
                                     await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = LeaderPlacesFullReason }));
                                     return;
                                 }
+                                // The same start from another endpoint, its leader's signature over the session good (a copy's is
+                                // remembered as checked): it may be the coordinator's own, after a copy (FrostStartEndpoints).
+                                var repeatOwnerTime = !string.IsNullOrEmpty(request.CoordinatorAddress) && request.OwnerTimestamp.HasValue ? request.OwnerTimestamp.Value : request.Timestamp;
+                                if (CountedStartCheck(request.LeaderAddress, $"{request.SessionId}.{request.LeaderAddress}.{repeatOwnerTime}", request.LeaderSignature, repeatOwnerTime))
+                                    FrostStartEndpoints.Note(alreadyOpen, FrostSigningAuthorization.NormalizeRemoteIp(context.Connection.RemoteIpAddress));
                                 context.Response.StatusCode = StatusCodes.Status200OK;
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new
                                 {
@@ -1693,6 +1698,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                                     session.Round1Commitments.TryAdd(kvp.Key, kvp.Value);
                             session.Round2Secret = round2Secret;
                             session.GeneratedSharesJson = sealedShares;
+                            // The endpoint this Round 2 was made from is the ceremony's from now on (FrostStartEndpoints).
+                            FrostStartEndpoints.Bind(session, FrostSigningAuthorization.NormalizeRemoteIp(context.Connection.RemoteIpAddress));
                             foreach (var (identifier, ephemeral) in sealEphemerals) session.SealEphemerals[identifier] = ephemeral;
                             FrostSessionStorage.MarkDkgStage(session, FrostSessionStorage.DkgStage.Round2);
                             round2Reserved?.Dispose(); // stored: it is counted as kept, not also as taken room
@@ -4104,10 +4111,11 @@ namespace VerifiedXCore.Bitcoin.FROST
         }
 
         /// From Globals.CeremonyStartSignedHeight every start is signed in full (TM-K1): no session takes its content by endpoint.
+        /// Below it, a start not signed in full takes its content from an endpoint it was started from (FrostStartEndpoints).
         internal static bool FromStartEndpoint(DKGSession session, HttpContext context) =>
             session.LeaderSigned
             || (!FrostDkgLeaderAuth.StartSignedActive((Globals.LastBlock?.Height ?? 0) + 1)
-                && FrostSigningAuthorization.SameLeaderEndpoint(session.StartRemoteIp, FrostSigningAuthorization.NormalizeRemoteIp(context.Connection.RemoteIpAddress)));
+                && FrostStartEndpoints.MayPost(session, FrostSigningAuthorization.NormalizeRemoteIp(context.Connection.RemoteIpAddress)));
 
         /// <summary>
         /// Why this validator gives no share from <paramref name="share"/> for a payment on <paramref name="scUID"/>, or

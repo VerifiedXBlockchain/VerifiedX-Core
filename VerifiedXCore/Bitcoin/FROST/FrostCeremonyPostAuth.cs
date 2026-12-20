@@ -254,10 +254,11 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// </summary>
         private static Outcome Headerless(HttpContext context, DKGSession session, PostState state, string step, int allowed, long bodyBytes, long now)
         {
-            // Only from the endpoint the ceremony was started from: anyone else holding the session id took the ceremony's
-            // memory room, and its one place, for nothing. A leader on an earlier build, and a web wallet's node leading an
+            // Only from an endpoint the ceremony was started from (FrostStartEndpoints: one that delivered its start, until
+            // Round 2 is made here): anyone else holding the session id took the ceremony's memory room, and its one place,
+            // for nothing. A leader on an earlier build, and a web wallet's node leading an
             // attempt its owner signed alone, post from there.
-            if (!FrostSigningAuthorization.SameLeaderEndpoint(session.StartRemoteIp, FrostSigningAuthorization.NormalizeRemoteIp(context.Connection.RemoteIpAddress)))
+            if (!FrostStartEndpoints.MayPost(session, FrostSigningAuthorization.NormalizeRemoteIp(context.Connection.RemoteIpAddress)))
                 return new Outcome(StatusCodes.Status403Forbidden, "A body without its leader's headers is taken only from the endpoint the ceremony was started from.", null);
             lock (state)
             {
