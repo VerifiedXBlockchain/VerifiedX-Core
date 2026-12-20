@@ -296,27 +296,35 @@ namespace VerifiedXCore.Tests
         [Fact]
         public async Task ANewSeatAheadOfAReturningKeptSeat_EntersAtTheSameChangePoint()
         {
-            var prior = Globals.KeptSeatsHoldJoinsHeight;
+            var prior = (Globals.KeptSeatsHoldJoinsHeight, ValidatorSeats.MaxSeats);
             try
             {
                 Globals.KeptSeatsHoldJoinsHeight = Seats;
+                ValidatorSeats.MaxSeats = 8;
                 await EightSeats();
                 await Apply(650, _late.Take(1).Select(v => LifecycleTx(v, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT)).Concat(Heartbeats(_old.Take(8))).ToArray());
+                await Apply(700);                                              // P is full: the newcomer queues
+                Assert.Equal(SeatState.Queued, ValidatorSeats.Row(_late[0].Address)!.State);
+                ValidatorSeats.MaxSeats = prior.MaxSeats;
+
+                var seats = DbContext.DB_BtcAttest.GetCollection<ValidatorSeatRow>(ValidatorSeats.Collection);
                 var kept = ValidatorSeats.Row(_old[7].Address)!;
-                kept.State = SeatState.Queued;                                 // on its way back, kept on the Base list
+                kept.State = SeatState.Queued;                                 // on its way back from a finality outage: kept on the Base list
                 kept.Returning = true;
                 kept.SuspendedForFinality = true;
-                DbContext.DB_BtcAttest.GetCollection<ValidatorSeatRow>(ValidatorSeats.Collection).Upsert(kept);
-                // A newcomer aged before the returning seat: it sorts ahead of it.
-                var newcomer = ValidatorSeats.Row(_late[0].Address)!;            // it queues at the change point
-                newcomer.AgedAtHeight = Math.Max(1, kept.AgedAtHeight - 1);
-                DbContext.DB_BtcAttest.GetCollection<ValidatorSeatRow>(ValidatorSeats.Collection).Upsert(newcomer);
+                kept.AgedAtHeight = 600;
+                seats.Upsert(kept);
+                var newcomer = ValidatorSeats.Row(_late[0].Address)!;
+                newcomer.AgedAtHeight = 1;                                     // aged before the returning seat: it sorts ahead of it
+                seats.Upsert(newcomer);
+                Assert.True(newcomer.AgedAtHeight < kept.AgedAtHeight);
 
-                await Apply(700, Heartbeats(_old.Take(8)).Append(LifecycleTx(_late[0], TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT)).ToArray());
+                await Apply(750, Heartbeats(_old.Take(8)).Append(LifecycleTx(_late[0], TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT)).ToArray());
+                await Apply(800, Heartbeats(_old.Take(8)).Append(LifecycleTx(_late[0], TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT)).ToArray());
                 Assert.Equal(SeatState.Seat, ValidatorSeats.Row(_old[7].Address)!.State);
-                Assert.Equal(SeatState.Seat, ValidatorSeats.Row(_late[0].Address)!.State);
+                Assert.Equal(SeatState.Seat, ValidatorSeats.Row(_late[0].Address)!.State);   // at the same change point
             }
-            finally { Globals.KeptSeatsHoldJoinsHeight = prior; }
+            finally { (Globals.KeptSeatsHoldJoinsHeight, ValidatorSeats.MaxSeats) = prior; }
         }
 
         /// <summary>
