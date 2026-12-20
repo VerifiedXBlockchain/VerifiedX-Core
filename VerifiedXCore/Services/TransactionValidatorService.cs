@@ -320,8 +320,9 @@ namespace VerifiedXCore.Services
         {
             using var faults = NodeStateFaultException.Watching();
             // A vault's young sats, backing and sweep fees, read once per vault for this judgment (or for the block or pool
-            // pass it is part of): each owner debit and each figure rule read them again.
-            using var vaultFigures = VerifiedXCore.Bitcoin.Attestation.VaultFigureReads.Open();
+            // pass it is part of): each owner debit and each figure rule read them again. An admission alone also takes what
+            // earlier admissions read while the store was not written (VaultFigureReads).
+            using var vaultFigures = VerifiedXCore.Bitcoin.Attestation.VaultFigureReads.Open(admission: blockHeight == null && !blockVerify && !blockDownloads);
             // From StoredReadBudgetHeight (the block's height; admission: tip + 1) every contract body read while the
             // transaction is judged runs within a budget of its own, and a read a limit stops refuses it.
             var readHeight = blockHeight ?? (Globals.LastBlock?.Height ?? 0) + 1;
