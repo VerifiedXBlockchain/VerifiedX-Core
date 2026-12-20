@@ -2481,7 +2481,7 @@ namespace VerifiedXCore.Bitcoin.Services
         /// Globals.FinalityEnforceHeight the watch lasts until the block it was seen at is final (<see cref="RedemptionWatchOver"/>).
         /// Returns how many were reopened.
         /// </summary>
-        internal static int ReopenUnlocksTheChainLost(long currentBlock, Func<string, bool?>? redeemed = null, Func<string, bool>? inMempool = null, Func<bool>? stateIsSettled = null)
+        internal static int ReopenUnlocksTheChainLost(long currentBlock, Func<string, bool?>? redeemed = null, Func<string, bool>? inMempool = null, Func<bool>? stateIsSettled = null, Func<string, long?>? redeemedAt = null)
         {
             if (!(stateIsSettled ?? StateIsSettled)()) return 0;
             var reopened = 0;
@@ -2491,9 +2491,13 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (!(record.ExitType == BurnExitType.VfxPoolUnlock || record.IsRefund) || record.Status != BurnExitStatus.Complete
                     || record.CompletionBroadcastAtBlock > 0 || record.RedemptionSeenAtBlock <= 0)
                     continue;
-                var watchOver = RedemptionWatchOver(record.RedemptionSeenAtBlock, currentBlock, finalThrough);
                 var has = (redeemed ?? RedeemedOrUnknown)(record.BaseBurnTxHash);
                 if (has == null) continue; // not read: nothing is concluded
+                // Watched from the block that holds the redemption now: one a reorganisation removed and a later block mined
+                // again is watched from that block, not from where it was first seen, whose finality says nothing of it.
+                if (has == true && (redeemedAt ?? RedeemedAtOrUnknown)(record.BaseBurnTxHash) is long holdsAt && holdsAt > record.RedemptionSeenAtBlock)
+                    record.RedemptionSeenAtBlock = holdsAt;
+                var watchOver = RedemptionWatchOver(record.RedemptionSeenAtBlock, currentBlock, finalThrough);
                 if (has == true || (inMempool ?? InThisMempool)(record.CompletionVfxTxHash)) // held, or back in the mempool to be mined again
                 {
                     record.RedemptionMissingSinceBlock = 0;
@@ -2528,6 +2532,13 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>Whether the node's state is as its chain has it: not being restored, replayed or caught up, and not downloading a replacement branch.</summary>
         private static bool StateIsSettled() =>
             Globals.IsChainSynced && !Globals.IsResyncing && !Globals.StopAllTimers && !VerifiedXCore.Utilities.ForkRecoveryUtility.IsInDownloadPhase;
+
+        /// <summary>The VFX block that holds the burn's redemption now (VBTCBridgeConsumedBurn.RedeemedAtHeight); null when none does or it could not be read.</summary>
+        private static long? RedeemedAtOrUnknown(string baseBurnTxHash)
+        {
+            try { return VBTCBridgeConsumedBurn.RedeemedAtHeight(baseBurnTxHash); }
+            catch { return null; }
+        }
 
         /// <summary>Whether the chain's record of redeemed burns holds this burn; null when it could not be read.</summary>
         private static bool? RedeemedOrUnknown(string baseBurnTxHash)

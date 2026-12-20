@@ -71,6 +71,14 @@ namespace VerifiedXCore.Tests
             return hash;
         }
 
+        /// <summary>A burn recorded as redeemed by the block at <paramref name="height"/>, written as applying that block writes it (stamped at its height).</summary>
+        private static bool ConsumedAt(string hash, string type, string vfxTxHash, long height)
+        {
+            VerifiedXCore.Data.StateWriteContext.SetHeight(height);
+            try { return VBTCBridgeConsumedBurn.TryMarkConsumed(hash, type, vfxTxHash, height); }
+            finally { VerifiedXCore.Data.StateWriteContext.Clear(); }
+        }
+
         private ProcessedBurnRecord Track(int n, BurnExitType type, BurnExitStatus status, Action<ProcessedBurnRecord>? set = null)
         {
             var record = new ProcessedBurnRecord
@@ -85,6 +93,26 @@ namespace VerifiedXCore.Tests
 
         // ── A pool unlock a reorganisation removed ──────────────────────────────────────────────────────────
 
+        /// <summary>
+        /// A pool unlock a reorganisation removed and a later block mined again, between two checks: the watch follows the
+        /// block that holds it now, so it is not ended by the finality of the block it was first seen in, while the later one
+        /// could still be taken back.
+        /// </summary>
+        [Fact]
+        public void ARedemptionMinedAgainInALaterBlock_IsWatchedFromThatBlock()
+        {
+            var record = Track(40, BurnExitType.VfxPoolUnlock, BurnExitStatus.Complete, r => { r.RedemptionSeenAtBlock = 1_000; r.CompletionVfxTxHash = "unlock-1"; });
+            var at = 1_000L;
+            int Check(long block) => ReopenUnlocksTheChainLost(block, redeemed: _ => true, inMempool: _ => false, stateIsSettled: () => true, redeemedAt: _ => at);
+
+            // Mined again at 1,400: the watch counts from there.
+            at = 1_400;
+            Assert.Equal(0, Check(1_000 + RedemptionWatchBlocks + 1));
+            Assert.Equal(1_400, record.RedemptionSeenAtBlock);                               // not ended by the first block's watch
+            Assert.Equal(0, Check(1_400 + RedemptionWatchBlocks + 1));
+            Assert.Equal(0, record.RedemptionSeenAtBlock);                                   // over from the block that holds it
+        }
+
         [Fact]
         public async Task APoolUnlockReadFromARecentBlock_ThatAReorganisationThenRemoves_IsVotedOnAgain()
         {
@@ -96,7 +124,7 @@ namespace VerifiedXCore.Tests
                 Data = JsonConvert.SerializeObject(new { Function = "BridgePoolUnlock()", ExitBurnTxHash = burn }),
             };
             BlockData.GetBlocks().Insert(new Block { Height = 990, Hash = "b990", Transactions = new List<Transaction> { unlock } });
-            Assert.True(VBTCBridgeConsumedBurn.TryMarkConsumed(burn, "POOL_UNLOCK", "unlock-tx", 990)); // as applying that block does
+            Assert.True(ConsumedAt(burn, "POOL_UNLOCK", "unlock-tx", 990)); // as applying that block does
             await (Task)typeof(BurnExitConsensusService).GetMethod("CatchUpSync", BindingFlags.NonPublic | BindingFlags.Static)!.Invoke(null, null)!;
 
             var record = ProcessedBurnForTests(burn);
@@ -270,7 +298,7 @@ namespace VerifiedXCore.Tests
         {
             // This caster agreed to the exit; another was the handler. Fifty blocks on, its record is where its round ended.
             var paid = Track(30, BurnExitType.VfxPoolUnlock, BurnExitStatus.ConsensusReached, r => r.DetectedAtBlock = 900);
-            Assert.True(VBTCBridgeConsumedBurn.TryMarkConsumed(paid.BaseBurnTxHash, "POOL_UNLOCK", "handlers-tx", 905));
+            Assert.True(ConsumedAt(paid.BaseBurnTxHash, "POOL_UNLOCK", "handlers-tx", 905));
 
             await (Task)typeof(BurnExitConsensusService).GetMethod("CheckForStuckExits", BindingFlags.NonPublic | BindingFlags.Static)!.Invoke(null, null)!;
 
@@ -286,7 +314,7 @@ namespace VerifiedXCore.Tests
             // Bitcoin has paid one vault's part: the burn is recorded as redeemed, the exit on chain is still open.
             var exit = Track(32, BurnExitType.BtcExit, BurnExitStatus.VfxTxCreated);
             VBTCBridgeBtcExitState.GetCollection().Insert(new VBTCBridgeBtcExitState { BaseBurnTxHash = exit.BaseBurnTxHash, ExitTxHash = "exit-tx" });
-            Assert.True(VBTCBridgeConsumedBurn.TryMarkConsumed(exit.BaseBurnTxHash, "BTC_EXIT_COMPLETE", "report", 950));
+            Assert.True(ConsumedAt(exit.BaseBurnTxHash, "BTC_EXIT_COMPLETE", "report", 950));
 
             Assert.False(FollowRedemptionOnChain(exit, 1_000));
             Assert.Equal(BurnExitStatus.VfxTxCreated, exit.Status);
@@ -303,7 +331,7 @@ namespace VerifiedXCore.Tests
         {
             // This caster's round fell short; another caster's unlock then paid the burn.
             var paid = Track(33, BurnExitType.VfxPoolUnlock, BurnExitStatus.Pending);
-            Assert.True(VBTCBridgeConsumedBurn.TryMarkConsumed(paid.BaseBurnTxHash, "POOL_UNLOCK", "handlers-tx", 995));
+            Assert.True(ConsumedAt(paid.BaseBurnTxHash, "POOL_UNLOCK", "handlers-tx", 995));
 
             Assert.Empty(WithoutRedeemed(new List<ProcessedBurnRecord> { paid })); // no round for it
             Assert.Same(paid, ProcessedBurnForTests(paid.BaseBurnTxHash));          // and the caster still knows the burn
@@ -322,7 +350,7 @@ namespace VerifiedXCore.Tests
         {
             // A caster's alert made the record; the burn was paid before this caster looked it up on Base itself.
             var alerted = Track(34, BurnExitType.VfxPoolUnlock, BurnExitStatus.Pending, r => { r.AlertedBy = "xOtherCaster"; r.FoundOnBase = false; r.FieldsFromBase = false; });
-            Assert.True(VBTCBridgeConsumedBurn.TryMarkConsumed(alerted.BaseBurnTxHash, "POOL_UNLOCK", "handlers-tx", 995));
+            Assert.True(ConsumedAt(alerted.BaseBurnTxHash, "POOL_UNLOCK", "handlers-tx", 995));
             WithoutRedeemed(new List<ProcessedBurnRecord> { alerted });
 
             // Past the time an alert never found on Base is dropped, and past the time a completed record is held.
@@ -378,7 +406,7 @@ namespace VerifiedXCore.Tests
         {
             Globals.IsChainSynced = true;
             var held = Track(41, BurnExitType.VfxPoolUnlock, BurnExitStatus.Complete, r => { r.RedemptionSeenAtBlock = 990; r.CompletionVfxTxHash = "held-tx"; });
-            Assert.True(VBTCBridgeConsumedBurn.TryMarkConsumed(held.BaseBurnTxHash, "POOL_UNLOCK", "held-tx", 990));
+            Assert.True(ConsumedAt(held.BaseBurnTxHash, "POOL_UNLOCK", "held-tx", 990));
 
             Globals.LastBlock = new Block { Height = 990 + RedemptionWatchBlocks }; // the last block of the watch
             await StuckCheck();
@@ -409,7 +437,7 @@ namespace VerifiedXCore.Tests
                 RefundId = burn, BaseBurnTxHash = burn, BaseBurner = "0xburner", AmountSats = 100,
                 Reason = VBTCBridgeRefundState.BelowSmallestExitReason, VfxTxHash = "refund-tx", VfxHeight = height,
             }));
-            Assert.True(VBTCBridgeConsumedBurn.TryMarkConsumed(burn, "BRIDGE_REFUND", "refund-tx", height));
+            Assert.True(ConsumedAt(burn, "BRIDGE_REFUND", "refund-tx", height));
         }
 
         /// <summary>A reorganisation onto a branch without the refund: the state rolled back holds neither record.</summary>
@@ -492,7 +520,7 @@ namespace VerifiedXCore.Tests
 
             // A Bitcoin exit the chain paid, not refunded, is still dropped: Bitcoin may have paid it.
             var paidExit = Track(53, BurnExitType.BtcExit, BurnExitStatus.Pending);
-            Assert.True(VBTCBridgeConsumedBurn.TryMarkConsumed(paidExit.BaseBurnTxHash, "BTC_EXIT_COMPLETE", "report", 995));
+            Assert.True(ConsumedAt(paidExit.BaseBurnTxHash, "BTC_EXIT_COMPLETE", "report", 995));
             WithoutRedeemed(new List<ProcessedBurnRecord> { paidExit });
             Assert.Null(ProcessedBurnForTests(paidExit.BaseBurnTxHash));
         }
@@ -542,7 +570,7 @@ namespace VerifiedXCore.Tests
             // Redeemed but not refunded (Bitcoin has paid a part, the exit is open): this caster's own exit is kept too.
             var partPaid = Track(58, BurnExitType.BtcExit, BurnExitStatus.InConsensus, r => r.CompletionVfxTxHash = "sent-exit-tx");
             NoteShortRound(partPaid, TimeUtil.GetTime() - RetryBackoffDue);
-            Assert.True(VBTCBridgeConsumedBurn.TryMarkConsumed(partPaid.BaseBurnTxHash, "BTC_EXIT_COMPLETE", "report", 995));
+            Assert.True(ConsumedAt(partPaid.BaseBurnTxHash, "BTC_EXIT_COMPLETE", "report", 995));
 
             var sweep = Sweep();
 
@@ -594,7 +622,7 @@ namespace VerifiedXCore.Tests
             record.Status = BurnExitStatus.VfxTxCreated;
             record.IsRefund = true; // even were it left set
             VBTCBridgeBtcExitState.GetCollection().Insert(new VBTCBridgeBtcExitState { BaseBurnTxHash = record.BaseBurnTxHash, ExitTxHash = "exit-tx", IsComplete = true });
-            Assert.True(VBTCBridgeConsumedBurn.TryMarkConsumed(record.BaseBurnTxHash, "BTC_EXIT_COMPLETE", "report", 995));
+            Assert.True(ConsumedAt(record.BaseBurnTxHash, "BTC_EXIT_COMPLETE", "report", 995));
             Assert.True(FollowRedemptionOnChain(record, 1_000));
             Assert.False(record.IsRefund);
             Assert.Equal(0, record.RedemptionSeenAtBlock); // not watched: Bitcoin has paid it
