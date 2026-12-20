@@ -1001,7 +1001,7 @@ namespace VerifiedXCore.Services
         /// (VerifiedXCore.Trillium.ContractReadScope open). RunLimited: each run within ContractRunLimits.Contract (all but
         /// a block below Globals.ContractRunLimitsHeight).
         /// </summary>
-        private static readonly VerifiedXCore.Utilities.TwoGenerationCache<string, (long? ReadAt, bool Budgeted, bool RunLimited, (decimal Amount, string PayTo)? Royalty, bool Evolving)> _storedFeatureReads = new(16_384, StringComparer.Ordinal);
+        private static readonly VerifiedXCore.Utilities.TwoGenerationCache<string, (long? ReadAt, bool Budgeted, bool RunLimited, (decimal Amount, string PayTo)? Royalty, bool Evolving, long Units)> _storedFeatureReads = new(16_384, StringComparer.Ordinal);
 
         /// <summary>Tests only: forgets every stored body's features and every kept timeless verdict.</summary>
         internal static void ForgetStoredFeatureReads()
@@ -1042,20 +1042,26 @@ namespace VerifiedXCore.Services
                 && (kept.ReadAt == null || kept.ReadAt == ContractClock.HeightNow())
                 && (kept.Budgeted || !budgeted)
                 && (kept.RunLimited || !runLimited))
+            {
+                // What the read spent counts again, as a fresh read would (StoredBodyReadCountHeight): every node sums the same.
+                CountStoredRead(kept.Units);
                 return (kept.Royalty, kept.Evolving);
+            }
 
             var mark = ContractClock.HeightMark;
             var heightBefore = ContractClock.HeightNow();
             SmartContractMain? decompiled;
-            try { decompiled = SmartContractMain.GenerateSmartContractInMemory(body); }
+            long units;
+            try { decompiled = SmartContractMain.GenerateSmartContractInMemory(body, out units); }
             catch { return (null, false); }
+            CountStoredRead(units);
             var answer = (RoyaltyIn(decompiled), decompiled?.Features?.Any(f => f != null && f.FeatureName == FeatureName.Evolving) == true);
 
             var readAt = ContractClock.HeightHandedSince(mark);
             if ((timeless || clockOnly) && (readAt == null || (readAt == heightBefore && ContractClock.HeightNow() == heightBefore)))
             {
                 _storedFeatureReads.Capacity = MaxStoredFeatureReads;
-                _storedFeatureReads.Set(digest, (readAt, budgeted, runLimited, answer.Item1, answer.Item2));
+                _storedFeatureReads.Set(digest, (readAt, budgeted, runLimited, answer.Item1, answer.Item2, units));
             }
             return answer;
         }
@@ -2513,6 +2519,56 @@ namespace VerifiedXCore.Services
                 ? null
                 : tx.FromAddress ?? "";
 
+        /// <summary>
+        /// From <see cref="Globals.StoredBodyReadCountHeight"/> (the height being judged, ContractReadScope): adds a stored
+        /// body's read work to the block's (ContractReadWork). Called only where the units are the same on every node: a read
+        /// that runs each time it is asked, or one answered from a kept read with that read's units.
+        /// </summary>
+        internal static void CountStoredRead(long units)
+        {
+            if (units > 0 && VerifiedXCore.Trillium.ContractReadScope.Height is long height && height >= Globals.StoredBodyReadCountHeight)
+                VerifiedXCore.Trillium.ContractReadWork.Note(units);
+        }
+
+        /// <summary>
+        /// The stored body a sale completion reads (TransactionValidatorService.VerifyTX), counted toward the block's read work
+        /// from <see cref="Globals.StoredBodyReadCountHeight"/>. Read every time it is asked, with no cache.
+        /// </summary>
+        internal static SmartContractMain? ReadSoldContract(string? contractData)
+        {
+            var read = SmartContractMain.GenerateSmartContractInMemory(contractData!, out var units);
+            CountStoredRead(units);
+            return read;
+        }
+
+        /// <summary>
+        /// The stored-body read work a block counts for <paramref name="tx"/> at <paramref name="height"/>, for the producer's
+        /// choice (<see cref="WithinContractReadBudget"/>): the same reads (the rewrite rules' features of the stored body and a
+        /// sale completion's body) under the same clock and read budget, so the same units the block's judgment counts.
+        /// long.MaxValue when a read is stopped or fails, so the transaction is left for a later block.
+        /// </summary>
+        internal static long StoredReadUnitsAsJudged(Transaction tx, long height)
+        {
+            try
+            {
+                using var work = VerifiedXCore.Trillium.ContractReadWork.Begin();
+                using var reads = VerifiedXCore.Trillium.ContractReadScope.Begin(height);
+                RoyaltyUnchangedByRewrite(tx, height);
+                EvolutionNeedsAnEvolvingContract(tx, height);
+                if (tx.TransactionType == TransactionType.NFT_SALE && tx.Data != null)
+                {
+                    var jobj = ConsensusData.ParseObjectNoDates(tx.Data, height);
+                    var function = (string?)jobj["Function"];
+                    if ((function == "Sale_Complete()" || function == "M_Sale_Complete()")
+                        && jobj["ContractUID"]?.ToObject<string?>() is { } uid
+                        && SmartContractStateTrei.GetSmartContractState(uid) is { } sold)
+                        ReadSoldContract(sold.ContractData);
+                }
+                return reads.Stopped != null ? long.MaxValue : work.Units;
+            }
+            catch { return long.MaxValue; }
+        }
+
         public const string CarriedReadOverBudget = "The contract code the block's transactions carry costs more to read than a block may";
 
         /// <summary>
@@ -2553,7 +2609,13 @@ namespace VerifiedXCore.Services
                     ContractBodyAllowed(tx, height, inBlock: true);
                     units = work.Units;
                 }
-                if (units > 0 && used + units > room)
+                // The stored bodies its judgment reads count too (StoredBodyReadCountHeight).
+                if (height >= Globals.StoredBodyReadCountHeight && tx.Data != null && !VerifiedXCore.Privacy.PrivateTransactionTypes.IsPrivateTransaction(tx.TransactionType))
+                {
+                    var stored = StoredReadUnitsAsJudged(tx, height);
+                    units = stored == long.MaxValue || units > long.MaxValue - stored ? long.MaxValue : units + stored;
+                }
+                if (units > 0 && (units > room || used + units > room))
                 {
                     if (sender != null) cutSenders.Add(sender);
                     continue;

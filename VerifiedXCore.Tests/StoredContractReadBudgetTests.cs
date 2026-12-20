@@ -251,6 +251,77 @@ namespace VerifiedXCore.Tests
             Assert.DoesNotContain("costs more to read", whyBlockBelow);
         }
 
+        // ── Stored-body reads count toward the block (StoredBodyReadCountHeight) ───────────────────────────────
+
+        /// <summary>The units a block's loop sums for <paramref name="tx"/> judged at <paramref name="height"/> (both loops open a ContractReadWork).</summary>
+        private async Task<long> BlockUnits(Transaction tx, long height)
+        {
+            using var block = VerifiedXCore.Trillium.ContractReadWork.Begin();
+            await InBlock(tx, height);
+            return block.Units;
+        }
+
+        /// <summary>
+        /// From StoredBodyReadCountHeight the stored body a sale completion reads counts toward the block's read work, as a
+        /// carried body's does: each read was bounded, but nothing bounded a block of them. Not below the height. The
+        /// producer counts the same units for it, so what it takes a block can hold.
+        /// </summary>
+        [Fact]
+        public async Task FromTheHeight_ASaleCompletionsStoredRead_CountsTowardTheBlock_AsTheProducerCountsIt()
+        {
+            var prior = Globals.StoredBodyReadCountHeight;
+            try
+            {
+                var uid = NewUid();
+                Stored(EvolvingWithRoyalty(uid, "for sale"), uid, _minter.Address, listed: true);
+                var sale = SaleComplete(uid);
+                TipAtGate();
+
+                Globals.StoredBodyReadCountHeight = Gate + 1;
+                Assert.Equal(0, await BlockUnits(sale, Gate));                                 // below the height: not counted
+
+                Globals.StoredBodyReadCountHeight = Gate;
+                var counted = await BlockUnits(sale, Gate);
+                Assert.True(counted > 0);
+                Assert.Equal(counted, await BlockUnits(sale, Gate));                           // the same every time it is judged
+                Assert.Equal(counted, LedgerIntegrityRules.StoredReadUnitsAsJudged(sale, Gate)); // and as the producer counts it
+            }
+            finally { Globals.StoredBodyReadCountHeight = prior; }
+        }
+
+        /// <summary>
+        /// The rewrite rules read a stored body's features and keep what they read by the body's digest: from the height the
+        /// read's units count toward the block whether this node read the body or answered from what it kept, so a node
+        /// that read it before sums the block as one that never did. The producer counts the same.
+        /// </summary>
+        [Fact]
+        public async Task FromTheHeight_ARewritesStoredFeatureRead_CountsTheSame_WhetherReadOrKept()
+        {
+            var prior = Globals.StoredBodyReadCountHeight;
+            try
+            {
+                var uid = NewUid();
+                Stored(EvolvingWithRoyalty(uid, "first"), uid, _owner.Address);
+                var evolve = Evolve(uid, EvolvingWithRoyalty(uid, "evolved"));
+                TipAtGate();
+
+                Globals.StoredBodyReadCountHeight = Gate + 1;
+                LedgerIntegrityRules.ForgetStoredFeatureReads();
+                var carriedOnly = await BlockUnits(evolve, Gate);
+
+                Globals.StoredBodyReadCountHeight = Gate;
+                LedgerIntegrityRules.ForgetStoredFeatureReads();
+                var read = await BlockUnits(evolve, Gate);                                     // the stored body read
+                var kept = await BlockUnits(evolve, Gate);                                     // answered from what was kept
+                Assert.True(read > carriedOnly);
+                Assert.Equal(read, kept);
+
+                LedgerIntegrityRules.ForgetStoredFeatureReads();
+                Assert.Equal(read - carriedOnly, LedgerIntegrityRules.StoredReadUnitsAsJudged(evolve, Gate));
+            }
+            finally { Globals.StoredBodyReadCountHeight = prior; }
+        }
+
         /// <summary>
         /// A completion is read against the stored body only once the sale is shown to be its sender's: one from anyone but
         /// the buyer the listing names is refused on the listing alone, at admission and in a block, and the body is never

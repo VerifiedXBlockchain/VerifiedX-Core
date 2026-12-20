@@ -2326,7 +2326,7 @@ namespace VerifiedXCore.Services
 
                                     // The stored body is read once the sale is shown to be this sender's to complete: read first, any
                                     // funded account naming any contract ran its read before being refused, at no cost to it.
-                                    var scMain = SmartContractMain.GenerateSmartContractInMemory(scStateTreiRec.ContractData);
+                                    var scMain = LedgerIntegrityRules.ReadSoldContract(scStateTreiRec.ContractData);
                                     if (scMain == null)
                                         return (txResult, "Failed to decompile smart contract.");
 
