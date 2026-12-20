@@ -367,6 +367,9 @@ namespace VerifiedXCore.Data
         public static async Task<bool> UpdateTreis(Block block)
         {
             using var spelling = Services.SignatureSpelling.Judging(block.Height); // a signature read while applying is judged at the block's height
+            // A block is applied with no read budget of an API request this work may have been started from: every node reads
+            // its contract bodies alike (a transaction's own judgment opens its own).
+            using var noRequestBudget = Trillium.ContractReadScope.Suspend();
             Globals.TreisUpdating = true;
             try
             {

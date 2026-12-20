@@ -430,5 +430,84 @@ namespace VerifiedXCore.Tests
             }
             Assert.False(ContractReadScope.IsOpen);
         }
+
+        /// <summary>
+        /// Work an API request starts (a validator's block loop begun from a request, say) keeps a copy of the request's flow.
+        /// Once the request's scope is disposed that work reads with no budget, as every other node does, even when a read
+        /// within the request was stopped; before, it read within the request's budget for good, and every read after a stop
+        /// failed. While the scope is open, the work still counts against it.
+        /// </summary>
+        [Fact]
+        public async Task WorkStartedWithinARequest_ReadsWithoutItsBudget_OnceTheRequestEnds()
+        {
+            var grown = Grown(NewUid(), 8, fromDate: null);
+            var requestEnded = new TaskCompletionSource();
+            var looked = new TaskCompletionSource();
+            Task<(bool OpenDuring, bool OpenAfter, int Features)> work;
+            using (var request = ContractReadScope.Begin(Gate))
+            {
+                Assert.Throws<ContractReadLimitException>(() => SmartContractMain.GenerateSmartContractInMemory(grown));
+                Assert.NotNull(request.Stopped);
+                work = Task.Run(async () =>
+                {
+                    var openDuring = ContractReadScope.IsOpen;
+                    looked.SetResult();
+                    await requestEnded.Task;
+                    return (openDuring, ContractReadScope.IsOpen, SmartContractMain.GenerateSmartContractInMemory(grown).Features.Count);
+                });
+                await looked.Task;                                                         // the work has looked while the request runs
+            }
+            requestEnded.SetResult();
+            var (openDuring, openAfter, features) = await work;
+            Assert.True(openDuring);
+            Assert.False(openAfter);
+            Assert.Equal(256, features);
+
+            // A read budget begun inside a judgment and closed is not counted against either.
+            Task<bool> later;
+            var budgetClosed = new TaskCompletionSource();
+            using (ContractReadBudget.Begin())
+                later = Task.Run(async () => { await budgetClosed.Task; return ContractReadBudget.Active == null; });
+            budgetClosed.SetResult();
+            Assert.True(await later);
+        }
+
+        /// <summary>
+        /// Block validation and apply read with no budget of a request the work may have been started from: within them the
+        /// flow's scope is suspended (each transaction's judgment opens its own), so a stopped request scope stops nothing.
+        /// </summary>
+        [Fact]
+        public void BlockValidationAndApply_SuspendTheFlowsReadScope_AtTheirEntry()
+        {
+            var grown = Grown(NewUid(), 8, fromDate: null);
+            using (var request = ContractReadScope.Begin(Gate))
+            {
+                Assert.Throws<ContractReadLimitException>(() => SmartContractMain.GenerateSmartContractInMemory(grown));
+                using (ContractReadScope.Suspend())
+                {
+                    Assert.False(ContractReadScope.IsOpen);
+                    Assert.Equal(256, SmartContractMain.GenerateSmartContractInMemory(grown).Features.Count);
+                }
+                Assert.True(ContractReadScope.IsOpen);
+            }
+
+            static string Body(string file, string signature)
+            {
+                var source = File.ReadAllText(Path.Combine(RepoRoot(), "VerifiedXCore", file));
+                var at = source.IndexOf(signature, StringComparison.Ordinal);
+                Assert.True(at >= 0, $"{signature} not found in {file}");
+                return source.Substring(at, Math.Min(900, source.Length - at));
+            }
+            foreach (var (file, signature) in new[]
+                     {
+                         (Path.Combine("Data", "StateData.cs"), "public static async Task<bool> UpdateTreis(Block block)"),
+                         (Path.Combine("Services", "BlockValidatorService.cs"), "public static async Task<bool> ValidateBlock(Block block,"),
+                         (Path.Combine("Services", "BlockValidatorService.cs"), "public static async Task<bool> ValidateBlockForTask(Block block,"),
+                     })
+                Assert.Contains("ContractReadScope.Suspend()", Body(file, signature));
+        }
+
+        private static string RepoRoot([System.Runtime.CompilerServices.CallerFilePath] string thisFile = "") =>
+            Path.GetFullPath(Path.Combine(Path.GetDirectoryName(thisFile)!, ".."));
     }
 }

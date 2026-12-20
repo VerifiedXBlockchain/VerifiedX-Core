@@ -22,10 +22,26 @@ namespace VerifiedXCore.Trillium
 
         private ContractReadWork(ContractReadWork? outer) { _outer = outer; }
 
+        private volatile bool _disposed;
+
+        /// <summary>
+        /// The scope open on this flow, passing over one already disposed: work started inside a block's validation keeps a
+        /// copy of the flow, and would add its reads to that block's sum (or to a later one's, through the copy) after it closed.
+        /// </summary>
+        private static ContractReadWork? Live
+        {
+            get
+            {
+                var work = Current.Value;
+                while (work != null && work._disposed) work = work._outer;
+                return work;
+            }
+        }
+
         /// <summary>Sums the carried-body read work on this flow until disposed.</summary>
         public static ContractReadWork Begin()
         {
-            var work = new ContractReadWork(Current.Value);
+            var work = new ContractReadWork(Live);
             Current.Value = work;
             return work;
         }
@@ -39,8 +55,9 @@ namespace VerifiedXCore.Trillium
         /// <summary>Adds a transaction's units to every scope open on this flow.</summary>
         internal static void Note(long units)
         {
-            for (var work = Current.Value; work != null; work = work._outer)
+            for (var work = Live; work != null; work = work._outer)
             {
+                if (work._disposed) continue;
                 long seen, next;
                 do { seen = Interlocked.Read(ref work._units); next = Add(seen, units); }
                 while (Interlocked.CompareExchange(ref work._units, next, seen) != seen);
@@ -49,6 +66,10 @@ namespace VerifiedXCore.Trillium
 
         private static long Add(long a, long b) => a > long.MaxValue - b ? long.MaxValue : a + b;
 
-        public void Dispose() => Current.Value = _outer;
+        public void Dispose()
+        {
+            _disposed = true;
+            Current.Value = _outer;
+        }
     }
 }
