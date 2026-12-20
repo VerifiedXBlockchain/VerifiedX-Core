@@ -92,6 +92,41 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        private sealed class Row { public int Id { get; set; } }
+
+        /// <summary>
+        /// An asynchronous safe write runs after an await its caller may not be waiting on: closing the stores waits for the
+        /// write under way, which lands before they close.
+        /// </summary>
+        [Fact]
+        public async System.Threading.Tasks.Task An_async_safe_write_under_way_holds_the_close_and_lands()
+        {
+            using var inside = new System.Threading.ManualResetEventSlim(false);
+            using var hold = new System.Threading.ManualResetEventSlim(false);
+            var col = DbContext.DB_Settings.GetCollection<Row>("bgw_rows");
+            var write = System.Threading.Tasks.Task.Run(() => VerifiedXCore.Extensions.DbExtensions.CommandAsync(col, () =>
+            {
+                inside.Set();
+                hold.Wait(TimeSpan.FromSeconds(30));
+                col.Insert(new Row { Id = 1 });
+            }));
+            try
+            {
+                Assert.True(inside.Wait(TimeSpan.FromSeconds(30)));
+                var close = System.Threading.Tasks.Task.Run(DbContext.CloseDB);
+                await System.Threading.Tasks.Task.WhenAny(close, System.Threading.Tasks.Task.Delay(500));
+                Assert.False(close.IsCompleted);                        // the close waits for the write
+                hold.Set();
+                await write;
+                Assert.True(close.Wait(TimeSpan.FromSeconds(30)));
+            }
+            finally { hold.Set(); }
+
+            DbContext.Initialize();
+            Assert.NotNull(DbContext.DB_Settings.GetCollection<Row>("bgw_rows").FindById(1));   // it landed
+            Assert.Equal(0, DbBackgroundWork.InsideForTests);
+        }
+
         [Fact]
         public void A_unit_that_never_leaves_holds_the_close_only_for_the_wait()
         {
