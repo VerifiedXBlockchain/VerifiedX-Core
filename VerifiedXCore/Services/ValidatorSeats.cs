@@ -459,7 +459,9 @@ namespace VerifiedXCore.Services
                             row.QueuedAtHeight = height;
                             row.AgedAtHeight = AgedAt(bond!, row);
                             row.BondFundedSinceHeight = bond!.FundedSinceHeight;
-                            row.ExitClockFromHeight = null;                      // a new seat: no clock from an earlier stint
+                            // Its clock from an earlier stint is kept: only a whole exit time served as a seat clears it. Cleared
+                            // here, a seat could go out, queue again and go quiet once more on a fresh clock, and a few seats
+                            // taking turns kept the reference above P, and ceremonies stopped, for good.
                             Save(row, db);
                         }
                         break;
@@ -511,12 +513,13 @@ namespace VerifiedXCore.Services
                 // From the liveness height a returning seat's exit is counted from its first suspension, whatever it sent since:
                 // a heartbeat now and then restarted the count, so seats coming back and going quiet again kept the reference
                 // up, and ceremonies stopped, for good. Once that time has run it is off the reference and joins as a new seat,
-                // at the pace, with a fresh clock; going quiet in the queue then leaves it queued, not suspended back in.
+                // at the pace; going quiet in the queue then leaves it queued, not suspended back in. Its clock is kept (only a
+                // whole exit time served as a seat clears it): suspended again once it has entered, it is out at the next change
+                // point, so seats taking turns through the queue do not each buy another exit time in the reference.
                 if (row.Returning && ExitClockRanOut(row, height))
                 {
                     row.Returning = false;
                     row.SuspendedForFinality = false;
-                    row.ExitClockFromHeight = null;
                     Save(row, db);
                 }
                 if (!HasSignOfLife(row.LastSignOfLifeHeight, height, admitWindow))

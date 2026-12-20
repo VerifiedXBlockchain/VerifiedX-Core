@@ -46,6 +46,9 @@ namespace VerifiedXCore.Bitcoin.Services
                 case "eth_gasPrice":
                 case "eth_maxPriorityFeePerGas":
                     return await MedianAsync(all);
+                case "eth_getBlockByNumber":
+                    // The fee a send is given is worked out from the block's base fee: one provider cannot set it.
+                    return await MedianBaseFeeAsync(all);
                 default:
                     return await FirstFoundAsync(all, nullIsAnAnswer: true);
             }
@@ -113,6 +116,22 @@ namespace VerifiedXCore.Bitcoin.Services
             var numbers = answers.Where(a => a.Ok && a.Value is HexBigInteger).Select(a => a.Value).OrderBy(v => ((HexBigInteger)(object)v!).Value).ToList();
             if (numbers.Count > 0) return numbers[(numbers.Count - 1) / 2];
             return await all[0].Ask();
+        }
+
+        /// <summary>
+        /// The block whose base fee is the median of the providers' blocks that carry one: the base fee a send's fee is worked
+        /// out from (a provider naming a huge one priced every send beyond the sender's balance, which the honest providers
+        /// refused). The first block found when none carries one.
+        /// </summary>
+        private static async Task<T> MedianBaseFeeAsync<T>(List<(string Name, Func<Task<T>> Ask)> all)
+        {
+            var answers = await Task.WhenAll(all.Select(async a => { try { return (Ok: true, Value: await a.Ask()); } catch { return (Ok: false, Value: default(T)!); } }));
+            var priced = answers.Where(a => a.Ok && a.Value is Nethereum.RPC.Eth.DTOs.Block { BaseFeePerGas: not null })
+                .Select(a => a.Value).OrderBy(v => ((Nethereum.RPC.Eth.DTOs.Block)(object)v!).BaseFeePerGas.Value).ToList();
+            if (priced.Count > 0) return priced[(priced.Count - 1) / 2];
+            var found = answers.FirstOrDefault(a => a.Ok && a.Value != null);
+            if (found.Ok) return found.Value;
+            return await FirstFoundAsync(all, nullIsAnAnswer: true);
         }
 
         private static string Key<T>(T value) => value is HexBigInteger h ? h.Value.ToString() : Newtonsoft.Json.JsonConvert.SerializeObject(value);

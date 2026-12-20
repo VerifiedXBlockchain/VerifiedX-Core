@@ -32,7 +32,8 @@ namespace VerifiedXCore.Tests
                 await Apply(1_100);                                       // the second enters; the third's clock has run
                 Assert.Equal(SeatState.Queued, ValidatorSeats.Row(third.Address)!.State);
                 Assert.Equal(!rule, ValidatorSeats.Row(third.Address)!.Returning);
-                Assert.Null(ValidatorSeats.Row(third.Address)!.ExitClockFromHeight);   // a new join starts a fresh clock
+                // Joins as a new seat with its clock kept: only a whole exit time served as a seat clears it.
+                Assert.Equal(rule ? 900 : (long?)null, ValidatorSeats.Row(third.Address)!.ExitClockFromHeight);
                 await Apply(1_150, Heartbeats(_old.Take(5)));
                 await Apply(1_200);                                       // the third, quiet in the queue
                 var row = ValidatorSeats.Row(third.Address)!;
@@ -76,26 +77,45 @@ namespace VerifiedXCore.Tests
             finally { Globals.CeremonyLivenessHeight = prior; }
         }
 
-        /// <summary>A seat that went out and queues again is a new seat: no clock from its earlier stint is carried over.</summary>
-        [Fact]
-        public async Task ASeatThatWentOut_QueuesAgainWithoutItsOldClock()
+        /// <summary>
+        /// A seat that went out and queues again keeps the clock of its earlier stint: it comes back into P, and once it goes
+        /// quiet again it is out at the next change point after its suspension, not an exit time later. Cleared on its new
+        /// join, seats taking turns through the queue each bought another exit time in the reference, and ceremonies stopped
+        /// for good. Below the height no clock runs, and it waits its exit time from the new suspension as before.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ASeatThatWentOut_QueuesAgainWithItsOldClock_AndGoingQuietAgainIsOutAtOnce(bool rule)
         {
             var prior = Globals.CeremonyLivenessHeight;
             try
             {
-                Globals.CeremonyLivenessHeight = Seats;
+                Globals.CeremonyLivenessHeight = rule ? Seats : long.MaxValue;
                 await EightSeats();
+                Globals.SeatSuspendedExitBlocks = 500;                    // longer than the 300 quiet blocks a suspension takes
                 var gone = _old[7];
+                SeatState State() => ValidatorSeats.Row(gone.Address)!.State;
                 await Apply(850, Heartbeats(_old.Take(7)));
                 await Apply(900);                                         // suspended, clock from 900
-                for (var h = 950L; h <= 1_100; h += 50) await Apply(h, Heartbeats(_old.Take(7)));
-                Assert.Equal(SeatState.Out, ValidatorSeats.Row(gone.Address)!.State);
-                Assert.Equal(900, ValidatorSeats.Row(gone.Address)!.ExitClockFromHeight);
-                await Apply(1_150, Heartbeats(_old.Take(8)));
-                await Apply(1_200, Heartbeats(_old.Take(7)));
-                var row = ValidatorSeats.Row(gone.Address)!;
-                Assert.NotEqual(SeatState.Out, row.State);
-                Assert.Null(row.ExitClockFromHeight);
+                var h = 950L;
+                for (; State() != SeatState.Out; h += 50) await Apply(h, Heartbeats(_old.Take(7)));
+                Assert.Equal(rule ? 900 : (long?)null, ValidatorSeats.Row(gone.Address)!.ExitClockFromHeight);
+
+                // It queues again and comes back into P, its clock kept.
+                for (; State() != SeatState.Seat; h += 50) await Apply(h, Heartbeats(_old.Take(8)));
+                Assert.Equal(rule ? 900 : (long?)null, ValidatorSeats.Row(gone.Address)!.ExitClockFromHeight);
+                var entered = ValidatorSeats.Row(gone.Address)!.EnteredAtHeight;
+
+                // Quiet again before it has served a whole exit time: suspended, then out at the next change point.
+                for (; State() == SeatState.Seat; h += 50) await Apply(h, Heartbeats(_old.Take(7)));
+                var suspendedAt = ValidatorSeats.Row(gone.Address)!.SuspendedAtHeight;
+                Assert.Equal(SeatState.Suspended, State());
+                Assert.True(suspendedAt - entered < Globals.SeatSuspendedExitBlocks);
+                await Apply(suspendedAt + 50, Heartbeats(_old.Take(7)));
+                await Apply(suspendedAt + 100, Heartbeats(_old.Take(7)));     // the next change point
+                Assert.Equal(rule ? SeatState.Out : SeatState.Suspended, State());
+                if (rule) Assert.Equal(7, ValidatorSeats.SetAt(suspendedAt + 100)!.Reference);
             }
             finally { Globals.CeremonyLivenessHeight = prior; }
         }

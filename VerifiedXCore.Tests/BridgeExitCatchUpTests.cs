@@ -115,8 +115,8 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// The list of open burns is full and a caster reads a real burn: it is handed on and left out of the list. While it
-        /// is open, the range is read again and set again. Once the chain has redeemed it, the next read of the range clears
-        /// it, with no restart, and the cursor never left the head.
+        /// is open, the range is read again and set again, and so it is while the chain's redemption of it is not final.
+        /// Once that is final, the next read of the range clears it, with no restart, and the cursor never left the head.
         /// </summary>
         [Fact]
         public async Task ALeftOutRange_IsClearedOnceNoBurnInItIsOpen_WithoutARestart()
@@ -143,8 +143,13 @@ namespace VerifiedXCore.Tests
             Assert.Equal((c + 15, c + 15), (Cursor.LeftOutFromBlock, Cursor.LeftOutToBlock));
             Assert.Equal(c + 20, Cursor.LastScannedBlock);
 
-            // The chain redeems it: the next read of the range finds no burn in it open, and the range is cleared.
+            // The chain redeems it, in a block not final yet: the range is read again and still holds it.
             Assert.True(VBTCBridgeConsumedBurn.TryMarkConsumed(left, "VBTC_V2_BRIDGE_POOL_UNLOCK", "vfx-tx", 90));
+            await CatchUp();
+            Assert.Equal((c + 15, c + 15), (Cursor.LeftOutFromBlock, Cursor.LeftOutToBlock));
+
+            // Its redemption final: the next read of the range finds no burn in it open, and the range is cleared.
+            PassTheRedemptionWatchOf(left);
             await CatchUp();
             Assert.Null(Cursor.LeftOutFromBlock);
             Assert.Null(Cursor.LeftOutToBlock);
@@ -316,7 +321,7 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// A burn left out of the full list stays open. Each read of its range sets the range again, and the wait before the
         /// next read doubles from ten minutes up to four hours, however often the watch polls while a read is under way. The
-        /// range reading clear starts the wait over. Counted on the watch's clock, set by the test.
+        /// range reading clear (once the burn's redemption is final) starts the wait over. Counted on the watch's clock, set by the test.
         /// </summary>
         [Fact]
         public async Task TheWaitBeforeALeftOutRangeIsReadAgain_DoublesToFourHours_AndStartsOverOnceTheRangeIsClear()
@@ -371,8 +376,13 @@ namespace VerifiedXCore.Tests
                 await WaitsFor(wait);
             Assert.Equal((c + 15, c + 15), (Cursor.LeftOutFromBlock, Cursor.LeftOutToBlock));
 
-            // Paid: the next read clears the range, and the wait starts over for a burn left out after.
+            // Paid, in a block not final yet: the range is read again after the same wait, and still holds it.
             Assert.True(VBTCBridgeConsumedBurn.TryMarkConsumed(left, "VBTC_V2_BRIDGE_POOL_UNLOCK", "vfx-tx", 90));
+            await WaitsFor(14_400);
+            Assert.Equal((c + 15, c + 15), (Cursor.LeftOutFromBlock, Cursor.LeftOutToBlock));
+
+            // The payment final: the next read clears the range, and the wait starts over for a burn left out after.
+            PassTheRedemptionWatchOf(left);
             await WaitsFor(14_400);
             Assert.Null(Cursor.LeftOutFromBlock);
             var third = Burn();

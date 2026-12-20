@@ -224,5 +224,54 @@ namespace VerifiedXCore.Tests
                 (Globals.BaseListReferenceRuleHeight, Globals.BaseBridgeV6Height, Globals.LastBlock) = (priorRule, priorV6, priorLast);
             }
         }
+
+        /// <summary>
+        /// Three seats kept signing and an outage suspended seven. The seven come back together: each is queued as returning
+        /// (its outage record cleared), and only one a change point re-enters P. From the rule they stay on the target while
+        /// the reference counts them, so no change takes them off the contract; taken off, the list fell to the floor of seven
+        /// around the three, who then held a third of it. Below the rule they were off.
+        /// </summary>
+        [Fact]
+        public void FromTheRule_SeatsReturningFromAnOutage_StayOnTheBaseList()
+        {
+            var (priorRule, priorV6, priorLast) = (Globals.BaseListReferenceRuleHeight, Globals.BaseBridgeV6Height, Globals.LastBlock);
+            try
+            {
+                Globals.BaseBridgeV6Height = 1;
+                Globals.LastBlock = new Block { Height = Tip };
+                var signing = Enumerable.Range(0, 3).Select(_ => NewSeat()).ToList();
+                var back = Enumerable.Range(0, 7).Select(_ => NewSeat()).ToList();
+                var reentered = back[0];
+                var all = signing.Concat(back).ToList();
+                DbContext.DB_BtcAttest.GetCollection<SeatSetRow>(ValidatorSeats.SetsCollection).Upsert(new SeatSetRow
+                {
+                    ChangePointHeight = ChangePoint, Reference = 10,
+                    Members = signing.Append(reentered).Select(s => s.Address).OrderBy(a => a, StringComparer.Ordinal).ToList(),
+                });
+                foreach (var s in back.Skip(1))
+                    DbContext.DB_BtcAttest.GetCollection<ValidatorSeatRow>(ValidatorSeats.Collection)
+                        .Upsert(new ValidatorSeatRow { Address = s.Address, State = SeatState.Queued, Returning = true, QueuedAtHeight = ChangePoint });
+                // A seat queued as a new join (not returning), and an S3C one returning, are not held on the list.
+                var (fresh, s3c) = (NewSeat(), NewSeat());
+                DbContext.DB_BtcAttest.GetCollection<ValidatorSeatRow>(ValidatorSeats.Collection)
+                    .Upsert(new ValidatorSeatRow { Address = fresh.Address, State = SeatState.Queued, QueuedAtHeight = ChangePoint });
+                DbContext.DB_BtcAttest.GetCollection<ValidatorSeatRow>(ValidatorSeats.Collection)
+                    .Upsert(new ValidatorSeatRow { Address = s3c.Address, State = SeatState.Queued, Returning = true, IsS3C = true, QueuedAtHeight = ChangePoint });
+                Heartbeats(Tip - 50, all.Append(fresh).Append(s3c));
+                var contract = all.Select(Base).ToList();
+
+                Globals.BaseListReferenceRuleHeight = ChangePoint;
+                var target = BaseSignerSetPolicy.TargetV6(ChangePoint, Tip + 1)!;
+                Assert.Equal(all.Select(Base).OrderBy(a => a, StringComparer.Ordinal), target);
+                Assert.Empty(BaseSignerSetPolicy.ChangeTo(ChangePoint, target, contract, "seed").Remove);
+
+                Globals.BaseListReferenceRuleHeight = long.MaxValue;
+                Assert.Equal(signing.Append(reentered).Select(Base).OrderBy(a => a, StringComparer.Ordinal), BaseSignerSetPolicy.TargetV6(ChangePoint, Tip + 1)!);
+            }
+            finally
+            {
+                (Globals.BaseListReferenceRuleHeight, Globals.BaseBridgeV6Height, Globals.LastBlock) = (priorRule, priorV6, priorLast);
+            }
+        }
     }
 }

@@ -807,6 +807,39 @@ namespace VerifiedXCore.Bitcoin.Services
             FirstAsync<T>(async web3 => BaseAnswer<T>.Yes(await read(web3)));
 
         /// <summary>
+        /// An advisory yes or no that keeps this node from acting (a lock already minted, a burn already refunded): asked of
+        /// every provider on Base at once, yes only when every one that answers says yes, no as soon as one says no. Taken
+        /// from the first provider that answered, one provider saying yes stopped every mint or refund through this node; an
+        /// honest no now overrules it, and a false no only sends what the contract refuses. No answer when none answered.
+        /// </summary>
+        public static async Task<BaseAnswer<bool>> AdvisoryEveryYesAsync(Func<Web3, Task<bool>> read)
+        {
+            var pending = DistinctProviders().Select(async url =>
+            {
+                try
+                {
+                    var (check, reason) = await CheckChainAsync(url);
+                    if (check != BaseProviderCheck.OnBase) return BaseAnswer<bool>.No(reason);
+                    return BaseAnswer<bool>.Yes(await read(Client(url)));
+                }
+                catch (Exception ex) { return BaseAnswer<bool>.No(ex.Message); }
+            }).ToList();
+            // A no settles it: answered as soon as one comes, without waiting on a provider that is slow to answer.
+            var yes = 0;
+            string? reasonGiven = null;
+            while (pending.Count > 0)
+            {
+                var done = await Task.WhenAny(pending);
+                pending.Remove(done);
+                var answer = await done;
+                if (answer.Answered && !answer.Value) return BaseAnswer<bool>.Yes(false);
+                if (answer.Answered) yes++;
+                else reasonGiven ??= string.IsNullOrEmpty(answer.Reason) ? null : answer.Reason;
+            }
+            return yes > 0 ? BaseAnswer<bool>.Yes(true) : BaseAnswer<bool>.No(reasonGiven ?? NoProviderReason);
+        }
+
+        /// <summary>
         /// An advisory read asked of the first configured provider only. Throws when that provider is not on Base, or
         /// when the read does.
         /// </summary>
