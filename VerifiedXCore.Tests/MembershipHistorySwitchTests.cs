@@ -284,6 +284,44 @@ namespace VerifiedXCore.Tests
             Assert.Equal(ours.Select(r => r.RecordHash), HeldHashes());
         }
 
+        /// <summary>
+        /// The peers' history ends with a lone election text for a block this node does not hold (one signature, fewer than any
+        /// election ratifies with). The history check leaves it out before any of its signatures is verified, as the other
+        /// routes that take records from peers do, and takes the history it ends.
+        /// </summary>
+        [Fact]
+        public async Task ALoneElectionTextAtTheEndOfTheirHistory_IsLeftOut_AndTheHistoryIsTaken()
+        {
+            var priorVree = Globals.VreeActivationHeight;
+            Globals.VreeActivationHeight = 1;
+            try
+            {
+                var genesis = Genesis(1_000);
+                var ours = Chain(genesis, 1_100, 1_200);
+                var theirs = Chain(genesis, 1_150, 1_250, 1_350);
+                var prev = theirs[^1];
+                var lone = new CasterMembershipRecord
+                {
+                    RecordSeq = prev.RecordSeq + 1, EffectiveFromHeight = 1_400, PrevRecordHash = prev.RecordHash, ChangeType = VreeElection.EmergencyElectionChangeType,
+                    ChangedAddress = "", EpochHash = new string('e', 64), Rung = 0, SchemeVersion = VreeElection.SchemeVersionV1,
+                    Casters = prev.Casters.Select(c => new CasterInfo { Address = c.Address, PeerIP = c.PeerIP, PublicKey = c.PublicKey }).ToList(),
+                };
+                lone.RecordHash = CasterMembershipStore.ComputeRecordHash(lone);
+                var seed = _seedSigners[0];
+                lone.Signatures = new List<RecordSignature> { new() { SignerAddress = seed.Address, Signature = SignatureService.CreateSignature(CasterMembershipStore.CanonicalPayload(lone), seed.Key, seed.Pub) } };
+                Assert.NotNull(VreeElection.IncomingRefusal(lone));
+                Hold(ours);
+
+                var served = theirs.Append(lone).ToList();
+                await PullAt(0, All(served));
+                await PullAt(300, All(served));
+
+                Assert.Equal(Peers.Length, WholeHistoriesAsked);
+                Assert.Equal(theirs.Select(r => r.RecordHash), HeldHashes());
+            }
+            finally { Globals.VreeActivationHeight = priorVree; }
+        }
+
         [Fact]
         public async Task ACopyWithBadSignatures_DoesNotHideAGoodOne()
         {

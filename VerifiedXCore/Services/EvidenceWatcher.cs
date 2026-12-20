@@ -78,8 +78,16 @@ namespace VerifiedXCore.Services
             public string Signature { get; set; } = "";
             /// <summary>The text the signature was verified over.</summary>
             public string Payload { get; set; } = "";
-            /// <summary>The record's rung: in a full store the highest rung kept gives way to a lower one.</summary>
+            /// <summary>The record's rung: in a full store, of the signer holding the most texts, the oldest epoch's highest rung goes first.</summary>
             public int Rung { get; set; }
+            /// <summary>The record ratified (two thirds of its electorate signed it), so its epoch opened whatever this node's blocks say.</summary>
+            public bool Ratified { get; set; }
+            /// <summary>Kept under the rule that a lone text's rung opened (none of an earlier version is): left until its window passes.</summary>
+            public bool Judged { get; set; }
+            /// <summary>The epoch's hash, as the key names it; empty for a text of an earlier version.</summary>
+            public string Epoch { get; set; } = "";
+            /// <summary>The room the store holds for the epoch: every rung it opened for every elector (<see cref="EpochRoom"/>), the most it was read as.</summary>
+            public long EpochCap { get; set; }
         }
 
         /// <summary>
@@ -145,16 +153,30 @@ namespace VerifiedXCore.Services
         /// </summary>
         public const int MaxTextsPerHeight = MaxTextsPerSigner * ConsensusAttestationStore.MaxPerHeight;
         /// <summary>
-        /// First election texts kept on disk, one per elector, epoch and rung, inside the window. A full store keeps the lowest
-        /// rungs: a text of a lower rung than the highest kept takes that one's place, so an elector's records for rungs it
-        /// chose (any number of them) keep out no text of a lower rung, and a text of rung r is kept out only by this many of
-        /// rung r or below, at most r + 1 for each elector and epoch.
+        /// First election texts kept on disk, one per elector, epoch and rung, inside the window, a lone one only for a rung
+        /// that opened (<see cref="SawElectionRecord"/>): every row is a rung an elector could sign, so an elector holds at most
+        /// the rungs the chain's stalls opened, and no cap of its own keeps any of them out. The store holds at least this many,
+        /// and the room of every epoch it holds texts of, added up (<see cref="EpochRoom"/>: every rung the epoch opened for
+        /// every elector of it, the most it was read as), so the texts of every stall in the window fit, whatever text comes
+        /// next. Only when it is full does a text take another's place: the signer holding the most texts, counting the new
+        /// one, gives up its oldest epoch's highest rung (the text's own signer when it holds as many); a text of a signer that
+        /// would hold no more than any other is not kept. One elector's texts never push out another's while it holds as many.
         /// </summary>
         public const int MaxElectionTexts = 4_096;
 
-        /// <summary>Test seam: a smaller <see cref="MaxElectionTexts"/>.</summary>
-        internal static int? MaxElectionTextsForTests;
-        private static int ElectionTextsCap => MaxElectionTextsForTests ?? MaxElectionTexts;
+        /// <summary>The least room the store holds for each elector of an epoch (below Globals.SeatRolesHeight every eligible validator is one).</summary>
+        public const int ElectionTextsPerElector = 8;
+
+        /// <summary>Test seams: a whole store of this size; a smaller least size than <see cref="MaxElectionTexts"/>.</summary>
+        internal static int? MaxElectionTextsForTests, ElectionTextsFloorForTests;
+
+        /// <summary>The room the store holds for an epoch with <paramref name="electors"/> electors whose rungs up to <paramref name="openRung"/> opened.</summary>
+        private static long EpochRoom(int electors, int openRung) => (long)electors * Math.Max(ElectionTextsPerElector, openRung + 2);
+
+        /// <summary>The store's size: its least, or the room of the epochs it holds texts of, added up, with <paramref name="more"/> for a new one.</summary>
+        private static long ElectionTextsCap(ElectionTally tally, long more = 0) =>
+            MaxElectionTextsForTests ?? Math.Max(ElectionTextsFloorForTests ?? MaxElectionTexts, tally.Room + more);
+
         /// <summary>The most voters a finality link has: P is at most this many seats (ValidatorSeats.MaxSeats as released).</summary>
         public const int MaxFinalityVoters = VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.MaxParticipants;
         /// <summary>
@@ -204,6 +226,93 @@ namespace VerifiedXCore.Services
         private static ILiteCollection<WatchedPair>? Pairs() => DbContext.DB_Config?.GetCollection<WatchedPair>(Collection);
 
         private static LiteDatabase? _electionsIndexedIn;
+        private static LiteDatabase? _electionsReconciledIn;
+
+        /// <summary>
+        /// What the election store holds, counted once as it opens and kept with every insert and delete (under
+        /// <see cref="ElectionLock"/>): the rows of each signer, and of each epoch with the room it holds for that epoch. Null
+        /// until counted.
+        /// </summary>
+        private sealed class ElectionTally
+        {
+            public readonly Dictionary<string, int> Signers = new(StringComparer.Ordinal);
+            public readonly Dictionary<string, (long Cap, int Rows)> Epochs = new(StringComparer.Ordinal);
+            public int Rows;
+            public long Room;
+
+            public void Add(string signer, string epoch, long cap)
+            {
+                Signers[signer] = Signers.TryGetValue(signer, out var n) ? n + 1 : 1;
+                var e = Epochs.TryGetValue(epoch, out var held) ? held : (Cap: 0L, Rows: 0);
+                if (cap > e.Cap) Room += cap - e.Cap;
+                Epochs[epoch] = (Math.Max(e.Cap, cap), e.Rows + 1);
+                Rows++;
+            }
+
+            public void Remove(string signer, string epoch)
+            {
+                if (Signers.TryGetValue(signer, out var n)) { if (n <= 1) Signers.Remove(signer); else Signers[signer] = n - 1; }
+                if (Epochs.TryGetValue(epoch, out var e))
+                {
+                    if (e.Rows <= 1) { Epochs.Remove(epoch); Room -= e.Cap; }
+                    else Epochs[epoch] = (e.Cap, e.Rows - 1);
+                }
+                Rows--;
+            }
+
+            /// <summary>An epoch read as having opened more rungs than before holds more room from now on.</summary>
+            public void Raise(string epoch, long cap)
+            {
+                if (!Epochs.TryGetValue(epoch, out var e) || cap <= e.Cap) return;
+                Room += cap - e.Cap;
+                Epochs[epoch] = (cap, e.Rows);
+            }
+        }
+
+        private static ElectionTally? _tally;
+
+        private static ElectionTally Tally(ILiteCollection<WatchedElection> elections)
+        {
+            if (_tally != null) return _tally;
+            var tally = new ElectionTally();
+            // A text of an earlier version names no epoch (and the store reads an empty one back as none): its own group, no room.
+            foreach (var row in elections.FindAll()) tally.Add(row.Signer ?? "", row.Epoch ?? "", row.EpochCap);
+            return _tally = tally;
+        }
+
+        /// <summary>
+        /// Once a process, as the store opens: a text kept by an earlier version (none was judged by the rule that a lone text's
+        /// rung opened) for a block this chain has since moved through without a stall, or for a rung that block's stall never
+        /// opened (VreeElection.NeverOpenedRefusal), is dropped, as it is not kept now. Texts this version kept are left until
+        /// their window passes: their second text may still come, whatever the blocks read now. So are texts of a record that
+        /// ratified, and texts for the tip's block or later (after a restart nothing says when the tip arrived).
+        /// </summary>
+        private static void DropTextsOfRungsThatNeverOpened(ILiteCollection<WatchedElection> elections)
+        {
+            try
+            {
+                var tip = Globals.LastBlock.Height;
+                var dropped = 0;
+                lock (ElectionLock)
+                {
+                    // Judged is read here, not in the query: a row an earlier version kept has no such field, which a query reads as
+                    // null and never as false.
+                    foreach (var row in elections.Find(x => x.EffectiveFromHeight < tip).ToList().Where(x => !x.Judged))
+                    {
+                        if (row.Ratified) continue;
+                        CasterMembershipRecord? record;
+                        try { record = BoundedJson.Parse(row.Record, BoundedJson.ValidatorApi, typeof(SlashingEvidence.EvidenceRecordShape)).ToObject<CasterMembershipRecord>(); }
+                        catch (Exception) { record = null; }   // a row that does not read back makes no pair either
+                        if (record != null && VreeElection.NeverOpenedRefusal(record) == null) continue;
+                        elections.Delete(row.Key);
+                        dropped++;
+                    }
+                    if (dropped > 0) _tally = null;
+                }
+                if (dropped > 0) LogUtility.Log($"Election texts for rungs that never opened dropped: {dropped}.", "EvidenceWatcher.DropTextsOfRungsThatNeverOpened()");
+            }
+            catch (Exception ex) { ErrorLogUtility.LogError($"Reading the election texts kept: {ex.Message}", "EvidenceWatcher.DropTextsOfRungsThatNeverOpened()"); }
+        }
 
         private static ILiteCollection<WatchedElection>? Elections()
         {
@@ -213,10 +322,30 @@ namespace VerifiedXCore.Services
             if (!ReferenceEquals(_electionsIndexedIn, db))
             {
                 elections.EnsureIndex(x => x.EffectiveFromHeight);
-                elections.EnsureIndex(x => x.Rung);
+                elections.EnsureIndex(x => x.Signer);
                 _electionsIndexedIn = db;
+                _tally = null;
+            }
+            if (!ReferenceEquals(_electionsReconciledIn, db) && Globals.LastBlock is { Height: >= 0 })
+            {
+                _electionsReconciledIn = db;
+                DropTextsOfRungsThatNeverOpened(elections);
             }
             return elections;
+        }
+
+        /// <summary>Whether the store holds <paramref name="signer"/>'s first text for the epoch and rung (VreeElection.IncomingRefusal lets its second one through).</summary>
+        internal static bool HoldsElectionText(string? signer, string? epochHash, int rung)
+        {
+            if (string.IsNullOrEmpty(signer) || string.IsNullOrWhiteSpace(epochHash)) return false;
+            try
+            {
+                var elections = Elections();
+                if (elections == null) return false;
+                var key = SlashingEvidence.OffenceKey(signer, SlashingEvidence.ElectionKind, ConsensusMessageFormatter.NormalizeHash(epochHash), rung);
+                lock (ElectionLock) return elections.FindById(key) != null;
+            }
+            catch (Exception ex) { ErrorLogUtility.LogError($"Reading an election text kept: {ex.Message}", "EvidenceWatcher.HoldsElectionText()"); return false; }
         }
 
         private static LiteDatabase? _finalityIndexedIn;
@@ -445,8 +574,12 @@ namespace VerifiedXCore.Services
         /// An election record this node judged up to its signatures (<see cref="VreeElection.ContentRefusal"/>), with
         /// <paramref name="verified"/>, the signatures that judgement verified over <paramref name="payload"/>, each an
         /// elector's of <paramref name="epoch"/>, at most its ratifying count. Each is kept on disk as that elector's first text
-        /// for the epoch and rung (at most <see cref="MaxElectionTexts"/>, until its window passes), so a later record with
-        /// another text for one of them makes a pair, after a restart too. Nothing is verified here:
+        /// for the epoch and rung (see <see cref="MaxElectionTexts"/>, until its window passes), so a later record with another
+        /// text for one of them makes a pair, after a restart too. A text of a record that does not ratify is kept only for a
+        /// rung that opened on this chain (VreeElection.NeverOpenedRefusal): one elector's lone texts for blocks the chain moved
+        /// through take no room. The routes that take records from peers refuse a record with fewer signatures than any
+        /// election ratifies with before verifying any (VreeElection.IncomingRefusal); a record a relayed block carries is
+        /// judged by the block's own check, and reaches here as it did. Nothing is verified here:
         /// a record whose content is not the rung, or whose signatures do not verify, leaves nothing, and costs nothing more.
         /// Only records of the V2 election text, inside the window or announced ahead of it, are read.
         /// </summary>
@@ -463,6 +596,10 @@ namespace VerifiedXCore.Services
                     return;
                 var epochHash = ConsensusMessageFormatter.NormalizeHash(record.EpochHash);
                 var bare = WithoutSignatures(record);
+                // Two thirds of the electorate each checked the stall before they signed: a record that ratifies opened.
+                var ratified = verified.Count >= epoch.RatifyNeeded;
+                // The rungs its stall opened size the store for a ratified record too.
+                var opened = VreeElection.NeverOpenedRefusal(record, out var openRung) == null || ratified;
                 foreach (var sig in verified.Take(epoch.RatifyNeeded))
                 {
                     if (string.IsNullOrEmpty(sig?.SignerAddress) || string.IsNullOrEmpty(sig.Signature) || !epoch.Electors.ContainsKey(sig.SignerAddress)) continue;
@@ -472,20 +609,31 @@ namespace VerifiedXCore.Services
                     lock (ElectionLock)
                     {
                         first = elections.FindById(key);
+                        if (first != null && ratified && !first.Ratified && string.Equals(first.Payload, payload, StringComparison.Ordinal))
+                        {
+                            // The text kept alone is the one this record ratified with: its epoch opened, whatever this node reads.
+                            first.Ratified = true;
+                            elections.Update(first);
+                        }
                         if (first == null)
                         {
-                            if (elections.Count() >= ElectionTextsCap)
+                            if (!opened) continue;
+                            var tally = Tally(elections);
+                            var room = EpochRoom(epoch.Electors.Count, openRung);
+                            tally.Raise(epochHash, room);
+                            if (tally.Rows >= ElectionTextsCap(tally, tally.Epochs.ContainsKey(epochHash) ? 0 : room))
                             {
-                                // Full: the highest rung kept gives way to a lower one; a rung as high or higher is not kept.
-                                var highest = elections.Query().OrderByDescending(x => x.Rung).Limit(1).FirstOrDefault();
-                                if (highest == null || highest.Rung <= record.Rung) continue;
-                                elections.Delete(highest.Key);
+                                if (GivingWay(elections, tally, sig.SignerAddress) is not { } giving) continue;
+                                elections.Delete(giving.Key);
+                                tally.Remove(giving.Signer ?? "", giving.Epoch ?? "");
                             }
                             elections.Insert(new WatchedElection
                             {
                                 Key = key, Signer = sig.SignerAddress, EffectiveFromHeight = record.EffectiveFromHeight,
-                                Record = JsonConvert.SerializeObject(bare), Signature = sig.Signature, Payload = payload, Rung = record.Rung,
+                                Record = JsonConvert.SerializeObject(bare), Signature = sig.Signature, Payload = payload, Rung = record.Rung, Ratified = ratified,
+                                Judged = true, Epoch = epochHash, EpochCap = Math.Max(room, tally.Epochs.TryGetValue(epochHash, out var held) ? held.Cap : 0),
                             });
+                            tally.Add(sig.SignerAddress, epochHash, room);
                             continue;
                         }
                     }
@@ -505,6 +653,19 @@ namespace VerifiedXCore.Services
                 }
             }
             catch (Exception ex) { ErrorLogUtility.LogError($"Reading election record {record.RecordHash}: {ex.Message}", "EvidenceWatcher.SawElectionRecord()"); }
+        }
+
+        /// <summary>
+        /// In a full store, the text that gives way to one of <paramref name="signer"/>: of the signer holding the most texts,
+        /// counting the new one (<paramref name="signer"/> itself when it holds as many), the oldest epoch's highest rung. None
+        /// when <paramref name="signer"/> holds nothing and nobody holds more than one: the new text is not kept.
+        /// </summary>
+        private static WatchedElection? GivingWay(ILiteCollection<WatchedElection> elections, ElectionTally tally, string signer)
+        {
+            var own = tally.Signers.TryGetValue(signer, out var n) ? n + 1 : 1;
+            var most = tally.Signers.Where(h => h.Key != signer).OrderByDescending(h => h.Value).ThenBy(h => h.Key, StringComparer.Ordinal).FirstOrDefault();
+            var from = most.Key != null && most.Value > own ? most.Key : own > 1 ? signer : null;
+            return from == null ? null : elections.Find(x => x.Signer == from).OrderBy(x => x.EffectiveFromHeight).ThenByDescending(x => x.Rung).FirstOrDefault();
         }
 
         /// <summary>The record field for field, with no signatures (evidence carries the one it names beside it). Copied, never reparsed.</summary>
@@ -865,7 +1026,7 @@ namespace VerifiedXCore.Services
             var elections = Elections();
             if (elections != null)
                 lock (ElectionLock)
-                    elections.DeleteMany(x => x.EffectiveFromHeight < floor);
+                    if (elections.DeleteMany(x => x.EffectiveFromHeight < floor) > 0) _tally = null;   // counted again when next read
             // A finality vote goes once its target's checkpoint is below the window; one whose carrying block is settled lets go of its text.
             var finality = FinalityVotes();
             if (finality != null && Globals.FinalityEpochBlocks > 0)
@@ -998,8 +1159,11 @@ namespace VerifiedXCore.Services
             Interlocked.Exchange(ref _pairsOfSlashed, 0);
             Interlocked.Exchange(ref _pairsOfSlashedCountedAt, -1);
             Interlocked.Exchange(ref _finalityVotesNotKept, 0);
-            // As a restart: the finality store's row count is read from disk again when it is next opened.
+            // As a restart: the finality store's row count is read from disk again when it is next opened, and the election
+            // store is reconciled again.
             _finalityIndexedIn = null;
+            _electionsReconciledIn = null;
+            _tally = null;
             Interlocked.Exchange(ref _finalityVotesHeld, 0);
         }
 

@@ -1208,6 +1208,170 @@ namespace VerifiedXCore.Services
             return tipAgeSeconds < ElectSeconds ? $"our tip is only {tipAgeSeconds}s old (need {ElectSeconds}s)" : null;
         }
 
+        /// <summary>
+        /// Node-local, read from this node's own blocks and stall clock: why an election record is for a rung that never opened
+        /// on this chain, or null. The evidence watcher keeps a lone text (one of a record that does not ratify) only for a
+        /// rung that opened, and the routes that take records from peers refuse such a record before any of its signatures is
+        /// verified (<see cref="IncomingRefusal"/>). Never part of a block's or evidence's validity.
+        /// <para>The stall is the one that opens an election: the chain stood <see cref="ElectSeconds"/> at the block before
+        /// the record's effective height E (<see cref="ViewAt"/>, <see cref="BindingRefusal"/>), and a rung opened by then is
+        /// at most one above the rung the tip's age gives (<see cref="ClockRungAt"/>; rule 6 of <see cref="SignRefusal"/>,
+        /// which reads the age from E - 1's own time). For the next block (E = tip + 1) it is this node's own stall clock, as
+        /// <see cref="BindingRefusal"/> reads it (<see cref="StallSeconds"/>; the rung from <see cref="TipTimestampAgeSeconds"/>).
+        /// For a block this node holds, the tip stood at E - 1 from E - 1's time until E was in place, and the blocks after E
+        /// are crafted once their parents are the tip: the stand is read from E - 1's time to the later of the next two
+        /// blocks' (as many as this node holds; for E at the tip, to when this node took it, if it took it while following the
+        /// chain (<see cref="NoteArrival"/>), and otherwise (after a restart, while downloading or catching up) to E's own time, as nothing says when E arrived). Whenever E itself was crafted (just after E - 1, or
+        /// late, at the stall's end), that is the longest E - 1 can have been the tip, unless the two producers after it both
+        /// stamped their blocks early. With no stall it is three block gaps, and a producer may stamp at most
+        /// BlockValidatorService.FutureBlockAllowanceSeconds ahead of the clock, far below <see cref="ElectSeconds"/>: no block
+        /// time opens a rung for a block the chain moved through. A stall also reads as opening the epochs of the blocks next to
+        /// it whose next two blocks reach past it (at most two on each side), with the rungs its length opened. The stand is
+        /// also read as this node saw it: from when it took E - 1 as its tip to when it took E (<see cref="NoteArrival"/>,
+        /// while following the chain, within the window, since this process started); the longer reading counts, so producers that stamp the blocks
+        /// after a stall at its start hide it only from a node that was not following the chain through it.</para>
+        /// <para>Not refused: a record this node holds or its own block at E carries, and rung 0 of a rotation, which opens
+        /// at the lapse with no stall. Refused: a record above the next block (this node does not hold the block its stall is
+        /// at), and one whose blocks this node does not hold (it cannot be judged here, as <see cref="OwnChainCarries"/> cannot).</para>
+        /// </summary>
+        public static string? NeverOpenedRefusal(CasterMembershipRecord? r) => NeverOpenedRefusal(r, out _);
+
+        /// <summary>As <see cref="NeverOpenedRefusal(CasterMembershipRecord?)"/>, and the highest rung signed in the record's epoch by rule 6, read for every record whose blocks this node holds, also one it does not refuse for another reason (-1 when the stand opened no election, or cannot be read).</summary>
+        public static string? NeverOpenedRefusal(CasterMembershipRecord? r, out int openRung)
+        {
+            openRung = -1;
+            if (r == null || !IsElectionRecord(r)) return null;
+            var tip = Globals.LastBlock;
+            var effective = r.EffectiveFromHeight;
+            if (tip == null || tip.Height < 0 || !Active(effective)) return null;
+            var refusal = StandRefusal(r, tip, out openRung, out var carrier);
+            // Measured first, so the rungs a stall opened are known for the records that open their epoch whatever it reads.
+            if (refusal == null || (r.ChangeType == ScheduledRotationChangeType && r.Rung == 0)) return null;
+            if (CasterMembershipStore.GetBySeq(r.RecordSeq) is { } held && string.Equals(held.RecordHash, r.RecordHash, StringComparison.OrdinalIgnoreCase)) return null;
+            if (carrier?.MembershipRecord != null && string.Equals(carrier.MembershipRecord.RecordHash, r.RecordHash, StringComparison.OrdinalIgnoreCase)) return null;
+            return refusal;
+        }
+
+        /// <summary>
+        /// The stall reading of <see cref="NeverOpenedRefusal(CasterMembershipRecord?, out int)"/>: why the tip did not stand long
+        /// enough at the block before <paramref name="r"/>'s effective height for its rung, or null; <paramref name="openRung"/> is
+        /// the highest rung signed there by rule 6 when the stand opened an election (-1 otherwise); <paramref name="carrier"/>
+        /// this node's block at the effective height, when it holds one at or below the tip.
+        /// </summary>
+        private static string? StandRefusal(CasterMembershipRecord r, Block tip, out int openRung, out Block? carrier)
+        {
+            openRung = -1;
+            carrier = null;
+            var effective = r.EffectiveFromHeight;
+            var rotation = r.ChangeType == ScheduledRotationChangeType;
+            if (effective > tip.Height + 1) return $"this node does not hold block {effective - 1}, where its stall would be";
+            long stood;
+            if (effective == tip.Height + 1)
+            {
+                // As BindingRefusal reads a stall, and only on a node that is not behind: a node stuck or downloading reads one at any tip.
+                if (!Globals.IsChainSynced) return $"this node is not synced at {tip.Height}";
+                stood = StallSeconds();
+                if (stood < ElectSeconds) return $"the chain is not stalled at {tip.Height}: it has stood {stood}s, and an election opens at {ElectSeconds}s";
+                var openNow = ClockRungAt(TipTimestampAgeSeconds(), rotation);
+                openRung = openNow + 1;
+                return r.Rung > openNow + 1 ? $"rung {r.Rung} is not open at {tip.Height}: the tip's age opens rung {openNow}" : null;
+            }
+            carrier = BlockAt(effective);
+            var stalled = BlockAt(effective - 1);
+            long? arrived = carrier == null ? null
+                : effective < tip.Height ? (BlockAt(effective + 1)?.Timestamp is { } next
+                    ? Math.Max(next, effective + 1 < tip.Height ? BlockAt(effective + 2)?.Timestamp ?? next : next) : null)
+                : ArrivalAt(tip.Height) is { } tookTip ? Math.Max(carrier.Timestamp, tookTip) : carrier.Timestamp;   // noted only if taken while following
+            // What this node saw itself, whatever the blocks are stamped: how long it held E - 1 as its tip before E came.
+            long? seen = ArrivalAt(effective - 1) is { } tookStall && ArrivalAt(effective) is { } tookNext
+                ? Math.Min(tookNext - tookStall, SlashingEvidence.WindowBlocks * Globals.BlockTime / 1_000) : null;   // a clock jump is believed no further than the window
+            if ((stalled == null || arrived == null) && seen == null) return $"this node does not hold the blocks at {effective - 1} to {effective + 1}";
+            stood = Math.Max(stalled != null && arrived != null ? arrived.Value - stalled.Timestamp : 0, seen ?? 0);
+            if (stood < ElectSeconds) return $"the chain did not stall at {effective - 1}: it stood {stood}s there, and an election opens at {ElectSeconds}s";
+            var open = ClockRungAt(stood, rotation);
+            openRung = open + 1;
+            return r.Rung > open + 1 ? $"rung {r.Rung} never opened at {effective - 1}: the chain stood {stood}s there, which opens rung {open}" : null;
+        }
+
+        // ── When this node took each block ──────────────────────────────────────────────────────
+
+        /// <summary>When this node took each block as its tip while following the chain, inside the evidence window, since it started: node-local.</summary>
+        public const string ArrivalCollection = "vree_block_arrivals";
+
+        public sealed class BlockArrival
+        {
+            /// <summary>The block's height.</summary>
+            [LiteDB.BsonId] public long Id { get; set; }
+            /// <summary>This node's clock as it stored the block.</summary>
+            public long At { get; set; }
+        }
+
+        private static LiteDB.ILiteCollection<BlockArrival>? Arrivals() => DbContext.DB_Config?.GetCollection<BlockArrival>(ArrivalCollection);
+
+        /// <summary>
+        /// A block was stored as the tip (BlockchainData.AddBlock). Only on a node following the chain: synced, not resyncing,
+        /// and with no peer known to be past the next block. One catching up takes blocks as they come, and a pause in its
+        /// download is no stall. At most the evidence window is kept.
+        /// </summary>
+        internal static void NoteArrival(long height, long at)
+        {
+            if (height < 0 || !FollowingTheChain(height)) return;
+            try
+            {
+                var arrivals = Arrivals();
+                if (arrivals == null) return;
+                arrivals.Upsert(new BlockArrival { Id = height, At = at });
+                if (height % 64 == 0) arrivals.DeleteMany(x => x.Id < height - SlashingEvidence.WindowBlocks - 2);
+            }
+            catch (Exception ex) { ErrorLogUtility.LogError($"Noting when block {height} came: {ex.Message}", "VreeElection.NoteArrival()"); }
+        }
+
+        /// <summary>
+        /// Whether this node, at <paramref name="height"/>, is following the chain as it is made, so the time it took a block is
+        /// when the chain reached it: synced, not resyncing, and with no peer known past the next block. One catching up takes
+        /// blocks as they come.
+        /// </summary>
+        private static bool FollowingTheChain(long height) => Globals.IsChainSynced && !Globals.IsResyncing && !PeersKnownPast(height + 1);
+
+        /// <summary>Whether a peer this node knows reports a height past <paramref name="height"/>: this node is behind.</summary>
+        private static bool PeersKnownPast(long height) =>
+            Globals.Nodes.Values.Any(n => n.NodeHeight > height) || Globals.ValidatorNodes.Values.Any(n => n.NodeHeight > height)
+            || Globals.BlockCasterNodes.Values.Any(n => n.NodeHeight > height);
+
+        /// <summary>
+        /// The tip moved down to <paramref name="height"/> (a rollback or restore), or the node started (0): the times of the
+        /// blocks from it up are gone. The tip's own is of when it was first taken, before the branch now left; a restart's
+        /// are of a chain this process did not follow.
+        /// </summary>
+        internal static void ForgetArrivalsFrom(long height)
+        {
+            try { Arrivals()?.DeleteMany(x => x.Id >= height); }
+            catch (Exception ex) { ErrorLogUtility.LogError($"Forgetting when blocks from {height} came: {ex.Message}", "VreeElection.ForgetArrivalsFrom()"); }
+        }
+
+        /// <summary>When this node took the block at <paramref name="height"/> as its tip, if it noted it.</summary>
+        internal static long? ArrivalAt(long height)
+        {
+            try { return Arrivals()?.FindById(height)?.At; }
+            catch (Exception ex) { ErrorLogUtility.LogError($"Reading when block {height} came: {ex.Message}", "VreeElection.ArrivalAt()"); return null; }
+        }
+
+        /// <summary>
+        /// What a route taking records from peers (an announce, a caster's probe, a membership pull, a history check) refuses
+        /// before any of its signatures is verified: an election record taking effect at or below the next block that carries
+        /// fewer signatures than any election ratifies with (<see cref="MinElectors"/>), for a rung that never opened
+        /// (<see cref="NeverOpenedRefusal(CasterMembershipRecord?)"/>), unless the evidence watcher holds a first text of one of
+        /// its signers for that epoch and rung: then it may be that signer's second text, and goes on to be judged. A record
+        /// that could ratify is judged as before, so what a node adopts never rests on a block's time; a record above the next
+        /// block is left to the rules that judge it there (a block that carries it, CarriedRecordCompletion).
+        /// </summary>
+        public static string? IncomingRefusal(CasterMembershipRecord? r)
+        {
+            if (r == null || !IsElectionRecord(r) || (r.Signatures?.Count ?? 0) >= MinElectors || r.EffectiveFromHeight > (Globals.LastBlock?.Height ?? -1) + 1) return null;
+            if (r.Signatures?.Any(s => EvidenceWatcher.HoldsElectionText(s?.SignerAddress, r.EpochHash, r.Rung)) == true) return null;
+            return NeverOpenedRefusal(r);
+        }
+
         // ── The record a block carries ──────────────────────────────────────────────────────────
 
         public enum CarriedVerdict { None, Valid, Invalid, CannotJudge }
