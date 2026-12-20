@@ -629,8 +629,36 @@ namespace VerifiedXCore.Tests
                 Assert.All(new[] { "A", "B" }, side => Assert.Contains(newChain, evidence[side]!["Text"]!.Value<string>()!));
                 // A vote naming the old epoch for that target is no longer even kept.
                 var before = EvidenceWatcher.FinalityVotesHeldForTests();
-                Saw(FinalityText(_voter, F + 1, F + 3, fork: 4, chain: Parsed(FinalityText(_voter, F + 1, F + 1)).ChainId));
+                Saw(FinalityText(_voter, F + 1, F + 3, fork: 4, chain: Parsed(FinalityText(_voter, F, F + 1)).ChainId));   // the chain id below the raise
                 Assert.Equal(before, EvidenceWatcher.FinalityVotesHeldForTests());
+            }
+            finally { Globals.ChainEpochList = prior; }
+        }
+
+        /// <summary>
+        /// A pair kept before a release raised the chain's epoch below its target is dropped at the watcher's next tick, not
+        /// sent: the check would refuse it only for now, so sent and written back it held its key against the new epoch's.
+        /// </summary>
+        [Fact]
+        public async Task APairKeptBeforeTheEpochWasRaised_IsDroppedAtTheNextTick_NotSent()
+        {
+            await StartFinality(4);
+            await AdvanceThrough(At(F + 4));
+            UseWatcherAccount(Signers[1]);
+            FinalityVote Parsed(string text) { Assert.True(FinalityVote.TryParse(text, out var v, out var e), e); return v!; }
+            string Sig(string text) => SignatureService.CreateSignature(text, _voter.Key, _voter.Pub);
+            var prior = Globals.ChainEpochList;
+            try
+            {
+                foreach (var fork in new[] { 0, 1 })
+                {
+                    var t = FinalityText(_voter, F + 1, F + 3, fork: fork);
+                    EvidenceWatcher.SawFinalityVote(Parsed(t), Sig(t));
+                }
+                Assert.Single(EvidenceWatcher.HeldPairs());
+                Globals.ChainEpochList = ChainEpochs.Parse($"{At(F + 2)}:1");
+                Assert.Null(await EvidenceWatcher.TickAsync(DateTime.UtcNow));
+                Assert.Empty(EvidenceWatcher.HeldPairs());
             }
             finally { Globals.ChainEpochList = prior; }
         }

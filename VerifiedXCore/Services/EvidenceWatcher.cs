@@ -976,6 +976,9 @@ namespace VerifiedXCore.Services
                 .Take(MaxTriedPerTick).ToList();
             foreach (var pair in due)
             {
+                // A finality pair kept before a release raised the chain's epoch is never sent: dropped here, its key is free.
+                DropIfStale(pair.Key);
+                if (pairs.FindById(pair.Key)?.Evidence != pair.Evidence) continue;
                 var (sent, tryAnother) = await SubmitAsync(pairs, pair, account, nowUtc);
                 if (sent != null || !tryAnother) return sent;
             }
@@ -992,7 +995,7 @@ namespace VerifiedXCore.Services
             if (wallet == null || key == null)
             {
                 pair.LastRefusal = $"No key for {account} in this node's wallet.";
-                pairs.Update(pair);
+                UpdateIfSame(pairs, pair);
                 return (null, false);
             }
             var evidence = ConsensusData.ParseObjectNoDates(pair.Evidence, Tip + 1);
@@ -1004,27 +1007,45 @@ namespace VerifiedXCore.Services
             {
                 if (verdict.RefusedForGood)
                 {
-                    pairs.Delete(pair.Key);
+                    DeleteIfSame(pairs, pair);
                     ErrorLogUtility.LogError($"Evidence {pair.Key} is refused for good and dropped: {why}", "EvidenceWatcher.SubmitAsync()");
                     return (null, true);
                 }
                 pair.LastRefusal = why;
-                pairs.Update(pair);
+                UpdateIfSame(pairs, pair);
                 return (null, true);
             }
             if (await TransactionData.SubmitOwnTransaction(tx, account, tx.Fee + tx.Amount) is { } notSent)
             {
                 pair.LastRefusal = notSent;
-                pairs.Update(pair);
+                UpdateIfSame(pairs, pair);
                 return (null, false);
             }
             pair.Submissions++;
             pair.LastTransactionHash = tx.Hash;
             pair.LastRefusal = "";
-            pairs.Update(pair);
+            UpdateIfSame(pairs, pair);
             Interlocked.Increment(ref _submissions);
             LogUtility.Log($"Evidence {pair.Key} sent as {tx.Hash} (send {pair.Submissions}).", "EvidenceWatcher.SubmitAsync()");
             return (tx.Hash, false);
+        }
+
+        /// <summary>
+        /// Writes back a pair a send read, only when the pair kept under its key is still that one (the same evidence): another
+        /// flow may have replaced it meanwhile (a stale pair dropped for a new one of the raised epoch), and the old copy written
+        /// back would overwrite the new evidence. Checked and written under the lock replacements take.
+        /// </summary>
+        private static void UpdateIfSame(ILiteCollection<WatchedPair> pairs, WatchedPair pair)
+        {
+            lock (PairLock)
+                if (pairs.FindById(pair.Key) is { } kept && kept.Evidence == pair.Evidence) pairs.Update(pair);
+        }
+
+        /// <summary>As <see cref="UpdateIfSame"/>, for a pair refused for good: deleted only when it is still the one kept.</summary>
+        private static void DeleteIfSame(ILiteCollection<WatchedPair> pairs, WatchedPair pair)
+        {
+            lock (PairLock)
+                if (pairs.FindById(pair.Key) is { } kept && kept.Evidence == pair.Evidence) pairs.Delete(pair.Key);
         }
 
         /// <summary>The watcher's counters, for the consensus state route.</summary>
