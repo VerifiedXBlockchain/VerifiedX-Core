@@ -145,6 +145,7 @@ namespace VerifiedXCore.Tests
 
             // The chain redeems it: the next read of the range finds no burn in it open, and the range is cleared.
             Assert.True(VBTCBridgeConsumedBurn.TryMarkConsumed(left, "VBTC_V2_BRIDGE_POOL_UNLOCK", "vfx-tx", 90));
+            Globals.LastBlock = new Block { Height = VBTCBridgeConsumedBurn.RedeemedAtHeight(left)!.Value + BurnExitConsensusService.RedemptionWatchBlocks + 1 };   // its redemption past the watch
             await CatchUp();
             Assert.Null(Cursor.LeftOutFromBlock);
             Assert.Null(Cursor.LeftOutToBlock);
@@ -373,6 +374,7 @@ namespace VerifiedXCore.Tests
 
             // Paid: the next read clears the range, and the wait starts over for a burn left out after.
             Assert.True(VBTCBridgeConsumedBurn.TryMarkConsumed(left, "VBTC_V2_BRIDGE_POOL_UNLOCK", "vfx-tx", 90));
+            Globals.LastBlock = new Block { Height = VBTCBridgeConsumedBurn.RedeemedAtHeight(left)!.Value + BurnExitConsensusService.RedemptionWatchBlocks + 1 };   // its redemption past the watch
             await WaitsFor(14_400);
             Assert.Null(Cursor.LeftOutFromBlock);
             var third = Burn();
