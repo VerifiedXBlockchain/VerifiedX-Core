@@ -221,7 +221,7 @@ namespace VerifiedXCore.Models.SmartContracts
             internal static Action<string>? CreateForTests;
 
             // Runs on past the caller (block apply waits for it only so long): inside DbBackgroundWork, so closing the stores waits
-            // for it. While they are closing or closed the contract is not saved.
+            // for it. While a close is under way the contract is not saved.
             public static void CreateSmartContract(string scText, bool alreadyDecoded = false) => VerifiedXCore.Utilities.SafeTask.Forget(VerifiedXCore.Data.DbBackgroundWork.RunAsync(() => CreateSmartContractAsync(scText, alreadyDecoded)), "SmartContractData.CreateSmartContract");
 
             private static async Task CreateSmartContractAsync(string scText, bool alreadyDecoded = false)

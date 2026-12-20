@@ -250,7 +250,7 @@ namespace VerifiedXCore.Models.SmartContracts
         // Run as fire and forget from a block's incoming transactions: a fault in a call it cannot read is logged, never
         // left to end the process.
         // Each runs on past the caller (block apply waits for it only so long): inside DbBackgroundWork, so closing the
-        // stores waits for it. While they are closing or closed the contract is not changed.
+        // stores waits for it. While a close is under way the contract is not changed.
         public static void EvolveNFT(Transaction tx) => VerifiedXCore.Utilities.SafeTask.Forget(VerifiedXCore.Data.DbBackgroundWork.RunAsync(() => EvolveNFTAsync(tx)), "EvolvingFeature.EvolveNFT");
 
         private static async Task EvolveNFTAsync(Transaction tx)

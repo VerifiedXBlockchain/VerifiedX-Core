@@ -47,8 +47,8 @@ namespace VerifiedXCore.Privacy
             await foreach (var block in _queue.Reader.ReadAllAsync())
             {
                 // Each block reads and writes the stores: inside DbBackgroundWork, so closing them waits for it. A block
-                // taken while they are closing or closed is passed over; the node closes them only at a chain-reference
-                // migration, before any block is applied.
+                // taken while a close is under way is passed over; the node closes them only at a chain-reference migration,
+                // before any block is applied.
                 if (!DbBackgroundWork.TryEnter()) continue;
                 try
                 {

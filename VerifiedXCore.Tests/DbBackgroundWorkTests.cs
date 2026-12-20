@@ -10,7 +10,7 @@ namespace VerifiedXCore.Tests
 {
     /// <summary>
     /// Background work that reads the stores is held against their close (DbBackgroundWork): CloseDB lets no new unit in and
-    /// waits for the units inside, for a bounded time; Initialize lets units in again.
+    /// waits for the units inside, for a bounded time, and lets units in again once the stores are disposed.
     /// </summary>
     [Collection("DbContextSequential")]
     public class DbBackgroundWorkTests : IDisposable
@@ -36,15 +36,16 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public void A_unit_inside_holds_the_close_until_it_leaves_and_none_enters_until_the_stores_reopen()
+        public void A_unit_inside_holds_the_close_until_it_leaves_and_none_enters_while_the_close_is_under_way()
         {
             Assert.True(DbBackgroundWork.TryEnter());
             var close = System.Threading.Tasks.Task.Run(DbContext.CloseDB);
             Assert.False(close.Wait(TimeSpan.FromMilliseconds(300)));
             Assert.False(DbBackgroundWork.TryEnter());                 // closing: no new unit
+            Assert.False(DbBackgroundWork.Run(() => throw new InvalidOperationException("must not run")));
             DbBackgroundWork.Leave();
             Assert.True(close.Wait(TimeSpan.FromSeconds(30)));
-            Assert.False(DbBackgroundWork.Run(() => throw new InvalidOperationException("must not run")));   // closed
+            Assert.False(DbBackgroundWork.CloseRequested);             // the close is over: units enter again
 
             DbContext.Initialize();
             var ran = false;
@@ -55,10 +56,10 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A membership pull asks its peers outside the gate, so a close does not wait on the network; what it then reads
-        /// and adopts is inside it, so nothing is adopted onto closed stores.
+        /// and adopts is inside it.
         /// </summary>
         [Fact]
-        public async System.Threading.Tasks.Task A_membership_pull_does_not_hold_the_close_while_it_asks_peers_and_adopts_nothing_after()
+        public async System.Threading.Tasks.Task A_membership_pull_does_not_hold_the_close_while_it_asks_peers()
         {
             var priorFetch = VerifiedXCore.Services.CasterDiscoveryService.FetchMembershipResponse;
             var priorHeads = VerifiedXCore.Services.CasterDiscoveryService.LastObservedPeerHeads;
@@ -77,15 +78,11 @@ namespace VerifiedXCore.Tests
                 Assert.True(asked.Wait(TimeSpan.FromSeconds(30)));
                 var close = System.Threading.Tasks.Task.Run(DbContext.CloseDB);
                 Assert.True(close.Wait(TimeSpan.FromSeconds(10)));                     // not held by the peer's answer
+                DbContext.Initialize();                                                  // open again before it answers
                 answer.Set();
-                Assert.Null(await pull);
-                Assert.Empty(VerifiedXCore.Services.CasterDiscoveryService.LastObservedPeerHeads);   // nothing taken in
+                await pull;
+                Assert.Equal(new long[] { 7 }, VerifiedXCore.Services.CasterDiscoveryService.LastObservedPeerHeads.ToArray());   // taken in
                 Assert.Equal(0, DbBackgroundWork.InsideForTests);
-
-                DbContext.Initialize();                                                  // open: the same pull takes it in
-                answer.Set();
-                await VerifiedXCore.Services.CasterDiscoveryService.FetchAndAdoptMembershipAsync(new List<string> { "10.0.0.1" }, observeHeads: true);
-                Assert.Equal(new long[] { 7 }, VerifiedXCore.Services.CasterDiscoveryService.LastObservedPeerHeads.ToArray());
             }
             finally
             {

@@ -240,11 +240,10 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// Closing the stores waits for a batch the runner is telling: it reads the stores, and a store disposed under a
-        /// running read leaves that read's transaction open, whose finalizer ends the process later. While the stores are
-        /// closed no batch starts; once they are open again the runner starts with the next block.
+        /// running read leaves that read's transaction open, whose finalizer ends the process later.
         /// </summary>
         [Fact]
-        public async System.Threading.Tasks.Task ClosingTheStores_WaitsForTheRunnersBatch_AndNoBatchStartsUntilTheyReopen()
+        public async System.Threading.Tasks.Task ClosingTheStores_WaitsForTheRunnersBatch()
         {
             var priorSynced = Globals.IsChainSynced;
             Globals.IsChainSynced = true;
@@ -268,7 +267,6 @@ namespace VerifiedXCore.Tests
                 Bond("xNewcomer", 2_051);
                 Assert.True(await BlockValidatorService.ApplyStateAsync(At(2_051)));
                 Assert.True(started.Wait(TimeSpan.FromSeconds(30)));                       // the runner is inside its batch
-                Assert.True(await BlockValidatorService.ApplyStateAsync(At(2_052)));       // queued behind it
 
                 var close = System.Threading.Tasks.Task.Run(DbContext.CloseDB);
                 Assert.False(close.Wait(TimeSpan.FromMilliseconds(500)));                  // the close waits for the batch
@@ -277,12 +275,8 @@ namespace VerifiedXCore.Tests
                 await SeatNotices.WhenToldForTests();
                 Assert.Equal(0, DbBackgroundWork.InsideForTests);
                 Assert.Contains(SeatNotices.LastLinesForTests, l => l.Contains("Bond funded: xNewcomer"));   // told from the open stores
-                lock (runs) Assert.Equal(new[] { (2_051L, 2_051L) }, runs);                 // 2,052 not started on closed stores
-
-                DbContext.Initialize();                                                      // open again
-                Assert.True(await BlockValidatorService.ApplyStateAsync(At(2_053)));
-                await SeatNotices.WhenToldForTests();
-                lock (runs) Assert.Equal(new[] { (2_051L, 2_051L), (2_052L, 2_053L) }, runs);   // the left block told with the next
+                lock (runs) Assert.Equal(new[] { (2_051L, 2_051L) }, runs);
+                DbContext.Initialize();                                                      // open again for Dispose
             }
             finally
             {

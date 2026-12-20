@@ -2564,8 +2564,8 @@ namespace VerifiedXCore.Services
             (string Ip, long HeadSeq, List<CasterMembershipRecord> Records)? carried = null)
         {
             // Run detached as well (after a promotion, a VREE survey or probe): what reads and writes the stores is inside
-            // DbBackgroundWork, so closing them waits for it; the peers are asked outside it. While the stores are closing or
-            // closed nothing is adopted.
+            // DbBackgroundWork, so closing them waits for it; the peers are asked outside it. While a close is under way
+            // nothing is adopted.
             CasterMembershipRecord? localHead;
             using (var reading = DbBackgroundWork.Enter())
             {

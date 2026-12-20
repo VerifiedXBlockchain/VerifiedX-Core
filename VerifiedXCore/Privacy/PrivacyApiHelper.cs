@@ -731,7 +731,7 @@ namespace VerifiedXCore.Privacy
             long blockHeight)
         {
             // Run off the thread that scanned (the auto-scanner, a wallet resync): inside DbBackgroundWork, so closing the
-            // stores waits for it. While they are closing or closed the record is not written.
+            // stores waits for it. While a close is under way the record is not written.
             if (!DbBackgroundWork.TryEnter()) return;
             try
             {

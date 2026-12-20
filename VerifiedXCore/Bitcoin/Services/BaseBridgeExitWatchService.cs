@@ -499,7 +499,7 @@ namespace VerifiedXCore.Bitcoin.Services
             try
             {
                 // The catch-up runs beside the polls, which do not wait for it: what it keeps is written inside
-                // DbBackgroundWork, so closing the stores waits for it. While they are closing or closed it keeps nothing.
+                // DbBackgroundWork, so closing the stores waits for it. While a close is under way it keeps nothing.
                 using var unit = DbBackgroundWork.Enter();
                 if (!unit.Entered) return CatchUpStep.Held;
                 var state = ReadCursorForPoll();

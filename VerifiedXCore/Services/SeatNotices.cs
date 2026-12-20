@@ -432,9 +432,8 @@ namespace VerifiedXCore.Services
         {
             while (true)
             {
-                // Each batch reads the stores, so it runs inside DbBackgroundWork: a close waits for it. While the stores are
-                // closing or closed the runner stops with the blocks left queued; the next block queued after they reopen
-                // starts it again.
+                // Each batch reads the stores, so it runs inside DbBackgroundWork: a close waits for it. While a close is under
+                // way the runner stops with the blocks left queued; the next block queued starts it again.
                 if (!VerifiedXCore.Data.DbBackgroundWork.TryEnter())
                 {
                     lock (RunnerLock) _running = false;
