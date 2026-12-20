@@ -501,6 +501,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>Before a block's transactions: requests that were never pinned and are past their window are closed and refunded.</summary>
         public static void OnBlockStart(long vfxHeight, LiteDatabase? db = null)
         {
+            OpenPinBudget(vfxHeight, db); // first: every try of this block counts against it
             try
             {
                 var exits = new HashSet<string>(StringComparer.Ordinal);
@@ -584,6 +585,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (OwnVaultDestination(row, vfxHeight, db) is { } ownVault)
             {
                 NoteWaiting(row, ownVault, db);
+                return false;
+            }
+            // The block's tries have read their share of vault coins (from Globals.VaultPinBudgetHeight): fixed on coins later.
+            // Only choosing coins is held back: a payment Bitcoin already shows for it is claimed above, so a row it paid is
+            // never left waiting, where its requester could cancel it and be refunded as well.
+            if (PinBudgetSpent(vfxHeight, db))
+            {
+                NoteWaiting(row, PinBudgetWaitingReason, db);
                 return false;
             }
             row.ShortfallShareSats = ShareLeftUnpaid(row, figure ??= ShortfallOf(row.SmartContractUID, vfxHeight, db), 0);

@@ -1786,6 +1786,15 @@ namespace VerifiedXCore
         public static long CeremonyStopCountsLeavingHeight = long.MaxValue;
         public const long CeremonyStopCountsLeavingTestnetHeight = 420_700L;
         /// <summary>
+        /// From this height the withdrawals a block tries to fix on coins read a vault's free coins within a budget for the
+        /// block (BtcWithdrawals.PinCoinReadBudget): each try read every free coin of its vault again, so a vault of many
+        /// coins and many requests made a block's apply grow with coins times requests. A withdrawal not tried once the
+        /// budget is spent keeps waiting and is tried again by the retry of every waiting withdrawal (TakeRetryBlocks).
+        /// Bridge exits are not held back. Unset (long.MaxValue) on mainnet. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long VaultPinBudgetHeight = long.MaxValue;
+        public const long VaultPinBudgetTestnetHeight = 420_700L;
+        /// <summary>
         /// From this height the stored contract bodies a transaction's judgment reads count toward the block's read work
         /// with the bodies it carries (<see cref="MaxBlockContractReadWork"/>): a sale completion's, and those the rewrite
         /// rules read for a stored body's Royalty and Evolving features. Each read was bounded, but nothing bounded a block of

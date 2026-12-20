@@ -183,6 +183,7 @@ namespace VerifiedXCore
             Globals.BackingFourInputsHeight = Globals.IsTestNet ? Globals.BackingFourInputsTestnetHeight : Globals.BackingFourInputsHeight;
             Globals.KeptSeatsHoldJoinsHeight = Globals.IsTestNet ? Globals.KeptSeatsHoldJoinsTestnetHeight : Globals.KeptSeatsHoldJoinsHeight;
             Globals.CeremonyStopCountsLeavingHeight = Globals.IsTestNet ? Globals.CeremonyStopCountsLeavingTestnetHeight : Globals.CeremonyStopCountsLeavingHeight;
+            Globals.VaultPinBudgetHeight = Globals.IsTestNet ? Globals.VaultPinBudgetTestnetHeight : Globals.VaultPinBudgetHeight;
             Globals.StoredBodyReadCountHeight = Globals.IsTestNet ? Globals.StoredBodyReadCountTestnetHeight : Globals.StoredBodyReadCountHeight;
             Globals.ClockedReturnReferenceHeight = Globals.IsTestNet ? Globals.ClockedReturnReferenceTestnetHeight : Globals.ClockedReturnReferenceHeight;
             Globals.VaultAccountingV3Height = Globals.IsTestNet ? Globals.VaultAccountingV3TestnetHeight : Globals.VaultAccountingV3Height;
@@ -508,7 +509,7 @@ namespace VerifiedXCore
         /// <summary>
         /// The report-v3 follow-up rules merged on 20 December 2026 after the build Marigold rolled to that morning
         /// (StoredBodyReadCountHeight, ClockedReturnReferenceHeight, KeptSeatsHoldJoinsHeight, BackingFourInputsHeight, and
-        /// CeremonyStopCountsLeavingHeight): at
+        /// CeremonyStopCountsLeavingHeight, VaultPinBudgetHeight): at
         /// <see cref="CustomTestNetReportV3RulesHeight"/> the blocks from 173,500 until every node ran them were made without
         /// them. A placeholder above Marigold's tip, to be set from the tip on the day the build carrying them rolls out. A
         /// seat change point (107,500 + 155 x 600), as two of them act at change points.
@@ -713,6 +714,7 @@ namespace VerifiedXCore
             Globals.BackingFourInputsHeight = CustomTestNetReportV3FollowUpRulesHeight;
             Globals.KeptSeatsHoldJoinsHeight = CustomTestNetReportV3FollowUpRulesHeight;
             Globals.CeremonyStopCountsLeavingHeight = CustomTestNetReportV3FollowUpRulesHeight;
+            Globals.VaultPinBudgetHeight = CustomTestNetReportV3FollowUpRulesHeight;
             Globals.StoredBodyReadCountHeight = CustomTestNetReportV3FollowUpRulesHeight;
             Globals.ClockedReturnReferenceHeight = CustomTestNetReportV3FollowUpRulesHeight;
             Globals.VaultAccountingV3Height = CustomTestNetReportV3RulesHeight;
