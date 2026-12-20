@@ -141,6 +141,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return new VaultShortfall(owner, BtcVaultKeys.BackingSats(scUID, db));
         }
 
+        /// <summary>The sats the vault holds less than it owes, as payments fixed or settled at <paramref name="vfxHeight"/> share it; 0 when none is shared.</summary>
+        internal static long ShortfallSatsOf(string scUID, long vfxHeight, LiteDatabase? db = null) =>
+            ShortfallOf(scUID, vfxHeight, db).Owner is decimal owner && owner < 0M ? (long)Math.Ceiling(-owner * BtcAttestBalance.SatsPerBtc) : 0;
+
         /// <summary>A payment's share of the shortfall <paramref name="figure"/> describes (<see cref="ShortfallShare"/>).</summary>
         internal static long ShareOf(VaultShortfall figure, long amountSats, long paidOutSats = 0)
         {
