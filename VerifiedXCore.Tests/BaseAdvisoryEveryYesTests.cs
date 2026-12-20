@@ -1,7 +1,10 @@
 using System;
 using System.Threading.Tasks;
 using Newtonsoft.Json.Linq;
+using System.Collections.Generic;
+using System.Numerics;
 using VerifiedXCore.Bitcoin.Services;
+using VerifiedXCore.Controllers;
 using Xunit;
 
 namespace VerifiedXCore.Tests
@@ -57,6 +60,43 @@ namespace VerifiedXCore.Tests
             down.On = (_, _) => throw new InvalidOperationException("down");
             Configure(down);
             Assert.Null(await UserBridgeMintService.LockMintedOnBaseAsync("lock-1"));
+        }
+
+        /// <summary>
+        /// The public contract-state route reads Base once and gives that answer to every request for its keep time; each
+        /// anonymous request made five calls on the first provider, and enough of them used up its quota.
+        /// </summary>
+        [Fact]
+        public async Task ThePublicContractStateRoute_ReadsBaseOnceForEveryRequestInItsKeepTime()
+        {
+            var p = Provider();
+            var views = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                [Selector("getValidators()")] = Encoded("address[]", new List<string> { "0x00000000000000000000000000000000000000aa" }),
+                [Selector("getAdminNonce()")] = Encoded("uint256", new BigInteger(3)),
+                [Selector("validatorCount()")] = Encoded("uint256", new BigInteger(1)),
+                [Selector("requiredMintSignatures()")] = Encoded("uint256", new BigInteger(2)),
+                [Selector("requiredRemoveSignatures()")] = Encoded("uint256", new BigInteger(2)),
+            };
+            p.On = (method, args) =>
+            {
+                if (method != "eth_call") return null;
+                var data = (((JObject)args[0]!)["data"] ?? ((JObject)args[0]!)["input"])!.ToString()[..10];
+                return views.TryGetValue(data, out var v) ? v : null;
+            };
+            Configure(p);
+            ValidatorController.ForgetBaseContractStateForTests();
+            try
+            {
+                var controller = new ValidatorController();
+                var first = await controller.GetBaseContractState();
+                var calls = p.CallsTo("eth_call");
+                Assert.Equal(5, calls);
+                for (var i = 0; i < 20; i++) await controller.GetBaseContractState();
+                Assert.Equal(calls, p.CallsTo("eth_call"));
+                Assert.Contains("\"AdminNonce\":\"3\"", (string)((Microsoft.AspNetCore.Mvc.ObjectResult)first.Result!).Value!);
+            }
+            finally { ValidatorController.ForgetBaseContractStateForTests(); }
         }
     }
 }

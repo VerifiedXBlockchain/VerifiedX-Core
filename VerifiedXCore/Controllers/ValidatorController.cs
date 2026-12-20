@@ -140,12 +140,33 @@ namespace VerifiedXCore.Controllers
             }
         }
 
+        /// <summary>How long an answer of <see cref="GetBaseContractState"/> is given again without asking Base.</summary>
+        internal const int BaseContractStateKeepSeconds = 30;
+        private static readonly object BaseContractStateLock = new();
+        private static (long At, Task<ActionResult<string>> Answer)? _baseContractState;
+
         /// <summary>
-        /// Returns the current Base contract state: validators, nonce, thresholds.
+        /// Returns the current Base contract state: validators, nonce, thresholds. Open to anyone, so one answer is read from
+        /// Base and given to every request for <see cref="BaseContractStateKeepSeconds"/> seconds (requests meanwhile share
+        /// the read): each anonymous request made five calls on the first provider, and enough of them used up its quota.
         /// </summary>
         [HttpGet]
         [Route("GetBaseContractState")]
-        public async Task<ActionResult<string>> GetBaseContractState()
+        public Task<ActionResult<string>> GetBaseContractState()
+        {
+            var now = Utilities.TimeUtil.GetTime();
+            lock (BaseContractStateLock)
+            {
+                if (_baseContractState is { } kept && now - kept.At < BaseContractStateKeepSeconds && !kept.Answer.IsFaulted) return kept.Answer;
+                var answer = ReadBaseContractState();
+                _baseContractState = (now, answer);
+                return answer;
+            }
+        }
+
+        internal static void ForgetBaseContractStateForTests() { lock (BaseContractStateLock) _baseContractState = null; }
+
+        private static async Task<ActionResult<string>> ReadBaseContractState()
         {
             try
             {
@@ -153,7 +174,7 @@ namespace VerifiedXCore.Controllers
                 var contractAddr = Bitcoin.Services.BaseBridgeService.ContractAddress;
 
                 if (string.IsNullOrEmpty(rpcUrl) || string.IsNullOrEmpty(contractAddr))
-                    return Ok(JsonConvert.SerializeObject(new { Success = false, Message = "Base bridge not configured" }));
+                    return new OkObjectResult(JsonConvert.SerializeObject(new { Success = false, Message = "Base bridge not configured" }));
 
                 var abi = @"[
                     {""inputs"":[],""name"":""getValidators"",""outputs"":[{""internalType"":""address[]"",""name"":"""",""type"":""address[]""}],""stateMutability"":""view"",""type"":""function""},
@@ -174,7 +195,7 @@ namespace VerifiedXCore.Controllers
                         await contract.GetFunction("requiredRemoveSignatures").CallAsync<System.Numerics.BigInteger>());
                 });
 
-                return Ok(JsonConvert.SerializeObject(new
+                return new OkObjectResult(JsonConvert.SerializeObject(new
                 {
                     Success = true,
                     Validators = validators,
@@ -187,7 +208,7 @@ namespace VerifiedXCore.Controllers
             }
             catch (Exception ex)
             {
-                return BadRequest(JsonConvert.SerializeObject(new { Success = false, Message = ApiErrorText.Generic(ex) }));
+                return new BadRequestObjectResult(JsonConvert.SerializeObject(new { Success = false, Message = ApiErrorText.Generic(ex) }));
             }
         }
 
