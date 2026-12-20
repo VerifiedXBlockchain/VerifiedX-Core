@@ -1716,6 +1716,14 @@ namespace VerifiedXCore
         public static long CommitmentFormatV3Height = long.MaxValue;
         public const long CommitmentFormatV3TestnetHeight = 420_700L;
         /// <summary>
+        /// From this checkpoint the finality commitment takes the committed collections by a set hash kept up to date by the rows
+        /// written since the checkpoint before (Services.CheckpointAccumulator), not by reading every row at every checkpoint, whose
+        /// work grew with every account ever made. The first checkpoint from the height chains from nothing.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long CommitmentAccumulatorHeight = long.MaxValue;
+        public const long CommitmentAccumulatorTestnetHeight = 420_700L;
+        /// <summary>
         /// From this change point the V6 Base list's target is P (and the seats an outage suspended, still in the reference),
         /// never a seat that has left: the hold covers the time its removal takes, not a place on the target. A change never
         /// leaves fewer than two thirds of the reference on the contract, and a change that leaves newcomers out is signed only

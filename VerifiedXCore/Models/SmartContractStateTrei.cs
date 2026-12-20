@@ -220,6 +220,8 @@ namespace VerifiedXCore.Models
             // Snapshot diff queries can't see deletions — record a tombstone so
             // StateSnapshotService propagates the delete into snapshot slots.
             StateTombstone.Record(StateTombstone.COLL_SCSTATE, scMain.SmartContractUID);
+            // The checkpoint commitment's set hash takes the removal in at the next checkpoint.
+            VerifiedXCore.Services.CheckpointAccumulator.NoteRemoved("scstate", scMain.SmartContractUID);
         }
     }
 }

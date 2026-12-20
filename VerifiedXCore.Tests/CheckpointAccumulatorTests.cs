@@ -1,0 +1,185 @@
+using System;
+using System.IO;
+using System.Linq;
+using LiteDB;
+using VerifiedXCore.Data;
+using VerifiedXCore.Extensions;
+using VerifiedXCore.Models;
+using VerifiedXCore.Services;
+using Xunit;
+
+namespace VerifiedXCore.Tests
+{
+    /// <summary>
+    /// From Globals.CommitmentAccumulatorHeight a checkpoint's commitment takes the committed collections by a set hash kept up to
+    /// date by the rows written since the checkpoint before, not by reading every row: its work no longer grows with every account
+    /// ever made. The kept value a block brings to each checkpoint must equal the one built whole from the same state, whatever
+    /// was written, emptied, removed or taken back on the way. Checkpoints every 10 blocks, the set hash from 640.
+    /// </summary>
+    [Collection("DbContextSequential")]
+    public class CheckpointAccumulatorTests : IDisposable
+    {
+        private const long Gate = 640;
+        private readonly string _tempRoot;
+        private readonly string? _priorCustomPath = Globals.CustomPath;
+        private readonly (long Vote, long Epoch, long Defaults, long Format, long Acc) _prior =
+            (Globals.FinalityVoteHeight, Globals.FinalityEpochBlocks, Globals.CommitmentDefaultFieldsHeight, Globals.CommitmentFormatV3Height, Globals.CommitmentAccumulatorHeight);
+        private readonly long _priorApplied = StateData.StateAppliedThrough;
+
+        public CheckpointAccumulatorTests()
+        {
+            _tempRoot = Path.Combine(Path.GetTempPath(), $"fncommit_acc_{Guid.NewGuid():N}") + Path.DirectorySeparatorChar;
+            Directory.CreateDirectory(_tempRoot);
+            Globals.CustomPath = _tempRoot;
+            DbContext.Initialize();
+            Globals.FinalityVoteHeight = 600;
+            Globals.FinalityEpochBlocks = 10;
+            Globals.CommitmentDefaultFieldsHeight = 610;
+            Globals.CommitmentFormatV3Height = 620;
+            Globals.CommitmentAccumulatorHeight = Gate;
+            At(Gate - 50, () =>
+            {
+                for (var i = 0; i < 20; i++)
+                    StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = $"xA{i:D3}", Balance = 1M + i, Nonce = i });
+                SmartContractStateTrei.GetSCST().InsertSafe(new SmartContractStateTrei { SmartContractUID = "uid-1", OwnerAddress = "xA001", MinterAddress = "xA001" });
+            });
+        }
+
+        public void Dispose()
+        {
+            StateWriteContext.Clear();
+            StateData.NoteStateAppliedThrough(_priorApplied);
+            try { DbContext.CloseDB(); } catch { }
+            (Globals.FinalityVoteHeight, Globals.FinalityEpochBlocks, Globals.CommitmentDefaultFieldsHeight, Globals.CommitmentFormatV3Height, Globals.CommitmentAccumulatorHeight) = _prior;
+            Globals.CustomPath = _priorCustomPath;
+            try { Directory.Delete(_tempRoot, recursive: true); } catch { }
+        }
+
+        /// <summary>Writes as a block at <paramref name="height"/> writes them (the write height its rows carry).</summary>
+        private static void At(long height, Action write)
+        {
+            StateWriteContext.SetHeight(height);
+            try { write(); } finally { StateWriteContext.Clear(); }
+        }
+
+        private static AccountStateTrei Account(string key) => StateData.GetAccountStateTrei().FindOne(x => x.Key == key)!;
+
+        /// <summary>Applies the start of the block after checkpoint <paramref name="checkpoint"/>, and checks its stored commitment is the one built whole.</summary>
+        private static CheckpointCommitmentRow Checkpoint(long checkpoint)
+        {
+            CheckpointCommitment.OnBlockStart(new Block { Height = checkpoint + 1 });
+            var row = CheckpointCommitment.At(checkpoint)!;
+            Assert.Equal(CheckpointCommitment.Compute(checkpoint, row.Previous).Commitment, row.Commitment);
+            return row;
+        }
+
+        [Fact]
+        public void WritesSinceTheCheckpointBefore_BringTheKeptValueToTheOneBuiltWhole()
+        {
+            var built = CheckpointAccumulator.BuiltWholeForTests;
+            var first = Checkpoint(Gate);
+            Assert.Equal(built + 1, CheckpointAccumulator.BuiltWholeForTests);  // built whole once, at the first checkpoint
+            Assert.True(string.IsNullOrEmpty(first.Previous));            // the first of the format chains from nothing
+            Assert.Equal(21, first.Rows);
+
+            At(Gate + 3, () =>
+            {
+                var a = Account("xA002"); a.Balance = 99M; StateData.GetAccountStateTrei().UpdateSafe(a);
+                StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = "xNew", Balance = 3M });
+                var emptied = Account("xA005"); (emptied.Balance, emptied.Nonce) = (0M, 0); StateData.GetAccountStateTrei().UpdateSafe(emptied);
+            });
+            var second = Checkpoint(Gate + 10);
+            Assert.Equal(first.Commitment, second.Previous);
+            Assert.Equal(21, second.Rows);                                  // one row in, one that holds nothing out
+            Assert.NotEqual(CheckpointCommitment.Compute(Gate + 10, first.Commitment).Commitment, CheckpointCommitment.Compute(Gate + 10, "other").Commitment);
+
+            // A row that holds something again comes back in.
+            At(Gate + 12, () => { var back = Account("xA005"); back.Balance = 1M; StateData.GetAccountStateTrei().UpdateSafe(back); });
+            Assert.Equal(22, Checkpoint(Gate + 20).Rows);
+            Assert.Equal(built + 1, CheckpointAccumulator.BuiltWholeForTests);  // every later one brought the kept value along
+        }
+
+        [Fact]
+        public void AContractRemoved_LeavesTheSet_AndAUidHeldTwiceIsOneElementOfBothRows()
+        {
+            Checkpoint(Gate);
+            At(Gate + 2, () => SmartContractStateTrei.GetSCST().InsertSafe(new SmartContractStateTrei { SmartContractUID = "uid-1", OwnerAddress = "xA009", MinterAddress = "xA001" }));
+            var twice = Checkpoint(Gate + 10);
+            Assert.Equal(21, twice.Rows);                                   // still one key
+
+            At(Gate + 14, () => SmartContractStateTrei.DeleteSmartContract(new SmartContractStateTrei { SmartContractUID = "uid-1" }));
+            Assert.Equal(20, Checkpoint(Gate + 20).Rows);
+        }
+
+        /// <summary>
+        /// A row changed without a write height (a path that does not stamp, as the snapshots would also miss) is taken in on every
+        /// node at the checkpoint whose bucket holds it, so a node that built the value whole and one that kept it agree again.
+        /// </summary>
+        [Fact]
+        public void ARowChangedWithoutAWriteHeight_IsTakenInAtTheCheckpointOfItsBucket()
+        {
+            Checkpoint(Gate);
+            var row = Account("xA007");
+            row.Balance = 777M;
+            StateData.GetAccountStateTrei().Update(row);                    // no stamp: its write height stays below the checkpoint
+
+            var built = CheckpointAccumulator.BuiltWholeForTests;
+            var bucket = CheckpointAccumulator.BucketOf(CheckpointAccumulator.ElementId("astate", "xA007"));
+            var dueAt = Enumerable.Range(1, CheckpointAccumulator.Buckets + 1).Select(k => Gate + 10L * k).First(c => (c / 10) % CheckpointAccumulator.Buckets == bucket);
+            // A checkpoint before it has not read the row again: its commitment is not the state's.
+            var earlier = dueAt == Gate + 10 ? Gate + 10 + 10 * CheckpointAccumulator.Buckets : Gate + 10;
+            if (earlier < dueAt)
+            {
+                CheckpointCommitment.OnBlockStart(new Block { Height = earlier + 1 });
+                Assert.NotEqual(CheckpointCommitment.Compute(earlier, CheckpointCommitment.At(earlier)!.Previous).Commitment, CheckpointCommitment.At(earlier)!.Commitment);
+            }
+            CheckpointCommitment.OnBlockStart(new Block { Height = dueAt + 1 });
+            Assert.Equal(built, CheckpointAccumulator.BuiltWholeForTests);         // taken in, not built whole
+            var healed = CheckpointCommitment.At(dueAt)!;
+            Assert.Equal(CheckpointCommitment.Compute(dueAt, healed.Previous).Commitment, healed.Commitment);
+        }
+
+        /// <summary>
+        /// State taken back below the checkpoint the value was brought to (a rollback's undo, a restore), or an update that did not
+        /// finish: the value is built whole at the next checkpoint, so whatever the state was taken back to is in it.
+        /// </summary>
+        [Fact]
+        public void StateTakenBackBelowTheCheckpoint_OrAnUnfinishedUpdate_IsBuiltWhole()
+        {
+            Checkpoint(Gate);
+            StateData.NoteStateAppliedThrough(Gate + 9);
+            var row = Account("xA011");
+            row.Balance = 5_000M;
+            StateData.GetAccountStateTrei().Update(row);                    // a row put back as of an earlier block, unstamped
+            StateData.NoteStateAppliedThrough(Gate - 3);                    // taken back below the checkpoint
+            var built = CheckpointAccumulator.BuiltWholeForTests;
+            Checkpoint(Gate + 10);
+            Assert.Equal(built + 1, CheckpointAccumulator.BuiltWholeForTests);
+
+            var meta = DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.MetaCollection);
+            var doc = meta.FindById(1);
+            doc["Updating"] = true;                                         // a stop mid-update
+            meta.Upsert(doc);
+            row = Account("xA012");
+            row.Balance = 6_000M;
+            StateData.GetAccountStateTrei().Update(row);
+            Checkpoint(Gate + 20);
+            Assert.Equal(built + 2, CheckpointAccumulator.BuiltWholeForTests);
+        }
+
+        /// <summary>The work of a checkpoint is the rows written since the one before and one bucket of the kept ones, not every row.</summary>
+        [Fact]
+        public void ACheckpointsWork_IsTheRowsWrittenSince_NotEveryRowThereIs()
+        {
+            At(Gate - 40, () => StateData.GetAccountStateTrei().InsertBulkSafe(Enumerable.Range(0, 5_000)
+                .Select(i => new AccountStateTrei { Key = $"xBulk{i:D5}", Balance = 1M }).ToList()));
+            Checkpoint(Gate);
+            At(Gate + 4, () => { var a = Account("xA003"); a.Nonce = 50; StateData.GetAccountStateTrei().UpdateSafe(a); });
+
+            var before = CheckpointAccumulator.KeysReadForTests;
+            Checkpoint(Gate + 10);
+            var read = CheckpointAccumulator.KeysReadForTests - before;
+            Assert.InRange(read, 1, 1 + 50);                                // the one written, and its bucket's share of 5,021 keys
+        }
+    }
+}
