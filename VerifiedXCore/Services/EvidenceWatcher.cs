@@ -537,7 +537,8 @@ namespace VerifiedXCore.Services
             if (fx!.Height != height || fy!.Height != height || !InWindow(height)) return false;
             if (fx.Block == fy.Block)
             {
-                if (Signed(signer, x) && Signed(signer, y)) SameHashAlarm(height, signer, fx.Block);
+                // The same block signed again under another chain epoch (after a release raised it) is an honest re-sign.
+                if (fx.Chain == fy.Chain && Signed(signer, x) && Signed(signer, y)) SameHashAlarm(height, signer, fx.Block);
                 return false;
             }
             var (a, b, fa, fb) = string.CompareOrdinal(fx.Block, fy.Block) < 0 ? (x, y, fx, fy) : (y, x, fy, fx);
@@ -715,6 +716,9 @@ namespace VerifiedXCore.Services
         public static void SawFinalityVote(FinalityVote? vote, string? signature, long blockHeight = 0, string transactionHash = "", int position = 0)
         {
             if (vote == null || string.IsNullOrEmpty(signature) || !WatchingFinality) return;
+            // A vote naming another epoch of this chain than its target's (made before a release raised it) is never evidence on
+            // this release: neither kept nor compared, so it takes no place a vote of the raised epoch needs.
+            if (!NamesItsTargetsChain(vote)) return;
             var votes = FinalityVotes();
             if (votes == null) return;
             try
@@ -738,6 +742,14 @@ namespace VerifiedXCore.Services
                         known.SettlesWithBlock = string.IsNullOrEmpty(known.Text) ? 0 : known.BlockHeight;
                         if (moved || textBack) votes.Update(known);
                         return;
+                    }
+                    // Votes kept before a release raised the chain's epoch, for a target the raise covers, are never evidence now:
+                    // they give up their places (two per voter and target) and pair with nothing.
+                    foreach (var stale in mine.Where(r => r.TargetEpoch == vote.TargetEpoch && NamesAnotherEpoch(r)).ToList())
+                    {
+                        votes.Delete(stale.Id);
+                        Interlocked.Decrement(ref _finalityVotesHeld);
+                        mine.Remove(stale);
                     }
                     conflicting = mine.Where(r => ConflictsWith(vote, textHash, r)).OrderBy(r => r.TargetEpoch).ThenBy(r => r.Id, StringComparer.Ordinal).ToList();
                     if (mine.Count(r => r.TargetEpoch == vote.TargetEpoch) < MaxFinalityTextsPerVoterEpoch)
@@ -829,9 +841,14 @@ namespace VerifiedXCore.Services
             var key = kind == SlashingEvidence.FinalityDoubleKind
                 ? SlashingEvidence.OffenceKey(vote.Voter, kind, vote.TargetEpoch)
                 : SlashingEvidence.OffenceKey(vote.Voter, kind, Math.Max(kept.TargetEpoch, vote.TargetEpoch), Math.Min(kept.TargetEpoch, vote.TargetEpoch));
+            DropIfStale(key);
             if (Held(key) || !Room(vote.Voter)) return;
             if (TextOf(kept) is not { } other || !FinalityVote.TryParse(other.Text, out var otherVote, out _)) return;
             if (SlashingEvidence.FinalityOffenceKey(vote.Voter, kind, otherVote!, vote) != key) return;
+            // A vote naming another epoch of this chain than its target's (one made before a release raised the chain's epoch)
+            // is never evidence with any vote on this release. Kept as a pair, it held the offence's place: a seat's vote and its
+            // re-vote after the raise were kept, and a real double vote of the re-traversed epoch was passed over as held.
+            if (!NamesItsTargetsChain(otherVote) || !NamesItsTargetsChain(vote)) return;
             var evidence = new JObject
             {
                 ["Kind"] = kind, ["Signer"] = vote.Voter,
@@ -847,6 +864,42 @@ namespace VerifiedXCore.Services
             var (lower, higher) = (Math.Min(otherVote!.TargetEpoch, vote.TargetEpoch), Math.Max(otherVote.TargetEpoch, vote.TargetEpoch));
             Keep(key, vote.Voter, kind, FinalityVote.HeightOf(lower), FinalityVote.HeightOf(higher), evidence, finding == null ? refusal : null);
         }
+
+        /// <summary>
+        /// Drops the finality pair kept under <paramref name="key"/> when one of its votes no longer names its target's chain epoch
+        /// (a release raised the epoch after the pair was kept): it is never evidence on this release, and kept, it held the
+        /// offence's place against a real double vote of the re-traversed epoch.
+        /// </summary>
+        private static void DropIfStale(string key)
+        {
+            var pairs = Pairs();
+            if (pairs == null) return;
+            lock (PairLock)
+            {
+                var held = pairs.FindById(key);
+                if (held == null || string.IsNullOrEmpty(held.Evidence)) return;
+                try
+                {
+                    var evidence = Newtonsoft.Json.Linq.JObject.Parse(held.Evidence);
+                    foreach (var side in new[] { "A", "B" })
+                        if (FinalityVote.TryParse(evidence[side]?["Text"]?.Value<string>(), out var v, out _) && !NamesItsTargetsChain(v!))
+                        {
+                            pairs.Delete(key);
+                            LogUtility.Log($"The finality pair {key} names another epoch of this chain than its target's: dropped.", "EvidenceWatcher.DropIfStale()");
+                            return;
+                        }
+                }
+                catch { /* kept as it is: read again next time */ }
+            }
+        }
+
+        /// <summary>Whether a kept vote's text names another epoch of this chain than its target's (false when its text is let go).</summary>
+        private static bool NamesAnotherEpoch(WatchedFinalityVote kept) =>
+            !string.IsNullOrEmpty(kept.Text) && FinalityVote.TryParse(kept.Text, out var v, out _) && !NamesItsTargetsChain(v!);
+
+        /// <summary>Whether a finality vote names the chain (and its epoch) of its target's checkpoint height, as evidence requires.</summary>
+        private static bool NamesItsTargetsChain(FinalityVote v) =>
+            v.ChainId == ConsensusMessageFormatter.ChainIdAt(FinalityVote.HeightOf(v.TargetEpoch));
 
         /// <summary>Test seam: how many finality votes are kept on disk, and how many of them keep their text.</summary>
         internal static (int Kept, int WithText) FinalityVotesHeldForTests()
@@ -1084,6 +1137,9 @@ namespace VerifiedXCore.Services
                 .Take(MaxTriedPerTick).ToList();
             foreach (var pair in due)
             {
+                // A finality pair kept before a release raised the chain's epoch is never sent: dropped here, its key is free.
+                DropIfStale(pair.Key);
+                if (pairs.FindById(pair.Key)?.Evidence != pair.Evidence) continue;
                 var (sent, tryAnother) = await SubmitAsync(pairs, pair, account, nowUtc);
                 if (sent != null || !tryAnother) return sent;
             }
@@ -1100,7 +1156,7 @@ namespace VerifiedXCore.Services
             if (wallet == null || key == null)
             {
                 pair.LastRefusal = $"No key for {account} in this node's wallet.";
-                pairs.Update(pair);
+                UpdateIfSame(pairs, pair);
                 return (null, false);
             }
             var evidence = ConsensusData.ParseObjectNoDates(pair.Evidence, Tip + 1);
@@ -1112,27 +1168,45 @@ namespace VerifiedXCore.Services
             {
                 if (verdict.RefusedForGood)
                 {
-                    pairs.Delete(pair.Key);
+                    DeleteIfSame(pairs, pair);
                     ErrorLogUtility.LogError($"Evidence {pair.Key} is refused for good and dropped: {why}", "EvidenceWatcher.SubmitAsync()");
                     return (null, true);
                 }
                 pair.LastRefusal = why;
-                pairs.Update(pair);
+                UpdateIfSame(pairs, pair);
                 return (null, true);
             }
             if (await TransactionData.SubmitOwnTransaction(tx, account, tx.Fee + tx.Amount) is { } notSent)
             {
                 pair.LastRefusal = notSent;
-                pairs.Update(pair);
+                UpdateIfSame(pairs, pair);
                 return (null, false);
             }
             pair.Submissions++;
             pair.LastTransactionHash = tx.Hash;
             pair.LastRefusal = "";
-            pairs.Update(pair);
+            UpdateIfSame(pairs, pair);
             Interlocked.Increment(ref _submissions);
             LogUtility.Log($"Evidence {pair.Key} sent as {tx.Hash} (send {pair.Submissions}).", "EvidenceWatcher.SubmitAsync()");
             return (tx.Hash, false);
+        }
+
+        /// <summary>
+        /// Writes back a pair a send read, only when the pair kept under its key is still that one (the same evidence): another
+        /// flow may have replaced it meanwhile (a stale pair dropped for a new one of the raised epoch), and the old copy written
+        /// back would overwrite the new evidence. Checked and written under the lock replacements take.
+        /// </summary>
+        private static void UpdateIfSame(ILiteCollection<WatchedPair> pairs, WatchedPair pair)
+        {
+            lock (PairLock)
+                if (pairs.FindById(pair.Key) is { } kept && kept.Evidence == pair.Evidence) pairs.Update(pair);
+        }
+
+        /// <summary>As <see cref="UpdateIfSame"/>, for a pair refused for good: deleted only when it is still the one kept.</summary>
+        private static void DeleteIfSame(ILiteCollection<WatchedPair> pairs, WatchedPair pair)
+        {
+            lock (PairLock)
+                if (pairs.FindById(pair.Key) is { } kept && kept.Evidence == pair.Evidence) pairs.Delete(pair.Key);
         }
 
         /// <summary>The watcher's counters, for the consensus state route.</summary>

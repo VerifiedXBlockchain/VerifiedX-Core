@@ -185,6 +185,33 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The same block signed twice under one chain epoch raises the same-hash alarm; signed again after a release raised the
+        /// chain's epoch (an honest re-sign under the new chain id) it does not.
+        /// </summary>
+        [Fact]
+        public async Task TheSameBlockResignedUnderARaisedEpoch_RaisesNoSameHashAlarm()
+        {
+            await StartTheChain(3);
+            await Advance(3);
+            EvidenceWatcher.ForgetForTests();
+            var k = _members[1];
+            var h = Tip + 1;
+            var prior = Globals.ChainEpochList;
+            try
+            {
+                var before = Text(h, 3, 1_000);
+                Globals.ChainEpochList = ChainEpochs.Parse($"{h}:1");
+                var after = Text(h, 3, 1_001);
+                Assert.NotEqual(before, after);
+                EvidenceWatcher.Compare(h, k.Address, Att(k, before), Att(k, after));
+                Assert.Equal(0, EvidenceWatcher.SameHashAlarms);
+                EvidenceWatcher.Compare(h, k.Address, Att(k, after), Att(k, Text(h, 3, 1_002)));     // twice under one epoch
+                Assert.Equal(1, EvidenceWatcher.SameHashAlarms);
+            }
+            finally { Globals.ChainEpochList = prior; }
+        }
+
+        /// <summary>
         /// The attestation store shows the watcher each caster's texts at a height: two blocks not a released re-sign become a
         /// pair kept on disk, a released re-sign does not, and two texts for one block raise the alarm once. The tick sends the
         /// pair from this node's account, one at a time, again after the interval, and forgets it once recorded. Below the
