@@ -167,7 +167,8 @@ namespace VerifiedXCore.Tests
             int Check(long block) => ReopenUnlocksTheChainLost(block,
                 redeemed: burn => burn == held.BaseBurnTxHash || burn == settled.BaseBurnTxHash ? true : burn == unread.BaseBurnTxHash ? null : burn == missingOnce.BaseBurnTxHash ? missingOnceIsBack : false,
                 inMempool: tx => tx == backInMempool.CompletionVfxTxHash,
-                stateIsSettled: () => true);
+                stateIsSettled: () => true,
+                redeemedAt: burn => ProcessedBurnForTests(burn)?.RedemptionSeenAtBlock is long seen && seen > 0 ? seen : null); // held where it was seen
 
             Assert.Equal(0, Check(B)); // first found missing: noted only
             missingOnceIsBack = true;      // a read that came back empty once, the redemption is there again
@@ -205,6 +206,24 @@ namespace VerifiedXCore.Tests
         /// that removed the unlock and nobody voted on it again. From the enforce height it ends once the block it was seen at
         /// is final, the depth below which nothing rolls the node back.
         /// </summary>
+        /// <summary>
+        /// A redemption the chain holds whose block could not be read is not judged by the block it was seen at: a later block
+        /// may hold it now, and the first one's finality says nothing of that. It stays watched until a read finds its block.
+        /// </summary>
+        [Fact]
+        public void ARedemptionWhoseBlockCouldNotBeRead_StaysWatched()
+        {
+            var record = Track(41, BurnExitType.VfxPoolUnlock, BurnExitStatus.Complete, r => { r.RedemptionSeenAtBlock = 1_000; r.CompletionVfxTxHash = "unlock-2"; });
+            long? at = null;
+            int Check(long block) => ReopenUnlocksTheChainLost(block, redeemed: _ => true, inMempool: _ => false, stateIsSettled: () => true, redeemedAt: _ => at);
+
+            Assert.Equal(0, Check(1_000 + RedemptionWatchBlocks + 1));
+            Assert.Equal(1_000, record.RedemptionSeenAtBlock);                               // not let go on an unread height
+            at = 1_000;
+            Assert.Equal(0, Check(1_000 + RedemptionWatchBlocks + 2));
+            Assert.Equal(0, record.RedemptionSeenAtBlock);                                   // read: over
+        }
+
         [Fact]
         public void FromTheEnforceHeight_AnUnlockIsWatchedUntilItsBlockIsFinal()
         {
@@ -217,7 +236,7 @@ namespace VerifiedXCore.Tests
                     BlockData.GetBlocks().Insert(new Block { Height = 0, Hash = "genesis-" + _run, Transactions = new List<Transaction>() });
                 var record = Track(30, BurnExitType.VfxPoolUnlock, BurnExitStatus.Complete, r => { r.RedemptionSeenAtBlock = 990; r.CompletionVfxTxHash = "tx"; });
                 var held = true;
-                int Check(long block) => ReopenUnlocksTheChainLost(block, redeemed: _ => held, inMempool: _ => false, stateIsSettled: () => true);
+                int Check(long block) => ReopenUnlocksTheChainLost(block, redeemed: _ => held, inMempool: _ => false, stateIsSettled: () => true, redeemedAt: _ => held ? 990L : null);
 
                 // 600 blocks on, nothing final: still watched though the chain holds it.
                 Assert.Equal(0, Check(990 + 600));
