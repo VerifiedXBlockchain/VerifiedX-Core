@@ -296,6 +296,7 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// This node took a block two hours ago, followed a branch above it, and rolled back to it (fork recovery). The block it
         /// then takes on top of it reads no stall: the time it spent on the branch it left is no stand of the chain at that block.
+        /// With no time of its own for the block it rolled back to, the reading is undecided: not refused, and no rung opened.
         /// </summary>
         [Fact]
         public async Task ABlockTakenAgainAfterARollback_ReadsNoStall()
@@ -313,13 +314,15 @@ namespace VerifiedXCore.Tests
             await AsValidator(Signers[0], async () =>
             {
                 await Task.CompletedTask;
-                Assert.Contains($"did not stall at {kept}", VreeElection.NeverOpenedRefusal(RungOf(kept + 1, 0)));
+                Assert.Null(VreeElection.NeverOpenedRefusal(RungOf(kept + 1, 0), out var openRung, out var undecided));
+                Assert.True(undecided);
+                Assert.Equal(-1, openRung);
             });
         }
 
         /// <summary>
         /// A synced node that fell behind (its peers are five blocks past it) catches up: the blocks it takes then are not
-        /// noted as taken while following the chain, so the time it was behind reads as no stall.
+        /// noted as taken while following the chain, so the time it was behind reads as no stall: undecided, with no rung opened.
         /// </summary>
         [Fact]
         public async Task CatchingUpAfterFallingBehind_ReadsNoStall()
@@ -339,7 +342,9 @@ namespace VerifiedXCore.Tests
                 await AsValidator(Signers[0], async () =>
                 {
                     await Task.CompletedTask;
-                    Assert.Contains($"did not stall at {behind}", VreeElection.NeverOpenedRefusal(RungOf(behind + 1, 0)));
+                    Assert.Null(VreeElection.NeverOpenedRefusal(RungOf(behind + 1, 0), out var openRung, out var undecided));
+                    Assert.True(undecided);
+                    Assert.Equal(-1, openRung);
                 });
             }
             finally { Globals.Nodes.TryRemove(peer, out _); }
@@ -348,8 +353,8 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// A synced node that fell behind takes the tip while its peers are five blocks past it, long after the block before was
         /// made, and then loses that peer before the next block. The tip is read up to its own time, not to when this node took
-        /// it: the lag of a node catching up is no stall, and a lone text for that block's election, through the probe route,
-        /// is not kept.
+        /// it: the lag of a node catching up opens no rung. With no time of its own for the tip the reading is undecided, so a
+        /// lone text for that block's election, through the probe route, is kept in its elector's share, holding no room.
         /// </summary>
         [Fact]
         public async Task AtTheTip_ANodeCatchingUpReadsNoStall()
@@ -370,10 +375,12 @@ namespace VerifiedXCore.Tests
                 var elector = Signers[2];
                 await AsValidator(Signers[0], async () =>
                 {
-                    Assert.Contains($"did not stall at {Tip - 1}", VreeElection.NeverOpenedRefusal(RungOf(Tip, 0)));
+                    Assert.Null(VreeElection.NeverOpenedRefusal(RungOf(Tip, 0), out var openRung, out var undecided));
+                    Assert.True(undecided);
+                    Assert.Equal(-1, openRung);
                     await Probe(SignedBy(RungOf(Tip, 0), elector));
                 });
-                Assert.Equal(0, ElectionTextsOf(elector));
+                Assert.Equal(1, ElectionTextsOf(elector));
             }
             finally { Globals.Nodes.TryRemove(peer, out _); }
         }
@@ -413,7 +420,8 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// For the block at the tip, the stand is read up to when this node took it, as it noted that while following the chain.
         /// A node that restarted holds no such time (startup forgets them): a lone text for the block before the tip is then read
-        /// up to the tip's own time, and a chain that moved on there in a second is no stall, however long the node was down.
+        /// up to the tip's own time, and a chain that moved on there in a second opens no rung, however long the node was down;
+        /// with no times of its own the reading is undecided, so the text is kept in its elector's share, holding no room.
         /// Once this node has taken the tip itself, long after the block before it, the same text is kept. A rollback forgets the
         /// time of the block it rolls back to.
         /// </summary>
@@ -429,12 +437,17 @@ namespace VerifiedXCore.Tests
             await AsValidator(Signers[0], async () =>
             {
                 VreeElection.ForgetArrivalsFrom(0);   // as at a start (StartupService.SetLastBlock)
-                Assert.Contains($"did not stall at {Tip - 1}", VreeElection.NeverOpenedRefusal(RungOf(Tip, 0)));
+                Assert.Null(VreeElection.NeverOpenedRefusal(RungOf(Tip, 0), out var openRung, out var undecided));
+                Assert.True(undecided);
+                Assert.Equal(-1, openRung);
                 await Probe(SignedBy(RungOf(Tip, 0), first));
-                Assert.Equal(0, ElectionTextsOf(first));
+                Assert.Equal(1, ElectionTextsOf(first));
 
                 // This node took the tip now, following the chain, 1,000 s after the block before it was crafted.
                 VreeElection.NoteArrival(Tip, TimeUtil.GetTime());
+                Assert.Null(VreeElection.NeverOpenedRefusal(RungOf(Tip, 0), out openRung, out undecided));
+                Assert.False(undecided);
+                Assert.True(openRung >= 0);
                 await Probe(SignedBy(RungOf(Tip, 0), second));
                 Assert.Equal(1, ElectionTextsOf(second));
 
@@ -444,7 +457,9 @@ namespace VerifiedXCore.Tests
                 Assert.True(await BlockRollbackUtility.RollbackBlocksFast(1));
                 Assert.Null(VreeElection.ArrivalAt(rolledBack));
                 Assert.Null(VreeElection.ArrivalAt(Tip));
-                Assert.Contains($"did not stall at {Tip - 1}", VreeElection.NeverOpenedRefusal(RungOf(Tip, 0)));
+                Assert.Null(VreeElection.NeverOpenedRefusal(RungOf(Tip, 0), out openRung, out undecided));
+                Assert.True(undecided);
+                Assert.Equal(-1, openRung);
             });
         }
 

@@ -1230,25 +1230,41 @@ namespace VerifiedXCore.Services
         /// also read as this node saw it: from when it took E - 1 as its tip to when it took E (<see cref="NoteArrival"/>,
         /// while following the chain, within the window, since this process started); the longer reading counts, so producers that stamp the blocks
         /// after a stall at its start hide it only from a node that was not following the chain through it.</para>
+        /// <para>Undecided, so not refused: a reading of a block this node holds when it did not note when it took E - 1 and E
+        /// itself (it was not following the chain then, or it restarted since). The block times alone then decide nothing
+        /// against the record: a stall the blocks read short may have been stamped short, and a node cannot tell an honestly
+        /// short gap from one stamped so. Block times still give the rungs a stall opened (<paramref name="openRung"/>), which
+        /// never read past what the chain stood, but a text kept on an undecided reading alone holds no room of its own in the
+        /// evidence watcher's store: it is kept in its elector's share, and in a full store gives way first to texts of electors
+        /// holding fewer. A node with its own arrival times reads as it did.</para>
         /// <para>Not refused: a record this node holds or its own block at E carries, and rung 0 of a rotation, which opens
         /// at the lapse with no stall. Refused: a record above the next block (this node does not hold the block its stall is
         /// at), and one whose blocks this node does not hold (it cannot be judged here, as <see cref="OwnChainCarries"/> cannot).</para>
         /// </summary>
-        public static string? NeverOpenedRefusal(CasterMembershipRecord? r) => NeverOpenedRefusal(r, out _);
+        public static string? NeverOpenedRefusal(CasterMembershipRecord? r) => NeverOpenedRefusal(r, out _, out _);
 
         /// <summary>As <see cref="NeverOpenedRefusal(CasterMembershipRecord?)"/>, and the highest rung signed in the record's epoch by rule 6, read for every record whose blocks this node holds, also one it does not refuse for another reason (-1 when the stand opened no election, or cannot be read).</summary>
-        public static string? NeverOpenedRefusal(CasterMembershipRecord? r, out int openRung)
+        public static string? NeverOpenedRefusal(CasterMembershipRecord? r, out int openRung) => NeverOpenedRefusal(r, out openRung, out _);
+
+        /// <summary>
+        /// As <see cref="NeverOpenedRefusal(CasterMembershipRecord?, out int)"/>; <paramref name="undecided"/> when the record is
+        /// not refused only because this node has no arrival times of its own for the stall, and the block times read its rung
+        /// as never opened.
+        /// </summary>
+        public static string? NeverOpenedRefusal(CasterMembershipRecord? r, out int openRung, out bool undecided)
         {
             openRung = -1;
+            undecided = false;
             if (r == null || !IsElectionRecord(r)) return null;
             var tip = Globals.LastBlock;
             var effective = r.EffectiveFromHeight;
             if (tip == null || tip.Height < 0 || !Active(effective)) return null;
-            var refusal = StandRefusal(r, tip, out openRung, out var carrier);
+            var refusal = StandRefusal(r, tip, out openRung, out var carrier, out var fromBlockTimesAlone);
             // Measured first, so the rungs a stall opened are known for the records that open their epoch whatever it reads.
             if (refusal == null || (r.ChangeType == ScheduledRotationChangeType && r.Rung == 0)) return null;
             if (CasterMembershipStore.GetBySeq(r.RecordSeq) is { } held && string.Equals(held.RecordHash, r.RecordHash, StringComparison.OrdinalIgnoreCase)) return null;
             if (carrier?.MembershipRecord != null && string.Equals(carrier.MembershipRecord.RecordHash, r.RecordHash, StringComparison.OrdinalIgnoreCase)) return null;
+            if (fromBlockTimesAlone) { undecided = true; return null; }
             return refusal;
         }
 
@@ -1256,12 +1272,14 @@ namespace VerifiedXCore.Services
         /// The stall reading of <see cref="NeverOpenedRefusal(CasterMembershipRecord?, out int)"/>: why the tip did not stand long
         /// enough at the block before <paramref name="r"/>'s effective height for its rung, or null; <paramref name="openRung"/> is
         /// the highest rung signed there by rule 6 when the stand opened an election (-1 otherwise); <paramref name="carrier"/>
-        /// this node's block at the effective height, when it holds one at or below the tip.
+        /// this node's block at the effective height, when it holds one at or below the tip; <paramref name="fromBlockTimesAlone"/>
+        /// when the refusal reads a stall of blocks this node holds from their times only, with no arrival time of its own.
         /// </summary>
-        private static string? StandRefusal(CasterMembershipRecord r, Block tip, out int openRung, out Block? carrier)
+        private static string? StandRefusal(CasterMembershipRecord r, Block tip, out int openRung, out Block? carrier, out bool fromBlockTimesAlone)
         {
             openRung = -1;
             carrier = null;
+            fromBlockTimesAlone = false;
             var effective = r.EffectiveFromHeight;
             var rotation = r.ChangeType == ScheduledRotationChangeType;
             if (effective > tip.Height + 1) return $"this node does not hold block {effective - 1}, where its stall would be";
@@ -1287,6 +1305,7 @@ namespace VerifiedXCore.Services
                 ? Math.Min(tookNext - tookStall, SlashingEvidence.WindowBlocks * Globals.BlockTime / 1_000) : null;   // a clock jump is believed no further than the window
             if ((stalled == null || arrived == null) && seen == null) return $"this node does not hold the blocks at {effective - 1} to {effective + 1}";
             stood = Math.Max(stalled != null && arrived != null ? arrived.Value - stalled.Timestamp : 0, seen ?? 0);
+            fromBlockTimesAlone = seen == null;
             if (stood < ElectSeconds) return $"the chain did not stall at {effective - 1}: it stood {stood}s there, and an election opens at {ElectSeconds}s";
             var open = ClockRungAt(stood, rotation);
             openRung = open + 1;

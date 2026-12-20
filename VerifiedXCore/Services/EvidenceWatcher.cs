@@ -167,15 +167,37 @@ namespace VerifiedXCore.Services
         /// <summary>The least room the store holds for each elector of an epoch (below Globals.SeatRolesHeight every eligible validator is one).</summary>
         public const int ElectionTextsPerElector = 8;
 
+        /// <summary>
+        /// The most rungs of one epoch kept for one elector, and the most room an epoch holds for each of its electors. Past it
+        /// an elector's text for that epoch is compared with the one held for its rung, so a second text whose first is held
+        /// still pairs, but is not kept: higher rungs of one elector do not grow the store, as past
+        /// <see cref="MaxFinalityVotes"/>. A rung opens every minute after five of stall, so this is over an hour of stall.
+        /// </summary>
+        public const int MaxElectionRungsPerElector = 64;
+
+        /// <summary>
+        /// The most the store holds above its least size, whatever the epochs it holds texts of: every elector an epoch can
+        /// have (FrostDkgAttestation.MaxParticipants) at <see cref="MaxElectionRungsPerElector"/> each (32,768).
+        /// </summary>
+        public const long MaxElectionTextsAboveFloor = (long)VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.MaxParticipants * MaxElectionRungsPerElector;
+
         /// <summary>Test seams: a whole store of this size; a smaller least size than <see cref="MaxElectionTexts"/>.</summary>
         internal static int? MaxElectionTextsForTests, ElectionTextsFloorForTests;
 
         /// <summary>The room the store holds for an epoch with <paramref name="electors"/> electors whose rungs up to <paramref name="openRung"/> opened.</summary>
-        private static long EpochRoom(int electors, int openRung) => (long)electors * Math.Max(ElectionTextsPerElector, openRung + 2);
+        private static long EpochRoom(int electors, int openRung) =>
+            (long)electors * Math.Min(MaxElectionRungsPerElector, Math.Max(ElectionTextsPerElector, openRung + 2));
 
-        /// <summary>The store's size: its least, or the room of the epochs it holds texts of, added up, with <paramref name="more"/> for a new one.</summary>
-        private static long ElectionTextsCap(ElectionTally tally, long more = 0) =>
-            MaxElectionTextsForTests ?? Math.Max(ElectionTextsFloorForTests ?? MaxElectionTexts, tally.Room + more);
+        /// <summary>
+        /// The store's size: its least, or the room of the epochs it holds texts of, added up, with <paramref name="more"/> for a
+        /// new one, never more than <see cref="MaxElectionTextsAboveFloor"/> above its least.
+        /// </summary>
+        private static long ElectionTextsCap(ElectionTally tally, long more = 0)
+        {
+            if (MaxElectionTextsForTests is { } whole) return whole;
+            long floor = ElectionTextsFloorForTests ?? MaxElectionTexts;
+            return Math.Max(floor, Math.Min(tally.Room + more, floor + MaxElectionTextsAboveFloor));
+        }
 
         /// <summary>The most voters a finality link has: P is at most this many seats (ValidatorSeats.MaxSeats as released).</summary>
         public const int MaxFinalityVoters = VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.MaxParticipants;
@@ -237,12 +259,17 @@ namespace VerifiedXCore.Services
         {
             public readonly Dictionary<string, int> Signers = new(StringComparer.Ordinal);
             public readonly Dictionary<string, (long Cap, int Rows)> Epochs = new(StringComparer.Ordinal);
+            /// <summary>The rows of each signer in each epoch (<see cref="RowsOf"/>).</summary>
+            private readonly Dictionary<(string Signer, string Epoch), int> _signerEpochs = new();
             public int Rows;
             public long Room;
+
+            public int RowsOf(string signer, string epoch) => _signerEpochs.TryGetValue((signer, epoch), out var n) ? n : 0;
 
             public void Add(string signer, string epoch, long cap)
             {
                 Signers[signer] = Signers.TryGetValue(signer, out var n) ? n + 1 : 1;
+                _signerEpochs[(signer, epoch)] = RowsOf(signer, epoch) + 1;
                 var e = Epochs.TryGetValue(epoch, out var held) ? held : (Cap: 0L, Rows: 0);
                 if (cap > e.Cap) Room += cap - e.Cap;
                 Epochs[epoch] = (Math.Max(e.Cap, cap), e.Rows + 1);
@@ -252,6 +279,8 @@ namespace VerifiedXCore.Services
             public void Remove(string signer, string epoch)
             {
                 if (Signers.TryGetValue(signer, out var n)) { if (n <= 1) Signers.Remove(signer); else Signers[signer] = n - 1; }
+                var inEpoch = RowsOf(signer, epoch);
+                if (inEpoch <= 1) _signerEpochs.Remove((signer, epoch)); else _signerEpochs[(signer, epoch)] = inEpoch - 1;
                 if (Epochs.TryGetValue(epoch, out var e))
                 {
                     if (e.Rows <= 1) { Epochs.Remove(epoch); Room -= e.Cap; }
@@ -578,7 +607,9 @@ namespace VerifiedXCore.Services
         /// for the epoch and rung (see <see cref="MaxElectionTexts"/>, until its window passes), so a later record with another
         /// text for one of them makes a pair, after a restart too. A text of a record that does not ratify is kept only for a
         /// rung that opened on this chain (VreeElection.NeverOpenedRefusal): one elector's lone texts for blocks the chain moved
-        /// through take no room. The routes that take records from peers refuse a record with fewer signatures than any
+        /// through take no room. On a reading this node cannot decide (it has no arrival times of its own for the stall) a lone
+        /// text is kept, holding no room of its own, in its elector's share; and an elector keeps at most
+        /// <see cref="MaxElectionRungsPerElector"/> rungs of an epoch, its later ones compared but not kept. The routes that take records from peers refuse a record with fewer signatures than any
         /// election ratifies with before verifying any (VreeElection.IncomingRefusal); a record a relayed block carries is
         /// judged by the block's own check, and reaches here as it did. Nothing is verified here:
         /// a record whose content is not the rung, or whose signatures do not verify, leaves nothing, and costs nothing more.
@@ -599,8 +630,11 @@ namespace VerifiedXCore.Services
                 var bare = WithoutSignatures(record);
                 // Two thirds of the electorate each checked the stall before they signed: a record that ratifies opened.
                 var ratified = verified.Count >= epoch.RatifyNeeded;
-                // The rungs its stall opened size the store for a ratified record too.
-                var opened = VreeElection.NeverOpenedRefusal(record, out var openRung) == null || ratified;
+                // The rungs its stall opened size the store for a ratified record too. A lone text kept on an undecided reading
+                // (no arrival times of this node's own, and the block times read no such rung) holds no room of its own: it
+                // is kept in its elector's share of the room the store already holds.
+                var opened = VreeElection.NeverOpenedRefusal(record, out var openRung, out var undecided) == null || ratified;
+                var roomFor = undecided && !ratified && openRung < 0 ? 0 : EpochRoom(epoch.Electors.Count, openRung);
                 foreach (var sig in verified.Take(epoch.RatifyNeeded))
                 {
                     if (string.IsNullOrEmpty(sig?.SignerAddress) || string.IsNullOrEmpty(sig.Signature) || !epoch.Electors.ContainsKey(sig.SignerAddress)) continue;
@@ -620,7 +654,9 @@ namespace VerifiedXCore.Services
                         {
                             if (!opened) continue;
                             var tally = Tally(elections);
-                            var room = EpochRoom(epoch.Electors.Count, openRung);
+                            // Past its cap in the epoch an elector's text is compared (above: nothing is held for this rung) but not kept.
+                            if (tally.RowsOf(sig.SignerAddress, epochHash) >= MaxElectionRungsPerElector) continue;
+                            var room = roomFor;
                             tally.Raise(epochHash, room);
                             if (tally.Rows >= ElectionTextsCap(tally, tally.Epochs.ContainsKey(epochHash) ? 0 : room))
                             {
