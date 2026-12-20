@@ -1,6 +1,7 @@
 using System.Linq;
 using System.Threading.Tasks;
 using VerifiedXCore.Bitcoin.FROST;
+using VerifiedXCore.Models.SmartContracts;
 using VerifiedXCore.Data;
 using VerifiedXCore.Services;
 using Xunit;
@@ -82,9 +83,25 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(FrostDkgAttestation.CeremoniesStoppedReason, FrostDkgAttestation.PreCeremonyShortfall(8, isS3C: false, s3cPoolSize: 0));
                 Assert.True(ValidatorSeats.CeremoniesStoppedAt(100, countLeaving: true));
 
-                // A re-key is not stopped by them, at the leader or in consensus.
+                // A re-key is not stopped by them, at the leader or in consensus: the eight that stay re-key a vault.
                 Assert.Null(FrostDkgAttestation.PreCeremonyShortfall(8, isS3C: false, s3cPoolSize: 0, rekey: true));
                 Assert.False(ValidatorSeats.CeremoniesStoppedAt(100));
+                var rekeyUid = NewUid();
+                var vault = NewUid();
+                var addresses = eight.Select(p => p.Address).ToList();
+                var t = FrostDkgAttestation.RekeyThreshold(addresses.Count);
+                var attestations = eight.Select(v => new FrostDkgAttestation.Attestation
+                {
+                    ValidatorAddress = v.Address,
+                    Signature = SignatureService.CreateSignature(FrostDkgAttestation.Message(rekeyUid, _groupKey, _address, _minter.Address, t, addresses, rekeyOf: vault), v.Key, v.Pub),
+                });
+                var rekey = new TokenizationV2Feature
+                {
+                    DepositAddress = _address, FrostGroupPublicKey = _groupKey, ValidatorAddressesSnapshot = addresses,
+                    DKGProof = FrostDkgAttestation.BuildProof(rekeyUid, _groupKey, _address, _minter.Address, t, addresses, attestations),
+                };
+                Assert.Null(FrostDkgAttestation.Validate(rekey, rekeyUid, _minter.Address,
+                    () => VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.GetActiveValidatorsAt(99), rekeyOf: vault, judgedAt: 100));
 
                 // One seat leaving leaves nine of ten: 90% exactly, and the nine make a key.
                 seats.Upsert(new ValidatorSeatRow { Address = _public[8].Address, State = SeatState.Seat });
