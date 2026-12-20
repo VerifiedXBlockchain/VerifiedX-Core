@@ -105,13 +105,13 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// The coin and key lookups one block start makes: today one coin lookup and one key lookup for every input of every
-        /// pinned withdrawal, for every waiting request past its window (requests x pins of each), and one read of the
-        /// vault's keys per request. A fix that tests the fee rate first or keeps each pin's key once per vault and pass
-        /// lowers <see cref="ExpectedCoinLookups"/> and <see cref="ExpectedKeyLookups"/>; tighten them with it.
+        /// The coin and key lookups one block start makes. The pins that pay more than the waiting requests are passed over on
+        /// their fee rate alone, with no lookup; the one low-fee pin's key is read once for the vault (one coin lookup and one
+        /// key lookup for its one input), not once per request; and the vault's current key is read once per request.
+        /// Before, every input of every pin was looked up for every request: requests x pins of each.
         /// </summary>
-        private static long ExpectedCoinLookups(int requests, int pins) => (long)requests * pins;
-        private static long ExpectedKeyLookups(int requests, int pins) => (long)requests * pins + requests;
+        private static long ExpectedCoinLookups(int requests, int pins) => 1;
+        private static long ExpectedKeyLookups(int requests, int pins) => 1 + requests;
 
         [Theory]
         [InlineData(30, 100)]
