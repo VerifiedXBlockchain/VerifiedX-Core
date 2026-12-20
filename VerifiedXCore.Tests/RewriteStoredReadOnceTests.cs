@@ -208,12 +208,13 @@ namespace VerifiedXCore.Tests
         // ── What is never kept ──────────────────────────────────────────────────────────────────────────────────
 
         /// <summary>
-        /// A read the budget stops answers "no royalty" to the rule that caught it, and the stop refuses the transaction.
-        /// That answer is never kept: each judgment reads the body again. The answer of a read made without a budget is
-        /// kept for reads without one, but does not stand in for a read under the budget.
+        /// A read the budget stops answers "no royalty" to the rule that caught it, and the stop refuses the transaction. At
+        /// admission the stop is kept a short while (RefusedReadSeconds): the same stop refuses again without reading the body,
+        /// where each refused call read it in full. In a block it is never kept: each judgment reads the body again. The answer
+        /// of a read made without a budget is kept for reads without one, but does not stand in for a read under the budget.
         /// </summary>
         [Fact]
-        public async Task AStoppedRead_IsNeverKept_AndAnAnswerReadWithoutABudgetIsNotTakenUnderIt()
+        public async Task AStoppedRead_IsKeptBrieflyAtAdmissionOnly_AndAnAnswerReadWithoutABudgetIsNotTakenUnderIt()
         {
             var uid = NewUid();
             var stored = Stored(uid, Grown(uid));
@@ -224,33 +225,50 @@ namespace VerifiedXCore.Tests
             {
                 using var scope = Trillium.ContractReadScope.Begin(Gate);
                 LedgerIntegrityRules.RoyaltyUnchangedByRewrite(update, Gate);
+                Assert.StartsWith("Reading the code ", scope.Stopped);           // refused both times
+                Assert.Equal(1, Reads(stored));                                    // read once
+            }
+            for (var attempt = 1; attempt <= 2; attempt++)
+            {
+                using var clock = ContractClock.ForBlock(TimeUtil.GetTime(), Gate);  // in a block: read every time
+                using var scope = Trillium.ContractReadScope.Begin(Gate);
+                LedgerIntegrityRules.RoyaltyUnchangedByRewrite(update, Gate);
                 Assert.StartsWith("Reading the code ", scope.Stopped);
-                Assert.Equal(attempt, Reads(stored));
+                Assert.Equal(1 + attempt, Reads(stored));
             }
 
             // Without a budget the read finishes, and is kept for reads without one ...
             Assert.StartsWith(RoyaltyRefusal, LedgerIntegrityRules.RoyaltyUnchangedByRewrite(update, Gate - 1));
             Assert.StartsWith(RoyaltyRefusal, LedgerIntegrityRules.RoyaltyUnchangedByRewrite(update, Gate - 1));
-            Assert.Equal(3, Reads(stored));
+            Assert.Equal(4, Reads(stored));
 
-            // ... but under the budget the body is read again, and stopped again.
+            // ... but under the budget in a block the body is read again, and stopped again.
+            using (var clock = ContractClock.ForBlock(TimeUtil.GetTime(), Gate))
             using (var scope = Trillium.ContractReadScope.Begin(Gate))
             {
                 LedgerIntegrityRules.RoyaltyUnchangedByRewrite(update, Gate);
                 Assert.StartsWith("Reading the code ", scope.Stopped);
-                Assert.Equal(4, Reads(stored));
+                Assert.Equal(5, Reads(stored));
             }
 
-            // Through VerifyTX: refused by the budget on every attempt, at admission and in a block.
+            // Through VerifyTX: refused by the budget on every attempt, at admission and in a block. Every rule that reads the
+            // body (whether it is a vault's, before its royalty) takes the kept stop at admission: the body is read at most
+            // once at admission over all the attempts, and in a block on each one.
             TipAtGate();
+            long admissionReads = 0;
             for (var attempt = 0; attempt < 3; attempt++)
             {
+                var before = Reads(stored);
                 var (ok, why) = await Admit(Call("Update()", uid, "", _owner, _owner.Address));
                 Assert.False(ok, $"attempt {attempt}");
                 Assert.StartsWith(BudgetRefusal, why);
+                admissionReads += Reads(stored) - before;
+                Assert.True(admissionReads <= 1, $"read {admissionReads} times at admission by attempt {attempt}");
+                before = Reads(stored);
                 var (okBlock, whyBlock) = await InBlock(Call("Update()", uid, "", _owner, _owner.Address), Gate);
                 Assert.False(okBlock, $"attempt {attempt} in a block");
                 Assert.StartsWith(BudgetRefusal, whyBlock);
+                Assert.True(Reads(stored) > before, $"not read in a block on attempt {attempt}");
             }
         }
 

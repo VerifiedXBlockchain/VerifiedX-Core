@@ -206,18 +206,54 @@ namespace VerifiedXCore.Tests
             Assert.False(File.Exists(NFTAssetFileUtility.CreateNFTAssetPath("art.png", contract)));
         }
 
+        /// <summary>
+        /// With no room to keep the asset the beacon is not asked, and the download is not parked: it waits for room, is tried
+        /// again later without counting an attempt, and completes once room is freed. Parked, it stayed parked after the room
+        /// was freed.
+        /// </summary>
         [Fact]
-        public async Task NoRoomToKeepTheAsset_ParksTheDownloadAtOnce_WithoutAskingTheBeacon()
+        public async Task NoRoomToKeepTheAsset_WaitsForRoomWithoutAskingTheBeacon_AndCompletesOnceRoomIsFreed()
+        {
+            BeaconClient.MaxStoredAssetBytes = 0;
+            AssetStorage.ForgetCount();
+            var (id, contract) = Accepted();
+
+            for (var pass = 0; pass < AssetQueue.MaxDownloadAttempts + 2; pass++)
+                await PassWhenDue();
+
+            Assert.Equal(0, Row(id).Attempts);                                           // never counted, never parked
+            Assert.True(Row(id).NextAttempt > DateTime.UtcNow.AddMinutes(20));
+            Assert.False(Row(id).IsDownloaded);
+            Assert.Equal(0, _beacon.Requests);
+
+            BeaconClient.MaxStoredAssetBytes = long.MaxValue / 4;                        // room freed
+            AssetStorage.ForgetCount();
+            await PassWhenDue();
+            Assert.Equal(1, _beacon.Requests);
+            Assert.True(File.Exists(NFTAssetFileUtility.CreateNFTAssetPath("art.png", contract)));
+        }
+
+        /// <summary>
+        /// A pass is left uncounted only when every asset still missing was refused for want of room: one asset with no room
+        /// and another that fails otherwise (the beacon never has it ready) count each pass, and the download is parked
+        /// after the usual attempts instead of asking again forever.
+        /// </summary>
+        [Fact]
+        public async Task NoRoomForOneAsset_AndAnotherFailingOtherwise_CountsEachPass_AndParksAtTheLimit()
         {
             BeaconClient.MaxStoredAssetBytes = 0;
             AssetStorage.ForgetCount();
             var (id, _) = Accepted();
+            var row = Row(id);
+            row.MediaListJson = JsonConvert.SerializeObject(new List<string> { "art.png", "late.png" });
+            Queue().Update(row);
+            ClientCallService.BeaconFileReady = (_, asset, _) => Task.FromResult(asset != "late.png");
 
-            await PassWhenDue();
+            for (var pass = 0; pass < AssetQueue.MaxDownloadAttempts + 2; pass++)
+                await PassWhenDue();
 
-            Assert.Equal(AssetQueue.MaxDownloadAttempts, Row(id).Attempts);
+            Assert.Equal(AssetQueue.MaxDownloadAttempts, Row(id).Attempts);              // counted, and parked at the limit
             Assert.False(Row(id).IsDownloaded);
-            Assert.Equal(0, _beacon.Requests);
         }
 
         [Fact]

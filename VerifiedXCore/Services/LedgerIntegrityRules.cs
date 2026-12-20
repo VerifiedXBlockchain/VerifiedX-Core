@@ -1007,6 +1007,7 @@ namespace VerifiedXCore.Services
         internal static void ForgetStoredFeatureReads()
         {
             _storedFeatureReads.Clear();
+            SmartContractMain.ForgetRefusedReads();
             _timelessVerdicts.Clear();
         }
 
