@@ -248,6 +248,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // From Globals.DepthAtCreditHeight each new coin's depth is fixed from its block's credits as this whole report
             // leaves them (read before any coin of it is written), so outputs of one block written one by one all wait alike.
             Func<long, int>? depthOf = null;
+            var shallow = new HashSet<string>(StringComparer.Ordinal);
             var vaultMade = VaultMadeOutputs(outcome.Effects, vfxHeight);
             if (vfxHeight >= Globals.DepthAtCreditHeight)
             {
@@ -267,6 +268,24 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     backfillWaitsLongest && BtcDepositMaturity.ForCredit(CreditOf(h)) > BtcAttestRules.Depth ? BtcDepositMaturity.MostRequired
                     : BtcDepositMaturity.DepthAtCredit(h, CreditOf);
                 foreach (var h in pending.Keys.ToList()) depthOf(h);                       // every credit read before any write
+                // From ReportV3RemainderRulesHeight each Bitcoin block has a shallow budget of the usual tier (10 BTC): its new
+                // coins, smallest first, take the usual depth while what they hold stays within it, whatever else the block
+                // credited, so one large deposit no longer holds up the ordinary ones beside it. No more than the usual tier of a
+                // block is ever spendable at the usual depth, as for an ordinary block, so splitting a deposit gains nothing.
+                if (vfxHeight >= Globals.ReportV3RemainderRulesHeight)
+                    foreach (var block in outcome.Effects.Where(e => !e.IsSpend && !e.IsFreeze && !e.IsCoinbase && !vaultMade(e))
+                                 .GroupBy(e => e.BitcoinHeight))
+                    {
+                        if (VaultFigures.ShallowSats(block.Key, db) is not long used) break; // the totals are not built: none
+                        var room = BtcDepositMaturity.UsualTierSats - used;
+                        foreach (var e in block.GroupBy(e => e.Outpoint, StringComparer.Ordinal).Select(g => g.First())
+                                     .OrderBy(e => e.Sats).ThenBy(e => e.Outpoint, StringComparer.Ordinal))
+                        {
+                            if (e.Sats > room) break;                                       // smallest first: no larger one fits
+                            room -= e.Sats;
+                            shallow.Add(e.Outpoint);
+                        }
+                    }
                 // A block too large for one report comes in parts, each with its own credits: a later part of the forward scan
                 // raises what the block's earlier parts fixed. None of the block's coins is spendable before its last part
                 // moves the events-through height past it, so this makes no spendable coin young. A backfill never does it.
@@ -275,7 +294,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     {
                         var depth = depthOf(h);
                         foreach (var earlier in BtcAttestStore.CoinsCreatedIn(h, db)
-                                     .Where(c => !c.VaultMade && !c.IsCoinbase && c.RequiredDepthAtCredit > 0 && c.RequiredDepthAtCredit < depth)
+                                     .Where(c => !c.VaultMade && !c.IsCoinbase && c.ShallowBudget != true && c.RequiredDepthAtCredit > 0 && c.RequiredDepthAtCredit < depth)
                                      .OrderBy(c => c.Outpoint, StringComparer.Ordinal).ToList())
                         {
                             var raised = Clone(earlier);
@@ -324,6 +343,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     if (depthOf != null)
                         created.RequiredDepthAtCredit = created.IsCoinbase ? Math.Max(BtcAttestRules.Depth, BtcAttestRules.CoinbaseMaturity)
                             : created.VaultMade ? BtcAttestRules.Depth : depthOf(effect.BitcoinHeight);
+                    if (!created.IsCoinbase && !created.VaultMade && shallow.Remove(effect.Outpoint))
+                    {
+                        created.ShallowBudget = true;
+                        created.RequiredDepthAtCredit = BtcAttestRules.Depth;
+                        VaultFigures.AddShallow(effect.BitcoinHeight, effect.Sats, db);
+                    }
                     created.BacksNothing = vfxHeight >= Globals.CoinBacksHeight
                         && !BtcVaultKeys.Backs(created, BtcAttestStore.ScriptRowOfCoin(created, db), created.VaultMade && MadeFromBacking(outcome.Effects, effect, db), vfxHeight);
                     created.Status = BtcWithdrawals.SetHolders(created, db) ? VaultCoinStatus.Pinned : VaultCoinStatus.Unspent;
@@ -453,7 +478,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             IsCoinbase = c.IsCoinbase, SpentByTxid = c.SpentByTxid, SpentInHeight = c.SpentInHeight, PinnedToRef = c.PinnedToRef,
             AlsoPinnedTo = c.AlsoPinnedTo?.ToList(), ScriptHex = c.ScriptHex, LastModifiedHeight = c.LastModifiedHeight,
             CreditedAtVfxHeight = c.CreditedAtVfxHeight, VaultMade = c.VaultMade, BacksNothing = c.BacksNothing,
-            RequiredDepthAtCredit = c.RequiredDepthAtCredit,
+            RequiredDepthAtCredit = c.RequiredDepthAtCredit, ShallowBudget = c.ShallowBudget,
         };
     }
 }

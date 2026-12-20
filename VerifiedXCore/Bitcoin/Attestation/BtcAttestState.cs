@@ -191,6 +191,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// whose depth is worked out when read.
         /// </summary>
         public int RequiredDepthAtCredit { get; set; }
+        /// <summary>
+        /// From Globals.ReportV3RemainderRulesHeight: the coin took the usual depth from its Bitcoin block's shallow budget
+        /// (<see cref="BtcDepositMaturity.UsualTierSats"/> a block, smallest coins first), whatever else the block credited. A
+        /// later part of the block's report never raises it. Null otherwise, so a row of a coin credited before the height
+        /// reads, and commits, as it did.
+        /// </summary>
+        public bool? ShallowBudget { get; set; }
         public long LastModifiedHeight { get; set; }
     }
 
