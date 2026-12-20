@@ -51,6 +51,19 @@ namespace VerifiedXCore.Data
             return true;
         }
 
+        /// <summary>
+        /// Runs one asynchronous unit inside the gate. False when the stores are closing or closed: the unit did not run.
+        /// Hold a whole unit only when it is short and local; work that waits on the network or on peers between its reads
+        /// enters around each read instead, or a close waits for it.
+        /// </summary>
+        public static async System.Threading.Tasks.Task<bool> RunAsync(Func<System.Threading.Tasks.Task> unit)
+        {
+            if (!TryEnter()) return false;
+            try { await unit().ConfigureAwait(false); }
+            finally { Leave(); }
+            return true;
+        }
+
         /// <summary>Before the stores are disposed (DbContext.CloseDB): no new unit enters, and the units inside are waited for.</summary>
         internal static void CloseAndWait()
         {

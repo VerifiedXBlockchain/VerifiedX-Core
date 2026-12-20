@@ -249,7 +249,9 @@ namespace VerifiedXCore.Models.SmartContracts
 
         // Run as fire and forget from a block's incoming transactions: a fault in a call it cannot read is logged, never
         // left to end the process.
-        public static void EvolveNFT(Transaction tx) => VerifiedXCore.Utilities.SafeTask.Forget(EvolveNFTAsync(tx), "EvolvingFeature.EvolveNFT");
+        // Each runs on past the caller (block apply waits for it only so long): inside DbBackgroundWork, so closing the
+        // stores waits for it. While they are closing or closed the contract is not changed.
+        public static void EvolveNFT(Transaction tx) => VerifiedXCore.Utilities.SafeTask.Forget(VerifiedXCore.Data.DbBackgroundWork.RunAsync(() => EvolveNFTAsync(tx)), "EvolvingFeature.EvolveNFT");
 
         private static async Task EvolveNFTAsync(Transaction tx)
         {
@@ -325,7 +327,7 @@ namespace VerifiedXCore.Models.SmartContracts
         #endregion
 
         #region DevolveNFT
-        public static void DevolveNFT(Transaction tx) => VerifiedXCore.Utilities.SafeTask.Forget(DevolveNFTAsync(tx), "EvolvingFeature.DevolveNFT");
+        public static void DevolveNFT(Transaction tx) => VerifiedXCore.Utilities.SafeTask.Forget(VerifiedXCore.Data.DbBackgroundWork.RunAsync(() => DevolveNFTAsync(tx)), "EvolvingFeature.DevolveNFT");
 
         private static async Task DevolveNFTAsync(Transaction tx)
         {
@@ -403,7 +405,7 @@ namespace VerifiedXCore.Models.SmartContracts
         #endregion
 
         #region EvolveToSpecificStateNFT
-        public static void EvolveToSpecificStateNFT(Transaction tx) => VerifiedXCore.Utilities.SafeTask.Forget(EvolveToSpecificStateNFTAsync(tx), "EvolvingFeature.EvolveToSpecificStateNFT");
+        public static void EvolveToSpecificStateNFT(Transaction tx) => VerifiedXCore.Utilities.SafeTask.Forget(VerifiedXCore.Data.DbBackgroundWork.RunAsync(() => EvolveToSpecificStateNFTAsync(tx)), "EvolvingFeature.EvolveToSpecificStateNFT");
 
         private static async Task EvolveToSpecificStateNFTAsync(Transaction tx)
         {
