@@ -204,6 +204,10 @@ namespace VerifiedXCore.Tests
                 + $"{DbContext.DB_Mempool.GetCollection<Transaction>(DbContext.RSRV_TRANSACTION_POOL).Count():N0} left in the pool for the next block");
             _out.WriteLine($"machine: {Environment.ProcessorCount} cores, {System.Runtime.InteropServices.RuntimeInformation.OSDescription}, temp {Path.GetTempPath()}");
             Assert.Equal(sized, approved.Count);
+            // The cap takes the mints in order while their units stay within the producer's allowance: none of a body above
+            // it, and as many as fit of one within it.
+            var fit = admitted.Units > allowance ? 0 : (int)Math.Min(approved.Count, allowance / admitted.Units);
+            Assert.Equal(fit, kept.Count);
         }
     }
 }
