@@ -698,6 +698,7 @@ namespace VerifiedXCore.Services
                         // The span it closes stays on the row: an election judged at a height inside it still counts the stake.
                         if (height >= Globals.PathAuditRulesHeight)
                         {
+                            DropOutOfReach(row, height);
                             CloseSpan(row);
                             row.FundedSinceHeight = 0;
                         }
@@ -710,6 +711,7 @@ namespace VerifiedXCore.Services
                     var fresh = new ValidatorBondRow { Address = tx.FromAddress, BondedAtHeight = height };
                     if (row != null)
                     {
+                        DropOutOfReach(row, height);
                         CloseSpan(row);
                         fresh.ClosedSpans = row.ClosedSpans;
                         fresh.SlashedAtHeight = row.SlashedAtHeight;
@@ -768,7 +770,30 @@ namespace VerifiedXCore.Services
         /// </summary>
         private static bool SpansFull(ValidatorBondRow? row, long height) =>
             height >= Globals.CsReportV3RulesHeight && row != null && row.ExitHeight != 0 && !row.Released
-            && (row.ClosedSpans?.Count ?? 0) >= MaxClosedSpans;
+            && (row.ClosedSpans?.Count ?? 0) - OutOfReach(row, height) >= MaxClosedSpans;
+
+        /// <summary>
+        /// How far below a block a closed span can still be read by a rule judged there: the evidence window (a slash or hold
+        /// judged at an offence's height, SlashingEvidence.WindowBlocks) and the stake's hold after an exit (<see cref="HoldBlocks"/>).
+        /// Elections, seats and certificates read the spans at their own block or just below.
+        /// </summary>
+        public static long ClosedSpanReachBlocks => SlashingEvidence.WindowBlocks + HoldBlocks;
+
+        /// <summary>The closed spans of <paramref name="row"/> no rule judged at <paramref name="height"/> can read: ended more than <see cref="ClosedSpanReachBlocks"/> below it.</summary>
+        private static int OutOfReach(ValidatorBondRow row, long height) =>
+            row.ClosedSpans?.Count(s => s.ExitHeight < height - ClosedSpanReachBlocks) ?? 0;
+
+        /// <summary>
+        /// From Globals.CsReportV3RulesHeight, a row at <see cref="MaxClosedSpans"/> about to close one more first lets go of the
+        /// spans no rule can read any more (<see cref="OutOfReach"/>). Refused instead, an address that came back that often was
+        /// locked out of validating for good, though the spans that filled its row could no longer matter. A row below the cap
+        /// keeps every span, as before.
+        /// </summary>
+        private static void DropOutOfReach(ValidatorBondRow row, long height)
+        {
+            if (height < Globals.CsReportV3RulesHeight || row.ClosedSpans == null || row.ClosedSpans.Count < MaxClosedSpans) return;
+            row.ClosedSpans.RemoveAll(s => s.ExitHeight < height - ClosedSpanReachBlocks);
+        }
 
         /// <summary>
         /// Why a registration or heartbeat mined at <paramref name="height"/> is refused because its bond row keeps no more
@@ -778,7 +803,7 @@ namespace VerifiedXCore.Services
         {
             if (height < Globals.CsReportV3RulesHeight) return null;
             return SpansFull(Row(address), height)
-                ? $"This validator has exited and come back {MaxClosedSpans} times, the most its bond keeps: it cannot register or send a heartbeat after its exit again."
+                ? $"This validator has exited and come back {MaxClosedSpans} times within {ClosedSpanReachBlocks} blocks, the most its bond keeps: it can register or send a heartbeat after its exit again once its oldest returns are that far back."
                 : null;
         }
 

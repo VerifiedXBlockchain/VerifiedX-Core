@@ -84,5 +84,41 @@ namespace VerifiedXCore.Tests
             }
             finally { Globals.CsReportV3RulesHeight = prior; }
         }
+
+        /// <summary>
+        /// A row at the cap whose spans all ended beyond any rule's reach (the evidence window and the stake's hold below the
+        /// block) is not refused: those spans go, the return is admitted and closes its own. Refused, an address that came back
+        /// that often was locked out of validating for good, though nothing could read the spans that filled its row.
+        /// </summary>
+        [Fact]
+        public async Task AtTheCap_SpansBeyondEveryRulesReach_GiveWay_AndTheReturnIsAdmitted()
+        {
+            await StartTheRule();
+            var prior = Globals.CsReportV3RulesHeight;
+            using var gates = new HoldGates(long.MaxValue, record: 50);         // a short evidence window: the reach is 50 + the hold
+            try
+            {
+                Globals.PathAuditRulesHeight = 250;
+                Globals.CsReportV3RulesHeight = 250;
+                var v = _old[2];
+                var bonds = DbContext.DB_BtcAttest.GetCollection<ValidatorBondRow>(ValidatorBond.Collection);
+                var row = ValidatorBond.Row(v.Address)!;
+                row.ClosedSpans = Enumerable.Range(0, ValidatorBond.MaxClosedSpans)
+                    .Select(_ => new BondSpan { BondedAtHeight = Rule, FundedSinceHeight = 0, ExitHeight = Rule }).ToList();
+                bonds.Upsert(row);
+
+                var exitAt = Rule + ValidatorBond.ClosedSpanReachBlocks + 100;
+                await Apply(exitAt, ExitOf(v));
+                var back = exitAt + 10;                                           // every old span ended beyond the reach
+                Assert.True(Rule < back - ValidatorBond.ClosedSpanReachBlocks);
+                var (ok, why) = await Verify(LifecycleTx(v, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT), back);
+                Assert.True(ok, why);
+                await Apply(back, LifecycleTx(v, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT));
+                row = ValidatorBond.Row(v.Address)!;
+                Assert.Equal(0, row.ExitHeight);                                  // the bond resumed
+                Assert.Equal(exitAt, Assert.Single(row.ClosedSpans).ExitHeight);  // the old spans let go, its own kept
+            }
+            finally { Globals.CsReportV3RulesHeight = prior; }
+        }
     }
 }
