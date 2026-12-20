@@ -442,6 +442,7 @@ namespace VerifiedXCore.Tests
         {
             var grown = Grown(NewUid(), 8, fromDate: null);
             var requestEnded = new TaskCompletionSource();
+            var looked = new TaskCompletionSource();
             Task<(bool OpenDuring, bool OpenAfter, int Features)> work;
             using (var request = ContractReadScope.Begin(Gate))
             {
@@ -450,10 +451,11 @@ namespace VerifiedXCore.Tests
                 work = Task.Run(async () =>
                 {
                     var openDuring = ContractReadScope.IsOpen;
+                    looked.SetResult();
                     await requestEnded.Task;
                     return (openDuring, ContractReadScope.IsOpen, SmartContractMain.GenerateSmartContractInMemory(grown).Features.Count);
                 });
-                await Task.Delay(50);
+                await looked.Task;                                                         // the work has looked while the request runs
             }
             requestEnded.SetResult();
             var (openDuring, openAfter, features) = await work;

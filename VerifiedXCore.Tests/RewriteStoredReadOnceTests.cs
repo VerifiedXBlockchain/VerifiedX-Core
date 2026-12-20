@@ -530,14 +530,16 @@ namespace VerifiedXCore.Tests
             var body = Stored(uid, NEW29_ContractCodeTests.Body(source + "\nfunction Clock() : bool\n{\n   return dateProc(\"1\")\n}\n"));
             Assert.False(LedgerIntegrityRules.ContractCodeIsTimeless(body));
             TipAtGate();
+            var from = TimeUtil.GetTime();
             for (var i = 0; i < 5; i++)
             {
                 var (ok, why) = await Admit(Call("Update()", uid, "", _owner, _owner.Address));
                 Assert.False(ok);
                 Assert.StartsWith(RoyaltyRefusal, why);
             }
+            var seconds = TimeUtil.GetTime() - from + 1;                                   // the seconds of the node's clock the five spanned
             var atAdmission = Reads(body);
-            Assert.InRange(atAdmission, 1, 2);                                             // once per second of the node's clock
+            Assert.InRange(atAdmission, 1, Math.Min(5, seconds));                          // once per second of the node's clock
 
             var update = Call("Update()", uid, "", _owner, _owner.Address);
             var t = TimeUtil.GetTime();
