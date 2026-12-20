@@ -3737,6 +3737,9 @@ namespace VerifiedXCore.Services
                         if (ValidatorBond.InExitWaitRefusal(validatorAddress, blockHeight ?? (Globals.LastBlock.Height + 1)) is { } registerInWait)
                             return (txResult, registerInWait);
 
+                        if (ValidatorBond.SpansFullRefusal(validatorAddress, blockHeight ?? (Globals.LastBlock.Height + 1)) is { } registerSpansFull)
+                            return (txResult, registerSpansFull);
+
                         // From the burn height a slashed address is ejected for good: no registration or heartbeat starts it again.
                         if (ValidatorBond.SlashedRefusal(validatorAddress, blockHeight ?? (Globals.LastBlock.Height + 1)) is { } registerSlashed)
                             return (txResult, registerSlashed);
@@ -3885,6 +3888,9 @@ namespace VerifiedXCore.Services
 
                         if (ValidatorBond.InExitWaitRefusal(validatorAddress, blockHeight ?? (Globals.LastBlock.Height + 1)) is { } heartbeatInWait)
                             return (txResult, heartbeatInWait);
+
+                        if (ValidatorBond.SpansFullRefusal(validatorAddress, blockHeight ?? (Globals.LastBlock.Height + 1)) is { } heartbeatSpansFull)
+                            return (txResult, heartbeatSpansFull);
 
                         // From the burn height a slashed address is ejected for good: no registration or heartbeat starts it again.
                         if (ValidatorBond.SlashedRefusal(validatorAddress, blockHeight ?? (Globals.LastBlock.Height + 1)) is { } heartbeatSlashed)
