@@ -120,10 +120,7 @@ namespace VerifiedXCore.Bitcoin.Services
             // had kept signing, and the floor kept only two thirds of the reference around them.
             var suspended = changePoint >= Globals.BaseListReferenceRuleHeight
                 ? VerifiedXCore.Services.ValidatorSeats.AllRows()
-                    .Where(r => !r.IsS3C && !members.Contains(r.Address)
-                                && ((r.State == VerifiedXCore.Services.SeatState.Suspended
-                                     && (r.SuspendedForFinality || VerifiedXCore.Bitcoin.Attestation.BtcReportOutage.IsSuspended(r.Address)))
-                                    || (r.State == VerifiedXCore.Services.SeatState.Queued && r.Returning)))
+                    .Where(r => !members.Contains(r.Address) && VerifiedXCore.Services.ValidatorSeats.KeptOnBaseListOutsideP(r))
                     .Select(r => r.Address)
                 : Enumerable.Empty<string>();
             var contacts = SeatContactsV6(nextHeight - 1);
