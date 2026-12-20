@@ -168,6 +168,24 @@ namespace VerifiedXCore.Tests
             finally { (Globals.ExitHolderControlHeight, BtcWithdrawalSigner.SettleBlocksOverride) = prior; }
         }
 
+        /// <summary>An exit of a cancelled burn is judged at the height of the block that carries it, not at the tip after the stored one.</summary>
+        [Fact]
+        public async Task ACancelledBurnsExit_IsJudgedAtItsBlocksHeight()
+        {
+            var prior = Globals.ExitHolderControlHeight;
+            try
+            {
+                var (vault, lockId, burn) = await AHoldersBurn();
+                await Mine(Control(burn, BtcWithdrawals.CancelAction));
+                var exit = HoldersExit(burn, (lockId, vault, 0.004M));
+                Globals.ExitHolderControlHeight = Tip + 10;
+                Assert.Null(BtcWithdrawals.ExitRefusal(exit, Tip + 9));                          // below the gate: not judged by it
+                Assert.Contains("cancelled its exit", BtcWithdrawals.ExitRefusal(exit, Tip + 10));
+                await RefusedInBlock(exit, "cancelled its exit", Tip + 10);                       // the block's height, through validation
+            }
+            finally { Globals.ExitHolderControlHeight = prior; }
+        }
+
         /// <summary>A control and the burn's exit do not share a block, nor two controls of one burn: the first stays.</summary>
         [Fact]
         public async Task ABlockCarriesOneControlOfABurn_AndNoneBesideItsExit()
