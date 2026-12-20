@@ -814,7 +814,7 @@ namespace VerifiedXCore.Bitcoin.Services
         /// </summary>
         public static async Task<BaseAnswer<bool>> AdvisoryEveryYesAsync(Func<Web3, Task<bool>> read)
         {
-            var answers = await Task.WhenAll(DistinctProviders().Select(async url =>
+            var pending = DistinctProviders().Select(async url =>
             {
                 try
                 {
@@ -823,10 +823,20 @@ namespace VerifiedXCore.Bitcoin.Services
                     return BaseAnswer<bool>.Yes(await read(Client(url)));
                 }
                 catch (Exception ex) { return BaseAnswer<bool>.No(ex.Message); }
-            }));
-            var given = answers.Where(a => a.Answered).ToList();
-            if (given.Count == 0) return BaseAnswer<bool>.No(answers.Select(a => a.Reason).FirstOrDefault(r => !string.IsNullOrEmpty(r)) ?? NoProviderReason);
-            return BaseAnswer<bool>.Yes(given.All(a => a.Value));
+            }).ToList();
+            // A no settles it: answered as soon as one comes, without waiting on a provider that is slow to answer.
+            var yes = 0;
+            string? reasonGiven = null;
+            while (pending.Count > 0)
+            {
+                var done = await Task.WhenAny(pending);
+                pending.Remove(done);
+                var answer = await done;
+                if (answer.Answered && !answer.Value) return BaseAnswer<bool>.Yes(false);
+                if (answer.Answered) yes++;
+                else reasonGiven ??= string.IsNullOrEmpty(answer.Reason) ? null : answer.Reason;
+            }
+            return yes > 0 ? BaseAnswer<bool>.Yes(true) : BaseAnswer<bool>.No(reasonGiven ?? NoProviderReason);
         }
 
         /// <summary>

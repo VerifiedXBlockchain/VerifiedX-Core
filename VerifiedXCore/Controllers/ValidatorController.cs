@@ -140,10 +140,10 @@ namespace VerifiedXCore.Controllers
             }
         }
 
-        /// <summary>How long an answer of <see cref="GetBaseContractState"/> is given again without asking Base.</summary>
-        internal const int BaseContractStateKeepSeconds = 30;
+        /// <summary>How long an answer of <see cref="GetBaseContractState"/> is given again without asking Base, from when its read finished.</summary>
+        internal static int BaseContractStateKeepSeconds = 30;
         private static readonly object BaseContractStateLock = new();
-        private static (long At, Task<ActionResult<string>> Answer)? _baseContractState;
+        private static Task<(long DoneAt, ActionResult<string> Answer)>? _baseContractState;
 
         /// <summary>
         /// Returns the current Base contract state: validators, nonce, thresholds. Open to anyone, so one answer is read from
@@ -152,15 +152,26 @@ namespace VerifiedXCore.Controllers
         /// </summary>
         [HttpGet]
         [Route("GetBaseContractState")]
-        public Task<ActionResult<string>> GetBaseContractState()
+        public async Task<ActionResult<string>> GetBaseContractState()
         {
-            var now = Utilities.TimeUtil.GetTime();
+            Task<(long DoneAt, ActionResult<string> Answer)> read;
             lock (BaseContractStateLock)
             {
-                if (_baseContractState is { } kept && now - kept.At < BaseContractStateKeepSeconds && !kept.Answer.IsFaulted) return kept.Answer;
-                var answer = ReadBaseContractState();
-                _baseContractState = (now, answer);
-                return answer;
+                // A read still running is shared however long it takes; a finished one for its keep time from when it finished.
+                var kept = _baseContractState;
+                if (kept != null && (!kept.IsCompleted
+                        || (kept.IsCompletedSuccessfully && kept.Result.Answer.Result is OkObjectResult
+                            && Utilities.TimeUtil.GetTime() - kept.Result.DoneAt < BaseContractStateKeepSeconds)))
+                    read = kept;
+                else
+                    _baseContractState = read = ReadStamped();
+            }
+            return (await read).Answer;
+
+            static async Task<(long, ActionResult<string>)> ReadStamped()
+            {
+                var answer = await ReadBaseContractState();
+                return (Utilities.TimeUtil.GetTime(), answer);
             }
         }
 

@@ -40,6 +40,19 @@ namespace VerifiedXCore.Tests
             Assert.False(await UserBridgeRefundService.IsRefundedOnBaseAsync("refund-1"));
         }
 
+        /// <summary>A no settles the answer: it is given at once, without waiting on a provider that is slow to answer.</summary>
+        [Fact]
+        public async Task ANo_IsAnsweredAtOnce_WithoutWaitingOnASlowProvider()
+        {
+            var slow = Answering(minted: true, refunded: true);
+            var inner = slow.On!;
+            slow.On = (method, args) => { if (method == "eth_call") System.Threading.Thread.Sleep(5_000); return inner(method, args); };
+            Configure(slow, Answering(minted: false, refunded: false));
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            Assert.False(await UserBridgeMintService.LockMintedOnBaseAsync("lock-1"));
+            Assert.True(watch.ElapsedMilliseconds < 3_000, $"{watch.ElapsedMilliseconds} ms");
+        }
+
         [Fact]
         public async Task EveryProviderSayingYes_IsAYes()
         {
@@ -97,6 +110,44 @@ namespace VerifiedXCore.Tests
                 Assert.Contains("\"AdminNonce\":\"3\"", (string)((Microsoft.AspNetCore.Mvc.ObjectResult)first.Result!).Value!);
             }
             finally { ValidatorController.ForgetBaseContractStateForTests(); }
+        }
+
+        /// <summary>
+        /// A read still running is shared however long it takes, and a finished one is kept from when it finished: a request
+        /// arriving after the keep time while the first read still runs takes part in that read rather than starting another.
+        /// </summary>
+        [Fact]
+        public async Task ThePublicContractStateRoute_SharesAReadStillRunning_PastItsKeepTime()
+        {
+            var p = Provider();
+            p.On = (method, args) =>
+            {
+                if (method != "eth_call") return null;
+                System.Threading.Thread.Sleep(400);                                      // five calls: about two seconds
+                var data = (((JObject)args[0]!)["data"] ?? ((JObject)args[0]!)["input"])!.ToString()[..10];
+                return string.Equals(data, Selector("getValidators()"), StringComparison.OrdinalIgnoreCase)
+                    ? Encoded("address[]", new List<string> { "0x00000000000000000000000000000000000000aa" })
+                    : Encoded("uint256", new BigInteger(2));
+            };
+            Configure(p);
+            ValidatorController.ForgetBaseContractStateForTests();
+            var priorKeep = ValidatorController.BaseContractStateKeepSeconds;
+            ValidatorController.BaseContractStateKeepSeconds = 1;
+            try
+            {
+                var controller = new ValidatorController();
+                var first = controller.GetBaseContractState();
+                await Task.Delay(1_300);                                                   // past the keep time, the read unfinished
+                Assert.False(first.IsCompleted);
+                var second = controller.GetBaseContractState();
+                await Task.WhenAll(first, second);
+                Assert.Equal(5, p.CallsTo("eth_call"));                                    // one read for both
+            }
+            finally
+            {
+                ValidatorController.BaseContractStateKeepSeconds = priorKeep;
+                ValidatorController.ForgetBaseContractStateForTests();
+            }
         }
     }
 }
