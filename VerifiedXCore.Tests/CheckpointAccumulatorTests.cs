@@ -167,6 +167,31 @@ namespace VerifiedXCore.Tests
             Assert.Equal(built + 2, CheckpointAccumulator.BuiltWholeForTests);
         }
 
+        /// <summary>
+        /// A snapshot restore wipes the chain-derived state (the kept value with it) and copies a slot's rows back with their
+        /// write heights: the next checkpoint builds the value whole from what was restored, and the one after brings it along
+        /// from there again.
+        /// </summary>
+        [Fact]
+        public void AfterASnapshotRestore_TheValueIsBuiltFromTheRestoredState_AndKeptFromThere()
+        {
+            Checkpoint(Gate);
+            var accounts = StateData.GetAccountStateTrei().FindAll().ToList();
+            StateData.NoteStateAppliedThrough(Gate + 9);
+            StateData.NoteStateAppliedThrough(-1);                          // the wipe a restore starts with
+            VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.WipeAll();
+            StateData.GetAccountStateTrei().DeleteAll();
+            foreach (var a in accounts.Where(a => a.Key != "xA004")) { if (a.Key == "xA006") a.Balance = 66M; StateData.GetAccountStateTrei().Insert(a); }
+            StateData.NoteStateAppliedThrough(Gate + 5);                    // the slot's height
+
+            var built = CheckpointAccumulator.BuiltWholeForTests;
+            Checkpoint(Gate + 10);
+            Assert.Equal(built + 1, CheckpointAccumulator.BuiltWholeForTests);
+            At(Gate + 13, () => { var a = Account("xA008"); a.Balance = 88M; StateData.GetAccountStateTrei().UpdateSafe(a); });
+            Checkpoint(Gate + 20);
+            Assert.Equal(built + 1, CheckpointAccumulator.BuiltWholeForTests);
+        }
+
         /// <summary>The work of a checkpoint is the rows written since the one before and one bucket of the kept ones, not every row.</summary>
         [Fact]
         public void ACheckpointsWork_IsTheRowsWrittenSince_NotEveryRowThereIs()
