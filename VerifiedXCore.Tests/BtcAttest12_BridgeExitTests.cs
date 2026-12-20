@@ -1570,10 +1570,14 @@ namespace VerifiedXCore.Tests
             BaseBridgeExitWatchService.NoteOpenBurn(state, old, older + 5);        // once
             BaseBridgeExitWatchService.NoteOpenBurn(state, redeemed, older - 100);
             Assert.True(VBTCBridgeConsumedBurn.TryMarkConsumed(redeemed, "POOL_UNLOCK", "vfx-tx", Tip));
-            BaseBridgeExitWatchService.PruneOpenBurns(state, latest: cursor);    // the chain has redeemed one
+            BaseBridgeExitWatchService.PruneOpenBurns(state, latest: cursor);    // the chain has redeemed one: kept until that is final
+            var seenAt = Tip + 1;                                                 // the block that recorded it
+            Assert.Equal(seenAt, state.OpenBurns.Single(b => b.BurnId == redeemed).SettledAtVfx);
+            PassTheRedemptionWatch();
+            BaseBridgeExitWatchService.PruneOpenBurns(state, latest: cursor);    // its watch is over: dropped
             Assert.Equal(new[] { old }, state.OpenBurns.Select(b => b.BurnId));
-            // Saved before the chain redeemed it (the watcher prunes every few minutes): the restart drops it first.
-            state.OpenBurns.Add(new OpenBridgeBurn { BurnId = redeemed, BaseBlock = older - 100 });
+            // Saved while its redemption was watched (the watcher prunes every few minutes): the restart drops it first.
+            state.OpenBurns.Add(new OpenBridgeBurn { BurnId = redeemed, BaseBlock = older - 100, SettledAtVfx = seenAt });
             BridgeExitSyncState.Save(state);
 
             // Restart: the process forgets everything but what was saved.
@@ -1582,21 +1586,25 @@ namespace VerifiedXCore.Tests
             Assert.Equal(2, reloaded.OpenBurns.Count);
             BaseBridgeExitWatchService.ConsumeRewind(reloaded, handling: false);
             BaseBridgeExitWatchService.ConsumeRewind(reloaded, handling: true);
-            Assert.Equal(older - 1, reloaded.LastScannedBlock);                  // the open burn's block is read again, not the redeemed one's
+            Assert.Equal(older, reloaded.CatchUpFromBlock);                      // the open burn's block is read again, not the redeemed one's
+            Assert.Equal(cursor, reloaded.LastScannedBlock);                      // by the catch-up reader: the cursor stays
             Assert.Equal(older, Assert.Single(reloaded.OpenBurns).BaseBlock);
-            Assert.Equal(older - 1, BridgeExitSyncState.GetOrCreate().LastScannedBlock);
+            Assert.Equal((older, cursor), (BridgeExitSyncState.GetOrCreate().CatchUpFromBlock, BridgeExitSyncState.GetOrCreate().CatchUpToBlock));
 
             // With no open burn, the stretch alone: two hours of 200 ms blocks.
             BaseBridgeExitWatchService.ResetRewindForTests();
             reloaded.OpenBurns.Clear();
-            reloaded.LastScannedBlock = cursor;
+            reloaded.CatchUpFromBlock = reloaded.CatchUpToBlock = null;
             BaseBridgeExitWatchService.ConsumeRewind(reloaded, handling: false);
             BaseBridgeExitWatchService.ConsumeRewind(reloaded, handling: true);
-            Assert.Equal(cursor - 36_000, reloaded.LastScannedBlock);
+            Assert.Equal(cursor - 36_000 + 1, reloaded.CatchUpFromBlock);
 
-            // A redeemed burn is not kept. One older than a day of Base blocks is kept while the chain has neither paid
-            // nor refunded it, and dropped once it has refunded it.
+            // A redeemed burn is kept only until its redemption is final. One older than a day of Base blocks is kept while
+            // the chain has neither paid nor refunded it, and dropped once its refund is final.
             BaseBridgeExitWatchService.NoteOpenBurn(reloaded, redeemed, cursor);
+            Assert.True(Assert.Single(reloaded.OpenBurns).SettledAtVfx > 0);
+            PassTheRedemptionWatch();
+            BaseBridgeExitWatchService.PruneOpenBurns(reloaded, latest: cursor);
             Assert.Empty(reloaded.OpenBurns);
             BaseBridgeExitWatchService.NoteOpenBurn(reloaded, old, cursor - BaseBridgeExitWatchService.MaxOpenBurnAgeBlocks - 1);
             BaseBridgeExitWatchService.PruneOpenBurns(reloaded, latest: cursor);
@@ -1607,9 +1615,16 @@ namespace VerifiedXCore.Tests
                 Reason = VBTCBridgeRefundState.BelowSmallestExitReason, VfxTxHash = "refund-tx", VfxHeight = Tip,
             }));
             BaseBridgeExitWatchService.PruneOpenBurns(reloaded, latest: cursor);
+            Assert.True(Assert.Single(reloaded.OpenBurns).SettledAtVfx > 0);
+            PassTheRedemptionWatch();
+            BaseBridgeExitWatchService.PruneOpenBurns(reloaded, latest: cursor);
             Assert.Empty(reloaded.OpenBurns);
             BaseBridgeExitWatchService.ResetRewindForTests();
         }
+
+        /// <summary>The VFX tip moves past the watch of a redemption recorded at the block after the tip (below the finality enforce height).</summary>
+        private static void PassTheRedemptionWatch() =>
+            Globals.LastBlock = new VerifiedXCore.Models.Block { Height = Tip + BurnExitConsensusService.RedemptionWatchBlocks + 2 };
 
         [Fact]
         public async Task TheWatcher_ReadsBaseAgain_OnceTheNodeHandlesBurns()
@@ -1622,16 +1637,20 @@ namespace VerifiedXCore.Tests
             BaseBridgeExitWatchService.ConsumeRewind(state, handling: false);
             Assert.Equal(100_050, state.LastScannedBlock);
             BaseBridgeExitWatchService.ConsumeRewind(state, handling: true);
-            Assert.Equal(100_000 - BaseBridgeExitWatchService.RestartRewindBlocks, state.LastScannedBlock);
+            // Read again by the catch-up reader, up to the cursor, which stays.
+            Assert.Equal((100_000 - BaseBridgeExitWatchService.RestartRewindBlocks + 1, 100_050L), (state.CatchUpFromBlock, state.CatchUpToBlock));
+            Assert.Equal(100_050, state.LastScannedBlock);
             BaseBridgeExitWatchService.ConsumeRewind(state, handling: true);    // once
-            Assert.Equal(100_000 - BaseBridgeExitWatchService.RestartRewindBlocks, state.LastScannedBlock);
+            Assert.Equal((100_000 - BaseBridgeExitWatchService.RestartRewindBlocks + 1, 100_050L), (state.CatchUpFromBlock, state.CatchUpToBlock));
 
             // A caster that loses its place and gets it back reads again from where it stopped handling burns.
+            state.CatchUpFromBlock = state.CatchUpToBlock = null; // the catch-up has read its range
             state.LastScannedBlock = 120_000;
             BaseBridgeExitWatchService.ConsumeRewind(state, handling: false);
             state.LastScannedBlock = 120_400;
             BaseBridgeExitWatchService.ConsumeRewind(state, handling: true);
-            Assert.Equal(120_000 - BaseBridgeExitWatchService.RestartRewindBlocks, state.LastScannedBlock);
+            Assert.Equal((120_000 - BaseBridgeExitWatchService.RestartRewindBlocks + 1, 120_400L), (state.CatchUpFromBlock, state.CatchUpToBlock));
+            Assert.Equal(120_400, state.LastScannedBlock);
             BaseBridgeExitWatchService.ResetRewindForTests();
         }
 

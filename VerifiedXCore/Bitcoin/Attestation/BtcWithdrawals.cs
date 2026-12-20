@@ -106,6 +106,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         return IsWatched(tx) ? "Withdrawals from this vault are not cancelled by vote." : null;
                     case TransactionType.VBTC_V2_COIN_PIN:
                         return FeeBumpRefusal(tx, atHeight ?? (Globals.LastBlock?.Height ?? 0) + 1, out _, out _, out _, out _);
+                    case TransactionType.VBTC_V2_S3C_VAULT_MOVE:
+                        return BtcVaultKeys.MoveRequestRefusal(tx, atHeight ?? (Globals.LastBlock?.Height ?? 0) + 1);
                     case TransactionType.VBTC_V2_WITHDRAWAL_CANCEL:
                     {
                         if (!IsWatched(tx)) return null;

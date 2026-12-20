@@ -13,8 +13,8 @@ using Xunit;
 namespace VerifiedXCore.Tests
 {
     /// <summary>
-    /// A height only one peer reports is not taken as the network's: lag eviction and the startup sync measure against
-    /// the highest height at least two peers report. A block at the tip's next height goes first to a peer whose height
+    /// A height only one peer reports is not taken as the network's: lag eviction measures against the highest height at
+    /// least two peers report, and so does the startup sync check (StartupSyncCheckTests). A block at the tip's next height goes first to a peer whose height
     /// another peer also reports, and asked for again to each such peer that has it in turn, in an order drawn per node;
     /// the download loop is driven against peers' hubs to show it. An operator's ban that the node does not carry out
     /// says so.
@@ -83,11 +83,12 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public void The_startup_sync_measures_against_the_network_height()
+        public void The_startup_sync_waits_while_more_than_5_above_the_network_height()
         {
+            // Whether it is synced is StartupSyncCheckTests'; both it and the ahead-of-the-network wait read the network height.
             var source = Source("Services", "StartupService.cs");
-            Assert.Contains("var networkHeight = P2PClient.NetworkHeight(Globals.Nodes.Values.Select(x => x.NodeHeight));", source);
-            Assert.Contains("(lastBlock.Height + 2 >= networkHeight)", source);
+            Assert.Contains("var reported = Globals.Nodes.Values.Select(x => x.NodeHeight).ToList();", source);
+            Assert.Contains("var networkHeight = P2PClient.NetworkHeight(reported);", source);
             Assert.Contains("if ((lastBlock.Height - 5) > networkHeight)", source);
             Assert.DoesNotContain("highestReportedBlock?.NodeHeight", source);
         }

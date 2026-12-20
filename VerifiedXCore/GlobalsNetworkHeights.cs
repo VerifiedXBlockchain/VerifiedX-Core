@@ -184,6 +184,7 @@ namespace VerifiedXCore
             Globals.BaseBurnFloorBlock = Globals.IsTestNet ? Globals.BaseBurnFloorTestnetBlock : Globals.BaseBurnFloorBlock;
             Globals.ReportV3RemainderRulesHeight = Globals.IsTestNet ? Globals.ReportV3RemainderRulesTestnetHeight : Globals.ReportV3RemainderRulesHeight;
             Globals.BlockHashV2Height = Globals.IsTestNet ? Globals.BlockHashV2TestnetHeight : Globals.BlockHashV2Height;
+            Globals.S3CVaultMoveHeight = Globals.IsTestNet ? Globals.S3CVaultMoveTestnetHeight : Globals.S3CVaultMoveHeight;
             Globals.BridgeGiveBackMinimumHeight = Globals.IsTestNet ? Globals.BridgeGiveBackMinimumTestnetHeight : Globals.BridgeGiveBackMinimumHeight;
             Globals.SweepAndStepAgreeHeight = Globals.IsTestNet ? Globals.SweepAndStepAgreeTestnetHeight : Globals.SweepAndStepAgreeHeight;
             Globals.BtcOwnNodeRequiredHeight = Globals.IsTestNet ? Globals.BtcOwnNodeRequiredTestnetHeight : Globals.BtcOwnNodeRequiredHeight;
@@ -199,6 +200,8 @@ namespace VerifiedXCore
             Globals.TransferInputsCapHeight = Globals.IsTestNet ? Globals.TransferInputsCapTestnetHeight : Globals.TransferInputsCapHeight;
             Globals.ShieldContractsNamedHeight = Globals.IsTestNet ? Globals.ShieldContractsNamedTestnetHeight : Globals.ShieldContractsNamedHeight;
             Globals.PrivateTxEntryLimitsHeight = Globals.IsTestNet ? Globals.PrivateTxEntryLimitsTestnetHeight : Globals.PrivateTxEntryLimitsHeight;
+            Globals.TransparentContractsNamedHeight = Globals.IsTestNet ? Globals.TransparentContractsNamedTestnetHeight : Globals.TransparentContractsNamedHeight;
+            Globals.TypeDefinedFieldsHeight = Globals.IsTestNet ? Globals.TypeDefinedFieldsTestnetHeight : Globals.TypeDefinedFieldsHeight;
             // END v2 testnet
             // The draw's and finality's clocks: the same on mainnet and the live testnet, whatever a custom testnet set before.
             Globals.CommitteeSeedLagBitcoinBlocks = Globals.CommitteeSeedLagStandardBitcoinBlocks;
@@ -694,6 +697,7 @@ namespace VerifiedXCore
             Globals.BaseBurnFloorBlock = 0;                                        // the rule live, no burn below it on the custom testnet
             Globals.ReportV3RemainderRulesHeight = CustomTestNetReportV3RulesHeight;
             Globals.BlockHashV2Height = CustomTestNetReportV3RulesHeight;
+            Globals.S3CVaultMoveHeight = CustomTestNetReportV3RulesHeight;
             Globals.NoPlanRefundWaitBlocks = 600;                                // a shorter wait on the custom testnet
             Globals.BridgeGiveBackMinimumHeight = CustomTestNetReportV3RulesHeight;
             Globals.SweepAndStepAgreeHeight = CustomTestNetSecondCheckRulesHeight;
@@ -709,6 +713,8 @@ namespace VerifiedXCore
             Globals.TransferInputsCapHeight = CustomTestNetReportV3RulesHeight;
             Globals.ShieldContractsNamedHeight = CustomTestNetReportV3RulesHeight;
             Globals.PrivateTxEntryLimitsHeight = CustomTestNetReportV3RulesHeight;
+            Globals.TransparentContractsNamedHeight = CustomTestNetReportV3RulesHeight;
+            Globals.TypeDefinedFieldsHeight = CustomTestNetReportV3RulesHeight;
             // END v2 marigold
             Globals.BaseBridgeV6Height = CustomTestNetBaseBridgeV6Height;
             Globals.SeatAgeBlocks = CustomTestNetSeatAgeBlocks;

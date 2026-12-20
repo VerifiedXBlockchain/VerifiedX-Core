@@ -108,7 +108,7 @@ namespace VerifiedXCore.Services
             void Add(string item, string reason) => r.Hits.Add(new Hit(height, tx.Hash ?? "", tx.TransactionType, item, reason));
 
             // ── Contract creations: remember vault-ness, royalty and body ─────────────────────────────────────
-            var createdUid = LedgerIntegrityRules.CreatedContractUid(tx);
+            var createdUid = LedgerIntegrityRules.CreatedContractUid(tx, height);
             if (createdUid != null)
             {
                 Count(r, "creations");

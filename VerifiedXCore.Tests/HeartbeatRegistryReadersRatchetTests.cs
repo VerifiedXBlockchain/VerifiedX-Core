@@ -21,6 +21,7 @@ namespace VerifiedXCore.Tests
             "Bitcoin/Attestation/BtcReportService.cs",          // whom to ask for report signatures (node-local)
             "Bitcoin/Attestation/BtcVaultKeyService.cs",        // a re-key leader's turn and participant pick (checked against the seats)
             "Bitcoin/Attestation/BtcVaultKeys.cs",              // healthy-holder rule; ceremony check below SeatRolesHeight
+            "Bitcoin/Attestation/BtcVaultKeys.S3CMove.cs",      // an S3C vault's new holders: S3C validators, who are not seats
             "Bitcoin/Attestation/BtcWithdrawalSigner.cs",
             "Bitcoin/Attestation/Net/BtcLightClient.cs",
             "Bitcoin/Controllers/VBTCController.cs",            // displays and wallet-side participant picks
@@ -29,6 +30,7 @@ namespace VerifiedXCore.Tests
                                                                 // room's leaders below it and S3C holders from it (node-local)
             "Bitcoin/FROST/FrostHolderEndpoints.cs",
             "Bitcoin/FROST/FrostKeyShareBinding.cs",
+            "Bitcoin/FROST/FrostRound2Delivery.cs",             // where an origin is reached to pull its commitment (node-local)
             "Bitcoin/FROST/FrostServer.cs",
             "Bitcoin/FROST/FrostStartup.cs",                    // a participant's own checks of a start
             "Bitcoin/FROST/Models/FrostValidatorKeyStore.cs",

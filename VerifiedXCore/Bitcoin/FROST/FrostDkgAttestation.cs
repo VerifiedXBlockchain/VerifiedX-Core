@@ -199,7 +199,15 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// the rules' height (as <see cref="CeremonyResultError"/> and block validation ask it).
         /// </summary>
         public static bool PossessionRequiredAtTip(bool isS3C, string? rekeyOf) =>
-            isS3C && string.IsNullOrEmpty(rekeyOf) && (Globals.LastBlock?.Height ?? -1) + 1 >= Globals.PathAuditRulesHeight;
+            PossessionRequired(isS3C, rekeyOf, (Globals.LastBlock?.Height ?? -1) + 1);
+
+        /// <summary>
+        /// Whether a key ceremony judged at <paramref name="height"/> must show that its participants hold its key: an S3C
+        /// vault's creation from the rules' height, and from the S3C move height an S3C vault's move too (its few new holders
+        /// could otherwise name any Taproot address as theirs, as a creation's could). A public re-key needs none.
+        /// </summary>
+        public static bool PossessionRequired(bool isS3C, string? rekeyOf, long height) =>
+            isS3C && (string.IsNullOrEmpty(rekeyOf) ? height >= Globals.PathAuditRulesHeight : VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.MoveActive(height));
 
         private static bool PossessionSignatureHolds(Round1Proof round1, byte[] message, out NBitcoin.Secp256k1.ECPubKey? term)
         {
@@ -410,10 +418,11 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// signature as the node writes it. One rule for block validation (BtcVaultKeys, from CanonicalReadsHeight) and the
         /// ceremony's leader (<see cref="CeremonyResultError"/>), so the leader refuses what the chain would.
         /// </summary>
-        public static string? RekeyProofSpellingRefusal(Proof proof, string? text) =>
+        public static string? RekeyProofSpellingRefusal(Proof proof, string? text, bool carriesPossession = false) =>
             proof.Attestations == null || proof.Participants == null || proof.Attestations.Any(a => a == null)
                 || !string.Equals(Encode(proof), text, StringComparison.Ordinal)
-                || proof.Round1Proofs != null
+                // Possession terms only where the re-key must show them (an S3C vault's move), and then always.
+                || (proof.Round1Proofs != null) != carriesPossession
                 || !proof.Attestations.Select(a => a.ValidatorAddress).SequenceEqual(proof.Participants, StringComparer.Ordinal)
                 || proof.Attestations.Any(a => !string.Equals(VerifiedXCore.Services.SignatureSpelling.NodeForm(a.Signature), a.Signature, StringComparison.Ordinal))
                 ? "the re-key's key ceremony proof is not in its canonical form" : null;
@@ -538,10 +547,14 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// were found in (<see cref="EligibleAtTip"/>). Judged where the contract check is: for a re-key, and for a
         /// creation once its contract must carry attestations.
         /// </summary>
-        public static string? ParticipantClassRefusal(IEnumerable<VBTCValidator> eligible, IReadOnlyCollection<string> participants, bool rekey)
+        public static string? ParticipantClassRefusal(IEnumerable<VBTCValidator> eligible, IReadOnlyCollection<string> participants, bool rekey, bool s3cVault = false)
         {
             if (!rekey && !RequiredForNextBlock) return null;
             var s3c = new HashSet<string>(eligible.Where(v => v.IsS3C).Select(v => v.ValidatorAddress), StringComparer.Ordinal);
+            // An S3C vault's move (BtcVaultKeys.S3CMove): of S3C validators only, as the chain judges it.
+            if (rekey && s3cVault)
+                return participants.FirstOrDefault(p => !s3c.Contains(p)) is { } publicOne
+                    ? $"Participant {publicOne} is not an S3C validator: an S3C vault's key is moved to S3C validators only." : null;
             var named = participants.Where(s3c.Contains).ToList();
             if (named.Count == 0) return null;
             if (rekey) return $"Participant {named[0]} is an S3C validator: a re-key's ceremony is of public validators only.";
@@ -586,7 +599,8 @@ namespace VerifiedXCore.Bitcoin.FROST
             if (!RequiredForNextBlock && rekeyOf == null) return null;
             // A re-key's proof in the one text the chain takes, as block validation asks it.
             if (rekeyOf != null && (Globals.LastBlock?.Height ?? -1) + 1 >= Globals.CanonicalReadsHeight
-                && ParseProof(dkgProof) is { } rekeyProof && RekeyProofSpellingRefusal(rekeyProof, dkgProof) is { } spelling)
+                && ParseProof(dkgProof) is { } rekeyProof
+                && RekeyProofSpellingRefusal(rekeyProof, dkgProof, PossessionRequired(isS3C, rekeyOf, (Globals.LastBlock?.Height ?? -1) + 1)) is { } spelling)
                 return spelling;
             var feature = new TokenizationV2Feature
             {
@@ -595,7 +609,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             };
             return Validate(feature, contractUid, owner, EligibleAtTip, rekeyOf,
                 requireKeyPackageHash: rekeyOf != null || (Globals.LastBlock?.Height ?? -1) + 1 >= Globals.PathAuditRulesHeight,
-                requireKeyPossession: isS3C && rekeyOf == null && (Globals.LastBlock?.Height ?? -1) + 1 >= Globals.PathAuditRulesHeight,
+                requireKeyPossession: PossessionRequired(isS3C, rekeyOf, (Globals.LastBlock?.Height ?? -1) + 1),
                 pair: PairActive((Globals.LastBlock?.Height ?? -1) + 1), judgedAt: (Globals.LastBlock?.Height ?? -1) + 1, rekeySteppedDown: rekeySteppedDown);
         }
 

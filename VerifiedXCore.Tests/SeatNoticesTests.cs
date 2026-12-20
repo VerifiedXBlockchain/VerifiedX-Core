@@ -180,9 +180,62 @@ namespace VerifiedXCore.Tests
                 Bond("xNewcomer", 2_051);
                 var block = new Block { Height = 2_051, Hash = "b2051", PrevHash = "b2050", StateRoot = "r", Timestamp = VerifiedXCore.Utilities.TimeUtil.GetTime(), Transactions = new List<Transaction>() };
                 Assert.True(await BlockValidatorService.ApplyStateAsync(block));
+                await SeatNotices.WhenToldForTests();
                 Assert.Contains(SeatNotices.LastLinesForTests, l => l.Contains("Bond funded: xNewcomer"));
             }
             finally { Globals.IsChainSynced = priorSynced; }
+        }
+
+        /// <summary>
+        /// The notices are told off the apply path: a block's apply returns while they are still being worked out, and blocks
+        /// applied meanwhile are told together on the runner's next pass, every change in them included.
+        /// </summary>
+        [Fact]
+        public async System.Threading.Tasks.Task TheNotices_AreToldOffTheApplyPath_AndBlocksAppliedMeanwhileTogether()
+        {
+            var priorSynced = Globals.IsChainSynced;
+            Globals.IsChainSynced = true;
+            using var gate = new System.Threading.ManualResetEventSlim(false);
+            using var started = new System.Threading.ManualResetEventSlim(false);
+            var runs = new List<(long From, long To)>();
+            var told = new List<string>();
+            SeatNotices.BeforeRunForTests = (from, to) =>
+            {
+                lock (runs) { runs.Add((from, to)); told.AddRange(SeatNotices.LastLinesForTests ?? new List<string>()); }
+                started.Set();
+                gate.Wait(TimeSpan.FromSeconds(30));
+            };
+            try
+            {
+                var seats = Enumerable.Range(0, 9).Select(i => $"xSeat{i}").ToArray();
+                foreach (var s in seats) { Bond(s, 100); Seat(new ValidatorSeatRow { Address = s, State = SeatState.Seat, AgedAtHeight = 900, EnteredAtHeight = 1_000 }); }
+                P(seats);
+                SeatNotices.AfterCommit(2_050);                                              // primed
+                Block At(long h) => new() { Height = h, Hash = $"b{h}", PrevHash = $"b{h - 1}", StateRoot = "r", Timestamp = VerifiedXCore.Utilities.TimeUtil.GetTime(), Transactions = new List<Transaction>() };
+
+                Bond("xFirst", 2_051);
+                Assert.True(await BlockValidatorService.ApplyStateAsync(At(2_051)));       // returns with the runner held
+                Assert.True(started.Wait(TimeSpan.FromSeconds(30)));                       // the runner has taken 2,051 alone
+                Bond("xSecond", 2_052);
+                Assert.True(await BlockValidatorService.ApplyStateAsync(At(2_052)));
+                Bond("xThird", 2_053);
+                Assert.True(await BlockValidatorService.ApplyStateAsync(At(2_053)));
+                lock (runs) Assert.Equal(new[] { (2_051L, 2_051L) }, runs);
+
+                gate.Set();
+                await SeatNotices.WhenToldForTests();
+                lock (runs) Assert.Equal(new[] { (2_051L, 2_051L), (2_052L, 2_053L) }, runs);   // the two applied meanwhile: one pass
+                told.AddRange(SeatNotices.LastLinesForTests);
+                foreach (var name in new[] { "xFirst", "xSecond", "xThird" })
+                    Assert.Single(told, l => l.Contains($"Bond funded: {name}"));          // each told, once
+            }
+            finally
+            {
+                gate.Set();
+                SeatNotices.BeforeRunForTests = null;
+                await SeatNotices.WhenToldForTests();
+                Globals.IsChainSynced = priorSynced;
+            }
         }
 
         [Fact]
@@ -292,6 +345,64 @@ namespace VerifiedXCore.Tests
             lines = SeatNotices.AfterCommit(2_100);
             Assert.Contains(lines, l => l.Contains("Seat aged: xNewcomer"));                // recorded late, still told once
             Assert.Contains(lines, l => l.Contains("Seat queued: xNewcomer"));
+        }
+
+        /// <summary>
+        /// Whether a block is a key step of some bond's exit, answered from heights kept until a bond row is written: the
+        /// same answer as reading every bond row (BtcVaultKeys.KeyMayReachAStepAt), without reading them on every block.
+        /// </summary>
+        [Fact]
+        public void TheKeyStepBlocks_AreKeptUntilABondIsWritten_WithTheAnswerOfReadingEveryBond()
+        {
+            var prior = Globals.UnsweptResponseHeight;
+            try
+            {
+                Globals.UnsweptResponseHeight = 0;
+                var bonds = DbContext.DB_BtcAttest.GetCollection<ValidatorBondRow>(ValidatorBond.Collection);
+                bonds.Upsert(new ValidatorBondRow { Address = "xLeft", BondedAtHeight = 1, FundedSinceHeight = 1, ExitHeight = 1_000, LastModifiedHeight = 1_000 });
+                var response = 1_000 + VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.UnsweptResponseBlocks;
+                var publish = 1_000 + VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.UnsweptPublishBlocks;
+                foreach (var at in new[] { response - 1, response, response + 1, publish })
+                    Assert.Equal(VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeyMayReachAStepAt(at), SeatNotices.KeyMayReachAStepAt(at, null));
+                Assert.True(SeatNotices.KeyMayReachAStepAt(response, null));
+
+                // Another bond exits: written, so the kept heights are read again.
+                bonds.Upsert(new ValidatorBondRow { Address = "xAlsoLeft", BondedAtHeight = 1, FundedSinceHeight = 1, ExitHeight = 2_000, LastModifiedHeight = 2_000 });
+                Assert.True(SeatNotices.KeyMayReachAStepAt(2_000 + VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.UnsweptResponseBlocks, null));
+            }
+            finally { Globals.UnsweptResponseHeight = prior; }
+        }
+
+        /// <summary>
+        /// Bond rows replaced by others written at the same height, with as many rows (a fork's other exit at the same block,
+        /// after the state is wiped and restored, or a bond put back): the kept key-step heights are read again, so they are
+        /// the replacing rows' and not the replaced ones'.
+        /// </summary>
+        [Fact]
+        public void TheKeyStepBlocks_AreReadAgain_WhenTheBondsAreReplacedAtTheSameHeight()
+        {
+            var prior = Globals.UnsweptResponseHeight;
+            try
+            {
+                Globals.UnsweptResponseHeight = 0;
+                var steps = VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.UnsweptResponseBlocks;
+                var bonds = DbContext.DB_BtcAttest.GetCollection<ValidatorBondRow>(ValidatorBond.Collection);
+                bonds.Upsert(new ValidatorBondRow { Address = "xLeft", BondedAtHeight = 1, FundedSinceHeight = 1, ExitHeight = 1_000, LastModifiedHeight = 1_000 });
+                bonds.Upsert(new ValidatorBondRow { Address = "xStays", BondedAtHeight = 1, FundedSinceHeight = 1, LastModifiedHeight = 1_000 });
+                Assert.True(SeatNotices.KeyMayReachAStepAt(1_000 + steps, null));
+
+                // The state wiped and the other branch's rows in its place: one exit at 999 instead, same height, same count.
+                VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.WipeAll(DbContext.DB_BtcAttest);
+                bonds.Upsert(new ValidatorBondRow { Address = "xLeft", BondedAtHeight = 1, FundedSinceHeight = 1, LastModifiedHeight = 1_000 });
+                bonds.Upsert(new ValidatorBondRow { Address = "xStays", BondedAtHeight = 1, FundedSinceHeight = 1, ExitHeight = 999, LastModifiedHeight = 1_000 });
+                Assert.False(SeatNotices.KeyMayReachAStepAt(1_000 + steps, null));
+                Assert.True(SeatNotices.KeyMayReachAStepAt(999 + steps, null));
+
+                // A bond put back as it was before its exit, at the same height: its step is gone.
+                ValidatorBond.PutBack(new ValidatorBondRow { Address = "xStays", BondedAtHeight = 1, FundedSinceHeight = 1, LastModifiedHeight = 1_000 }, DbContext.DB_BtcAttest);
+                Assert.False(SeatNotices.KeyMayReachAStepAt(999 + steps, null));
+            }
+            finally { Globals.UnsweptResponseHeight = prior; }
         }
     }
 }

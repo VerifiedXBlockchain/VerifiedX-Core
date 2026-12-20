@@ -128,6 +128,8 @@ namespace VerifiedXCore.Controllers
             "VBTC.GetWithdrawalPin", "VBTC.GetVaultBitcoin", "VBTC.GetBitcoinAttestationStatus", "VBTC.GetSecurityFigures", "VBTC.GetBridgeExit",
             "VBTC.GetRawBumpWithdrawalFeeTxData", "VBTC.SendRawBumpWithdrawalFeeTx",
             "VBTC.GetRawReleaseWithdrawalTxData", "VBTC.SendRawReleaseWithdrawalTx",
+            // An S3C vault's move, for an owner that signs elsewhere: the request built and sent, its ceremony prepared and run.
+            "VBTC.GetRawS3CVaultMoveTxData", "VBTC.SendRawS3CVaultMoveTx", "VBTC.PrepareS3CVaultMoveRaw", "VBTC.ExecuteS3CVaultMoveRaw",
             "VBTC.GetValidatorBond", "VBTC.GetSlashGateReadout",
 
             // ── Browser wallet (reads) and explorer ─────────────────────────────────────────

@@ -1276,6 +1276,141 @@ namespace VerifiedXCore.Services
             }
             
         }
+        /// <summary>
+        /// How long the startup sync loop waits, with only 1 or 2 peers reporting a height and a tip 90 s old or more, before
+        /// a testnet node or a caster goes back to measuring against the network height alone. Test seam.
+        /// </summary>
+        internal static long FewPeersWaitSeconds = 60;
+
+        /// <summary>How long the startup sync loop waits before asking its peers again when it was not synced and had nothing to download.</summary>
+        private const int SyncRecheckMs = 1_000;
+
+        /// <summary>
+        /// The startup sync loop: downloads from its peers until the node is within 2 blocks of the network height
+        /// (<see cref="P2PClient.NetworkHeight"/>) with a tip under 90 s old, or, on testnet or a caster, with 3 or more peers
+        /// reporting a height or after <see cref="FewPeersWaitSeconds"/> straight with 1 or 2 reporting and an older tip; or
+        /// until no peer has reported for a bounded wait, or a resync begins (<see cref="Globals.IsResyncing"/>).
+        /// </summary>
+        internal static async Task CatchUpAtStart()
+        {
+            var download = true;
+            var noPeerIterations = 0;
+            const int noPeerExitIterations = 12; // ~60s at 5s per iteration
+            long fewPeersSince = -1; // since when (Environment.TickCount64, ms) only 1 or 2 peers have reported, with an old tip
+            var fewPeersWaitLogged = false;
+            while (download) //this will loop forever till download happens
+            {
+                if (Globals.IsResyncing)
+                    break;
+                if (!await P2PClient.ArePeersConnected())
+                    fewPeersSince = -1; // no peer connected at all: the wait for 1 or 2 starts again once one is
+
+                DateTime startTime = DateTime.UtcNow;
+                var result = await P2PClient.GetCurrentHeight();
+                if (result.Item1)
+                {
+                    ConsoleWriterService.Output($"Block downloads started on: {startTime.ToLocalTime()}");
+                    LogUtility.Log("Block downloads started.", "DownloadBlocksOnStart()-if");
+                    if(Globals.UseV2BlockDownload)
+                        await BlockDownloadService.GetAllBlocksV2();
+                    else
+                        await BlockDownloadService.GetAllBlocks();
+
+                }
+
+                var highestReportedBlock = Globals.Nodes.Values.OrderByDescending(x => x.NodeHeight).FirstOrDefault();
+
+                if (highestReportedBlock == null)
+                {
+                    // No connected peer is reporting a height. On a coordinated cold start
+                    // (whole network down, seed casters restarting together) there may be
+                    // nobody to sync from — a node alone at its own tip IS synced with its
+                    // chain, and holding IsChainSynced false here deadlocks the bootstrap
+                    // path (stall detection requires IsChainSynced). Exit after a bounded
+                    // wait; if peers appear later, normal download/broadcast catch-up runs.
+                    fewPeersSince = -1;
+                    noPeerIterations++;
+                    if (noPeerIterations >= noPeerExitIterations)
+                    {
+                        ConsoleWriterService.Output("No peers reporting a height after bounded wait — treating local tip as synced (cold start).");
+                        LogUtility.Log($"DownloadBlocksOnStart: no peers after {noPeerIterations} checks — exiting sync loop at local height {Globals.LastBlock.Height}.", "DownloadBlocksOnStart()-noPeers");
+                        download = false;
+                        continue;
+                    }
+                    await Task.Delay(5000);
+                    continue;
+                }
+                noPeerIterations = 0;
+                // One read of the peers' reports for both the network height and the count of peers reporting.
+                var reported = Globals.Nodes.Values.Select(x => x.NodeHeight).ToList();
+                // The height at least two peers report: one peer claiming more does not keep the node from being synced.
+                var networkHeight = P2PClient.NetworkHeight(reported);
+
+                var lastBlock = Globals.LastBlock;
+                var currentTimestamp = TimeUtil.GetTime(-90);
+
+                // The wait for 1 or 2 peers runs only while exactly that many report a height and the tip is old.
+                var tipIsFresh = lastBlock.Timestamp >= currentTimestamp;
+                var reporting = reported.Count(h => h >= 0);
+                // The wait is timed on a clock the system time cannot move; the tip's age stays on the system time.
+                var nowMs = Environment.TickCount64;
+                if (!tipIsFresh && reporting >= 1 && reporting <= 2)
+                {
+                    if (fewPeersSince < 0)
+                        fewPeersSince = nowMs;
+                }
+                else
+                    fewPeersSince = -1;
+
+                if ((lastBlock.Height - 5) > networkHeight)
+                    continue;
+
+                // Coordinated cold start on MAINNET: the chain is halted so the tip is hours old,
+                // IsTestNet is false, and BlockCasters is empty this early in startup (IsBlockCaster
+                // false). If leftover peers are still online and reporting a height, the no-peer
+                // exit above never fires either, so a seed spun here forever and never became
+                // IsChainSynced — which stall detection requires — so bootstrap never started.
+                // A seed caster at (or within 2 of) the highest reported height IS synced.
+                // With an old tip, testnet nodes and casters also need 3 or more peers reporting a height, or 1 or 2 reporting for
+                // FewPeersWaitSeconds straight: the network height of two peers is the lower report, so one peer at the node's own
+                // height or a sibling restarted with it would otherwise let a node far behind count as synced.
+                var fewPeersWaitOver = fewPeersSince >= 0 && nowMs - fewPeersSince >= FewPeersWaitSeconds * 1000;
+                var trustedRole = Globals.IsTestNet || Globals.IsBlockCaster || Globals.IsLocalBootstrapCaster;
+                if (fewPeersWaitOver && trustedRole && !fewPeersWaitLogged)
+                {
+                    fewPeersWaitLogged = true;
+                    var waitedSeconds = (nowMs - fewPeersSince) / 1000;
+                    ConsoleWriterService.Output($"Only {reporting} peer(s) reporting a height for {waitedSeconds}s with an old tip — measuring against the network height alone.");
+                    LogUtility.Log($"DownloadBlocksOnStart: {reporting} peer(s) reporting for {waitedSeconds}s, tip {lastBlock.Height} is {TimeUtil.GetTime() - lastBlock.Timestamp}s old — measuring against network height {networkHeight} alone.", "DownloadBlocksOnStart()-fewPeers");
+                }
+                if((tipIsFresh || (trustedRole && (reporting >= 3 || fewPeersWaitOver))) && (lastBlock.Height + 2 >= networkHeight))
+                {
+                    DateTime endTime = DateTime.UtcNow;
+                    ConsoleWriterService.Output($"Block downloads finished on: {endTime.ToLocalTime()}");
+                    LogUtility.Log("Block downloads finished.", "DownloadBlocksOnStart()-else");
+                    download = false; //exit the while.                
+                    var accounts = AccountData.GetAccounts();
+                    var accountList = accounts.FindAll().ToList();
+                    if (accountList.Count() > 0)
+                    {
+                        var stateTrei = StateData.GetAccountStateTrei();
+                        foreach (var account in accountList)
+                        {
+                            var stateRec = stateTrei.FindOne(x => x.Key == account.Address);
+                            if (stateRec != null)
+                            {
+                                account.Balance = stateRec.Balance;
+                                accounts.UpdateSafe(account);//updating local record with synced state trei
+                            }
+                        }
+                    }
+
+                }
+                else if (!result.Item1)
+                    await Task.Delay(SyncRecheckMs); // nothing to download: wait before asking the peers again
+            }
+        }
+
         internal static async Task DownloadBlocksOnStart()
         {
             // ═══════════════════════════════════════════════════════════════
@@ -1455,90 +1590,9 @@ namespace VerifiedXCore.Services
                     "StartupService.DownloadBlocksOnStart");
             }
 
-            var download = true;
-            var noPeerIterations = 0;
-            const int noPeerExitIterations = 12; // ~60s at 5s per iteration
             try
             {
-                while (download) //this will loop forever till download happens
-                {
-                    if (Globals.IsResyncing)
-                        break;
-
-                    DateTime startTime = DateTime.UtcNow;
-                    var result = await P2PClient.GetCurrentHeight();
-                    if (result.Item1)
-                    {
-                        ConsoleWriterService.Output($"Block downloads started on: {startTime.ToLocalTime()}");
-                        LogUtility.Log("Block downloads started.", "DownloadBlocksOnStart()-if");
-                        if(Globals.UseV2BlockDownload)
-                            await BlockDownloadService.GetAllBlocksV2();
-                        else
-                            await BlockDownloadService.GetAllBlocks();
-
-                    }
-
-                    var highestReportedBlock = Globals.Nodes.Values.OrderByDescending(x => x.NodeHeight).FirstOrDefault();
-
-                    if (highestReportedBlock == null)
-                    {
-                        // No connected peer is reporting a height. On a coordinated cold start
-                        // (whole network down, seed casters restarting together) there may be
-                        // nobody to sync from — a node alone at its own tip IS synced with its
-                        // chain, and holding IsChainSynced false here deadlocks the bootstrap
-                        // path (stall detection requires IsChainSynced). Exit after a bounded
-                        // wait; if peers appear later, normal download/broadcast catch-up runs.
-                        noPeerIterations++;
-                        if (noPeerIterations >= noPeerExitIterations)
-                        {
-                            ConsoleWriterService.Output("No peers reporting a height after bounded wait — treating local tip as synced (cold start).");
-                            LogUtility.Log($"DownloadBlocksOnStart: no peers after {noPeerIterations} checks — exiting sync loop at local height {Globals.LastBlock.Height}.", "DownloadBlocksOnStart()-noPeers");
-                            download = false;
-                            continue;
-                        }
-                        await Task.Delay(5000);
-                        continue;
-                    }
-                    noPeerIterations = 0;
-                    // The height at least two peers report: one peer claiming more does not keep the node from being synced.
-                    var networkHeight = P2PClient.NetworkHeight(Globals.Nodes.Values.Select(x => x.NodeHeight));
-
-                    var lastBlock = Globals.LastBlock;
-                    var currentTimestamp = TimeUtil.GetTime(-90);
-
-                    if ((lastBlock.Height - 5) > networkHeight)
-                        continue;
-
-                    // Coordinated cold start on MAINNET: the chain is halted so the tip is hours old,
-                    // IsTestNet is false, and BlockCasters is empty this early in startup (IsBlockCaster
-                    // false). If leftover peers are still online and reporting a height, the no-peer
-                    // exit above never fires either, so a seed spun here forever and never became
-                    // IsChainSynced — which stall detection requires — so bootstrap never started.
-                    // A seed caster at (or within 2 of) the highest reported height IS synced.
-                    if((lastBlock.Timestamp >= currentTimestamp || Globals.IsTestNet || Globals.IsBlockCaster || Globals.IsLocalBootstrapCaster) && (lastBlock.Height + 2 >= networkHeight))
-                    {
-                        DateTime endTime = DateTime.UtcNow;
-                        ConsoleWriterService.Output($"Block downloads finished on: {endTime.ToLocalTime()}");
-                        LogUtility.Log("Block downloads finished.", "DownloadBlocksOnStart()-else");
-                        download = false; //exit the while.                
-                        var accounts = AccountData.GetAccounts();
-                        var accountList = accounts.FindAll().ToList();
-                        if (accountList.Count() > 0)
-                        {
-                            var stateTrei = StateData.GetAccountStateTrei();
-                            foreach (var account in accountList)
-                            {
-                                var stateRec = stateTrei.FindOne(x => x.Key == account.Address);
-                                if (stateRec != null)
-                                {
-                                    account.Balance = stateRec.Balance;
-                                    accounts.UpdateSafe(account);//updating local record with synced state trei
-                                }
-                            }
-                        }
-
-                    }
-                }
+                await CatchUpAtStart();
                 if (!Globals.IsResyncing)
                 {
                     Globals.StopAllTimers = false;
@@ -1605,7 +1659,6 @@ namespace VerifiedXCore.Services
                         }
                     });
                 }
-                download = false; //exit the while.
             }
             catch (Exception ex)
             {

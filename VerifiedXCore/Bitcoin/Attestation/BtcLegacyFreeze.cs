@@ -36,13 +36,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>
-        /// Why a transaction is refused at <paramref name="height"/> (the block's height in block validation, the tip
-        /// + 1 at admission); null when it is not refused here.
+        /// The refusal of a transaction whose kind is no longer accepted from the enforcement height, read from its type
+        /// alone (no state), or null: the first check of <see cref="Refusal"/>, for rules that read state before it.
         /// </summary>
-        public static string? Refusal(Transaction tx, long height)
+        public static string? RetiredTypeRefusal(Transaction tx, long height)
         {
             if (tx == null || !Active(height)) return null;
-
             switch (tx.TransactionType)
             {
                 case TransactionType.VBTC_V2_WITHDRAWAL_COMPLETE:
@@ -56,6 +55,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 case TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_FAIL:
                     return $"Bridge exit failure transactions are no longer accepted (from block {Globals.BitcoinAttestationHeight}).";
             }
+            return null;
+        }
+
+        /// <summary>
+        /// Why a transaction is refused at <paramref name="height"/> (the block's height in block validation, the tip
+        /// + 1 at admission); null when it is not refused here.
+        /// </summary>
+        public static string? Refusal(Transaction tx, long height)
+        {
+            if (tx == null || !Active(height)) return null;
+            if (RetiredTypeRefusal(tx, height) is { } retired) return retired;
 
             // Each vault is judged once, however often the transaction names it: judging one reads its state document,
             // which holds its whole ledger. The first vault found frozen, in the order named, is the one refused, as before.
