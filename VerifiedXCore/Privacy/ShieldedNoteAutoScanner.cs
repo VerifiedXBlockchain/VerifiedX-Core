@@ -46,12 +46,20 @@ namespace VerifiedXCore.Privacy
             var caughtUp = false;
             await foreach (var block in _queue.Reader.ReadAllAsync())
             {
-                if (!caughtUp)
+                // Each block reads and writes the stores: inside DbBackgroundWork, so closing them waits for it. A block
+                // taken while they are closing or closed is passed over; the node closes them only at a chain-reference
+                // migration, before any block is applied.
+                if (!DbBackgroundWork.TryEnter()) continue;
+                try
                 {
-                    caughtUp = true;
-                    CatchUp(block.Height);
+                    if (!caughtUp)
+                    {
+                        caughtUp = true;
+                        CatchUp(block.Height);
+                    }
+                    Process(block);
                 }
-                Process(block);
+                finally { DbBackgroundWork.Leave(); }
             }
         }
 
