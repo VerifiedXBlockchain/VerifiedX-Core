@@ -54,6 +54,9 @@ namespace VerifiedXCore.Tests
                 var burn = NewBurn();
                 await Mine(ExitWithBurner(burn, (paidLock, paid.Uid, 0.004M), (shortLock, shortVault.Uid, 0.001M)));
                 Assert.Equal(33_334, Part(burn, shortVault.Uid).ShortfallShareSats);
+                // The vault's view shows the shortfall every payment is cut by its part of; the paid vault has none.
+                Assert.Equal(100_000, (long)Newtonsoft.Json.Linq.JObject.FromObject(BtcVaultView.Vault(shortVault.Uid)!)["ShortfallSats"]!);
+                Assert.Equal(0, (long)Newtonsoft.Json.Linq.JObject.FromObject(BtcVaultView.Vault(paid.Uid)!)["ShortfallSats"]!);
                 await SignAndConfirm(Part(burn, paid.Uid).Pins[0]);
                 var settledAt = _btc.Mine(BtcTx.Parse(Part(burn, shortVault.Uid).Pins[0].TxHex, Network.Main));
                 await Report(settledAt);

@@ -64,6 +64,11 @@ namespace VerifiedXCore.Bitcoin.Models
         /// attestation of its burn is Globals.NoPlanRefundWaitBlocks old (BridgeBurnRefundRules.NoPlanCanPay).
         /// </summary>
         public const string NoExitPlanReason = "NO_EXIT_PLAN";
+        /// <summary>
+        /// From Globals.ExitHolderControlHeight: an exit to Bitcoin its holder cancelled, before it was recorded or while none of
+        /// its transactions could have been signed (BtcWithdrawals.ExitControlRefusal). The whole burn goes back to its burner.
+        /// </summary>
+        public const string HolderCancelledReason = "HOLDER_CANCELLED";
 
         /// <summary>
         /// A part of an exit that its vault could not pay after its transaction was voided while another part was paid

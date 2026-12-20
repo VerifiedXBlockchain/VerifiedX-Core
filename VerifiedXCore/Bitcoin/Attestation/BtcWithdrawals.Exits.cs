@@ -172,7 +172,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>Why a bridge exit transaction is refused under these rules; null when it is not refused here.</summary>
-        public static string? ExitRefusal(Transaction tx)
+        public static string? ExitRefusal(Transaction tx, long? height = null)
         {
             try
             {
@@ -183,6 +183,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     {
                         var data = JObject.Parse(tx.Data);
                         if (data["Allocations"] is JArray && AllocationFieldsRefusal(data["Allocations"]) is { } fields) return fields;
+                        // From ExitHolderControlHeight a burn whose holder cancelled its exit is refunded, never exited.
+                        if (data["BaseBurnTxHash"]?.Type == JTokenType.String
+                            && ExitCancelledByHolder(data["BaseBurnTxHash"]!.ToObject<string>(), height ?? (Globals.LastBlock?.Height ?? 0) + 1))
+                            return "The holder of this burn cancelled its exit: it is refunded, not exited.";
                         var allocations = data["Allocations"]?.ToObject<List<PoolUnlockAllocation>>();
                         if (allocations == null || allocations.Count == 0)
                         {
@@ -273,7 +277,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     var row = new VaultWithdrawalRow
                     {
                         Ref = reference, SmartContractUID = vault, RequestHash = exit.ExitTxHash, Requester = "",
-                        AmountSats = sats, FeeRate = ExitFeeRate, RequestVfxHeight = vfxHeight,
+                        AmountSats = sats, FeeRate = StartingExitRate(exit, vfxHeight, db), RequestVfxHeight = vfxHeight,
                         State = VaultWithdrawalState.Waiting, IsBridgeExit = true, ExitBurnHash = exit.BaseBurnTxHash,
                         DestinationScriptHex = hasDestination ? script : "",
                         WaitingReason = hasDestination ? null : "the destination is not a Bitcoin address on this network",
@@ -358,10 +362,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     reason = $"its transaction would pay {tx.DestinationSats} sats, below the {part.MinPayoutShareSats} sats of the holder's minimum payout that fall to this part";
                     tx = null;
                 }
+                // A part its holder set above the rule's starting rate needs to bear the rule's doublings from that rate only up to
+                // where they reach from the rule's own (the holder chose to pay more at once).
+                var bearRate = part.FeeRate > ExitFeeRate ? Math.Max(part.FeeRate, ExitFeeRate << ExitPartBearsDoublings) : part.FeeRate << ExitPartBearsDoublings;
                 if (tx != null && !committed
-                    && BtcCanonicalWithdrawal.Build(part.SmartContractUID, part.DestinationScriptHex, PayableSats(part), part.FeeRate << ExitPartBearsDoublings, out var bears, db) == null)
+                    && BtcCanonicalWithdrawal.Build(part.SmartContractUID, part.DestinationScriptHex, PayableSats(part), bearRate, out var bears, db) == null)
                 {
-                    reason = $"on the {tx.Inputs.Count} coin(s) it would spend, its fee could not be raised to {part.FeeRate << ExitPartBearsDoublings} sat/vB ({bears})";
+                    reason = $"on the {tx.Inputs.Count} coin(s) it would spend, its fee could not be raised to {bearRate} sat/vB ({bears})";
                     tx = null;
                 }
                 built.Add((part, tx, reason));

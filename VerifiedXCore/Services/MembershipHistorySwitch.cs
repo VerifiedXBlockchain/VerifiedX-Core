@@ -136,12 +136,24 @@ namespace VerifiedXCore.Services
                 try
                 {
                     var answer = await CasterDiscoveryService.FetchMembershipResponse(ip, -1);
-                    if (answer?.Records is { Count: > 0 } records && answer.HeadSeq >= 0) answers.Add((ip, records));
+                    // A lone election text for a rung that never opened here is left out before any of its signatures is verified:
+                    // the history it was in has a gap there, and is no history (AsHistory).
+                    // That reads the stores: inside DbBackgroundWork once the answer is in (a close waits for it, not for the peer).
+                    if (answer?.Records is { Count: > 0 } records && answer.HeadSeq >= 0)
+                    {
+                        using var filtering = VerifiedXCore.Data.DbBackgroundWork.Enter();
+                        if (filtering.Entered)
+                            answers.Add((ip, records.Where(r => VreeElection.IncomingRefusal(r) == null).ToList()));
+                    }
                 }
                 catch { /* unreachable */ }
                 finally { gate.Release(); }
             }));
 
+            // Run detached (Observe): from here it reads and writes the stores, inside DbBackgroundWork, so closing them waits
+            // for it. While a close is under way nothing is taken.
+            using var unit = VerifiedXCore.Data.DbBackgroundWork.Enter();
+            if (!unit.Entered) return;
             var choice = Choose(CasterMembershipStore.GetSince(-1), answers.ToList(), Globals.LastBlock?.Height ?? -1);
             if (choice.History == null)
             {

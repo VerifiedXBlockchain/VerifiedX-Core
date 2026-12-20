@@ -191,6 +191,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// whose depth is worked out when read.
         /// </summary>
         public int RequiredDepthAtCredit { get; set; }
+        /// <summary>
+        /// From Globals.ReportV3RemainderRulesHeight: the coin took the usual depth from its Bitcoin block's shallow budget
+        /// (<see cref="BtcDepositMaturity.UsualTierSats"/> a block, smallest coins first), whatever else the block credited. A
+        /// later part of the block's report never raises it. Null otherwise, so a row of a coin credited before the height
+        /// reads, and commits, as it did.
+        /// </summary>
+        public bool? ShallowBudget { get; set; }
         public long LastModifiedHeight { get; set; }
     }
 
@@ -482,7 +489,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public const string Payments = "btc_vault_payments";
 
         /// <summary>Every collection of this layer (state wipe, chain-reference migration, snapshot list).</summary>
-        public static readonly string[] AllCollections = { Headers, Scripts, Coins, Totals, Meta, SignerSets, Withdrawals, Payments, VaultFigures.BlockCredits, VaultFigures.Completed, VaultFigures.SweepRates, VerifiedXCore.Services.ValidatorBond.Collection, VerifiedXCore.Services.ValidatorSeats.Collection, VerifiedXCore.Services.ValidatorSeats.SetsCollection, VerifiedXCore.Services.SlashingEvidence.Collection, VerifiedXCore.Services.SlashDigest.Collection, VerifiedXCore.Bitcoin.Services.BurnAttestations.Collection, VerifiedXCore.Services.CommitteeSeed.Collection, VerifiedXCore.Services.CommitteeSeed.EmergencyCollection, VerifiedXCore.Services.CheckpointCommitment.Collection, VerifiedXCore.Services.Finality.VotesCollection, VerifiedXCore.Services.Finality.CheckpointsCollection, BtcReportOutage.StalledReports, BtcReportOutage.Suspended };
+        public static readonly string[] AllCollections = { Headers, Scripts, Coins, Totals, Meta, SignerSets, Withdrawals, Payments, VaultFigures.BlockCredits, VaultFigures.Completed, VaultFigures.SweepRates, VerifiedXCore.Services.ValidatorBond.Collection, VerifiedXCore.Services.ValidatorSeats.Collection, VerifiedXCore.Services.ValidatorSeats.SetsCollection, VerifiedXCore.Services.SlashingEvidence.Collection, VerifiedXCore.Services.SlashDigest.Collection, VerifiedXCore.Bitcoin.Services.BurnAttestations.Collection, VerifiedXCore.Services.CommitteeSeed.Collection, VerifiedXCore.Services.CommitteeSeed.EmergencyCollection, VerifiedXCore.Services.CheckpointCommitment.Collection, VerifiedXCore.Services.Finality.VotesCollection, VerifiedXCore.Services.Finality.CheckpointsCollection, BtcReportOutage.StalledReports, BtcReportOutage.Suspended, BtcWithdrawals.ExitControlCollection };
 
         public static LiteDatabase Db => DbContext.DB_BtcAttest;
 
@@ -539,6 +546,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             VerifiedXCore.Bitcoin.Services.BurnAttestations.EnsureIndexes(db); // and the burns the seats attested
             VerifiedXCore.Services.CommitteeSeed.EnsureIndexes(db); // and the seeds the committees are drawn with
             VerifiedXCore.Services.CheckpointCommitment.EnsureIndexes(db); // and the finality checkpoints' state commitments
+            VerifiedXCore.Services.CheckpointAccumulator.EnsureIndexes(db); // and the set hash they take the state by
+            BtcWithdrawals.EnsureExitControlIndexes(db); // and the holders' controls of their exits
             VerifiedXCore.Services.Finality.EnsureIndexes(db); // and the finality votes and checkpoints
         }
 
@@ -1105,6 +1114,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 foreach (var name in AllCollections)
                     d.GetCollection(name).DeleteAll();
+                VerifiedXCore.Services.CheckpointAccumulator.Wipe(d);
             }
             finally { NoteScriptsWritten(); BtcReportSignatures.ForgetSignerSets(); }
         }

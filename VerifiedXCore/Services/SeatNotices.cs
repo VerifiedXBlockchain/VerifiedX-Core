@@ -432,30 +432,41 @@ namespace VerifiedXCore.Services
         {
             while (true)
             {
-                long from, to;
-                List<(string, bool)> atBlocks;
-                lock (RunnerLock)
+                // Each batch reads the stores, so it runs inside DbBackgroundWork: a close waits for it. While a close is under
+                // way the runner stops with the blocks left queued; the next block queued starts it again.
+                if (!VerifiedXCore.Data.DbBackgroundWork.TryEnter())
                 {
-                    if (_queuedThrough <= _toldThrough) { _running = false; return; }
-                    to = _queuedThrough;
-                    from = _toldThrough < 0 ? to : _toldThrough + 1;
-                    atBlocks = _atBlocks.Where(x => x.At <= to).Select(x => (x.Line, x.Log)).ToList();
-                    _atBlocks.RemoveAll(x => x.At <= to);
-                    _rolledBackWhileRunning = false;
+                    lock (RunnerLock) _running = false;
+                    return;
                 }
                 try
                 {
-                    BeforeRunForTests?.Invoke(from, to);
-                    AfterCommit(to, null, atBlocks);
+                    long from, to;
+                    List<(string, bool)> atBlocks;
+                    lock (RunnerLock)
+                    {
+                        if (_queuedThrough <= _toldThrough) { _running = false; return; }
+                        to = _queuedThrough;
+                        from = _toldThrough < 0 ? to : _toldThrough + 1;
+                        atBlocks = _atBlocks.Where(x => x.At <= to).Select(x => (x.Line, x.Log)).ToList();
+                        _atBlocks.RemoveAll(x => x.At <= to);
+                        _rolledBackWhileRunning = false;
+                    }
+                    try
+                    {
+                        BeforeRunForTests?.Invoke(from, to);
+                        AfterCommit(to, null, atBlocks);
+                    }
+                    catch (Exception ex)
+                    {
+                        VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Seat notices for blocks {from}-{to}: {ex.Message}", "SeatNotices.Drain()");
+                    }
+                    lock (RunnerLock)
+                    {
+                        if (!_rolledBackWhileRunning) _toldThrough = Math.Max(_toldThrough, to);
+                    }
                 }
-                catch (Exception ex)
-                {
-                    VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Seat notices for blocks {from}-{to}: {ex.Message}", "SeatNotices.Drain()");
-                }
-                lock (RunnerLock)
-                {
-                    if (!_rolledBackWhileRunning) _toldThrough = Math.Max(_toldThrough, to);
-                }
+                finally { VerifiedXCore.Data.DbBackgroundWork.Leave(); }
             }
         }
 

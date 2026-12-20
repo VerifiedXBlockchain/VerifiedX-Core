@@ -81,6 +81,26 @@ namespace VerifiedXCore.Services
         /// <summary>The height of the block being judged in this flow, or null.</summary>
         public static long? JudgedHeight => _judged.Value?.Height;
 
+        /// <summary>The block being judged in this flow, or null.</summary>
+        internal static Block? JudgedBlock => _judged.Value;
+
+        /// <summary>
+        /// From Globals.ReportV3RemainderRulesHeight, the anchor shipped in the release when <paramref name="block"/> is the block
+        /// that starts the chain by carrying it (no chain below it, its run beginning with the anchor); else null. That block's
+        /// certificate is the anchor committee's: the casters the anchor names are the ones producing at the chain's start, so
+        /// it is judged by them, downloaded or not. Before, it was the one block a downloaded chain took with no certificate.
+        /// </summary>
+        public static CasterMembershipRecord? AnchorStartedBy(Block? block)
+        {
+            if (block == null || !Configured || block.Height < Globals.ReportV3RemainderRulesHeight || block.Height < Globals.MembershipChainHeight)
+                return null;
+            if (block.MembershipRun is not { Count: > 0 } run || run[0] == null
+                || !string.Equals(run[0].RecordHash, Globals.MembershipAnchorRecordHash, StringComparison.OrdinalIgnoreCase))
+                return null;
+            if (ShippedAnchor() is not { } anchor || ChainBefore(block.Height) != null) return null;
+            return anchor;
+        }
+
         /// <summary>
         /// Marks this flow as judging <paramref name="block"/> until the result is disposed. Every committee read inside it
         /// (the certificate, the transactions' votes and senders) then reads the chain's record, or the election or reset

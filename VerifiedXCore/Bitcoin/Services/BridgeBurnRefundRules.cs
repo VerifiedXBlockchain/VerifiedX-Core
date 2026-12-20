@@ -90,6 +90,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 return refund.AmountSats < Attestation.BtcWithdrawals.MinExitPartSats
                     ? null
                     : $"A burn of {refund.AmountSats} sats can be paid by an exit (the smallest is {Attestation.BtcWithdrawals.MinExitPartSats}); it is not refunded.";
+            if (refund.Reason == VBTCBridgeRefundState.HolderCancelledReason)
+                return HolderCancelledRefusal(refund, height);
             if (refund.Reason == VBTCBridgeRefundState.MinPayoutExitFailedReason)
             {
                 if (height < Globals.ExitMinPayoutHeight) return "A failed exit with a minimum payout is refunded only from Globals.ExitMinPayoutHeight.";
@@ -192,6 +194,22 @@ namespace VerifiedXCore.Bitcoin.Services
             if (row == null) return $"Burn {burnId} has no attested exit.";
             if (row.RecordedAtHeight > height - Globals.NoPlanRefundWaitBlocks)
                 return $"The burn's attestation (block {row.RecordedAtHeight}) is less than {Globals.NoPlanRefundWaitBlocks} blocks old; it waits for a plan first.";
+            return null;
+        }
+
+        /// <summary>
+        /// Why a refund for <see cref="VBTCBridgeRefundState.HolderCancelledReason"/> does not hold, or null: the holder cancelled
+        /// the burn's exit, no exit of it stands (none was recorded, or the one recorded was cancelled or failed), and the refund
+        /// is of the whole attested burn to its attested burner.
+        /// </summary>
+        public static string? HolderCancelledRefusal(Refund refund, long height)
+        {
+            if (!Attestation.BtcWithdrawals.ExitCancelledByHolder(refund.BurnId, height)) return "The holder of this burn has not cancelled its exit.";
+            if (VBTCBridgeBtcExitState.GetByBurnHash(refund.BurnId) is { IsFailedRecord: false }) return "An exit of this burn stands: it is paid, not refunded.";
+            var attested = BurnAttestations.Row(refund.BurnId, BurnAttestations.BtcExit);
+            if (attested == null) return $"Burn {refund.BurnId} has no attested exit.";
+            if (attested.AmountSats != refund.AmountSats) return $"The burn was of {attested.AmountSats} sats; the whole burn is refunded.";
+            if (!string.Equals(attested.Burner, refund.Burner, StringComparison.OrdinalIgnoreCase)) return $"The burn's burner was {attested.Burner}; it is refunded to that address.";
             return null;
         }
 

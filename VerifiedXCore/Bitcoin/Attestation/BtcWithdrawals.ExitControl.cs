@@ -1,0 +1,266 @@
+using System.Text;
+using LiteDB;
+using Nethereum.Util;
+using Newtonsoft.Json.Linq;
+using VerifiedXCore.Bitcoin.Models;
+using VerifiedXCore.Bitcoin.Services;
+using VerifiedXCore.Data;
+using VerifiedXCore.Models;
+using VerifiedXCore.Services;
+using VerifiedXCore.Utilities;
+
+namespace VerifiedXCore.Bitcoin.Attestation
+{
+    /// <summary>What the holder of a Base burn to Bitcoin asked for its exit (BtcWithdrawals.ExitControlRefusal). The id is the burn.</summary>
+    public sealed class ExitControlRow
+    {
+        [BsonId] public string BurnHash { get; set; } = "";
+        /// <summary>The burn's attested burner, who signed.</summary>
+        public string Burner { get; set; } = "";
+        /// <summary>The highest fee rate the holder asked for (sat/vB); 0 when none.</summary>
+        public long FeeRate { get; set; }
+        public bool Cancelled { get; set; }
+        public long CancelledAtHeight { get; set; }
+        public long RecordedAtHeight { get; set; }
+        public long LastModifiedHeight { get; set; }
+    }
+
+    /// <summary>A holder's control of its exit, as a transaction carries it.</summary>
+    public sealed record ExitControl(string BurnHash, string Action, long FeeRate, string Signature);
+
+    /// <summary>
+    /// From Globals.ExitHolderControlHeight the holder of a Base burn to Bitcoin controls its exit, whatever function it burned
+    /// with, by a control signed with the Base key that burned (VBTC_V2_BRIDGE_EXIT_CONTROL, sender-less and fee-less, carried by
+    /// any node). The signature is the burn's attested burner's (BurnAttestations), over a digest of the chain, the burn, the
+    /// action and the rate (<see cref="ExitControlDigest"/>), signed as an EIP-191 message.
+    /// <list type="bullet">
+    /// <item><b>Rate</b>: a fee rate above any asked before, up to the exit cap (BtcCanonicalWithdrawal.MaxFeeRate). Before the
+    /// exit is recorded it is the rate the exit's parts start at. After, every pinned part gets a replacement at that rate at
+    /// once, on the same coins, the fee out of the amount paid and never below its share of the holder's least payout, as the
+    /// rule's own raises are; a part not pinned yet starts at it.</item>
+    /// <item><b>Cancel</b>: before the exit is recorded, the burn is no longer exited and is refunded
+    /// (VBTCBridgeRefundState.HolderCancelledReason). After, only while no transaction of the exit can have been signed (every
+    /// one fixed fewer than BtcWithdrawalSigner.SettleBlocks - 1 blocks ago) and nothing of it was paid, voided or refunded: its
+    /// parts close, their coins and locks come back as for an exit failed by rule, and the burn is refunded.</item>
+    /// </list>
+    /// </summary>
+    public static partial class BtcWithdrawals
+    {
+        public const string ExitControlCollection = "bridge_exit_controls";
+        public const string RateAction = "Rate";
+        public const string CancelAction = "Cancel";
+        private const string ExitControlDomain = "VerifiedX bridge exit control";
+
+        private static ILiteCollection<ExitControlRow> ExitControls(LiteDatabase? db) =>
+            (db ?? BtcAttestStore.Db).GetCollection<ExitControlRow>(ExitControlCollection);
+
+        public static void EnsureExitControlIndexes(LiteDatabase db) => ExitControls(db).EnsureIndex(x => x.LastModifiedHeight);
+
+        public static bool ExitControlActive(long height) => height >= Globals.ExitHolderControlHeight;
+
+        private static string BurnKey(string? burnHash) => VBTCBridgeBtcExitState.NormalizeBurn(burnHash);
+
+        /// <summary>What the holder asked for the burn's exit, or null.</summary>
+        public static ExitControlRow? ExitControlOf(string? burnHash, LiteDatabase? db = null)
+        {
+            var key = BurnKey(burnHash);
+            if (key.Length == 0 || (db ?? BtcAttestStore.Db) == null) return null;
+            return ExitControls(db).FindById(key);
+        }
+
+        /// <summary>Whether the holder cancelled the burn's exit (from Globals.ExitHolderControlHeight).</summary>
+        public static bool ExitCancelledByHolder(string? burnHash, long height, LiteDatabase? db = null) =>
+            ExitControlActive(height) && ExitControlOf(burnHash, db)?.Cancelled == true;
+
+        /// <summary>The 32-byte digest the burner signs (as an EIP-191 message): keccak-256 of the control's text, on this chain.</summary>
+        public static byte[] ExitControlDigest(string burnHash, string action, long feeRate) =>
+            new Sha3Keccack().CalculateHash(Encoding.UTF8.GetBytes(
+                $"{ExitControlDomain}\nchain:{ConsensusMessageFormatter.ChainId}\nburn:{BurnKey(burnHash)}\naction:{action}\nfeeRate:{(action == RateAction ? feeRate : 0)}"));
+
+        /// <summary>A control as the transaction's data holds it, or null when it does not read.</summary>
+        public static ExitControl? ParseExitControl(string? data, long height)
+        {
+            try
+            {
+                if (string.IsNullOrWhiteSpace(data) || data.Length > 1_024) return null;
+                var j = ConsensusData.ParseObject(data, height);
+                if (j["BurnHash"]?.Type != JTokenType.String || j["Action"]?.Type != JTokenType.String
+                    || j["Signature"]?.Type != JTokenType.String || j["FeeRate"] is { Type: not JTokenType.Integer }) return null;
+                return new ExitControl(j["BurnHash"]!.ToObject<string>()!, j["Action"]!.ToObject<string>()!,
+                    j["FeeRate"]?.ToObject<long>() ?? 0, j["Signature"]!.ToObject<string>()!);
+            }
+            catch { return null; }
+        }
+
+        /// <summary>The transaction's data for a control (canonical: keys in one order, so every copy hashes alike).</summary>
+        public static string ExitControlData(ExitControl c) =>
+            new JObject { ["BurnHash"] = BaseBridgeService.CanonicalBurnId(c.BurnHash) ?? (c.BurnHash ?? "").Trim(), ["Action"] = c.Action, ["FeeRate"] = c.Action == RateAction ? c.FeeRate : 0, ["Signature"] = c.Signature }
+                .ToString(Newtonsoft.Json.Formatting.None);
+
+        /// <summary>
+        /// Why the control is not taken at <paramref name="height"/>, or null. Chain state only: the burn's attestation, the
+        /// controls recorded, its exit record and parts.
+        /// </summary>
+        public static string? ExitControlRefusal(ExitControl? c, long height, LiteDatabase? db = null)
+        {
+            if (!ExitControlActive(height)) return "A holder's exit control is taken only from Globals.ExitHolderControlHeight.";
+            if (c == null) return "The exit control does not read: it carries BurnHash, Action, FeeRate and Signature.";
+            var canonical = BaseBridgeService.CanonicalBurnId(c.BurnHash);
+            if (canonical == null) return "The exit control names no burn.";
+            var burn = BurnKey(canonical);
+            if (c.Action is not (RateAction or CancelAction)) return $"The exit control's action is {RateAction} or {CancelAction}.";
+            var attested = BurnAttestations.Row(canonical, BurnAttestations.BtcExit, db);
+            if (attested == null || string.IsNullOrEmpty(attested.Burner)) return $"Burn {burn} has no attested exit to Bitcoin with its burner yet.";
+            var signer = ValidatorEthKeyService.RecoverSigner(ExitControlDigest(burn, c.Action, c.FeeRate), c.Signature, personalMessage: true);
+            if (signer == null || !string.Equals(signer, attested.Burner, StringComparison.OrdinalIgnoreCase))
+                return $"The exit control is not signed by the burn's burner {attested.Burner}.";
+            var recorded = ExitControlOf(burn, db);
+            if (recorded?.Cancelled == true) return "The holder has cancelled this exit already.";
+            if (VBTCBridgeRefundState.IsBurnRefunded(burn)) return "The burn has been refunded.";
+            var exit = VBTCBridgeBtcExitState.GetByBurnHash(burn);
+            var live = exit != null && !exit.IsFailedRecord;
+            if (live && exit!.IsComplete) return "The burn's exit has been paid.";
+            if (c.Action == RateAction)
+            {
+                if (c.FeeRate <= ExitFeeRate || c.FeeRate > BtcCanonicalWithdrawal.MaxFeeRate)
+                    return $"An exit's fee rate is above {ExitFeeRate} and at most {BtcCanonicalWithdrawal.MaxFeeRate} sat/vB.";
+                if (recorded != null && c.FeeRate <= recorded.FeeRate) return $"The holder asked for {recorded.FeeRate} sat/vB already; a new rate is higher.";
+                return null;
+            }
+            if (!live) return VBTCBridgeConsumedBurn.IsConsumed(burn) ? "The burn has been redeemed." : null;
+            return ExitCancelWindowRefusal(exit!, height, db);
+        }
+
+        /// <summary>
+        /// Why a recorded exit can no longer be cancelled, or null: something of it was paid, voided or refunded, or one of its
+        /// transactions has been fixed for <see cref="BtcWithdrawalSigner.SettleBlocks"/> - 1 blocks, so it may be signed.
+        /// </summary>
+        private static string? ExitCancelWindowRefusal(VBTCBridgeBtcExitState exit, long height, LiteDatabase? db)
+        {
+            var parts = BtcAttestStore.ExitParts(exit.ExitTxHash, exit.ExitVfxHeight, db);
+            if (parts.Count == 0) return "The exit is not on watched vaults: it cannot be cancelled.";
+            if (parts.Any(p => p.State is not (VaultWithdrawalState.Waiting or VaultWithdrawalState.Pinned) || RefundedByRule(p) || p.ReopenedAtBitcoinHeight > 0))
+                return "Part of the exit has been paid, voided or refunded: it can no longer be cancelled.";
+            var firstPin = parts.SelectMany(p => p.Pins).Select(p => p.PinnedAtVfxHeight).DefaultIfEmpty(long.MaxValue).Min();
+            if (firstPin != long.MaxValue && height >= firstPin + BtcWithdrawalSigner.SettleBlocks - 1)
+                return $"The exit's transactions were fixed at block {firstPin} and may be signed: it can no longer be cancelled.";
+            return null;
+        }
+
+        /// <summary>Applies a control the block's validation took. A control applied anyway that does not hold changes nothing.</summary>
+        public static void ApplyExitControl(Transaction tx, long height, LiteDatabase? db = null)
+        {
+            try
+            {
+                var c = ParseExitControl(tx.Data, height);
+                if (ExitControlRefusal(c, height, db) != null) return;
+                var canonical = BaseBridgeService.CanonicalBurnId(c!.BurnHash)!;
+                var burn = BurnKey(canonical);
+                var attested = BurnAttestations.Row(canonical, BurnAttestations.BtcExit, db)!;
+                var row = ExitControlOf(burn, db) ?? new ExitControlRow { BurnHash = burn, Burner = attested.Burner, RecordedAtHeight = height };
+                var exit = VBTCBridgeBtcExitState.GetByBurnHash(burn);
+                var live = exit != null && !exit.IsFailedRecord;
+                if (c.Action == RateAction)
+                {
+                    row.FeeRate = c.FeeRate;
+                    if (live) RaiseExitTo(exit!, c.FeeRate, height, db);
+                }
+                else
+                {
+                    row.Cancelled = true;
+                    row.CancelledAtHeight = height;
+                    if (live) CancelExit(exit!, height, db);
+                }
+                row.LastModifiedHeight = StateWriteContext.StampHeight;
+                ExitControls(db).Upsert(row);
+                SCLogUtility.Log($"Bridge exit for burn {burn}: its holder asked for {(c.Action == RateAction ? $"a fee rate of {c.FeeRate} sat/vB" : "its cancellation")} at block {height}.", "BtcWithdrawals.ApplyExitControl()");
+            }
+            catch (Exception ex)
+            {
+                StateData.NoteApplyStepFailed(height, ex);
+                ErrorLogUtility.LogError($"Applying exit control {tx.Hash} failed: {ex}", "BtcWithdrawals.ApplyExitControl()");
+            }
+        }
+
+        /// <summary>The rate an exit's parts start at: the holder's when it asked for one before the exit was recorded.</summary>
+        private static long StartingExitRate(VBTCBridgeBtcExitState exit, long vfxHeight, LiteDatabase? db) =>
+            ExitControlActive(vfxHeight) && ExitControlOf(exit.BaseBurnTxHash, db) is { FeeRate: > ExitFeeRate } asked
+                ? Math.Min(asked.FeeRate, BtcCanonicalWithdrawal.MaxFeeRate) : ExitFeeRate;
+
+        /// <summary>
+        /// The holder asked for <paramref name="rate"/>: each pinned part whose newest transaction pays less gets a replacement at
+        /// it now (same coins, fee out of the amount paid, not below its share of the least payout, at most MaxPins transactions);
+        /// a part not pinned yet is fixed at it. A part that cannot bear it keeps what it has.
+        /// </summary>
+        private static void RaiseExitTo(VBTCBridgeBtcExitState exit, long rate, long vfxHeight, LiteDatabase? db)
+        {
+            foreach (var part in BtcAttestStore.ExitParts(exit.ExitTxHash, exit.ExitVfxHeight, db).OrderBy(p => p.Ref, StringComparer.Ordinal))
+            {
+                if (part.State == VaultWithdrawalState.Waiting)
+                {
+                    if (part.FeeRate < rate) { part.FeeRate = rate; BtcAttestStore.SaveWithdrawal(part, db); }
+                    continue;
+                }
+                if (part.State != VaultWithdrawalState.Pinned || !HasRoomForPayment(part)) continue;
+                var newest = part.Pins.LastOrDefault(p => !p.Dead);
+                if (newest == null || (newest.FeeRate > 0 ? newest.FeeRate : part.FeeRate) >= rate) continue;
+                var replacement = BtcCanonicalWithdrawal.BuildReplacement(part.SmartContractUID, part.DestinationScriptHex, PayableSats(part), rate, newest.Inputs, part.Ref, out var why, db);
+                if (replacement == null || part.MinPayoutShareSats > 0 && replacement.DestinationSats < part.MinPayoutShareSats)
+                {
+                    SCLogUtility.Log($"Bridge exit for burn {exit.BaseBurnTxHash}: the part on vault {part.SmartContractUID} cannot bear {rate} sat/vB ({why ?? "below the holder's least payout"}); it keeps its transactions.", "BtcWithdrawals.RaiseExitTo()");
+                    continue;
+                }
+                foreach (var earlier in part.Pins.Where(p => !p.Dead)) earlier.Superseded = true;
+                part.Pins.Add(new VaultPin
+                {
+                    Txid = replacement.Txid, TxHex = replacement.TxHex, Inputs = replacement.Inputs, DestinationSats = replacement.DestinationSats,
+                    ChangeSats = replacement.ChangeSats, FeeSats = replacement.FeeSats, FeeRate = rate, PinnedAtVfxHeight = vfxHeight,
+                });
+                BtcAttestStore.SaveWithdrawal(part, db);
+            }
+        }
+
+        /// <summary>
+        /// The holder cancelled a recorded exit inside its window (<see cref="ExitCancelWindowRefusal"/>): every part closes
+        /// cancelled, its coins come back to the vault, the locks it drew are restored as for an exit failed by rule, and the
+        /// record is marked failed so the burn is refunded (VBTCBridgeRefundState.HolderCancelledReason), never exited again.
+        /// </summary>
+        private static void CancelExit(VBTCBridgeBtcExitState exit, long vfxHeight, LiteDatabase? db)
+        {
+            var allParts = BtcAttestStore.ExitParts(exit.ExitTxHash, exit.ExitVfxHeight, db);
+            foreach (var part in allParts.OrderBy(p => p.Ref, StringComparer.Ordinal))
+            {
+                part.State = VaultWithdrawalState.Cancelled;
+                part.ClosedAtVfxHeight = vfxHeight;
+                part.WaitingReason = "its holder cancelled the exit before any of its transactions could be signed";
+                BtcAttestStore.SaveWithdrawal(part, db);
+                ReleasePinnedCoins(part, db);
+                CloseWhatRestedOnItsOtherTransactions(part, null, vfxHeight, db);
+            }
+            VBTCBridgeLockState.RestoreUnlocks(GiveBacksOf(LessSharesGivenBack(GivenBackAllocationsOf(exit, vfxHeight), allParts)), vfxHeight,
+                outstandingByVault: OutstandingOnVaults(exit, allParts, vfxHeight));
+            exit.IsComplete = true;
+            exit.BtcTxHash = $"{VBTCBridgeBtcExitState.FailedMarkerPrefix}cancelled@{vfxHeight}";
+            VBTCBridgeBtcExitState.Update(exit);
+            SCLogUtility.Log($"Bridge exit for burn {exit.BaseBurnTxHash} cancelled by its holder at block {vfxHeight}; its coins and locks came back, and the burn is refunded.", "BtcWithdrawals.CancelExit()");
+        }
+
+        /// <summary>Whether a control of the burn is waiting in the mempool, other than <paramref name="exceptHash"/>.</summary>
+        internal static bool ExitControlInMempool(string burnHash, string? exceptHash)
+        {
+            var key = BurnKey(burnHash);
+            var pool = TransactionData.GetPool();
+            if (pool == null) return false;
+            return pool.Find(x => x.TransactionType == TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL).ToList()
+                .Any(x => x.Hash != exceptHash && ParseExitControl(x.Data, (Globals.LastBlock?.Height ?? 0) + 1) is { } other && BurnKey(other.BurnHash) == key);
+        }
+
+        /// <summary>The burn an exit to Bitcoin transaction redeems, or null.</summary>
+        internal static string? ExitBurnOf(Transaction tx)
+        {
+            if (tx.TransactionType != TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC) return null;
+            try { return BurnKey((string?)ConsensusData.ParseObject(tx.Data, (Globals.LastBlock?.Height ?? 0) + 1)["BaseBurnTxHash"]); }
+            catch { return null; }
+        }
+    }
+}

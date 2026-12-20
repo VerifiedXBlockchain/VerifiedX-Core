@@ -143,6 +143,37 @@ namespace VerifiedXCore.Tests
 
         // ── Tests ────────────────────────────────────────────────────────────────────────────────
 
+        /// <summary>
+        /// An election rung is signed once per epoch block for each epoch of the chain: after a release raises the chain's epoch,
+        /// an election re-run on the same epoch block signs its rung again (the mark from before held it back, a rung lost),
+        /// once. Below any raise the mark keeps the key marks on disk already have, so an upgraded node finds the rungs it signed.
+        /// </summary>
+        [Fact]
+        public void AnElectionRung_IsSignedOncePerChainEpoch_AndMarksFromBeforeKeepTheirKey()
+        {
+            var prior = Globals.ChainEpochList;
+            try
+            {
+                Assert.True(CasterMembershipStore.TryMarkElectionSigned("an-epoch", 0, "record-a", 1, 2, 1));
+                Assert.False(CasterMembershipStore.TryMarkElectionSigned("an-epoch", 0, "record-b", 1, 2, 1));   // signed already
+                var marks = DbContext.DB_Config!.GetCollection("rsrv_vree_signed");
+                Assert.NotNull(marks.FindById("an-epoch|0"));                                                    // the key on disk today
+
+                Globals.ChainEpochList = ChainEpochs.Parse("2:1");                                               // raised at the record's height
+                Assert.True(CasterMembershipStore.TryMarkElectionSigned("an-epoch", 0, "record-b", 1, 2, 1));
+                Assert.False(CasterMembershipStore.TryMarkElectionSigned("an-epoch", 0, "record-c", 1, 2, 1));   // once in the new epoch too
+                Assert.NotNull(marks.FindById("e1|an-epoch|0"));
+                // Every reader finds the mark the writer made: the own-key alarm (which raised a false alarm on the node's own
+                // record of the new epoch, reading the key from before) and the refusal's reason.
+                Assert.True(CasterMembershipStore.TryReadElectionMark("an-epoch", 0, 2, out var marked));
+                Assert.Equal("record-b", marked);
+                Assert.Equal("record-b", CasterMembershipStore.ElectionMarkFor("an-epoch", 0, 2));
+                Assert.True(CasterMembershipStore.TryReadElectionMark("an-epoch", 0, 1, out var before));       // below the raise: epoch 0's
+                Assert.Equal("record-a", before);
+            }
+            finally { Globals.ChainEpochList = prior; }
+        }
+
         [Fact]
         public async Task ANodeOnAnOlderHistory_TakesItsPeers_OnceTheyHaveContradictedItForFiveMinutes_AndKeepsWhatItSigned()
         {
@@ -282,6 +313,44 @@ namespace VerifiedXCore.Tests
 
             Assert.Equal(Peers.Length, WholeHistoriesAsked);
             Assert.Equal(ours.Select(r => r.RecordHash), HeldHashes());
+        }
+
+        /// <summary>
+        /// The peers' history ends with a lone election text for a block this node does not hold (one signature, fewer than any
+        /// election ratifies with). The history check leaves it out before any of its signatures is verified, as the other
+        /// routes that take records from peers do, and takes the history it ends.
+        /// </summary>
+        [Fact]
+        public async Task ALoneElectionTextAtTheEndOfTheirHistory_IsLeftOut_AndTheHistoryIsTaken()
+        {
+            var priorVree = Globals.VreeActivationHeight;
+            Globals.VreeActivationHeight = 1;
+            try
+            {
+                var genesis = Genesis(1_000);
+                var ours = Chain(genesis, 1_100, 1_200);
+                var theirs = Chain(genesis, 1_150, 1_250, 1_350);
+                var prev = theirs[^1];
+                var lone = new CasterMembershipRecord
+                {
+                    RecordSeq = prev.RecordSeq + 1, EffectiveFromHeight = 1_400, PrevRecordHash = prev.RecordHash, ChangeType = VreeElection.EmergencyElectionChangeType,
+                    ChangedAddress = "", EpochHash = new string('e', 64), Rung = 0, SchemeVersion = VreeElection.SchemeVersionV1,
+                    Casters = prev.Casters.Select(c => new CasterInfo { Address = c.Address, PeerIP = c.PeerIP, PublicKey = c.PublicKey }).ToList(),
+                };
+                lone.RecordHash = CasterMembershipStore.ComputeRecordHash(lone);
+                var seed = _seedSigners[0];
+                lone.Signatures = new List<RecordSignature> { new() { SignerAddress = seed.Address, Signature = SignatureService.CreateSignature(CasterMembershipStore.CanonicalPayload(lone), seed.Key, seed.Pub) } };
+                Assert.NotNull(VreeElection.IncomingRefusal(lone));
+                Hold(ours);
+
+                var served = theirs.Append(lone).ToList();
+                await PullAt(0, All(served));
+                await PullAt(300, All(served));
+
+                Assert.Equal(Peers.Length, WholeHistoriesAsked);
+                Assert.Equal(theirs.Select(r => r.RecordHash), HeldHashes());
+            }
+            finally { Globals.VreeActivationHeight = priorVree; }
         }
 
         [Fact]

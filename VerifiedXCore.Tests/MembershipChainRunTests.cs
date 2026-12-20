@@ -207,7 +207,14 @@ namespace VerifiedXCore.Tests
                 crafted = NextBlock(null, null);
                 MembershipChain.AttachPending(crafted);
                 Assert.Equal(anchor.RecordHash, Assert.Single(crafted.MembershipRun!).RecordHash);
-                var start = NextBlock(null, new List<CasterMembershipRecord> { anchor });
+                // The block that starts the chain is judged by the anchor's committee, downloaded or not: with no certificate, or
+                // one of keys the anchor does not name, it is refused (it was the one block a download took with none).
+                Assert.False(await Take(NextBlock(null, new List<CasterMembershipRecord> { anchor })));
+                var strangers = Enumerable.Range(0, 4).Select(_ => NewKey()).ToList();
+                Assert.False(await Take(NextBlock(strangers, new List<CasterMembershipRecord> { anchor })));
+                Assert.False(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(strangers, new List<CasterMembershipRecord> { anchor })), false, blockDownloads: true));
+                Assert.True(BlockValidatorService.DownloadNeedsCertificate(NextBlock(null, new List<CasterMembershipRecord> { anchor })));
+                var start = NextBlock(Casters.Take(4), new List<CasterMembershipRecord> { anchor });
                 Assert.True(await Take(start));
                 Assert.Equal(anchor.RecordHash, MembershipChain.RecordFor(start.Height + 1)!.RecordHash);
 

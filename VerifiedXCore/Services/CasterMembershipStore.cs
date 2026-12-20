@@ -193,7 +193,7 @@ namespace VerifiedXCore.Services
             {
                 var col = DbContext.DB_Config?.GetCollection<ElectionSignMark>("rsrv_vree_signed");
                 if (col == null) return false;
-                var id = $"{epochHash}|{rung}";
+                var id = ElectionMarkId(epochHash, rung, effectiveHeight);
                 var existing = col.FindById(id);
                 // The same record again: signed only once the mark is known to be on disk (an earlier flush may have failed).
                 if (existing != null) return string.Equals(existing.RecordHash, recordHash, StringComparison.OrdinalIgnoreCase) && SigningRecord.Durable();
@@ -207,12 +207,24 @@ namespace VerifiedXCore.Services
             }
         }
 
-        /// <summary>The record hash this node marked as signed for one rung of one election, or null.</summary>
-        public static string? ElectionMarkFor(string epochHash, int rung)
+        /// <summary>
+        /// The key of a rung's election mark: by the epoch block and the rung, and by the chain's epoch at the record's height
+        /// (<paramref name="effectiveHeight"/>): after a release raised it, an election re-run on the same epoch block is another
+        /// chain's, and the mark from before held its rung back. Epoch 0 keeps the key marks already on disk have, so an
+        /// upgraded node still finds the rungs it signed. The one key every writer and reader of the marks uses.
+        /// </summary>
+        internal static string ElectionMarkId(string epochHash, int rung, long effectiveHeight)
+        {
+            var chainEpoch = ChainEpochs.EpochAt(Globals.ChainEpochList, effectiveHeight);
+            return chainEpoch == 0 ? $"{epochHash}|{rung}" : $"e{chainEpoch}|{epochHash}|{rung}";
+        }
+
+        /// <summary>The record hash this node marked as signed for one rung of one election (its record taking effect at <paramref name="effectiveHeight"/>), or null.</summary>
+        public static string? ElectionMarkFor(string epochHash, int rung, long effectiveHeight)
         {
             lock (Mut)
             {
-                try { return DbContext.DB_Config?.GetCollection<ElectionSignMark>("rsrv_vree_signed").FindById($"{epochHash}|{rung}")?.RecordHash; }
+                try { return DbContext.DB_Config?.GetCollection<ElectionSignMark>("rsrv_vree_signed").FindById(ElectionMarkId(epochHash, rung, effectiveHeight))?.RecordHash; }
                 catch { return null; }
             }
         }
@@ -221,7 +233,7 @@ namespace VerifiedXCore.Services
         /// The record hash this node marked as signed for one rung of one election (<paramref name="recordHash"/>, null when
         /// none); false when the store cannot be read, so a caller that must tell "none" from "unknown" can.
         /// </summary>
-        public static bool TryReadElectionMark(string epochHash, int rung, out string? recordHash)
+        public static bool TryReadElectionMark(string epochHash, int rung, long effectiveHeight, out string? recordHash)
         {
             recordHash = null;
             lock (Mut)
@@ -230,7 +242,7 @@ namespace VerifiedXCore.Services
                 {
                     var col = DbContext.DB_Config?.GetCollection<ElectionSignMark>("rsrv_vree_signed");
                     if (col == null) return false;
-                    recordHash = col.FindById($"{epochHash}|{rung}")?.RecordHash;
+                    recordHash = col.FindById(ElectionMarkId(epochHash, rung, effectiveHeight))?.RecordHash;
                     return true;
                 }
                 catch (Exception ex)
@@ -555,6 +567,10 @@ namespace VerifiedXCore.Services
                     onChain = before[^1];
                 return MembershipChain.CarriedByJudgedBlock(height, onChain) ?? onChain;
             }
+            // The block that starts the chain by carrying the shipped anchor is judged by the anchor's committee, not by a record
+            // this node holds (MembershipChain.AnchorStartedBy).
+            if (MembershipChain.JudgedHeight == height && MembershipChain.AnchorStartedBy(MembershipChain.JudgedBlock) is { } anchor)
+                return anchor;
             return HeldForHeight(height);
         }
 

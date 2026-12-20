@@ -77,5 +77,47 @@ namespace VerifiedXCore.Tests
             }
             finally { ShieldedNoteAutoScanner.WaitingForWalletLock = null; }
         }
+
+        /// <summary>
+        /// The scanner reads and writes the stores on its own thread: closing them waits for the block it is scanning (a
+        /// store disposed under a running read leaves that read's transaction open, whose finalizer ends the process).
+        /// </summary>
+        [Fact]
+        public async Task ClosingTheStores_WaitsForTheBlockTheScannerIsScanning()
+        {
+            var keys = ShieldedHdDerivation.DeriveShieldedKeyMaterial(SeedHex, ShieldedAddressConstants.DefaultBip44CoinType, 18);
+            ShieldedWalletService.Upsert(new ShieldedWallet { ShieldedAddress = keys.ZfxAddress, ViewingKey = keys.ViewingKey32, IsViewOnly = true });
+            var height = Math.Max(ShieldedNoteAutoScanner.ProcessedThrough(), 0) + 1_000;
+            var block = new Block
+            {
+                Height = height,
+                Transactions = new List<Transaction> { new() { Hash = "p2", TransactionType = TransactionType.VFX_SHIELD, Data = "{}" } },
+            };
+
+            var reachedLock = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            ShieldedNoteAutoScanner.WaitingForWalletLock = address => { if (address == keys.ZfxAddress) reachedLock.TrySetResult(); };
+            var held = ShieldedWalletLock.Acquire(keys.ZfxAddress);
+            var released = false;
+            try
+            {
+                ShieldedNoteAutoScanner.Enqueue(block);
+                Assert.Same(reachedLock.Task, await Task.WhenAny(reachedLock.Task, Task.Delay(5_000)));   // scanning the block
+
+                var close = Task.Run(DbContext.CloseDB);
+                await Task.WhenAny(close, Task.Delay(500));
+                Assert.False(close.IsCompleted);                                                    // the close waits for it
+                ShieldedWalletLock.Release(held);
+                released = true;
+                Assert.Same(close, await Task.WhenAny(close, Task.Delay(30_000)));
+                await close;
+                Assert.Equal(0, DbBackgroundWork.InsideForTests);
+            }
+            finally
+            {
+                if (!released) ShieldedWalletLock.Release(held);
+                ShieldedNoteAutoScanner.WaitingForWalletLock = null;
+                DbContext.Initialize();                                                             // open again for Dispose
+            }
+        }
     }
 }
