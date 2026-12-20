@@ -201,12 +201,44 @@ namespace VerifiedXCore.Tests
             foreach (var burn in new[] { redeemed, exitOpen, refunded })
                 Assert.Null(ProcessedBurnForTests(burn));
             Assert.Equal(BurnExitStatus.InConsensus, ProcessedBurnForTests(stillHeld)!.Status); // its round is left to run
-            Assert.DoesNotContain(redeemed, state.OpenBurns.Select(b => b.BurnId));
-            Assert.DoesNotContain(exitOpen, state.OpenBurns.Select(b => b.BurnId));
+            // Redeemed, or with an exit open on chain: kept, not handed back, until the block that holds it is final.
+            Assert.All(state.OpenBurns.Where(b => b.BurnId == redeemed || b.BurnId == exitOpen), b => Assert.True(b.SettledSeenAtVfx > 0));
+            Assert.Equal(2, state.OpenBurns.Count(b => b.BurnId == redeemed || b.BurnId == exitOpen));
             Assert.Contains(tooOld, state.OpenBurns.Select(b => b.BurnId));
             HandedBack(tooOld);
             HandedBack(exitFailed);
             HandedBack(open);
+        }
+
+        /// <summary>
+        /// A burn the chain redeemed in a block that was not final, and a reorganisation then removed that block: it was
+        /// dropped from the open burns at once, and nothing took it up again. It is kept until the redemption's watch is over
+        /// (from the finality enforce height, until its block is final), and once the redemption is gone it is open again and
+        /// handed back. A redemption the chain still holds when the watch is over is dropped.
+        /// </summary>
+        [Fact]
+        public void ABurnRedeemedInABlockAReorganisationRemoves_StaysOpen_AndIsHandedBack()
+        {
+            var state = new BridgeExitSyncState();
+            var lost = Open(state, 20, BurnExitType.VfxPoolUnlock);
+            var kept = Open(state, 21, BurnExitType.VfxPoolUnlock);
+            Assert.True(VBTCBridgeConsumedBurn.TryMarkConsumed(lost, "VBTC_V2_BRIDGE_POOL_UNLOCK", "vfx-tx-lost", 1_000));
+            Assert.True(VBTCBridgeConsumedBurn.TryMarkConsumed(kept, "VBTC_V2_BRIDGE_POOL_UNLOCK", "vfx-tx-kept", 1_000));
+
+            // Redeemed in a block not yet final: both kept, neither handed back.
+            Assert.Empty(BaseBridgeExitWatchService.CheckOpenBurns(state, Latest, TimeUtil.GetTime()));
+            Assert.All(state.OpenBurns, b => Assert.Equal(1_000, b.SettledSeenAtVfx));
+
+            // A reorganisation removes the block that redeemed one; the tip moves past the watch.
+            var n = VBTCBridgeConsumedBurn.Normalize(lost);
+            VBTCBridgeConsumedBurn.GetCollection().DeleteMany(x => x.BaseBurnTxHash == n);
+            Globals.LastBlock = new Block { Height = 1_000 + BurnExitConsensusService.RedemptionWatchBlocks + 1 };
+
+            var retaken = BaseBridgeExitWatchService.CheckOpenBurns(state, Latest, TimeUtil.GetTime());
+            Assert.Equal(new[] { lost }, retaken);                                      // open again, and handed back
+            Assert.Equal(0, Assert.Single(state.OpenBurns).SettledSeenAtVfx);
+            Assert.Equal(lost, state.OpenBurns[0].BurnId);                             // the one still redeemed is dropped
+            HandedBack(lost);
         }
 
         [Theory]
