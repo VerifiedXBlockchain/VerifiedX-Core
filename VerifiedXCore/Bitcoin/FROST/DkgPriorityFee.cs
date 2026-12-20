@@ -132,14 +132,20 @@ namespace VerifiedXCore.Bitcoin.FROST
         {
             var until = fromHeight + MinedWithinBlocks;
             var deadline = DateTime.UtcNow.AddMinutes(MinedWithinBlocks);
-            var looked = fromHeight;
+            // The whole window is read again on every look (a few blocks): the node may have moved to a branch that holds the
+            // fee at a height an earlier look found without it.
+            bool InWindow()
+            {
+                var top = Math.Min(Globals.LastBlock?.Height ?? 0, until);
+                for (var h = fromHeight + 1; h <= top; h++)
+                    if (BlockchainData.GetBlockByHeight(h)?.Transactions?.Any(t => string.Equals(t.Hash, hash, StringComparison.Ordinal)) == true)
+                        return true;
+                return false;
+            }
             while (true)
             {
-                var tip = Globals.LastBlock?.Height ?? 0;
-                for (; looked < Math.Min(tip, until); looked++)
-                    if (BlockchainData.GetBlockByHeight(looked + 1)?.Transactions?.Any(t => string.Equals(t.Hash, hash, StringComparison.Ordinal)) == true)
-                        return true;
-                if (looked >= until || DateTime.UtcNow >= deadline) return false;
+                if (InWindow()) return true;
+                if ((Globals.LastBlock?.Height ?? 0) >= until || DateTime.UtcNow >= deadline) return false;
                 await Task.Delay(PollMilliseconds);
             }
         }

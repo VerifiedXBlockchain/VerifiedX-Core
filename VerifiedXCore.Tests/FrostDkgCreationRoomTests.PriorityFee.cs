@@ -255,6 +255,16 @@ namespace VerifiedXCore.Tests
                 Globals.LastBlock = new Block { Height = from + DkgPriorityFee.MinedWithinBlocks };
                 Assert.True(await DkgPriorityFee.WaitUntilMinedAsync("fee-hash", from));
                 Assert.False(await DkgPriorityFee.WaitUntilMinedAsync("another-hash", from));
+
+                // A height looked at without the fee, then replaced by a branch that holds it there: still found.
+                BlockchainData.GetBlocks().InsertSafe(new Block { Height = from + 3, Hash = "b-old", PrevHash = "b-fee", Transactions = new List<Transaction>() });
+                Globals.LastBlock = new Block { Height = from + 3 };
+                var waiting = DkgPriorityFee.WaitUntilMinedAsync("branch-fee", from + 2);   // looks at from + 3: no fee
+                await Task.Delay(50);
+                BlockchainData.GetBlocks().DeleteManySafe(b => b.Height == from + 3);
+                BlockchainData.GetBlocks().InsertSafe(new Block { Height = from + 3, Hash = "b-new", PrevHash = "b-fee", Transactions = new List<Transaction> { new() { Hash = "branch-fee" } } });
+                Globals.LastBlock = new Block { Height = from + 2 + DkgPriorityFee.MinedWithinBlocks };   // the window ends: it is looked at once more
+                Assert.True(await waiting);
             }
             finally { DkgPriorityFee.PollMilliseconds = priorPoll; Globals.LastBlock = priorTip; }
         }
