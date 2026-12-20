@@ -192,6 +192,33 @@ namespace VerifiedXCore.Tests
             Assert.Equal(built + 1, CheckpointAccumulator.BuiltWholeForTests);
         }
 
+        /// <summary>
+        /// The block the value was brought to is replaced (a rewind past it and another branch): the value is built whole at the
+        /// next checkpoint, as the rows written on the dropped branch may carry write heights below it.
+        /// </summary>
+        [Fact]
+        public void WhenTheCheckpointsBlockIsReplaced_TheValueIsBuiltWhole()
+        {
+            var blocks = BlockData.GetBlocks();
+            blocks.Insert(new Block { Height = Gate, Hash = "branch-a-" + Gate, Transactions = new System.Collections.Generic.List<Transaction>() });
+            Checkpoint(Gate);
+            var built = CheckpointAccumulator.BuiltWholeForTests;
+            At(Gate + 2, () => { var a = Account("xA001"); a.Balance = 11M; StateData.GetAccountStateTrei().UpdateSafe(a); });
+            Checkpoint(Gate + 10);
+            Assert.Equal(built, CheckpointAccumulator.BuiltWholeForTests);          // same branch: brought along
+
+            blocks.Insert(new Block { Height = Gate + 20, Hash = "branch-a-" + (Gate + 20), Transactions = new System.Collections.Generic.List<Transaction>() });
+            Checkpoint(Gate + 20);                                                   // brought to a block that is stored
+            blocks.DeleteMany(b => b.Height == Gate + 20);
+            blocks.Insert(new Block { Height = Gate + 20, Hash = "branch-b-" + (Gate + 20), Transactions = new System.Collections.Generic.List<Transaction>() });
+            var row = Account("xA002");
+            row.Balance = 222M;
+            StateData.GetAccountStateTrei().Update(row);                             // written on the other branch, below the stamp read
+            built = CheckpointAccumulator.BuiltWholeForTests;
+            Checkpoint(Gate + 30);
+            Assert.Equal(built + 1, CheckpointAccumulator.BuiltWholeForTests);
+        }
+
         /// <summary>The work of a checkpoint is the rows written since the one before and one bucket of the kept ones, not every row.</summary>
         [Fact]
         public void ACheckpointsWork_IsTheRowsWrittenSince_NotEveryRowThereIs()

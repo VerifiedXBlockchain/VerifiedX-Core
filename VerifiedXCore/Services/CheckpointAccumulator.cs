@@ -323,11 +323,14 @@ namespace VerifiedXCore.Services
             }
         }
 
-        /// <summary>A contract's rows were removed: its key is checked against the state at the next checkpoint.</summary>
+        /// <summary>
+        /// A contract's rows were removed: its key is checked against the state at the next checkpoint. Only while a value is
+        /// kept: before the height, or once it was dropped, the next checkpoint builds it whole from the state anyway.
+        /// </summary>
         public static void NoteRemoved(string tag, BsonValue key)
         {
             var d = BtcAttestStore.Db;
-            if (d == null) return;
+            if (d == null || Meta(d).FindById(1) == null) return;
             Removed(d).Insert(new BsonDocument { ["Tag"] = tag, ["Key"] = key });
         }
 
