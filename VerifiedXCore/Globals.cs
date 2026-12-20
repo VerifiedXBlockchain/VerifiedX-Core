@@ -1813,8 +1813,11 @@ namespace VerifiedXCore
         public static long NoPlanRefundWaitBlocks = 14_400;
         /// <summary>
         /// The most carried-body read units a block may hold from <see cref="ContractBlockReadBudgetHeight"/>: about four
-        /// seconds on the reference node at the worst. The largest block in the census of the chains (testnet to 108,753,
-        /// mainnet to 923) held 228,532; a typical NFT mint is 20,000 to 120,000, the node's largest template about 1,600,000.
+        /// seconds on the reference node at the worst. Each body counts once for each of the reads it gets in validation and
+        /// apply (LedgerIntegrityRules.CarriedBodyReads, four), so the bound is on the reading the block costs, not one read of
+        /// it. The largest block in the census of the chains (testnet to 108,753, mainnet to 923) held 228,532 units read
+        /// once (914,128 counted); a typical NFT mint is 20,000 to 120,000 read once, the node's largest template about
+        /// 1,600,000 (6,400,000 counted).
         /// </summary>
         public static long MaxBlockContractReadWork = 12_000_000;
         /// <summary>

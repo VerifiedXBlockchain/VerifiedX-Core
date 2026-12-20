@@ -29,7 +29,8 @@ namespace VerifiedXCore.Bitcoin.Services
             if (IsRefundedForTests != null) return await IsRefundedForTests(refundId);
             if (!BaseBridgeService.IsBridgeConfigured) return null;
             // Advisory: it only spares a send the contract would refuse; the contract refunds a burn id once whatever is read here.
-            var refunded = await BaseRpc.AdvisoryFirstAsync(web3 =>
+            // Refunded only when every provider that answers says so: one provider's yes does not stop the refund.
+            var refunded = await BaseRpc.AdvisoryEveryYesAsync(web3 =>
                 web3.Eth.GetContract(BaseBridgeService.CONTRACT_ABI, BaseBridgeService.ContractAddress).GetFunction("isBurnRefunded").CallAsync<bool>(refundId));
             return refunded.Answered ? refunded.Value : null;
         }

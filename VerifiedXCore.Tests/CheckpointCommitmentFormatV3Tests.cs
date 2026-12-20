@@ -69,6 +69,39 @@ namespace VerifiedXCore.Tests
             Assert.NotEqual(honestFrom, CheckpointCommitment.Compute(Gate, "p").Commitment);
         }
 
+        /// <summary>
+        /// A fast rollback of the block that first paid an address took the amount back and left the row, at a zero balance; a
+        /// node that replayed the blocks never held it. From the height an account row that holds nothing is left out, so the
+        /// two commit alike; below it they differ, as before. A row holding anything (a nonce, a locked balance, a token list,
+        /// a recovery account) still counts, whatever its balance.
+        /// </summary>
+        [Fact]
+        public void AnAccountRowThatHoldsNothing_IsLeftOutFromTheHeight_AndOneHoldingAnythingCounts()
+        {
+            var replayedBelow = CheckpointCommitment.Compute(Gate - 10, "p").Commitment;
+            var replayedFrom = CheckpointCommitment.Compute(Gate, "p").Commitment;
+            var accounts = StateData.GetAccountStateTrei();
+            accounts.Insert(new AccountStateTrei { Key = "xLeftByARollback", Balance = 0M, Nonce = 0, StateRoot = "root-of-the-rolled-back-block" });
+            Assert.NotEqual(replayedBelow, CheckpointCommitment.Compute(Gate - 10, "p").Commitment);
+            Assert.Equal(replayedFrom, CheckpointCommitment.Compute(Gate, "p").Commitment);
+
+            foreach (var holds in new Action<AccountStateTrei>[]
+                     {
+                         r => r.Nonce = 1,
+                         r => r.LockedBalance = 1M,
+                         r => r.TokenAccounts = new List<TokenAccount>(),
+                         r => r.RecoveryAccount = "xRecovery",
+                         r => r.Balance = 0.00000001M,
+                     })
+            {
+                var row = accounts.FindOne(x => x.Key == "xLeftByARollback")!;
+                (row.Nonce, row.LockedBalance, row.TokenAccounts, row.RecoveryAccount, row.Balance) = (0, 0M, null, null, 0M);
+                holds(row);
+                accounts.Update(row);
+                Assert.NotEqual(replayedFrom, CheckpointCommitment.Compute(Gate, "p").Commitment);
+            }
+        }
+
         /// <summary>The first checkpoint of the new format chains from nothing, so earlier differences do not carry over; the next chains from it.</summary>
         [Fact]
         public void TheFirstCheckpointOfTheFormat_ChainsFromNothing_AndTheNextFromIt()

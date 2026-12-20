@@ -115,10 +115,15 @@ namespace VerifiedXCore.Bitcoin.Services
                 .Select(r => r.Address);
             // From the same rule, seats an outage suspended (finality or attestation) stay on the target while the reference counts
             // them: taken off at once, one outage left the list to the few seats that kept signing, a minority that mints alone.
+            // So do seats on their way back into P (queued, returning): the reference still counts them, and their return clears
+            // the outage record. Taken off as the outage ended, the seats coming back together left the list to the few that
+            // had kept signing, and the floor kept only two thirds of the reference around them.
             var suspended = changePoint >= Globals.BaseListReferenceRuleHeight
                 ? VerifiedXCore.Services.ValidatorSeats.AllRows()
-                    .Where(r => r.State == VerifiedXCore.Services.SeatState.Suspended && !r.IsS3C && !members.Contains(r.Address)
-                                && (r.SuspendedForFinality || VerifiedXCore.Bitcoin.Attestation.BtcReportOutage.IsSuspended(r.Address)))
+                    .Where(r => !r.IsS3C && !members.Contains(r.Address)
+                                && ((r.State == VerifiedXCore.Services.SeatState.Suspended
+                                     && (r.SuspendedForFinality || VerifiedXCore.Bitcoin.Attestation.BtcReportOutage.IsSuspended(r.Address)))
+                                    || (r.State == VerifiedXCore.Services.SeatState.Queued && r.Returning)))
                     .Select(r => r.Address)
                 : Enumerable.Empty<string>();
             var contacts = SeatContactsV6(nextHeight - 1);
