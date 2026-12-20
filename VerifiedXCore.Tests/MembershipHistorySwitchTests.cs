@@ -163,6 +163,13 @@ namespace VerifiedXCore.Tests
                 Assert.True(CasterMembershipStore.TryMarkElectionSigned("an-epoch", 0, "record-b", 1, 2, 1));
                 Assert.False(CasterMembershipStore.TryMarkElectionSigned("an-epoch", 0, "record-c", 1, 2, 1));   // once in the new epoch too
                 Assert.NotNull(marks.FindById("e1|an-epoch|0"));
+                // Every reader finds the mark the writer made: the own-key alarm (which raised a false alarm on the node's own
+                // record of the new epoch, reading the key from before) and the refusal's reason.
+                Assert.True(CasterMembershipStore.TryReadElectionMark("an-epoch", 0, 2, out var marked));
+                Assert.Equal("record-b", marked);
+                Assert.Equal("record-b", CasterMembershipStore.ElectionMarkFor("an-epoch", 0, 2));
+                Assert.True(CasterMembershipStore.TryReadElectionMark("an-epoch", 0, 1, out var before));       // below the raise: epoch 0's
+                Assert.Equal("record-a", before);
             }
             finally { Globals.ChainEpochList = prior; }
         }

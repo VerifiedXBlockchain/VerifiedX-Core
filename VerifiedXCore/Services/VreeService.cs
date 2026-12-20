@@ -349,7 +349,7 @@ namespace VerifiedXCore.Services
                     SignerAddress = self,
                     Refusal = SigningRecord.ElectionRefusal(view.TipHeight, record.EffectiveFromHeight, firstSignableTip) is { } held
                         ? $"the signing record holds this node back: {held}"
-                        : CasterMembershipStore.ElectionMarkFor(view.Epoch.EpochHash, rung) is { } mark && !string.Equals(mark, record.RecordHash, StringComparison.OrdinalIgnoreCase)
+                        : CasterMembershipStore.ElectionMarkFor(view.Epoch.EpochHash, rung, record.EffectiveFromHeight) is { } mark && !string.Equals(mark, record.RecordHash, StringComparison.OrdinalIgnoreCase)
                             ? "rule 7: another record was signed for this rung"
                             : "the signing record could not be written to disk",
                 };
