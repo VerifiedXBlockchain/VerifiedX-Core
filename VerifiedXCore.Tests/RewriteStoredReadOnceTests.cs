@@ -576,6 +576,8 @@ namespace VerifiedXCore.Tests
                     each.Add(alone.Units);
                 }
                 Assert.All(each, u => Assert.True(u > 0));
+                // Each body counts for every read it gets in validation and apply, not the one judged here alone.
+                Assert.All(each, u => Assert.Equal(0, u % LedgerIntegrityRules.CarriedBodyReads));
                 using (var block = VerifiedXCore.Trillium.ContractReadWork.Begin())
                 {
                     foreach (var tx in rewrites) Assert.True((await InBlock(tx, Gate)).Item1);
