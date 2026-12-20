@@ -80,6 +80,8 @@ namespace VerifiedXCore.Bitcoin.Services
             public string RejoinedHandler { get; set; } = "";
             public int Rejoins { get; set; }
             public long RejoinClockFrom { get; set; }
+            /// <summary>When (unix seconds, this node's clock) this node last rejoined that handler's round; 0 for never.</summary>
+            public long LastRejoinAt { get; set; }
             public DateTime DetectedAt { get; set; } = DateTime.UtcNow;
             public string HandlerCasterAddress { get; set; } = "";
             public List<CasterConsensusVote> ConsensusVotes { get; set; } = new();
@@ -1484,8 +1486,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 });
         }
 
-        /// <summary>How many of its handler's later rounds a caster rejoins for one burn.</summary>
-        internal const int MostRejoinsOfAHandler = 3;
+        /// <summary>The least time between two rejoins of a handler's rounds for one burn (<see cref="RejoinsItsHandlersRound"/>).</summary>
+        internal const long RejoinSpacingSeconds = RetryBackoffBaseSeconds;
 
         /// <summary>
         /// Whether the burn goes back to a round because the handler this node agreed on holds one again. A handler whose
@@ -1493,11 +1495,12 @@ namespace VerifiedXCore.Bitcoin.Services
         /// or the votes aged while it waited) returns to its rounds, and the casters that had agreed took part only once the
         /// stuck-exit check found the burn stuck, about 50 blocks later. Rejoined only for a proposal of the agreed handler
         /// made after this node's consensus, while this node holds the burn as agreed, has sent nothing for it, and the chain
-        /// does not hold it redeemed; at most <see cref="MostRejoinsOfAHandler"/> times for one handler. The stuck-exit
-        /// clock is kept from the first rejoin (<see cref="StuckClockFrom"/>), so a handler that keeps holding rounds and
-        /// sends nothing is passed over when it would have been.
+        /// does not hold it redeemed; at most once every <see cref="RejoinSpacingSeconds"/> for one handler. Capped at three
+        /// rejoins, a handler whose fourth send was refused waited for the stuck-exit check again. The stuck-exit clock is
+        /// kept from the first rejoin (<see cref="StuckClockFrom"/>), so a handler that keeps holding rounds and sends nothing
+        /// is passed over when it would have been: that bounds the rejoins, not a count.
         /// </summary>
-        internal static bool RejoinsItsHandlersRound(ProcessedBurnRecord r, BurnExitProposal p)
+        internal static bool RejoinsItsHandlersRound(ProcessedBurnRecord r, BurnExitProposal p, long? now = null)
         {
             if (!Globals.IsBlockCaster || r.Status != BurnExitStatus.ConsensusReached) return false;
             try { if (VBTCBridgeConsumedBurn.IsBurnUsedAnywhere(r.BaseBurnTxHash)) return false; }
@@ -1511,12 +1514,14 @@ namespace VerifiedXCore.Bitcoin.Services
                     return false;
                 var clockFrom = Math.Max(r.DetectedAtBlock, r.StateSinceBlock);
                 if (r.RejoinedHandler != handler || r.RejoinClockFrom < r.DetectedAtBlock)
-                    (r.RejoinedHandler, r.Rejoins, r.RejoinClockFrom) = (handler, 0, clockFrom);
-                if (r.Rejoins >= MostRejoinsOfAHandler) return false;
+                    (r.RejoinedHandler, r.Rejoins, r.RejoinClockFrom, r.LastRejoinAt) = (handler, 0, clockFrom, 0);
+                var at = now ?? TimeUtil.GetTime();
+                if (r.LastRejoinAt > 0 && at - r.LastRejoinAt < RejoinSpacingSeconds) return false;
                 r.Rejoins++;
+                r.LastRejoinAt = at;
                 StartAFreshRound(r);
             }
-            LogUtility.Log($"[BurnExitConsensus] {r.BaseBurnTxHash}: its handler {p.ProposerCasterAddress} holds a round again; this caster takes part ({r.Rejoins} of {MostRejoinsOfAHandler}).", "BurnExitConsensusService");
+            LogUtility.Log($"[BurnExitConsensus] {r.BaseBurnTxHash}: its handler {p.ProposerCasterAddress} holds a round again; this caster takes part (rejoin {r.Rejoins}).", "BurnExitConsensusService");
             return true;
         }
 

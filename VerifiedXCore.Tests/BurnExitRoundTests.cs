@@ -804,14 +804,19 @@ namespace VerifiedXCore.Tests
             Assert.Equal(handler.Address, record.HandlerCasterAddress);
             Assert.Equal(agreedAt, StuckClockFrom(record));                              // the clock from before the rejoin
 
-            // Two more rejoins at most for this handler.
-            for (var i = 2; i <= MostRejoinsOfAHandler + 1; i++)
+            // Rejoined again each time the handler holds a round, as often as it does, but no sooner than the spacing after the
+            // last: a fourth, fifth and sixth refused send are still taken part in, with no wait for the stuck-exit check.
+            var t = record.LastRejoinAt;
+            for (var i = 2; i <= 6; i++)
             {
                 var again = Proposal(handler, burn, record.ConsensusReachedAt + i);
-                var rejoined = RejoinsItsHandlersRound(record, again);
-                Assert.Equal(i <= MostRejoinsOfAHandler, rejoined);
+                Assert.False(RejoinsItsHandlersRound(record, again, now: t + RejoinSpacingSeconds - 1));      // too soon after the last
+                t += RejoinSpacingSeconds;
+                Assert.True(RejoinsItsHandlersRound(record, again, now: t));
+                Assert.Equal(i, record.Rejoins);
                 (record.Status, record.HandlerCasterAddress, record.ConsensusReachedAt) = (BurnExitStatus.ConsensusReached, handler.Address, record.ConsensusReachedAt + i);
             }
+            Assert.Equal(agreedAt, StuckClockFrom(record));                              // still the clock from before the first rejoin
 
             // Fifty blocks from the first consensus, with no exit on chain and no word from the handler that it waits for its
             // turn, the handler is passed over as it would have been.
