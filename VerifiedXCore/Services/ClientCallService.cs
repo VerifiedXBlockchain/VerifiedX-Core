@@ -315,7 +315,7 @@ namespace VerifiedXCore.Services
                     // Counted before the beacon is asked, so a pass the node does not live through still counts.
                     aqDB.UpdateSafe(aq);
                     var refused = false;
-                    var noRoomOnly = true;
+                    var noRoom = new HashSet<string>(StringComparer.Ordinal);
                     //attempt to get file again. call out to beacon
                     var assetList = aq.MediaListJson != null ? JsonConvert.DeserializeObject<List<string>>(aq.MediaListJson) : null;
                     foreach (string asset in assetList ?? new List<string>())
@@ -333,8 +333,8 @@ namespace VerifiedXCore.Services
                             BeaconResponse rsp = await BeaconClient.Receive_New(asset, beacon.IPAddress, beacon.Port, aq.SmartContractUID);
                             if (rsp.Refused)
                             {
-                                refused = true;
-                                noRoomOnly &= rsp.NoRoom;
+                                if (rsp.NoRoom) noRoom.Add(asset);
+                                else refused = true;
                                 SCLogUtility.Log($"Asset download of {aq.SmartContractUID} parked: {asset} was refused ({rsp.Description}).", "ClientCallService.DownloadAcceptedAssetsAsync()");
                             }
                         }
@@ -349,7 +349,10 @@ namespace VerifiedXCore.Services
                     if (aq.IsDownloaded)
                         continue;
 
-                    if (refused && noRoomOnly)
+                    // Only when every asset still missing was refused for want of room is the pass not counted: an asset that
+                    // failed otherwise (not ready, an error) counts it, as before, so attempts stay limited.
+                    var missing = (assetList ?? new List<string>()).Where(a => !System.IO.File.Exists(NFTAssetFileUtility.NFTAssetPath(a, aq.SmartContractUID))).ToList();
+                    if (!refused && missing.Count > 0 && missing.All(noRoom.Contains))
                     {
                         // No room to keep it: taken once room is freed, so tried again later; this pass is not counted.
                         aq.Attempts = Math.Max(0, aq.Attempts - 1);

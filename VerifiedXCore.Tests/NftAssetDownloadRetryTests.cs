@@ -233,6 +233,29 @@ namespace VerifiedXCore.Tests
             Assert.True(File.Exists(NFTAssetFileUtility.CreateNFTAssetPath("art.png", contract)));
         }
 
+        /// <summary>
+        /// A pass is left uncounted only when every asset still missing was refused for want of room: one asset with no room
+        /// and another that fails otherwise (the beacon never has it ready) count each pass, and the download is parked
+        /// after the usual attempts instead of asking again forever.
+        /// </summary>
+        [Fact]
+        public async Task NoRoomForOneAsset_AndAnotherFailingOtherwise_CountsEachPass_AndParksAtTheLimit()
+        {
+            BeaconClient.MaxStoredAssetBytes = 0;
+            AssetStorage.ForgetCount();
+            var (id, _) = Accepted();
+            var row = Row(id);
+            row.MediaListJson = JsonConvert.SerializeObject(new List<string> { "art.png", "late.png" });
+            Queue().Update(row);
+            ClientCallService.BeaconFileReady = (_, asset, _) => Task.FromResult(asset != "late.png");
+
+            for (var pass = 0; pass < AssetQueue.MaxDownloadAttempts + 2; pass++)
+                await PassWhenDue();
+
+            Assert.Equal(AssetQueue.MaxDownloadAttempts, Row(id).Attempts);              // counted, and parked at the limit
+            Assert.False(Row(id).IsDownloaded);
+        }
+
         [Fact]
         public async Task ARefusedAsset_StillLetsTheOtherAssetsOfTheNftDownloadInThatPass()
         {
