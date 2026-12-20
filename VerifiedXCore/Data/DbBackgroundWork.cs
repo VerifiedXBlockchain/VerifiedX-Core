@@ -32,6 +32,12 @@ namespace VerifiedXCore.Data
             }
         }
 
+        /// <summary>
+        /// A close is asked for (or the stores are closed): a long unit stops at its next step and leaves, so the close is not
+        /// held for the rest of its run.
+        /// </summary>
+        public static bool CloseRequested { get { lock (Gate) return _closing; } }
+
         /// <summary>Leaves a unit entered with <see cref="TryEnter"/>.</summary>
         public static void Leave()
         {

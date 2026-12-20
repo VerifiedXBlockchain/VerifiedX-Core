@@ -366,8 +366,16 @@ namespace VerifiedXCore.Bitcoin.Services
             }
 
             var holdingBlocks = false;
+            var entered = false;
             try
             {
+                // Run detached from block processing and from an operator route as well: inside DbBackgroundWork, so closing
+                // the stores waits for it. It stops at the next block once a close is asked for (the store stays unfinished).
+                if (!(entered = DbBackgroundWork.TryEnter()))
+                {
+                    result.Message = "The stores are closing; nothing was changed.";
+                    return result;
+                }
                 if (StateBeingRewritten())
                 {
                     result.Message = "A state rebuild or snapshot restore is running; rebuild the withdrawal store after it.";
@@ -402,6 +410,12 @@ namespace VerifiedXCore.Bitcoin.Services
                         // The state rebuild or restore rewrites this store from the chain itself; it clears the marker when
                         // it finishes (StoreRewrittenFromChain).
                         result.Message = $"Stopped at height {block.Height}: a state rebuild or snapshot restore started, which rewrites the store.";
+                        ErrorLogUtility.LogError(result.Message, "VBTCWithdrawalStoreRebuildService.RebuildFromChainAsync()");
+                        return result;
+                    }
+                    if (DbBackgroundWork.CloseRequested)
+                    {
+                        result.Message = $"Stopped at height {block.Height}: the stores are closing. The store stays unfinished and is rebuilt again.";
                         ErrorLogUtility.LogError(result.Message, "VBTCWithdrawalStoreRebuildService.RebuildFromChainAsync()");
                         return result;
                     }
@@ -494,6 +508,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 Interlocked.Exchange(ref _running, 0);
                 if (holdingBlocks) VerifiedXCore.Services.BlockValidatorService.ValidateBlockSemaphore.Release();
                 Interlocked.Exchange(ref _claimed, 0);
+                if (entered) DbBackgroundWork.Leave();
             }
 
             return result;

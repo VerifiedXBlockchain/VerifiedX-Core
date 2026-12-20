@@ -327,6 +327,42 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A rebuild runs detached (block processing and the operator route start it): closing the stores waits for it, and
+        /// it stops at its next block instead of holding the close for the rest of the chain. The store stays unfinished.
+        /// </summary>
+        [Fact]
+        public async Task ClosingTheStoresMidRebuild_WaitsForIt_AndItStopsAtItsNextBlock()
+        {
+            for (var h = 1050; h < 1060; h++) InsertBlock(h, RequestTx($"rb105-{h}", "xRequestorC", "rebuild:105", 0.1M, h));
+            using var reached = new System.Threading.ManualResetEventSlim();
+            using var resume = new System.Threading.ManualResetEventSlim();
+            VBTCWithdrawalStoreRebuildService.BlockScannedForTests = height => { if (height == 1053) { reached.Set(); resume.Wait(5000); } };
+            try
+            {
+                var rebuild = Task.Run(() => VBTCWithdrawalStoreRebuildService.RebuildFromChainAsync("test"));
+                Assert.True(reached.Wait(5000));
+                var close = Task.Run(DbContext.CloseDB);
+                await Task.WhenAny(close, Task.Delay(500));
+                Assert.False(close.IsCompleted);                    // the rebuild is still reading
+                resume.Set();
+                Assert.Same(close, await Task.WhenAny(close, Task.Delay(30_000)));
+                await close;
+                var result = await rebuild;
+                Assert.False(result.Success);
+                Assert.Contains("stores are closing", result.Message);
+                Assert.Equal(1053, result.EndHeight);               // stopped at the next block
+                Assert.Equal(0, DbBackgroundWork.InsideForTests);
+            }
+            finally
+            {
+                resume.Set();
+                VBTCWithdrawalStoreRebuildService.BlockScannedForTests = null;
+                DbContext.Initialize();                             // open again for Dispose
+            }
+            Assert.True(VBTCWithdrawalStoreRebuildService.IsUnfinished);   // rebuilt again
+        }
+
+        /// <summary>
         /// A rebuild that fails part-way leaves rows put back but not brought to how their withdrawals ended: the store
         /// stays treated as being rebuilt (withdrawal transactions refused, nothing signed, no snapshot) until a rebuild
         /// finishes, which the next start runs by itself.
