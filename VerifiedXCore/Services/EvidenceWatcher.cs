@@ -555,6 +555,9 @@ namespace VerifiedXCore.Services
         public static void SawFinalityVote(FinalityVote? vote, string? signature, long blockHeight = 0, string transactionHash = "", int position = 0)
         {
             if (vote == null || string.IsNullOrEmpty(signature) || !WatchingFinality) return;
+            // A vote naming another epoch of this chain than its target's (made before a release raised it) is never evidence on
+            // this release: neither kept nor compared, so it takes no place a vote of the raised epoch needs.
+            if (!NamesItsTargetsChain(vote)) return;
             var votes = FinalityVotes();
             if (votes == null) return;
             try
@@ -578,6 +581,14 @@ namespace VerifiedXCore.Services
                         known.SettlesWithBlock = string.IsNullOrEmpty(known.Text) ? 0 : known.BlockHeight;
                         if (moved || textBack) votes.Update(known);
                         return;
+                    }
+                    // Votes kept before a release raised the chain's epoch, for a target the raise covers, are never evidence now:
+                    // they give up their places (two per voter and target) and pair with nothing.
+                    foreach (var stale in mine.Where(r => r.TargetEpoch == vote.TargetEpoch && NamesAnotherEpoch(r)).ToList())
+                    {
+                        votes.Delete(stale.Id);
+                        Interlocked.Decrement(ref _finalityVotesHeld);
+                        mine.Remove(stale);
                     }
                     conflicting = mine.Where(r => ConflictsWith(vote, textHash, r)).OrderBy(r => r.TargetEpoch).ThenBy(r => r.Id, StringComparer.Ordinal).ToList();
                     if (mine.Count(r => r.TargetEpoch == vote.TargetEpoch) < MaxFinalityTextsPerVoterEpoch)
@@ -669,6 +680,7 @@ namespace VerifiedXCore.Services
             var key = kind == SlashingEvidence.FinalityDoubleKind
                 ? SlashingEvidence.OffenceKey(vote.Voter, kind, vote.TargetEpoch)
                 : SlashingEvidence.OffenceKey(vote.Voter, kind, Math.Max(kept.TargetEpoch, vote.TargetEpoch), Math.Min(kept.TargetEpoch, vote.TargetEpoch));
+            DropIfStale(key);
             if (Held(key) || !Room(vote.Voter)) return;
             if (TextOf(kept) is not { } other || !FinalityVote.TryParse(other.Text, out var otherVote, out _)) return;
             if (SlashingEvidence.FinalityOffenceKey(vote.Voter, kind, otherVote!, vote) != key) return;
@@ -691,6 +703,38 @@ namespace VerifiedXCore.Services
             var (lower, higher) = (Math.Min(otherVote!.TargetEpoch, vote.TargetEpoch), Math.Max(otherVote.TargetEpoch, vote.TargetEpoch));
             Keep(key, vote.Voter, kind, FinalityVote.HeightOf(lower), FinalityVote.HeightOf(higher), evidence, finding == null ? refusal : null);
         }
+
+        /// <summary>
+        /// Drops the finality pair kept under <paramref name="key"/> when one of its votes no longer names its target's chain epoch
+        /// (a release raised the epoch after the pair was kept): it is never evidence on this release, and kept, it held the
+        /// offence's place against a real double vote of the re-traversed epoch.
+        /// </summary>
+        private static void DropIfStale(string key)
+        {
+            var pairs = Pairs();
+            if (pairs == null) return;
+            lock (PairLock)
+            {
+                var held = pairs.FindById(key);
+                if (held == null || string.IsNullOrEmpty(held.Evidence)) return;
+                try
+                {
+                    var evidence = Newtonsoft.Json.Linq.JObject.Parse(held.Evidence);
+                    foreach (var side in new[] { "A", "B" })
+                        if (FinalityVote.TryParse(evidence[side]?["Text"]?.Value<string>(), out var v, out _) && !NamesItsTargetsChain(v!))
+                        {
+                            pairs.Delete(key);
+                            LogUtility.Log($"The finality pair {key} names another epoch of this chain than its target's: dropped.", "EvidenceWatcher.DropIfStale()");
+                            return;
+                        }
+                }
+                catch { /* kept as it is: read again next time */ }
+            }
+        }
+
+        /// <summary>Whether a kept vote's text names another epoch of this chain than its target's (false when its text is let go).</summary>
+        private static bool NamesAnotherEpoch(WatchedFinalityVote kept) =>
+            !string.IsNullOrEmpty(kept.Text) && FinalityVote.TryParse(kept.Text, out var v, out _) && !NamesItsTargetsChain(v!);
 
         /// <summary>Whether a finality vote names the chain (and its epoch) of its target's checkpoint height, as evidence requires.</summary>
         private static bool NamesItsTargetsChain(FinalityVote v) =>
