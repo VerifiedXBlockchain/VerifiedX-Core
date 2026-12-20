@@ -1003,10 +1003,17 @@ namespace VerifiedXCore.Services
         /// </summary>
         private static readonly VerifiedXCore.Utilities.TwoGenerationCache<string, (long? ReadAt, bool Budgeted, bool RunLimited, (decimal Amount, string PayTo)? Royalty, bool Evolving, long Units)> _storedFeatureReads = new(16_384, StringComparer.Ordinal);
 
+        /// <summary>How long, in seconds, admission keeps a stored body's read the budget stopped (<see cref="StoredFeatures"/>).</summary>
+        internal const long RefusedReadSeconds = 30;
+
+        /// <summary>Stored bodies whose read the budget stopped at admission, by digest: until when, run limits, and why.</summary>
+        private static readonly VerifiedXCore.Utilities.TwoGenerationCache<string, (long Until, bool RunLimited, string Why)> _refusedStoredReads = new(4_096, StringComparer.Ordinal);
+
         /// <summary>Tests only: forgets every stored body's features and every kept timeless verdict.</summary>
         internal static void ForgetStoredFeatureReads()
         {
             _storedFeatureReads.Clear();
+            _refusedStoredReads.Clear();
             _timelessVerdicts.Clear();
         }
 
@@ -1048,11 +1055,27 @@ namespace VerifiedXCore.Services
                 return (kept.Royalty, kept.Evolving);
             }
 
+            // At admission a read the budget stopped is kept a short while (RefusedReadSeconds): the same stop refuses the
+            // transaction again without reading the body, where each refused call (an owner's empty Update(), say) read it in
+            // full. Never in a block, which reads under its own clock every time.
+            var admission = budgeted && !ContractClock.IsSet;
+            if (admission && _refusedStoredReads.TryGet(bodyDigest, out var refused)
+                && refused.RunLimited == runLimited && refused.Until > VerifiedXCore.Utilities.TimeUtil.GetTime())
+            {
+                VerifiedXCore.Trillium.ContractReadScope.Note(refused.Why);
+                return (null, false);
+            }
+
             var mark = ContractClock.HeightMark;
             var heightBefore = ContractClock.HeightNow();
             SmartContractMain? decompiled;
             long units;
             try { decompiled = SmartContractMain.GenerateSmartContractInMemory(body, out units); }
+            catch (VerifiedXCore.Trillium.ContractReadLimitException stopped)
+            {
+                if (admission) _refusedStoredReads.Set(bodyDigest, (VerifiedXCore.Utilities.TimeUtil.GetTime() + RefusedReadSeconds, runLimited, stopped.Message));
+                return (null, false);
+            }
             catch { return (null, false); }
             CountStoredRead(units);
             var answer = (RoyaltyIn(decompiled), decompiled?.Features?.Any(f => f != null && f.FeatureName == FeatureName.Evolving) == true);
