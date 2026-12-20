@@ -251,7 +251,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 ChangePointHeight = set.ChangePointHeight,
                 N = set.Members.Count,
                 Reference = set.Reference,
-                CeremoniesStopped = ValidatorSeats.CeremoniesStoppedAt(next, db),
+                CeremoniesStopped = ValidatorSeats.CeremoniesStoppedAt(next, db, countLeaving: true),
                 BondedVfxOutsideP = heldBonds.Count(b => !members.Contains(b.Address)) * ValidatorService.ValidatorRequiredAmount(),
                 Seats = set.Members.Select(a => new SeatEntry
                 {

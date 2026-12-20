@@ -1778,6 +1778,14 @@ namespace VerifiedXCore
         public static long KeptSeatsHoldJoinsHeight = long.MaxValue;
         public const long KeptSeatsHoldJoinsTestnetHeight = 420_700L;
         /// <summary>
+        /// From this height the stop on public key ceremonies counts the seats that asked to leave as gone, for a new vault's
+        /// key (ValidatorSeats.CeremoniesStoppedAt): they take part in no new key, and participation is counted against the
+        /// seats that stay, so with many seats waiting to leave a small part of P could make a key. Re-keys are judged as
+        /// before. Unset (long.MaxValue) on mainnet. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long CeremonyStopCountsLeavingHeight = long.MaxValue;
+        public const long CeremonyStopCountsLeavingTestnetHeight = 420_700L;
+        /// <summary>
         /// From this height the stored contract bodies a transaction's judgment reads count toward the block's read work
         /// with the bodies it carries (<see cref="MaxBlockContractReadWork"/>): a sale completion's, and those the rewrite
         /// rules read for a stored body's Royalty and Evolving features. Each read was bounded, but nothing bounded a block of
