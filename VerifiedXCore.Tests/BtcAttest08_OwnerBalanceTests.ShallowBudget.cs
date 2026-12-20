@@ -46,6 +46,21 @@ namespace VerifiedXCore.Tests
                 Assert.Null(big.ShallowBudget);                                   // not written: a row reads as before the height
                 Assert.Null(eight.ShallowBudget);
                 Assert.Equal(rule ? 3 * Btc + Btc / 2 : 0, VaultFigures.ShallowSats(h) ?? 0);
+
+                // A rewind that orphans a coin gives its share of the budget back, and the coin confirmed again takes it again.
+                if (rule)
+                {
+                    var orphaned = BtcAttestStore.Coin(three.Outpoint)!;
+                    var copy = BtcAttestStore.Coin(three.Outpoint)!;
+                    copy.Status = VaultCoinStatus.Orphaned;
+                    BtcAttestStore.SaveCoin(copy, orphaned);
+                    Assert.Equal(Btc / 2, VaultFigures.ShallowSats(h));
+                    var back = BtcAttestStore.Coin(three.Outpoint)!;
+                    var again = BtcAttestStore.Coin(three.Outpoint)!;
+                    again.Status = VaultCoinStatus.Unspent;
+                    BtcAttestStore.SaveCoin(again, back);
+                    Assert.Equal(3 * Btc + Btc / 2, VaultFigures.ShallowSats(h));
+                }
             }
             finally { (Globals.DepositMaturityHeight, Globals.DepthAtCreditHeight, Globals.VaultFiguresHeight, Globals.ReportV3RemainderRulesHeight) = prior; }
         }

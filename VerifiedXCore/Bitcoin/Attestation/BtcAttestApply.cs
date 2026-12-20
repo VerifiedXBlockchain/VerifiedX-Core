@@ -346,9 +346,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                             : created.VaultMade ? BtcAttestRules.Depth : depthOf(effect.BitcoinHeight);
                     if (!created.IsCoinbase && !created.VaultMade && shallow.Remove(effect.Outpoint))
                     {
-                        created.ShallowBudget = true;
+                        created.ShallowBudget = true;                                       // its share is taken as it is saved (VaultFigures.OnCoinSaved)
                         created.RequiredDepthAtCredit = BtcAttestRules.Depth;
-                        VaultFigures.AddShallow(effect.BitcoinHeight, effect.Sats, db);
                     }
                     created.BacksNothing = vfxHeight >= Globals.CoinBacksHeight
                         && !BtcVaultKeys.Backs(created, BtcAttestStore.ScriptRowOfCoin(created, db), created.VaultMade && MadeFromBacking(outcome.Effects, effect, db), vfxHeight);

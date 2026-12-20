@@ -212,6 +212,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             rows.Upsert(row);
         }
 
+        /// <summary>Whether a coin holds part of its block's shallow budget: it took it and it stands.</summary>
+        private static bool Shallow(VaultCoinRow c) => c.ShallowBudget == true && c.Status != VaultCoinStatus.Orphaned;
+
         /// <summary>What a coin adds to its Bitcoin block's credits (<see cref="BtcDepositMaturity.BlockCreditSats"/>): its value, unless the vault made it or it was orphaned.</summary>
         private static long Credit(VaultCoinRow c) => !c.VaultMade && c.Status != VaultCoinStatus.Orphaned ? c.ValueSats : 0;
 
@@ -219,6 +222,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
         internal static void OnCoinSaved(VaultCoinRow coin, VaultCoinRow? previous, LiteDatabase d)
         {
             if (!Built(d)) return;
+            // The block's shallow budget holds what its coins that took it hold while they stand: a rewind that orphans one
+            // gives its share back, and the coin confirmed again takes a share again (BtcAttestApply).
+            var wasShallow = previous != null && Shallow(previous);
+            if (wasShallow != Shallow(coin))
+                AddShallow(wasShallow ? previous!.CreatedInHeight : coin.CreatedInHeight, wasShallow ? -previous!.ValueSats : coin.ValueSats, d);
             var before = previous == null ? 0 : Credit(previous);
             var after = Credit(coin);
             if (previous != null && previous.CreatedInHeight != coin.CreatedInHeight)
