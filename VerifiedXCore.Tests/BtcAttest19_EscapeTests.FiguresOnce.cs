@@ -205,8 +205,9 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// From VaultPinBudgetHeight the withdrawals a block tries to fix read a vault's free coins within a budget for the
         /// block: a vault's coins are counted when a pass first reads them and again after each fix. Once it is spent, the
-        /// block's other requests keep waiting, with the reason, and the retry of every waiting withdrawal (every
-        /// TakeRetryBlocks blocks) fixes them in turn, each within that block's budget. Through the node's own block apply.
+        /// block's other requests keep waiting, with the reason, and the next block's start fixes them in turn, each block
+        /// within its own budget, so a long queue on a vault of many coins is paid within blocks, not left to expire. Through
+        /// the node's own block apply.
         /// </summary>
         [Fact]
         public async Task FromItsHeight_ABlocksTriesReadFreeCoinsWithinABudget_AndTheRestAreFixedByTheRetry()
@@ -242,16 +243,16 @@ namespace VerifiedXCore.Tests
                     r => Assert.Equal(BtcWithdrawals.PinBudgetWaitingReason, Row(r, vault.Uid).WaitingReason));
                 Assert.True(BtcWithdrawals.PinBudgetUsedForTests >= 3_000 && BtcWithdrawals.PinBudgetUsedForTests < 3 * (coinCount + 1));
 
-                // Blocks in between try nothing (no coin of the vault moves); the retry every TakeRetryBlocks fixes two more each.
-                for (var pass = 0; pass < 3; pass++)
+                // Each next block's start fixes two more of them, ahead of anything else, within that block's budget.
+                Assert.Equal(5, BtcAttestStore.WithdrawalsHeldByPinBudget().Count);
+                for (var block = 0; block < 3; block++)
                 {
                     var before = Pinned();
-                    do await Apply(Tip + 1); while ((Tip + 1) % BtcAttestRules.TakeRetryBlocks != 0);
-                    Assert.Equal(before, Pinned());
                     await Apply(Tip + 1);
                     Assert.Equal(Math.Min(7, before + 2), Pinned());
                 }
                 Assert.Equal(7, Pinned());
+                Assert.Empty(BtcAttestStore.WithdrawalsHeldByPinBudget());
                 Assert.All(requests, r => Assert.Single(Assert.Single(Row(r, vault.Uid).Pins).Inputs));
             }
             finally { (Globals.VaultPinBudgetHeight, BtcWithdrawals.PinCoinReadBudgetForTests) = prior; }

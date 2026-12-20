@@ -145,13 +145,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// the next try read them again), never by whether this node's copy was kept, so every node counts alike. Once spent,
         /// a withdrawal is not tried in this block: it keeps waiting, and the retry of every waiting withdrawal (every
         /// BtcAttestRules.TakeRetryBlocks blocks, well inside its expiry) tries it again with a block's budget. The first try
-        /// of a block is never held back, whatever its vault holds. Bridge exits are not held back.
+        /// of a block is never held back, whatever its vault holds. Bridge exits are not held back. A withdrawal held back is
+        /// tried again at the next block's start, ahead of that block's own requests (<see cref="RetryHeldByPinBudget"/>).
         /// </summary>
         public const int PinCoinReadBudget = 50_000;
         /// <summary>Tests only: a smaller budget.</summary>
         internal static int? PinCoinReadBudgetForTests;
         /// <summary>Why a withdrawal waits that the block's budget held back.</summary>
-        public const string PinBudgetWaitingReason = "this block's withdrawals have read their share of vault coins; it is tried again within 30 blocks";
+        public const string PinBudgetWaitingReason = "the withdrawals of its block read their share of vault coins first; it is tried again in the next block";
 
         private sealed class PinBudget { public LiteDatabase? Db; public long Height; public long Used; }
         private static PinBudget? _pinBudget;
@@ -180,6 +181,20 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (!_chargedVaults.Add(scUID)) return;
             }
             _pinBudget.Used += rows;
+        }
+
+        /// <summary>
+        /// At a block's start (from Globals.VaultPinBudgetHeight): the vaults whose withdrawals the last block held back are
+        /// tried again within this block's budget, before this block's own requests. Waiting only for the retry of every
+        /// waiting withdrawal (every BtcAttestRules.TakeRetryBlocks blocks), a vault of many coins was fixed a few withdrawals
+        /// a pass, and the rest of a long queue reached its expiry and was refunded instead of paid.
+        /// </summary>
+        private static void RetryHeldByPinBudget(long vfxHeight, LiteDatabase? db)
+        {
+            if (_pinBudget == null || vfxHeight % BtcAttestRules.TakeRetryBlocks == 0) return; // that block retries every waiting row
+            var vaults = BtcAttestStore.WithdrawalsHeldByPinBudget(db).Select(w => w.SmartContractUID)
+                .Where(v => !string.IsNullOrEmpty(v)).Distinct(StringComparer.Ordinal).OrderBy(v => v, StringComparer.Ordinal).ToList();
+            if (vaults.Count > 0) RetryWaiting(vaults, vfxHeight, db);
         }
 
         /// <summary>Tests only: what this block's budget has counted (-1 with none open).</summary>

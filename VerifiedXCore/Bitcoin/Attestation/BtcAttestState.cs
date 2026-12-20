@@ -527,6 +527,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             try { withdrawals.EnsureIndex(VaultStateIndexName, VaultStateIndexExpression); }
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal vault and state index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
             // A vault's shares still owed are read without every other vault's.
+            // The rows the block's coin-read budget held back: tried again at the next block's start without reading every waiting row.
+            try { withdrawals.EnsureIndex(PinBudgetHeldIndexName, PinBudgetHeldIndexExpression); }
+            catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal held-back index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
             // The rows with a transaction among their pins: a spend Bitcoin shows is matched to them, not to every row of its vault.
             try { withdrawals.EnsureIndex(PinTxidIndexName, PinTxidIndexExpression); }
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal pin index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
@@ -906,6 +909,23 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     && (string.IsNullOrEmpty(scUID) ? string.IsNullOrEmpty(x.SmartContractUID) : !string.IsNullOrEmpty(x.SmartContractUID) && collation.Compare(x.SmartContractUID, scUID) == 0))
                 .ToList();
         }
+
+        /// <summary>
+        /// The index on whether a withdrawal waits because its block's coin-read budget held it back
+        /// (BtcWithdrawals.PinBudgetWaitingReason): 'held' for those, '' for every other row. A short key whatever the reason says.
+        /// </summary>
+        internal const string PinBudgetHeldIndexExpression = "IIF($.WaitingReason = '" + BtcWithdrawals.PinBudgetWaitingReason + "', 'held', '')";
+        internal const string PinBudgetHeldIndexName = "PinBudgetHeld";
+
+        /// <summary>
+        /// The waiting withdrawals the coin-read budget held back, read through <see cref="PinBudgetHeldIndexExpression"/>:
+        /// no other row is loaded. The same rows whether or not this node's index exists.
+        /// </summary>
+        public static List<VaultWithdrawalRow> WithdrawalsHeldByPinBudget(LiteDatabase? db = null) =>
+            (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals).Find(LiteDB.Query.EQ(PinBudgetHeldIndexExpression, "held"))
+                .Where(x => x.State == VaultWithdrawalState.Waiting && x.WaitingReason == BtcWithdrawals.PinBudgetWaitingReason)
+                .GroupBy(x => x.Ref, StringComparer.Ordinal).Select(g => g.First())
+                .ToList();
 
         /// <summary>The index on every transaction id among a withdrawal's pins (one key per pin).</summary>
         internal const string PinTxidIndexExpression = "$.Pins[*].Txid";
