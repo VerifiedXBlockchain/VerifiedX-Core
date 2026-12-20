@@ -1759,6 +1759,16 @@ namespace VerifiedXCore
         public static long ContractBlockReadBudgetHeight = long.MaxValue;
         public const long ContractBlockReadBudgetTestnetHeight = 420_700L;
         /// <summary>
+        /// From this height a coin backs its vault's vBTC only when it is worth its input four times over at the most an exit
+        /// part bears (BtcVaultKeys.BackingFeeRate: 640 sat/vB, a coin of more than 36,800 sats). A vault holding only coins
+        /// just above the 160 sat/vB floor could pay no exit part from them: the part's fee at the rate it must bear came to
+        /// more than the part, so exits routed to it waited and failed, and its own withdrawals paid out a fraction of their
+        /// face value. A smaller coin is still held and swept, and backs once a sweep brings it into a coin that does. Unset
+        /// (long.MaxValue) on mainnet and testnet. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long BackingFourInputsHeight = long.MaxValue;
+        public const long BackingFourInputsTestnetHeight = 420_700L;
+        /// <summary>
         /// From this height the stored contract bodies a transaction's judgment reads count toward the block's read work
         /// with the bodies it carries (<see cref="MaxBlockContractReadWork"/>): a sale completion's, and those the rewrite
         /// rules read for a stored body's Royalty and Evolving features. Each read was bounded, but nothing bounded a block of
