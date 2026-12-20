@@ -9,6 +9,7 @@ using Newtonsoft.Json.Linq;
 using VerifiedXCore.Bitcoin.Models;
 using VerifiedXCore.Bitcoin.Services;
 using VerifiedXCore.Models;
+using VerifiedXCore.Utilities;
 using Xunit;
 using static VerifiedXCore.Bitcoin.Services.BurnExitConsensusService;
 
@@ -682,10 +683,26 @@ namespace VerifiedXCore.Tests
             return (open, redeemed);
         }
 
+        /// <summary>The watch's next check of its open burns (pruned every few minutes in the poll), with Base's head at <paramref name="latest"/>.</summary>
+        private static void CheckOpenBurnsAgain(long latest)
+        {
+            var state = Cursor;
+            BaseBridgeExitWatchService.CheckOpenBurns(state, latest, TimeUtil.GetTime());
+            BridgeExitSyncState.Save(state);
+        }
+
+        /// <summary>The redeemed burn is kept, and not handed back, while the block that holds its redemption is not final.</summary>
+        private static void KeptUntilItsRedemptionIsFinal(string redeemed)
+        {
+            var kept = Cursor.OpenBurns.Single(b => b.BurnId == redeemed);
+            Assert.Equal(VBTCBridgeConsumedBurn.RedeemedAtHeight(redeemed), kept.SettledAtVfx);
+            Assert.False(Taken(redeemed));
+        }
+
         /// <summary>
         /// Two providers, one far behind the other, when a caster restarts: the finalized block the watch reads to is the
         /// one behind, below the cursor. The burn it handed on and the chain has not redeemed is kept, and Base is read
-        /// again back to it; the redeemed one is dropped.
+        /// again back to it; the redeemed one is kept until its redemption is final, and then dropped.
         /// </summary>
         [Fact]
         public async Task AProviderFarBehind_DoesNotMakeARestartingCasterDropTheBurnsItHandedOn()
@@ -693,26 +710,36 @@ namespace VerifiedXCore.Tests
             var all = Providers(2);
             all[0].Head = RestartCursor + 10;
             all[1].Head = RestartCursor - 100_000 - BaseBridgeExitWatchService.MaxOpenBurnAgeBlocks - 10;
-            var (open, _) = SavedBeforeTheRestart();
+            var (open, redeemed) = SavedBeforeTheRestart();
 
             await BaseBridgeExitWatchService.PollOnce();
 
-            var kept = Assert.Single(Cursor.OpenBurns);
-            Assert.Equal((open, RestartCursor - 100_000), (kept.BurnId, kept.BaseBlock));
+            Assert.Equal(new[] { open, redeemed }, Cursor.OpenBurns.Select(b => b.BurnId));
+            KeptUntilItsRedemptionIsFinal(redeemed);
+            var kept = Cursor.OpenBurns.Single(b => b.BurnId == open);
+            Assert.Equal(RestartCursor - 100_000, kept.BaseBlock);
+            Assert.Equal(0, kept.SettledAtVfx);
             Assert.Equal(RestartCursor - 100_000, Cursor.CatchUpFromBlock); // read again by the catch-up reader
             Assert.Equal(RestartCursor, Cursor.LastScannedBlock);
+            await BaseBridgeExitWatchService.CatchUpTask;
+
+            // Its redemption final: the next check drops it, and the burn handed on is still kept.
+            PassTheRedemptionWatchOf(redeemed);
+            CheckOpenBurnsAgain(all[1].Head);
+            kept = Assert.Single(Cursor.OpenBurns);
+            Assert.Equal((open, RestartCursor - 100_000), (kept.BurnId, kept.BaseBlock));
         }
 
         /// <summary>
-        /// The same restart with both providers at the cursor: the redeemed burn is dropped and the open one kept, as
-        /// before, and a burn kept with a block far beyond the head they agree on is dropped.
+        /// The same restart with both providers at the cursor: the open burn is kept, the redeemed one is kept until its
+        /// redemption is final and then dropped, and a burn kept with a block far beyond the head they agree on is dropped.
         /// </summary>
         [Fact]
         public async Task ProvidersThatAgree_StillDropRedeemedBurns_AndBurnsFarBeyondTheirHead()
         {
             var all = Providers(2);
             all.At(RestartCursor + 10);
-            var (open, _) = SavedBeforeTheRestart();
+            var (open, redeemed) = SavedBeforeTheRestart();
             var state = Cursor;
             var beyond = Burn();
             BaseBridgeExitWatchService.NoteOpenBurn(state, beyond, RestartCursor + 10 + BaseBridgeExitWatchService.MaxOpenBurnAgeBlocks + 1,
@@ -721,6 +748,12 @@ namespace VerifiedXCore.Tests
 
             await BaseBridgeExitWatchService.PollOnce();
 
+            Assert.Equal(new[] { open, redeemed }, Cursor.OpenBurns.Select(b => b.BurnId));
+            KeptUntilItsRedemptionIsFinal(redeemed);
+            await BaseBridgeExitWatchService.CatchUpTask;
+
+            PassTheRedemptionWatchOf(redeemed);
+            CheckOpenBurnsAgain(RestartCursor + 10);
             Assert.Equal(new[] { open }, Cursor.OpenBurns.Select(b => b.BurnId));
         }
     }
