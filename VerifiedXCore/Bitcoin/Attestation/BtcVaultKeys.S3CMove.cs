@@ -131,7 +131,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (!string.Equals(tx.ToAddress, tx.FromAddress, StringComparison.Ordinal) || tx.Amount != 0M) return "A move request sends nothing: to its owner, for 0.";
             var key = BtcAttestStore.ScriptRowForVault(uid, db);
             if (key == null || !string.Equals(key.SmartContractUID, uid, StringComparison.Ordinal)) return $"no vault {uid} is watched (a move names the vault's UID exactly)";
-            if (BtcAttestStore.WithdrawalsOf(uid, VaultWithdrawalState.Pinned, db).Count > 0)
+            // Pinned before this block: what the block's validation saw. A withdrawal pinned earlier in the same block (a report
+            // bringing the coins it waited for) is pinned as it would be a block after the move, so the move admitted against the
+            // state before the block still opens at its apply.
+            if (BtcAttestStore.WithdrawalsOf(uid, VaultWithdrawalState.Pinned, db).Any(w => PinnedBefore(w, vfxHeight)))
                 return "A vault with a pinned withdrawal is not moved: its Bitcoin transaction is fixed under the current key. Move it once that settles.";
             // The new pool: enough S3C validators, each one that could take part in a key ceremony now.
             if (to.Count < FrostDkgAttestation.MinParticipants || to.Count > FrostDkgAttestation.MaxParticipants)
@@ -141,6 +144,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (to.FirstOrDefault(a => !eligible.Contains(a)) is { } notS3C) return $"{notS3C} is not an S3C validator that can hold a key.";
             return null;
         }
+
+        /// <summary>Whether a pinned withdrawal was pinned below <paramref name="vfxHeight"/> (one with no pin kept counts as pinned before).</summary>
+        private static bool PinnedBefore(VaultWithdrawalRow row, long vfxHeight) =>
+            row.Pins is not { Count: > 0 } pins || pins.Min(p => p.PinnedAtVfxHeight) < vfxHeight;
 
         /// <summary>
         /// Applies a move request (judged again against the state it lands on): the vault's key is due from this block, with

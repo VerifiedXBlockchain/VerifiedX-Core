@@ -791,6 +791,55 @@ namespace VerifiedXCore.Tests
             finally { Globals.S3CVaultMoveHeight = prior; }
         }
 
+        /// <summary>
+        /// A move judged against the state before its block, and a waiting withdrawal that a Bitcoin report earlier in the same
+        /// block pins (it brings the coins the withdrawal waited for): the move still opens at its apply, as it would have with
+        /// the pin a block later. A withdrawal pinned before the block still refuses it.
+        /// </summary>
+        [Fact]
+        public async Task AMoveInTheBlockWhoseReportPinsAWaitingWithdrawal_StillOpens_AndAPinBeforeTheBlockRefusesTheNext()
+        {
+            var prior = Globals.S3CVaultMoveHeight;
+            try
+            {
+                var vault = await S3CVaultAndANewPool();
+                var script = NBitcoin.Script.FromHex(BtcAttestStore.ScriptRowForVault(vault)!.ScriptHex);
+                Assert.True(BtcCanonicalWithdrawal.TryDestinationScript(BtcDest, out var destination));
+                var reference = BtcWithdrawals.RefOf("waiting-request", vault);
+                BtcAttestStore.SaveWithdrawal(new VaultWithdrawalRow
+                {
+                    Ref = reference, SmartContractUID = vault, RequestHash = "waiting-request", Requester = Minter.Address,
+                    AmountSats = 50_000, FeeRate = 10, RequestVfxHeight = Tip, State = VaultWithdrawalState.Waiting, DestinationScriptHex = destination,
+                });
+
+                Globals.S3CVaultMoveHeight = Tip + 1;
+                var move = MoveBy(Minter, vault);
+                var bitcoinHeight = _btc.Mine(Pay(script, 200_000));
+                _btc.MineEmpty(BtcAttestRules.Depth);
+                var meta = BtcAttestStore.GetMeta()!;
+                var report = Signed(Assert.Single(BtcBlockScanner.BuildForward(_btc.Block(bitcoinHeight), bitcoinHeight,
+                    _btc.HeaderHexes(meta.TipHeight + 1, bitcoinHeight + BtcAttestRules.Depth), BtcAttestRules.EpochOf(Tip + 1))));
+                foreach (var tx in new[] { report, move })
+                {
+                    var (ok, why) = await Verify(tx, Tip + 1);
+                    Assert.True(ok, why);
+                }
+                var at = Tip + 1;
+                await Apply(at, report, move);
+
+                var pinned = BtcAttestStore.Withdrawal(reference)!;
+                Assert.Equal(VaultWithdrawalState.Pinned, pinned.State);                  // pinned by the report, before the move
+                Assert.Equal(at, pinned.Pins.Min(p => p.PinnedAtVfxHeight));
+                var key = BtcAttestStore.ScriptRowForVault(vault)!;
+                Assert.Equal(at, key.MoveRequestedAtVfxHeight);                          // and the move opened
+                Assert.Equal(_pool.Select(p => p.Address).OrderBy(a => a, StringComparer.Ordinal), key.MoveTo);
+
+                // From the next block the withdrawal is pinned before it: another move request is refused.
+                await Refused(MoveBy(Minter, vault, _otherPool.Select(p => p.Address)), "A vault with a pinned withdrawal is not moved");
+            }
+            finally { Globals.S3CVaultMoveHeight = prior; }
+        }
+
         [Fact]
         public async Task ParticipantsOfAnS3CVaultsMove_AreS3COnly_AndItsLeaderIsItsOwner()
         {
