@@ -59,6 +59,53 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// An owner debit sent to a node is judged on its own (admission), each with a scope of its own: every one, refused
+        /// ones included, walked the vault's recent coins again. Admissions now take what an earlier admission read while the
+        /// store was not written, with the verdicts of reading each time; a write reads again, and a block's judgment always
+        /// reads within its own operation.
+        /// </summary>
+        [Fact]
+        public async Task OwnerDebitAdmissions_ReadTheVaultsFiguresOnceAcrossAdmissions_UntilAWrite_AndABlockReadsItsOwn()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1, keyHolders: Signers);
+            await Deposit(vault.Script, 150_000);
+            for (var i = 0; i < 4; i++) await Deposit(vault.Script, 20_000);       // recent coins
+            var transfers = Enumerable.Range(0, 8).Select(i => Transfer(vault.Uid, 0.00002M * (i + 1), _other)).ToList();
+
+            async Task<(string[] Verdicts, long Reads)> Admit(bool memo)
+            {
+                VaultFigureReads.OffForTests = !memo;
+                try
+                {
+                    var before = VaultFigureReads.ReadsForTests;
+                    var verdicts = new string[transfers.Count];
+                    for (var i = 0; i < transfers.Count; i++)
+                    {
+                        var (ok, why) = await VerifiedXCore.Services.TransactionValidatorService.VerifyTX(transfers[i]);   // admission
+                        verdicts[i] = ok ? "ok" : why;
+                    }
+                    return (verdicts, VaultFigureReads.ReadsForTests - before);
+                }
+                finally { VaultFigureReads.OffForTests = false; }
+            }
+
+            var each = await Admit(memo: false);
+            var across = await Admit(memo: true);
+            Assert.Equal(each.Verdicts, across.Verdicts);
+            Assert.Contains("ok", across.Verdicts);
+            Assert.True(across.Reads <= 3, $"{across.Reads} reads across eight admissions");   // each figure of the vault once
+            Assert.Equal(0, (await Admit(memo: true)).Reads);                                   // and none again while unwritten
+
+            BtcAttestStore.SaveMeta(BtcAttestStore.GetMeta()!);                                  // a write: read again
+            Assert.True((await Admit(memo: true)).Reads > 0);
+
+            var beforeBlock = VaultFigureReads.ReadsForTests;
+            await Verify(transfers[0], Tip + 1);                                                // a block's judgment reads its own
+            Assert.True(VaultFigureReads.ReadsForTests > beforeBlock);
+        }
+
+        /// <summary>
         /// A vault's young sats are kept through a block's pins: a coin saved with nothing changed but its pins (unspent and
         /// pinned are both held) and a withdrawal row saved do not read them again, as each withdrawal a block fixed made it read
         /// every recent coin of the vault once more. Any other write does: a coin's value, a new coin, the meta, a key row.

@@ -1759,6 +1759,16 @@ namespace VerifiedXCore
         public static long ContractBlockReadBudgetHeight = long.MaxValue;
         public const long ContractBlockReadBudgetTestnetHeight = 420_700L;
         /// <summary>
+        /// From this height the stored contract bodies a transaction's judgment reads count toward the block's read work
+        /// with the bodies it carries (<see cref="MaxBlockContractReadWork"/>): a sale completion's, and those the rewrite
+        /// rules read for a stored body's Royalty and Evolving features. Each read was bounded, but nothing bounded a block of
+        /// them. Each counts what its read spent, also where this node answered from what it kept of an earlier read of the
+        /// same body, so every node sums the same. Unset (long.MaxValue) on mainnet and testnet. Testnet value in
+        /// GlobalsNetworkHeights.
+        /// </summary>
+        public static long StoredBodyReadCountHeight = long.MaxValue;
+        public const long StoredBodyReadCountTestnetHeight = 420_700L;
+        /// <summary>
         /// From this height a vault's books follow what can happen to them: a coin credited by a backfill in a Bitcoin block
         /// whose credits ask more than the usual depth waits the most depth (later blocks were fixed without its credit); a
         /// payment settled by a transaction the chain did not fix adds nothing to the sweep-rate ring; and the fees a sweep
