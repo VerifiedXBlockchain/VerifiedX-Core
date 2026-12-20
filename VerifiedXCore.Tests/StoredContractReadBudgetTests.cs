@@ -1,4 +1,5 @@
 using System;
+using System.Threading;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -165,20 +166,22 @@ namespace VerifiedXCore.Tests
         }, _minter);
 
         /// <summary>A completion shaped the way the wallet shapes a royalty-less one: one inner payment to the seller.</summary>
-        private Transaction SaleComplete(string uid)
+        private Transaction SaleComplete(string uid) => SaleCompleteFrom(uid, _owner);
+
+        private Transaction SaleCompleteFrom(string uid, (PrivateKey Key, string Pub, string Address) buyer)
         {
             var inner = Signed(new Transaction
             {
-                FromAddress = _owner.Address, ToAddress = _minter.Address, Amount = 10M, Fee = 0.00000100M, Nonce = 0,
+                FromAddress = buyer.Address, ToAddress = _minter.Address, Amount = 10M, Fee = 0.00000100M, Nonce = 0,
                 Timestamp = TimeUtil.GetTime(), TransactionType = TransactionType.NFT_SALE,
                 Data = JsonConvert.SerializeObject(new { Function = "Sale_Complete()", ContractUID = uid, Royalty = false, TXNum = "1/1" }),
-            }, _owner);
+            }, buyer);
             return Signed(new Transaction
             {
-                FromAddress = _owner.Address, ToAddress = _minter.Address, Amount = 0M, Fee = 0.00000100M, Nonce = 0,
+                FromAddress = buyer.Address, ToAddress = _minter.Address, Amount = 0M, Fee = 0.00000100M, Nonce = 0,
                 Timestamp = TimeUtil.GetTime(), TransactionType = TransactionType.NFT_SALE,
                 Data = JsonConvert.SerializeObject(new { Function = "Sale_Complete()", ContractUID = uid, Royalty = false, Transactions = new List<Transaction> { inner }, KeySign = Guid.NewGuid().ToString("N") }),
-            }, _owner);
+            }, buyer);
         }
 
         private Transaction Burn(string uid) => Signed(new Transaction
@@ -246,6 +249,40 @@ namespace VerifiedXCore.Tests
             Assert.DoesNotContain("costs more to read", whyBelow);
             var (_, whyBlockBelow) = await InBlock(sale, Gate - 1);
             Assert.DoesNotContain("costs more to read", whyBlockBelow);
+        }
+
+        /// <summary>
+        /// A completion is read against the stored body only once the sale is shown to be its sender's: one from anyone but
+        /// the buyer the listing names is refused on the listing alone, at admission and in a block, and the body is never
+        /// run for it. The buyer's own completion still reads it (and is refused here for what the body costs).
+        /// </summary>
+        [Fact]
+        public async Task ACompletionFromAnyoneButTheListedBuyer_IsRefusedBeforeTheStoredBodyIsRead()
+        {
+            var uid = NewUid();
+            var body = Grown(uid, 8, fromDate: _now - 3600);
+            Stored(body, uid, _minter.Address, listed: true); // listed for _owner
+            var stranger = NewKey();
+            StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = stranger.Address, Balance = 1000M, Nonce = 0 });
+            var reads = 0;
+            SmartContractMain.DecompileForTests = text => { if (text == body) Interlocked.Increment(ref reads); };
+            try
+            {
+                TipAtGate();
+                var (ok, why) = await Admit(SaleCompleteFrom(uid, stranger));
+                Assert.False(ok);
+                Assert.Contains("not locked for you", why);
+                var (okBlock, whyBlock) = await InBlock(SaleCompleteFrom(uid, stranger), Gate);
+                Assert.False(okBlock);
+                Assert.Contains("not locked for you", whyBlock);
+                Assert.Equal(0, reads);
+
+                var (okBuyer, whyBuyer) = await Admit(SaleComplete(uid));
+                Assert.False(okBuyer);
+                Assert.StartsWith(Refused, whyBuyer);
+                Assert.True(reads > 0);
+            }
+            finally { SmartContractMain.DecompileForTests = null; }
         }
 
         /// <summary>

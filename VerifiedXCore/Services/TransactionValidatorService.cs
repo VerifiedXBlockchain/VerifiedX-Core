@@ -2297,8 +2297,6 @@ namespace VerifiedXCore.Services
                                     return (txResult, "SC does not exist.");
                                 if (scStateTreiRec != null)
                                 {
-                                    var scMain = SmartContractMain.GenerateSmartContractInMemory(scStateTreiRec.ContractData);
-
                                     if(!scStateTreiRec.IsLocked)
                                         return (txResult, "This NFT has not been locked for purchase.");
 
@@ -2326,6 +2324,9 @@ namespace VerifiedXCore.Services
                                     if ((txRequest.Amount + txRequest.Fee + transactions.Select(x => x.Amount + x.Fee).Sum()) > from.Balance)  // not sure about this... double check.
                                         return (txResult, "Amount exceeds balance.");
 
+                                    // The stored body is read once the sale is shown to be this sender's to complete: read first, any
+                                    // funded account naming any contract ran its read before being refused, at no cost to it.
+                                    var scMain = SmartContractMain.GenerateSmartContractInMemory(scStateTreiRec.ContractData);
                                     if (scMain == null)
                                         return (txResult, "Failed to decompile smart contract.");
 
