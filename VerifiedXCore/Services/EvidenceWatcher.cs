@@ -880,7 +880,7 @@ namespace VerifiedXCore.Services
                 if (held == null || string.IsNullOrEmpty(held.Evidence)) return;
                 try
                 {
-                    var evidence = Newtonsoft.Json.Linq.JObject.Parse(held.Evidence);
+                    var evidence = BoundedJson.Parse(held.Evidence, BoundedJson.ValidatorApi);
                     foreach (var side in new[] { "A", "B" })
                         if (FinalityVote.TryParse(evidence[side]?["Text"]?.Value<string>(), out var v, out _) && !NamesItsTargetsChain(v!))
                         {

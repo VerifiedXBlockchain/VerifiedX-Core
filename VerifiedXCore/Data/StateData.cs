@@ -328,6 +328,7 @@ namespace VerifiedXCore.Data
         internal static void NoteStateAppliedThrough(long height)
         {
             if (height > StateAppliedThrough && Services.StateTreiStatusService.HoldsStateAppliedThroughDown()) return;
+            if (height < StateAppliedThrough || height < 0) Services.CheckpointAccumulator.StateTakenBackTo(height); // before the state is taken back
             Volatile.Write(ref _stateAppliedThrough, height);
         }
 
@@ -339,7 +340,11 @@ namespace VerifiedXCore.Data
         internal static void HoldStateAppliedThroughBelowTip()
         {
             var belowTip = (Globals.LastBlock?.Height ?? 0) - 1;
-            if (StateAppliedThrough > belowTip) Volatile.Write(ref _stateAppliedThrough, belowTip);
+            if (StateAppliedThrough > belowTip)
+            {
+                Services.CheckpointAccumulator.StateTakenBackTo(belowTip);
+                Volatile.Write(ref _stateAppliedThrough, belowTip);
+            }
         }
 
         /// <summary>A completed rebuild or restore (the state marked synced at <paramref name="height"/>): applied through it.</summary>

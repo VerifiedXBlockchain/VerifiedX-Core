@@ -43,6 +43,8 @@ namespace VerifiedXCore.Services
     {
         public const string Collection = "finality_commitments";
         private const string Domain = "VFX_CHECKPOINT_COMMITMENT_V1";
+        /// <summary>From Globals.CommitmentAccumulatorHeight: the kept collections by their set hash (CheckpointAccumulator).</summary>
+        private const string DomainV4 = "VFX_CHECKPOINT_COMMITMENT_V4";
 
         private static ILiteCollection<CheckpointCommitmentRow> Rows(LiteDatabase? db) =>
             (db ?? BtcAttestStore.Db).GetCollection<CheckpointCommitmentRow>(Collection);
@@ -74,7 +76,9 @@ namespace VerifiedXCore.Services
             // So does the first checkpoint of every later format (FormatHeights).
             var chains = Active(previousHeight) && SameFormat(previousHeight, checkpoint);
             var previous = chains ? Rows(db).FindById(previousHeight)?.Commitment ?? "" : "";
-            var (commitment, rows) = Compute(checkpoint, previous);
+            var (commitment, rows) = CheckpointAccumulator.Active(checkpoint)
+                ? ComposeV4(checkpoint, previous, CheckpointAccumulator.BringTo(checkpoint, db))
+                : Compute(checkpoint, previous);
             Rows(db).Upsert(new CheckpointCommitmentRow
             {
                 Height = checkpoint, Commitment = commitment, Previous = previous, Rows = rows,
@@ -87,7 +91,7 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>The heights from which the commitment's format changed: a checkpoint chains only to one of its own format.</summary>
-        private static IEnumerable<long> FormatHeights => new[] { Globals.CommitmentDefaultFieldsHeight, Globals.CommitmentFormatV3Height };
+        private static IEnumerable<long> FormatHeights => new[] { Globals.CommitmentDefaultFieldsHeight, Globals.CommitmentFormatV3Height, Globals.CommitmentAccumulatorHeight };
 
         private static bool SameFormat(long a, long b) => FormatHeights.All(h => (a >= h) == (b >= h));
 
@@ -104,10 +108,14 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// The commitment of checkpoint <paramref name="checkpoint"/> from this node's state now: <paramref name="previous"/> and
-        /// every row of chain state, with the number of rows hashed.
+        /// every row of chain state, with the number of rows hashed. From Globals.CommitmentAccumulatorHeight the kept collections
+        /// enter by their set hash built whole (CheckpointAccumulator.FromScratch), which the kept value a block brings to the
+        /// checkpoint equals.
         /// </summary>
         public static (string Commitment, int Rows) Compute(long checkpoint, string previous)
         {
+            if (CheckpointAccumulator.Active(checkpoint))
+                return ComposeV4(checkpoint, previous, CheckpointAccumulator.FromScratch());
             using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             void Add(string s) { var b = Encoding.UTF8.GetBytes(s); sha.AppendData(BitConverter.GetBytes(b.Length)); sha.AppendData(b); }
             Add(Domain);
@@ -147,6 +155,45 @@ namespace VerifiedXCore.Services
             }
             return (Convert.ToHexString(sha.GetHashAndReset()).ToLowerInvariant(), rows);
         }
+
+        /// <summary>
+        /// From Globals.CommitmentAccumulatorHeight: the domain, the checkpoint, <paramref name="previous"/>, the kept collections'
+        /// set hash and element count, then each collection hashed whole (CheckpointAccumulator.WholeTags) as below the height.
+        /// </summary>
+        private static (string Commitment, int Rows) ComposeV4(long checkpoint, string previous, (string Digest, long Count) kept)
+        {
+            using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            void Add(string s) { var b = Encoding.UTF8.GetBytes(s); sha.AppendData(BitConverter.GetBytes(b.Length)); sha.AppendData(b); }
+            Add(DomainV4);
+            Add(checkpoint.ToString(CultureInfo.InvariantCulture));
+            Add(previous ?? "");
+            Add(kept.Digest);
+            Add(kept.Count.ToString(CultureInfo.InvariantCulture));
+            var rows = kept.Count;
+            foreach (var (tag, sourceDb, coll) in StateSnapshotService.CommittedSources.Where(s => CheckpointAccumulator.WholeTags.Contains(s.Tag)).OrderBy(s => s.Tag, StringComparer.Ordinal))
+            {
+                var db = sourceDb() ?? throw new NodeStateFaultException($"the state database of '{tag}' is not open, so checkpoint {checkpoint}'s commitment cannot be computed");
+                var defaults = DefaultFields(tag, db);
+                var source = tag == "fnvotes"
+                    ? db.GetCollection(coll).Find(Query.GTE(nameof(FinalityVoteRow.TargetEpoch), Finality.LiveVoteFloor(checkpoint, db)))
+                    : db.GetCollection(coll).FindAll();
+                Add(tag);
+                foreach (var (key, row) in source.Select(doc => (Key: Canonical(doc["_id"]), Row: CanonicalRow(doc, dropId: false, defaults, PathFieldsOf(tag))))
+                             .OrderBy(r => r.Key, StringComparer.Ordinal))
+                {
+                    Add(key);
+                    Add(row);
+                    rows++;
+                }
+            }
+            return (Convert.ToHexString(sha.GetHashAndReset()).ToLowerInvariant(), (int)Math.Min(int.MaxValue, rows));
+        }
+
+        /// <summary>The field a collection's rows are keyed by in the commitment, or null for their id.</summary>
+        internal static string? NaturalKeyOf(string tag) => NaturalKeys.TryGetValue(tag, out var field) ? field : null;
+
+        /// <summary>The path fields left out of a collection's rows (<see cref="PathFields"/>), or null.</summary>
+        internal static string[]? PathFieldsOf(string tag) => PathFields.TryGetValue(tag, out var fields) ? fields : null;
 
         /// <summary>
         /// Whether an account row holds nothing: every field but its address and the path fields (<see cref="PathFields"/>) at

@@ -1,0 +1,349 @@
+using System.Globalization;
+using System.Numerics;
+using System.Security.Cryptography;
+using System.Text;
+using LiteDB;
+using VerifiedXCore.Bitcoin.Attestation;
+using VerifiedXCore.Data;
+using VerifiedXCore.Utilities;
+
+namespace VerifiedXCore.Services
+{
+    /// <summary>
+    /// The finality checkpoint commitment's set hash over chain state, kept up to date by the rows written since the checkpoint
+    /// before, from <see cref="Globals.CommitmentAccumulatorHeight"/>. Below it every checkpoint read and sorted every committed
+    /// row, so the work of each grew with the number of accounts, contracts and coins ever made, and anyone paying for many
+    /// accounts made every checkpoint slower for good.
+    /// <list type="bullet">
+    /// <item>One element a key of a committed collection (<see cref="CheckpointCommitment"/>): SHA-256 over the collection, the
+    /// key and every row under that key in canonical form, sorted (a contract's UID may name two rows in an older state).</item>
+    /// <item>The set's value is the product of its elements, each widened to 3,072 bits, modulo the prime 2^3072 - 1103717
+    /// (MuHash, as Bitcoin Core hashes its UTXO set): a row's change divides its old element out and multiplies its new one in,
+    /// in any order, and no set of rows is found that hashes alike to another.</item>
+    /// <item>Each element is kept beside the value, so a changed row's old element is known. A row changed since the checkpoint
+    /// before carries a higher write height (LastModifiedHeight, which the snapshots read the same way); a removed contract is
+    /// noted where it is removed. A fixed share of the kept elements (one bucket of <see cref="Buckets"/>, by the checkpoint's
+    /// number) is read again against the state at every checkpoint, so a row changed any other way is taken in on every node
+    /// at the same checkpoint.</item>
+    /// <item>The value is built whole once: at the first checkpoint from the height, and again after the state was taken back
+    /// below the checkpoint it was last brought to (a rollback, a restore, a rebuild), after a stop mid-update, or when the block
+    /// it was brought to is no longer on the chain.</item>
+    /// </list>
+    /// The finality votes (bounded by the live floor) and the attestation's few meta rows are hashed whole, as before.
+    /// </summary>
+    public static class CheckpointAccumulator
+    {
+        public const string ElementsCollection = "finality_commit_elements";
+        public const string MetaCollection = "finality_commit_meta";
+        public const string RemovedCollection = "finality_commit_removed";
+        /// <summary>The kept elements are read again in this many buckets, one a checkpoint.</summary>
+        public const int Buckets = 1024;
+        /// <summary>Raised when the canonical form of a row changes: a value of another format is built whole again.</summary>
+        private const int Format = 1;
+        private const string ElementDomain = "VFX_CHECKPOINT_ELEMENT_V1";
+
+        /// <summary>The collections hashed whole at each checkpoint rather than kept: bounded, or written without a write height.</summary>
+        internal static readonly string[] WholeTags = { "btcmeta", "fnvotes" };
+
+        private static readonly BigInteger Prime = BigInteger.Pow(2, 3072) - 1103717;
+
+        private static ILiteCollection<BsonDocument> Elements(LiteDatabase db) => db.GetCollection(ElementsCollection);
+        private static ILiteCollection<BsonDocument> Meta(LiteDatabase db) => db.GetCollection(MetaCollection);
+        private static ILiteCollection<BsonDocument> Removed(LiteDatabase db) => db.GetCollection(RemovedCollection);
+
+        /// <summary>Whether the commitment of <paramref name="checkpoint"/> takes its state from the set hash.</summary>
+        public static bool Active(long checkpoint) =>
+            checkpoint >= Globals.CommitmentAccumulatorHeight && checkpoint >= Globals.CommitmentFormatV3Height
+            && checkpoint >= Globals.CommitmentDefaultFieldsHeight;
+
+        /// <summary>The committed collections kept in the set (every committed one but <see cref="WholeTags"/>).</summary>
+        private static IEnumerable<(string Tag, Func<LiteDatabase?> Db, string Coll)> KeptSources =>
+            StateSnapshotService.CommittedSources.Where(s => !WholeTags.Contains(s.Tag)).OrderBy(s => s.Tag, StringComparer.Ordinal);
+
+        // ── The set's value ─────────────────────────────────────────────────────────────────────
+
+        /// <summary>A key's element: null when nothing under the key is hashed (no row, or only an account row that holds nothing).</summary>
+        internal static byte[]? ElementOf(string tag, BsonValue key, IEnumerable<BsonDocument> rowsUnderKey, BsonDocument? defaults)
+        {
+            var natural = CheckpointCommitment.NaturalKeyOf(tag);
+            var emptyRows = tag == "astate" ? defaults : null;
+            var omit = CheckpointCommitment.PathFieldsOf(tag);
+            var rows = rowsUnderKey
+                .Where(doc => emptyRows == null || !CheckpointCommitment.HoldsNothing(doc, emptyRows))
+                .Select(doc => CheckpointCommitment.CanonicalRow(doc, dropId: natural != null, defaults, omit))
+                .OrderBy(r => r, StringComparer.Ordinal)
+                .ToList();
+            if (rows.Count == 0) return null;
+            using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            void Add(string s) { var b = Encoding.UTF8.GetBytes(s); sha.AppendData(BitConverter.GetBytes(b.Length)); sha.AppendData(b); }
+            Add(ElementDomain);
+            Add(tag);
+            Add(CheckpointCommitment.Canonical(key));
+            Add(rows.Count.ToString(CultureInfo.InvariantCulture));
+            foreach (var row in rows) Add(row);
+            return sha.GetHashAndReset();
+        }
+
+        /// <summary>An element widened to a number below the prime: twelve SHA-256 blocks of it, little-endian.</summary>
+        private static BigInteger Widen(byte[] element)
+        {
+            var wide = new byte[384];
+            var input = new byte[element.Length + 1];
+            Buffer.BlockCopy(element, 0, input, 0, element.Length);
+            for (var i = 0; i < 12; i++)
+            {
+                input[^1] = (byte)i;
+                Buffer.BlockCopy(SHA256.HashData(input), 0, wide, i * 32, 32);
+            }
+            var n = new BigInteger(wide, isUnsigned: true, isBigEndian: false) % Prime;
+            return n.IsZero ? BigInteger.One : n;
+        }
+
+        private static string Digest(BigInteger value) =>
+            Convert.ToHexString(SHA256.HashData(value.ToByteArray(isUnsigned: true, isBigEndian: false))).ToLowerInvariant();
+
+        internal static string ElementId(string tag, BsonValue key) => tag + "\u0001" + CheckpointCommitment.Canonical(key);
+
+        internal static int BucketOf(string elementId) =>
+            BitConverter.ToUInt16(SHA256.HashData(Encoding.UTF8.GetBytes(elementId)), 0) % Buckets;
+
+        /// <summary>The rows of a collection under one key: by the key field for accounts and contracts, by id otherwise.</summary>
+        private static IEnumerable<BsonDocument> RowsUnder(ILiteCollection<BsonDocument> coll, string tag, BsonValue key)
+        {
+            var natural = CheckpointCommitment.NaturalKeyOf(tag);
+            if (natural != null) return coll.Find(Query.EQ(natural, key)).ToList();
+            var row = coll.FindById(key);
+            return row == null ? Array.Empty<BsonDocument>() : new[] { row };
+        }
+
+        private static BsonValue KeyOf(BsonDocument doc, string tag) =>
+            CheckpointCommitment.NaturalKeyOf(tag) is { } natural ? doc[natural] : doc["_id"];
+
+        // ── From scratch ───────────────────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// The set's digest and element count from the state now, built whole and kept nowhere: what the kept value must equal.
+        /// </summary>
+        public static (string Digest, long Count) FromScratch() => Build(keep: null);
+
+        private static (string Digest, long Count) Build(LiteDatabase? keep)
+        {
+            var value = BigInteger.One;
+            long count = 0;
+            var batch = new List<BsonDocument>();
+            void Flush() { if (keep != null && batch.Count > 0) { Elements(keep).InsertBulk(batch); batch.Clear(); } }
+            foreach (var (tag, sourceDb, collName) in KeptSources)
+            {
+                var db = sourceDb() ?? throw new NodeStateFaultException($"the state database of '{tag}' is not open, so the checkpoint commitment cannot be built");
+                var defaults = CheckpointCommitment.DefaultFields(tag, db);
+                var coll = db.GetCollection(collName);
+                IEnumerable<(BsonValue Key, List<BsonDocument> Rows)> groups;
+                if (CheckpointCommitment.NaturalKeyOf(tag) is { } natural)
+                    groups = coll.FindAll().GroupBy(d => CheckpointCommitment.Canonical(d[natural]), StringComparer.Ordinal)
+                        .Select(g => { var rows = g.ToList(); return (rows[0][natural], rows); });
+                else
+                    groups = coll.FindAll().Select(d => (d["_id"], new List<BsonDocument> { d }));
+                foreach (var (key, rows) in groups)
+                {
+                    var element = ElementOf(tag, key, rows, defaults);
+                    if (element == null) continue;
+                    value = value * Widen(element) % Prime;
+                    count++;
+                    if (keep == null) continue;
+                    var id = ElementId(tag, key);
+                    batch.Add(new BsonDocument { ["_id"] = id, ["Hash"] = element, ["Bucket"] = BucketOf(id), ["Tag"] = tag, ["Key"] = key });
+                    if (batch.Count >= 5_000) Flush();
+                }
+            }
+            Flush();
+            if (keep != null) Meta(keep).Upsert(MetaDoc(value, count));
+            return (Digest(value), count);
+        }
+
+        // ── Kept ────────────────────────────────────────────────────────────────────────────────
+
+        private static BsonDocument MetaDoc(BigInteger value, long count, long through = -1, string throughHash = "", bool updating = true) => new()
+        {
+            ["_id"] = 1,
+            ["Format"] = Format,
+            ["Through"] = through,
+            ["ThroughHash"] = throughHash,
+            ["Updating"] = updating,
+            ["Value"] = value.ToByteArray(isUnsigned: true, isBigEndian: false),
+            ["Count"] = count,
+        };
+
+        private static string BlockHashAt(long height) => BlockchainData.GetBlockByHeight(height)?.Hash ?? "";
+
+        /// <summary>Why the kept value cannot be brought to <paramref name="checkpoint"/> from where it is, or null.</summary>
+        private static string? NotUsable(BsonDocument? meta, long checkpoint)
+        {
+            if (meta == null) return "none is kept";
+            if (meta["Format"].AsInt32 != Format) return "it is of another format";
+            if (meta["Updating"].AsBoolean) return "an update of it did not finish";
+            var through = meta["Through"].AsInt64;
+            if (through < 0 || through > checkpoint) return $"it was brought to block {through}";
+            if (meta["ThroughHash"].AsString != BlockHashAt(through)) return $"block {through} it was brought to is no longer on the chain";
+            return null;
+        }
+
+        /// <summary>
+        /// The set's digest and element count at <paramref name="checkpoint"/> (the state through it, as the next block starts),
+        /// the kept value brought to it, or built whole when it cannot be. Throws when the state cannot be read: the block's
+        /// application then fails, as for any consensus state.
+        /// </summary>
+        public static (string Digest, long Count) BringTo(long checkpoint, LiteDatabase? db = null)
+        {
+            var d = db ?? BtcAttestStore.Db ?? throw new NodeStateFaultException("the attestation database is not open");
+            var meta = Meta(d).FindById(1);
+            if ((_rebuildNext ? "the state was taken back since it was kept" : NotUsable(meta, checkpoint)) is { } why)
+            {
+                if (meta != null || checkpoint > Globals.CommitmentAccumulatorHeight)
+                    LogUtility.Log($"[CheckpointAccumulator] Building the state's set hash whole at checkpoint {checkpoint}: {why}.", "CheckpointAccumulator");
+                BuiltWholeForTests++;
+                Wipe(d);
+                Build(keep: d);
+                _rebuildNext = false;
+                meta = Meta(d).FindById(1)!;
+                return Finish(d, meta, BigInteger.One, BigInteger.One, checkpoint);
+            }
+
+            var through = meta!["Through"].AsInt64;
+            meta["Updating"] = true;
+            Meta(d).Upsert(meta);
+            var num = BigInteger.One;
+            var den = BigInteger.One;
+            var count = meta["Count"].AsInt64;
+            var elements = Elements(d);
+
+            void Refresh(string tag, ILiteCollection<BsonDocument> coll, BsonValue key, BsonDocument? defaults, bool healing)
+            {
+                KeysReadForTests++;
+                var id = ElementId(tag, key);
+                var kept = elements.FindById(id);
+                var now = ElementOf(tag, key, RowsUnder(coll, tag, key), defaults);
+                var old = kept?["Hash"].AsBinary;
+                if (old != null && now != null && old.AsSpan().SequenceEqual(now)) return;
+                if (old == null && now == null) return;
+                if (healing)
+                    ErrorLogUtility.LogError($"Checkpoint {checkpoint}: the {tag} row(s) under {CheckpointCommitment.Canonical(key)} changed without a write height; taken in now.", "CheckpointAccumulator.BringTo()");
+                if (old != null) { den = den * Widen(old) % Prime; count--; }
+                if (now != null)
+                {
+                    num = num * Widen(now) % Prime;
+                    count++;
+                    elements.Upsert(new BsonDocument { ["_id"] = id, ["Hash"] = now, ["Bucket"] = BucketOf(id), ["Tag"] = tag, ["Key"] = key });
+                }
+                else elements.Delete(id);
+            }
+
+            var sources = KeptSources.ToDictionary(s => s.Tag, s => s, StringComparer.Ordinal);
+            foreach (var (tag, sourceDb, collName) in sources.Values)
+            {
+                var sdb = sourceDb() ?? throw new NodeStateFaultException($"the state database of '{tag}' is not open, so checkpoint {checkpoint}'s commitment cannot be computed");
+                var coll = sdb.GetCollection(collName);
+                var defaults = CheckpointCommitment.DefaultFields(tag, sdb);
+                var seen = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var doc in coll.Find(Query.GT("LastModifiedHeight", through)).ToList())
+                {
+                    var key = KeyOf(doc, tag);
+                    if (seen.Add(CheckpointCommitment.Canonical(key))) Refresh(tag, coll, key, defaults, healing: false);
+                }
+            }
+
+            // The keys whose rows were removed (a contract's), each checked against the state now.
+            var removed = Removed(d);
+            foreach (var r in removed.FindAll().ToList())
+            {
+                if (sources.TryGetValue(r["Tag"].AsString, out var s) && s.Db() is { } sdb)
+                    Refresh(s.Tag, sdb.GetCollection(s.Coll), r["Key"], CheckpointCommitment.DefaultFields(s.Tag, sdb), healing: false);
+                removed.Delete(r["_id"]);
+            }
+
+            // One bucket of the kept elements read again against the state: a row changed or removed without a write height
+            // is taken in on every node at this checkpoint.
+            var bucket = (int)((checkpoint / Math.Max(1, Globals.FinalityEpochBlocks)) % Buckets);
+            foreach (var e in elements.Find(Query.EQ("Bucket", bucket)).ToList())
+            {
+                if (!sources.TryGetValue(e["Tag"].AsString, out var s) || s.Db() is not { } sdb) continue;
+                Refresh(s.Tag, sdb.GetCollection(s.Coll), e["Key"], CheckpointCommitment.DefaultFields(s.Tag, sdb), healing: true);
+            }
+
+            meta["Count"] = count;
+            return Finish(d, meta, num, den, checkpoint);
+        }
+
+        private static (string Digest, long Count) Finish(LiteDatabase d, BsonDocument meta, BigInteger num, BigInteger den, long checkpoint)
+        {
+            var value = new BigInteger(meta["Value"].AsBinary, isUnsigned: true, isBigEndian: false);
+            if (!num.IsOne || !den.IsOne)
+                value = value * num % Prime * BigInteger.ModPow(den, Prime - 2, Prime) % Prime;
+            var count = meta["Count"].AsInt64;
+            Meta(d).Upsert(MetaDoc(value, count, checkpoint, BlockHashAt(checkpoint), updating: false));
+            _through = (d, checkpoint);
+            return (Digest(value), count);
+        }
+
+        // ── Taken back ──────────────────────────────────────────────────────────────────────────
+
+        /// <summary>Test seam: the keys a kept value's update has read again.</summary>
+        internal static long KeysReadForTests;
+        /// <summary>Test seam: the times the kept value was built whole.</summary>
+        internal static long BuiltWholeForTests;
+
+        private static (LiteDatabase? Db, long Through) _through = (null, -2);
+        /// <summary>Set when the state was taken back and the kept value could not be dropped: built whole at the next checkpoint.</summary>
+        private static volatile bool _rebuildNext;
+
+        /// <summary>
+        /// The state was taken back to block <paramref name="height"/> (a rollback's undo, a restore, a wipe): when that is below the
+        /// checkpoint the kept value was brought to, the value is dropped and built whole at the next checkpoint.
+        /// </summary>
+        public static void StateTakenBackTo(long height)
+        {
+            try
+            {
+                var d = BtcAttestStore.Db;
+                if (d == null) return;
+                var (cachedDb, through) = _through;
+                if (!ReferenceEquals(cachedDb, d) || through == -2)
+                {
+                    through = Meta(d).FindById(1)?["Through"].AsInt64 ?? -1;
+                    _through = (d, through);
+                }
+                if (through <= height) return;
+                Meta(d).Delete(1);
+                _through = (d, -1);
+            }
+            catch (Exception ex)
+            {
+                // Never stops the rollback or restore it is part of: this process builds the value whole at its next checkpoint.
+                _rebuildNext = true;
+                ErrorLogUtility.LogError($"The checkpoint set hash could not be marked for a rebuild after the state was taken back to {height}: {ex.Message}", "CheckpointAccumulator.StateTakenBackTo()");
+            }
+        }
+
+        /// <summary>
+        /// A contract's rows were removed: its key is checked against the state at the next checkpoint. Only while a value is
+        /// kept: before the height, or once it was dropped, the next checkpoint builds it whole from the state anyway.
+        /// </summary>
+        public static void NoteRemoved(string tag, BsonValue key)
+        {
+            var d = BtcAttestStore.Db;
+            if (d == null || Meta(d).FindById(1) == null) return;
+            Removed(d).Insert(new BsonDocument { ["Tag"] = tag, ["Key"] = key });
+        }
+
+        /// <summary>Drops the kept value, its elements and the noted removals (a wipe of the chain-derived state).</summary>
+        public static void Wipe(LiteDatabase d)
+        {
+            Meta(d).DeleteAll();
+            d.DropCollection(ElementsCollection);
+            Elements(d).EnsureIndex("Bucket");
+            Removed(d).DeleteAll();
+            _through = (d, -1);
+        }
+
+        public static void EnsureIndexes(LiteDatabase db) => Elements(db).EnsureIndex("Bucket");
+    }
+}

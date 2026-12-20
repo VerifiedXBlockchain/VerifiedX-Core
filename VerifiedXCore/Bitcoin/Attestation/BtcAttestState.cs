@@ -539,6 +539,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             VerifiedXCore.Bitcoin.Services.BurnAttestations.EnsureIndexes(db); // and the burns the seats attested
             VerifiedXCore.Services.CommitteeSeed.EnsureIndexes(db); // and the seeds the committees are drawn with
             VerifiedXCore.Services.CheckpointCommitment.EnsureIndexes(db); // and the finality checkpoints' state commitments
+            VerifiedXCore.Services.CheckpointAccumulator.EnsureIndexes(db); // and the set hash they take the state by
             VerifiedXCore.Services.Finality.EnsureIndexes(db); // and the finality votes and checkpoints
         }
 
@@ -1105,6 +1106,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 foreach (var name in AllCollections)
                     d.GetCollection(name).DeleteAll();
+                VerifiedXCore.Services.CheckpointAccumulator.Wipe(d);
             }
             finally { NoteScriptsWritten(); BtcReportSignatures.ForgetSignerSets(); }
         }
