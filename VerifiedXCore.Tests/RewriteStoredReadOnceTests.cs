@@ -257,7 +257,7 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// Code that calls something outside it besides the clock (a random number here) may answer differently on another
         /// node or later, so its features are read every time, as before. (Code whose one outside call is the clock is kept
-        /// per block clock: AClockOnlyBody_IsReadOncePerBlockClockInABlock_AndEachTimeAtAdmission.)
+        /// per block clock: AClockOnlyBody_IsReadOncePerBlockClockInABlock_AndOncePerSecondAtAdmission.)
         /// </summary>
         [Fact]
         public async Task AStoredBodyThatIsNotTimeless_IsReadEachTime()
@@ -518,10 +518,12 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A body whose one outside call is the clock is read once per block clock in a block (its features are the same for
-        /// the same clock; two blocks with different times each read it), and each time at admission, whose clock moves.
+        /// the same clock; two blocks with different times each read it), and at admission once per second of the node's
+        /// clock: kept for the tip, a date passing before the next block left an old answer; read every time, each refused
+        /// rewrite re-read it.
         /// </summary>
         [Fact]
-        public async Task AClockOnlyBody_IsReadOncePerBlockClockInABlock_AndEachTimeAtAdmission()
+        public async Task AClockOnlyBody_IsReadOncePerBlockClockInABlock_AndOncePerSecondAtAdmission()
         {
             var uid = NewUid();
             var source = NEW29_ContractCodeTests.Source(Evolving(uid, "clock")).Replace("\r\n", "\n");
@@ -534,7 +536,8 @@ namespace VerifiedXCore.Tests
                 Assert.False(ok);
                 Assert.StartsWith(RoyaltyRefusal, why);
             }
-            Assert.Equal(5, Reads(body));                                                  // admission reads it each time: its clock moves
+            var atAdmission = Reads(body);
+            Assert.InRange(atAdmission, 1, 2);                                             // once per second of the node's clock
 
             var update = Call("Update()", uid, "", _owner, _owner.Address);
             var t = TimeUtil.GetTime();
@@ -544,7 +547,7 @@ namespace VerifiedXCore.Tests
                 Assert.False(ok);
                 Assert.StartsWith(RoyaltyRefusal, why);
             }
-            Assert.Equal(7, Reads(body));                                                  // then one read per block time
+            Assert.Equal(atAdmission + 2, Reads(body));                                    // then one read per block time
         }
 
         // ── The block's carried-body read work ─────────────────────────────────────────────────────────────────

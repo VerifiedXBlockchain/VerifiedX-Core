@@ -1027,10 +1027,15 @@ namespace VerifiedXCore.Services
             var bodyDigest = BodyDigest(body);
             // A body whose only outside call is the clock (dateProc) gives the same features for the same clock: in a block
             // the block's time and the height it is handed, and it is kept by that clock too. At admission the clock is this
-            // node's own, which moves between blocks, so such a body is read each time there, as before.
+            // node's own, which moves between blocks: kept for the block's tip, a date passing before the next block left an
+            // old answer, and read every time, each refused rewrite of such a body re-read it. It is kept for the second of
+            // this node's clock it was read in, as the same read in that second would answer (a date it names falling inside
+            // that second answers as of its start). Admission only: a block reads under its own clock, above.
             var timeless = FeaturesAreTimeless(body, bodyDigest);
-            var clockOnly = !timeless && ContractClock.IsSet && FeaturesAreClockOnly(body, bodyDigest);
-            var digest = !clockOnly ? bodyDigest : $"{bodyDigest}|block|{ContractClock.BlockTime}|{ContractClock.HeightNow()}";
+            var clockOnly = !timeless && FeaturesAreClockOnly(body, bodyDigest);
+            var digest = !clockOnly ? bodyDigest
+                : ContractClock.IsSet ? $"{bodyDigest}|block|{ContractClock.BlockTime}|{ContractClock.HeightNow()}"
+                : $"{bodyDigest}|now|{VerifiedXCore.Utilities.TimeUtil.GetTime()}|{ContractClock.HeightNow()}";
             var budgeted = VerifiedXCore.Trillium.ContractReadScope.IsOpen;
             var runLimited = !(ContractClock.BlockHeight is long judged && judged < Globals.ContractRunLimitsHeight);
             if (_storedFeatureReads.TryGet(digest, out var kept)
