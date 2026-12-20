@@ -455,7 +455,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 // is sent once and the ceremony runs again with them, rather than without them.
                 var askedForFee = outcome.Failed.Where(f => f.Value == PriorityFeeNeededFailure).Select(f => f.Key).ToHashSet(StringComparer.Ordinal);
                 var feePaid = false;
-                if (askedForFee.Count > 0 && payPriorityFee != null && !priorityFeeSent)
+                // Only with another attempt left to run with them: paid on the last one, the owner paid for nothing.
+                if (askedForFee.Count > 0 && payPriorityFee != null && !priorityFeeSent && attempt < attempts)
                 {
                     priorityFeeSent = true;
                     feePaid = await payPriorityFee();

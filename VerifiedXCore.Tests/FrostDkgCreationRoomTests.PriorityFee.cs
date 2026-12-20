@@ -181,5 +181,82 @@ namespace VerifiedXCore.Tests
             edited.Fee = 2M;                                                                   // its hash no longer its content's
             Assert.Contains("hash", DkgPriorityFee.Refusal(edited, owner.Address));
         }
+            /// <summary>A web wallet that signed one session only: a refusal for want of the fee on that, the last, attempt is not paid for (no attempt is left to use it).</summary>
+        [Fact]
+        public async Task TheCoordinator_DoesNotPayTheFee_OnTheLastAttempt()
+        {
+            var validators = Enumerable.Range(0, 20).Select(i => new VBTCValidator { ValidatorAddress = $"xV{i:D2}", IPAddress = "127.0.0.1" }).ToList();
+            var sent = 0;
+            FrostMPCService.AttemptRunnerForTests = (uid, session, participants, auth) =>
+            {
+                var attempt = new FrostMPCService.DkgAttempt { Error = "places full" };
+                foreach (var p in participants.Take(5)) attempt.Failed[p.ValidatorAddress] = FrostMPCService.PriorityFeeNeededFailure;
+                return Task.FromResult(attempt);
+            };
+            try
+            {
+                var auths = new List<PreSignedLeaderAuth> { new() { SessionId = Guid.NewGuid().ToString(), StartSignature = "s", StartTimestamp = 1 } };
+                var run = await FrostMPCService.CoordinateDKGCeremony("c", "xOwner", validators, 51, preSignedAuths: auths,
+                    participantShortfall: n => n >= 15 ? null : $"Only {n} validator(s) are reachable",
+                    payPriorityFee: () => { sent++; return Task.FromResult(true); });
+                Assert.Null(run.Result);
+                Assert.Equal(0, sent);
+            }
+            finally { FrostMPCService.AttemptRunnerForTests = null; }
+        }
+
+        /// <summary>The held fee lapses once the owner's account has used its nonce: it is not sent, and nothing reaches the pool.</summary>
+        [Fact]
+        public async Task AHeldFee_IsNotSent_OnceTheOwnersNonceMovedOn()
+        {
+            FrostSessionStorage.DkgPriorityFeePerPlace = 1M;
+            var owner = NewKey();
+            Holds(owner.Address, 10M);
+            var tx = DkgPriorityFee.Template(owner.Address);
+            tx.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(tx.Hash, owner.Key, owner.Pub);
+            var account = StateData.GetSpecificAccountStateTrei(owner.Address)!;
+            account.Nonce = tx.Nonce + 1;                                                  // the owner sent something else
+            StateData.GetAccountStateTrei().UpdateSafe(account);
+            Assert.False(await DkgPriorityFee.SendAndWaitAsync(tx));
+            Assert.Null(TransactionData.GetPool().FindOne(t => t.Hash == tx.Hash));
+        }
+
+        /// <summary>A fee an outside signer wrote with the high form of s is the same signature: put in the node's form, it passes as the raw route takes it.</summary>
+        [Fact]
+        public async Task AFeeSignedWithTheHighFormOfS_IsTakenInTheNodesForm()
+        {
+            FrostSessionStorage.DkgPriorityFeePerPlace = 1M;
+            var owner = NewKey();
+            Holds(owner.Address, 10M);
+            var tx = DkgPriorityFee.Template(owner.Address);
+            var low = VerifiedXCore.Services.SignatureService.CreateSignature(tx.Hash, owner.Key, owner.Pub);
+            var halves = low.Split('.');
+            var sig = VerifiedXCore.EllipticCurve.Signature.fromBase64(halves[0]);
+            tx.Signature = new VerifiedXCore.EllipticCurve.Signature(sig.r, VerifiedXCore.EllipticCurve.Curves.secp256k1.N - sig.s).toBase64() + "." + halves[1];
+            Assert.False(SignatureSpelling.HasLowS(tx.Signature));
+            DkgPriorityFee.Normalize(tx);
+            Assert.True(SignatureSpelling.HasLowS(tx.Signature));
+            Assert.Null(DkgPriorityFee.Refusal(tx, owner.Address));
+            var (ok, why) = await TransactionValidatorService.VerifyTX(tx);
+            Assert.True(ok, why);
+        }
+
+        /// <summary>The coordinator waits for the fee it sent to be in a block, not for the owner's fees as a whole: fees paid before counted already.</summary>
+        [Fact]
+        public async Task TheWait_IsForTheSentFeeItself_InABlock()
+        {
+            var priorPoll = DkgPriorityFee.PollMilliseconds;
+            var priorTip = Globals.LastBlock;
+            DkgPriorityFee.PollMilliseconds = 10;
+            try
+            {
+                var from = (Globals.LastBlock?.Height ?? 0) + 1_000;
+                BlockchainData.GetBlocks().InsertSafe(new Block { Height = from + 2, Hash = "b-fee", PrevHash = "b-prev", Transactions = new List<Transaction> { new() { Hash = "fee-hash" } } });
+                Globals.LastBlock = new Block { Height = from + DkgPriorityFee.MinedWithinBlocks };
+                Assert.True(await DkgPriorityFee.WaitUntilMinedAsync("fee-hash", from));
+                Assert.False(await DkgPriorityFee.WaitUntilMinedAsync("another-hash", from));
+            }
+            finally { DkgPriorityFee.PollMilliseconds = priorPoll; Globals.LastBlock = priorTip; }
+        }
     }
 }

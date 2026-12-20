@@ -4332,6 +4332,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     return JsonConvert.SerializeObject(new { Success = false, Message = "Invalid share distribution signature" });
 
                 // Optional priority fee (see PrepareMPCCeremonyRaw): held, and sent only if validators' places are full.
+                if (payload.PriorityFeeTransaction != null) VerifiedXCore.Bitcoin.FROST.DkgPriorityFee.Normalize(payload.PriorityFeeTransaction);
                 if (payload.PriorityFeeTransaction != null
                     && VerifiedXCore.Bitcoin.FROST.DkgPriorityFee.Refusal(payload.PriorityFeeTransaction, payload.OwnerAddress) is { } feeRefusal)
                     return JsonConvert.SerializeObject(new { Success = false, Message = feeRefusal });

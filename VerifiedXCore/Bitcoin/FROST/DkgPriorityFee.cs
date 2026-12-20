@@ -49,6 +49,19 @@ namespace VerifiedXCore.Bitcoin.FROST
         }
 
         /// <summary>
+        /// Puts a fee transaction an outside signer sent into the form the node keeps, as the raw route does
+        /// (TXV1Controller.SendRawTransaction): its address and amount as the node writes them, and its signature with the low
+        /// form of s (a key store that writes the high form signs the same). Before <see cref="Refusal"/> and before sending.
+        /// </summary>
+        public static void Normalize(Transaction tx)
+        {
+            tx.ToAddress = tx.ToAddress.ToAddressNormalize();
+            tx.Amount = tx.Amount.ToNormalizeDecimal();
+            if (!string.IsNullOrEmpty(tx.Signature) && !SignatureSpelling.HasLowS(tx.Signature))
+                tx.Signature = SignatureSpelling.NodeForm(tx.Signature);
+        }
+
+        /// <summary>
         /// Why <paramref name="tx"/> is not a priority fee <paramref name="owner"/> signed for its ceremony; null when it is: from
         /// and to the owner, a plain transfer of nothing, a fee of at least the priority fee, its hash its content's, and the
         /// owner's signature over it.
@@ -72,12 +85,19 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// <summary>
         /// Sends the priority fee as a raw transaction is sent (TXV1Controller.SendRawTransaction: verified, rated, checked
         /// against the sender's waiting transactions and the pool, admitted, broadcast), then waits up to
-        /// <see cref="MinedWithinBlocks"/> blocks until this node counts it for the owner. True once it does.
+        /// <see cref="MinedWithinBlocks"/> blocks until it is in a block. True once it is. Not sent once it has lapsed: the
+        /// owner's account has used its nonce (sent something else) since it was signed.
         /// </summary>
         public static async Task<bool> SendAndWaitAsync(Transaction tx)
         {
             try
             {
+                Normalize(tx);
+                if ((StateData.GetSpecificAccountStateTrei(tx.FromAddress)?.Nonce ?? 0) != tx.Nonce)
+                {
+                    LogUtility.Log($"[FROST MPC] Priority fee {tx.Hash} not sent: it lapsed (the owner's account has used its nonce since it was signed).", "DkgPriorityFee.SendAndWaitAsync");
+                    return false;
+                }
                 var (ok, why) = await TransactionValidatorService.VerifyTX(tx);
                 if (!ok)
                 {
@@ -91,9 +111,10 @@ namespace VerifiedXCore.Bitcoin.FROST
                     LogUtility.Log($"[FROST MPC] Priority fee {tx.Hash} not admitted to the mempool.", "DkgPriorityFee.SendAndWaitAsync");
                     return false;
                 }
+                var from = Globals.LastBlock?.Height ?? 0;
                 await P2PClient.SendTXMempool(tx);
                 LogUtility.Log($"[FROST MPC] Priority fee {tx.Hash} sent for {tx.FromAddress}; waiting for it to be mined.", "DkgPriorityFee.SendAndWaitAsync");
-                return await WaitUntilCountedAsync(tx.FromAddress);
+                return await WaitUntilMinedAsync(tx.Hash, from);
             }
             catch (Exception ex)
             {
@@ -102,17 +123,25 @@ namespace VerifiedXCore.Bitcoin.FROST
             }
         }
 
-        /// <summary>True once this node counts at least the priority fee for <paramref name="owner"/>, within <see cref="MinedWithinBlocks"/> blocks.</summary>
-        internal static async Task<bool> WaitUntilCountedAsync(string owner)
+        /// <summary>
+        /// True once the transaction <paramref name="hash"/> is in a block above <paramref name="fromHeight"/>, within
+        /// <see cref="MinedWithinBlocks"/> blocks (and as many minutes: a stalled chain is not waited on for good). The sent
+        /// transaction itself, not the owner's fees as a whole: fees it paid before counted already.
+        /// </summary>
+        internal static async Task<bool> WaitUntilMinedAsync(string hash, long fromHeight)
         {
-            var until = (Globals.LastBlock?.Height ?? 0) + MinedWithinBlocks;
-            var deadline = DateTime.UtcNow.AddMinutes(MinedWithinBlocks);   // and a stalled chain is not waited on for good
-            while ((Globals.LastBlock?.Height ?? 0) <= until && DateTime.UtcNow < deadline)
+            var until = fromHeight + MinedWithinBlocks;
+            var deadline = DateTime.UtcNow.AddMinutes(MinedWithinBlocks);
+            var looked = fromHeight;
+            while (true)
             {
-                if (Models.FrostSessionStorage.LeaderTicketNow(owner) >= Models.FrostSessionStorage.DkgPriorityFeePerPlace) return true;
+                var tip = Globals.LastBlock?.Height ?? 0;
+                for (; looked < Math.Min(tip, until); looked++)
+                    if (BlockchainData.GetBlockByHeight(looked + 1)?.Transactions?.Any(t => string.Equals(t.Hash, hash, StringComparison.Ordinal)) == true)
+                        return true;
+                if (looked >= until || DateTime.UtcNow >= deadline) return false;
                 await Task.Delay(PollMilliseconds);
             }
-            return Models.FrostSessionStorage.LeaderTicketNow(owner) >= Models.FrostSessionStorage.DkgPriorityFeePerPlace;
         }
     }
 }
