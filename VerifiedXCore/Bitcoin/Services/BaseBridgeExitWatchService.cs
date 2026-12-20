@@ -444,7 +444,12 @@ namespace VerifiedXCore.Bitcoin.Services
             // Newest first: the last stretch a restart reads again is read before an older range kept with it (a burn left
             // out long ago, an old open burn), so a block of that range the providers cannot serve does not hold it up.
             // The newer range a restart added above the remainder's place is read first, then the remainder from its place.
-            var snapshot = BridgeExitSyncState.GetOrCreate();
+            BridgeExitSyncState snapshot;
+            using (var reading = DbBackgroundWork.Enter())   // read beside the polls: closing the stores waits for it
+            {
+                if (!reading.Entered) return false;
+                snapshot = BridgeExitSyncState.GetOrCreate();
+            }
             var recent = snapshot.CatchUpRecentToBlock != null;
             if ((recent ? snapshot.CatchUpRecentFromBlock : snapshot.CatchUpFromBlock) is not { } lowest
                 || (recent ? snapshot.CatchUpRecentToBlock : snapshot.CatchUpToBlock) is not { } to) return false;
@@ -493,6 +498,10 @@ namespace VerifiedXCore.Bitcoin.Services
             await PollGate.WaitAsync();
             try
             {
+                // The catch-up runs beside the polls, which do not wait for it: what it keeps is written inside
+                // DbBackgroundWork, so closing the stores waits for it. While they are closing or closed it keeps nothing.
+                using var unit = DbBackgroundWork.Enter();
+                if (!unit.Entered) return CatchUpStep.Held;
                 var state = ReadCursorForPoll();
                 var handlingFailed = false;
                 if (read != null)
