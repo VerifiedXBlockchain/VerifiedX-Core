@@ -473,7 +473,7 @@ namespace VerifiedXCore.Tests
         [Fact]
         public void This_nodes_own_clients_fit_inside_one_sources_limit()
         {
-            var own = FrostPeerHttp.CeremonyConnectionsPerValidator + FrostPeerHttp.ShortConnectionsPerValidator;
+            var own = FrostPeerHttp.CeremonyConnectionsPerValidator + FrostPeerHttp.ShortConnectionsPerValidator + FrostPeerHttp.ProbeConnectionsPerValidator;
             Assert.True(own <= FrostConnectionLimits.PerValidator);
             Assert.True(own <= FrostConnectionLimits.PerOtherSource);
         }
@@ -517,6 +517,75 @@ namespace VerifiedXCore.Tests
                 lock (accepted) foreach (var peer in accepted) peer.Dispose();
                 await serving;
             }
+        }
+
+        /// <summary>
+        /// The reachability probe answers in its 5 seconds while every short-request connection to the validator is held by
+        /// a slow request: it has a pool of its own. On the short pool it waited behind them and timed out, and a working
+        /// validator was marked unreachable. Through the client FrostMPCService.ProbeValidatorReachability asks with.
+        /// </summary>
+        [Fact]
+        public async Task The_reachability_probe_answers_while_every_short_request_connection_is_held_by_a_slow_request()
+        {
+            var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            var accepted = new List<TcpClient>();
+            using var stop = new CancellationTokenSource();
+            // A validator that answers /health at once and holds every other request until the test ends.
+            var serving = Task.Run(async () =>
+            {
+                try
+                {
+                    while (true)
+                    {
+                        var peer = await listener.AcceptTcpClientAsync(stop.Token);
+                        lock (accepted) accepted.Add(peer);
+                        _ = AnswerHealthOnlyAsync(peer, stop.Token);
+                    }
+                }
+                catch (OperationCanceledException) { } // the test is over
+            });
+            try
+            {
+                using var shortClient = FrostPeerHttp.ForShortRequests(TimeSpan.FromSeconds(60));
+                var held = Enumerable.Range(0, FrostPeerHttp.ShortConnectionsPerValidator)
+                    .Select(_ => shortClient.GetStringAsync($"http://127.0.0.1:{port}/pins")).ToList();
+                var deadline = DateTime.UtcNow.AddSeconds(10);
+                while (DateTime.UtcNow < deadline) { lock (accepted) if (accepted.Count >= FrostPeerHttp.ShortConnectionsPerValidator) break; await Task.Delay(20); }
+                lock (accepted) Assert.Equal(FrostPeerHttp.ShortConnectionsPerValidator, accepted.Count);
+
+                var answer = await FrostMPCService.ProbeHttpForTests.GetStringAsync($"http://127.0.0.1:{port}/health");
+                Assert.Contains("\"Success\":true", answer);
+                Assert.All(held, r => Assert.False(r.IsCompleted));                 // the slow requests still hold their connections
+            }
+            finally
+            {
+                stop.Cancel();
+                listener.Stop();
+                lock (accepted) foreach (var peer in accepted) peer.Dispose();
+                await serving;
+            }
+        }
+
+        private static async Task AnswerHealthOnlyAsync(TcpClient peer, CancellationToken stop)
+        {
+            try
+            {
+                var stream = peer.GetStream();
+                var buffer = new byte[4096];
+                int read;
+                while ((read = await stream.ReadAsync(buffer, stop)) > 0)
+                {
+                    if (!Encoding.ASCII.GetString(buffer, 0, read).StartsWith("GET /health", StringComparison.Ordinal))
+                        await Task.Delay(Timeout.Infinite, stop);
+                    var body = "{\"Success\":true}";
+                    await stream.WriteAsync(Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Length: {body.Length}\r\n\r\n{body}"), stop);
+                }
+            }
+            catch (OperationCanceledException) { } // the test is over
+            catch (IOException) { }                // the client closed the connection
+            catch (ObjectDisposedException) { }    // the test closed it
         }
 
         private static async Task AnswerSlowlyAsync(TcpClient peer, CancellationToken stop)

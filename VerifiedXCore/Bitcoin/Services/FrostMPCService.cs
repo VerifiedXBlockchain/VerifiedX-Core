@@ -67,9 +67,14 @@ namespace VerifiedXCore.Bitcoin.Services
 
         /// <summary>
         /// Dedicated short-timeout HttpClient for health check probes.
-        /// Uses a 5-second timeout so we don't wait 30 seconds per offline validator.
+        /// Uses a 5-second timeout so we don't wait 30 seconds per offline validator. On a connection pool of its own: on
+        /// the short requests' pool, a few slow pin, backup or report requests to a validator used up the 5 seconds and a
+        /// working validator was marked unreachable.
         /// </summary>
-        private static readonly HttpClient _probeHttpClient = FrostPeerHttp.ForShortRequests(TimeSpan.FromSeconds(5), FrostPeerHttp.ShortAnswerBytes);
+        private static readonly HttpClient _probeHttpClient = FrostPeerHttp.ForProbes(TimeSpan.FromSeconds(5));
+
+        /// <summary>Tests only: the client the reachability probe asks through.</summary>
+        internal static HttpClient ProbeHttpForTests => _probeHttpClient;
 
         /// <summary>The client a vault's pins are read through: a short request whose answer grows with the vault's signed withdrawals.</summary>
         private static HttpClient _pinsHttpClient = FrostPeerHttp.ForShortRequests(TimeSpan.FromSeconds(5), FrostPeerHttp.PinsAnswerBytes);
