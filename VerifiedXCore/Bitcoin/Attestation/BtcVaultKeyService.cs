@@ -152,13 +152,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // as block validation judges it); the result is checked again on who actually took part.
             var steppedDown = BtcVaultKeys.RekeySteppedDown(key, reachable.Select(v => v.ValidatorAddress), tip + 1);
             var share = FrostDkgAttestation.RekeyParticipation(tip + 1, steppedDown ? key.RekeyDueSinceVfxHeight : 0);
-            var shortfall = FrostDkgAttestation.PreCeremonyShortfall(reachable.Count, false, all.Count, share);
+            var shortfall = FrostDkgAttestation.PreCeremonyShortfall(reachable.Count, false, all.Count, share, rekey: true);
             if (shortfall != null) return (false, shortfall);
 
             // Every re-key's key signs with the same share of its holders; the ceremony names the vault it is for.
             // The new key's UID begins with what the chain fixed for it (BtcVaultKeys.NextKeyHex); every attempt has its own.
             var run = await FrostMPCService.CoordinateDKGCeremony(BtcVaultKeys.NewKeyUid(key, me), me, reachable, FrostDkgAttestation.RekeyThresholdPercentAt(tip + 1),
-                participantShortfall: n => FrostDkgAttestation.PreCeremonyShortfall(n, false, all.Count, share),
+                participantShortfall: n => FrostDkgAttestation.PreCeremonyShortfall(n, false, all.Count, share, rekey: true),
                 rekeyOf: vaultUid, newContractUid: () => BtcVaultKeys.NewKeyUid(key, me));
             var result = run.Result;
             if (result == null || string.IsNullOrEmpty(run.ContractUID)) return (false, run.Error ?? "the key ceremony did not complete");

@@ -295,12 +295,23 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// Whether key ceremonies are stopped for a block at <paramref name="height"/>: P in force is below 90% of its
-        /// reference count. False before the first set.
+        /// reference count. False before the first set. From Globals.CeremonyStopCountsLeavingHeight, for a new vault's key
+        /// (<paramref name="countLeaving"/>), the seats that asked to leave (<see cref="Leaving"/>) count as gone: they take
+        /// part in no new key, and participation is counted against the seats that stay, so counted as present they let a
+        /// small part of P make a key while many seats waited to leave. A re-key is not judged so: it moves keys off the
+        /// seats that are leaving.
         /// </summary>
-        public static bool CeremoniesStoppedAt(long height, LiteDatabase? db = null)
+        public static bool CeremoniesStoppedAt(long height, LiteDatabase? db = null, bool countLeaving = false)
         {
             var set = SetInForceAt(height, db);
-            return set != null && (long)set.Members.Count * 10 < (long)set.Reference * 9;
+            if (set == null) return false;
+            long present = set.Members.Count;
+            if (countLeaving && height >= Globals.CeremonyStopCountsLeavingHeight)
+            {
+                var leaving = Leaving(height, db);
+                present -= set.Members.Count(leaving.Contains);
+            }
+            return present * 10 < (long)set.Reference * 9;
         }
 
         /// <summary>Whether <paramref name="address"/> is a seat for a block at <paramref name="height"/>.</summary>
