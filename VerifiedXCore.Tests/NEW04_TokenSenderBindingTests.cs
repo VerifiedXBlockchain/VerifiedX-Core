@@ -54,12 +54,12 @@ namespace VerifiedXCore.Tests
             StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei
             {
                 Key = _victim.Address, Balance = 100M, Nonce = 0,
-                TokenAccounts = new List<TokenAccount> { TokenAccount.CreateTokenAccount(TokenX, "X", "X", 1000M, 2) },
+                TokenAccounts = new List<TokenAccount> { TokenAccount.CreateTokenAccount(TokenX, "X", "X", 1000M, 2, 0) },
             });
             StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei
             {
                 Key = _attacker.Address, Balance = 100M, Nonce = 0,
-                TokenAccounts = new List<TokenAccount> { TokenAccount.CreateTokenAccount(TokenX, "X", "X", 5M, 2) },
+                TokenAccounts = new List<TokenAccount> { TokenAccount.CreateTokenAccount(TokenX, "X", "X", 5M, 2, 0) },
             });
         }
 
@@ -267,7 +267,7 @@ namespace VerifiedXCore.Tests
             StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei
             {
                 Key = alias, Balance = 100M, Nonce = 0,
-                TokenAccounts = new List<TokenAccount> { TokenAccount.CreateTokenAccount(TokenX, "X", "X", 100M, 2) },
+                TokenAccounts = new List<TokenAccount> { TokenAccount.CreateTokenAccount(TokenX, "X", "X", 100M, 2, 0) },
             });
             Assert.Equal(alias, StateData.GetSpecificAccountStateTrei(a.Item3)!.Key); // the lookup of A lands on the alias record
             var tx = TokenTx(a, "Token_Base", TransactionType.FTKN_TX,

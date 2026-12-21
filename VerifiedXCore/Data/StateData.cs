@@ -1911,13 +1911,14 @@ namespace VerifiedXCore.Data
                 {
                     var held = tokens.FirstOrDefault(h => h.SmartContractUID == token.SmartContractUID);
                     // Full: entries the recovery address holds nothing in (sent on, burned) make room first. A transfer or
-                    // burn leaves its entry, so without this a full address could never take the rest.
-                    if (held == null && tokens.Count >= LedgerIntegrityRules.MaxTokenAccounts)
+                    // burn leaves its entry, so without this a full address could never take the rest. Full by count, and
+                    // from TokenEntryBoundHeight by the text its entries carry (LedgerIntegrityRules.TokenAccountsHaveRoom).
+                    if (held == null && !LedgerIntegrityRules.TokenAccountsHaveRoom(tokens, height))
                         tokens.RemoveAll(h => h != null && h.Balance == 0M && h.LockedBalance == 0M);
                     if (held != null)
                         held.Balance += token.Balance;
-                    else if (tokens.Count < LedgerIntegrityRules.MaxTokenAccounts)
-                        tokens.Add(TokenAccount.CreateTokenAccount(token.SmartContractUID, token.TokenName, token.TokenTicker, token.Balance, token.DecimalPlaces));
+                    else if (LedgerIntegrityRules.TokenAccountsHaveRoom(tokens, height))
+                        tokens.Add(TokenAccount.CreateTokenAccount(token.SmartContractUID, token.TokenName, token.TokenTicker, token.Balance, token.DecimalPlaces, height));
                     else
                         continue;                                                   // no room: it stays on the reserve
                     token.Balance = 0M;
@@ -2224,7 +2225,7 @@ namespace VerifiedXCore.Data
                             {
                                 var held = recoveryRow.TokenAccounts.FirstOrDefault(t => t.SmartContractUID == token.SmartContractUID);
                                 if (held == null)
-                                    recoveryRow.TokenAccounts.Add(TokenAccount.CreateTokenAccount(token.SmartContractUID, token.TokenName, token.TokenTicker, token.Balance, token.DecimalPlaces));
+                                    recoveryRow.TokenAccounts.Add(TokenAccount.CreateTokenAccount(token.SmartContractUID, token.TokenName, token.TokenTicker, token.Balance, token.DecimalPlaces, height));
                                 else
                                     held.Balance += token.Balance;
                                 token.Balance = 0M;
@@ -2889,7 +2890,7 @@ namespace VerifiedXCore.Data
                                 {
                                     // VX-02: token account keyed on the tx UID, credited to the tx sender.
                                     var tokenAccount = TokenAccount.CreateTokenAccount(scUID, tokenFeature.TokenName,
-                                        tokenFeature.TokenTicker, tokenFeature.TokenSupply, tokenFeature.TokenDecimalPlaces);
+                                        tokenFeature.TokenTicker, tokenFeature.TokenSupply, tokenFeature.TokenDecimalPlaces, block.Height);
 
                                     var toAddress = GetSpecificAccountStateTrei(owner);
                                     if(toAddress != null)
@@ -3167,7 +3168,7 @@ namespace VerifiedXCore.Data
                     else
                     {
                         var nTokenAccountT0 = TokenAccount.CreateTokenAccount(scUID, scStateTreiRec.TokenDetails.TokenName, scStateTreiRec.TokenDetails.TokenTicker,
-                            amount.Value, scStateTreiRec.TokenDetails.DecimalPlaces);
+                            amount.Value, scStateTreiRec.TokenDetails.DecimalPlaces, height);
 
                         if (fromAccount.TokenAccounts == null)
                         {
@@ -3255,7 +3256,7 @@ namespace VerifiedXCore.Data
                     if(tokenAccountTo == null)
                     {
                         var nTokenAccountT0 = TokenAccount.CreateTokenAccount(scUID, scStateTreiRec.TokenDetails.TokenName, scStateTreiRec.TokenDetails.TokenTicker, 
-                            amount.Value, scStateTreiRec.TokenDetails.DecimalPlaces);
+                            amount.Value, scStateTreiRec.TokenDetails.DecimalPlaces, block.Height);
 
                         if(toAccount.TokenAccounts == null)
                         {
@@ -3328,7 +3329,7 @@ namespace VerifiedXCore.Data
             if (tokenAccountTo == null)
             {
                 var created = TokenAccount.CreateTokenAccount(scUID, scStateTreiRec.TokenDetails.TokenName, scStateTreiRec.TokenDetails.TokenTicker,
-                    amount, scStateTreiRec.TokenDetails.DecimalPlaces);
+                    amount, scStateTreiRec.TokenDetails.DecimalPlaces, block.Height);
                 toAccount.TokenAccounts ??= new List<TokenAccount>();
                 toAccount.TokenAccounts.Add(created);
             }
