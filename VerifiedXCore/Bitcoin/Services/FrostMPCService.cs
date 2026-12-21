@@ -912,7 +912,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     try
                     {
                         var url = $"http://{validator.IPAddress}:{Globals.FrostValidatorPort}/frost/dkg/round1/{sessionId}";
-                        var response = await SendRetryingBusy(_httpClient, () => SignedRead(url, VerifiedXCore.Bitcoin.FROST.FrostReadAuth.DkgRound1, sessionId, reader));
+                        var response = await SendRetryingBusy(_httpClient, () => SignedRead(url, VerifiedXCore.Bitcoin.FROST.FrostReadAuth.DkgRound1, sessionId, reader, validator.ValidatorAddress));
                         if (!response.IsSuccessStatusCode)
                             return;
 

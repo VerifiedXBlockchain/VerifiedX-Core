@@ -821,17 +821,20 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 : FrostSessionStorage.DKGSessions.Values;
 
                             // The same start sent again (by anyone who received it) is answered as accepted: refusing it made
-                            // the leader's own copy fail when another copy arrived first.
-                            if (FrostSessionStorage.DKGSessions.TryGetValue(request.SessionId, out var alreadyOpen) && alreadyOpen.StartBodyHash == startBodyHash
-                                && !alreadyOpen.IsAborted)
+                            // the leader's own copy fail when another copy arrived first. Asked again wherever this start is
+                            // refused below for having been seen: a copy sent at the same moment may have opened it meanwhile.
+                            async Task<bool> AnsweredAsAlreadyOpen()
                             {
+                                if (!FrostSessionStorage.DKGSessions.TryGetValue(request.SessionId, out var alreadyOpen) || alreadyOpen.StartBodyHash != startBodyHash
+                                    || alreadyOpen.IsAborted)
+                                    return false;
                                 // A copy without the leader's full signature may have opened it: the signed one makes it the
                                 // leader's (its Round 2 set and shares then come from the leader only).
                                 if (leaderSignedStart && !FrostSessionStorage.MakeLeaderSigned(alreadyOpen, contentSigner, TimeUtil.GetTime()))
                                 {
                                     context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
                                     await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = LeaderPlacesFullReason }));
-                                    return;
+                                    return true;
                                 }
                                 // The coordinator's start may come here after a copy of it: the address it came from, its signature good, keeps
                                 // a count of failed checks of its own (FrostSignatureChecks.NoteKeyEndpoint).
@@ -842,8 +845,10 @@ namespace VerifiedXCore.Bitcoin.FROST
                                     Success = true, Message = "DKG ceremony already started with this start", SessionId = request.SessionId,
                                     SmartContractUID = request.SmartContractUID, ParticipantCount = request.ParticipantAddresses.Count, Threshold = request.RequiredThreshold, CommitmentGenerated = true
                                 }, Formatting.Indented));
-                                return;
+                                return true;
                             }
+                            if (await AnsweredAsAlreadyOpen()) return;
+                            if (StartStepForTests is { } pastOpenCheck) await pastOpenCheck("past-open-check", request.SessionId);
 
                             // FIND-0013 Fix: Cryptographic signature verification using existing SignatureService
                             // Verify leader actually signed this request (message = SessionId.LeaderAddress.Timestamp)
@@ -951,6 +956,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                                     ?? ((dkgPlaceTaken = FrostSessionStorage.RekeyPlaceToTake(DkgSessionsBesideHeld(), dkgNow)) == null ? FrostSessionStorage.RekeyRoomFullReason : null);
                             if (dkgLeaderRefusal != null)
                             {
+                                // A copy of this very start, sent at the same moment, may have been opened since the check above.
+                                if (await AnsweredAsAlreadyOpen()) return;
                                 LogUtility.Log($"[FROST] DKG start refused for leader {request.LeaderAddress} from {dkgSource}: {dkgLeaderRefusal}", "FrostStartup.DKGStart");
                                 context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new
@@ -1088,9 +1095,12 @@ namespace VerifiedXCore.Bitcoin.FROST
 
                             // The leader's room in the start record is judged again as the start is recorded: the check above
                             // and this one can see the same room for starts arriving together.
+                            if (StartStepForTests is { } beforeNote) await beforeNote("before-note", request.SessionId);
                             var startNoted = FrostSessionStorage.NoteDkgStart(request.SessionId, dkgNow, request.LeaderAddress, out var startRecordRefusal);
+                            if (startNoted && StartStepForTests is { } noted) await noted("noted", request.SessionId);
                             if (startRecordRefusal != null)
                             {
+                                if (await AnsweredAsAlreadyOpen()) return;
                                 context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = startRecordRefusal }));
                                 return;
@@ -1124,23 +1134,17 @@ namespace VerifiedXCore.Bitcoin.FROST
                                     return;
                                 }
                                 // The same start, a copy of which got here a moment earlier: answered as accepted.
-                                if (FrostSessionStorage.DKGSessions.TryGetValue(request.SessionId, out var raced) && raced.StartBodyHash == startBodyHash && !raced.IsAborted)
+                                if (await AnsweredAsAlreadyOpen()) return;
+                                // A copy of it noted a moment ago and not yet opened (it opens it in the next step): waited for a
+                                // moment and answered as accepted; asked again if it is still not open.
+                                if (!startNoted && FrostSessionStorage.DkgStartWasSeen(request.SessionId)
+                                    && !FrostSessionStorage.DKGSessions.ContainsKey(request.SessionId))
                                 {
-                                    if (leaderSignedStart && !FrostSessionStorage.MakeLeaderSigned(raced, contentSigner, TimeUtil.GetTime()))
-                                    {
-                                        context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
-                                        await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = LeaderPlacesFullReason }));
-                                        return;
-                                    }
-                                    // The coordinator's start may come here after a copy of it: the address it came from, its signature good, keeps
-                                    // a count of failed checks of its own (FrostSignatureChecks.NoteKeyEndpoint).
-                                    if (leaderSignedStart) FrostSignatureChecks.NoteKeyEndpoint(raced, contentSigner, FrostSignatureChecks.Of(context), atStart: true);
-                                    context.Response.StatusCode = StatusCodes.Status200OK;
-                                    await context.Response.WriteAsync(JsonConvert.SerializeObject(new
-                                    {
-                                        Success = true, Message = "DKG ceremony already started with this start", SessionId = request.SessionId,
-                                        SmartContractUID = request.SmartContractUID, ParticipantCount = request.ParticipantAddresses.Count, Threshold = request.RequiredThreshold, CommitmentGenerated = true
-                                    }, Formatting.Indented));
+                                    if (StartStepForTests is { } waiting) await waiting("waiting-for-open", request.SessionId);
+                                    for (var wait = 0; wait < 20 && !FrostSessionStorage.DKGSessions.ContainsKey(request.SessionId); wait++) await Task.Delay(50);
+                                    if (await AnsweredAsAlreadyOpen()) return;
+                                    context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+                                    await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "This start is being opened from a copy of it; ask again." }));
                                     return;
                                 }
                                 context.Response.StatusCode = StatusCodes.Status409Conflict;
@@ -1398,6 +1402,12 @@ namespace VerifiedXCore.Bitcoin.FROST
                         // TM-K2: a held session's round data only for its leader or a participant, signed; from the signed-start
                         // height a caller with neither is banned for good.
                         if (await ReadRefusedAsync(context, FrostReadAuth.DkgRound1, sessionId, DkgReaders(session), session.StartRemoteIp, session)) return;
+                        // A read signed for this validator too (a coordinator on this build names the validator it asks): checked
+                        // as a result read's is, so the address it came from is kept as the session's key holder's. A read
+                        // without it (a coordinator on an earlier build) is answered as before.
+                        if (FrostDkgLeaderAuth.StartSignedActive((Globals.LastBlock?.Height ?? 0) + 1) && context.Request.Headers.ContainsKey(FrostReadAuth.ReceiverSignatureHeader))
+                            FrostReadAuth.SignedFor(context.Request.Headers, FrostReadAuth.DkgRound1, sessionId, Globals.ValidatorAddress,
+                                FrostSignatureChecks.OfHeldSession(context, session.StartRemoteIp, session), session);
 
                         // Return all commitments collected so far, or, to a participant pulling its Round 2 set
                         // (FrostRound2Delivery), this node's own alone: after its Round 2 it holds every participant's.
@@ -4594,7 +4604,9 @@ namespace VerifiedXCore.Bitcoin.FROST
             // With the request's source, checked within its counts (FrostSignatureChecks), as the batch's content signature is.
             var leaderSigRefusal = "Invalid leader signature";
             var sigValid = checks is { } source
-                ? FrostSignatureChecks.Checked(source, leaderAddr, leaderMessage, leaderSig, out leaderSigRefusal, leaderSigRefusal, session)
+                // A delegated ceremony's batch carries its owner's signature, sent by its coordinator: counted as the coordinator's.
+                ? FrostSignatureChecks.Checked(source, leaderAddr, leaderMessage, leaderSig, out leaderSigRefusal, leaderSigRefusal, session,
+                    countAs: !string.IsNullOrEmpty(session.ContentSigner) && session.ContentSigner != session.LeaderAddress ? session.ContentSigner : null)
                 : SignatureService.VerifySignature(leaderAddr, leaderMessage, leaderSig);
             if (!sigValid)
             {
@@ -4848,6 +4860,12 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// says so. False when there was none to take after all: the start's session is given up and the start refused.
         /// </summary>
         /// <summary>The refusal of a start whose leader or network holds as many places as its cap, counted once it is kept.</summary>
+        /// <summary>
+        /// Tests only: awaited at steps of a key ceremony start ("past-open-check", "before-note", "noted", "waiting-for-open"), with its
+        /// session id, so two starts of one ceremony can be run in a chosen order.
+        /// </summary>
+        internal static Func<string, string, Task>? StartStepForTests;
+
         internal const string LeaderPlacesFullReason = "Too many open DKG sessions for this leader or its network. Finish or abandon them first.";
 
         private static bool SettleDkgPlace(DKGSession? chosen, DKGSession kept, string leaderAddress)

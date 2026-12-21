@@ -916,7 +916,7 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// A node leading a creation with its own key (no bond, no delegation) uses most of its session's count while the
+        /// A node leading a creation with its own key (no bond, no delegation) uses all of its session's count while the
         /// ceremony is under way. Once the ceremony has finished, its result reads have a count of their own and are answered.
         /// </summary>
         [Fact]
@@ -928,11 +928,284 @@ namespace VerifiedXCore.Tests
             var leader = NewKey();
             var session = HeldCeremony(4, leader);
             var now = TimeUtil.GetTime();
-            for (var i = 0; i < FrostSignatureChecks.ChecksPerSessionSignerAMinute / 2 - 1; i++)
+            for (var i = 0; i < FrostSignatureChecks.ChecksPerSessionSignerAMinute / 2; i++)
                 Assert.Equal(HttpStatusCode.Accepted, (await SendFrom(server, "203.0.113.5", "GET", $"/frost/dkg/result/{session.SessionId}", FreshResultRead(leader, session.SessionId, now - i))).Status);
+            // Its whole count for the minute is used.
+            Assert.Equal(HttpStatusCode.TooManyRequests, (await SendFrom(server, "203.0.113.5", "GET", $"/frost/dkg/result/{session.SessionId}", FreshResultRead(leader, session.SessionId, now - 99))).Status);
             session.IsCompleted = true;
             var (status, answer) = await SendFrom(server, "203.0.113.5", "GET", $"/frost/dkg/result/{session.SessionId}", FreshResultRead(leader, session.SessionId, now - 100));
             Assert.True(status != HttpStatusCode.TooManyRequests, $"{status} {answer}");
+        }
+
+        /// <summary>Holds the starts of one ceremony at chosen steps (FrostStartup.StartStepForTests), the n-th arrival at a step until released.</summary>
+        private sealed class StartSteps : IDisposable
+        {
+            private readonly Dictionary<string, int> _arrivals = new();
+            private readonly Dictionary<(string Step, int Arrival), TaskCompletionSource> _held = new();
+            private readonly Dictionary<(string Step, int Arrival), TaskCompletionSource> _reached = new();
+            public StartSteps() => FrostStartup.StartStepForTests = Step;
+            public void Hold(string step, int arrival) { _held[(step, arrival)] = new(TaskCreationOptions.RunContinuationsAsynchronously); Reached(step, arrival); }
+            public Task Reached(string step, int arrival)
+            {
+                lock (_reached)
+                {
+                    if (!_reached.TryGetValue((step, arrival), out var r)) _reached[(step, arrival)] = r = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                    return r.Task;
+                }
+            }
+            public void Release(string step, int arrival) => _held[(step, arrival)].TrySetResult();
+            public Action<string, int>? OnReach;
+            private async Task Step(string step, string sessionId)
+            {
+                int n;
+                lock (_arrivals) { _arrivals[step] = n = (_arrivals.TryGetValue(step, out var a) ? a : 0) + 1; }
+                _ = Reached(step, n);
+                lock (_reached) _reached[(step, n)].TrySetResult();
+                OnReach?.Invoke(step, n);
+                if (_held.TryGetValue((step, n), out var gate)) await gate.Task;
+            }
+            public void Dispose() => FrostStartup.StartStepForTests = null;
+        }
+
+        /// <summary>
+        /// The coordinator's start and a copy of it, at the same moment, in the order that lost the coordinator's: its start
+        /// has passed the look for an open ceremony when the copy opens it. The coordinator's start is answered as the
+        /// ceremony already open (200), not refused as a start used before.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ACopyOpeningTheCeremony_AfterTheCoordinatorsStartLookedForIt_LeavesTheCoordinatorsStartAccepted(bool atTheHeight)
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight);
+            using var checks = new CountedChecks();
+            using var steps = new StartSteps();
+            var (start, _) = WebWalletStart();
+            steps.Hold("past-open-check", 1);
+            var own = SendFrom(server, StartedFrom, "POST", "/frost/dkg/start", body: JsonConvert.SerializeObject(start));
+            await steps.Reached("past-open-check", 1);
+            await SendStart(server, "203.0.113.83", start);   // the copy: opened
+            steps.Release("past-open-check", 1);
+            var (status, body) = await own;
+            Assert.True(status == HttpStatusCode.OK, $"{status} {body}");
+            Assert.Contains("already started", body);
+        }
+
+        /// <summary>
+        /// The other order: the coordinator's start has passed every check when a copy of it records the start and is about
+        /// to open the ceremony. The coordinator's start finds the start recorded, waits for the copy to open it, and is
+        /// answered as the ceremony already open (200), not 409 "Session already exists", which its node does not ask again.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ACopyRecordingTheStart_BeforeTheCoordinatorsStartDoes_LeavesTheCoordinatorsStartAccepted(bool atTheHeight)
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight);
+            using var checks = new CountedChecks();
+            using var steps = new StartSteps();
+            var (start, _) = WebWalletStart();
+            steps.Hold("before-note", 1);   // the coordinator's, past every check
+            steps.Hold("noted", 1);         // the copy's, recorded and not yet open
+            var own = SendFrom(server, StartedFrom, "POST", "/frost/dkg/start", body: JsonConvert.SerializeObject(start));
+            await steps.Reached("before-note", 1);
+            var copy = SendFrom(server, "203.0.113.84", "POST", "/frost/dkg/start", body: JsonConvert.SerializeObject(start));
+            await steps.Reached("noted", 1);
+            steps.OnReach = (step, _) => { if (step == "waiting-for-open") steps.Release("noted", 1); };
+            steps.Release("before-note", 1);
+            var (status, body) = await own;
+            steps.Release("noted", 1);   // (if the coordinator's start was answered without waiting for the copy)
+            var (copyStatus, copyBody) = await copy;
+            _opened.Add(start.SessionId);
+            Assert.True(copyStatus == HttpStatusCode.OK, $"copy: {copyStatus} {copyBody}");
+            Assert.True(status == HttpStatusCode.OK, $"{status} {body}");
+            Assert.Contains("already started", body);
+        }
+
+        /// <summary>
+        /// A web wallet's ceremony is bound to its place as a leader without a bond is: its coordinator's reads are checked
+        /// while it is under way, and refused once its place has lapsed (it is still held, for an hour).
+        /// </summary>
+        [Fact]
+        public async Task ADelegatedCeremonysCoordinator_HasNoChecksOnceItsPlaceLapsed()
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            var session = HeldCeremony(4, NewKey());
+            var key = FrostCoordinatorKeys.NewFor(session.SmartContractUID)!;
+            session.ContentSigner = key.Address;
+            var now = TimeUtil.GetTime();
+            Assert.Equal(HttpStatusCode.Accepted, (await SendFrom(server, StartedFrom, "GET", $"/frost/dkg/result/{session.SessionId}", FreshResultReadBy(key.Address, key.Sign, session.SessionId, now))).Status);
+            session.StartTimestamp = now - 1_000;
+            session.LastProgressTimestamp = now - 1_000;
+            Assert.Equal(HttpStatusCode.TooManyRequests, (await SendFrom(server, StartedFrom, "GET", $"/frost/dkg/result/{session.SessionId}", FreshResultReadBy(key.Address, key.Sign, session.SessionId, now - 1))).Status);
+        }
+
+        /// <summary>
+        /// A check let through a used count, taken in one minute and found to verify after the next minute began, gives back
+        /// nothing of the new minute's: a check let through then, which failed, stays counted. (Driven through
+        /// FrostSignatureChecks itself: a route makes its check in one call, so a minute cannot pass inside one.)
+        /// </summary>
+        [Fact]
+        public async Task ACheckLetThroughThatVerifiesInTheNextMinute_GivesBackNothingOfThatMinutes()
+        {
+            await Start();
+            using var checks = new CountedChecks();
+            var session = HeldCeremony(4, NewKey());
+            var key = session.LeaderAddress;
+            var group = "net:198.51.100.0/24";
+            void FillNetwork()
+            {
+                for (var i = 0; i < FrostSignatureChecks.FailuresPerSourceAMinute; i++)
+                    Assert.NotNull(FrostSignatureChecks.TryReserve(new FrostSignatureChecks.Source(group, Shared: false, group, Nth("198.51.100.21", i))));
+            }
+            FillNetwork();
+            var origin = checks.Now;
+            // A check let through at the start of a minute (it fails), and one fifty seconds into it (it is still being made).
+            Assert.NotNull(FrostSignatureChecks.TryReserveFor(new FrostSignatureChecks.Source(group, Shared: false, group, "198.51.100.69"), session, key));
+            checks.Now = origin + 50_000;
+            var late = FrostSignatureChecks.TryReserveFor(new FrostSignatureChecks.Source(group, Shared: false, group, "198.51.100.70"), session, key);
+            Assert.NotNull(late);
+            // The next minute: the network's count used again, and a check let through in it that fails.
+            checks.Now = origin + 61_000;
+            FillNetwork();
+            Assert.NotNull(FrostSignatureChecks.TryReserveFor(new FrostSignatureChecks.Source(group, Shared: false, group, "198.51.100.71"), session, key));
+            Assert.Equal(1, FrostSignatureChecks.ChecksThroughUsedForTests(session));
+            // The check from the last minute verifies now: it gives back nothing of this minute's.
+            FrostSignatureChecks.Release(late!.Value);
+            Assert.Equal(1, FrostSignatureChecks.ChecksThroughUsedForTests(session));
+        }
+
+        /// <summary>
+        /// The operator at the machine (a connection placed as loopback) reading a held session is still checked and
+        /// answered while the count of all failed checks is used.
+        /// </summary>
+        [Fact]
+        public async Task TheOperatorOnLoopback_IsStillCheckedWhileTheCountOfAllIsUsed()
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            var id = (await StartedCeremony(server)).SessionId;
+            for (var n = 0; FrostSignatureChecks.FailedForTests("all") < FrostSignatureChecks.FailuresAMinuteInAll; n++)
+                for (var a = 1; a <= 10; a++)
+                {
+                    var address = $"2001:db8:48:{n:x}::{a:x}";
+                    var group = RemoteIp.Group(IPAddress.Parse(address));
+                    for (var i = 0; i < FrostSignatureChecks.FailuresPerAddressAMinute; i++)
+                        FrostSignatureChecks.TryReserve(new FrostSignatureChecks.Source("net:" + group, Shared: false, "net:" + group, address));
+                }
+            var limits = new FrostConnectionLimits(() => Array.Empty<string>());
+            using var place = limits.TryAdmit(IPAddress.Loopback);
+            var (status, body) = await SendPlaced(server, place!, "127.0.0.1", "GET", $"/frost/dkg/result/{id}", FreshResultRead(Leader, id, TimeUtil.GetTime()));
+            Assert.True(status == HttpStatusCode.Accepted, $"{status} {body}");
+        }
+
+        /// <summary>
+        /// A coordinator's Round 1 read, signed for the validator it asks (FrostMPCService does so), from an address not kept
+        /// while its network's count is used: checked and answered, and the address is kept as the coordinator's. The same
+        /// read without that second signature (a coordinator on an earlier build) is still answered, and earns nothing.
+        /// </summary>
+        [Fact]
+        public async Task ACoordinatorsRound1ReadSignedForThisValidator_EarnsItsAddressAPlace_AndOneWithoutItIsStillAnswered()
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            const string neighbour = "198.51.100.21";
+            var limits = OneValidator();
+            var (start, coordinator) = WebWalletStart();
+            await SendStart(server, "203.0.113.85", start);
+            var id = start.SessionId;
+            var session = FrostSessionStorage.DKGSessions[id];
+            Widen(session);
+            var path = $"/frost/dkg/round2/{id}";
+            var body = FrostRequestBodyLimits.MaxBytesFor(path);
+            for (var i = 0; i < FrostSignatureChecks.FailuresPerSourceAMinute; i++)
+                await Post(server, limits, Nth(neighbour, i), path, body, JunkSignedPostHeaders(FrostCeremonyPostAuth.Round2Step, id), hold: false);
+            Action<IHeaderDictionary> Round1Read(string? receiver) => h =>
+            {
+                var request = new HttpRequestMessage(HttpMethod.Get, "http://x/");
+                FrostReadAuth.Sign(request, FrostReadAuth.DkgRound1, id, coordinator.Address, coordinator.Sign, receiver);
+                foreach (var header in request.Headers) h[header.Key] = header.Value.Single();
+            };
+            var (old, oldBody) = await SendFrom(server, "198.51.100.71", "GET", $"/frost/dkg/round1/{id}", Round1Read(null));
+            Assert.True(old == HttpStatusCode.OK, $"{old} {oldBody}");
+            Assert.False(FrostSignatureChecks.IsKeyEndpointForTests(session, "198.51.100.71"));
+            var (signed, signedBody) = await SendFrom(server, "198.51.100.70", "GET", $"/frost/dkg/round1/{id}", Round1Read(Globals.ValidatorAddress));
+            Assert.True(signed == HttpStatusCode.OK, $"{signed} {signedBody}");
+            Assert.True(FrostSignatureChecks.IsKeyEndpointForTests(session, "198.51.100.70"));
+        }
+
+        /// <summary>
+        /// A web wallet's share batch carries its owner's signature, sent by the coordinator. Sent from an address not kept
+        /// while the coordinator's network's count is used, it is counted as the coordinator's, so it is checked through that
+        /// count and taken past its signatures rather than refused unchecked.
+        /// </summary>
+        [Fact]
+        public async Task ADelegatedShareBatch_IsCountedAsTheCoordinators_AndCheckedThroughAUsedCount()
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            const string neighbour = "198.51.100.21";
+            var limits = OneValidator();
+            var (start, coordinator) = WebWalletStart();
+            await SendStart(server, "203.0.113.86", start);
+            var id = start.SessionId;
+            var session = FrostSessionStorage.DKGSessions[id];
+            session.Round2Secret = "made";
+            var junkPath = $"/frost/dkg/round2/{id}";
+            Widen(session);
+            var junkBody = FrostRequestBodyLimits.MaxBytesFor(junkPath);
+            for (var i = 0; i < FrostSignatureChecks.FailuresPerSourceAMinute; i++)
+                await Post(server, limits, Nth(neighbour, i), junkPath, junkBody, JunkSignedPostHeaders(FrostCeremonyPostAuth.Round2Step, id), hold: false);
+            var owner = Signers[3];
+            var t = TimeUtil.GetTime();
+            var batch = JsonConvert.SerializeObject(new { LeaderAddress = owner.Address, Timestamp = t, LeaderSignature = SignedBy(owner, $"{id}.{owner.Address}.{t}"), Recipient = Globals.ValidatorAddress });
+            var (status, answer) = await SendFrom(server, "198.51.100.72", "POST", $"/frost/dkg/shares/{id}",
+                h => h[FrostDkgLeaderAuth.ContentSignatureHeader] = coordinator.Sign(FrostDkgLeaderAuth.ContentMessage("SHARES", id, batch)), batch);
+            Assert.True(status != HttpStatusCode.TooManyRequests && status != HttpStatusCode.Forbidden, $"{status} {answer}");
+        }
+
+        /// <summary>
+        /// A control for what remains: with the coordinator's /24 count used from ten addresses, eight more fresh addresses
+        /// of it, each sending one bad post naming the ceremony's key, use the ceremony's eight checks let through for the
+        /// minute. Then the coordinator's first post from a new address of that /24 is refused unchecked (429) until the
+        /// minute ends, while its post from the address it was kept at earlier is still read.
+        /// </summary>
+        [Fact]
+        public async Task EightFreshAddressesAMinute_UseTheChecksLetThrough_AndACoordinatorAtANewAddressWaitsForTheMinute()
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            const string neighbour = "198.51.100.21";
+            var limits = OneValidator();
+            var (start, coordinator) = WebWalletStart();
+            await SendStart(server, StartedFrom, start);
+            var id = start.SessionId;
+            Widen(FrostSessionStorage.DKGSessions[id]);
+            var path = $"/frost/dkg/round2/{id}";
+            var body = FrostRequestBodyLimits.MaxBytesFor(path);
+            var wasRead = false;
+            void Read(bool r) => wasRead = r;
+            await Post(server, limits, StartedFrom, path, body, CoordinatorPostHeaders(FrostCeremonyPostAuth.Round2Step, id, coordinator), Read, hold: false);
+            Assert.True(wasRead);   // kept at its start's address
+            for (var i = 0; i < FrostSignatureChecks.FailuresPerSourceAMinute; i++)
+                await Post(server, limits, Nth(neighbour, i), path, body, JunkSignedPostHeaders(FrostCeremonyPostAuth.Round2Step, id), hold: false);
+            for (var a = 0; a < FrostSignatureChecks.ChecksThroughPerSessionAMinute; a++)
+                Assert.Equal(StatusCodes.Status403Forbidden, await Post(server, limits, $"198.51.100.{100 + a}", path, body, JunkSignedPostHeaders(FrostCeremonyPostAuth.Round2Step, id), hold: false));
+            Assert.Equal(StatusCodes.Status429TooManyRequests, await Post(server, limits, "198.51.100.150", path, body, CoordinatorPostHeaders(FrostCeremonyPostAuth.Round2Step, id, coordinator), Read, hold: false));
+            Assert.False(wasRead);
+            await Post(server, limits, StartedFrom, path, body, CoordinatorPostHeaders(FrostCeremonyPostAuth.Round2Step, id, coordinator), Read, hold: false);
+            Assert.True(wasRead);
+            checks.Now += 60_000;
+            await Post(server, limits, "198.51.100.150", path, body, CoordinatorPostHeaders(FrostCeremonyPostAuth.Round2Step, id, coordinator), Read, hold: false);
+            Assert.True(wasRead);
         }
     }
 }

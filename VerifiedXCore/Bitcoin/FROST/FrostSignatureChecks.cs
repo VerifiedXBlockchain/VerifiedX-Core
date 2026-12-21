@@ -95,12 +95,14 @@ namespace VerifiedXCore.Bitcoin.FROST
                 || keyEndpoint;
             // Not held to the count of all: a bonded validator's connection, and an address that verified the session's own
             // key in a signature made for this validator (one kept for delivering the start alone may be a copier's).
-            var exempt = validator != null || fresh;
+            // The operator at the machine (a connection placed as loopback) is not held to it either.
+            var loopback = context.Features.Get<FrostConnectionLimits.Place>()?.Source == "loopback";
+            var exempt = validator != null || fresh || loopback;
             var arrival = validator != null ? "via:" + text : "net:" + RemoteIp.Group(remote);
             // The operator at the machine (a connection placed as loopback) is one network of its own, as before: no
             // address's part of it, and no address kept.
-            var exact = context.Features.Get<FrostConnectionLimits.Place>()?.Source == "loopback" ? null : text;
-            return own ? new Source("own:" + text, Shared: false, arrival, exact, exempt) : new Source("net:" + RemoteIp.Group(remote), Shared: true, arrival, exact);
+            var exact = loopback ? null : text;
+            return own ? new Source("own:" + text, Shared: false, arrival, exact, exempt) : new Source("net:" + RemoteIp.Group(remote), Shared: true, arrival, exact, exempt);
         }
 
         /// <summary>
@@ -189,7 +191,7 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// there): given back by <see cref="Release"/> when the signature verifies, kept when it does not.
         /// </summary>
         public readonly record struct Reservation(Source Source, long SourceWindowMs, long OthersWindowMs, long AddressWindowMs = -1, long AllWindowMs = -1, long ShareWindowMs = -1,
-            object? Through = null);
+            object? Through = null, long ThroughWindowMs = -1, long ThroughAtMs = -1);
 
         /// <summary>
         /// What one network has put into <see cref="FailuresAMinuteInAll"/> this minute, whatever its sources: at most
@@ -281,7 +283,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                 through.Used++;
                 // Counted with its source as any check (past the count's room), and given back if it verifies, the let-through
                 // too: only checks that fail use the address's minute and the session's eight.
-                return new Reservation(source, Count(source.Key, now), -1, address != null ? Count(address, now) : -1, -1, -1, session);
+                return new Reservation(source, Count(source.Key, now), -1, address != null ? Count(address, now) : -1, -1, -1, session, through.WindowStartMs, now);
             }
         }
 
@@ -302,7 +304,9 @@ namespace VerifiedXCore.Bitcoin.FROST
                 if (reservation.Through is { } session && reservation.Source.Exact is { } exact && _checksThrough.TryGetValue(session, out var through))
                     lock (through)
                     {
-                        if (through.LastByAddress.Remove(exact) && through.Used > 0) through.Used--;
+                        // Only within the minute it was taken in, and only the address's own mark: a later minute's count is its own.
+                        if (through.LastByAddress.TryGetValue(exact, out var at) && at == reservation.ThroughAtMs) through.LastByAddress.Remove(exact);
+                        if (through.WindowStartMs == reservation.ThroughWindowMs && through.Used > 0) through.Used--;
                     }
             }
         }
@@ -316,17 +320,20 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// A request signed by the session's own key may be checked once past a used count (<see cref="TryReserveFor"/>).
         /// </summary>
         public static bool Checked(Source source, string signer, string message, string signature, out string reason, string refusal,
-            object? session = null)
+            object? session = null, string? countAs = null)
         {
+            // Counted as <countAs> where the signature is another's made for the session's key holder to carry (a delegated
+            // ceremony's share batch carries its owner's signature, sent by its coordinator).
+            var counted = countAs ?? signer;
             // The same signature found to verify for this session this minute (a copy sent again, by anyone) costs nothing.
-            if (session != null && KnownForSession(session, signer, message, signature)) { reason = ""; return true; }
+            if (session != null && KnownForSession(session, counted, message, signature)) { reason = ""; return true; }
             SessionCheck? taken = null;
-            if (session != null && (taken = TakeForSession(session, signer, source.Network)) == null) { reason = Busy; return false; }
-            if (TryReserveFor(source, session, signer) is not { } reserved) { GiveBack(taken); reason = Busy; return false; }
+            if (session != null && (taken = TakeForSession(session, counted, source.Network)) == null) { reason = Busy; return false; }
+            if (TryReserveFor(source, session, counted) is not { } reserved) { GiveBack(taken); reason = Busy; return false; }
             if (VerifiedXCore.Services.SignatureService.VerifySignature(signer, message, signature))
             {
                 Release(reserved);
-                if (session != null) NoteVerifiedForSession(session, signer, message, signature, source);
+                if (session != null) NoteVerifiedForSession(session, counted, message, signature, source);
                 reason = "";
                 return true;
             }
@@ -495,7 +502,7 @@ namespace VerifiedXCore.Bitcoin.FROST
         {
             if (session is Models.DKGSession c && !string.IsNullOrEmpty(c.ContentSigner) && !string.Equals(c.ContentSigner, c.LeaderAddress, StringComparison.Ordinal)
                 && string.Equals(signer, c.ContentSigner, StringComparison.Ordinal))
-                return ("coordinator:" + signer, null, false);
+                return ("coordinator:" + signer, null, true); // bound to its ceremony's place, as a leader without a bond is
             var role = session switch
             {
                 Models.DKGSession d when string.Equals(signer, d.LeaderAddress, StringComparison.Ordinal) => "leader:" + d.LeaderAddress,
@@ -528,6 +535,13 @@ namespace VerifiedXCore.Bitcoin.FROST
                 _acrossSessions[key] = (entry.WindowStartMs, entry.Used + 1);
                 return true;
             }
+        }
+
+        /// <summary>Tests only: the checks let through used for <paramref name="session"/> in its current minute.</summary>
+        internal static int ChecksThroughUsedForTests(object session)
+        {
+            if (!_checksThrough.TryGetValue(session, out var through)) return 0;
+            lock (through) return NowMs() - through.WindowStartMs < 60_000 ? through.Used : 0;
         }
 
         /// <summary>Tests only: what a count over sessions holds in its current minute.</summary>
@@ -624,9 +638,11 @@ namespace VerifiedXCore.Bitcoin.FROST
         public static SessionCheck? TakeForSession(object session, string signer, string? network = null, bool resultRead = false)
         {
             var checks = _bySession.GetOrCreateValue(session);
-            // The session's own count first: a signer past it costs no read of the state.
-            lock (checks)
-                if (checks.BySigner.TryGetValue(signer, out var seen) && NowMs() - seen.WindowStartMs < 60_000 && seen.Used >= ChecksPerSessionSignerAMinute) return null;
+            // The session's own count first: a signer past it costs no read of the state. Not for a finished ceremony's result
+            // read, which may have a count of its own (below).
+            if (!(resultRead && session is Models.DKGSession { IsCompleted: true }))
+                lock (checks)
+                    if (checks.BySigner.TryGetValue(signer, out var seen) && NowMs() - seen.WindowStartMs < 60_000 && seen.Used >= ChecksPerSessionSignerAMinute) return null;
             var keys = AcrossKeys(session, signer, network); // outside the session's lock: a bond is read from the state
             var perSession = ChecksPerSessionSignerAMinute;
             var countKey = signer;
