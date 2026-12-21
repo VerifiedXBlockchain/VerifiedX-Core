@@ -14,8 +14,11 @@ namespace VerifiedXCore.Bitcoin.FROST
     /// started from (its leader's node), and an address that delivered a signature of a held session's own key that
     /// verified (<see cref="NoteKeyEndpoint"/>) each have a count of their own, by address. Every other caller is counted
     /// with its network (<see cref="RemoteIp.Group"/>), at most <see cref="FailuresPerAddressAMinute"/> of the network's
-    /// count from any one address (kept in a table of its own, <see cref="MaxAddresses"/>), and, where shared, all of them
+    /// count from any one address (kept with its network's count, for failed checks only), and, where shared, all of them
     /// together in one count (<see cref="FailuresAMinuteFromOthers"/>).</item>
+    /// <item>On the start and backup routes, which were not counted before, a request from an address with no failed
+    /// check this minute is still checked when its network's count is used (<see cref="CheckedOnce"/>), within
+    /// <see cref="FirstChecksPerNetworkAMinute"/> a minute for the network.</item>
     /// <item>The table of sources holds <see cref="MaxSources"/>; when it is full and no source's minute has ended, a new
     /// source is refused unchecked (checked uncounted on the start and backup routes), as before.</item>
     /// <item>A request signed by a held session's own key, from an address not kept for it yet, is checked once even while
@@ -41,18 +44,30 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// <summary>Sources counted at once; past it, a new source is refused unchecked until a minute has passed. Settable for tests only.</summary>
         internal static int MaxSources = 10_000;
         /// <summary>
-        /// Addresses whose part of their network's count (<see cref="FailuresPerAddressAMinute"/>) is kept at once, in a table
-        /// of their own so they never fill the table of sources. Past it (once finished minutes are dropped), a new address
-        /// is held to its network's count alone. Settable for tests only.
+        /// On the start and backup routes, checks a minute made for one network past its used count, each for an address of
+        /// it with no failed check this minute (<see cref="CheckedOnce"/>): as many as an IPv4 /24 has addresses, so no
+        /// neighbour in a /24 can use them all up before the coordinator's own address.
         /// </summary>
-        internal static int MaxAddresses = 10 * 10_000;
+        public const int FirstChecksPerNetworkAMinute = 256;
         /// <summary>Tests only.</summary>
         internal static Func<long> NowMs = () => Environment.TickCount64;
 
         private const string OthersKey = "others";
-        private static readonly Dictionary<string, (long WindowStartMs, int Failed)> _failed = new(StringComparer.Ordinal);
-        /// <summary>Each address's part of its network's count, apart from the table of sources (guarded by its lock).</summary>
-        private static readonly Dictionary<string, (long WindowStartMs, int Failed)> _addresses = new(StringComparer.Ordinal);
+
+        /// <summary>
+        /// One source's failed checks in its current minute; for a network, each address's part of them (an address is kept
+        /// only while it has a failed check counted, so a network holds no more addresses than checks it counts), and the
+        /// checks made past its used count on the start and backup routes.
+        /// </summary>
+        private sealed class Failures
+        {
+            public long WindowStartMs;
+            public int Failed;
+            public Dictionary<string, int>? ByAddress;
+            public int FirstChecks;
+        }
+
+        private static readonly Dictionary<string, Failures> _failed = new(StringComparer.Ordinal);
 
         /// <summary>
         /// The count a request's failed checks go to, and whether it also takes from the count every other caller shares.
@@ -174,11 +189,11 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// there): given back by <see cref="Release"/> when the signature verifies, kept when it does not.
         /// </summary>
         public readonly record struct Reservation(Source Source, long SourceWindowMs, long OthersWindowMs, long AddressWindowMs = -1,
-            object? Through = null, long ThroughWindowMs = -1, long ThroughAtMs = -1);
+            object? Through = null, long ThroughWindowMs = -1, long ThroughAtMs = -1, bool FirstCheck = false);
 
-        /// <summary>The count of one address inside its network's, for a source counted by network.</summary>
-        private static string? AddressKey(Source source) =>
-            source.Exact != null && source.Key.StartsWith("net:", StringComparison.Ordinal) ? "addr:" + source.Exact : null;
+        /// <summary>Whether a source's address has a part of its network's count: a source counted by network, its address known.</summary>
+        private static bool HasAddressPart(Source source) =>
+            source.Exact != null && source.Key.StartsWith("net:", StringComparison.Ordinal);
 
         /// <summary>
         /// Takes a place for one check of a signature from <paramref name="source"/>, or null when it has no room now. The
@@ -190,17 +205,17 @@ namespace VerifiedXCore.Bitcoin.FROST
         public static Reservation? TryReserve(Source source, bool checkedWhenFull = false)
         {
             if (source.Key.Length == 0) return new Reservation(source, 0, 0);
-            var address = AddressKey(source);
+            var part = HasAddressPart(source);
             lock (_failed)
             {
                 var now = NowMs();
                 if (Used(source.Key, now) >= FailuresPerSourceAMinute) return null;
                 if (source.Shared && Used(OthersKey, now) >= FailuresAMinuteFromOthers) return null;
-                if (address != null && UsedAddress(address, now) >= FailuresPerAddressAMinute) return null;
+                if (part && UsedByAddress(source.Key, source.Exact!, now) >= FailuresPerAddressAMinute) return null;
                 if (!HasRoomFor(source.Key, now)) return checkedWhenFull ? new Reservation(Uncounted, 0, 0) : null;
-                var sourceWindow = Count(source.Key, now);
+                var sourceWindow = Count(source.Key, now, part ? source.Exact : null);
                 var othersWindow = source.Shared ? Count(OthersKey, now) : 0;
-                return new Reservation(source, sourceWindow, othersWindow, address != null ? CountAddress(address, now) : -1);
+                return new Reservation(source, sourceWindow, othersWindow, part ? sourceWindow : -1);
             }
         }
 
@@ -247,15 +262,14 @@ namespace VerifiedXCore.Bitcoin.FROST
             // An address that verified the key after the start has a count of its own and needs none of this.
             if (IsKeyEndpoint(session, source.Exact, out var fresh) && fresh) return null;
             var network = source.Key.StartsWith("net:", StringComparison.Ordinal);
-            var address = network ? AddressKey(source) : null;
-            if (network && address == null) return null;
+            if (network && !HasAddressPart(source)) return null;
             var through = _checksThrough.GetOrCreateValue(session);
             lock (_failed)
             lock (through)
             {
                 var now = NowMs();
                 // Not for an address that has used its own part (its network's, or its own count): that one sent junk.
-                if (address != null ? UsedAddress(address, now) >= FailuresPerAddressAMinute : Used(source.Key, now) >= FailuresPerSourceAMinute) return null;
+                if (network ? UsedByAddress(source.Key, source.Exact!, now) >= FailuresPerAddressAMinute : Used(source.Key, now) >= FailuresPerSourceAMinute) return null;
                 // Counted like any check, so only where the table of sources has room for it.
                 if (!HasRoomFor(source.Key, now)) return null;
                 if (now - through.WindowStartMs >= 60_000) { through.WindowStartMs = now; through.Used = 0; }
@@ -266,7 +280,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                 through.Used++;
                 // Counted with its source as any check (past the count's room), and given back if it verifies, the let-through
                 // too: only checks that fail use the address's minute and the session's eight.
-                return new Reservation(source, Count(source.Key, now), -1, address != null ? CountAddress(address, now) : -1, session, through.WindowStartMs, now);
+                var window = Count(source.Key, now, network ? source.Exact : null);
+                return new Reservation(source, window, -1, network ? window : -1, session, through.WindowStartMs, now);
             }
         }
 
@@ -279,9 +294,8 @@ namespace VerifiedXCore.Bitcoin.FROST
             if (reservation.Source.Key.Length == 0) return;
             lock (_failed)
             {
-                Uncount(_failed, reservation.Source.Key, reservation.SourceWindowMs);
-                if (reservation.Source.Shared && reservation.OthersWindowMs >= 0) Uncount(_failed, OthersKey, reservation.OthersWindowMs);
-                if (reservation.AddressWindowMs >= 0 && AddressKey(reservation.Source) is { } address) Uncount(_addresses, address, reservation.AddressWindowMs);
+                Uncount(reservation.Source.Key, reservation.SourceWindowMs, reservation.AddressWindowMs >= 0 ? reservation.Source.Exact : null, reservation.FirstCheck);
+                if (reservation.Source.Shared && reservation.OthersWindowMs >= 0) Uncount(OthersKey, reservation.OthersWindowMs);
                 if (reservation.Through is { } session && reservation.Source.Exact is { } exact && _checksThrough.TryGetValue(session, out var through))
                     lock (through)
                     {
@@ -366,7 +380,9 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// <paramref name="signedAt"/>. One found to verify within <paramref name="skew"/> seconds (a copy of the request sent
         /// again, or the leader's retry) is not checked again. Any other is checked while <paramref name="source"/> has room
         /// and counted there when it does not verify; a new source that finds the table of sources full is checked uncounted,
-        /// as these routes were before they were counted. <paramref name="busy"/>: refused unchecked, its source past its count.
+        /// as these routes were before they were counted. When the network's count is used, a request from an address of it
+        /// with no failed check this minute is still checked (<see cref="TryFirstCheck"/>): a neighbour's bad signatures never
+        /// keep another address's first start or backup unchecked. <paramref name="busy"/>: refused unchecked.
         /// </summary>
         public static bool CheckedOnce(Source source, string? signer, string message, string? signature, long? signedAt, long skew, out bool busy)
         {
@@ -374,11 +390,35 @@ namespace VerifiedXCore.Bitcoin.FROST
             if (string.IsNullOrEmpty(signer) || string.IsNullOrEmpty(signature)) return false;
             var now = TimeUtil.GetTime();
             if (signedAt != null && FrostReadAuth.WasVerified(signer, message, signature, now, skew)) return true;
-            if (TryReserve(source, checkedWhenFull: true) is not { } reserved) { busy = true; return false; }
+            if ((TryReserve(source, checkedWhenFull: true) ?? TryFirstCheck(source)) is not { } reserved) { busy = true; return false; }
             if (!VerifiedXCore.Services.SignatureService.VerifySignature(signer, message, signature)) return false;
             Release(reserved);
             if (signedAt is { } signed) FrostReadAuth.RememberVerified(signer, message, signature, signed, now);
             return true;
+        }
+
+        /// <summary>
+        /// For the start and backup routes: a check made though <paramref name="source"/>'s network count is used, for an
+        /// address of it with no failed check counted this minute, within <see cref="FirstChecksPerNetworkAMinute"/> for the
+        /// network. Counted as any check (its network's count, past its room, and the address's part), and given back when it
+        /// verifies. So an address has at most one such failed check a minute, and a network at most
+        /// <see cref="FirstChecksPerNetworkAMinute"/>; before these routes were counted, every check was made.
+        /// </summary>
+        private static Reservation? TryFirstCheck(Source source)
+        {
+            if (source.Key.Length == 0 || !HasAddressPart(source)) return null;
+            lock (_failed)
+            {
+                var now = NowMs();
+                if (UsedByAddress(source.Key, source.Exact!, now) > 0) return null;
+                if (source.Shared && Used(OthersKey, now) >= FailuresAMinuteFromOthers) return null;
+                // Only where the network's own count is what is used (TryReserve refused for it, not for a full table).
+                if (!_failed.TryGetValue(source.Key, out var entry) || now - entry.WindowStartMs >= 60_000 || entry.Failed < FailuresPerSourceAMinute) return null;
+                if (entry.FirstChecks >= FirstChecksPerNetworkAMinute) return null;
+                entry.FirstChecks++;
+                var window = Count(source.Key, now, source.Exact);
+                return new Reservation(source, window, source.Shared ? Count(OthersKey, now) : 0, window, FirstCheck: true);
+            }
         }
 
         /// <summary>
@@ -418,8 +458,9 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// Checks a signer without a bond or a delegation (a node leading a creation with its own key) may make a minute for
         /// one key ceremony that has finished, within <see cref="FinishedWindowSeconds"/>: its result reads only. Such a
         /// signer costs nothing to make, so its checks are bound to the ceremony's place: the session's and the leader's
-        /// counts while the ceremony is under way (FrostSessionStorage.DkgIsUnderWay), these after it finished, and none
-        /// once it lapsed or was given up. A ceremony is held for an hour after its place lapses.
+        /// counts while the ceremony is under way (started within FrostSessionStorage.DKG_LEADER_CAP_WINDOW_SECONDS, neither
+        /// finished nor given up), these after it finished, and none after that window or once it was given up. A ceremony
+        /// is held for an hour.
         /// </summary>
         public const int FinishedResultChecksAMinute = 12;
         /// <summary>How long after its last step a finished key ceremony's result is still read by such a signer.</summary>
@@ -626,9 +667,11 @@ namespace VerifiedXCore.Bitcoin.FROST
             if (keys.Placed)
             {
                 // Bound to the ceremony's place: under way, its full counts; finished, a few result reads for a while; else none.
+                // Under way: started within the leader's window (DKG_LEADER_CAP_WINDOW_SECONDS) and neither finished nor
+                // given up, however long since its last step here (a slow validator's Round 2, a dispute).
                 var ceremony = (Models.DKGSession)session;
                 var nowSeconds = TimeUtil.GetTime();
-                if (!Models.FrostSessionStorage.DkgIsUnderWay(ceremony, nowSeconds))
+                if (ceremony.IsCompleted || ceremony.IsAborted || ceremony.StartTimestamp < nowSeconds - Models.FrostSessionStorage.DKG_LEADER_CAP_WINDOW_SECONDS)
                 {
                     if (!resultRead || !ceremony.IsCompleted || ceremony.IsAborted
                         || Math.Max(ceremony.StartTimestamp, ceremony.LastProgressTimestamp) < nowSeconds - FinishedWindowSeconds) return null;
@@ -671,53 +714,60 @@ namespace VerifiedXCore.Bitcoin.FROST
         private static int Used(string key, long now) =>
             _failed.TryGetValue(key, out var entry) && now - entry.WindowStartMs < 60_000 ? entry.Failed : 0;
 
-        private static int UsedAddress(string key, long now) =>
-            _addresses.TryGetValue(key, out var entry) && now - entry.WindowStartMs < 60_000 ? entry.Failed : 0;
+        /// <summary>An address's part of its network's failed checks this minute.</summary>
+        private static int UsedByAddress(string networkKey, string address, long now) =>
+            _failed.TryGetValue(networkKey, out var entry) && now - entry.WindowStartMs < 60_000 && entry.ByAddress != null
+            && entry.ByAddress.TryGetValue(address, out var n) ? n : 0;
 
-        /// <summary>Counts one in <paramref name="key"/>'s current minute and returns when that minute began.</summary>
-        private static long Count(string key, long now)
+        /// <summary>
+        /// Counts one in <paramref name="key"/>'s current minute, and in <paramref name="address"/>'s part of it, and returns
+        /// when that minute began. A new minute starts with no address parts and no checks made past the count.
+        /// </summary>
+        private static long Count(string key, long now, string? address = null)
         {
-            if (!_failed.TryGetValue(key, out var entry) || now - entry.WindowStartMs >= 60_000) entry = (now, 0);
-            _failed[key] = (entry.WindowStartMs, entry.Failed + 1);
+            if (!_failed.TryGetValue(key, out var entry)) _failed[key] = entry = new Failures { WindowStartMs = now };
+            else if (now - entry.WindowStartMs >= 60_000) { entry.WindowStartMs = now; entry.Failed = 0; entry.ByAddress = null; entry.FirstChecks = 0; }
+            entry.Failed++;
+            if (address != null)
+            {
+                entry.ByAddress ??= new Dictionary<string, int>(StringComparer.Ordinal);
+                entry.ByAddress[address] = entry.ByAddress.TryGetValue(address, out var n) ? n + 1 : 1;
+            }
             return entry.WindowStartMs;
         }
 
         /// <summary>
-        /// Counts one in an address's part of its network's count, in the table of addresses, and returns when its minute
-        /// began; -1 (not counted, the network's count alone holds it) when that table is full of minutes still running.
+        /// Takes one back from <paramref name="key"/>'s count, and from <paramref name="address"/>'s part of it (dropped when
+        /// it is back at none, so only failed checks keep an address), if its minute is still the one it was counted in.
         /// </summary>
-        private static long CountAddress(string key, long now)
+        private static void Uncount(string key, long windowStartMs, string? address = null, bool firstCheck = false)
         {
-            if (!_addresses.ContainsKey(key) && _addresses.Count >= MaxAddresses)
+            if (!_failed.TryGetValue(key, out var entry) || entry.WindowStartMs != windowStartMs) return;
+            if (entry.Failed > 0) entry.Failed--;
+            if (firstCheck && entry.FirstChecks > 0) entry.FirstChecks--;
+            if (address != null && entry.ByAddress != null && entry.ByAddress.TryGetValue(address, out var n))
             {
-                foreach (var done in _addresses.Where(f => now - f.Value.WindowStartMs >= 60_000).Select(f => f.Key).ToList()) _addresses.Remove(done);
-                if (_addresses.Count >= MaxAddresses) return -1;
+                if (n <= 1) entry.ByAddress.Remove(address);
+                else entry.ByAddress[address] = n - 1;
             }
-            if (!_addresses.TryGetValue(key, out var entry) || now - entry.WindowStartMs >= 60_000) entry = (now, 0);
-            _addresses[key] = (entry.WindowStartMs, entry.Failed + 1);
-            return entry.WindowStartMs;
-        }
-
-        /// <summary>Takes one back from <paramref name="key"/>'s count, if its minute is still the one it was counted in.</summary>
-        private static void Uncount(Dictionary<string, (long WindowStartMs, int Failed)> table, string key, long windowStartMs)
-        {
-            if (table.TryGetValue(key, out var entry) && entry.WindowStartMs == windowStartMs && entry.Failed > 0)
-                table[key] = (entry.WindowStartMs, entry.Failed - 1);
         }
 
         /// <summary>Tests only: the failed checks counted for <paramref name="key"/> ("all", "net:&lt;group&gt;", "addr:&lt;address&gt;") this minute.</summary>
         internal static int FailedForTests(string key)
         {
-            lock (_failed) return key.StartsWith("addr:", StringComparison.Ordinal) ? UsedAddress(key, NowMs()) : Used(key, NowMs());
+            lock (_failed) return Used(key, NowMs());
         }
 
-        /// <summary>Tests only: the addresses whose part of their network's count is kept now.</summary>
-        internal static int AddressesForTests() { lock (_failed) return _addresses.Count; }
+        /// <summary>Tests only: the addresses with a part of <paramref name="networkKey"/>'s count kept now.</summary>
+        internal static int AddressPartsForTests(string networkKey)
+        {
+            lock (_failed) return _failed.TryGetValue(networkKey, out var entry) && entry.ByAddress != null ? entry.ByAddress.Count : 0;
+        }
 
         /// <summary>Tests only: the sources counted now.</summary>
         internal static int SourcesForTests() { lock (_failed) return _failed.Count; }
 
         /// <summary>Tests only.</summary>
-        internal static void Clear() { lock (_failed) { _failed.Clear(); _addresses.Clear(); } _checksThrough.Clear(); _keyEndpoints.Clear(); _bySession.Clear(); lock (_acrossSessions) _acrossSessions.Clear(); lock (_bonded) _bonded.Clear(); }
+        internal static void Clear() { lock (_failed) _failed.Clear(); _checksThrough.Clear(); _keyEndpoints.Clear(); _bySession.Clear(); lock (_acrossSessions) _acrossSessions.Clear(); lock (_bonded) _bonded.Clear(); }
     }
 }
