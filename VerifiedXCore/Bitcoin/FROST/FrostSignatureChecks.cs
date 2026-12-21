@@ -67,16 +67,25 @@ namespace VerifiedXCore.Bitcoin.FROST
             /// <summary>Of <see cref="ByAddress"/>, the start and backup routes' checks still being made (<see cref="CheckedOnce"/>).</summary>
             public Dictionary<string, int>? InFlight;
             public int FirstChecks;
+            /// <summary>
+            /// The addresses that had a first check past the network's used count this minute (<see cref="TryFirstCheck"/>),
+            /// by a 64-bit hash of the address: true once it failed, false while it is being made. At most
+            /// <see cref="FirstChecksPerNetworkAMinute"/>, and 8 bytes each.
+            /// </summary>
+            public Dictionary<long, bool>? FirstChecked;
+            /// <summary>Whether this minute is queued to be dropped when it ends (<see cref="DropEndedAddressParts"/>).</summary>
+            public bool Queued;
         }
 
         private static readonly Dictionary<string, Failures> _failed = new(StringComparer.Ordinal);
 
         /// <summary>
-        /// Address parts kept at once over every network. Each is dropped once its minute ends (<see cref="DropEndedAddressParts"/>);
-        /// past this many, a new address's part is not kept that minute (its network's count alone holds it, and it gets no
-        /// first check on the start and backup routes). Settable for tests only.
+        /// Address parts kept now over every network (for tests). There is no bound over all networks, so no network's
+        /// traffic can take another's: each network holds at most its own count's worth of address parts (an address part is
+        /// kept only while it has a failed check counted) and <see cref="FirstChecksPerNetworkAMinute"/> first-check records
+        /// of 8 bytes, the table of sources holds at most <see cref="MaxSources"/> networks, and all of it is dropped once its
+        /// minute ends (<see cref="DropEndedAddressParts"/>).
         /// </summary>
-        internal static int MaxAddressParts = 200_000;
         private static int _addressParts;
         /// <summary>The networks with address parts, in the order their minute began, so ended minutes are dropped in turn.</summary>
         private static readonly Queue<(string Key, long WindowStartMs)> _withAddressParts = new();
@@ -96,7 +105,25 @@ namespace VerifiedXCore.Bitcoin.FROST
             if (entry.ByAddress != null) _addressParts -= entry.ByAddress.Count;
             entry.ByAddress = null;
             entry.InFlight = null;
+            entry.FirstChecked = null;
+            entry.Queued = false;
         }
+
+        /// <summary>Queues a network's minute to be dropped when it ends, once.</summary>
+        private static void QueueToDrop(string key, Failures entry)
+        {
+            if (entry.Queued) return;
+            entry.Queued = true;
+            _withAddressParts.Enqueue((key, entry.WindowStartMs));
+        }
+
+        /// <summary>The 64-bit record of an address's first check (<see cref="Failures.FirstChecked"/>).</summary>
+        private static long AddressHash(string address) =>
+            BitConverter.ToInt64(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(address)), 0);
+
+        /// <summary>Whether an address's first check this minute failed (it then counts as one of its failed checks).</summary>
+        private static bool FirstCheckFailed(Failures entry, string address) =>
+            entry.FirstChecked != null && entry.FirstChecked.TryGetValue(AddressHash(address), out var failed) && failed;
 
         /// <summary>
         /// The count a request's failed checks go to, and whether it also takes from the count every other caller shares.
@@ -218,7 +245,7 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// there): given back by <see cref="Release"/> when the signature verifies, kept when it does not.
         /// </summary>
         public readonly record struct Reservation(Source Source, long SourceWindowMs, long OthersWindowMs, long AddressWindowMs = -1,
-            object? Through = null, long ThroughWindowMs = -1, long ThroughAtMs = -1, bool FirstCheck = false, bool Tracked = false);
+            object? Through = null, long ThroughWindowMs = -1, long ThroughAtMs = -1, bool FirstCheck = false, bool Tracked = false, long FirstCheckHash = 0);
 
         /// <summary>Whether a source's address has a part of its network's count: a source counted by network, its address known.</summary>
         private static bool HasAddressPart(Source source) =>
@@ -245,7 +272,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                 DropEndedAddressParts(now);
                 if (Used(source.Key, now) >= FailuresPerSourceAMinute) return null;
                 if (source.Shared && Used(OthersKey, now) >= FailuresAMinuteFromOthers) return null;
-                if (part && UsedByAddress(source.Key, source.Exact!, now) >= FailuresPerAddressAMinute) return null;
+                if (part && UsedByAddress(source.Key, source.Exact!, now)
+                    + (_failed.TryGetValue(source.Key, out var counted) && now - counted.WindowStartMs < 60_000 && FirstCheckFailed(counted, source.Exact!) ? 1 : 0) >= FailuresPerAddressAMinute) return null;
                 if (!HasRoomFor(source.Key, now)) return checkedWhenFull ? new Reservation(Uncounted, 0, 0) : null;
                 var sourceWindow = Count(source.Key, now, part ? source.Exact : null, track);
                 var othersWindow = source.Shared ? Count(OthersKey, now) : 0;
@@ -334,6 +362,9 @@ namespace VerifiedXCore.Bitcoin.FROST
             lock (_failed)
             {
                 Uncount(reservation.Source.Key, reservation.SourceWindowMs, reservation.AddressWindowMs >= 0 ? reservation.Source.Exact : null, reservation.FirstCheck, reservation.Tracked);
+                // A first check that verified leaves no record: the address may have another.
+                if (reservation.FirstCheck && _failed.TryGetValue(reservation.Source.Key, out var entry) && entry.WindowStartMs == reservation.SourceWindowMs)
+                    entry.FirstChecked?.Remove(reservation.FirstCheckHash);
                 if (reservation.Source.Shared && reservation.OthersWindowMs >= 0) Uncount(OthersKey, reservation.OthersWindowMs);
                 if (reservation.Through is { } session && reservation.Source.Exact is { } exact && _checksThrough.TryGetValue(session, out var through))
                     lock (through)
@@ -348,9 +379,14 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// <summary>A check taken with tracking (<see cref="CheckedOnce"/>) whose signature did not verify: it stays counted, no longer in flight.</summary>
         private static void Settle(Reservation reservation)
         {
-            if (!reservation.Tracked || reservation.Source.Exact is not { } address) return;
+            if (reservation.Source.Exact is not { } address) return;
             lock (_failed)
-                if (_failed.TryGetValue(reservation.Source.Key, out var entry) && entry.WindowStartMs == reservation.SourceWindowMs) LeaveInFlight(entry, address);
+            {
+                if (!_failed.TryGetValue(reservation.Source.Key, out var entry) || entry.WindowStartMs != reservation.SourceWindowMs) return;
+                if (reservation.Tracked) LeaveInFlight(entry, address);
+                if (reservation.FirstCheck && entry.FirstChecked != null && entry.FirstChecked.ContainsKey(reservation.FirstCheckHash))
+                    entry.FirstChecked[reservation.FirstCheckHash] = true;
+            }
         }
 
         private static void LeaveInFlight(Failures entry, string address)
@@ -476,19 +512,26 @@ namespace VerifiedXCore.Bitcoin.FROST
             {
                 var now = NowMs();
                 DropEndedAddressParts(now);
+                // Only where the network's own count is what is used (TryReserve refused for it, not for a full table).
+                if (!_failed.TryGetValue(source.Key, out var entry) || now - entry.WindowStartMs >= 60_000 || entry.Failed < FailuresPerSourceAMinute) return null;
                 // Failed checks of this address this minute, and those still being made: a check in flight is not a failure,
                 // but it may become one, so a second waits for it rather than being refused or let through beside it.
+                var hash = AddressHash(source.Exact!);
+                if (entry.FirstChecked != null && entry.FirstChecked.TryGetValue(hash, out var firstFailed))
+                {
+                    if (!firstFailed) waitFor = true;
+                    return null;
+                }
                 var inFlight = InFlightByAddress(source.Key, source.Exact!, now);
                 if (UsedByAddress(source.Key, source.Exact!, now) - inFlight > 0) return null;
                 if (inFlight > 0) { waitFor = true; return null; }
-                if (_addressParts >= MaxAddressParts) return null; // its part could not be kept: no first check
                 if (source.Shared && Used(OthersKey, now) >= FailuresAMinuteFromOthers) return null;
-                // Only where the network's own count is what is used (TryReserve refused for it, not for a full table).
-                if (!_failed.TryGetValue(source.Key, out var entry) || now - entry.WindowStartMs >= 60_000 || entry.Failed < FailuresPerSourceAMinute) return null;
                 if (entry.FirstChecks >= FirstChecksPerNetworkAMinute) return null;
                 entry.FirstChecks++;
-                var window = Count(source.Key, now, source.Exact, track: true);
-                return new Reservation(source, window, source.Shared ? Count(OthersKey, now) : 0, window, FirstCheck: true, Tracked: true);
+                var window = Count(source.Key, now);
+                (entry.FirstChecked ??= new Dictionary<long, bool>())[hash] = false;
+                QueueToDrop(source.Key, entry);
+                return new Reservation(source, window, source.Shared ? Count(OthersKey, now) : 0, -1, FirstCheck: true, FirstCheckHash: hash);
             }
         }
 
@@ -801,14 +844,10 @@ namespace VerifiedXCore.Bitcoin.FROST
             entry.Failed++;
             if (address != null)
             {
-                if (entry.ByAddress == null)
-                {
-                    entry.ByAddress = new Dictionary<string, int>(StringComparer.Ordinal);
-                    _withAddressParts.Enqueue((key, entry.WindowStartMs));
-                }
+                entry.ByAddress ??= new Dictionary<string, int>(StringComparer.Ordinal);
+                QueueToDrop(key, entry);
                 if (entry.ByAddress.TryGetValue(address, out var n)) entry.ByAddress[address] = n + 1;
-                else if (_addressParts < MaxAddressParts) { entry.ByAddress[address] = 1; _addressParts++; }
-                else return entry.WindowStartMs; // no room for its part: its network's count alone holds it
+                else { entry.ByAddress[address] = 1; _addressParts++; }
                 if (track)
                 {
                     entry.InFlight ??= new Dictionary<string, int>(StringComparer.Ordinal);
@@ -850,6 +889,12 @@ namespace VerifiedXCore.Bitcoin.FROST
 
         /// <summary>Tests only: <see cref="Settle"/>.</summary>
         internal static void SettleForTests(Reservation reservation) => Settle(reservation);
+
+        /// <summary>Tests only: the first-check records <paramref name="networkKey"/> holds now.</summary>
+        internal static int FirstCheckRecordsForTests(string networkKey)
+        {
+            lock (_failed) return _failed.TryGetValue(networkKey, out var entry) && entry.FirstChecked != null ? entry.FirstChecked.Count : 0;
+        }
 
         /// <summary>Tests only: the address parts kept now over every network (their minutes ended or not).</summary>
         internal static int AllAddressPartsForTests() { lock (_failed) return _addressParts; }

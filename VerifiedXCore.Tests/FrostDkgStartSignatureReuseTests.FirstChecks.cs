@@ -33,11 +33,11 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// Bad reads from twenty addresses of one network keep twenty address parts; once their minute has ended, the next
-        /// check this node makes (any route, any network) drops them, so nothing is left after the traffic stops. Past the
-        /// bound on parts kept at once, a new address keeps no part and gets no first check on the start routes.
+        /// check this node makes (any route, any network) drops them, so nothing is left after the traffic stops. A network
+        /// holds no more address parts than its own count and no more first-check records than its first checks.
         /// </summary>
         [Fact]
-        public async Task AddressParts_AreDroppedOnceTheirMinuteEnds_AndAreBoundedInAll()
+        public async Task AddressParts_AreDroppedOnceTheirMinuteEnds_AndAreBoundedPerNetwork()
         {
             using var server = await ParticipantServer();
             using var gate = Gate(atTheHeight: true);
@@ -57,19 +57,23 @@ namespace VerifiedXCore.Tests
             await SendFrom(server, "198.18.90.1", "GET", $"/frost/dkg/result/{id}", Junk(t - 30));
             Assert.Equal(1, FrostSignatureChecks.AllAddressPartsForTests());
 
-            var prior = FrostSignatureChecks.MaxAddressParts;
-            FrostSignatureChecks.MaxAddressParts = 1;
-            try
-            {
-                // A network's count used, the parts' bound reached: another address of it gets no first check on the start route.
-                for (var i = 0; i < FrostSignatureChecks.FailuresPerSourceAMinute; i++)
-                    FrostSignatureChecks.TryReserve(new FrostSignatureChecks.Source("net:198.18.91.0/24", Shared: false, "net:198.18.91.0/24", null));
-                var junk = NetworkStart(FrostDkgAttestation.NewContractUid(Leader.Address));
-                junk.BodySignature = SignedBy(Unfunded, FrostDkgLeaderAuth.StartMessage(FrostDkgLeaderAuth.StartBodyHash(junk)));
-                Assert.Equal(HttpStatusCode.TooManyRequests, (await SendFrom(server, "198.18.91.7", "POST", "/frost/dkg/start", body: JsonConvert.SerializeObject(junk))).Status);
-                Assert.Equal(1, FrostSignatureChecks.AllAddressPartsForTests());
-            }
-            finally { FrostSignatureChecks.MaxAddressParts = prior; }
+            // Bad starts from 300 addresses of one /64, each until refused: the network keeps its own count's address parts
+            // and at most 256 first-check records, and once their minute ends the next check drops them all.
+            var group = "net:" + RemoteIp.Group(IPAddress.Parse("2001:db8:89:89::1"));
+            for (var a = 1; a <= 300; a++)
+                for (var i = 0; i <= FrostSignatureChecks.FailuresPerAddressAMinute; i++)
+                {
+                    var junk = NetworkStart(FrostDkgAttestation.NewContractUid(Leader.Address));
+                    junk.BodySignature = SignedBy(Unfunded, FrostDkgLeaderAuth.StartMessage(FrostDkgLeaderAuth.StartBodyHash(junk)));
+                    var (status, _) = await SendFrom(server, $"2001:db8:89:89::{a:x}", "POST", "/frost/dkg/start", body: JsonConvert.SerializeObject(junk));
+                    if (status == HttpStatusCode.TooManyRequests) break;
+                }
+            Assert.True(FrostSignatureChecks.AddressPartsForTests(group) <= FrostSignatureChecks.FailuresPerSourceAMinute);
+            Assert.Equal(FrostSignatureChecks.FirstChecksPerNetworkAMinute, FrostSignatureChecks.FirstCheckRecordsForTests(group));
+            checks.Now += 60_000;
+            await SendFrom(server, "198.18.90.2", "GET", $"/frost/dkg/result/{id}", Junk(t - 31));
+            Assert.Equal(0, FrostSignatureChecks.AddressPartsForTests(group));
+            Assert.Equal(0, FrostSignatureChecks.FirstCheckRecordsForTests(group));
         }
 
         /// <summary>
@@ -219,6 +223,44 @@ namespace VerifiedXCore.Tests
             Assert.True(status == HttpStatusCode.TooManyRequests, $"{status} {body}");
             checks.Now += 60_000;
             await SendStart(server, StartedFrom, start);
+        }
+
+        /// <summary>
+        /// Eight hundred networks each use their whole count and their 256 first checks on the start routes (more address
+        /// records than a bound over all networks would allow), and the coordinator's /24 has its count used by a neighbour.
+        /// Nothing other networks do takes the coordinator's first check: its first, never-seen delegated start is taken. In
+        /// the coordinator's network an address that failed its first check is still refused unchecked for the minute.
+        /// </summary>
+        [Fact]
+        public async Task EightHundredNetworksUsingTheirFirstChecks_DoNotTakeTheCoordinatorsFirstStart()
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            for (var n = 0; n < 800; n++)
+            {
+                for (var a = 0; a < 286; a++)
+                {
+                    var address = $"2001:db8:{n:x}:7::{a + 1:x}";
+                    var group = "net:" + RemoteIp.Group(IPAddress.Parse(address));
+                    var source = new FrostSignatureChecks.Source(group, Shared: false, group, address);
+                    for (var i = 0; i < FrostSignatureChecks.FailuresPerAddressAMinute; i++)
+                        if (FrostSignatureChecks.TakeForStartRouteForTests(source) is { } place) FrostSignatureChecks.SettleForTests(place);
+                }
+            }
+            FrostDKGStartRequest Junk()
+            {
+                var junk = NetworkStart(FrostDkgAttestation.NewContractUid(Leader.Address));
+                junk.BodySignature = SignedBy(Unfunded, FrostDkgLeaderAuth.StartMessage(FrostDkgLeaderAuth.StartBodyHash(junk)));
+                return junk;
+            }
+            for (var i = 0; i < FrostSignatureChecks.FailuresPerSourceAMinute; i++)
+                await SendFrom(server, Nth("198.51.100.21", i), "POST", "/frost/dkg/start", body: JsonConvert.SerializeObject(Junk()));
+            var (start, _) = WebWalletStart();
+            await SendStart(server, StartedFrom, start);
+            // The per-address limit in the coordinator's network: a neighbour address's first check fails, and its next is refused.
+            Assert.Equal(HttpStatusCode.Forbidden, (await SendFrom(server, "198.51.100.90", "POST", "/frost/dkg/start", body: JsonConvert.SerializeObject(Junk()))).Status);
+            Assert.Equal(HttpStatusCode.TooManyRequests, (await SendFrom(server, "198.51.100.90", "POST", "/frost/dkg/start", body: JsonConvert.SerializeObject(Junk()))).Status);
         }
     }
 }
