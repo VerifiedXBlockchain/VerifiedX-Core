@@ -205,6 +205,27 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>
+        /// From Globals.MoveClosedOnChangeOfHandsHeight, at the end of a block in which the vault <paramref name="uid"/>
+        /// changed hands: the move an owner opened on its key is closed. The set it named joins the sets named before, so a key
+        /// it made on another branch is still recorded (MoveNamedBy), and nobody finishes the move for the vault's current key.
+        /// The key stays due; its owner opens its own move, as a new owner does. Left open, a move came back when its opener
+        /// owned the vault again, and the set it named finished it ahead of any new move in the block after.
+        /// </summary>
+        public static void CloseMoveOnChangeOfHands(string uid, LiteDatabase? db = null)
+        {
+            var key = BtcAttestStore.ScriptRowForVault(uid, db);
+            if (key?.MoveTo == null || string.IsNullOrEmpty(key.MoveRequestedBy)) return;
+            var closed = SetEntry(key.MoveRequestedBy, key.MoveTo);
+            key.MovedToBefore ??= new List<string>();
+            key.MovedToBefore.Remove(closed);
+            key.MovedToBefore.Add(closed);                                       // the most recent last
+            if (key.MovedToBefore.Count > MaxMoveSetsKept) key.MovedToBefore.RemoveRange(0, key.MovedToBefore.Count - MaxMoveSetsKept);
+            key.MoveTo = null;
+            key.MoveRequestedBy = null;
+            BtcAttestStore.SaveScript(key, db);
+        }
+
+        /// <summary>
         /// Why the leader of an S3C vault's re-key ceremony is refused by a participant, or null: from the move height only
         /// the vault's owner leads it, with a start signed in full. Null for a vault that is not S3C.
         /// </summary>

@@ -1754,6 +1754,15 @@ namespace VerifiedXCore
         public static long ExitCancelBeforePinHeight = long.MaxValue;
         public const long ExitCancelBeforePinTestnetHeight = 420_700L;
         /// <summary>
+        /// From this height an S3C vault that changes hands has its open move closed at the end of that block
+        /// (Bitcoin.Attestation.BtcVaultKeys.CloseMoveOnChangeOfHands): the set it named stays authorised only for a key it
+        /// made on another branch, and the vault's current owner opens its own move. Left open, a move came back to life
+        /// when its opener owned the vault again, and the set it named before could finish it.
+        /// Unset (long.MaxValue) on mainnet. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long MoveClosedOnChangeOfHandsHeight = long.MaxValue;
+        public const long MoveClosedOnChangeOfHandsTestnetHeight = 420_700L;
+        /// <summary>
         /// From this checkpoint the finality commitment takes the committed collections by a set hash kept up to date by the rows
         /// written since the checkpoint before (Services.CheckpointAccumulator), not by reading every row at every checkpoint, whose
         /// work grew with every account ever made. The first checkpoint from the height chains from nothing.

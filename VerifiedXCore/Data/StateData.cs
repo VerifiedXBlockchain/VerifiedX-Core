@@ -4178,6 +4178,10 @@ namespace VerifiedXCore.Data
         {
             List<(string Uid, string OldOwner)> changes;
             lock (_ownerChangesThisBlock) { changes = _ownerChangesThisBlock.ToList(); _ownerChangesThisBlock.Clear(); }
+            // From MoveClosedOnChangeOfHandsHeight a vault that changed hands in the block has its open move closed.
+            if (height >= Globals.MoveClosedOnChangeOfHandsHeight)
+                foreach (var uid in changes.Select(c => c.Uid).Distinct(StringComparer.Ordinal))
+                    VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.CloseMoveOnChangeOfHands(uid);
             if (height < Globals.PathAuditRulesHeight) return;
             foreach (var (uid, oldOwner) in changes.Distinct())
             {
