@@ -37,9 +37,10 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// </summary>
         public const int FailuresPerAddressAMinute = 3;
         /// <summary>
-        /// Signatures that did not verify, a minute, from all sources together but those not held to it (a bonded
-        /// validator's connection, an address kept as a delegated ceremony's coordinator): a hundred networks' counts.
-        /// One network reaches at most <see cref="FailuresPerSourceAMinute"/> of it.
+        /// Signatures that did not verify for held sessions, a minute, from all sources together but those not held to it (a
+        /// bonded validator's connection, an address kept for a session's own key after verifying a signature made for this
+        /// validator, and the start and backup routes): a hundred networks' counts. One network reaches at most
+        /// <see cref="FailuresPerSourceAMinute"/> of it.
         /// </summary>
         public const int FailuresAMinuteInAll = 100 * FailuresPerSourceAMinute;
         /// <summary>Why a request was refused unchecked; a caller may send it again later.</summary>
@@ -92,9 +93,9 @@ namespace VerifiedXCore.Bitcoin.FROST
                 || (!string.IsNullOrEmpty(startEndpoint)
                     && FrostSigningAuthorization.SameLeaderEndpoint(startEndpoint, FrostSigningAuthorization.NormalizeRemoteIp(remote)))
                 || keyEndpoint;
-            // Not held to the count of all: a bonded validator's connection, and an address that verified a delegated
-            // ceremony's coordinator key after its start (one kept for delivering the start alone may be a copier's).
-            var exempt = validator != null || (fresh && DelegatedKey(session) != null);
+            // Not held to the count of all: a bonded validator's connection, and an address that verified the session's own
+            // key in a signature made for this validator (one kept for delivering the start alone may be a copier's).
+            var exempt = validator != null || fresh;
             var arrival = validator != null ? "via:" + text : "net:" + RemoteIp.Group(remote);
             return own ? new Source("own:" + text, Shared: false, arrival, text, exempt) : new Source("net:" + RemoteIp.Group(remote), Shared: true, arrival, text);
         }
@@ -184,7 +185,8 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// A place taken in <see cref="Source"/>'s counts for one check, with the minutes it was taken in (-1: not taken
         /// there): given back by <see cref="Release"/> when the signature verifies, kept when it does not.
         /// </summary>
-        public readonly record struct Reservation(Source Source, long SourceWindowMs, long OthersWindowMs, long AddressWindowMs = -1, long AllWindowMs = -1, long ShareWindowMs = -1);
+        public readonly record struct Reservation(Source Source, long SourceWindowMs, long OthersWindowMs, long AddressWindowMs = -1, long AllWindowMs = -1, long ShareWindowMs = -1,
+            object? Through = null);
 
         /// <summary>
         /// What one network has put into <see cref="FailuresAMinuteInAll"/> this minute, whatever its sources: at most
@@ -248,8 +250,9 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// <see cref="TryReserve"/>; and when that finds no room, one check let through for a request signed by
         /// <paramref name="session"/>'s own key (<see cref="SessionKey"/>: its delegated coordinator, or its leader) from an
         /// address that has not verified that key here since the start, while that address has not used its own part of
-        /// its network's count (<see cref="FailuresPerAddressAMinute"/>), or its own count: once a minute for each address, and
-        /// <see cref="ChecksThroughPerSessionAMinute"/> a minute for the session. The key holder's first request from an
+        /// its network's count (<see cref="FailuresPerAddressAMinute"/>), or its own count. A check so let through that fails
+        /// uses the address's minute and one of the session's <see cref="ChecksThroughPerSessionAMinute"/> a minute; one
+        /// that verifies gives both back (a read's two signatures each pass this way). The key holder's first request from an
         /// address is so checked even while a neighbour keeps its network's count used; if it verifies the address is kept
         /// as the key holder's (<see cref="NoteKeyEndpoint"/>), and if it does not it is counted with its network as any
         /// other. A copy of a signature that verified before is taken without a check and earns nothing.
@@ -277,8 +280,9 @@ namespace VerifiedXCore.Bitcoin.FROST
                 foreach (var old in through.LastByAddress.Where(e => now - e.Value >= 60_000).Select(e => e.Key).ToList()) through.LastByAddress.Remove(old);
                 through.LastByAddress[source.Exact] = now;
                 through.Used++;
-                // Counted with its source as any check (past the count's room), and given back if it verifies.
-                return new Reservation(source, Count(source.Key, now), 0, address != null ? Count(address, now) : -1, -1);
+                // Counted with its source as any check (past the count's room), and given back if it verifies, the let-through
+                // too: only checks that fail use the address's minute and the session's eight.
+                return new Reservation(source, Count(source.Key, now), -1, address != null ? Count(address, now) : -1, -1, -1, session);
             }
         }
 
@@ -292,10 +296,15 @@ namespace VerifiedXCore.Bitcoin.FROST
             lock (_failed)
             {
                 Uncount(reservation.Source.Key, reservation.SourceWindowMs);
-                if (reservation.Source.Shared) Uncount(OthersKey, reservation.OthersWindowMs);
+                if (reservation.Source.Shared && reservation.OthersWindowMs >= 0) Uncount(OthersKey, reservation.OthersWindowMs);
                 if (reservation.AddressWindowMs >= 0 && AddressKey(reservation.Source) is { } address) Uncount(address, reservation.AddressWindowMs);
                 if (reservation.AllWindowMs >= 0) Uncount(AllKey, reservation.AllWindowMs);
                 if (reservation.ShareWindowMs >= 0 && ShareKey(reservation.Source) is { } share) Uncount(share, reservation.ShareWindowMs);
+                if (reservation.Through is { } session && reservation.Source.Exact is { } exact && _checksThrough.TryGetValue(session, out var through))
+                    lock (through)
+                    {
+                        if (through.LastByAddress.Remove(exact) && through.Used > 0) through.Used--;
+                    }
             }
         }
 
@@ -363,7 +372,12 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// vault creation's leader, a withdrawal's requester, an exited holder) may be any node: in that shared count, bad
         /// signatures from a few networks kept it used and refused them.
         /// </summary>
-        public static Source OfStartOrBackup(HttpContext context) => Of(context) with { Shared = false };
+        /// <remarks>
+        /// Not held to the count of all failed checks (<see cref="FailuresAMinuteInAll"/>), which bounds the checks for held
+        /// sessions: these routes keep the counts they had, so a count all networks share can never refuse a coordinator's
+        /// own start or an owner's backup.
+        /// </remarks>
+        public static Source OfStartOrBackup(HttpContext context) => Of(context) with { Shared = false, Exempt = true };
 
         /// <summary>
         /// A start or backup route's check of <paramref name="signer"/>'s signature over <paramref name="message"/>, made at
@@ -616,6 +630,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                 if (checks.BySigner.TryGetValue(signer, out var seen) && NowMs() - seen.WindowStartMs < 60_000 && seen.Used >= ChecksPerSessionSignerAMinute) return null;
             var keys = AcrossKeys(session, signer, network); // outside the session's lock: a bond is read from the state
             var perSession = ChecksPerSessionSignerAMinute;
+            var countKey = signer;
             if (keys.Placed)
             {
                 // Bound to the ceremony's place: under way, its full counts; finished, a few result reads for a while; else none.
@@ -626,21 +641,22 @@ namespace VerifiedXCore.Bitcoin.FROST
                     if (!resultRead || !ceremony.IsCompleted || ceremony.IsAborted
                         || Math.Max(ceremony.StartTimestamp, ceremony.LastProgressTimestamp) < nowSeconds - FinishedWindowSeconds) return null;
                     perSession = FinishedResultChecksAMinute;
+                    countKey = "result:" + signer; // a count of their own: the checks made while it was under way do not use it
                 }
             }
             lock (checks)
             {
                 var now = NowMs();
-                if (!checks.BySigner.TryGetValue(signer, out var entry) || now - entry.WindowStartMs >= 60_000)
+                if (!checks.BySigner.TryGetValue(countKey, out var entry) || now - entry.WindowStartMs >= 60_000)
                 {
                     entry = (now, 0);
-                    checks.Verified.Remove(signer); // a new minute: what verified in the last is checked again
+                    if (countKey == signer) checks.Verified.Remove(signer); // a new minute: what verified in the last is checked again
                 }
                 if (entry.Used >= perSession) return null;
                 if (!TryTakeAcross(keys.Role)) return null;
                 if (keys.Beside != null && !TryTakeAcross(keys.Beside)) { GiveBackAcross(keys.Role); return null; }
-                checks.BySigner[signer] = (entry.WindowStartMs, entry.Used + 1);
-                return new SessionCheck(checks, signer, (keys.Role, keys.Beside), entry.WindowStartMs);
+                checks.BySigner[countKey] = (entry.WindowStartMs, entry.Used + 1);
+                return new SessionCheck(checks, countKey, (keys.Role, keys.Beside), entry.WindowStartMs);
             }
         }
 

@@ -883,5 +883,56 @@ namespace VerifiedXCore.Tests
             await Post(server, validators, "192.0.2.150", path, body, CoordinatorPostHeaders(FrostCeremonyPostAuth.Round2Step, id, coordinator), Read, hold: false);
             Assert.True(wasRead, "the coordinator's first post from a new address");
         }
+
+        /// <summary>
+        /// A web wallet's coordinator whose first request from an address is a signed result read, while a neighbour keeps
+        /// its /24's count of failed checks used from ten addresses: both of the read's signatures are checked through the
+        /// used count, the read is answered, and the address earns a place of its own, so its next reads are answered too.
+        /// </summary>
+        [Fact]
+        public async Task ACoordinatorsFirstReadFromANewAddress_IsAnswered_AndEarnsItsPlace_WhileItsNetworksCountIsUsed()
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            const string neighbour = "198.51.100.21", fresh = "198.51.100.70";
+            var limits = OneValidator();
+            var (start, coordinator) = WebWalletStart();
+            await SendStart(server, "203.0.113.82", start);
+            var id = start.SessionId;
+            var session = FrostSessionStorage.DKGSessions[id];
+            Widen(session);
+            var path = $"/frost/dkg/round2/{id}";
+            var body = FrostRequestBodyLimits.MaxBytesFor(path);
+            for (var i = 0; i < FrostSignatureChecks.FailuresPerSourceAMinute; i++)
+                await Post(server, limits, Nth(neighbour, i), path, body, JunkSignedPostHeaders(FrostCeremonyPostAuth.Round2Step, id), hold: false);
+            Assert.Equal(FrostSignatureChecks.FailuresPerSourceAMinute, FrostSignatureChecks.FailedForTests("net:" + RemoteIp.Group(IPAddress.Parse(neighbour))));
+            for (var i = 0; i < 3; i++)
+            {
+                var (status, answer) = await SendFrom(server, fresh, "GET", $"/frost/dkg/result/{id}", FreshResultReadBy(coordinator.Address, coordinator.Sign, id, TimeUtil.GetTime() - i));
+                Assert.True(status == HttpStatusCode.Accepted, $"read {i}: {status} {answer}");
+                Assert.True(FrostSignatureChecks.IsKeyEndpointForTests(session, fresh));
+            }
+        }
+
+        /// <summary>
+        /// A node leading a creation with its own key (no bond, no delegation) uses most of its session's count while the
+        /// ceremony is under way. Once the ceremony has finished, its result reads have a count of their own and are answered.
+        /// </summary>
+        [Fact]
+        public async Task ALeaderWithoutABond_HasItsResultReadAnswered_AfterUsingItsCountWhileTheCeremonyRan()
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            var leader = NewKey();
+            var session = HeldCeremony(4, leader);
+            var now = TimeUtil.GetTime();
+            for (var i = 0; i < FrostSignatureChecks.ChecksPerSessionSignerAMinute / 2 - 1; i++)
+                Assert.Equal(HttpStatusCode.Accepted, (await SendFrom(server, "203.0.113.5", "GET", $"/frost/dkg/result/{session.SessionId}", FreshResultRead(leader, session.SessionId, now - i))).Status);
+            session.IsCompleted = true;
+            var (status, answer) = await SendFrom(server, "203.0.113.5", "GET", $"/frost/dkg/result/{session.SessionId}", FreshResultRead(leader, session.SessionId, now - 100));
+            Assert.True(status != HttpStatusCode.TooManyRequests, $"{status} {answer}");
+        }
     }
 }
