@@ -365,6 +365,53 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// From StoredReadOncePerBlockHeight a stored body is read once in a block, whichever transactions and contracts name it:
+        /// a later V1 check there takes the first read's answer, a failed read's too. A block of transactions naming a body that
+        /// reads for a while and then fails runs that read once and counts it once. Below the height each ran it and counted it.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task AStoredBodyNamedAcrossABlock_IsReadOnce_AFailedReadToo_FromTheHeight(bool rule)
+        {
+            var prior = (Globals.StoredBodyReadCountHeight, Globals.VbtcV1RetirementHeight, Globals.StoredReadOncePerBlockHeight);
+            try
+            {
+                var uid = NewUid();
+                var other = NewUid();
+                var body = FailingAfterWork(uid, 4);
+                Stored(body, uid, _owner.Address);
+                Stored(body, other, _owner.Address);                                            // another contract with the same code
+                TipAtGate();
+                Globals.VbtcV1RetirementHeight = 1;
+                Globals.StoredBodyReadCountHeight = Gate;
+                Globals.StoredReadOncePerBlockHeight = rule ? Gate : long.MaxValue;
+                var one = await BlockUnits(Burn(uid), Gate);                                   // one read, outside a block's scope
+                Assert.True(one > 0);
+
+                var runs = 0;
+                SmartContractMain.DecompileForTests = text => { if (text == body) Interlocked.Increment(ref runs); };
+                async Task<(int Runs, long Units)> Block(params Transaction[] txs)
+                {
+                    runs = 0;
+                    using var block = ContractReadWork.BeginBlock();
+                    foreach (var tx in txs) await InBlock(tx, Gate);
+                    return (runs, block.Units);
+                }
+                var single = await Block(Burn(uid));                                           // every check's read of the body, once
+                Assert.Equal(one, single.Units);
+                var three = await Block(Burn(uid), Burn(other), Burn(uid));
+                Assert.Equal(rule ? single.Runs : 3 * single.Runs, three.Runs);                 // from the height no check runs it again
+                Assert.Equal(rule ? one : 3 * one, three.Units);
+            }
+            finally
+            {
+                SmartContractMain.DecompileForTests = null;
+                (Globals.StoredBodyReadCountHeight, Globals.VbtcV1RetirementHeight, Globals.StoredReadOncePerBlockHeight) = prior;
+            }
+        }
+
+        /// <summary>
         /// The producer sizes a sale completion's stored read from the sold contract's header, which carries its code, and not
         /// from its full state, which builds every ledger row the contract has (a vault's whole ledger). The units are the
         /// ones the block counts.

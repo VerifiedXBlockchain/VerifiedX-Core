@@ -1763,6 +1763,33 @@ namespace VerifiedXCore
         public static long HeldRowsTurnHeight = long.MaxValue;
         public const long HeldRowsTurnTestnetHeight = 420_700L;
         /// <summary>
+        /// From this height an S3C vault's move request and re-key share no block only with a change of its owner that block
+        /// apply makes: a Transfer() or TokenContractOwnerChange() call is one only in a transaction whose functions apply runs
+        /// (LedgerIntegrityRules.ContractFunctionTypes). The same text in a plain payment's Data, which changes nothing, held
+        /// the owner's move out of every block it was in. Unset (long.MaxValue) on mainnet. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long OwnerChangeTypesHeight = long.MaxValue;
+        public const long OwnerChangeTypesTestnetHeight = 420_700L;
+        /// <summary>
+        /// From this height a stored contract body's read counts toward a block's read work (StoredBodyReadCountHeight) once in
+        /// the block. A later read of the same body in that block counts nothing; the producer counts the same way, and a
+        /// transaction it leaves out gives its bodies back. Counted at every read, every transaction naming a vault cost a whole
+        /// vault read, so a block took about ninety of them, and a few heavy mints queued first held every later one out.
+        /// Unset (long.MaxValue) on mainnet. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long StoredReadOncePerBlockHeight = long.MaxValue;
+        public const long StoredReadOncePerBlockTestnetHeight = 420_700L;
+        /// <summary>
+        /// From this height a seat's attestation-outage record (Bitcoin.Attestation.BtcReportOutage) speaks only for the
+        /// suspension it was written at. It goes when its seat leaves that suspension (out, or a request to leave served), as
+        /// it already did on a return. A seat counts as suspended for the outage only while it is still suspended at that
+        /// height. A record kept past an exit made every report block walk the epochs since its suspension for good. A later
+        /// suspension of the same address for its own silence was kept on the Base list and held every new seat.
+        /// Unset (long.MaxValue) on mainnet. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long OutageRowsBoundHeight = long.MaxValue;
+        public const long OutageRowsBoundTestnetHeight = 420_700L;
+        /// <summary>
         /// From this checkpoint the finality commitment takes the committed collections by a set hash kept up to date by the rows
         /// written since the checkpoint before (Services.CheckpointAccumulator), not by reading every row at every checkpoint, whose
         /// work grew with every account ever made. The first checkpoint from the height chains from nothing.

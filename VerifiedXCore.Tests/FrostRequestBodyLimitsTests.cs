@@ -466,24 +466,71 @@ namespace VerifiedXCore.Tests
             }
         }
 
-        [Fact]
-        public async Task One_kind_of_caller_holds_a_bounded_amount_of_large_bodies_and_cannot_take_another_kinds_room()
+        /// <summary>
+        /// The fixture's ceremony run under a coordinator key of its own, its large posts signed for this validator in headers
+        /// (FrostCeremonyPostAuth.Add), at the signed-start height; put back afterwards.
+        /// </summary>
+        private sealed class CeremonyKey : IDisposable
         {
+            private readonly DKGSession _session;
+            private readonly string? _priorSigner;
+            private readonly string _priorValidator = Globals.ValidatorAddress;
+            private readonly long _priorHeight = Globals.CeremonyStartSignedHeight;
+            private readonly FrostCoordinatorKey _key;
+            private readonly string _sessionId;
+
+            public CeremonyKey(string sessionId)
+            {
+                _sessionId = sessionId;
+                _session = FrostSessionStorage.DKGSessions[sessionId];
+                _priorSigner = _session.ContentSigner;
+                _key = FrostCoordinatorKeys.NewFor($"sc-body-limits-{Guid.NewGuid():N}")!;
+                _session.ContentSigner = _key.Address;
+                Globals.ValidatorAddress = "xBodyLimitsValidator";
+                Globals.CeremonyStartSignedHeight = (Globals.LastBlock?.Height ?? 0) + 1;
+            }
+
+            public void Sign(HttpContext context, int bytes)
+            {
+                var request = new HttpRequestMessage(HttpMethod.Post, "http://x/");
+                FrostCeremonyPostAuth.Add(request, FrostCeremonyPostAuth.Round2Step, _sessionId, Globals.ValidatorAddress, bytes, _key.Sign);
+                foreach (var header in request.Headers) context.Request.Headers[header.Key] = header.Value.Single();
+            }
+
+            public void Dispose()
+            {
+                _session.ContentSigner = _priorSigner;
+                Globals.ValidatorAddress = _priorValidator;
+                Globals.CeremonyStartSignedHeight = _priorHeight;
+            }
+        }
+
+        /// <summary>
+        /// A held ceremony's large bodies are no longer counted in the room their kind of caller shares: each is found signed
+        /// by the ceremony's key in headers and read in its ceremony's own room, one at a time for the ceremony, so the bodies
+        /// one kind of caller sends for a ceremony can neither fill that kind's room nor take another kind's. From the
+        /// signed-start height a body without the headers is refused unread, from any caller. (The rooms kinds share still
+        /// bound the signing routes' bodies and a backup's, as the tests of those routes show.)
+        /// </summary>
+        [Fact]
+        public async Task A_held_ceremonys_large_bodies_are_read_in_its_own_room_and_take_no_kinds_room()
+        {
+            using var key = new CeremonyKey(_sessionId);
             var limits = Limits();
             var served = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var inProgress = new List<Task>();
-            var perSource = (int)(PerSource / Largest);
-            var sourcesToFill = (int)(PerKind / PerSource);
 
             // A request from the address whose body the route reads whole and which is then served until the test
             // ends: null while it is being served, or its status when it was answered without the route.
-            int? Request(string ip, int bytes = Largest)
+            int? Request(string ip, int bytes, bool signed = true)
             {
                 var context = new DefaultHttpContext();
                 context.Features.Set(limits.TryAdmit(IPAddress.Parse(ip))!);
+                context.Connection.RemoteIpAddress = IPAddress.Parse(ip);
                 context.Request.Method = "POST";
                 context.Request.Path = _round2;
                 context.Request.ContentLength = bytes;
+                if (signed) key.Sign(context, bytes);
                 context.Request.Body = new MemoryStream(new byte[bytes]);
                 var request = FrostRequestBodyLimits.Bound(context, async () =>
                 {
@@ -496,32 +543,22 @@ namespace VerifiedXCore.Tests
                 return null;
             }
 
-            // Sources that are not validators, each in its own network, fill what their kind may hold.
-            for (var network = 0; network < sourcesToFill; network++)
-            {
-                for (var i = 0; i < perSource; i++) Assert.Null(Request($"203.0.{network}.9"));
-                // One source holds no more than its part, whatever the size.
-                Assert.Equal(StatusCodes.Status503ServiceUnavailable, Request($"203.0.{network}.9", Small + 1));
-            }
-            Assert.Equal(PerKind, limits.Bodies.Counted());
+            var set = FrostRequestBodyLimits.MaxBytesFor(_round2);
+            FrostSessionStorage.DKGSessions[_sessionId].StartRemoteIp = "203.0.0.9";
+            Assert.Null(Request("203.0.0.9", set));
+            Assert.Equal(0, limits.Bodies.CountedInSharedRooms());
+            // A second for the ceremony waits for the first: answered "busy" unread. From any caller, of any kind, the one the
+            // ceremony was started from too, a body without the headers is refused unread.
+            Assert.Equal(StatusCodes.Status503ServiceUnavailable, Request("203.0.0.9", set));
+            Assert.Equal(StatusCodes.Status403Forbidden, Request("203.0.0.9", set, signed: false));
+            Assert.Equal(StatusCodes.Status403Forbidden, Request("203.0.1.9", set, signed: false));
+            Assert.Equal(StatusCodes.Status403Forbidden, Request(ValidatorIps[0], set, signed: false));
+            Assert.Equal(0, limits.Bodies.CountedInSharedRooms());
 
-            // A source of that kind which holds nothing is told to ask again; its short bodies are taken.
-            Assert.Equal(StatusCodes.Status503ServiceUnavailable, Request("203.0.200.9"));
-            Assert.Equal(StatusCodes.Status503ServiceUnavailable, Request("203.0.200.9", Small + 1));
-            Assert.Null(Request("203.0.200.9", Small));
-
-            // Validators and the operator at the machine have their own room.
-            foreach (var validator in ValidatorIps.Take(sourcesToFill))
-                for (var i = 0; i < perSource; i++) Assert.Null(Request(validator));
-            Assert.Equal(StatusCodes.Status503ServiceUnavailable, Request(ValidatorIps[sourcesToFill]));
-            Assert.Null(Request("127.0.0.1"));
-            Assert.Equal(2 * PerKind + Largest, limits.Bodies.Counted());
-
-            // Served requests give their room back.
             served.SetResult();
             await Task.WhenAll(inProgress);
             Assert.Equal(0, limits.Bodies.Counted());
-            Assert.Equal(StatusCodes.Status200OK, Request("203.0.200.9"));
+            Assert.Equal(StatusCodes.Status200OK, Request("203.0.0.9", set));
         }
 
         /// <summary>
@@ -558,6 +595,7 @@ namespace VerifiedXCore.Tests
         [InlineData(true)]
         public async Task Signing_starts_from_any_caller_do_not_take_the_room_a_ceremonys_bodies_of_the_same_kind_need(bool fromValidators)
         {
+            using var key = new CeremonyKey(_sessionId);
             const int Signing = FrostRequestBodyLimits.SigningBodyBytes;
             var sourcesToFill = (int)(FrostRequestBodyLimits.CountedSigningPerKindBytes / FrostRequestBodyLimits.CountedSigningPerSourceBytes);
             var validators = Enumerable.Range(1, sourcesToFill + 2).Select(i => $"198.51.100.{i}").ToArray();
@@ -575,6 +613,7 @@ namespace VerifiedXCore.Tests
                 context.Request.Method = "POST";
                 context.Request.Path = path;
                 context.Request.ContentLength = bytes;
+                if (path == _round2) key.Sign(context, bytes); // the leader's set, signed for this validator in headers
                 context.Request.Body = new MemoryStream(new byte[bytes]);
                 var request = FrostRequestBodyLimits.Bound(context, async () =>
                 {

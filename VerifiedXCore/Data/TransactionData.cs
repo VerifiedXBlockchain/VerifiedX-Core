@@ -879,6 +879,8 @@ namespace VerifiedXCore.Data
             long readUsed = 0;
             var readLeftSenders = new HashSet<string>(StringComparer.Ordinal);
             var readHeight = (Globals.LastBlock?.Height ?? 0) + 1;
+            // As the block sums it: a stored body's read counts once (Globals.StoredReadOncePerBlockHeight).
+            using var poolReads = VerifiedXCore.Trillium.ContractReadWork.BeginBlock();
 
             if(sizedMempoolList.Count() > 0)
             {
@@ -890,7 +892,8 @@ namespace VerifiedXCore.Data
                         var queuedTxExist = queuedMempoolTxList.Exists(x => x.Hash == tx.Hash);
 
                         if (!txExist && !queuedTxExist && readRoom != long.MaxValue
-                            && (readLeftSenders.Contains(tx.FromAddress ?? "") || (readUsed >= readRoom && LedgerIntegrityRules.MayReadContractCode(tx, readHeight))))
+                            && (readLeftSenders.Contains(tx.FromAddress ?? "")
+                                || (readUsed >= readRoom && LedgerIntegrityRules.MayReadContractCode(tx, readHeight) && !LedgerIntegrityRules.ReadsOnlyCountedBodies(tx, readHeight))))
                         {
                             readLeftSenders.Add(tx.FromAddress ?? "");
                             Interlocked.Increment(ref _leftForReadsForTests);
@@ -1371,17 +1374,21 @@ namespace VerifiedXCore.Data
                                     var isCraftedIntoBlock = await HasTxBeenCraftedIntoBlock(tx);
                                     (bool, string) txVerify;
                                     long txReadUnits;
-                                    using (var readWork = VerifiedXCore.Trillium.ContractReadWork.Begin())
+                                    var readWork = VerifiedXCore.Trillium.ContractReadWork.Begin();
+                                    try
                                     {
                                         txVerify = await TransactionValidatorService.VerifyTX(tx);
                                         txReadUnits = readWork.Units;
                                     }
+                                    finally { readWork.Dispose(); }
+                                    if (!txVerify.Item1) readWork.GiveBackBodies();     // not in the block: its reads are not counted there
                                     // Its contract reads take from the block's allowance; one that does not fit what is left
                                     // waits in the pool for a later block, with the sender's later ones.
                                     if (txVerify.Item1 && txReadUnits > 0 && readRoom != long.MaxValue)
                                     {
                                         if (txReadUnits > readRoom - readUsed)
                                         {
+                                            readWork.GiveBackBodies();
                                             // And the allowance counts as spent: verifying each later one only to find it does not
                                             // fit either would read the whole pool again.
                                             readUsed = readRoom;
