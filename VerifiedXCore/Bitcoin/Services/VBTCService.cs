@@ -85,6 +85,20 @@ namespace VerifiedXCore.Bitcoin.Services
         }
 
         /// <summary>
+        /// What a request builder checks before it returns a withdrawal to sign, so it never hands out one the chain refuses: from
+        /// Globals.WithdrawalMinimumHeight a watched vault gives at least Attestation.BtcWithdrawals.MinRequestSats (the block
+        /// rule, BtcWithdrawals.Refusal), and the amount covers the fee floor at the vault's own payout minimum.
+        /// </summary>
+        public static string? WithdrawalRequestFloorError(decimal amount, long feeRate, string context, string? scUID)
+        {
+            var sats = (long)(amount * Attestation.BtcAttestBalance.SatsPerBtc);
+            if (amount > 0M && (Globals.LastBlock?.Height ?? 0) + 1 >= Globals.WithdrawalMinimumHeight
+                && sats < Attestation.BtcWithdrawals.MinRequestSats && Attestation.BtcAttestBalance.IsAttestedVault(scUID))
+                return $"{context}: a withdrawal takes at least {Attestation.BtcWithdrawals.MinRequestSats} sats from each vault it draws on; this one takes {sats} sats.";
+            return GetWithdrawalFeeFloorError(amount, feeRate, context, MinWithdrawalPayoutSats(scUID));
+        }
+
+        /// <summary>
         /// The smallest payout a withdrawal from this vault may leave after the fee: a vault the chain watches refuses a
         /// request that leaves less than <see cref="Attestation.BtcCanonicalWithdrawal.DustSats"/> (BtcWithdrawals.Refusal),
         /// a legacy vault's send path <see cref="TaprootDustSats"/>. The request builders check against it, so they do not
@@ -1544,7 +1558,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 var concurrencyActive = WithdrawalConcurrencyActive(NextBlockHeight);
                 if (concurrencyActive)
                 {
-                    var floorError = GetWithdrawalFeeFloorError(amount, feeRate, "vBTC V2 withdrawal request", MinWithdrawalPayoutSats(scUID));
+                    var floorError = WithdrawalRequestFloorError(amount, feeRate, "vBTC V2 withdrawal request", scUID);
                     if (floorError != null)
                         return (false, floorError);
                 }
@@ -1780,7 +1794,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 {
                     foreach (var allocation in allocations)
                     {
-                        var floorError = GetWithdrawalFeeFloorError(allocation.Amount, feeRate, $"Withdrawal share from contract {allocation.SCUID}", MinWithdrawalPayoutSats(allocation.SCUID));
+                        var floorError = WithdrawalRequestFloorError(allocation.Amount, feeRate, $"Withdrawal share from contract {allocation.SCUID}", allocation.SCUID);
                         if (floorError != null)
                             return (false, $"{floorError} (The total was split across {allocations.Count} contracts; each share pays its own Bitcoin fee.)", allocations);
                     }
@@ -1988,7 +2002,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     return (false, "Input amounts cannot have more than 8 decimal places for multi-contract vBTC withdrawal.");
                 if (concurrencyActive)
                 {
-                    var floorError = GetWithdrawalFeeFloorError(input.Amount, feeRate, $"Multi-contract vBTC withdrawal input {input.SCUID}", MinWithdrawalPayoutSats(input.SCUID));
+                    var floorError = WithdrawalRequestFloorError(input.Amount, feeRate, $"Multi-contract vBTC withdrawal input {input.SCUID}", input.SCUID);
                     if (floorError != null)
                         return (false, floorError);
                 }

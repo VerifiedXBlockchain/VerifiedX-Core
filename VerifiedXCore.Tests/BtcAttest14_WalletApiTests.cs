@@ -593,6 +593,38 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// From WithdrawalMinimumHeight a request takes at least BtcWithdrawals.MinRequestSats from each watched vault. Both raw
+        /// builders refuse one below it before anything is signed (the chain would refuse it after), and build one at it.
+        /// </summary>
+        [Fact]
+        public async Task FromTheMinimumHeight_TheRawWithdrawalBuilders_RefuseARequestBelowTheMinimum_BeforeItIsSigned()
+        {
+            var prior = Globals.WithdrawalMinimumHeight;
+            try
+            {
+                await Start();
+                var vault = await CreateVault(H1 + 1);
+                await Deposit(vault.Script, 150_000);
+                Globals.WithdrawalMinimumHeight = Tip + 1;
+
+                async Task<JObject> Single(decimal amount) => JObject.Parse(await _api.GetRawRequestWithdrawalTxData(new VBTCWithdrawalPayload
+                    { SmartContractUID = vault.Uid, RequestorAddress = Minter.Address, BTCAddress = BtcDest, Amount = amount, FeeRate = 10 }));
+                async Task<JObject> Multi(decimal amount) => JObject.Parse(await _api.GetRawRequestWithdrawalMultiTxData(new VBTCWithdrawalMultiRawPayload
+                    { RequestorAddress = Minter.Address, BTCAddress = BtcDest, TotalAmount = amount, FeeRate = 10 }));
+                foreach (var build in new Func<decimal, Task<JObject>>[] { Single, Multi })
+                {
+                    var refused = await build(0.00009999M);
+                    Assert.False((bool)refused["Success"]!, refused.ToString());
+                    Assert.Contains("at least 10000 sats from each vault", (string)refused["Message"]!);
+                    Assert.Null(refused["Hash"]);
+                    var atMinimum = await build(0.0001M);
+                    Assert.True((bool)atMinimum["Success"]!, atMinimum.ToString());
+                }
+            }
+            finally { Globals.WithdrawalMinimumHeight = prior; }
+        }
+
+        /// <summary>
         /// A caller that polls the multi-vault completion route records a payout when a share reads as a success. A
         /// share that was closed and refunded was not paid, and must not read as one.
         /// </summary>
