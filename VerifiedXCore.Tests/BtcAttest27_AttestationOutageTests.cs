@@ -427,5 +427,50 @@ namespace VerifiedXCore.Tests
             Assert.Contains(back.Address, ValidatorSeats.SetInForceAt(Tip + 1)!.Members);
             Assert.False(BtcReportOutage.IsSuspended(back.Address));
         }
+
+        /// <summary>
+        /// A seat suspended for an outage that then leaves (here its bond ends) took its record with it only from the height.
+        /// Below it the record stayed for good, so every report block walked the epochs since the suspension for it, and the
+        /// address still counted as suspended for the outage. A record left from before the height goes with the next report
+        /// mined from it.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ASeatThatLeavesWhileSuspendedForAnOutage_TakesItsRecordWithIt_FromTheHeight(bool rule)
+        {
+            var prior = Globals.OutageRowsBoundHeight;
+            try
+            {
+                Globals.OutageRowsBoundHeight = rule ? H1 : long.MaxValue;
+                await Start();
+                var vault = await CreateVault(H1 + 1);
+                var at = Deposited(vault.Script);
+                await Mine(Stalled(ReportOf(at), Honest));
+                await AdvanceTo(First);
+                var gone = Withholders.First();
+                Assert.Equal(SeatState.Suspended, StateOf(gone));
+                Assert.True(BtcReportOutage.IsSuspended(gone.Address, Tip + 1));
+
+                var bonds = DbContext.DB_BtcAttest.GetCollection<ValidatorBondRow>(ValidatorBond.Collection);
+                var bond = bonds.FindById(gone.Address)!;
+                bond.FundedSinceHeight = 2;                                                // its bond ended and was funded anew: it left
+                bonds.Update(bond);
+                await AdvanceTo(Second);
+                Assert.Equal(SeatState.Out, StateOf(gone));
+                Assert.Equal(!rule, BtcReportOutage.IsSuspended(gone.Address));            // the record stayed only below the height
+                Assert.Equal(!rule, BtcReportOutage.IsSuspended(gone.Address, Tip + 1));
+                if (rule) return;
+
+                // The height comes after it left: the next report mined takes the record left before it away.
+                Globals.OutageRowsBoundHeight = Tip + 1;
+                Assert.False(BtcReportOutage.IsSuspended(gone.Address, Tip + 1));
+                await Mine(Signed(ReportOf(at), Honest));
+                Assert.False(BtcReportOutage.IsSuspended(gone.Address));
+                foreach (var w in Withholders.Skip(1))
+                    Assert.True(BtcReportOutage.IsSuspended(w.Address, Tip + 1));          // the seats still suspended keep theirs
+            }
+            finally { Globals.OutageRowsBoundHeight = prior; }
+        }
     }
 }

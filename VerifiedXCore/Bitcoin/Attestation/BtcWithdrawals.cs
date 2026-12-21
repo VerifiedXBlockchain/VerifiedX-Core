@@ -42,6 +42,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
         // ── Rules checked by VerifyTX ───────────────────────────────────────────────────────────────────────
 
         /// <summary>
+        /// The least a withdrawal request takes from each watched vault it draws on, from Globals.WithdrawalMinimumHeight:
+        /// 10,000 sats (0.0001 BTC). Below it the Bitcoin fee takes most of a payout anyway.
+        /// </summary>
+        public const long MinRequestSats = 10_000;
+
+        /// <summary>
         /// Why a withdrawal transaction is refused on a vault the chain watches; null when it is not refused here
         /// (other vaults, other types, or a transaction these rules allow). Judged for the block at <paramref name="atHeight"/>,
         /// the next one when not given.
@@ -82,9 +88,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         var feeRate = data["FeeRate"]?.ToObject<long?>() ?? 0;
                         if (feeRate > BtcCanonicalWithdrawal.MaxFeeRate)
                             return $"A withdrawal's fee rate is at most {BtcCanonicalWithdrawal.MaxFeeRate} sat/vB; this one names {feeRate}.";
+                        var judgedAt = atHeight ?? (Globals.LastBlock?.Height ?? 0) + 1;
                         foreach (var (vault, amount) in outflows)
                         {
                             var sats = (long)(amount * BtcAttestBalance.SatsPerBtc);
+                            // From WithdrawalMinimumHeight each part waits as a row the retry passes read every block: a part
+                            // too small to cost its requester anything held made those passes grow for almost nothing.
+                            if (judgedAt >= Globals.WithdrawalMinimumHeight && sats < MinRequestSats)
+                                return $"A withdrawal takes at least {MinRequestSats} sats from each vault it draws on; this one takes {sats} sats from vault {vault}.";
                             long fee;
                             try { fee = checked(BtcCanonicalWithdrawal.VSize(1) * feeRate); }
                             catch (OverflowException) { return "The withdrawal's fee rate is out of range."; }

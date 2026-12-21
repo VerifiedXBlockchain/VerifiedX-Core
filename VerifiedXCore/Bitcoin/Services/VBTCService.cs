@@ -85,6 +85,20 @@ namespace VerifiedXCore.Bitcoin.Services
         }
 
         /// <summary>
+        /// What a request builder checks before it returns a withdrawal to sign, so it never hands out one the chain refuses: from
+        /// Globals.WithdrawalMinimumHeight a watched vault gives at least Attestation.BtcWithdrawals.MinRequestSats (the block
+        /// rule, BtcWithdrawals.Refusal), and the amount covers the fee floor at the vault's own payout minimum.
+        /// </summary>
+        public static string? WithdrawalRequestFloorError(decimal amount, long feeRate, string context, string? scUID)
+        {
+            var sats = (long)(amount * Attestation.BtcAttestBalance.SatsPerBtc);
+            if (amount > 0M && (Globals.LastBlock?.Height ?? 0) + 1 >= Globals.WithdrawalMinimumHeight
+                && sats < Attestation.BtcWithdrawals.MinRequestSats && Attestation.BtcAttestBalance.IsAttestedVault(scUID))
+                return $"{context}: a withdrawal takes at least {Attestation.BtcWithdrawals.MinRequestSats} sats from each vault it draws on; this one takes {sats} sats.";
+            return GetWithdrawalFeeFloorError(amount, feeRate, context, MinWithdrawalPayoutSats(scUID));
+        }
+
+        /// <summary>
         /// The smallest payout a withdrawal from this vault may leave after the fee: a vault the chain watches refuses a
         /// request that leaves less than <see cref="Attestation.BtcCanonicalWithdrawal.DustSats"/> (BtcWithdrawals.Refusal),
         /// a legacy vault's send path <see cref="TaprootDustSats"/>. The request builders check against it, so they do not
@@ -310,6 +324,11 @@ namespace VerifiedXCore.Bitcoin.Services
             if (_vbtcV2ContractCache.TryGetValue(scState.SmartContractUID, out var cached) && cached.DataDigest == digest && cached.Plain == plain
                 && (cached.Budgeted || !budgeted) && (cached.RunLimited || !runLimited))
                 return cached.IsV2;
+            // From Globals.StoredReadOncePerBlockHeight a body is read once in a block for this check too, whichever contract
+            // names it: a later check there takes the first answer (a failure's too, which is not cached), and runs nothing.
+            var onceKey = VerifiedXCore.Services.LedgerIntegrityRules.StoredReadOnce() ? $"v2|{plain}|{digest}" : null;
+            if (onceKey != null && VerifiedXCore.Trillium.ContractReadWork.TryAnswered(onceKey, out var answered) && answered is bool knownV2)
+                return knownV2;
 
             bool isV2;
             try
@@ -333,11 +352,13 @@ namespace VerifiedXCore.Bitcoin.Services
                 ErrorLogUtility.LogError($"IsVbtcV2Contract: contract {scState.SmartContractUID} could not be decompiled: {ex.Message}",
                     "VBTCService.IsVbtcV2Contract()");
                 DecompileFailureSettled(FailureKey("v2", scState.SmartContractUID, digest, ex));
+                if (onceKey != null) VerifiedXCore.Trillium.ContractReadWork.NoteFirstRead(onceKey, 0, false);
                 return false; // not cached: asked again next time, or once a settled failure's hold lapses
             }
 
             DecompileSucceededFor(failureKey, runLimited);
             _vbtcV2ContractCache[scState.SmartContractUID] = (digest, plain, budgeted, runLimited, isV2);
+            if (onceKey != null) VerifiedXCore.Trillium.ContractReadWork.NoteFirstRead(onceKey, 0, isV2);
             return isV2;
         }
 
@@ -367,11 +388,17 @@ namespace VerifiedXCore.Bitcoin.Services
             var budgeted = VerifiedXCore.Trillium.ContractReadScope.IsOpen; // as for V2
             var runLimited = ReadIsRunLimited;
             var failureKey = FailureKey("v1", scState.SmartContractUID, digest);
+            // From Globals.StoredReadOncePerBlockHeight a timeless body is read once in a block, whichever contract names it: a
+            // later check there takes the answer the first gave (a failure's too), and runs and counts nothing.
+            var onceKey = RuleHeight >= Globals.PathAuditRulesHeight ? VerifiedXCore.Services.LedgerIntegrityRules.V1ReadKey(digest) : null;
+            if (onceKey != null && VerifiedXCore.Services.LedgerIntegrityRules.StoredReadOnce()
+                && VerifiedXCore.Trillium.ContractReadWork.TryAnswered(onceKey, out var answered) && answered is bool knownV1)
+                return knownV1;
             if (_vbtcV1ContractCache.TryGetValue(scState.SmartContractUID, out var cached) && cached.DataDigest == digest
                 && (cached.ReadAt == null || cached.ReadAt == VerifiedXCore.Services.ContractClock.HeightNow())
                 && (cached.Budgeted || !budgeted) && (cached.RunLimited || !runLimited))
             {
-                VerifiedXCore.Services.LedgerIntegrityRules.CountStoredRead(cached.Units);
+                VerifiedXCore.Services.LedgerIntegrityRules.CountStoredRead(cached.Units, onceKey, cached.IsV1);
                 return cached.IsV1;
             }
 
@@ -392,11 +419,11 @@ namespace VerifiedXCore.Bitcoin.Services
                 var failedAt = VerifiedXCore.Services.ContractClock.HeightHandedSince(mark);
                 if (failedAt == null || (failedAt == heightBefore && VerifiedXCore.Services.ContractClock.HeightNow() == heightBefore))
                     DecompileFailureSettled(FailureKey("v1", scState.SmartContractUID, digest, ex), failedAt);
-                VerifiedXCore.Services.LedgerIntegrityRules.CountStoredRead(units); // the work a failed read spent counts too
+                VerifiedXCore.Services.LedgerIntegrityRules.CountStoredRead(units, onceKey, false); // the work a failed read spent counts too
                 return false; // not cached: asked again next time, or once a settled failure's hold lapses
             }
             DecompileSucceededFor(failureKey, runLimited);
-            VerifiedXCore.Services.LedgerIntegrityRules.CountStoredRead(units);
+            VerifiedXCore.Services.LedgerIntegrityRules.CountStoredRead(units, onceKey, isV1);
 
             // Kept only when it was read at one height: outside a block the tip can move while the code runs.
             var readAt = VerifiedXCore.Services.ContractClock.HeightHandedSince(mark);
@@ -1544,7 +1571,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 var concurrencyActive = WithdrawalConcurrencyActive(NextBlockHeight);
                 if (concurrencyActive)
                 {
-                    var floorError = GetWithdrawalFeeFloorError(amount, feeRate, "vBTC V2 withdrawal request", MinWithdrawalPayoutSats(scUID));
+                    var floorError = WithdrawalRequestFloorError(amount, feeRate, "vBTC V2 withdrawal request", scUID);
                     if (floorError != null)
                         return (false, floorError);
                 }
@@ -1780,7 +1807,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 {
                     foreach (var allocation in allocations)
                     {
-                        var floorError = GetWithdrawalFeeFloorError(allocation.Amount, feeRate, $"Withdrawal share from contract {allocation.SCUID}", MinWithdrawalPayoutSats(allocation.SCUID));
+                        var floorError = WithdrawalRequestFloorError(allocation.Amount, feeRate, $"Withdrawal share from contract {allocation.SCUID}", allocation.SCUID);
                         if (floorError != null)
                             return (false, $"{floorError} (The total was split across {allocations.Count} contracts; each share pays its own Bitcoin fee.)", allocations);
                     }
@@ -1988,7 +2015,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     return (false, "Input amounts cannot have more than 8 decimal places for multi-contract vBTC withdrawal.");
                 if (concurrencyActive)
                 {
-                    var floorError = GetWithdrawalFeeFloorError(input.Amount, feeRate, $"Multi-contract vBTC withdrawal input {input.SCUID}", MinWithdrawalPayoutSats(input.SCUID));
+                    var floorError = WithdrawalRequestFloorError(input.Amount, feeRate, $"Multi-contract vBTC withdrawal input {input.SCUID}", input.SCUID);
                     if (floorError != null)
                         return (false, floorError);
                 }

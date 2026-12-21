@@ -1754,6 +1754,60 @@ namespace VerifiedXCore
         public static long ExitCancelBeforePinHeight = long.MaxValue;
         public const long ExitCancelBeforePinTestnetHeight = 420_700L;
         /// <summary>
+        /// From this height a withdrawal request takes at least Bitcoin.Attestation.BtcWithdrawals.MinRequestSats from each
+        /// watched vault it draws on. Each request waits as a row that every block's retry passes read. At a few hundred sats
+        /// of escrow each, hundreds of thousands of them held for their window made those passes take tens of seconds,
+        /// for under a bitcoin that came back on expiry.
+        /// Unset (long.MaxValue) on mainnet. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long WithdrawalMinimumHeight = long.MaxValue;
+        public const long WithdrawalMinimumTestnetHeight = 420_700L;
+        /// <summary>
+        /// From this height an S3C vault that changes hands has its open move closed as it changes hands, also when a reserve's
+        /// delayed transfer settles (Bitcoin.Attestation.BtcVaultKeys.CloseMoveOnChangeOfHands): the set it named stays authorised only for a key it
+        /// made on another branch, and the vault's current owner opens its own move. Left open, a move came back to life
+        /// when its opener owned the vault again, and the set it named before could finish it.
+        /// Unset (long.MaxValue) on mainnet. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long MoveClosedOnChangeOfHandsHeight = long.MaxValue;
+        public const long MoveClosedOnChangeOfHandsTestnetHeight = 420_700L;
+        /// <summary>
+        /// From this height a block's start tries a vault's held-back withdrawals (BtcWithdrawals.HeldInTurn) in an order the
+        /// height turns, as it already turns the vaults, not highest fee rate first. A requester filing an unbuildable request at
+        /// the highest rate every block put it first in its vault every block, and its failed read spent the block's budget,
+        /// so the vault's other held withdrawals were never tried until they expired.
+        /// Unset (long.MaxValue) on mainnet. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long HeldRowsTurnHeight = long.MaxValue;
+        public const long HeldRowsTurnTestnetHeight = 420_700L;
+        /// <summary>
+        /// From this height an S3C vault's move request and re-key share no block only with a change of its owner that block
+        /// apply makes: a Transfer() or TokenContractOwnerChange() call is one only in a transaction whose functions apply runs
+        /// (LedgerIntegrityRules.ContractFunctionTypes). The same text in a plain payment's Data, which changes nothing, held
+        /// the owner's move out of every block it was in. Unset (long.MaxValue) on mainnet. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long OwnerChangeTypesHeight = long.MaxValue;
+        public const long OwnerChangeTypesTestnetHeight = 420_700L;
+        /// <summary>
+        /// From this height a stored contract body's read counts toward a block's read work (StoredBodyReadCountHeight) once in
+        /// the block. A later read of the same body in that block counts nothing; the producer counts the same way, and a
+        /// transaction it leaves out gives its bodies back. Counted at every read, every transaction naming a vault cost a whole
+        /// vault read, so a block took about ninety of them, and a few heavy mints queued first held every later one out.
+        /// Unset (long.MaxValue) on mainnet. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long StoredReadOncePerBlockHeight = long.MaxValue;
+        public const long StoredReadOncePerBlockTestnetHeight = 420_700L;
+        /// <summary>
+        /// From this height a seat's attestation-outage record (Bitcoin.Attestation.BtcReportOutage) speaks only for the
+        /// suspension it was written at. It goes when its seat leaves that suspension (out, or a request to leave served), as
+        /// it already did on a return. A seat counts as suspended for the outage only while it is still suspended at that
+        /// height. A record kept past an exit made every report block walk the epochs since its suspension for good. A later
+        /// suspension of the same address for its own silence was kept on the Base list and held every new seat.
+        /// Unset (long.MaxValue) on mainnet. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long OutageRowsBoundHeight = long.MaxValue;
+        public const long OutageRowsBoundTestnetHeight = 420_700L;
+        /// <summary>
         /// From this checkpoint the finality commitment takes the committed collections by a set hash kept up to date by the rows
         /// written since the checkpoint before (Services.CheckpointAccumulator), not by reading every row at every checkpoint, whose
         /// work grew with every account ever made. The first checkpoint from the height chains from nothing.

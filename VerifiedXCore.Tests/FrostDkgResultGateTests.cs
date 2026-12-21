@@ -256,9 +256,12 @@ namespace VerifiedXCore.Tests
                 var flooder = Led();
                 var other = Led();
 
-                // The flooding leader's distinct reads are counted as its own up to its part, and past it with their network.
-                for (var i = 0; i < FrostReadAuth.MaxRememberedPerCaller; i++)
-                    Assert.Equal("leader:" + flooder.Leader, FrostStartup.ResultAskSource(flooder.Session, neighbour, flooder.Read(), flooder.Session.SessionId));
+                // The flooding leader's distinct reads are counted as its own up to the session's count of its checks (two
+                // a read: the read's signature and the one naming this validator), and past it with their network.
+                var asLeader = 0;
+                while (FrostStartup.ResultAskSource(flooder.Session, neighbour, flooder.Read(), flooder.Session.SessionId) == "leader:" + flooder.Leader)
+                    Assert.True(++asLeader <= FrostSignatureChecks.ChecksPerSessionSignerAMinute);
+                Assert.True(asLeader >= FrostSignatureChecks.ChecksPerSessionSignerAMinute / 2, $"{asLeader}");
                 var network = FrostStartup.ResultAskSource(flooder.Session, neighbour, new HeaderDictionary(), flooder.Session.SessionId);
                 Assert.Equal(network, FrostStartup.ResultAskSource(flooder.Session, neighbour, flooder.Read(), flooder.Session.SessionId));
 

@@ -157,6 +157,14 @@ namespace VerifiedXCore.Tests
             Assert.Equal(StatusCodes.Status503ServiceUnavailable, send("203.0.250.9", "/frost/sign/start", Signing));
         }
 
+        /// <summary>The address the <paramref name="i"/>th bad signature into a network's count is sent from: one address uses only a few of it.</summary>
+        private static string Spread(string ip, int i)
+        {
+            var bytes = IPAddress.Parse(ip).GetAddressBytes();
+            bytes[^1] = (byte)(bytes[^1] + i / FrostSignatureChecks.FailuresPerAddressAMinute);
+            return new IPAddress(bytes).ToString();
+        }
+
         private static bool NetworkHasChecksLeft(string ip)
         {
             var source = new FrostSignatureChecks.Source("net:" + RemoteIp.Group(IPAddress.Parse(ip)), Shared: false);
@@ -280,7 +288,7 @@ namespace VerifiedXCore.Tests
 
             for (var i = 0; i < FrostSignatureChecks.FailuresPerSourceAMinute; i++)
             {
-                Assert.Equal(status, Request(limits, sender, "/frost/sign/start", Signing, Bad(), out var read));
+                Assert.Equal(status, Request(limits, Spread(sender, i), "/frost/sign/start", Signing, Bad(), out var read));
                 Assert.False(read[0], $"{what}: the body was read");
             }
             // Each one cost the network a check: it has none left this minute. Another network's are its own.
@@ -347,7 +355,7 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(StatusCodes.Status403Forbidden, Request(limits, "203.0.113.50", path, size, Round2Headers(session, leader: "xNotTheLeader"), out var wrongRead));
                 Assert.False(wrongRead[0]);
                 for (var i = 2; i < FrostSignatureChecks.FailuresPerSourceAMinute; i++)
-                    Assert.Equal(StatusCodes.Status403Forbidden, Request(limits, "203.0.113.50", path, size, Round2Headers(session, leader: "xNotTheLeader")));
+                    Assert.Equal(StatusCodes.Status403Forbidden, Request(limits, Spread("203.0.113.50", i), path, size, Round2Headers(session, leader: "xNotTheLeader")));
                 Assert.False(NetworkHasChecksLeft("203.0.113.50"));
 
                 // The leader's own: read, in its own part.

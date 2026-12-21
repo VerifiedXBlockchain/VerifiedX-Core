@@ -4151,7 +4151,14 @@ namespace VerifiedXCore.Data
             var oldOwner = contract?.OwnerAddress;
             if (contract != null && !string.IsNullOrEmpty(oldOwner) && !string.IsNullOrEmpty(newOwner) && oldOwner != newOwner
                 && VerifiedXCore.Bitcoin.Attestation.BtcAttestBalance.IsAttestedVault(contract.SmartContractUID))
+            {
                 lock (_ownerChangesThisBlock) _ownerChangesThisBlock.Add((contract.SmartContractUID, oldOwner));
+                // From MoveClosedOnChangeOfHandsHeight (the block being applied, or the one a reserve's delayed transfer settles
+                // after) an S3C vault changing hands has its open move closed as it changes: a move and a change of its owner
+                // never share a block, and a settled transfer comes after its block's transactions.
+                if (StateWriteContext.StatusHeight >= Globals.MoveClosedOnChangeOfHandsHeight)
+                    VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.CloseMoveOnChangeOfHands(contract.SmartContractUID);
+            }
             if (!VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.HasRows(contract) || string.IsNullOrEmpty(oldOwner) || string.IsNullOrEmpty(newOwner) || oldOwner == newOwner) return;
             if (!VerifiedXCore.Bitcoin.Attestation.BtcAttestBalance.IsAttestedVault(contract!.SmartContractUID)) return;
             var position = VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Balance(contract, oldOwner);
