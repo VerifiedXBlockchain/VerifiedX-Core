@@ -48,12 +48,12 @@ namespace VerifiedXCore.Tests
             StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei
             {
                 Key = Sender, Balance = 100M, Nonce = 0,
-                TokenAccounts = new List<TokenAccount> { TokenAccount.CreateTokenAccount(TokenX, "X", "X", 1000M, 2) },
+                TokenAccounts = new List<TokenAccount> { TokenAccount.CreateTokenAccount(TokenX, "X", "X", 1000M, 2, 0) },
             });
             StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei
             {
                 Key = Recipient, Balance = 100M, Nonce = 0,
-                TokenAccounts = new List<TokenAccount> { TokenAccount.CreateTokenAccount(TokenX, "X", "X", 5M, 2) },
+                TokenAccounts = new List<TokenAccount> { TokenAccount.CreateTokenAccount(TokenX, "X", "X", 5M, 2, 0) },
             });
         }
 

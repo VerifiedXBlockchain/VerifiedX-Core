@@ -290,6 +290,37 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The producer sizes a sale completion's stored read from the sold contract's header, which carries its code, and not
+        /// from its full state, which builds every ledger row the contract has (a vault's whole ledger). The units are the
+        /// ones the block counts.
+        /// </summary>
+        [Fact]
+        public async Task TheProducersSizingOfASaleCompletion_ReadsTheSoldContractsHeader_AndCountsWhatTheBlockCounts()
+        {
+            var prior = Globals.StoredBodyReadCountHeight;
+            var priorHook = SmartContractStateTrei.HeaderReadForTests;
+            try
+            {
+                var uid = NewUid();
+                Stored(EvolvingWithRoyalty(uid, "for sale"), uid, _minter.Address, listed: true);
+                var sale = SaleComplete(uid);
+                TipAtGate();
+                Globals.StoredBodyReadCountHeight = Gate;
+                var counted = await BlockUnits(sale, Gate);
+
+                var headerReads = new List<string>();
+                SmartContractStateTrei.HeaderReadForTests = headerReads.Add;
+                Assert.Equal(counted, LedgerIntegrityRules.StoredReadUnitsAsJudged(sale, Gate));
+                Assert.Contains(uid, headerReads);
+            }
+            finally
+            {
+                SmartContractStateTrei.HeaderReadForTests = priorHook;
+                Globals.StoredBodyReadCountHeight = prior;
+            }
+        }
+
+        /// <summary>
         /// The rewrite rules read a stored body's features and keep what they read by the body's digest: from the height the
         /// read's units count toward the block whether this node read the body or answered from what it kept, so a node
         /// that read it before sums the block as one that never did. The producer counts the same.

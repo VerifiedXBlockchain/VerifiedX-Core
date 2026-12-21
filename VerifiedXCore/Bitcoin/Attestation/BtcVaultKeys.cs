@@ -960,6 +960,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // swept to the vault's current key: recording it pays none of its holders.)
             if (s3c && siblingOf == null && !string.Equals(replaced.MoveRequestedBy, vault.OwnerAddress, StringComparison.Ordinal))
                 return "This move was opened by an earlier owner of the vault; its owner now opens its own.";
+            // ... and the vault is not changing hands: its key is not replaced under a sale, a delayed transfer or a recovery's
+            // handover (the owner it is handed to opens its own move).
+            if (s3c && siblingOf == null && ChangingHandsRefusal(rekey.ContractUID) is { } changingHands)
+                return changingHands;
             if (s3c && siblingOf == null && !string.Equals(proof.Owner, vault.OwnerAddress, StringComparison.Ordinal))
                 return "An S3C vault's new key is made in a ceremony its owner leads.";
             // A key made on another branch names the owner that named its set and led its ceremony there, which may be an
@@ -1177,6 +1181,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 // A move an earlier owner opened is not finished for the vault's owner now: a key made by it is refused.
                 if (!string.Equals(key.MoveRequestedBy, vault.OwnerAddress, StringComparison.Ordinal))
                     return "this move was opened by an earlier owner of the vault; its owner now opens its own";
+                // Nor while the vault is changing hands: a key made then is refused.
+                if (ChangingHandsRefusal(vaultUid) is { } changingHands) return changingHands;
             }
             if (requiredThresholdPercent != rekeyPercent)
                 return $"a re-key's ceremony uses a threshold of {rekeyPercent}%";

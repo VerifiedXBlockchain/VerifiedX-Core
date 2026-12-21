@@ -185,22 +185,50 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>
         /// At a block's start (from Globals.VaultPinBudgetHeight): the withdrawals the last block held back are tried again,
-        /// themselves only and in the order of every retry, within this block's budget and before this block's own requests.
-        /// Waiting only for the retry of every waiting withdrawal (every BtcAttestRules.TakeRetryBlocks blocks), a vault of
-        /// many coins was fixed a few withdrawals a pass, and the rest of a long queue reached its expiry and was refunded
-        /// instead of paid. Not every waiting row of their vaults: one that cannot be built, ahead of them by its fee rate,
-        /// would spend the block's budget on its own failed read every block and hold them back again.
+        /// themselves only, within this block's budget and before this block's own requests. Waiting only for the retry of
+        /// every waiting withdrawal (every BtcAttestRules.TakeRetryBlocks blocks), a vault of many coins was fixed a few
+        /// withdrawals a pass, and the rest of a long queue reached its expiry and was refunded instead of paid. Not every
+        /// waiting row of their vaults: one that cannot be built, ahead of them by its fee rate, would spend the block's budget
+        /// on its own failed read every block and hold them back again.
+        /// They are tried vault by vault (<see cref="HeldInTurn"/>), not by fee rate alone: a vault whose every try spends the
+        /// budget (many coins) and whose requester asked the highest rate was tried first every block, so the withdrawals of
+        /// every other vault were held again until they expired. Once the budget is spent, the rest are only settled by a
+        /// payment Bitcoin already shows for them, as before, and stay held for the next block.
         /// </summary>
         private static void RetryHeldByPinBudget(long vfxHeight, LiteDatabase? db)
         {
             if (_pinBudget == null || vfxHeight % BtcAttestRules.TakeRetryBlocks == 0) return; // that block retries every waiting row
             using (RetryReadsOnce(db))
-                foreach (var held in InTurn(BtcAttestStore.WithdrawalsHeldByPinBudget(db).Where(w => !w.IsBridgeExit)))
+                foreach (var held in HeldInTurn(BtcAttestStore.WithdrawalsHeldByPinBudget(db).Where(w => !w.IsBridgeExit), vfxHeight))
                 {
                     BeginRowReads();
+                    if (PinBudgetSpent(vfxHeight, db))
+                    {
+                        VaultShortfall? figure = null;
+                        if (held.State == VaultWithdrawalState.Waiting && !string.IsNullOrEmpty(held.DestinationScriptHex))
+                            ClaimRememberedPayment(held, vfxHeight, db, ref figure);
+                        continue;
+                    }
                     TryPin(held, vfxHeight, db);
                 }
         }
+
+        /// <summary>
+        /// The order a block's start tries held-back withdrawals in: each vault's first in turn (<see cref="InTurn"/>), then each
+        /// vault's second, and so on. The vaults of one round are in an order the block's height fixes (a digest of the height
+        /// and the vault), the same on every node and different from one block to the next, so no vault, and no requester of
+        /// many withdrawals, is first in every block.
+        /// </summary>
+        internal static IEnumerable<VaultWithdrawalRow> HeldInTurn(IEnumerable<VaultWithdrawalRow> held, long vfxHeight) =>
+            held.GroupBy(w => w.SmartContractUID ?? "", StringComparer.Ordinal)
+                .SelectMany(vault =>
+                {
+                    var turn = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+                        System.Text.Encoding.UTF8.GetBytes($"{vfxHeight}|{vault.Key}")));
+                    return InTurn(vault).Select((row, round) => (Row: row, Round: round, Turn: turn));
+                })
+                .OrderBy(x => x.Round).ThenBy(x => x.Turn, StringComparer.Ordinal).ThenBy(x => x.Row.Ref, StringComparer.Ordinal)
+                .Select(x => x.Row);
 
         /// <summary>Tests only: what this block's budget has counted (-1 with none open).</summary>
         internal static long PinBudgetUsedForTests => _pinBudget?.Used ?? -1;
