@@ -823,7 +823,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var address = Globals.ValidatorAddress;
                 if (string.IsNullOrEmpty(address)) return null;
                 var benched = BtcAttestStore.SignerSet(report.SignerEpoch)?.Benched?.Contains(address, StringComparer.Ordinal) ?? false;
-                var suspended = BtcReportOutage.Active((Globals.LastBlock?.Height ?? 0) + 1) && BtcReportOutage.IsSuspended(address);
+                var suspended = BtcReportOutage.Active((Globals.LastBlock?.Height ?? 0) + 1) && BtcReportOutage.IsSuspended(address, (Globals.LastBlock?.Height ?? 0) + 1);
                 if (!benched && !suspended) return null;
                 var account = AccountData.GetSingleAccount(address);
                 if (account == null) return null;
