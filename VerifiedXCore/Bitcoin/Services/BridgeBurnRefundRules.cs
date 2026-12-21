@@ -95,8 +95,12 @@ namespace VerifiedXCore.Bitcoin.Services
             if (refund.Reason == VBTCBridgeRefundState.MinPayoutExitFailedReason)
             {
                 if (height < Globals.ExitMinPayoutHeight) return "A failed exit with a minimum payout is refunded only from Globals.ExitMinPayoutHeight.";
-                var failed = FailedMinPayoutExit(refund.BurnId);
-                if (failed == null) return "This burn has no exit that carried a minimum payout and was failed by rule.";
+                var failed = ExpiredExit(refund.BurnId);
+                if (failed == null || (failed.MinPayoutSats <= 0 && height < Globals.ExpiredExitRefundHeight))
+                    return "This burn has no exit that carried a minimum payout and was failed by rule.";
+                // From ExpiredExitRefundHeight an exit with no least payout that expired counts too, once the burn has waited
+                // as long as one no plan can pay (its attestation's age, which a new exit of it does not restart).
+                if (failed.MinPayoutSats <= 0 && AttestationWaitRefusal(refund.BurnId, vfxExit: false, height) is { } waits) return waits;
                 if (failed.AmountSats != refund.AmountSats) return $"The failed exit was for {failed.AmountSats} sats; the whole burn is refunded.";
                 if (!string.IsNullOrEmpty(failed.BaseBurner) && !string.Equals(failed.BaseBurner, refund.Burner, StringComparison.OrdinalIgnoreCase))
                     return $"The failed exit's burner was {failed.BaseBurner}; its burn is refunded to that address.";
@@ -213,9 +217,19 @@ namespace VerifiedXCore.Bitcoin.Services
             return null;
         }
 
-        /// <summary>The exit recorded for the burn when it carried the holder's least payout and was failed by rule (expired), else null.</summary>
-        public static VBTCBridgeBtcExitState? FailedMinPayoutExit(string burnId) =>
-            VBTCBridgeBtcExitState.GetByBurnHash(burnId) is { IsFailedRecord: true, MinPayoutSats: > 0 } failed
+        /// <summary>
+        /// The exit recorded for the burn when it was failed by rule (expired) and is refunded for it at <paramref name="height"/>:
+        /// one that carried the holder's least payout, or from <see cref="Globals.ExpiredExitRefundHeight"/> any, once the burn's
+        /// attestation is <see cref="Globals.NoPlanRefundWaitBlocks"/> old. Else null. The casters ask it with the validators' rule.
+        /// </summary>
+        public static VBTCBridgeBtcExitState? FailedMinPayoutExit(string burnId, long height) =>
+            ExpiredExit(burnId) is { } failed
+            && (failed.MinPayoutSats > 0 || (height >= Globals.ExpiredExitRefundHeight && AttestationWaitRefusal(burnId, vfxExit: false, height) == null))
+                ? failed : null;
+
+        /// <summary>The burn's latest exit, when it expired by rule (no part fixed on coins within the window); null otherwise.</summary>
+        private static VBTCBridgeBtcExitState? ExpiredExit(string burnId) =>
+            VBTCBridgeBtcExitState.GetByBurnHash(burnId) is { IsFailedRecord: true } failed
             && (failed.BtcTxHash ?? "").StartsWith(VBTCBridgeBtcExitState.FailedMarkerPrefix + "expired", StringComparison.Ordinal)
                 ? failed : null;
 

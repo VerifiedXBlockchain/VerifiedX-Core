@@ -176,6 +176,7 @@ namespace VerifiedXCore
             Globals.StalledReportEvidenceHeight = Globals.IsTestNet ? Globals.StalledReportEvidenceTestnetHeight : Globals.StalledReportEvidenceHeight;
             Globals.CommitmentFormatV3Height = Globals.IsTestNet ? Globals.CommitmentFormatV3TestnetHeight : Globals.CommitmentFormatV3Height;
             Globals.ExitHolderControlHeight = Globals.IsTestNet ? Globals.ExitHolderControlTestnetHeight : Globals.ExitHolderControlHeight;
+            Globals.ExpiredExitRefundHeight = Globals.IsTestNet ? Globals.ExpiredExitRefundTestnetHeight : Globals.ExpiredExitRefundHeight;
             Globals.TokenEntryBoundHeight = Globals.IsTestNet ? Globals.TokenEntryBoundTestnetHeight : Globals.TokenEntryBoundHeight;
             Globals.ExitCancelBeforePinHeight = Globals.IsTestNet ? Globals.ExitCancelBeforePinTestnetHeight : Globals.ExitCancelBeforePinHeight;
             Globals.CommitmentAccumulatorHeight = Globals.IsTestNet ? Globals.CommitmentAccumulatorTestnetHeight : Globals.CommitmentAccumulatorHeight;
@@ -717,6 +718,7 @@ namespace VerifiedXCore
             Globals.StalledReportEvidenceHeight = CustomTestNetReportV3RulesHeight;
             Globals.CommitmentFormatV3Height = CustomTestNetReportV3RulesHeight;
             Globals.ExitHolderControlHeight = CustomTestNetReportV3RulesHeight;
+            Globals.ExpiredExitRefundHeight = CustomTestNetReportV3FollowUpRulesHeight;
             Globals.TokenEntryBoundHeight = CustomTestNetReportV3FollowUpRulesHeight; // a rule for writes Marigold already makes
             Globals.ExitCancelBeforePinHeight = CustomTestNetReportV3FollowUpRulesHeight; // a tightening of a rule Marigold already runs
             Globals.CommitmentAccumulatorHeight = CustomTestNetReportV3RulesHeight;
