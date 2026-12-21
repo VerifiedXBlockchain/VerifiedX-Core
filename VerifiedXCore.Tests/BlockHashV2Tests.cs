@@ -133,6 +133,60 @@ namespace VerifiedXCore.Tests
             finally { Globals.BlockHashV2Height = prior; }
         }
 
+        /// <summary>
+        /// No signature list counts as an empty one, as the block store reads a missing list back: the run digest is the same,
+        /// and a block carrying a record with no list has, read back from the store, the hash it was made with.
+        /// </summary>
+        [Fact]
+        public async Task FromTheHeight_ARecordWithNoSignatureList_HashesAsAnEmptyOne_AndKeepsItsHashThroughTheBlockStore()
+        {
+            var prior = Globals.BlockHashV2Height;
+            try
+            {
+                await Start();
+                Globals.MembershipChainHeight = Tip + 1;
+                Globals.BlockHashV2Height = Tip + 1;
+                CasterMembershipRecord Unsigned(List<RecordSignature>? signatures) => new() { RecordSeq = 4, RecordHash = "rh", Signatures = signatures! };
+                Assert.Equal(Block.MembershipRunDigestV2(new[] { Unsigned(new List<RecordSignature>()) }), Block.MembershipRunDigestV2(new[] { Unsigned(null) }));
+
+                var block = NextBlock(null, new List<CasterMembershipRecord> { Unsigned(null) });
+                var served = AsTheBlockStoreGivesItBack(block);
+                Assert.NotNull(served.MembershipRun![0].Signatures);                              // the store's reading: an empty list
+                Assert.Equal(block.Hash, served.GetBlockHash());
+            }
+            finally { Globals.BlockHashV2Height = prior; }
+        }
+
+        /// <summary>
+        /// A block with no transactions has an empty merkle root, which the block store would read back as none. Such a block
+        /// is never taken, so never stored or served: it carries no coinbase transaction, and block validation refuses it at
+        /// that check, whatever the hash version.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ABlockWithNoTransactions_IsRefusedAtTheCoinbaseCheck(bool fromTheHeight)
+        {
+            var prior = Globals.BlockHashV2Height;
+            try
+            {
+                await Start();
+                Globals.BlockHashV2Height = fromTheHeight ? Tip + 1 : long.MaxValue;
+                var block = NextBlock(null, null);
+                block.Transactions = new List<Transaction>();
+                block.NumOfTx = 0;
+                block.MerkleRoot = block.MerkleRootOf();
+                block.Hash = block.GetBlockHash();
+                block.ValidatorSignature = SignatureService.CreateSignature(block.Hash, Producer.Key, Producer.Pub);
+                Assert.Equal("", block.MerkleRoot);
+
+                var since = System.DateTime.UtcNow;
+                Assert.False(await BlockValidatorService.ValidateBlock(Relayed(block), false));
+                Assert.Equal(new[] { "BlockValidatorService.ValidateBlock()-12" }, StepsSince(since));
+            }
+            finally { Globals.BlockHashV2Height = prior; }
+        }
+
         [Fact]
         public async Task FromTheHeight_ABlockHashedTheOldWay_IsRefused_AndOneHashedTheNewWay_IsTaken()
         {
