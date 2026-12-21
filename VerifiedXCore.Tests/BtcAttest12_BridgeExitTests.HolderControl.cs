@@ -182,6 +182,45 @@ namespace VerifiedXCore.Tests
             finally { (Globals.ExitHolderControlHeight, BtcWithdrawalSigner.SettleBlocksOverride, Globals.ExitCancelBeforePinHeight) = prior; }
         }
 
+        /// <summary>
+        /// A report earlier in the cancel's own block brings the coins a waiting part needed and fixes it. Block validation judged
+        /// the cancel against the state before the block (the part waiting), and it still applies: a pin made in the cancel's
+        /// own block is exactly as deep as the cancel, which undoes it long before it could be signed.
+        /// </summary>
+        [Fact]
+        public async Task FromTheHeight_ACancelBesideAReportThatPinsTheWaitingPart_StillApplies()
+        {
+            var prior = (Globals.ExitHolderControlHeight, BtcWithdrawalSigner.SettleBlocksOverride, Globals.ExitCancelBeforePinHeight);
+            BtcWithdrawalSigner.SettleBlocksOverride = 10;
+            try
+            {
+                var (vault, lockId, burn) = await AHoldersBurn();
+                Globals.ExitCancelBeforePinHeight = Tip + 1;
+                await Mine(Request(vault, 0.001M));                                              // holds the vault's only coin
+                await Mine(HoldersExit(burn, (lockId, vault, 0.004M)));
+                Assert.Equal(VaultWithdrawalState.Waiting, Part(burn, vault).State);             // the part waits for coins
+
+                var cancel = Control(burn, BtcWithdrawals.CancelAction);
+                var (ok, why) = await Verify(cancel, Tip + 1);                                   // judged against the state before the block
+                Assert.True(ok, why);
+                var script = NBitcoin.Script.FromHex(BtcAttestStore.ScriptRowForVault(vault)!.ScriptHex);
+                var coinHeight = _btc.Mine(Pay(script, 500_000));
+                _btc.MineEmpty(BtcAttestRules.Depth);
+                var headers = _btc.HeaderHexes(BtcAttestStore.GetMeta()!.TipHeight + 1, coinHeight + BtcAttestRules.Depth);
+                var report = Signed(Assert.Single(BtcBlockScanner.BuildForward(_btc.Block(coinHeight), coinHeight, headers, BtcAttestRules.EpochOf(Tip + 1))));
+                Assert.True((await Verify(report, Tip + 1)).Ok);
+
+                await Apply(Tip + 1, report, cancel);                                            // the report fixes the part, then the cancel applies
+                var part = Part(burn, vault);
+                Assert.Equal(VaultWithdrawalState.Cancelled, part.State);
+                Assert.Contains(part.Pins, p => p.PinnedAtVfxHeight == Tip);                     // it was fixed in this block
+                Assert.All(part.Pins.SelectMany(p => p.Inputs), o => Assert.NotEqual(VaultCoinStatus.Pinned, BtcAttestStore.Coin(o)!.Status));
+                Assert.True(Record(burn).IsFailedRecord);
+                await RefusedInBlock(Control(burn, BtcWithdrawals.CancelAction), "cancelled this exit already");
+            }
+            finally { (Globals.ExitHolderControlHeight, BtcWithdrawalSigner.SettleBlocksOverride, Globals.ExitCancelBeforePinHeight) = prior; }
+        }
+
         [Fact]
         public async Task OnceAnExitsTransactionMayBeSigned_ItCanNoLongerBeCancelled_AndBelowTheHeightNoControlIsTaken()
         {
