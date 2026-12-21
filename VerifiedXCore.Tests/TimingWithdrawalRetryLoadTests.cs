@@ -258,10 +258,23 @@ namespace VerifiedXCore.Tests
             return clock.Elapsed.TotalMilliseconds;
         }
 
+        /// <summary>
+        /// The withdrawal steps of a block's start as the node's block start runs them (BtcAttestApply.OnBlockStart): the vault
+        /// figures first (built once, from the rows, at the first block that runs them), then the withdrawals. The figures
+        /// once built make every saved withdrawal row read its stored copy for the claims it holds (BtcAttestStore.SaveWithdrawal).
+        /// </summary>
         private static void BlockStart(long height)
         {
             Globals.LastBlock = new Block { Height = height - 1 };
+            VaultFigures.OnBlockStart(height);
             BtcWithdrawals.OnBlockStart(height);
+        }
+
+        /// <summary>The vault figures built from the seeded rows, as the first block start from their height builds them: not timed.</summary>
+        private static void BuildFigures()
+        {
+            VaultFigures.OnBlockStart(RetryHeight);
+            Assert.True(VaultFigures.Built());
         }
 
         /// <summary>
@@ -284,6 +297,7 @@ namespace VerifiedXCore.Tests
                 SeedVaults(vaults);
                 SeedWaiting(rows, vaults);
             });
+            BuildFigures();
             Assert.Equal(rows, Waiting());
             Note($"{rows:N0} waiting requests over {vaults:N0} vaults, seeded in {seeding / 1000:N1} s");
 
@@ -347,6 +361,7 @@ namespace VerifiedXCore.Tests
                 SeedWaiting(held, vaults);
                 SeedBudgetVault(budgetRequests, budget);
             });
+            BuildFigures();
             Note($"{held:N0} waiting requests over {vaults:N0} vaults and a vault of {budget:N0} free coins (the block's coin-read budget) with {budgetRequests} requests, seeded in {seeding / 1000:N1} s");
 
             var retry = Time(() => BlockStart(RetryHeight));
@@ -377,10 +392,11 @@ namespace VerifiedXCore.Tests
             // ahead of it in that order are tried in full and wait for coins; every other held request stays held.
             Assert.Equal(held + budgetRequests, Waiting());
             // Every held row is read. Each request tried in full but the budget vault's stops being held, and its vault's pinned
-            // row and that row's holder are read for the coins it might take; the budget vault has none.
+            // row and that row's holder are read for the coins it might take (the budget vault has none); each request tried in
+            // full, the budget vault's too, is saved with why it waits now, which reads its stored copy first.
             var triedInFull = heldAfter - heldNow - 1;
             Assert.InRange(triedInFull, 0, vaults);
-            Assert.Equal(heldAfter + 2L * triedInFull, rowsRead);
+            Assert.Equal(heldAfter + 2L * triedInFull + (triedInFull + 1), rowsRead);
         }
 
         /// <summary>
@@ -400,6 +416,7 @@ namespace VerifiedXCore.Tests
                 SeedVaults(1);
                 SeedWaiting(rows, 1);
             });
+            BuildFigures();
             var uid = Uid(0);
             Note($"{rows:N0} waiting requests on one vault, seeded in {seeding / 1000:N1} s");
             BlockStart(PlainHeight); // a report is applied inside a block, after its start opened the block's coin-read budget
