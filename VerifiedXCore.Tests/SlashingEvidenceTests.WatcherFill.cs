@@ -155,8 +155,8 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// One elector's records for 40 rungs of a stall's epoch (the tip stood two hours there, so all are open) fill the store;
-        /// past that it gives up its own highest rung. Another elector's text is kept, of a lower rung or a higher one, taking
-        /// the place of one of the filler's, and its second text pairs.
+        /// past that its records are not kept (it never pushes out its own). Another elector's text is kept, of a lower rung or a
+        /// higher one, taking the place of one of the filler's, and its second text pairs.
         /// </summary>
         [Fact]
         public async Task OneElectorsRecordsForManyRungs_KeepNoOtherElectorsTextOut()
@@ -204,8 +204,8 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// The same over several epochs, each a stall at its own block (each block dated two hours after its parent): one
-        /// elector's records for 40 rungs in every epoch fill the store and then give up its own oldest epoch's highest rung, so
-        /// the latest epoch's are what it holds. No other elector's text is kept out in any epoch, and each second text pairs.
+        /// elector's records for 40 rungs in every epoch fill the store, and past that are not kept (it never pushes out its
+        /// own), so the first epoch's are what it holds. No other elector's text is kept out in any epoch, and each second text pairs.
         /// </summary>
         [Fact]
         public async Task OneElectorsRecordsForManyRungsInManyEpochs_KeepNoOtherElectorsTextOut()
@@ -238,7 +238,7 @@ namespace VerifiedXCore.Tests
                         VreeElection.ContentRefusal(e.Epoch, e.Prev, SignedBy(e.Epoch.Build(e.Prev, rung, e.Effective), filler));
                 var kept = ElectionTexts(filler);
                 Assert.Equal(cap, kept.Count);
-                Assert.All(kept, x => Assert.Equal(elections.Last().Effective, x.EffectiveFromHeight));
+                Assert.All(kept, x => Assert.Equal(elections.First().Effective, x.EffectiveFromHeight));
 
                 // The culprit's two texts for rung 1, in the first epoch and in the last: each pairs, and the check takes it.
                 foreach (var e in new[] { elections.First(), elections.Last() })
