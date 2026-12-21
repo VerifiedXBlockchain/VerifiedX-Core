@@ -94,6 +94,16 @@ namespace VerifiedXCore.Services
             /// reads a missing field as null) and counts as kept earliest.
             /// </summary>
             public long? KeptAt { get; set; }
+            /// <summary>
+            /// Kept on a reading this node could not decide (VreeElection.NeverOpenedRefusal's undecided: no usable arrival times
+            /// of its own, and the block times read no such rung), and not ratified since. In a full store such texts give way
+            /// first, and a decided text of the same signer may take the place of one. A row kept before this field has none (the
+            /// store reads a missing field as null) and is read as undecided.
+            /// </summary>
+            public bool? Undecided { get; set; }
+
+            /// <summary>Whether the row counts as kept on an undecided reading (a row of an earlier version counts).</summary>
+            [BsonIgnore] public bool IsUndecided => Undecided != false && !Ratified;
         }
 
         /// <summary>
@@ -165,10 +175,10 @@ namespace VerifiedXCore.Services
         /// and the room of every epoch it holds texts of, added up (<see cref="EpochRoom"/>: every rung the epoch opened for
         /// every elector of it, the most it was read as), so the texts of every stall in the window fit, whatever text comes
         /// next. Only when it is full does a text take another's place: another signer holding more texts than the text's
-        /// signer would with it gives up the text it kept most recently (<see cref="GivingWay"/>). Otherwise a text of an epoch
-        /// this node read as opened, or of a record that ratified, takes the place of the same signer's newest text holding no
-        /// room (<see cref="NewestRoomless"/>), and any other text is not kept. A signer never pushes out a decided text of its
-        /// own, and one elector's texts never push out another's while it holds as many.
+        /// signer would with it gives up one of its own, undecided ones first (<see cref="GivingWay"/>). Otherwise a decided
+        /// text takes the place of the same signer's newest undecided text (<see cref="NewestUndecided"/>), and any other text
+        /// is not kept. A signer never pushes out a decided text of its own, and one elector's texts never push out another's
+        /// while it holds as many.
         /// </summary>
         public const int MaxElectionTexts = 4_096;
 
@@ -178,10 +188,12 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// The most rungs of one epoch kept for one elector, and the most room an epoch holds for each of its electors. Past it
         /// an elector's text for that epoch is compared with the one held for its rung, so a second text whose first is held
-        /// still pairs; a text for a rung below the highest the elector holds there takes that highest rung's place (it is at
-        /// least this cap, as the elector holds this many rungs), and a higher one is not kept, as past
-        /// <see cref="MaxFinalityVotes"/>: higher rungs of one elector do not grow the store, and only pairs at rungs from this
-        /// cap up can be lost. This rule is the elector's own, per epoch, and never changes the row count; the store-wide rule
+        /// still pairs; a text for a lower rung takes the place of the elector's highest held rung there that is at least this
+        /// cap and did not ratify, and otherwise is not kept, as past <see cref="MaxFinalityVotes"/>: higher rungs of one
+        /// elector do not grow the store. A held text below this cap, or a ratified one, is never removed. So a pair at a rung
+        /// below this cap is lost only when its first text arrives while the elector already holds this many rungs of the
+        /// epoch with none at or above the cap left unratified, that is only while it holds ratified texts at or above the cap,
+        /// at most one lower rung for each. This rule is the elector's own, per epoch, and never changes the row count; the store-wide rule
         /// for a full store (<see cref="GivingWay"/>) is asked only when a text would add a row. A rung opens every minute after
         /// five of stall, so this is over an hour of stall.
         /// </summary>
@@ -307,11 +319,12 @@ namespace VerifiedXCore.Services
             }
 
             /// <summary>An epoch read as having opened more rungs than before holds more room from now on.</summary>
-            public void Raise(string epoch, long cap)
+            public bool Raise(string epoch, long cap)
             {
-                if (!Epochs.TryGetValue(epoch, out var e) || cap <= e.Cap) return;
+                if (!Epochs.TryGetValue(epoch, out var e) || cap <= e.Cap) return false;
                 Room += cap - e.Cap;
                 Epochs[epoch] = (cap, e.Rows);
+                return true;
             }
         }
 
@@ -373,6 +386,7 @@ namespace VerifiedXCore.Services
             {
                 elections.EnsureIndex(x => x.EffectiveFromHeight);
                 elections.EnsureIndex(x => x.Signer);
+                elections.EnsureIndex(x => x.Epoch);
                 _electionsIndexedIn = db;
                 _tally = null;
             }
@@ -670,9 +684,10 @@ namespace VerifiedXCore.Services
                             // The text kept alone is the one this record ratified with: its epoch opened, whatever this node reads,
                             // and holds the room of the rungs it opened from now on (a text kept on an undecided reading held none).
                             first.Ratified = true;
-                            Tally(elections).Raise(epochHash, roomFor);
+                            first.Undecided = false;
                             first.EpochCap = Math.Max(first.EpochCap, roomFor);
                             elections.Update(first);
+                            RaiseRoom(elections, Tally(elections), epochHash, roomFor);
                         }
                         if (first == null)
                         {
@@ -682,24 +697,25 @@ namespace VerifiedXCore.Services
                             if (tally.RowsOf(sig.SignerAddress, epochHash) >= MaxElectionRungsPerElector)
                             {
                                 // At its cap in the epoch (nothing is held for this rung, so there was nothing to compare with): a
-                                // lower rung takes the place of the elector's highest rung held there that did not ratify, which
-                                // is at least the cap when no ratified text sits below it. A higher one is not kept, and a ratified
-                                // text never gives way. The row count is unchanged, so the store-wide rule below is not asked.
-                                var highest = SignersRows(elections, sig.SignerAddress).Where(x => x.Epoch == epochHash && !x.Ratified).OrderByDescending(x => x.Rung).FirstOrDefault();
+                                // lower rung takes the place of the elector's highest held rung there that is at least the cap and
+                                // did not ratify. A held text below the cap, and a ratified one, never gives way; with none to give,
+                                // the text is not kept. The row count is unchanged, so the store-wide rule below is not asked.
+                                var highest = SignersRows(elections, sig.SignerAddress)
+                                    .Where(x => x.Epoch == epochHash && !x.Ratified && x.Rung >= MaxElectionRungsPerElector).OrderByDescending(x => x.Rung).FirstOrDefault();
                                 if (highest == null || highest.Rung <= record.Rung) continue;
                                 elections.Delete(highest.Key);
                                 tally.Remove(highest.Signer ?? "", highest.Epoch ?? "");
-                                tally.Raise(epochHash, room);
+                                RaiseRoom(elections, tally, epochHash, room);
                             }
                             else
                             {
-                                tally.Raise(epochHash, room);
+                                RaiseRoom(elections, tally, epochHash, room);
                                 if (tally.Rows >= ElectionTextsCap(tally, tally.Epochs.ContainsKey(epochHash) ? 0 : room))
                                 {
-                                    // A text of an epoch this node read as opened, or of a record that ratified, may take the place of
-                                    // the same signer's newest text holding no room (kept on an undecided reading alone); a text
-                                    // holding no room never takes the place of one of the signer's own.
-                                    var giving = GivingWay(elections, tally, sig.SignerAddress) ?? (room > 0 ? NewestRoomless(elections, tally, sig.SignerAddress) : null);
+                                    // A decided text (of an epoch this node read as opened for its rung, or of a record that
+                                    // ratified) may take the place of the same signer's newest undecided text; an undecided text
+                                    // never takes the place of one of the signer's own.
+                                    var giving = GivingWay(elections, tally, sig.SignerAddress) ?? (!undecided || ratified ? NewestUndecided(elections, sig.SignerAddress) : null);
                                     if (giving == null) continue;
                                     elections.Delete(giving.Key);
                                     tally.Remove(giving.Signer ?? "", giving.Epoch ?? "");
@@ -710,7 +726,7 @@ namespace VerifiedXCore.Services
                                 Key = key, Signer = sig.SignerAddress, EffectiveFromHeight = record.EffectiveFromHeight,
                                 Record = JsonConvert.SerializeObject(bare), Signature = sig.Signature, Payload = payload, Rung = record.Rung, Ratified = ratified,
                                 Judged = true, Epoch = epochHash, EpochCap = Math.Max(room, tally.Epochs.TryGetValue(epochHash, out var held) ? held.Cap : 0),
-                                KeptAt = tally.NextKeptAt(),
+                                KeptAt = tally.NextKeptAt(), Undecided = undecided && !ratified,
                             });
                             tally.Add(sig.SignerAddress, epochHash, room);
                             continue;
@@ -736,12 +752,13 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// In a full store, the text that gives way to one of <paramref name="signer"/>: of another signer holding more texts
-        /// than <paramref name="signer"/> would with the new one, the one it kept most recently (rows kept before
+        /// than <paramref name="signer"/> would with the new one, its most recently kept undecided text; with none, its most
+        /// recently kept decided one that did not ratify; and only then its most recently kept ratified one (rows kept before
         /// <see cref="WatchedElection.KeptAt"/> count as kept earliest; among them, the oldest epoch's highest rung). None when
-        /// no other signer holds more: the new text is then kept only in place of one of the signer's own texts holding no room
-        /// (<see cref="NewestRoomless"/>, for a decided or ratified text), so a signer never pushes out a decided text of its
-        /// own, and a flood of one signer's texts only ever gives up its own latest rows, never one it kept before the flood.
-        /// Staleness is left to the window's prune.
+        /// no other signer holds more: the new text is then kept, if decided, only in place of one of the signer's own
+        /// undecided texts (<see cref="NewestUndecided"/>), so a signer never pushes out a decided text of its own. A flood of
+        /// one signer's undecided texts only ever gives up its own undecided rows, newest first, never a decided one it holds,
+        /// whatever traffic comes between its two texts. Staleness is left to the window's prune.
         /// </summary>
         private static WatchedElection? GivingWay(ILiteCollection<WatchedElection> elections, ElectionTally tally, string signer)
         {
@@ -749,18 +766,42 @@ namespace VerifiedXCore.Services
             var most = tally.Signers.Where(h => h.Key != signer).OrderByDescending(h => h.Value).ThenBy(h => h.Key, StringComparer.Ordinal).FirstOrDefault();
             if (most.Key == null || most.Value <= own) return null;
             return SignersRows(elections, most.Key)
-                .OrderByDescending(x => x.KeptAt ?? long.MinValue).ThenBy(x => x.EffectiveFromHeight).ThenByDescending(x => x.Rung).FirstOrDefault();
+                .OrderBy(x => x.IsUndecided ? 0 : x.Ratified ? 2 : 1)
+                .ThenByDescending(x => x.KeptAt ?? long.MinValue).ThenBy(x => x.EffectiveFromHeight).ThenByDescending(x => x.Rung).FirstOrDefault();
         }
 
         /// <summary>
-        /// <paramref name="signer"/>'s most recently kept text whose epoch holds no room in the store (kept on an undecided
-        /// reading alone) and that did not ratify, or none: what a text of an epoch this node read as opened, or of a record that
-        /// ratified, of the same signer takes the place of in a full store when nobody else gives way.
+        /// <paramref name="signer"/>'s most recently kept undecided text (<see cref="WatchedElection.IsUndecided"/>), or none:
+        /// what a decided text of the same signer takes the place of in a full store when nobody else gives way.
         /// </summary>
-        private static WatchedElection? NewestRoomless(ILiteCollection<WatchedElection> elections, ElectionTally tally, string signer) =>
-            SignersRows(elections, signer)
-                .Where(x => !x.Ratified && (tally.Epochs.TryGetValue(x.Epoch ?? "", out var e) ? e.Cap : 0) == 0)
+        private static WatchedElection? NewestUndecided(ILiteCollection<WatchedElection> elections, string signer) =>
+            SignersRows(elections, signer).Where(x => x.IsUndecided)
                 .OrderByDescending(x => x.KeptAt ?? long.MinValue).ThenBy(x => x.EffectiveFromHeight).ThenByDescending(x => x.Rung).FirstOrDefault();
+
+        /// <summary>
+        /// An epoch read as having opened more rungs holds more room from now on: in the tally, and on every row of the epoch
+        /// on disk, so the room counted again after a restart is the room held now, whichever of the epoch's rows remain.
+        /// </summary>
+        private static void RaiseRoom(ILiteCollection<WatchedElection> elections, ElectionTally tally, string epochHash, long cap)
+        {
+            if (!tally.Raise(epochHash, cap)) return;
+            foreach (var row in elections.Find(x => x.Epoch == epochHash).Where(x => x.EpochCap < cap).ToList())
+            {
+                row.EpochCap = cap;
+                elections.Update(row);
+            }
+        }
+
+        /// <summary>Test seam: the room the store holds for an epoch, as counted now (-1 when it holds no text of it).</summary>
+        internal static long ElectionEpochRoomForTests(string epochHash)
+        {
+            lock (ElectionLock)
+            {
+                var elections = Elections();
+                if (elections == null) return -1;
+                return Tally(elections).Epochs.TryGetValue(ConsensusMessageFormatter.NormalizeHash(epochHash), out var e) ? e.Cap : -1;
+            }
+        }
 
         /// <summary>
         /// Every text the store holds of <paramref name="signer"/>, read through the signer index: the epoch, rung and the rest
