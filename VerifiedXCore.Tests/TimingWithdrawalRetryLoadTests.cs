@@ -37,7 +37,7 @@ namespace VerifiedXCore.Tests
     ///
     /// The small cases run in the normal suite. The large ones are a measurement and run only when asked: VFX_TIMING=1 runs
     /// 10,000 and 100,000 requests, VFX_TIMING=max also 1,000,000, VFX_TIMING=1000000 that size alone. Without it they return
-    /// at once. The database is made under TMPDIR (1,000,000 requests take about 2 GB).
+    /// at once. The database is made under TMPDIR (1,000,000 requests take about 4 GB).
     /// </summary>
     [Collection("DbContextSequential")]
     public class TimingWithdrawalRetryLoadTests : IDisposable
