@@ -663,6 +663,39 @@ namespace VerifiedXCore.Tests
             finally { Globals.S3CVaultMoveHeight = prior; }
         }
 
+        /// <summary>
+        /// A plain payment naming the vault in a Transfer() call in its Data changes no owner when applied, but it counted as a
+        /// change of the vault's owner and held the owner's move (or the re-key) out of its block, every block it was sent in.
+        /// From the height only a transaction whose functions block apply runs counts; a real Transfer() of the vault still does.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task APlainPaymentNamingTheVault_HoldsNoMoveOutOfItsBlock_FromTheHeight(bool rule)
+        {
+            var prior = (Globals.S3CVaultMoveHeight, Globals.OwnerChangeTypesHeight);
+            try
+            {
+                var vault = await S3CVaultAndANewPool();
+                Globals.S3CVaultMoveHeight = Tip + 1;
+                Globals.OwnerChangeTypesHeight = rule ? Tip + 1 : long.MaxValue;
+                var move = MoveBy(Minter, vault);
+                VfxTx Call(TransactionType type, string data) => new() { TransactionType = type, FromAddress = Signers[2].Address, ToAddress = Signers[1].Address, Hash = Guid.NewGuid().ToString("N"), Data = data };
+                var payment = Call(TransactionType.TX, $"[{{\"Function\":\"Transfer()\",\"ContractUID\":\"{vault}\"}}]");
+                var transfer = Call(TransactionType.NFT_TX, $"[{{\"Function\":\"Transfer()\",\"ContractUID\":\"{vault}\"}}]");
+
+                var state = new BtcAttestBlockRules.State();
+                Assert.True(BtcAttestBlockRules.TryRegister(payment, state).Ok);
+                Assert.Equal(rule, BtcAttestBlockRules.TryRegister(move, state).Ok);                          // held out below the height only
+                Assert.Equal(rule ? 2 : 1, VerifiedXCore.Data.TransactionData.ClosingPasses(new List<VfxTx> { payment, move }).Count); // as the producer keeps them
+
+                var real = new BtcAttestBlockRules.State();
+                Assert.True(BtcAttestBlockRules.TryRegister(transfer, real).Ok);
+                Assert.Equal(BtcAttestBlockRules.MoveAndOwnerChangeReason, BtcAttestBlockRules.TryRegister(move, real).Reason); // a real change of owner still does
+            }
+            finally { (Globals.S3CVaultMoveHeight, Globals.OwnerChangeTypesHeight) = prior; }
+        }
+
         /// <summary>A block producer keeps one of a move request and a re-key of the same vault, as block validation does.</summary>
         [Fact]
         public async Task TheProducer_KeepsOneOfAMoveRequestAndARekeyOfOneVault()

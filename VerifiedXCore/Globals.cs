@@ -1754,6 +1754,14 @@ namespace VerifiedXCore
         public static long ExitCancelBeforePinHeight = long.MaxValue;
         public const long ExitCancelBeforePinTestnetHeight = 420_700L;
         /// <summary>
+        /// From this height an S3C vault's move request and re-key share no block only with a change of its owner that block
+        /// apply makes: a Transfer() or TokenContractOwnerChange() call is one only in a transaction whose functions apply runs
+        /// (LedgerIntegrityRules.ContractFunctionTypes). The same text in a plain payment's Data, which changes nothing, held
+        /// the owner's move out of every block it was in. Unset (long.MaxValue) on mainnet. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long OwnerChangeTypesHeight = long.MaxValue;
+        public const long OwnerChangeTypesTestnetHeight = 420_700L;
+        /// <summary>
         /// From this checkpoint the finality commitment takes the committed collections by a set hash kept up to date by the rows
         /// written since the checkpoint before (Services.CheckpointAccumulator), not by reading every row at every checkpoint, whose
         /// work grew with every account ever made. The first checkpoint from the height chains from nothing.
