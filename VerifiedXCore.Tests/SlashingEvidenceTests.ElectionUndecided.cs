@@ -659,11 +659,11 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// The cost of an elector's text at its cap: the store reads all of that signer's rows through the signer index (the
-        /// epoch is filtered after). With 4,032 rows of one elector held, one text at its cap reads 4,032 rows.
+        /// The cost of an elector's text at its cap: the rung that gives way is found in the store's count (by signer and
+        /// epoch), not by reading the signer's rows. With 4,032 rows of one elector held, one text at its cap reads none of them whole.
         /// </summary>
         [Fact]
-        public async Task AnElectorsTextAtItsCap_ReadsAllOfItsRows()
+        public async Task AnElectorsTextAtItsCap_ReadsNoneOfItsRowsWhole()
         {
             const int cap = EvidenceWatcher.MaxElectionRungsPerElector, otherEpochs = 62;
             var restore = SchemeTwo();
@@ -696,8 +696,8 @@ namespace VerifiedXCore.Tests
                     await Probe(SignedBy(Passing(stall + 1, 0, 0), elector));
                     clock.Stop();
                     Assert.Contains(ElectionTexts(elector), x => x.Rung == 0 && x.EffectiveFromHeight == stall + 1);
-                    Assert.Equal(rows, EvidenceWatcher.ElectionRowsReadForTests - before);
-                    Console.WriteLine($"[cost] one text at its cap with {rows} rows of its elector held: {EvidenceWatcher.ElectionRowsReadForTests - before} rows read, {clock.ElapsedMilliseconds} ms for the probe");
+                    Assert.Equal(0, EvidenceWatcher.ElectionRowsReadForTests - before);
+                    Console.WriteLine($"[cost] one text at its cap with {rows} rows of its elector held: {EvidenceWatcher.ElectionRowsReadForTests - before} rows read whole, {clock.ElapsedMilliseconds} ms for the probe");
                 });
             }
             finally { restore(); }
@@ -1012,6 +1012,67 @@ namespace VerifiedXCore.Tests
                 });
             }
             finally { restore(); }
+        }
+        /// <summary>
+        /// The tally's picks are the picks made by reading a signer's rows whole, on the same store: a store of three signers'
+        /// texts of every standing (undecided, decided, ratified; kept before KeptAt and after; several epochs and rungs,
+        /// above the cap too), and after each of 200 random changes (texts kept, given way, ratified, a restart).
+        /// </summary>
+        [Fact]
+        public async Task TheTallysPicks_AreThePicksMadeByReadingTheRows()
+        {
+            const int cap = EvidenceWatcher.MaxElectionRungsPerElector;
+            await StartTheChain(3);
+            EvidenceWatcher.ForgetForTests();
+            var random = new Random(951);
+            var signers = new[] { "xSignerA", "xSignerB", "xSignerC" };
+            var epochs = Enumerable.Range(0, 4).Select(i => Hash(70_000 + i)).ToArray();
+            var store = DbContext.DB_Config.GetCollection<EvidenceWatcher.WatchedElection>(EvidenceWatcher.ElectionCollection);
+            var raw = DbContext.DB_Config.GetCollection(EvidenceWatcher.ElectionCollection);
+            EvidenceWatcher.WatchedElection Row(int n) => new()
+            {
+                Key = $"cmp|{n}", Signer = signers[random.Next(signers.Length)], EffectiveFromHeight = 100 + random.Next(5), Record = "{}", Signature = "x", Payload = "x",
+                Rung = random.Next(cap + 20), Ratified = random.Next(4) == 0, Judged = true, Epoch = epochs[random.Next(epochs.Length)], EpochCap = random.Next(3) * 8,
+                KeptAt = random.Next(5) == 0 ? null : random.Next(1_000), Undecided = random.Next(3) switch { 0 => null, 1 => true, _ => false },
+            };
+            void Compare()
+            {
+                foreach (var signer in signers.Append("xNobody"))
+                    foreach (var epoch in epochs)
+                    {
+                        var byTally = EvidenceWatcher.PicksByTallyForTests(signer, epoch);
+                        Assert.Equal(EvidenceWatcher.GivingWayByReadingForTests(signer), byTally.GivingWay);
+                        Assert.Equal(EvidenceWatcher.NewestUndecidedByReadingForTests(signer), byTally.NewestUndecided);
+                        Assert.Equal(EvidenceWatcher.CapSwapByReadingForTests(signer, epoch), byTally.CapSwap);
+                    }
+            }
+            for (var n = 0; n < 300; n++) store.Insert(Row(n));
+            foreach (var doc in raw.FindAll().Where((_, i) => i % 7 == 0).ToList()) { doc.Remove("KeptAt"); doc.Remove("Undecided"); raw.Update(doc); }
+            EvidenceWatcher.ForgetForTests();
+            Compare();
+
+            // Changes the tally sees as the watcher makes them, then compared again; and a restart now and then.
+            for (var step = 0; step < 200; step++)
+            {
+                var signer = signers[random.Next(signers.Length)];
+                var epoch = epochs[random.Next(epochs.Length)];
+                switch (random.Next(4))
+                {
+                    case 0:
+                        EvidenceWatcher.KeepForTests(Row(1_000 + step));
+                        break;
+                    case 1:
+                        EvidenceWatcher.GiveWayForTests(signer);
+                        break;
+                    case 2:
+                        EvidenceWatcher.RatifyOneForTests(signer);
+                        break;
+                    default:
+                        EvidenceWatcher.ForgetForTests();
+                        break;
+                }
+                Compare();
+            }
         }
     }
 }

@@ -275,9 +275,33 @@ namespace VerifiedXCore.Services
         private static LiteDatabase? _electionsReconciledIn;
 
         /// <summary>
-        /// What the election store holds, counted once as it opens and kept with every insert and delete (under
-        /// <see cref="ElectionLock"/>): the rows of each signer, and of each epoch with the room it holds for that epoch. Null
-        /// until counted.
+        /// Where a row stands in the order a signer gives way in (<see cref="GivingWay"/>): undecided texts first, then decided
+        /// ones that did not ratify, then ratified ones; within each, the most recently kept first (a row kept before
+        /// <see cref="WatchedElection.KeptAt"/> counts as kept earliest), then the oldest epoch, then the highest rung.
+        /// </summary>
+        internal readonly record struct GiveWayPlace(int Class, long KeptAt, long Height, int Rung, string Key)
+        {
+            public static GiveWayPlace Of(WatchedElection r) => new(r.IsUndecided ? 0 : r.Ratified ? 2 : 1, r.KeptAt ?? long.MinValue, r.EffectiveFromHeight, r.Rung, r.Key);
+        }
+
+        private sealed class GiveWayOrder : IComparer<GiveWayPlace>
+        {
+            public static readonly GiveWayOrder Instance = new();
+            public int Compare(GiveWayPlace a, GiveWayPlace b)
+            {
+                var c = a.Class.CompareTo(b.Class);
+                if (c == 0) c = b.KeptAt.CompareTo(a.KeptAt);
+                if (c == 0) c = a.Height.CompareTo(b.Height);
+                if (c == 0) c = b.Rung.CompareTo(a.Rung);
+                return c != 0 ? c : string.CompareOrdinal(a.Key, b.Key);
+            }
+        }
+
+        /// <summary>
+        /// What the election store holds, counted once as it opens and kept with every insert, delete and change of a row's
+        /// standing (under <see cref="ElectionLock"/>): the rows of each signer, and of each epoch with the room it holds for
+        /// that epoch; and, so that no text reads a signer's rows whole, each signer's rows in the order it gives way in and
+        /// each signer's rungs in each epoch. Null until counted.
         /// </summary>
         private sealed class ElectionTally
         {
@@ -295,7 +319,66 @@ namespace VerifiedXCore.Services
 
             public int RowsOf(string signer, string epoch) => _signerEpochs.TryGetValue((signer, epoch), out var n) ? n : 0;
 
-            public void Add(string signer, string epoch, long cap)
+            private readonly Dictionary<string, SortedSet<GiveWayPlace>> _places = new(StringComparer.Ordinal);
+            private readonly Dictionary<string, GiveWayPlace> _placeOf = new(StringComparer.Ordinal);
+            private readonly Dictionary<(string Signer, string Epoch), Dictionary<string, (int Rung, bool Ratified)>> _rungs = new();
+
+            /// <summary>A row was kept.</summary>
+            public void Add(WatchedElection row, long cap)
+            {
+                Add(row.Signer ?? "", row.Epoch ?? "", cap);
+                Place(row);
+            }
+
+            /// <summary>A row was deleted.</summary>
+            public void Remove(WatchedElection row)
+            {
+                Remove(row.Signer ?? "", row.Epoch ?? "");
+                Unplace(row.Key, row.Signer ?? "", row.Epoch ?? "");
+            }
+
+            /// <summary>A row's standing changed (it ratified).</summary>
+            public void Restand(WatchedElection row)
+            {
+                Unplace(row.Key, row.Signer ?? "", row.Epoch ?? "");
+                Place(row);
+            }
+
+            private void Place(WatchedElection row)
+            {
+                var (signer, epoch) = (row.Signer ?? "", row.Epoch ?? "");
+                var place = GiveWayPlace.Of(row);
+                _placeOf[row.Key] = place;
+                if (!_places.TryGetValue(signer, out var set)) _places[signer] = set = new SortedSet<GiveWayPlace>(GiveWayOrder.Instance);
+                set.Add(place);
+                if (!_rungs.TryGetValue((signer, epoch), out var rungs)) _rungs[(signer, epoch)] = rungs = new Dictionary<string, (int, bool)>(StringComparer.Ordinal);
+                rungs[row.Key] = (row.Rung, row.Ratified);
+            }
+
+            private void Unplace(string key, string signer, string epoch)
+            {
+                if (_placeOf.Remove(key, out var place) && _places.TryGetValue(signer, out var set) && set.Remove(place) && set.Count == 0) _places.Remove(signer);
+                if (_rungs.TryGetValue((signer, epoch), out var rungs) && rungs.Remove(key) && rungs.Count == 0) _rungs.Remove((signer, epoch));
+            }
+
+            /// <summary>The key of <paramref name="signer"/>'s row that gives way first, or null.</summary>
+            public string? FirstToGiveWay(string signer) => _places.TryGetValue(signer, out var set) && set.Count > 0 ? set.Min.Key : null;
+
+            /// <summary>The key of <paramref name="signer"/>'s most recently kept undecided row, or null.</summary>
+            public string? NewestUndecided(string signer) => _places.TryGetValue(signer, out var set) && set.Count > 0 && set.Min.Class == 0 ? set.Min.Key : null;
+
+            /// <summary>The key of <paramref name="signer"/>'s highest unratified rung in <paramref name="epoch"/> at or above <paramref name="atLeast"/>, or null.</summary>
+            public string? HighestUnratifiedRung(string signer, string epoch, int atLeast)
+            {
+                if (!_rungs.TryGetValue((signer, epoch), out var rungs)) return null;
+                string? key = null;
+                var best = int.MinValue;
+                foreach (var (k, (rung, ratified)) in rungs)
+                    if (!ratified && rung >= atLeast && (rung > best || (rung == best && string.CompareOrdinal(k, key) < 0))) (key, best) = (k, rung);
+                return key;
+            }
+
+            private void Add(string signer, string epoch, long cap)
             {
                 Signers[signer] = Signers.TryGetValue(signer, out var n) ? n + 1 : 1;
                 _signerEpochs[(signer, epoch)] = RowsOf(signer, epoch) + 1;
@@ -305,7 +388,7 @@ namespace VerifiedXCore.Services
                 Rows++;
             }
 
-            public void Remove(string signer, string epoch)
+            private void Remove(string signer, string epoch)
             {
                 if (Signers.TryGetValue(signer, out var n)) { if (n <= 1) Signers.Remove(signer); else Signers[signer] = n - 1; }
                 var inEpoch = RowsOf(signer, epoch);
@@ -337,7 +420,7 @@ namespace VerifiedXCore.Services
             // A text of an earlier version names no epoch (and the store reads an empty one back as none): its own group, no room.
             foreach (var row in elections.FindAll())
             {
-                tally.Add(row.Signer ?? "", row.Epoch ?? "", row.EpochCap);
+                tally.Add(row, row.EpochCap);
                 if (row.KeptAt is { } kept && kept > tally.LastKeptAt) tally.LastKeptAt = kept;
             }
             return _tally = tally;
@@ -692,6 +775,7 @@ namespace VerifiedXCore.Services
                             first.Undecided = false;
                             first.EpochCap = Math.Max(first.EpochCap, roomFor);
                             elections.Update(first);
+                            tally.Restand(first);
                             RaiseRoom(elections, tally, epochHash, roomFor, everyRow: true);
                         }
                         if (first == null)
@@ -705,11 +789,10 @@ namespace VerifiedXCore.Services
                                 // lower rung takes the place of the elector's highest held rung there that is at least the cap and
                                 // did not ratify. A held text below the cap, and a ratified one, never gives way; with none to give,
                                 // the text is not kept. The row count is unchanged, so the store-wide rule below is not asked.
-                                var highest = SignersRows(elections, sig.SignerAddress)
-                                    .Where(x => x.Epoch == epochHash && !x.Ratified && x.Rung >= MaxElectionRungsPerElector).OrderByDescending(x => x.Rung).FirstOrDefault();
+                                var highest = CapSwap(elections, tally, sig.SignerAddress, epochHash);
                                 if (highest == null || highest.Rung <= record.Rung) continue;
                                 elections.Delete(highest.Key);
-                                tally.Remove(highest.Signer ?? "", highest.Epoch ?? "");
+                                tally.Remove(highest);
                                 RaiseRoom(elections, tally, epochHash, room);
                             }
                             else
@@ -720,20 +803,21 @@ namespace VerifiedXCore.Services
                                     // A decided text (of an epoch this node read as opened for its rung, or of a record that
                                     // ratified) may take the place of the same signer's newest undecided text; an undecided text
                                     // never takes the place of one of the signer's own.
-                                    var giving = GivingWay(elections, tally, sig.SignerAddress) ?? (!undecided || ratified ? NewestUndecided(elections, sig.SignerAddress) : null);
+                                    var giving = GivingWay(elections, tally, sig.SignerAddress) ?? (!undecided || ratified ? NewestUndecided(elections, tally, sig.SignerAddress) : null);
                                     if (giving == null) continue;
                                     elections.Delete(giving.Key);
-                                    tally.Remove(giving.Signer ?? "", giving.Epoch ?? "");
+                                    tally.Remove(giving);
                                 }
                             }
-                            elections.Insert(new WatchedElection
+                            var kept = new WatchedElection
                             {
                                 Key = key, Signer = sig.SignerAddress, EffectiveFromHeight = record.EffectiveFromHeight,
                                 Record = JsonConvert.SerializeObject(bare), Signature = sig.Signature, Payload = payload, Rung = record.Rung, Ratified = ratified,
                                 Judged = true, Epoch = epochHash, EpochCap = Math.Max(room, tally.Epochs.TryGetValue(epochHash, out var held) ? held.Cap : 0),
                                 KeptAt = tally.NextKeptAt(), Undecided = undecided && !ratified,
-                            });
-                            tally.Add(sig.SignerAddress, epochHash, room);
+                            };
+                            elections.Insert(kept);
+                            tally.Add(kept, room);
                             continue;
                         }
                     }
@@ -770,18 +854,95 @@ namespace VerifiedXCore.Services
             var own = tally.Signers.TryGetValue(signer, out var n) ? n + 1 : 1;
             var most = tally.Signers.Where(h => h.Key != signer).OrderByDescending(h => h.Value).ThenBy(h => h.Key, StringComparer.Ordinal).FirstOrDefault();
             if (most.Key == null || most.Value <= own) return null;
-            return SignersRows(elections, most.Key)
-                .OrderBy(x => x.IsUndecided ? 0 : x.Ratified ? 2 : 1)
-                .ThenByDescending(x => x.KeptAt ?? long.MinValue).ThenBy(x => x.EffectiveFromHeight).ThenByDescending(x => x.Rung).FirstOrDefault();
+            return tally.FirstToGiveWay(most.Key) is { } key ? elections.FindById(key) : null;
         }
 
         /// <summary>
         /// <paramref name="signer"/>'s most recently kept undecided text (<see cref="WatchedElection.IsUndecided"/>), or none:
         /// what a decided text of the same signer takes the place of in a full store when nobody else gives way.
         /// </summary>
-        private static WatchedElection? NewestUndecided(ILiteCollection<WatchedElection> elections, string signer) =>
-            SignersRows(elections, signer).Where(x => x.IsUndecided)
-                .OrderByDescending(x => x.KeptAt ?? long.MinValue).ThenBy(x => x.EffectiveFromHeight).ThenByDescending(x => x.Rung).FirstOrDefault();
+        private static WatchedElection? NewestUndecided(ILiteCollection<WatchedElection> elections, ElectionTally tally, string signer) =>
+            tally.NewestUndecided(signer) is { } key ? elections.FindById(key) : null;
+
+        /// <summary>
+        /// At <paramref name="signer"/>'s cap in <paramref name="epochHash"/>: its highest held rung there at or above the cap
+        /// that did not ratify, or none (the rung a lower one takes the place of).
+        /// </summary>
+        private static WatchedElection? CapSwap(ILiteCollection<WatchedElection> elections, ElectionTally tally, string signer, string epochHash) =>
+            tally.HighestUnratifiedRung(signer, epochHash, MaxElectionRungsPerElector) is { } key ? elections.FindById(key) : null;
+
+        // ── The same choices made by reading the signer's rows whole, for tests to compare with the tally's ──────────────────
+
+        internal static string? GivingWayByReadingForTests(string signer)
+        {
+            lock (ElectionLock)
+            {
+                var elections = Elections()!;
+                var tally = Tally(elections);
+                var own = tally.Signers.TryGetValue(signer, out var n) ? n + 1 : 1;
+                var most = tally.Signers.Where(h => h.Key != signer).OrderByDescending(h => h.Value).ThenBy(h => h.Key, StringComparer.Ordinal).FirstOrDefault();
+                if (most.Key == null || most.Value <= own) return null;
+                return SignersRows(elections, most.Key)
+                    .OrderBy(x => x.IsUndecided ? 0 : x.Ratified ? 2 : 1)
+                    .ThenByDescending(x => x.KeptAt ?? long.MinValue).ThenBy(x => x.EffectiveFromHeight).ThenByDescending(x => x.Rung).ThenBy(x => x.Key, StringComparer.Ordinal).FirstOrDefault()?.Key;
+            }
+        }
+
+        internal static string? NewestUndecidedByReadingForTests(string signer)
+        {
+            lock (ElectionLock)
+                return SignersRows(Elections()!, signer).Where(x => x.IsUndecided)
+                    .OrderByDescending(x => x.KeptAt ?? long.MinValue).ThenBy(x => x.EffectiveFromHeight).ThenByDescending(x => x.Rung).ThenBy(x => x.Key, StringComparer.Ordinal).FirstOrDefault()?.Key;
+        }
+
+        internal static string? CapSwapByReadingForTests(string signer, string epochHash)
+        {
+            lock (ElectionLock)
+                return SignersRows(Elections()!, signer).Where(x => x.Epoch == epochHash && !x.Ratified && x.Rung >= MaxElectionRungsPerElector)
+                    .OrderByDescending(x => x.Rung).ThenBy(x => x.Key, StringComparer.Ordinal).FirstOrDefault()?.Key;
+        }
+
+        /// <summary>Test seams: a row kept, a signer's first row to give way deleted, a signer's row ratified, each as the watcher does it.</summary>
+        internal static void KeepForTests(WatchedElection row)
+        {
+            lock (ElectionLock) { var elections = Elections()!; var tally = Tally(elections); elections.Insert(row); tally.Add(row, row.EpochCap); }
+        }
+
+        internal static void GiveWayForTests(string signer)
+        {
+            lock (ElectionLock)
+            {
+                var elections = Elections()!;
+                var tally = Tally(elections);
+                if (tally.FirstToGiveWay(signer) is not { } key || elections.FindById(key) is not { } row) return;
+                elections.Delete(row.Key);
+                tally.Remove(row);
+            }
+        }
+
+        internal static void RatifyOneForTests(string signer)
+        {
+            lock (ElectionLock)
+            {
+                var elections = Elections()!;
+                var tally = Tally(elections);
+                if (elections.Find(x => x.Signer == signer).FirstOrDefault(x => !x.Ratified) is not { } row) return;
+                row.Ratified = true;
+                row.Undecided = false;
+                elections.Update(row);
+                tally.Restand(row);
+            }
+        }
+
+        internal static (string? GivingWay, string? NewestUndecided, string? CapSwap) PicksByTallyForTests(string signer, string epochHash)
+        {
+            lock (ElectionLock)
+            {
+                var elections = Elections()!;
+                var tally = Tally(elections);
+                return (GivingWay(elections, tally, signer)?.Key, NewestUndecided(elections, tally, signer)?.Key, CapSwap(elections, tally, signer, epochHash)?.Key);
+            }
+        }
 
         /// <summary>
         /// An epoch read as having opened more rungs holds more room from now on: in the tally, and on every row of the epoch
