@@ -97,7 +97,10 @@ namespace VerifiedXCore.Bitcoin.FROST
             // key in a signature made for this validator (one kept for delivering the start alone may be a copier's).
             var exempt = validator != null || fresh;
             var arrival = validator != null ? "via:" + text : "net:" + RemoteIp.Group(remote);
-            return own ? new Source("own:" + text, Shared: false, arrival, text, exempt) : new Source("net:" + RemoteIp.Group(remote), Shared: true, arrival, text);
+            // The operator at the machine (a connection placed as loopback) is one network of its own, as before: no
+            // address's part of it, and no address kept.
+            var exact = context.Features.Get<FrostConnectionLimits.Place>()?.Source == "loopback" ? null : text;
+            return own ? new Source("own:" + text, Shared: false, arrival, exact, exempt) : new Source("net:" + RemoteIp.Group(remote), Shared: true, arrival, exact);
         }
 
         /// <summary>
@@ -195,13 +198,9 @@ namespace VerifiedXCore.Bitcoin.FROST
         private static string? ShareKey(Source source) =>
             source.Network != null && source.Network.StartsWith("net:", StringComparison.Ordinal) ? "share:" + source.Network : null;
 
-        /// <summary>
-        /// The count of one address inside its network's, for a source counted by network. Not for this machine's own
-        /// addresses (loopback): the operator at the machine is one network of its own, as before.
-        /// </summary>
+        /// <summary>The count of one address inside its network's, for a source counted by network.</summary>
         private static string? AddressKey(Source source) =>
-            source.Exact != null && source.Key.StartsWith("net:", StringComparison.Ordinal)
-                && !(System.Net.IPAddress.TryParse(source.Exact, out var ip) && System.Net.IPAddress.IsLoopback(ip)) ? "addr:" + source.Exact : null;
+            source.Exact != null && source.Key.StartsWith("net:", StringComparison.Ordinal) ? "addr:" + source.Exact : null;
 
         /// <summary>
         /// Takes a place for one check of a signature from <paramref name="source"/>, or null when it has no room now. The
