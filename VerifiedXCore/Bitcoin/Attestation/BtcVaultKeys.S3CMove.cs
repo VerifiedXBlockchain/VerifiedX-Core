@@ -205,8 +205,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>
-        /// From Globals.MoveClosedOnChangeOfHandsHeight, at the end of a block in which the vault <paramref name="uid"/>
-        /// changed hands: the move an owner opened on its key is closed. The set it named joins the sets named before, so a key
+        /// From Globals.MoveClosedOnChangeOfHandsHeight, as the vault <paramref name="uid"/> changes hands (StateData's
+        /// CarryOwnerPosition, which every change of a vault's owner goes through): the move an owner opened on its key is closed. The set it named joins the sets named before, so a key
         /// it made on another branch is still recorded (MoveNamedBy), and nobody finishes the move for the vault's current key.
         /// The key stays due; its owner opens its own move, as a new owner does. Left open, a move came back when its opener
         /// owned the vault again, and the set it named finished it ahead of any new move in the block after.
