@@ -181,6 +181,12 @@ def run_round(dll, env, out, tag, classes, shards, weight, by_class):
         finished = res["totals"] and res["total"] >= sum(by_class[c] for c in g) and (code == 0 or res["failures"])
         # A class counts as reported only when every one of its tests was: a host that stopped mid-class leaves it out.
         res["unreported"] = [] if finished else [c for c in g if reported[c] < by_class[c]]
+        if not finished and not res["unreported"]:
+            # Every test's result was printed but the host did not end well (a nonzero exit with no failure, or no final
+            # totals): something after the last test, a teardown or a finalizer, stopped it. Its classes run again rather
+            # than the shard passing as if it had finished.
+            res["unreported"] = list(g)
+            res["crashed"] = True
         results.append(res)
     return results
 
@@ -273,10 +279,23 @@ def changed_classes(repo, base, known):
     text_of = {p: open(p, encoding="utf-8", errors="replace").read() for p in test_files}
     classes_in = {p: {c for c in declared.findall(t) if c in known} for p, t in text_of.items()}
 
+    # A type a test class derives from: its name after the colon of another type's declaration.
+    def derived_from(name):
+        return re.compile(r"\b(?:class|struct|record)\s+[A-Za-z_][A-Za-z0-9_<>, ]*:\s*(?:[A-Za-z0-9_.<>]+\s*,\s*)*"
+                          + re.escape(name) + r"\b")
+
     selected, types = set(), set()
     for f in files:
         path = os.path.join(repo, f)
         if f.startswith("VerifiedXCore.Tests/"):
+            own = set(top_level.findall(text_of.get(path, "")))
+            # Shared test code (a helper or fixture that is not itself a test class, or a base class other test classes
+            # derive from) can change what any test does: then every class runs.
+            shared = sorted(t for t in own if t not in known
+                            or any(q != path and derived_from(t).search(u) for q, u in text_of.items()))
+            if shared:
+                print(f"changed shared test code in {f} ({', '.join(shared)}): running every class")
+                return set(known)
             selected |= classes_in.get(path, set())
         elif f.startswith("VerifiedXCore/"):
             types |= set(top_level.findall(open(path, encoding="utf-8", errors="replace").read()))
