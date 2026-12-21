@@ -182,6 +182,31 @@ namespace VerifiedXCore.Tests
             finally { Globals.TokenEntryBoundHeight = prior; }
         }
 
+        /// <summary>
+        /// From TokenEntryBoundHeight a holder's entry carries the token's name and ticker cut to the deploy limits, never through
+        /// the middle of a character: a name whose 64th code unit starts a two-unit character is cut before it. Below the
+        /// height an entry carries them whole.
+        /// </summary>
+        [Fact]
+        public void FromTheHeight_AHoldersEntry_CutsTheNameAndTicker_NeverThroughACharacter()
+        {
+            var prior = Globals.TokenEntryBoundHeight;
+            try
+            {
+                Globals.TokenEntryBoundHeight = 100;
+                var name = new string('a', 63) + "\U0001F600" + new string('b', 500);           // a two-unit character at units 63 and 64
+                var ticker = new string('t', 15) + "\U0001F600";
+                var entry = TokenAccount.CreateTokenAccount("old", name, ticker, 1M, 0, 100);
+                Assert.Equal(new string('a', 63), entry.TokenName);
+                Assert.Equal(new string('t', 15), entry.TokenTicker);
+                var plain = TokenAccount.CreateTokenAccount("old", new string('n', 500), new string('t', 40), 1M, 0, 100);
+                Assert.Equal(LedgerIntegrityRules.MaxTokenNameLength, plain.TokenName.Length);
+                Assert.Equal(LedgerIntegrityRules.MaxTokenTickerLength, plain.TokenTicker.Length);
+                Assert.Equal(name, TokenAccount.CreateTokenAccount("old", name, ticker, 1M, 0, 99).TokenName);   // below the height: whole
+            }
+            finally { Globals.TokenEntryBoundHeight = prior; }
+        }
+
         /// <summary>A token's name and ticker are copied into every holder's account: bounded at deploy.</summary>
         [Fact]
         public async Task ATokensNameAndTicker_AreBoundedAtDeploy()

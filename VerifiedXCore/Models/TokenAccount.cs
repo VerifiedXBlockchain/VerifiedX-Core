@@ -31,6 +31,13 @@
             return tokenAccount;
         }
 
-        private static string Cut(string text, int length) => text != null && text.Length > length ? text.Substring(0, length) : text;
+        /// <summary>The first <paramref name="length"/> UTF-16 code units of <paramref name="text"/>, one fewer where the cut would split a character in two.</summary>
+        private static string Cut(string text, int length)
+        {
+            if (text == null || text.Length <= length) return text;
+            if (length > 0 && char.IsHighSurrogate(text[length - 1]) && char.IsLowSurrogate(text[length]))
+                length--;
+            return text.Substring(0, length);
+        }
     }
 }
