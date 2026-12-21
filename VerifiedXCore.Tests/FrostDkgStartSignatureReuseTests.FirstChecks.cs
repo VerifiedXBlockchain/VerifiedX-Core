@@ -1,0 +1,224 @@
+using System;
+using System.Linq;
+using System.Net;
+using System.Threading.Tasks;
+using Microsoft.AspNetCore.Http;
+using Newtonsoft.Json;
+using VerifiedXCore.Bitcoin.FROST;
+using VerifiedXCore.Bitcoin.FROST.Models;
+using VerifiedXCore.Utilities;
+using Xunit;
+
+namespace VerifiedXCore.Tests
+{
+    /// <summary>
+    /// The start and backup routes' first check past a used network count, and how long what it remembers is kept: an
+    /// address's part of its network's count is dropped once its minute ends, and the parts kept at once are bounded; a
+    /// second check from an address while its first is being made waits for it; a network's ceremonies hold at most its
+    /// places, which free after two minutes without a step. Driven through the FROST routes on a test server.
+    /// </summary>
+    public partial class FrostDkgStartSignatureReuseTests
+    {
+        private FrostSigningStartRequest JunkSigningStart(V signer)
+        {
+            var t = TimeUtil.GetTime();
+            var id = Guid.NewGuid().ToString();
+            return new FrostSigningStartRequest
+            {
+                SessionId = id, SmartContractUID = "vault-" + Guid.NewGuid().ToString("N") + ":1", LeaderAddress = Leader.Address, Timestamp = t,
+                LeaderSignature = SignedBy(signer, $"{id}.{Leader.Address}.{t}"),
+                SignerAddresses = Signers.Select(s => s.Address).ToList(), RequiredThreshold = 51, MessageHash = new string('a', 64),
+            };
+        }
+
+        /// <summary>
+        /// Bad reads from twenty addresses of one network keep twenty address parts; once their minute has ended, the next
+        /// check this node makes (any route, any network) drops them, so nothing is left after the traffic stops. Past the
+        /// bound on parts kept at once, a new address keeps no part and gets no first check on the start routes.
+        /// </summary>
+        [Fact]
+        public async Task AddressParts_AreDroppedOnceTheirMinuteEnds_AndAreBoundedInAll()
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            var id = (await StartedCeremony(server)).SessionId;
+            Action<IHeaderDictionary> Junk(long at) => h =>
+            {
+                h[FrostReadAuth.CallerHeader] = Leader.Address; h[FrostReadAuth.TimestampHeader] = at.ToString();
+                h[FrostReadAuth.SignatureHeader] = SignedBy(Unfunded, FrostReadAuth.Message(FrostReadAuth.DkgResult, id, Leader.Address, at));
+                h["Sec-Fetch-Site"] = "cross-site";
+            };
+            var t = TimeUtil.GetTime();
+            for (var a = 1; a <= 20; a++)
+                await SendFrom(server, $"2001:db8:88:88::{a:x}", "GET", $"/frost/dkg/result/{id}", Junk(t - a));
+            Assert.Equal(20, FrostSignatureChecks.AllAddressPartsForTests());
+            checks.Now += 60_000;
+            await SendFrom(server, "198.18.90.1", "GET", $"/frost/dkg/result/{id}", Junk(t - 30));
+            Assert.Equal(1, FrostSignatureChecks.AllAddressPartsForTests());
+
+            var prior = FrostSignatureChecks.MaxAddressParts;
+            FrostSignatureChecks.MaxAddressParts = 1;
+            try
+            {
+                // A network's count used, the parts' bound reached: another address of it gets no first check on the start route.
+                for (var i = 0; i < FrostSignatureChecks.FailuresPerSourceAMinute; i++)
+                    FrostSignatureChecks.TryReserve(new FrostSignatureChecks.Source("net:198.18.91.0/24", Shared: false, "net:198.18.91.0/24", null));
+                var junk = NetworkStart(FrostDkgAttestation.NewContractUid(Leader.Address));
+                junk.BodySignature = SignedBy(Unfunded, FrostDkgLeaderAuth.StartMessage(FrostDkgLeaderAuth.StartBodyHash(junk)));
+                Assert.Equal(HttpStatusCode.TooManyRequests, (await SendFrom(server, "198.18.91.7", "POST", "/frost/dkg/start", body: JsonConvert.SerializeObject(junk))).Status);
+                Assert.Equal(1, FrostSignatureChecks.AllAddressPartsForTests());
+            }
+            finally { FrostSignatureChecks.MaxAddressParts = prior; }
+        }
+
+        /// <summary>
+        /// Two checks from one address on a start route while its network's count is used, the first still being made: the
+        /// second waits for it. If the first verifies, the second is checked as the address's first check; if it fails, the
+        /// second is refused unchecked, as the address has had its one. (Driven through FrostSignatureChecks itself: a route
+        /// makes its check in one call, so the first cannot be held in flight through it.)
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ASecondStartCheckFromOneAddress_WaitsForItsFirst(bool firstVerifies)
+        {
+            await Start();
+            using var checks = new CountedChecks();
+            const string group = "net:198.51.100.0/24";
+            for (var i = 0; i < FrostSignatureChecks.FailuresPerSourceAMinute; i++)
+                Assert.NotNull(FrostSignatureChecks.TryReserve(new FrostSignatureChecks.Source(group, Shared: false, group, Nth("198.51.100.21", i))));
+            var source = new FrostSignatureChecks.Source(group, Shared: false, group, "198.51.100.20");
+            var first = FrostSignatureChecks.TakeForStartRouteForTests(source);
+            Assert.NotNull(first);
+            var message = "a start's text";
+            var second = Task.Run(() => (Checked: FrostSignatureChecks.CheckedOnce(source, Leader.Address, message, SignedBy(Leader, message), null, 300, out var busy), Busy: busy));
+            await Task.Delay(150);
+            Assert.False(second.IsCompleted);
+            if (firstVerifies) FrostSignatureChecks.Release(first!.Value);
+            else FrostSignatureChecks.SettleForTests(first!.Value);
+            var (ok, wasBusy) = await second;
+            Assert.Equal(firstVerifies, ok);
+            Assert.Equal(!firstVerifies, wasBusy);
+        }
+
+        /// <summary>
+        /// One /24 holds at most its eight places for key ceremonies under way here: a ninth delegated start from it is
+        /// refused, and once the eight have gone two minutes without a step their places are free and the next start is
+        /// taken. This is what bounds a network's ceremonies started within the leader's window.
+        /// </summary>
+        [Fact]
+        public async Task ANetworksPlaces_AreEight_AndFreeAfterTwoMinutesWithoutAStep()
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            var held = new System.Collections.Generic.List<DKGSession>();
+            for (var i = 0; i < FrostSessionStorage.MAX_DKG_SESSIONS_PER_SOURCE; i++)
+            {
+                var (start, _) = WebWalletStart();
+                await SendStart(server, $"198.51.100.{100 + i}", start);
+                held.Add(FrostSessionStorage.DKGSessions[start.SessionId]);
+            }
+            var (ninth, _) = WebWalletStart();
+            var (status, body) = await SendFrom(server, "198.51.100.150", "POST", "/frost/dkg/start", body: JsonConvert.SerializeObject(ninth));
+            Assert.True(status == HttpStatusCode.TooManyRequests, $"{status} {body}");
+            Assert.Contains("from this network", body);
+            var now = TimeUtil.GetTime();
+            foreach (var s in held) { s.StartTimestamp = now - FrostSessionStorage.DKG_UNPROGRESSED_SECONDS - 1; s.LastProgressTimestamp = s.StartTimestamp; }
+            var (tenth, _) = WebWalletStart();
+            await SendStart(server, "198.51.100.151", tenth);
+        }
+
+        /// <summary>
+        /// A neighbour holding every other address of the coordinator's /24 (255 of them), each sending bad starts until it is
+        /// refused: the coordinator's first, never-seen delegated start is still checked and taken.
+        /// </summary>
+        [Fact]
+        public async Task ANeighbourHoldingEveryOtherAddressOfTheCoordinators24_DoesNotRefuseItsFirstStart()
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            FrostDKGStartRequest Junk()
+            {
+                var junk = NetworkStart(FrostDkgAttestation.NewContractUid(Leader.Address));
+                junk.BodySignature = SignedBy(Unfunded, FrostDkgLeaderAuth.StartMessage(FrostDkgLeaderAuth.StartBodyHash(junk)));
+                return junk;
+            }
+            for (var a = 0; a < 256; a++)
+            {
+                var address = $"198.51.100.{a}";
+                if (address == StartedFrom) continue;
+                for (var i = 0; i <= FrostSignatureChecks.FailuresPerAddressAMinute; i++)
+                {
+                    var (status, _) = await SendFrom(server, address, "POST", "/frost/dkg/start", body: JsonConvert.SerializeObject(Junk()));
+                    if (status == HttpStatusCode.TooManyRequests) break;
+                }
+            }
+            var (start, _) = WebWalletStart();
+            await SendStart(server, StartedFrom, start);
+        }
+
+        /// <summary>
+        /// The signing start, backup store and recovery routes: a neighbour uses its network's count from ten addresses with
+        /// bad signatures, and an honest request from another address of that network is still checked (its first check),
+        /// not refused unchecked.
+        /// </summary>
+        [Theory]
+        [InlineData("/frost/sign/start")]
+        [InlineData("/frost/backup/store")]
+        [InlineData("/frost/backup/recover")]
+        public async Task TheSigningAndBackupRoutes_CheckAnAddresssFirstRequest_PastAUsedNetworkCount(string route)
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            FrostPeerKeyBackup.ForgetStoreRequests();
+            object Junk() => route switch
+            {
+                "/frost/sign/start" => JunkSigningStart(Unfunded),
+                "/frost/backup/store" => StoreBody(Leader, Unfunded),
+                _ => RecoverBody(Leader, Unfunded),
+            };
+            object Honest() => route switch
+            {
+                "/frost/sign/start" => JunkSigningStart(Leader),
+                "/frost/backup/store" => StoreBody(Leader, Leader),
+                _ => RecoverBody(Leader, Leader),
+            };
+            for (var i = 0; i < FrostSignatureChecks.FailuresPerSourceAMinute; i++)
+                Assert.Equal(HttpStatusCode.Forbidden, (await SendFrom(server, Nth("203.0.130.1", i), "POST", route, body: JsonConvert.SerializeObject(Junk()))).Status);
+            var (status, body) = await SendFrom(server, "203.0.130.200", "POST", route, body: JsonConvert.SerializeObject(Honest()));
+            Assert.True(status != HttpStatusCode.TooManyRequests, $"{status} {body}");
+            Assert.DoesNotContain(FrostSignatureChecks.Busy, body);
+        }
+
+        /// <summary>
+        /// As designed: with its network's count used, an address has one first check a minute on the start routes. A
+        /// coordinator whose address sends one bad start in that minute has its good start refused unchecked until the minute
+        /// ends, and taken after it.
+        /// </summary>
+        [Fact]
+        public async Task ACoordinatorWithOneFailedCheck_WaitsForTheMinute_WhileItsNetworksCountIsUsed()
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            FrostDKGStartRequest Junk()
+            {
+                var junk = NetworkStart(FrostDkgAttestation.NewContractUid(Leader.Address));
+                junk.BodySignature = SignedBy(Unfunded, FrostDkgLeaderAuth.StartMessage(FrostDkgLeaderAuth.StartBodyHash(junk)));
+                return junk;
+            }
+            for (var i = 0; i < FrostSignatureChecks.FailuresPerSourceAMinute; i++)
+                await SendFrom(server, Nth("198.51.100.21", i), "POST", "/frost/dkg/start", body: JsonConvert.SerializeObject(Junk()));
+            Assert.Equal(HttpStatusCode.Forbidden, (await SendFrom(server, StartedFrom, "POST", "/frost/dkg/start", body: JsonConvert.SerializeObject(Junk()))).Status);
+            var (start, _) = WebWalletStart();
+            var (status, body) = await SendFrom(server, StartedFrom, "POST", "/frost/dkg/start", body: JsonConvert.SerializeObject(start));
+            Assert.True(status == HttpStatusCode.TooManyRequests, $"{status} {body}");
+            checks.Now += 60_000;
+            await SendStart(server, StartedFrom, start);
+        }
+    }
+}
