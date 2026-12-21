@@ -840,6 +840,39 @@ namespace VerifiedXCore.Bitcoin.Services
         }
 
         /// <summary>
+        /// An advisory yes, no or not yet that marks an action of this node done (a mint it sent went into a block and
+        /// succeeded): asked of every provider on Base at once. Yes only when every provider that answers has an answer and
+        /// says yes; no as soon as one says no; not yet (null) when one that answers has none yet, or when none answers. Taken
+        /// from the first provider with an answer, one provider's wrong yes marked a mint that reverted as done, and the
+        /// holder's retry was refused. Not yet leaves the action to be asked again, and the contract's own record decides it.
+        /// </summary>
+        public static async Task<bool?> AdvisoryEveryProviderAgreesAsync(Func<Web3, Task<bool?>> read)
+        {
+            var pending = DistinctProviders().Select(async url =>
+            {
+                try
+                {
+                    if ((await CheckChainAsync(url)).Item1 != BaseProviderCheck.OnBase) return (Answered: false, Value: (bool?)null);
+                    return (Answered: true, Value: await read(Client(url)));
+                }
+                catch (Exception) { return (Answered: false, Value: (bool?)null); }
+            }).ToList();
+            var yes = 0;
+            var notYet = false;
+            while (pending.Count > 0)
+            {
+                var done = await Task.WhenAny(pending);
+                pending.Remove(done);
+                var (answered, value) = await done;
+                if (!answered) continue;
+                if (value == false) return false;                                // a no settles it
+                if (value == true) yes++;
+                else notYet = true;
+            }
+            return yes > 0 && !notYet ? true : null;
+        }
+
+        /// <summary>
         /// An advisory read asked of the first configured provider only. Throws when that provider is not on Base, or
         /// when the read does.
         /// </summary>
