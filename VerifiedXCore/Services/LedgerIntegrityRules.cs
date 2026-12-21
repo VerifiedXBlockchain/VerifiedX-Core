@@ -358,6 +358,21 @@ namespace VerifiedXCore.Services
         public const int MaxTokenAccounts = 1000;
         public const int MaxTokenNameLength = 64;
         public const int MaxTokenTickerLength = 16;
+        /// <summary>
+        /// From Globals.TokenEntryBoundHeight: the characters an address's token entries may carry together (ids, names and
+        /// tickers) before it takes another token. A thousand entries of tokens deployed within the name limits carry well
+        /// under it; only entries of tokens deployed before those limits, with names of any length, reach it, far below the
+        /// size at which the row could no longer be written.
+        /// </summary>
+        public const int MaxTokenAccountTextChars = 1_000_000;
+
+        /// <summary>The characters <paramref name="accounts"/> carry in their ids, names and tickers.</summary>
+        public static long TokenAccountsText(IEnumerable<TokenAccount>? accounts) =>
+            accounts?.Sum(t => (long)(t?.SmartContractUID?.Length ?? 0) + (t?.TokenName?.Length ?? 0) + (t?.TokenTicker?.Length ?? 0)) ?? 0;
+
+        /// <summary>Whether <paramref name="accounts"/> may take a new token entry at <paramref name="height"/>: by count, and from Globals.TokenEntryBoundHeight by text.</summary>
+        public static bool TokenAccountsHaveRoom(IReadOnlyCollection<TokenAccount>? accounts, long height) =>
+            (accounts?.Count ?? 0) < MaxTokenAccounts && (height < Globals.TokenEntryBoundHeight || TokenAccountsText(accounts) < MaxTokenAccountTextChars);
 
         /// <summary>
         /// Why crediting <paramref name="scUID"/> to <paramref name="address"/> would add a token account the address has
@@ -365,12 +380,14 @@ namespace VerifiedXCore.Services
         /// document, read whole by every transaction from or to it: anyone could add one with each token deployed and
         /// sent to it (round 33). The apply finds a holder's account by exact UID, as here.
         /// </summary>
-        public static string? TokenAccountRoom(string? address, string? scUID)
+        public static string? TokenAccountRoom(string? address, string? scUID, long height)
         {
             if (string.IsNullOrEmpty(address) || string.IsNullOrEmpty(scUID)) return null;
             var accounts = VerifiedXCore.Data.StateData.GetSpecificAccountStateTrei(address)?.TokenAccounts;
-            if (accounts == null || accounts.Count < MaxTokenAccounts || accounts.Any(x => x.SmartContractUID == scUID)) return null;
-            return $"An address holds at most {MaxTokenAccounts} tokens; {address} holds no more.";
+            if (accounts == null || TokenAccountsHaveRoom(accounts, height) || accounts.Any(x => x.SmartContractUID == scUID)) return null;
+            return accounts.Count >= MaxTokenAccounts
+                ? $"An address holds at most {MaxTokenAccounts} tokens; {address} holds no more."
+                : $"An address's token entries carry at most {MaxTokenAccountTextChars} characters of ids, names and tickers; {address}'s take no more tokens.";
         }
 
         /// <summary>Addresses a token may ban, and the length of one.</summary>
@@ -415,9 +432,9 @@ namespace VerifiedXCore.Services
                     return null;
                 }
                 case "TokenTransfer()":
-                    return TokenAccountRoom(Read(() => Text(j["ToAddress"])), scUID);
+                    return TokenAccountRoom(Read(() => Text(j["ToAddress"])), scUID, height);
                 case "TokenMint()":
-                    return TokenAccountRoom(Read(() => Text(j["FromAddress"])), scUID);
+                    return TokenAccountRoom(Read(() => Text(j["FromAddress"])), scUID, height);
                 case "TokenBanAddress()":
                 {
                     // A ban was any string, up to the transaction cap, and any number of them (round 33).

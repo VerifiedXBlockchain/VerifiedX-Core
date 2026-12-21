@@ -1725,6 +1725,17 @@ namespace VerifiedXCore
         public static long ExitHolderControlHeight = long.MaxValue;
         public const long ExitHolderControlTestnetHeight = 420_700L;
         /// <summary>
+        /// From this height a token entry written into a holder's account row carries the token's name and ticker cut to the
+        /// lengths a deploy may declare (Models.TokenAccount.CreateTokenAccount), and an address whose token entries already
+        /// carry LedgerIntegrityRules.MaxTokenAccountTextChars characters takes no new token (TokenAccountRoom; a recovery leaves
+        /// it on the reserve). Tokens deployed before the name limits have names of any length: a few sent to one address made
+        /// its row too large to write, on every node, which stops the chain once an incomplete apply holds the slashing digest
+        /// (EvidenceRecordHeight). On mainnet never after EvidenceRecordHeight (GlobalsNetworkHeights). Unset (long.MaxValue) on
+        /// mainnet. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long TokenEntryBoundHeight = long.MaxValue;
+        public const long TokenEntryBoundTestnetHeight = 420_700L;
+        /// <summary>
         /// From this checkpoint the finality commitment takes the committed collections by a set hash kept up to date by the rows
         /// written since the checkpoint before (Services.CheckpointAccumulator), not by reading every row at every checkpoint, whose
         /// work grew with every account ever made. The first checkpoint from the height chains from nothing.

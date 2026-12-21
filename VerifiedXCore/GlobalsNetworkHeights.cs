@@ -176,6 +176,7 @@ namespace VerifiedXCore
             Globals.StalledReportEvidenceHeight = Globals.IsTestNet ? Globals.StalledReportEvidenceTestnetHeight : Globals.StalledReportEvidenceHeight;
             Globals.CommitmentFormatV3Height = Globals.IsTestNet ? Globals.CommitmentFormatV3TestnetHeight : Globals.CommitmentFormatV3Height;
             Globals.ExitHolderControlHeight = Globals.IsTestNet ? Globals.ExitHolderControlTestnetHeight : Globals.ExitHolderControlHeight;
+            Globals.TokenEntryBoundHeight = Globals.IsTestNet ? Globals.TokenEntryBoundTestnetHeight : Globals.TokenEntryBoundHeight;
             Globals.CommitmentAccumulatorHeight = Globals.IsTestNet ? Globals.CommitmentAccumulatorTestnetHeight : Globals.CommitmentAccumulatorHeight;
             Globals.BaseListReferenceRuleHeight = Globals.IsTestNet ? Globals.BaseListReferenceRuleTestnetHeight : Globals.BaseListReferenceRuleHeight;
             Globals.CeremonyLivenessHeight = Globals.IsTestNet ? Globals.CeremonyLivenessTestnetHeight : Globals.CeremonyLivenessHeight;
@@ -293,6 +294,14 @@ namespace VerifiedXCore
             Globals.BaseListReferenceRuleHeight = Math.Max(Globals.BaseListReferenceRuleHeight, Globals.BaseBridgeV6Height);
             // The floor rides on the seats' attestation, which a payout needs only from the roles height.
             Globals.BaseBurnFloorHeight = Math.Max(Globals.BaseBurnFloorHeight, Globals.SeatRolesHeight);
+            // On mainnet the rules that keep a recovery's and a token credit's writes within a row's size limit start no later
+            // than an incomplete apply stops the chain (it holds the slashing digest from EvidenceRecordHeight): a write that
+            // failed between the two would stop it for good. (Testnet and Marigold set them together or already run both.)
+            if (!Globals.IsTestNet)
+            {
+                Globals.CsReportV3RulesHeight = Math.Min(Globals.CsReportV3RulesHeight, Globals.EvidenceRecordHeight);
+                Globals.TokenEntryBoundHeight = Math.Min(Globals.TokenEntryBoundHeight, Globals.EvidenceRecordHeight);
+            }
             // A correction or resume list this node cannot apply as every node does (a malformed entry, one at or below the
             // burn height) stops it here, as unreadable chain epochs do.
             Services.SlashCorrections.Validate(Globals.SlashCorrections, Globals.SlashBurnHeight);
@@ -707,6 +716,7 @@ namespace VerifiedXCore
             Globals.StalledReportEvidenceHeight = CustomTestNetReportV3RulesHeight;
             Globals.CommitmentFormatV3Height = CustomTestNetReportV3RulesHeight;
             Globals.ExitHolderControlHeight = CustomTestNetReportV3RulesHeight;
+            Globals.TokenEntryBoundHeight = CustomTestNetReportV3FollowUpRulesHeight; // a rule for writes Marigold already makes
             Globals.CommitmentAccumulatorHeight = CustomTestNetReportV3RulesHeight;
             Globals.BaseListReferenceRuleHeight = CustomTestNetReportV3RulesHeight;
             Globals.CeremonyLivenessHeight = CustomTestNetReportV3RulesHeight;
