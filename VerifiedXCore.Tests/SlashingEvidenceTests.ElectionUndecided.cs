@@ -90,12 +90,13 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// A node following the chain while one connected peer reports the largest height the height poll accepts takes the
-        /// blocks after a stall without noting when (it does not count itself as following). Three producers stamped those
-        /// blocks at the stall's start: the reading is undecided, not "never opened", and an elector's two texts pair.
+        /// A node with one connected peer reporting the largest height the height poll accepts still notes when it takes
+        /// blocks: the peer does not change its own reading. Three producers stamped the blocks after the stall block at its
+        /// start, and this node took them a moment after it: it saw no stall, and refuses the lone text as a node without that
+        /// peer does.
         /// </summary>
         [Fact]
-        public async Task APeerReportingAHugeHeight_LeavesTheReadingUndecided_NotNeverOpened()
+        public async Task APeerReportingAHugeHeight_DoesNotChangeALiveNodesOwnReading()
         {
             var peer = "10.9.9.7";
             var restore = SchemeTwo();
@@ -104,17 +105,95 @@ namespace VerifiedXCore.Tests
                 var stall = await ThreeProducersStampTheStallShort(() =>
                     Globals.Nodes[peer] = new NodeInfo { NodeIP = peer, NodeHeight = long.MaxValue - 1_000_000 });   // P2PClient's bound
                 Assert.NotNull(VreeElection.ArrivalAt(stall));
-                Assert.Null(VreeElection.ArrivalAt(stall + 1));
+                Assert.NotNull(VreeElection.ArrivalAt(stall + 1));
                 var culprit = Signers[1];
                 await AsValidator(Signers[0], async () =>
                 {
-                    Assert.Null(VreeElection.NeverOpenedRefusal(Passing(stall + 1, 1, 0), out _, out var undecided));
-                    Assert.True(undecided);
+                    Assert.Contains($"did not stall at {stall}", VreeElection.NeverOpenedRefusal(Passing(stall + 1, 1, 0)));
                     await Probe(SignedBy(Passing(stall + 1, 1, 0), culprit));
-                    Assert.Equal(1, ElectionTextsOf(culprit));
+                    Assert.Equal(0, ElectionTextsOf(culprit));
+                });
+            }
+            finally { Globals.Nodes.TryRemove(peer, out _); restore(); }
+        }
+
+        /// <summary>
+        /// A live node with one connected peer reporting the largest height the height poll accepts took the stall block on
+        /// time and the next two hours later; the producers after it stamped their blocks at the stall's start. It reads the
+        /// stall it saw, not undecided: four electors' lone texts for the blocks the chain moved through are refused, and an
+        /// elector's two texts for the stall's rung pair.
+        /// </summary>
+        [Fact]
+        public async Task ALiveNodeWithALyingPeer_ReadsTheStallItSaw_AndPairsUnderAFlood()
+        {
+            const int flooded = 40;
+            var peer = "10.9.9.6";
+            var restore = SchemeTwo();
+            try
+            {
+                await StartTheChain(3);
+                var start = Tip;
+                await Craft(Ordinary(16 + flooded), ending: StoodSeconds);
+                var stall = Tip;
+                Globals.Nodes[peer] = new NodeInfo { NodeIP = peer, NodeHeight = long.MaxValue - 1_000_000 };   // P2PClient's bound
+                foreach (var gap in new[] { 0L, 0L, 0L, 1L, 1L }) _datedAfterParent.Enqueue(gap);
+                await Advance(5);
+                EvidenceWatcher.ForgetForTests();
+                ElectionsFrom(start + 10);
+                var culprit = Signers[1];
+                var fillers = new[] { Signers[2], Signers[3], Casters[3], Casters[4] };
+                await AsValidator(Signers[0], async () =>
+                {
+                    Assert.Null(VreeElection.NeverOpenedRefusal(Passing(stall + 1, 1, 0), out var openRung, out var undecided));
+                    Assert.False(undecided);
+                    Assert.True(openRung > 1);
+                    for (var effective = stall - flooded; effective < stall - 1; effective++)
+                        foreach (var f in fillers) await Probe(SignedBy(RungOf(effective, 0), f));
+                    Assert.Empty(ElectionTexts());
+                    await Probe(SignedBy(Passing(stall + 1, 1, 0), culprit));
                     await Probe(SignedBy(Passing(stall + 1, 1, 1), culprit));
                 });
-                PairOf(culprit, stall, 1);
+                var (ok, why) = await Verify(Sent(Signers[0], JObject.Parse(PairOf(culprit, stall, 1).Evidence)), Tip + 1);
+                Assert.True(ok, why);
+            }
+            finally { Globals.Nodes.TryRemove(peer, out _); restore(); }
+        }
+
+        /// <summary>
+        /// A node that stayed up took the stall block on time and, its peers five blocks ahead, the next two hours later for
+        /// its own reasons. It reads that wait as a stall: a node-local over-count, bounded. The epoch's room is at most the rung
+        /// cap for each elector, a rung past what the wait opens is still refused, and a lone text is never adopted.
+        /// </summary>
+        [Fact]
+        public async Task ANodeThatTookTheNextBlockLate_OverCountsWithinItsBounds()
+        {
+            var peer = "10.9.9.5";
+            var restore = SchemeTwo();
+            try
+            {
+                await StartTheChain(3);
+                var start = Tip;
+                await Craft(Ordinary(16), ending: StoodSeconds);
+                var stall = Tip;
+                Globals.Nodes[peer] = new NodeInfo { NodeIP = peer, NodeHeight = stall + 5 };
+                for (var i = 0; i < 3; i++) Assert.True(await Take(Next()));
+                EvidenceWatcher.ForgetForTests();
+                ElectionsFrom(start + 10);
+                var elector = Signers[2];
+                var electors = EpochOf(stall + 1).Electors.Count;
+                var head = CasterMembershipStore.GetCurrent()?.RecordHash;
+                await AsValidator(Signers[0], async () =>
+                {
+                    Assert.Null(VreeElection.NeverOpenedRefusal(Passing(stall + 1, 100, 0), out var openRung, out var undecided));
+                    Assert.False(undecided);
+                    Assert.Contains("never opened", VreeElection.NeverOpenedRefusal(Passing(stall + 1, openRung + 1, 0)));
+                    await Probe(SignedBy(Passing(stall + 1, 100, 0), elector));
+                    await Probe(SignedBy(Passing(stall + 1, openRung + 1, 0), elector));
+                    var kept = Assert.Single(ElectionTexts(elector));
+                    Assert.Equal(100, kept.Rung);
+                    Assert.Equal((long)electors * EvidenceWatcher.MaxElectionRungsPerElector, EvidenceWatcher.ElectionEpochRoomForTests(kept.Epoch));
+                });
+                Assert.Equal(head, CasterMembershipStore.GetCurrent()?.RecordHash);
             }
             finally { Globals.Nodes.TryRemove(peer, out _); restore(); }
         }

@@ -330,28 +330,32 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// A synced node that fell behind (its peers are five blocks past it) catches up: the blocks it takes then are not
-        /// noted as taken while following the chain, so the time it was behind reads as no stall: undecided, with no rung opened.
+        /// A synced node took a block on time two hours ago, then fell behind (its peers are five blocks past it) and catches
+        /// up. Its peers' heights do not stop it noting when it takes blocks, and it took the block before on time, so the time
+        /// it was behind reads as a stall: its own lag, counted node-locally (bounded by the rung cap and the store's limit).
+        /// The blocks it took while catching up, each long after its own time, read undecided.
         /// </summary>
         [Fact]
-        public async Task CatchingUpAfterFallingBehind_ReadsNoStall()
+        public async Task CatchingUpAfterFallingBehind_ReadsItsOwnLag_AndTheBlocksTakenLateAsUndecided()
         {
             var peer = "10.9.9.9";
             try
             {
                 await StartTheChain(3);
                 var start = Tip;
-                await Craft(Ordinary(16));
+                await Craft(Ordinary(16), ending: StoodSeconds);
                 ElectionsFrom(start + 10);
                 var behind = Tip;
-                VreeElection.NoteArrival(behind, TimeUtil.GetTime() - StoodSeconds);   // as this node took it, before it fell behind
                 Globals.Nodes[peer] = new NodeInfo { NodeIP = peer, NodeHeight = behind + 5 };
                 for (var i = 0; i < 3; i++) Assert.True(await Take(Next()));
-                Assert.Null(VreeElection.ArrivalAt(behind + 1));
+                Assert.NotNull(VreeElection.ArrivalAt(behind + 1));
                 await AsValidator(Signers[0], async () =>
                 {
                     await Task.CompletedTask;
                     Assert.Null(VreeElection.NeverOpenedRefusal(RungOf(behind + 1, 0), out var openRung, out var undecided));
+                    Assert.False(undecided);
+                    Assert.True(openRung >= 0);
+                    Assert.Null(VreeElection.NeverOpenedRefusal(RungOf(behind + 2, 0), out openRung, out undecided));
                     Assert.True(undecided);
                     Assert.Equal(-1, openRung);
                 });
@@ -360,10 +364,10 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// A synced node that fell behind takes the tip while its peers are five blocks past it, long after the block before was
-        /// made, and then loses that peer before the next block. The tip is read up to its own time, not to when this node took
-        /// it: the lag of a node catching up opens no rung. With no time of its own for the tip the reading is undecided, so a
-        /// lone text for that block's election, through the probe route, is kept in its elector's share, holding no room.
+        /// A synced node that fell behind took the block before the tip late, long after its own time (it was catching up), and
+        /// then the tip. The tip is read up to its own time, not to when this node took it: the lag of a node catching up opens
+        /// no rung. The reading is undecided, so a lone text for that block's election, through the probe route, is kept in its
+        /// elector's share, holding no room.
         /// </summary>
         [Fact]
         public async Task AtTheTip_ANodeCatchingUpReadsNoStall()
@@ -376,10 +380,9 @@ namespace VerifiedXCore.Tests
                 await Craft(Ordinary(15), ending: 1_000);
                 ElectionsFrom(start + 10);
                 Globals.Nodes[peer] = new NodeInfo { NodeIP = peer, NodeHeight = Tip + 5 };
+                VreeElection.NoteArrival(Tip, TimeUtil.GetTime());   // it took the block before the tip 1,000 s after that block's time
                 Assert.True(await Take(Next()));
-                Assert.Null(VreeElection.ArrivalAt(Tip));
-                // The peer is then lost (a disconnect, or a height poll that timed out) before the next block: the tip was
-                // still taken while behind.
+                Assert.NotNull(VreeElection.ArrivalAt(Tip));
                 Globals.Nodes[peer].NodeHeight = -1;
                 var elector = Signers[2];
                 await AsValidator(Signers[0], async () =>
@@ -431,11 +434,12 @@ namespace VerifiedXCore.Tests
         /// A node that restarted holds no such time (startup forgets them): a lone text for the block before the tip is then read
         /// up to the tip's own time, and a chain that moved on there in a second opens no rung, however long the node was down;
         /// with no times of its own the reading is undecided, so the text is kept in its elector's share, holding no room.
-        /// Once this node has taken the tip itself, long after the block before it, the same text is kept. A rollback forgets the
-        /// time of the block it rolls back to.
+        /// Taking the tip itself, long after the block before it, does not change that: nothing says when it took the block
+        /// before, so its wait may be its own lag. A node that took the block before on time and the tip 1,000 s later reads
+        /// the stall. A rollback forgets the time of the block it rolls back to.
         /// </summary>
         [Fact]
-        public async Task AtTheTip_ARestartedNodeReadsNoStall_AndOneThatTookTheTipLateDoes()
+        public async Task AtTheTip_ARestartedNodeReadsUndecided_EvenOnceItTookTheTipLate_AndOneThatTookTheBlockBeforeOnTimeReadsTheStall()
         {
             await StartTheChain(3);
             var start = Tip;
@@ -452,8 +456,14 @@ namespace VerifiedXCore.Tests
                 await Probe(SignedBy(RungOf(Tip, 0), first));
                 Assert.Equal(1, ElectionTextsOf(first));
 
-                // This node took the tip now, following the chain, 1,000 s after the block before it was crafted.
+                // This node took the tip now, 1,000 s after the block before it was crafted: still undecided after a restart.
                 VreeElection.NoteArrival(Tip, TimeUtil.GetTime());
+                Assert.Null(VreeElection.NeverOpenedRefusal(RungOf(Tip, 0), out openRung, out undecided));
+                Assert.True(undecided);
+                Assert.Equal(-1, openRung);
+
+                // Had it taken the block before on time, the wait reads as the stall.
+                VreeElection.NoteArrival(Tip - 1, BlockchainData.GetBlockByHeight(Tip - 1)!.Timestamp);
                 Assert.Null(VreeElection.NeverOpenedRefusal(RungOf(Tip, 0), out openRung, out undecided));
                 Assert.False(undecided);
                 Assert.True(openRung >= 0);
