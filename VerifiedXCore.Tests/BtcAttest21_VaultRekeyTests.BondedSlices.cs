@@ -190,7 +190,7 @@ namespace VerifiedXCore.Tests
                 {
                     var from = $"52.{source + 2}.0.1";
                     for (var i = 0; i < FrostSignatureChecks.FailuresPerSourceAMinute; i++)
-                        Assert.Equal(HttpStatusCode.Forbidden, (await AnnouncePlaced(server, AnnounceQuery(exited, from, at, signedBy: Signers[0]), from, null)).Code);
+                        Assert.Equal(HttpStatusCode.Forbidden, (await AnnouncePlaced(server, AnnounceQuery(exited, Spread(from, i), at, signedBy: Signers[0]), Spread(from, i), null)).Code);
                     Assert.Equal(HttpStatusCode.TooManyRequests, (await AnnouncePlaced(server, AnnounceQuery(exited, from, at, signedBy: Signers[0]), from, null)).Code);
                 }
 

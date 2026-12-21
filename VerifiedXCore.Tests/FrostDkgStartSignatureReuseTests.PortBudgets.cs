@@ -431,7 +431,7 @@ namespace VerifiedXCore.Tests
             checks.Now += 60_000;
             // Bad reads naming the leader, from another network: counted there, and none of the leader's count is used.
             for (var i = 0; i < FrostSignatureChecks.FailuresPerSourceAMinute; i++)
-                Assert.Equal(HttpStatusCode.Forbidden, (await SendFrom(server, Junk, "GET", $"/frost/dkg/result/{id}", h =>
+                Assert.Equal(HttpStatusCode.Forbidden, (await SendFrom(server, Nth(Junk, i), "GET", $"/frost/dkg/result/{id}", h =>
                 {
                     var t = now - i;
                     h[FrostReadAuth.CallerHeader] = Leader.Address; h[FrostReadAuth.TimestampHeader] = t.ToString();
@@ -496,42 +496,55 @@ namespace VerifiedXCore.Tests
         };
 
         /// <summary>
-        /// Leaders cost nothing to make: many of them, each keeping one ceremony here and reading it afresh from one network,
-        /// are capped together by that network's count of checks for held sessions (FrostSignatureChecks.ChecksPerNetworkAMinute),
-        /// well below what each leader's own counts allow; another network's reads are still checked.
+        /// Leaders cost nothing to make, so a leader without a bond has checks only through its ceremony's place. One /24 holds
+        /// many ceremonies of such leaders here, each read afresh at its whole count: eight under way, each answered up to the
+        /// session's count; four finished in the last fifteen minutes, each answered for its result reads up to
+        /// FrostSignatureChecks.FinishedResultChecksAMinute; and ceremonies that lapsed, were given up, or finished long ago,
+        /// whose reads are refused unchecked. Together the /24 never has more answered than those places allow, however many
+        /// ceremonies it keeps held here.
         /// </summary>
         [Fact]
-        public async Task ManyLeadersReadingFromOneNetwork_AreCappedByThatNetwork()
+        public async Task ManySessionsHeldByOneNetwork_CannotExceedWhatTheirPlacesAllow()
         {
             using var server = await ParticipantServer();
             using var gate = new SignedStartsFrom(Globals.LastBlock.Height + 1);
             using var checks = new CountedChecks();
-            var leaders = Enumerable.Range(0, 8).Select(_ => NewKey()).ToList();
-            var sessions = leaders.Select(l => HeldCeremony(4, l)).ToList();
             var now = TimeUtil.GetTime();
-            var perSession = FrostSignatureChecks.ChecksPerSessionSignerAMinute / 2;
-            Assert.True(leaders.Count * perSession > FrostSignatureChecks.ChecksPerNetworkAMinute / 2);
-            var answered = 0;
-            for (var l = 0; l < leaders.Count; l++)
-                for (var i = 0; i < perSession; i++)
+            (V Leader, DKGSession Session) Held(Action<DKGSession> shape)
+            {
+                var leader = NewKey();
+                var session = HeldCeremony(4, leader);
+                shape(session);
+                return (leader, session);
+            }
+            var underWay = Enumerable.Range(0, 8).Select(_ => Held(_ => { })).ToList();
+            var finished = Enumerable.Range(0, 4).Select(_ => Held(s => { s.IsCompleted = true; s.LastProgressTimestamp = now - 300; s.StartTimestamp = now - 400; })).ToList();
+            var lapsed = Enumerable.Range(0, 20).Select(_ => Held(s => { s.StartTimestamp = now - 1_000; s.LastProgressTimestamp = now - 1_000; })).ToList();
+            var aborted = Enumerable.Range(0, 2).Select(_ => Held(s => s.IsAborted = true)).ToList();
+            var longAgo = Enumerable.Range(0, 2).Select(_ => Held(s => { s.IsCompleted = true; s.StartTimestamp = now - 3_000; s.LastProgressTimestamp = now - 2_000; })).ToList();
+            async Task<int> ReadAll((V Leader, DKGSession Session) held)
+            {
+                var answered = 0;
+                for (var i = 0; i < FrostSignatureChecks.ChecksPerSessionSignerAMinute; i++)
                 {
-                    var (status, _) = await SendFrom(server, "203.0.113.5", "GET", $"/frost/dkg/result/{sessions[l].SessionId}", FreshResultRead(leaders[l], sessions[l].SessionId, now - i));
-                    if (status == HttpStatusCode.Accepted) answered++;
-                    else Assert.Equal(HttpStatusCode.TooManyRequests, status);
+                    var (status, _) = await SendFrom(server, $"203.0.113.{i % 200 + 1}", "GET", $"/frost/dkg/result/{held.Session.SessionId}", FreshResultRead(held.Leader, held.Session.SessionId, now - i));
+                    if (status == HttpStatusCode.TooManyRequests) break;
+                    answered++;
                 }
-            Assert.Equal(FrostSignatureChecks.ChecksPerNetworkAMinute / 2, answered);
-            // The last leader, from another network: checked and answered.
-            Assert.Equal(HttpStatusCode.Accepted, (await SendFrom(server, "198.18.7.5", "GET", $"/frost/dkg/result/{sessions[^1].SessionId}", FreshResultRead(leaders[^1], sessions[^1].SessionId, now - perSession))).Status);
+                return answered;
+            }
+            foreach (var held in underWay) Assert.Equal(FrostSignatureChecks.ChecksPerSessionSignerAMinute / 2, await ReadAll(held));
+            foreach (var held in finished) Assert.Equal(FrostSignatureChecks.FinishedResultChecksAMinute / 2, await ReadAll(held));
+            foreach (var held in lapsed.Concat(aborted).Concat(longAgo)) Assert.Equal(0, await ReadAll(held));
         }
 
         /// <summary>
         /// A busy node running sixteen ceremonies of sixteen leaders at once, each leader's own key on it (no delegated
-        /// coordinator, no bond), each read every 2 s for a minute: every read is answered. That is all the network's count
-        /// for signers that cost nothing to make; its next read waits for the minute, and reads from another network are
-        /// counted apart.
+        /// coordinator, no bond), each read every 2 s for a minute: every read is answered, and no count of its network's
+        /// stands in the way. A minute on, it reads again.
         /// </summary>
         [Fact]
-        public async Task HonestConcurrentCeremoniesFromOneNetwork_AtTheCaps_AllPass()
+        public async Task HonestConcurrentCeremoniesFromOneNetwork_AllPass()
         {
             using var server = await ParticipantServer();
             using var gate = new SignedStartsFrom(Globals.LastBlock.Height + 1);
@@ -545,9 +558,6 @@ namespace VerifiedXCore.Tests
                     var (status, body) = await SendFrom(server, StartedFrom, "GET", $"/frost/dkg/result/{sessions[c].SessionId}", FreshResultRead(owners[c], sessions[c].SessionId, now - poll));
                     Assert.True(status == HttpStatusCode.Accepted, $"poll {poll}, ceremony {c}: {status} {body}");
                 }
-            Assert.Equal(15 * 2 * owners.Count, FrostSignatureChecks.ChecksPerNetworkAMinute);
-            Assert.Equal(HttpStatusCode.TooManyRequests, (await SendFrom(server, StartedFrom, "GET", $"/frost/dkg/result/{sessions[0].SessionId}", FreshResultRead(owners[0], sessions[0].SessionId, now - 20))).Status);
-            Assert.Equal(HttpStatusCode.Accepted, (await SendFrom(server, "198.18.7.5", "GET", $"/frost/dkg/result/{sessions[0].SessionId}", FreshResultRead(owners[0], sessions[0].SessionId, now - 21))).Status);
             checks.Now += 60_000;
             Assert.Equal(HttpStatusCode.Accepted, (await SendFrom(server, StartedFrom, "GET", $"/frost/dkg/result/{sessions[0].SessionId}", FreshResultRead(owners[0], sessions[0].SessionId, now - 22))).Status);
         }
@@ -760,7 +770,7 @@ namespace VerifiedXCore.Tests
                 var from = $"203.0.{120 + r}.1";
                 for (var i = 0; i < FrostSignatureChecks.FailuresPerSourceAMinute; i++)
                 {
-                    var (status, body) = await SendFrom(server, from, "POST", routes[r].Path, body: JsonConvert.SerializeObject(routes[r].Junk()));
+                    var (status, body) = await SendFrom(server, Nth(from, i), "POST", routes[r].Path, body: JsonConvert.SerializeObject(routes[r].Junk()));
                     Assert.True(status == HttpStatusCode.Forbidden, $"{routes[r].Path} try {i}: {status} {body}");
                 }
                 var refused = await SendFrom(server, from, "POST", routes[r].Path, body: JsonConvert.SerializeObject(routes[r].Junk()));

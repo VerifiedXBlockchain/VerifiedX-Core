@@ -119,6 +119,14 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        /// <summary>The address the <paramref name="i"/>th bad signature into a network's count is sent from: one address uses only a few of it.</summary>
+        private static string Spread(string ip, int i)
+        {
+            var bytes = IPAddress.Parse(ip).GetAddressBytes();
+            bytes[^1] = (byte)(bytes[^1] + i / FrostSignatureChecks.FailuresPerAddressAMinute);
+            return new IPAddress(bytes).ToString();
+        }
+
         private static string Word(V holder, string ip, long at, V? signedBy = null) =>
             SignatureService.CreateSignature(FrostHolderEndpoints.Message(holder.Address, ip, at), (signedBy ?? holder).Key, (signedBy ?? holder).Pub);
 
@@ -734,7 +742,7 @@ namespace VerifiedXCore.Tests
                 // One source has a minute's signatures that do not verify checked (its network's count): none is the holder's.
                 for (var i = 0; i < FrostSignatureChecks.FailuresPerSourceAMinute; i++)
                 {
-                    var forged = await Announce(server, AnnounceQuery(holder, busy, at, signedBy: Signers[0]), busy);
+                    var forged = await Announce(server, AnnounceQuery(holder, Spread(busy, i), at, signedBy: Signers[0]), Spread(busy, i));
                     Assert.Equal(HttpStatusCode.Forbidden, forged.Code);
                     Assert.Contains("signature is not the holder's", forged.Body["Message"]!.ToString());
                 }

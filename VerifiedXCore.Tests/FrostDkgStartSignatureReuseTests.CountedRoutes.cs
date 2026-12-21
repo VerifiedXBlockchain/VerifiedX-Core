@@ -37,14 +37,27 @@ namespace VerifiedXCore.Tests
             return start;
         }
 
-        /// <summary>Sends <paramref name="send"/> from <paramref name="from"/> (<see cref="Junk"/>) until its count is used, then once more.</summary>
+        /// <summary>
+        /// The address <paramref name="i"/> bad signatures into a network's count sends from, starting at <paramref name="ip"/>:
+        /// one address of a network uses at most FrostSignatureChecks.FailuresPerAddressAMinute of its count, so a network's
+        /// whole count is used from that many addresses of it.
+        /// </summary>
+        private static string Nth(string ip, int i)
+        {
+            var bytes = IPAddress.Parse(ip).GetAddressBytes();
+            bytes[^1] = (byte)(bytes[^1] + i / FrostSignatureChecks.FailuresPerAddressAMinute);
+            return new IPAddress(bytes).ToString();
+        }
+
+        /// <summary>Sends <paramref name="send"/> from the network of <paramref name="from"/> (<see cref="Junk"/>) until its count is used, then once more.</summary>
         private static async Task FailuresAreCounted_ThenRefusedUnchecked(Func<string, Task<(HttpStatusCode Status, string Body)>> send, string from = Junk)
         {
             for (var i = 0; i < FrostSignatureChecks.FailuresPerSourceAMinute; i++)
             {
-                var (status, body) = await send(from);
+                var (status, body) = await send(Nth(from, i));
                 Assert.True(status == HttpStatusCode.Forbidden, $"try {i}: {status} {body}");
             }
+            // From an address that has used its part (a new one's first request naming the session's own key is checked once).
             var refused = await send(from);
             Assert.Equal(HttpStatusCode.TooManyRequests, refused.Status);
             Assert.Contains(FrostSignatureChecks.Busy, refused.Body);
@@ -312,8 +325,8 @@ namespace VerifiedXCore.Tests
 
             // Another address of the validator's network uses that network's count.
             for (var i = 0; i < FrostSignatureChecks.FailuresPerSourceAMinute; i++)
-                Assert.Equal(HttpStatusCode.Forbidden, (await Bad("198.51.100.31", placed: false)).Status);
-            Assert.Equal(HttpStatusCode.TooManyRequests, (await Bad(validatorIp, placed: false)).Status);
+                Assert.Equal(HttpStatusCode.Forbidden, (await Bad(Nth("198.51.100.31", i), placed: false)).Status);
+            Assert.Equal(HttpStatusCode.TooManyRequests, (await Bad("198.51.100.31", placed: false)).Status);
 
             for (var i = 0; i < FrostSignatureChecks.FailuresPerSourceAMinute; i++)
                 Assert.Equal(HttpStatusCode.Forbidden, (await Bad(validatorIp, placed: true)).Status);
@@ -392,7 +405,7 @@ namespace VerifiedXCore.Tests
             for (var n = 0; n < networks; n++)
             {
                 for (var i = 0; i < FrostSignatureChecks.FailuresPerSourceAMinute; i++)
-                    Assert.Equal(HttpStatusCode.Forbidden, (await SendFrom(server, $"203.0.{200 + n}.1", "GET", path, Read(Unfunded))).Status);
+                    Assert.Equal(HttpStatusCode.Forbidden, (await SendFrom(server, Nth($"203.0.{200 + n}.1", i), "GET", path, Read(Unfunded))).Status);
                 Assert.Equal(HttpStatusCode.TooManyRequests, (await SendFrom(server, $"203.0.{200 + n}.2", "GET", path, Read(Unfunded))).Status);
             }
 
@@ -520,8 +533,8 @@ namespace VerifiedXCore.Tests
             }
 
             for (var i = 0; i < FrostSignatureChecks.FailuresPerSourceAMinute; i++)
-                Assert.Equal(HttpStatusCode.Forbidden, (await BadRead(placed: false, from: "198.51.100.31")).Status);
-            Assert.Equal(HttpStatusCode.TooManyRequests, (await BadRead(placed: false)).Status);
+                Assert.Equal(HttpStatusCode.Forbidden, (await BadRead(placed: false, from: Nth("198.51.100.31", i))).Status);
+            Assert.Equal(HttpStatusCode.TooManyRequests, (await BadRead(placed: false, from: "198.51.100.31")).Status);
             for (var i = 0; i < FrostSignatureChecks.FailuresPerSourceAMinute; i++)
                 Assert.Equal(HttpStatusCode.Forbidden, (await BadRead(placed: true)).Status);
             var refused = await BadRead(placed: true);

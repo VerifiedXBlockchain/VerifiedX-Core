@@ -666,7 +666,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             if (!watched && !SameLeaderEndpoint(session.LeaderRemoteIp, NormalizeRemoteIp(context.Connection.RemoteIpAddress)))
             { reason = "Round message did not come from the endpoint that started the session"; return false; }
 
-            var source = FrostSignatureChecks.OfHeldSession(context, session.LeaderRemoteIp);
+            var source = FrostSignatureChecks.OfHeldSession(context, session.LeaderRemoteIp, session);
             var msg = $"{session.SessionId}.{leader}.{ts}";
             // A signature other than the one the session holds is checked within the leader's count for the session too, so a
             // leader signing its headers afresh for each request is counted whether or not they verify.

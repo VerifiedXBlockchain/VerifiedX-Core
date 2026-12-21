@@ -773,7 +773,11 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 return ok;
                             }
                             var (startSignatureRefusal, contentSigner, leaderSignedStart) = FrostDkgLeaderAuth.StartSignature(request, startBodyHash, (Globals.LastBlock?.Height ?? 0) + 1,
-                                (signer, message, signature) => CountedStartCheck(signer, message, signature, signedAt: message.StartsWith("DKG-START|", StringComparison.Ordinal) ? request.Timestamp : null));
+                                // The start's and the owner's delegation's checks are remembered for the start's time: the same start
+                                // again (the coordinator's own after a copy, or its retry) costs no check and is never refused for a
+                                // count a neighbour used.
+                                (signer, message, signature) => CountedStartCheck(signer, message, signature,
+                                    signedAt: message.StartsWith("DKG-START|", StringComparison.Ordinal) || message.StartsWith("DKG-DELEGATE|", StringComparison.Ordinal) ? request.Timestamp : null));
                             if (startChecksBusy)
                             {
                                 context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
@@ -1045,6 +1049,9 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 Round1SecretPackage = secretPackage,
                                 ParticipantKeys = new System.Collections.Concurrent.ConcurrentDictionary<string, string>(participantKeys, StringComparer.Ordinal),
                             };
+
+                            // The address a start signed in full came from is kept as its key holder's (FrostSignatureChecks.NoteKeyEndpoint).
+                            if (leaderSignedStart) FrostSignatureChecks.NoteKeyEndpoint(session, contentSigner, FrostSignatureChecks.Of(context), atStart: true);
 
                             // Auto-store this validator's commitment
                             session.Round1Commitments.TryAdd(myAddress, commitment);
@@ -3638,7 +3645,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "Abort must come from the endpoint that started the session" }));
                                 return;
                             }
-                            var abortSource = FrostSignatureChecks.OfHeldSession(context, session.LeaderRemoteIp);
+                            var abortSource = FrostSignatureChecks.OfHeldSession(context, session.LeaderRemoteIp, session);
                             var abortMessage = $"{request.SessionId}.{request.LeaderAddress}.{request.Timestamp}";
                             var startSignatureCarried = string.Equals(request.LeaderSignature, session.LeaderStartSignature, StringComparison.Ordinal)
                                 && string.Equals(abortMessage, $"{session.SessionId}.{session.LeaderAddress}.{session.LeaderStartTimestamp}", StringComparison.Ordinal);
