@@ -631,10 +631,13 @@ namespace VerifiedXCore.Tests
                 VfxTx Call(TransactionType type, string data) => new() { TransactionType = type, FromAddress = Minter.Address, ToAddress = Signers[1].Address, Hash = Guid.NewGuid().ToString("N"), Data = data };
                 var transfer = Call(TransactionType.NFT_TX, $"[{{\"Function\":\"Transfer()\",\"ContractUID\":\"{vault}\"}}]");
                 var sale = Call(TransactionType.NFT_SALE, $"{{\"Function\":\"Sale_Complete()\",\"ContractUID\":\"{vault}\"}}");
+                // A sale's start names the vault's next owner and locks it, which refuses its move and re-key from then.
+                var saleStart = Call(TransactionType.NFT_SALE, $"{{\"Function\":\"Sale_Start()\",\"ContractUID\":\"{vault}\"}}");
+                var manualSaleStart = Call(TransactionType.NFT_SALE, $"{{\"Function\":\"M_Sale_Start()\",\"ContractUID\":\"{vault}\"}}");
                 var recover = Call(TransactionType.RESERVE, "{\"Function\":\"Recover()\",\"RecoveryAddress\":\"xR\",\"RecoverySigScript\":\"s\"}");
                 var otherTransfer = Call(TransactionType.NFT_TX, "[{\"Function\":\"Transfer()\",\"ContractUID\":\"another-nft\"}]");
 
-                foreach (var change in new[] { transfer, sale, recover })
+                foreach (var change in new[] { transfer, sale, saleStart, manualSaleStart, recover })
                     foreach (var moving in new[] { rekey, again })
                     {
                         var state = new BtcAttestBlockRules.State();
@@ -650,6 +653,7 @@ namespace VerifiedXCore.Tests
 
                 // The producer keeps the first of them, as validation would.
                 Assert.Single(VerifiedXCore.Data.TransactionData.ClosingPasses(new List<VfxTx> { rekey, transfer }));
+                Assert.Single(VerifiedXCore.Data.TransactionData.ClosingPasses(new List<VfxTx> { saleStart, rekey }));
 
                 Globals.S3CVaultMoveHeight = long.MaxValue;                                       // below the height: as before
                 var before = new BtcAttestBlockRules.State();
@@ -676,6 +680,79 @@ namespace VerifiedXCore.Tests
                 var kept = VerifiedXCore.Data.TransactionData.ClosingPasses(new List<VfxTx> { again, rekey });
                 Assert.Single(kept);
                 Assert.Single(VerifiedXCore.Data.TransactionData.ClosingPasses(new List<VfxTx> { rekey, again }));
+            }
+            finally { Globals.S3CVaultMoveHeight = prior; }
+        }
+
+        /// <summary>A key whose reserve address has the xRBX prefix (not every key's does), as a reserve account's owner signs.</summary>
+        private static V NewReserveKey()
+        {
+            while (true)
+            {
+                var key = new EllipticCurve.PrivateKey("secp256k1");
+                var pub = "04" + Convert.ToHexString(key.publicKey().toString()).ToLowerInvariant();
+                var address = ReserveAccount.GetHumanAddress(pub);
+                if (address.StartsWith("xRBX", StringComparison.Ordinal)) return new V(key, pub, address);
+            }
+        }
+
+        /// <summary>
+        /// A reserve's key does not move a vault the reserve holds: every other way out of a reserve-held vault waits out the
+        /// reserve's delay and can be called back or recovered, and a move hands the vault's Bitcoin to a new key at once. No
+        /// owner moves a vault, or finishes a move's re-key, while the vault is changing hands (on sale, in a delayed transfer,
+        /// held for a recovery's handover). Refused at the block's height and at apply; once the change is called back the
+        /// move goes on.
+        /// </summary>
+        [Fact]
+        public async Task AMove_IsRefusedFromAReserve_AndAMoveOrItsRekey_WhileTheVaultChangesHands()
+        {
+            var prior = Globals.S3CVaultMoveHeight;
+            try
+            {
+                var vault = await S3CVaultAndANewPool();
+                Globals.S3CVaultMoveHeight = Tip + 1;
+                var reserve = NewReserveKey();
+                StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = reserve.Address, Balance = 10M, Nonce = 0 });
+                void Hands(string owner, string? nextOwner)
+                {
+                    var state = SmartContractStateTrei.GetSmartContractState(vault)!;
+                    state.OwnerAddress = owner;
+                    state.NextOwner = nextOwner;                                               // as a sale, delayed transfer or handover leaves it
+                    state.IsLocked = nextOwner != null;
+                    SmartContractStateTrei.GetSCST().Update(state);
+                }
+
+                // A reserve holding the vault (a Transfer() into it settled): no move, at the height or at apply.
+                Hands(reserve.Address, null);
+                var fromReserve = MoveBy(reserve, vault);
+                await Refused(fromReserve, "A reserve account does not move a vault's key");
+                await Apply(Tip + 1, fromReserve);
+                Assert.False(BtcAttestStore.ScriptRowForVault(vault)!.MoveRequestedAtVfxHeight > 0);
+                // Nor while a recovery hands it over (the reserve still its owner, the recovery address named, locked).
+                Hands(reserve.Address, Signers[2].Address);
+                await Refused(MoveBy(reserve, vault), "A reserve account does not move a vault's key");
+
+                // Its owner's vault on sale: no move opens, at the height or at apply ...
+                Hands(Minter.Address, Signers[1].Address);
+                var onSale = MoveBy(Minter, vault);
+                await Refused(onSale, "changing hands");
+                await Apply(Tip + 1, onSale);
+                Assert.False(BtcAttestStore.ScriptRowForVault(vault)!.MoveRequestedAtVfxHeight > 0);
+
+                // ... and a move opened before the sale is not finished during it; its participants refuse the ceremony too.
+                Hands(Minter.Address, null);
+                await Apply(Tip + 1, MoveBy(Minter, vault));
+                Hands(Minter.Address, Signers[1].Address);
+                var rekey = RekeyTx(vault, S3C(vault, _pool, FrostDkgAttestation.RekeyThreshold(_pool.Count), Minter.Address).Proof);
+                await Refused(rekey, "changing hands");
+                Assert.Contains("changing hands", BtcVaultKeys.RekeyCeremonyRefusal(vault, FrostDkgAttestation.RekeyThresholdPercent, _pool.Select(p => p.Address).ToList()));
+
+                // The sale called back: the move goes on.
+                Hands(Minter.Address, null);
+                var (ok, why) = await Verify(rekey, Tip + 1);
+                Assert.True(ok, why);
+                await Apply(Tip + 1, rekey);
+                Assert.Equal(_pool.Select(p => p.Address).OrderBy(a => a, StringComparer.Ordinal), BtcAttestStore.ScriptRowForVault(vault)!.Holders);
             }
             finally { Globals.S3CVaultMoveHeight = prior; }
         }

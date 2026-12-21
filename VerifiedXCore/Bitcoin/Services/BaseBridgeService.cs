@@ -213,14 +213,16 @@ namespace VerifiedXCore.Bitcoin.Services
             if (!string.IsNullOrWhiteSpace(BaseRpcUrl3)) yield return BaseRpcUrl3;
         }
 
-        /// <summary>Reads <c>requiredMintSignatures</c> from the contract (defaults to 2 if RPC fails).</summary>
+        /// <summary>
+        /// The contract's <c>requiredMintSignatures</c> as the providers agree on it (<see cref="ReadSignerViewAsync"/>), at
+        /// least 2; 2 while they do not agree. It sizes this node's own collection of signatures (the contract counts them).
+        /// Read from the first provider that answered, one provider naming too many held every mint through this node back.
+        /// </summary>
         public static async Task<int> GetRequiredMintSignaturesFromChainAsync()
         {
             if (!IsBridgeConfigured) return 2;
-            // Advisory: it sizes this node's own collection of signatures; the contract counts them.
-            var required = await BaseRpc.AdvisoryFirstAsync(async web3 =>
-                (int)await web3.Eth.GetContract(CONTRACT_ABI, ContractAddress).GetFunction("requiredMintSignatures").CallAsync<BigInteger>());
-            return !required.Answered || required.Value < 2 ? 2 : required.Value;
+            var view = await ReadSignerViewAsync();
+            return view == null || view.RequiredMintSignatures < 2 ? 2 : view.RequiredMintSignatures;
         }
 
         /// <summary>

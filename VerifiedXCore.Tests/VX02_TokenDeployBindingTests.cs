@@ -68,7 +68,7 @@ namespace VerifiedXCore.Tests
             StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei
             {
                 Key = _victimA.Address, Balance = 100M, Nonce = 0,
-                TokenAccounts = new List<TokenAccount> { TokenAccount.CreateTokenAccount(VictimTokenX, "X", "X", 1000M, 2) },
+                TokenAccounts = new List<TokenAccount> { TokenAccount.CreateTokenAccount(VictimTokenX, "X", "X", 1000M, 2, 0) },
             });
             StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = _attackerB.Address, Balance = 100M, Nonce = 0 });
         }
