@@ -525,13 +525,16 @@ namespace VerifiedXCore.Bitcoin.Services
         }
 
         /// <summary>
-        /// A request answered "busy" (503: the session's lock was held past the validator's wait) is asked again twice
-        /// before the answer counts against the validator: requests anyone can send can hold that lock a while (fifth
+        /// A request answered "busy" (503: the session's lock was held past the validator's wait) or "too many" (429: a count
+        /// of signature checks or of asks was full) is asked again twice before the answer counts against the validator: requests anyone can send can hold that lock a while (fifth
         /// review, round 16). The tries share one deadline, the client's limit for a single request: a validator that
         /// answered "busy" just inside that limit each time was otherwise waited for three times over, and one that stays
         /// inside it is never the one left out. <paramref name="cancel"/> ends them sooner (the caller's own deadline).
         /// </summary>
-        internal static async Task<HttpResponseMessage> SendRetryingBusy(HttpClient client, Func<HttpRequestMessage> make, int tries = 3, CancellationToken cancel = default)
+        /// <param name="completion">When the answer is returned: <see cref="HttpCompletionOption.ResponseHeadersRead"/> for a
+        /// caller that reads the body itself within a bound, so a peer's long reply is never held whole first.</param>
+        internal static async Task<HttpResponseMessage> SendRetryingBusy(HttpClient client, Func<HttpRequestMessage> make, int tries = 3, CancellationToken cancel = default,
+            HttpCompletionOption completion = HttpCompletionOption.ResponseContentRead)
         {
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancel);
             deadline.CancelAfter(client.Timeout);
@@ -539,14 +542,15 @@ namespace VerifiedXCore.Bitcoin.Services
             {
                 using var request = make();
                 HttpResponseMessage response;
-                try { response = await client.SendAsync(request, deadline.Token); }
+                try { response = await client.SendAsync(request, completion, deadline.Token); }
                 catch (HttpRequestException) when (i < tries && !deadline.IsCancellationRequested)
                 {
                     // A connection reset or refused: asked again, as a "busy" answer is, within the same deadline.
                     await Task.Delay(TimeSpan.FromSeconds(2), deadline.Token);
                     continue;
                 }
-                if (response.StatusCode != System.Net.HttpStatusCode.ServiceUnavailable || i >= tries) return response;
+                // "Too many" (429) is asked again as "busy" is: a count of checks or asks full a moment, the caller's share of it back soon.
+                if ((response.StatusCode != System.Net.HttpStatusCode.ServiceUnavailable && response.StatusCode != System.Net.HttpStatusCode.TooManyRequests) || i >= tries) return response;
                 response.Dispose();
                 await Task.Delay(TimeSpan.FromSeconds(2), deadline.Token);
             }
@@ -916,7 +920,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     try
                     {
                         var url = $"http://{validator.IPAddress}:{Globals.FrostValidatorPort}/frost/dkg/round1/{sessionId}";
-                        var response = await SendRetryingBusy(_httpClient, () => SignedRead(url, VerifiedXCore.Bitcoin.FROST.FrostReadAuth.DkgRound1, sessionId, reader));
+                        var response = await SendRetryingBusy(_httpClient, () => SignedRead(url, VerifiedXCore.Bitcoin.FROST.FrostReadAuth.DkgRound1, sessionId, reader, validator.ValidatorAddress));
                         if (!response.IsSuccessStatusCode)
                             return;
 
@@ -1061,6 +1065,10 @@ namespace VerifiedXCore.Bitcoin.Services
                         var request = new HttpRequestMessage(HttpMethod.Post, url) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
                         if (signature != null) request.Headers.TryAddWithoutValidation(FrostDkgLeaderAuth.ContentSignatureHeader, signature);
                         if (manifest) request.Headers.TryAddWithoutValidation(VerifiedXCore.Bitcoin.FROST.FrostRound2Delivery.FormHeader, VerifiedXCore.Bitcoin.FROST.FrostRound2Delivery.ManifestForm);
+                        // A large set is signed for this validator in headers too, signed afresh for each try, so it is found
+                        // signed before it is read (FrostCeremonyPostAuth).
+                        VerifiedXCore.Bitcoin.FROST.FrostCeremonyPostAuth.Add(request, VerifiedXCore.Bitcoin.FROST.FrostCeremonyPostAuth.Round2Step, sessionId,
+                            validator.ValidatorAddress, Encoding.UTF8.GetByteCount(body), SignContent);
                         return request;
                     }
                     HttpResponseMessage? response = null;
@@ -1194,6 +1202,8 @@ namespace VerifiedXCore.Bitcoin.Services
                     {
                         var request = new HttpRequestMessage(HttpMethod.Post, url) { Content = new StringContent(redistributePayload, Encoding.UTF8, "application/json") };
                         if (sharesSignature != null) request.Headers.TryAddWithoutValidation(FrostDkgLeaderAuth.ContentSignatureHeader, sharesSignature);
+                        VerifiedXCore.Bitcoin.FROST.FrostCeremonyPostAuth.Add(request, VerifiedXCore.Bitcoin.FROST.FrostCeremonyPostAuth.SharesStep, sessionId,
+                            validator.ValidatorAddress, Encoding.UTF8.GetByteCount(redistributePayload), SignContent);
                         return request;
                     });
                     if (!response.IsSuccessStatusCode)

@@ -1763,6 +1763,16 @@ namespace VerifiedXCore
         public static long StoredReadOncePerBlockHeight = long.MaxValue;
         public const long StoredReadOncePerBlockTestnetHeight = 420_700L;
         /// <summary>
+        /// From this height a seat's attestation-outage record (Bitcoin.Attestation.BtcReportOutage) speaks only for the
+        /// suspension it was written at. It goes when its seat leaves that suspension (out, or a request to leave served), as
+        /// it already did on a return. A seat counts as suspended for the outage only while it is still suspended at that
+        /// height. A record kept past an exit made every report block walk the epochs since its suspension for good. A later
+        /// suspension of the same address for its own silence was kept on the Base list and held every new seat.
+        /// Unset (long.MaxValue) on mainnet. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long OutageRowsBoundHeight = long.MaxValue;
+        public const long OutageRowsBoundTestnetHeight = 420_700L;
+        /// <summary>
         /// From this checkpoint the finality commitment takes the committed collections by a set hash kept up to date by the rows
         /// written since the checkpoint before (Services.CheckpointAccumulator), not by reading every row at every checkpoint, whose
         /// work grew with every account ever made. The first checkpoint from the height chains from nothing.
