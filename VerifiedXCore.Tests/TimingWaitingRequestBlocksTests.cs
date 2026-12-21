@@ -32,7 +32,8 @@ namespace VerifiedXCore.Tests
     /// <item>a Bitcoin report that touches the vault (a deposit too small to pay any request: the vault's waiting requests
     /// are tried again);</item>
     /// </list>
-    /// with all requests at one fee rate or each at its own, and the same blocks without waiting requests. Reports wall times
+    /// with all requests at one fee rate or each at its own, and the same blocks without waiting requests; with vault ledgers
+    /// moved to their own entries as on testnet, and one case of each size on the pre-move ledger. Reports wall times
     /// and how often the vault's pinned withdrawals were read (BtcWithdrawals.PinnedSetReads) and the withdrawal rows the store
     /// handed back (<see cref="CountedAttestStore"/>), and asserts the pinned-set reads and that every request still waits.
     ///
@@ -52,6 +53,7 @@ namespace VerifiedXCore.Tests
         private readonly Btc _btc = new(Checkpoint - 11);
         private readonly Network? _priorNetwork = Globals.BTCNetwork;
         private readonly long _priorMinimum = Globals.WithdrawalMinimumHeight;
+        private readonly long _priorLedger = Globals.VaultLedgerHeight;
 
         public TimingWaitingRequestBlocksTests(ITestOutputHelper output) : base(realMainnetRules: false)
         {
@@ -68,6 +70,7 @@ namespace VerifiedXCore.Tests
         {
             BtcWithdrawalSigner.ForgetAttempts();
             Globals.WithdrawalMinimumHeight = _priorMinimum;
+            Globals.VaultLedgerHeight = _priorLedger;
             Globals.BTCNetwork = _priorNetwork;
             base.Dispose();
         }
@@ -120,9 +123,15 @@ namespace VerifiedXCore.Tests
             return h;
         }
 
-        /// <summary>Every transaction is accepted by block validation at <paramref name="height"/>, as the block's own would be.</summary>
+        /// <summary>
+        /// Every transaction is accepted by block validation at <paramref name="height"/>, judged one after the other within
+        /// the scopes the block validator opens for a block (BlockValidatorService: a vault's figures read once for the block,
+        /// and the block's contract read work).
+        /// </summary>
         private static async Task AllValid(long height, VfxTx[] txs)
         {
+            using var vaultFigures = VaultFigureReads.Open();
+            using var blockReadWork = VerifiedXCore.Trillium.ContractReadWork.BeginBlock();
             foreach (var tx in txs)
             {
                 var (ok, why) = await Verify(tx, height);
@@ -151,20 +160,30 @@ namespace VerifiedXCore.Tests
         private void Note(string what, Measured m) =>
             _out.WriteLine($"{what}: {m.Ms:N0} ms; pinned set read {m.PinnedSetReads:N0} times; withdrawal table {m.WithdrawalQueries:N0} queries / {m.WithdrawalRows:N0} rows");
 
+        /// <param name="ledgerMoved">
+        /// True: vault ledgers are kept in their own entries (from Globals.VaultLedgerHeight, here the recording height), as on
+        /// testnet and the custom testnet. False: the pre-move ledger, kept on the contract's state record, which every escrow
+        /// debit reads and writes back whole.
+        /// </param>
         [Theory]
-        [InlineData(30, 20, false)]
-        [InlineData(30, 20, true)]
-        [InlineData(0, 20, false)]
-        [InlineData(3_000, 1_000, false)]
-        [InlineData(0, 1_000, false)]
-        [InlineData(300, 1_000, false)]
-        [InlineData(300, 1_000, true)]
-        public async Task TheBlocksOfWaitingRequests_OnAVaultWhoseCoinsAreAllHeld(int waiting, int pinned, bool eachItsOwnRate)
+        [InlineData(30, 20, false, true)]
+        [InlineData(30, 20, true, true)]
+        [InlineData(0, 20, false, true)]
+        [InlineData(30, 20, false, false)]
+        [InlineData(3_000, 1_000, false, true)]
+        [InlineData(0, 1_000, false, true)]
+        [InlineData(300, 1_000, false, true)]
+        [InlineData(300, 1_000, true, true)]
+        [InlineData(3_000, 1_000, false, false)]
+        public async Task TheBlocksOfWaitingRequests_OnAVaultWhoseCoinsAreAllHeld(int waiting, int pinned, bool eachItsOwnRate, bool ledgerMoved)
         {
             if (pinned > 100 && Environment.GetEnvironmentVariable("VFX_TIMING") != "1")
                 return; // a measurement, run on request
+            Globals.VaultLedgerHeight = ledgerMoved ? H1 : long.MaxValue;
             var counts = CountedAttestStore.Install();
             await Start();
+            Assert.Equal(ledgerMoved, VaultLedgerStore.MovedInThisState());
+            _out.WriteLine(ledgerMoved ? "vault ledgers moved to their own entries (as on testnet)" : "pre-move ledger: kept on the contract's state record");
             var vault = await CreateVault(H1 + 1, keyHolders: Signers);
 
             // ── The vault's coins, every one held by a pinned withdrawal of its own ─────────────────────────────
@@ -183,7 +202,7 @@ namespace VerifiedXCore.Tests
             var holdingHeight = Next(retry: false);
             var judged = Stopwatch.StartNew();
             await AllValid(holdingHeight, requests);
-            _out.WriteLine($"block validation of the {waiting:N0} requests (every one accepted): {judged.Elapsed.TotalMilliseconds:N0} ms");
+            _out.WriteLine($"block validation of the {waiting:N0} requests, within the block validator's scopes (every one accepted): {judged.Elapsed.TotalMilliseconds:N0} ms");
             var holding = await Timed(counts, () => Apply(holdingHeight, requests));
             Note($"{waiting:N0} requests {rates} against {pinned:N0} pinned withdrawals, the block that holds them", holding);
             Assert.Equal(waiting, BtcAttestStore.WithdrawalsOf(vault.Uid, VaultWithdrawalState.Waiting).Count);
