@@ -797,7 +797,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 return VBTCBridgeRefundState.UnpayableBtcDestinationReason;
             // From Globals.ExitMinPayoutHeight an exit that carried the holder's minimum and was failed by rule is refunded,
             // not made again: it could not be paid at that minimum.
-            if (nextHeight >= Globals.ExitMinPayoutHeight && BridgeBurnRefundRules.FailedMinPayoutExit(r.BaseBurnTxHash) != null)
+            if (nextHeight >= Globals.ExitMinPayoutHeight && BridgeBurnRefundRules.FailedMinPayoutExit(r.BaseBurnTxHash, nextHeight) != null)
                 return VBTCBridgeRefundState.MinPayoutExitFailedReason;
             // From Globals.BridgeBurnOutcomeHeight one no plan can pay, judged as validators judge its refund (the same rule).
             if (nextHeight >= Globals.BridgeBurnOutcomeHeight

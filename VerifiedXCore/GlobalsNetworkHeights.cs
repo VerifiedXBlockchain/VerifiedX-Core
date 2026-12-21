@@ -176,6 +176,7 @@ namespace VerifiedXCore
             Globals.StalledReportEvidenceHeight = Globals.IsTestNet ? Globals.StalledReportEvidenceTestnetHeight : Globals.StalledReportEvidenceHeight;
             Globals.CommitmentFormatV3Height = Globals.IsTestNet ? Globals.CommitmentFormatV3TestnetHeight : Globals.CommitmentFormatV3Height;
             Globals.ExitHolderControlHeight = Globals.IsTestNet ? Globals.ExitHolderControlTestnetHeight : Globals.ExitHolderControlHeight;
+            Globals.ExpiredExitRefundHeight = Globals.IsTestNet ? Globals.ExpiredExitRefundTestnetHeight : Globals.ExpiredExitRefundHeight;
             Globals.CommitmentAccumulatorHeight = Globals.IsTestNet ? Globals.CommitmentAccumulatorTestnetHeight : Globals.CommitmentAccumulatorHeight;
             Globals.BaseListReferenceRuleHeight = Globals.IsTestNet ? Globals.BaseListReferenceRuleTestnetHeight : Globals.BaseListReferenceRuleHeight;
             Globals.CeremonyLivenessHeight = Globals.IsTestNet ? Globals.CeremonyLivenessTestnetHeight : Globals.CeremonyLivenessHeight;
@@ -707,6 +708,7 @@ namespace VerifiedXCore
             Globals.StalledReportEvidenceHeight = CustomTestNetReportV3RulesHeight;
             Globals.CommitmentFormatV3Height = CustomTestNetReportV3RulesHeight;
             Globals.ExitHolderControlHeight = CustomTestNetReportV3RulesHeight;
+            Globals.ExpiredExitRefundHeight = CustomTestNetReportV3FollowUpRulesHeight;
             Globals.CommitmentAccumulatorHeight = CustomTestNetReportV3RulesHeight;
             Globals.BaseListReferenceRuleHeight = CustomTestNetReportV3RulesHeight;
             Globals.CeremonyLivenessHeight = CustomTestNetReportV3RulesHeight;

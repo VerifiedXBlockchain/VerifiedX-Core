@@ -1725,6 +1725,15 @@ namespace VerifiedXCore
         public static long ExitHolderControlHeight = long.MaxValue;
         public const long ExitHolderControlTestnetHeight = 420_700L;
         /// <summary>
+        /// From this height a burn whose exit to Bitcoin expired by rule (no part could be fixed on coins within the window, so
+        /// nothing of it is on Bitcoin) is refunded as VBTCBridgeRefundState.MinPayoutExitFailedReason though the exit carried
+        /// no least payout, once the seats' attestation of the burn is NoPlanRefundWaitBlocks old. A plan the committed locks
+        /// allow but the vault's coins cannot pay was exited, expired and exited again, and the burn was never paid or
+        /// refunded. Unset (long.MaxValue) on mainnet. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long ExpiredExitRefundHeight = long.MaxValue;
+        public const long ExpiredExitRefundTestnetHeight = 420_700L;
+        /// <summary>
         /// From this checkpoint the finality commitment takes the committed collections by a set hash kept up to date by the rows
         /// written since the checkpoint before (Services.CheckpointAccumulator), not by reading every row at every checkpoint, whose
         /// work grew with every account ever made. The first checkpoint from the height chains from nothing.
