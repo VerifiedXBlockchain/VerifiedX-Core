@@ -290,6 +290,81 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// From StoredBodyReadCountHeight the stored code the V1 check reads (VbtcV1Frozen, for any transaction naming a stored
+        /// contract, here a burn) counts toward the block's read work: the same for a fresh read and for the answer kept, and as
+        /// the producer counts it, which takes such a transaction as one that may read contract code. Not below the height.
+        /// </summary>
+        [Fact]
+        public async Task FromTheHeight_TheV1ChecksStoredRead_CountsTowardTheBlock_AsTheProducerCountsIt()
+        {
+            var prior = (Globals.StoredBodyReadCountHeight, Globals.VbtcV1RetirementHeight);
+            try
+            {
+                var uid = NewUid();
+                Stored(VbtcTestContracts.BuildContractData(uid, _minter.Address, new List<SmartContractFeatures> { Royalty() }, name: "Plain"), uid, _owner.Address);
+                var burn = Burn(uid);
+                TipAtGate();
+                Globals.VbtcV1RetirementHeight = 1;
+
+                Globals.StoredBodyReadCountHeight = Gate;
+                var counted = await BlockUnits(burn, Gate);                                   // a fresh read
+                Assert.True(counted > 0);
+                Assert.Equal(counted, await BlockUnits(burn, Gate));                           // the answer kept: the same units
+                Assert.Equal(counted, LedgerIntegrityRules.StoredReadUnitsAsJudged(burn, Gate)); // and as the producer counts it
+                Assert.True(LedgerIntegrityRules.MayReadContractCode(burn, Gate));
+
+                Globals.StoredBodyReadCountHeight = Gate + 1;                                  // below the height: not counted
+                Assert.Equal(0, await BlockUnits(burn, Gate));
+                Assert.False(LedgerIntegrityRules.MayReadContractCode(burn, Gate));
+            }
+            finally { (Globals.StoredBodyReadCountHeight, Globals.VbtcV1RetirementHeight) = prior; }
+        }
+
+        /// <summary>A timeless body whose features are built up by doubling and then end in one that is not a number: its read works, then fails.</summary>
+        private string FailingAfterWork(string uid, int doublings)
+        {
+            var source = NEW29_ContractCodeTests.Source(VbtcTestContracts.BuildContractData(uid, _minter.Address, new List<SmartContractFeatures> { Royalty() }, name: "Failing")).Replace("\r\n", "\n");
+            var at = source.IndexOf("let Features = ", StringComparison.Ordinal);
+            Assert.True(at >= 0);
+            var end = source.IndexOf('\n', at);
+            var features = "var Features = \"1\"\n" + string.Concat(Enumerable.Repeat("Features = Features + \":\" + Features\n", doublings)) + "Features = Features + \":x\"\n";
+            return NEW29_ContractCodeTests.Body(source.Substring(0, at) + features + source.Substring(end + 1));
+        }
+
+        /// <summary>
+        /// A stored body can read for a long while and then fail (a feature that is not a number). From StoredBodyReadCountHeight
+        /// the work such a failed read spent counts toward the block as a finished read's: for the V1 check (a burn naming the
+        /// contract) and for the rewrite rules' read (an evolve of it), each time it is judged, and as the producer counts it.
+        /// </summary>
+        [Fact]
+        public async Task FromTheHeight_AFailedStoredRead_CountsTheWorkItSpent()
+        {
+            var prior = (Globals.StoredBodyReadCountHeight, Globals.VbtcV1RetirementHeight);
+            try
+            {
+                var uid = NewUid();
+                Stored(FailingAfterWork(uid, 4), uid, _owner.Address);                         // within the read's limits: it fails on the feature
+                TipAtGate();
+                Globals.VbtcV1RetirementHeight = 1;
+                Globals.StoredBodyReadCountHeight = Gate;
+                foreach (var tx in new[] { Burn(uid), Evolve(uid, FailingAfterWork(uid, 1)) })
+                {
+                    var counted = await BlockUnits(tx, Gate);
+                    Assert.Equal(counted, await BlockUnits(tx, Gate));                           // read again, counted again
+                    Globals.StoredBodyReadCountHeight = Gate + 1;                                // what the block counts without stored reads (a carried body's)
+                    var carriedOnly = await BlockUnits(tx, Gate);
+                    Globals.StoredBodyReadCountHeight = Gate;
+                    Assert.True(counted > carriedOnly, "the failed read's work was not counted");
+                    if (tx.TransactionType == TransactionType.NFT_TX && tx.Data!.Contains("Evolve()"))
+                        Assert.False((await InBlock(tx, Gate)).Item1);                          // an unreadable stored body refuses the rewrite: in no block
+                    else
+                        Assert.Equal(counted - carriedOnly, LedgerIntegrityRules.StoredReadUnitsAsJudged(tx, Gate));   // a burn stays valid: as the producer counts it
+                }
+            }
+            finally { (Globals.StoredBodyReadCountHeight, Globals.VbtcV1RetirementHeight) = prior; }
+        }
+
+        /// <summary>
         /// The producer sizes a sale completion's stored read from the sold contract's header, which carries its code, and not
         /// from its full state, which builds every ledger row the contract has (a vault's whole ledger). The units are the
         /// ones the block counts.

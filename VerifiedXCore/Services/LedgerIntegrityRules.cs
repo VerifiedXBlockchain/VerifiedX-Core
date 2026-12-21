@@ -1069,9 +1069,13 @@ namespace VerifiedXCore.Services
             var mark = ContractClock.HeightMark;
             var heightBefore = ContractClock.HeightNow();
             SmartContractMain? decompiled;
-            long units;
+            long units = 0;
             try { decompiled = SmartContractMain.GenerateSmartContractInMemory(body, out units); }
-            catch { return (null, false); }
+            catch
+            {
+                CountStoredRead(units);                                         // the work a failed read spent counts too
+                return (null, false);
+            }
             CountStoredRead(units);
             var answer = (RoyaltyIn(decompiled), decompiled?.Features?.Any(f => f != null && f.FeatureName == FeatureName.Evolving) == true);
 
@@ -2573,6 +2577,7 @@ namespace VerifiedXCore.Services
                 using var reads = VerifiedXCore.Trillium.ContractReadScope.Begin(height);
                 RoyaltyUnchangedByRewrite(tx, height);
                 EvolutionNeedsAnEvolvingContract(tx, height);
+                VbtcV1Frozen(tx, height);                                       // reads a named contract's stored code to tell a V1 one
                 if (tx.TransactionType == TransactionType.NFT_SALE && tx.Data != null)
                 {
                     var jobj = ConsensusData.ParseObjectNoDates(tx.Data, height);
@@ -2603,7 +2608,10 @@ namespace VerifiedXCore.Services
             {
                 if (CarriedContractBodies(tx.Data).Any()) return true;
                 if (tx.TransactionType == TransactionType.NFT_SALE) return true;
-                var function = SmartContractDeployBinding.ReadPayload(tx.Data, height).Function;
+                var payload = SmartContractDeployBinding.ReadPayload(tx.Data, height);
+                // From StoredBodyReadCountHeight one naming a stored contract may read its code to tell a V1 contract (VbtcV1Frozen).
+                if (height >= Globals.StoredBodyReadCountHeight && height >= Globals.VbtcV1RetirementHeight && !string.IsNullOrEmpty(payload.ContractUID)) return true;
+                var function = payload.Function;
                 return function != null && (ContractRewritingFunctions.Contains(function) || EvolutionFunctions.Contains(function));
             }
             catch { return true; }

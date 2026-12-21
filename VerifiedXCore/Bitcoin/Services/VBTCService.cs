@@ -345,7 +345,9 @@ namespace VerifiedXCore.Bitcoin.Services
         // none. An answer read at one height is not the answer at another: a block is judged at the block before it, a
         // transaction outside a block at this node's tip.
         // Budgeted, RunLimited: as for the V2 cache.
-        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (string DataDigest, long? ReadAt, bool Budgeted, bool RunLimited, bool IsV1)> _vbtcV1ContractCache = new();
+        // Units: what the read spent, counted again when the answer is taken from here (LedgerIntegrityRules.CountStoredRead,
+        // from Globals.StoredBodyReadCountHeight), so a node that kept the answer sums a block as one that reads it.
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (string DataDigest, long? ReadAt, bool Budgeted, bool RunLimited, bool IsV1, long Units)> _vbtcV1ContractCache = new();
 
         /// <summary>
         /// NEW-28: a legacy V1 vBTC (arbiter tokenization) contract - the code stored in the state trei declares the
@@ -368,7 +370,10 @@ namespace VerifiedXCore.Bitcoin.Services
             if (_vbtcV1ContractCache.TryGetValue(scState.SmartContractUID, out var cached) && cached.DataDigest == digest
                 && (cached.ReadAt == null || cached.ReadAt == VerifiedXCore.Services.ContractClock.HeightNow())
                 && (cached.Budgeted || !budgeted) && (cached.RunLimited || !runLimited))
+            {
+                VerifiedXCore.Services.LedgerIntegrityRules.CountStoredRead(cached.Units);
                 return cached.IsV1;
+            }
 
             var heightBefore = VerifiedXCore.Services.ContractClock.HeightNow();
             // A settled failure is held for the height the code failed at (or every height, when it was handed none): the
@@ -377,21 +382,26 @@ namespace VerifiedXCore.Bitcoin.Services
                 return false; // a settled failure, until its hold lapses
             var mark = VerifiedXCore.Services.ContractClock.HeightMark;
             bool isV1;
-            try { isV1 = DeclaresVbtcV1(SmartContractMain.GenerateSmartContractInMemory(scState.ContractData)); }
+            long units = 0;
+            // The stored body this reads counts toward the block's read work (from Globals.StoredBodyReadCountHeight), as the
+            // rewrite rules' and a sale completion's reads do: each read had a budget, but nothing bounded a block of them.
+            try { isV1 = DeclaresVbtcV1(SmartContractMain.GenerateSmartContractInMemory(scState.ContractData, out units)); }
             catch (Exception ex) when (!DecompileFaultIsNodeLocal(ex) && ex is not VerifiedXCore.Trillium.ContractReadLimitException) // a fault of this node's disk is passed on, as for V2
             {
                 // Counted only when it was read at one height, as an answer is kept (below).
                 var failedAt = VerifiedXCore.Services.ContractClock.HeightHandedSince(mark);
                 if (failedAt == null || (failedAt == heightBefore && VerifiedXCore.Services.ContractClock.HeightNow() == heightBefore))
                     DecompileFailureSettled(FailureKey("v1", scState.SmartContractUID, digest, ex), failedAt);
+                VerifiedXCore.Services.LedgerIntegrityRules.CountStoredRead(units); // the work a failed read spent counts too
                 return false; // not cached: asked again next time, or once a settled failure's hold lapses
             }
             DecompileSucceededFor(failureKey, runLimited);
+            VerifiedXCore.Services.LedgerIntegrityRules.CountStoredRead(units);
 
             // Kept only when it was read at one height: outside a block the tip can move while the code runs.
             var readAt = VerifiedXCore.Services.ContractClock.HeightHandedSince(mark);
             if (readAt == null || (readAt == heightBefore && VerifiedXCore.Services.ContractClock.HeightNow() == heightBefore))
-                _vbtcV1ContractCache[scState.SmartContractUID] = (digest, readAt, budgeted, runLimited, isV1);
+                _vbtcV1ContractCache[scState.SmartContractUID] = (digest, readAt, budgeted, runLimited, isV1, units);
             return isV1;
         }
 
