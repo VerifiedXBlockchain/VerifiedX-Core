@@ -179,6 +179,7 @@ namespace VerifiedXCore
             Globals.ExpiredExitRefundHeight = Globals.IsTestNet ? Globals.ExpiredExitRefundTestnetHeight : Globals.ExpiredExitRefundHeight;
             Globals.TokenEntryBoundHeight = Globals.IsTestNet ? Globals.TokenEntryBoundTestnetHeight : Globals.TokenEntryBoundHeight;
             Globals.ExitCancelBeforePinHeight = Globals.IsTestNet ? Globals.ExitCancelBeforePinTestnetHeight : Globals.ExitCancelBeforePinHeight;
+            Globals.HeldRowsTurnHeight = Globals.IsTestNet ? Globals.HeldRowsTurnTestnetHeight : Globals.HeldRowsTurnHeight;
             Globals.OwnerChangeTypesHeight = Globals.IsTestNet ? Globals.OwnerChangeTypesTestnetHeight : Globals.OwnerChangeTypesHeight;
             Globals.StoredReadOncePerBlockHeight = Globals.IsTestNet ? Globals.StoredReadOncePerBlockTestnetHeight : Globals.StoredReadOncePerBlockHeight;
             Globals.OutageRowsBoundHeight = Globals.IsTestNet ? Globals.OutageRowsBoundTestnetHeight : Globals.OutageRowsBoundHeight;
@@ -732,6 +733,7 @@ namespace VerifiedXCore
             Globals.ExpiredExitRefundHeight = CustomTestNetReportV3FollowUpRulesHeight;
             Globals.TokenEntryBoundHeight = CustomTestNetReportV3FollowUpRulesHeight; // a rule for writes Marigold already makes
             Globals.ExitCancelBeforePinHeight = CustomTestNetReportV3FollowUpRulesHeight; // a tightening of a rule Marigold already runs
+            Globals.HeldRowsTurnHeight = CustomTestNetReportV3FollowUpRulesHeight;
             Globals.OwnerChangeTypesHeight = CustomTestNetReportV3FollowUpRulesHeight;
             Globals.StoredReadOncePerBlockHeight = CustomTestNetReportV3FollowUpRulesHeight;
             Globals.OutageRowsBoundHeight = CustomTestNetReportV3FollowUpRulesHeight;
