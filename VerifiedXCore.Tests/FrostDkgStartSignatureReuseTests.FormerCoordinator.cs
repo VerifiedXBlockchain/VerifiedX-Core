@@ -14,10 +14,10 @@ namespace VerifiedXCore.Tests
 {
     /// <summary>
     /// A node the owner of a web wallet once delegated to keeps the owner's delegations for vault UIDs that never got a key,
-    /// and the owner session signatures it was given for them. It can no longer use them against the owner's later
-    /// ceremonies at other nodes: the session id of a delegated ceremony carries its coordinator key's tag, so another key
-    /// cannot open it first, and a delegated ceremony's places are counted by its coordinator key, so stale signatures fill
-    /// only that key's places. Driven through a participant's real /frost/dkg/start route.
+    /// and the owner session signatures it was given for them. It can no longer open the owner's later ids first: the
+    /// session id of a delegated ceremony carries its coordinator key's tag, so another key cannot open it. Its stale
+    /// signatures can still fill the owner's places at a participant, which are counted by owner as on devnet (pinned as the
+    /// stated residual). Driven through a participant's real /frost/dkg/start route.
     /// </summary>
     public partial class FrostDkgStartSignatureReuseTests
     {
@@ -78,13 +78,14 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// A former coordinator of the owner, holding owner signatures it was given two hours ago for ids and UIDs that never
-        /// got a key, opens as many delegated ceremonies of the owner as a leader may hold at a participant. They are counted
-        /// by its coordinator key: the next one it opens is refused there, and the owner's real start, from an honest node
-        /// under its own coordinator key, is taken.
+        /// The stated residual, pinned: a delegated ceremony's places are counted by its owner, as on devnet. A former
+        /// coordinator of the owner, holding owner signatures it was given two hours ago for ids made for its own key and UIDs
+        /// that never got a key, opens as many delegated ceremonies of the owner as a leader may hold at a participant, and
+        /// the owner's real start, from an honest node under its own coordinator key, is then refused there for the owner's
+        /// places, until those ceremonies lapse.
         /// </summary>
         [Fact]
-        public async Task AFormerCoordinatorsStaleOwnerSignatures_FillOnlyItsOwnKeysPlaces()
+        public async Task Residual_AFormerCoordinatorsStaleOwnerSignatures_FillTheOwnersPlaces()
         {
             using var server = await ParticipantServer();
             using var gate = Gate(atTheHeight: true);
@@ -110,12 +111,37 @@ namespace VerifiedXCore.Tests
             }
             for (var i = 0; i < FrostSessionStorage.MAX_DKG_SESSIONS_PER_LEADER; i++)
                 await SendStart(server, FormerCoordinatorIp, Stale());
-            var (overStatus, overBody) = await SendFrom(server, FormerCoordinatorIp, "POST", "/frost/dkg/start", body: JsonConvert.SerializeObject(Stale()));
-            Assert.True(overStatus == HttpStatusCode.TooManyRequests, $"{overStatus} {overBody}");
 
             var uid = FrostDkgAttestation.NewContractUid(owner.Address);
             var coordinator = FrostCoordinatorKeys.NewFor(uid)!;
-            await SendStart(server, StartedFrom, DelegatedStart(uid, owner, coordinator, sessionId: FrostDkgLeaderAuth.NewSessionId(owner.Address, coordinator.Address)));
+            var (status, body) = await SendFrom(server, StartedFrom, "POST", "/frost/dkg/start",
+                body: JsonConvert.SerializeObject(DelegatedStart(uid, owner, coordinator, sessionId: FrostDkgLeaderAuth.NewSessionId(owner.Address, coordinator.Address))));
+            Assert.True(status == HttpStatusCode.TooManyRequests, $"{status} {body}");
+            Assert.Contains("Too many open DKG sessions for this leader", body);
+        }
+
+        /// <summary>
+        /// One owner's delegated ceremonies under several coordinator keys are counted together, by the owner, as on devnet:
+        /// seven are taken, each under a key of its own, and an eighth under yet another key is refused for the owner's places.
+        /// </summary>
+        [Fact]
+        public async Task OneOwnersDelegatedCeremonies_UnderManyCoordinatorKeys_AreCountedByTheOwner()
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            var owner = Signers[3];
+            FrostDKGStartRequest Fresh()
+            {
+                var uid = FrostDkgAttestation.NewContractUid(owner.Address);
+                var coordinator = FrostCoordinatorKeys.NewFor(uid)!;
+                return DelegatedStart(uid, owner, coordinator, sessionId: FrostDkgLeaderAuth.NewSessionId(owner.Address, coordinator.Address));
+            }
+            for (var i = 0; i < FrostSessionStorage.MAX_DKG_SESSIONS_PER_LEADER; i++)
+                await SendStart(server, $"203.0.{140 + i}.1", Fresh());
+            var (status, body) = await SendFrom(server, "203.0.150.1", "POST", "/frost/dkg/start", body: JsonConvert.SerializeObject(Fresh()));
+            Assert.True(status == HttpStatusCode.TooManyRequests, $"{status} {body}");
+            Assert.Contains("Too many open DKG sessions for this leader", body);
         }
 
         /// <summary>

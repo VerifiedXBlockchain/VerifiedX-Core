@@ -682,7 +682,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             var perLeader = rekey ? MAX_REKEY_DKG_SESSIONS_PER_LEADER : MAX_DKG_SESSIONS_PER_LEADER;
             // A leader's signed starts and its unsigned ones have places of their own: an unsigned start's signature may be one
             // the leader gave for something else, carried here by another, and must not fill the places its own node needs.
-            if (underWay.Count(s => string.Equals(PlaceLeader(s), leaderAddress, StringComparison.Ordinal) && (leaderSigned == null || s.LeaderSigned == leaderSigned)) >= perLeader)
+            if (underWay.Count(s => string.Equals(s.LeaderAddress, leaderAddress, StringComparison.Ordinal) && (leaderSigned == null || s.LeaderSigned == leaderSigned)) >= perLeader)
                 return $"Too many open DKG sessions for this leader (cap {perLeader}). Finish or abandon them first.";
             if (!rekey && !string.IsNullOrEmpty(sourceIp) && underWay.Count(s => string.Equals(s.SourceIp, sourceIp, StringComparison.Ordinal)) >= MAX_DKG_SESSIONS_PER_SOURCE)
                 return $"Too many key ceremonies under way from this network (cap {MAX_DKG_SESSIONS_PER_SOURCE}). Try again shortly.";
@@ -831,16 +831,6 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         private static readonly object DkgPlaceGate = new();
 
         /// <summary>
-        /// Whose places a ceremony holds: a web wallet's delegated ceremony the coordinator key's its owner delegated to, any
-        /// other its leader's. A node the owner once delegated to holds owner signatures for vault UIDs that never got a key;
-        /// counted by the owner, a few of them filled the owner's places here and its new ceremony, from any node, was refused.
-        /// Counted by the key, they fill only that key's places. The owner's balance (<see cref="LeaderBalanceRefusal"/>)
-        /// and its fees (<see cref="DkgPlaceToTake"/>) are still its own.
-        /// </summary>
-        internal static string? PlaceLeader(DKGSession s) =>
-            !string.IsNullOrEmpty(s.ContentSigner) && !string.Equals(s.ContentSigner, s.LeaderAddress, StringComparison.Ordinal) ? s.ContentSigner : s.LeaderAddress;
-
-        /// <summary>
         /// Makes a session that an unsigned copy of its start opened its leader's own, now the start signed in full has come:
         /// its round messages then come from <paramref name="contentSigner"/> only. Counted under the lock every place settles
         /// under: a leader already holding as many signed places as its cap does not gain one this way (a signed start's
@@ -854,7 +844,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 var rekey = !string.IsNullOrEmpty(s.RekeyOf);
                 var perLeader = rekey ? MAX_REKEY_DKG_SESSIONS_PER_LEADER : MAX_DKG_SESSIONS_PER_LEADER;
                 var signedHeld = DKGSessions.Values.Count(o => !ReferenceEquals(o, s) && o.LeaderSigned && DkgIsUnderWay(o, nowSeconds)
-                    && string.IsNullOrEmpty(o.RekeyOf) != rekey && string.Equals(PlaceLeader(o), contentSigner, StringComparison.Ordinal));
+                    && string.IsNullOrEmpty(o.RekeyOf) != rekey && string.Equals(o.LeaderAddress, s.LeaderAddress, StringComparison.Ordinal));
                 if (signedHeld >= perLeader) return false;
                 s.LeaderSigned = true;
                 s.ContentSigner = contentSigner;
@@ -877,7 +867,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 var rekey = !string.IsNullOrEmpty(kept.RekeyOf);
                 var underWay = DKGSessions.Values.Where(s => DkgIsUnderWay(s, nowSeconds) && string.IsNullOrEmpty(s.RekeyOf) != rekey).ToList();
                 var perLeader = rekey ? MAX_REKEY_DKG_SESSIONS_PER_LEADER : MAX_DKG_SESSIONS_PER_LEADER;
-                var overLeader = underWay.Count(s => string.Equals(PlaceLeader(s), PlaceLeader(kept), StringComparison.Ordinal) && s.LeaderSigned == kept.LeaderSigned) > perLeader;
+                var overLeader = underWay.Count(s => string.Equals(s.LeaderAddress, kept.LeaderAddress, StringComparison.Ordinal) && s.LeaderSigned == kept.LeaderSigned) > perLeader;
                 var overSource = !rekey && !string.IsNullOrEmpty(kept.SourceIp)
                     && underWay.Count(s => string.Equals(s.SourceIp, kept.SourceIp, StringComparison.Ordinal)) > MAX_DKG_SESSIONS_PER_SOURCE;
                 if (!overLeader && !overSource) return true;
