@@ -45,7 +45,7 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// Blocks dated <paramref name="gaps"/> seconds after their parents, taken one by one, the last one
-        /// <paramref name="ending"/> seconds ago.
+        /// <paramref name="ending"/> seconds ago, by a node following the chain: each noted as taken at its own time.
         /// </summary>
         private async Task Craft(IEnumerable<long> gaps, long ending = 20)
         {
@@ -53,6 +53,15 @@ namespace VerifiedXCore.Tests
             DateTheChainBack(list.Sum() + ending);
             foreach (var g in list) _datedAfterParent.Enqueue(g);
             await Advance(list.Count);
+            TookEachBlockOnTime();
+        }
+
+        /// <summary>Every block this node noted taking, noted instead as taken at its own time, as a node that was live took it.</summary>
+        private static void TookEachBlockOnTime()
+        {
+            var arrivals = DbContext.DB_Config.GetCollection<VreeElection.BlockArrival>(VreeElection.ArrivalCollection);
+            foreach (var row in arrivals.FindAll().ToList())
+                if (BlockchainData.GetBlockByHeight(row.Id) is { } block) { row.At = block.Timestamp; arrivals.Update(row); }
         }
 
         private static IEnumerable<long> Ordinary(int blocks) => Enumerable.Repeat(1L, blocks);
@@ -675,6 +684,7 @@ namespace VerifiedXCore.Tests
                     Assert.True(Assert.Single(ElectionTexts(alone)).Ratified);
 
                     for (var i = 0; i < 3; i++) Assert.True(await Take(Next()));
+                    TookEachBlockOnTime();
                     Assert.Contains($"did not stall at {effective - 1}", VreeElection.NeverOpenedRefusal(Passing(effective, 2, 0)));
                     EvidenceWatcher.ForgetForTests();   // as a restart
                     Assert.Equal(5, EvidenceWatcher.ElectionTextsHeldForTests());   // the four signers of the ratified record, and the lone one
@@ -764,6 +774,7 @@ namespace VerifiedXCore.Tests
                     await Probe(SignedBy(Passing(stall + 1, 1, 0), culprit));
                     Assert.Equal(1, ElectionTextsOf(culprit));
                     for (var i = 0; i < 3; i++) Assert.True(await Take(Next()));
+                    TookEachBlockOnTime();
                     var second = SignedBy(Passing(stall + 1, 1, 1), culprit);
                     Assert.Contains($"did not stall at {stall}", VreeElection.NeverOpenedRefusal(second));
                     EvidenceWatcher.ForgetForTests();   // as a restart
@@ -807,8 +818,8 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// One elector filling the store at the epoch that opened, with 40 rungs it may sign there, pushes out no other
-        /// elector's text, of a higher rung either: in a full store it gives up its own oldest epoch's highest rung. A third
-        /// elector's text then takes the place of one of the filler's, the elector holding the most.
+        /// elector's text, of a higher rung either, nor one of its own: in a full store its further texts are not kept. A third
+        /// elector's text then takes the place of the filler's most recently kept, the elector holding the most.
         /// </summary>
         [Fact]
         public async Task OneElectorFillingTheStore_PushesOutNoOtherElectorsText()
@@ -830,11 +841,11 @@ namespace VerifiedXCore.Tests
                     for (var rung = 0; rung < 40; rung++) await Probe(SignedBy(RungOf(stall + 1, rung), filler));
                     Assert.Equal(total - 1, ElectionTextsOf(filler));
                     Assert.Equal(50, Assert.Single(ElectionTexts(other)).Rung);
-                    Assert.Equal(Enumerable.Range(0, total - 2).Append(39), ElectionTexts(filler).Select(x => x.Rung).OrderBy(r => r));
+                    Assert.Equal(Enumerable.Range(0, total - 1), ElectionTexts(filler).Select(x => x.Rung).OrderBy(r => r));
 
                     await Probe(SignedBy(RungOf(stall + 1, 0), third));
                     Assert.Equal(1, ElectionTextsOf(third));
-                    Assert.Equal(total - 2, ElectionTextsOf(filler));
+                    Assert.Equal(Enumerable.Range(0, total - 2), ElectionTexts(filler).Select(x => x.Rung).OrderBy(r => r));
                     Assert.Equal(1, ElectionTextsOf(other));
                     Assert.Equal(total, ElectionTexts().Count);
                 });

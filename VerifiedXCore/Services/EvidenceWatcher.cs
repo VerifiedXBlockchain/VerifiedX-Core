@@ -78,7 +78,7 @@ namespace VerifiedXCore.Services
             public string Signature { get; set; } = "";
             /// <summary>The text the signature was verified over.</summary>
             public string Payload { get; set; } = "";
-            /// <summary>The record's rung: in a full store, of the signer holding the most texts, the oldest epoch's highest rung goes first.</summary>
+            /// <summary>The record's rung: at an elector's cap in an epoch, a lower rung takes the place of its highest (<see cref="MaxElectionRungsPerElector"/>).</summary>
             public int Rung { get; set; }
             /// <summary>The record ratified (two thirds of its electorate signed it), so its epoch opened whatever this node's blocks say.</summary>
             public bool Ratified { get; set; }
@@ -88,6 +88,12 @@ namespace VerifiedXCore.Services
             public string Epoch { get; set; } = "";
             /// <summary>The room the store holds for the epoch: every rung it opened for every elector (<see cref="EpochRoom"/>), the most it was read as.</summary>
             public long EpochCap { get; set; }
+            /// <summary>
+            /// When the row was kept, as an ever-rising sequence (ticks, raised past the last one kept): in a full store the
+            /// signer giving way gives up its most recently kept text first. A row kept before this field has none (the store
+            /// reads a missing field as null) and counts as kept earliest.
+            /// </summary>
+            public long? KeptAt { get; set; }
         }
 
         /// <summary>
@@ -158,9 +164,9 @@ namespace VerifiedXCore.Services
         /// the rungs the chain's stalls opened, and no cap of its own keeps any of them out. The store holds at least this many,
         /// and the room of every epoch it holds texts of, added up (<see cref="EpochRoom"/>: every rung the epoch opened for
         /// every elector of it, the most it was read as), so the texts of every stall in the window fit, whatever text comes
-        /// next. Only when it is full does a text take another's place: the signer holding the most texts, counting the new
-        /// one, gives up its oldest epoch's highest rung (the text's own signer when it holds as many); a text of a signer that
-        /// would hold no more than any other is not kept. One elector's texts never push out another's while it holds as many.
+        /// next. Only when it is full does a text take another's place: another signer holding more texts than the text's
+        /// signer would with it gives up the text it kept most recently (<see cref="GivingWay"/>); otherwise the text is not
+        /// kept. A signer never pushes out a text of its own, and one elector's texts never push out another's while it holds as many.
         /// </summary>
         public const int MaxElectionTexts = 4_096;
 
@@ -170,8 +176,12 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// The most rungs of one epoch kept for one elector, and the most room an epoch holds for each of its electors. Past it
         /// an elector's text for that epoch is compared with the one held for its rung, so a second text whose first is held
-        /// still pairs, but is not kept: higher rungs of one elector do not grow the store, as past
-        /// <see cref="MaxFinalityVotes"/>. A rung opens every minute after five of stall, so this is over an hour of stall.
+        /// still pairs; a text for a rung below the highest the elector holds there takes that highest rung's place (it is at
+        /// least this cap, as the elector holds this many rungs), and a higher one is not kept, as past
+        /// <see cref="MaxFinalityVotes"/>: higher rungs of one elector do not grow the store, and only pairs at rungs from this
+        /// cap up can be lost. This rule is the elector's own, per epoch, and never changes the row count; the store-wide rule
+        /// for a full store (<see cref="GivingWay"/>) is asked only when a text would add a row. A rung opens every minute after
+        /// five of stall, so this is over an hour of stall.
         /// </summary>
         public const int MaxElectionRungsPerElector = 64;
 
@@ -263,6 +273,11 @@ namespace VerifiedXCore.Services
             private readonly Dictionary<(string Signer, string Epoch), int> _signerEpochs = new();
             public int Rows;
             public long Room;
+            /// <summary>The highest <see cref="WatchedElection.KeptAt"/> held or given out.</summary>
+            public long LastKeptAt;
+
+            /// <summary>The next <see cref="WatchedElection.KeptAt"/>: the clock's ticks, or one past the last, whichever is later.</summary>
+            public long NextKeptAt() => LastKeptAt = Math.Max(DateTime.UtcNow.Ticks, LastKeptAt + 1);
 
             public int RowsOf(string signer, string epoch) => _signerEpochs.TryGetValue((signer, epoch), out var n) ? n : 0;
 
@@ -305,7 +320,11 @@ namespace VerifiedXCore.Services
             if (_tally != null) return _tally;
             var tally = new ElectionTally();
             // A text of an earlier version names no epoch (and the store reads an empty one back as none): its own group, no room.
-            foreach (var row in elections.FindAll()) tally.Add(row.Signer ?? "", row.Epoch ?? "", row.EpochCap);
+            foreach (var row in elections.FindAll())
+            {
+                tally.Add(row.Signer ?? "", row.Epoch ?? "", row.EpochCap);
+                if (row.KeptAt is { } kept && kept > tally.LastKeptAt) tally.LastKeptAt = kept;
+            }
             return _tally = tally;
         }
 
@@ -646,29 +665,46 @@ namespace VerifiedXCore.Services
                         first = elections.FindById(key);
                         if (first != null && ratified && !first.Ratified && string.Equals(first.Payload, payload, StringComparison.Ordinal))
                         {
-                            // The text kept alone is the one this record ratified with: its epoch opened, whatever this node reads.
+                            // The text kept alone is the one this record ratified with: its epoch opened, whatever this node reads,
+                            // and holds the room of the rungs it opened from now on (a text kept on an undecided reading held none).
                             first.Ratified = true;
+                            Tally(elections).Raise(epochHash, roomFor);
+                            first.EpochCap = Math.Max(first.EpochCap, roomFor);
                             elections.Update(first);
                         }
                         if (first == null)
                         {
                             if (!opened) continue;
                             var tally = Tally(elections);
-                            // Past its cap in the epoch an elector's text is compared (above: nothing is held for this rung) but not kept.
-                            if (tally.RowsOf(sig.SignerAddress, epochHash) >= MaxElectionRungsPerElector) continue;
                             var room = roomFor;
-                            tally.Raise(epochHash, room);
-                            if (tally.Rows >= ElectionTextsCap(tally, tally.Epochs.ContainsKey(epochHash) ? 0 : room))
+                            if (tally.RowsOf(sig.SignerAddress, epochHash) >= MaxElectionRungsPerElector)
                             {
-                                if (GivingWay(elections, tally, sig.SignerAddress) is not { } giving) continue;
-                                elections.Delete(giving.Key);
-                                tally.Remove(giving.Signer ?? "", giving.Epoch ?? "");
+                                // At its cap in the epoch (nothing is held for this rung, so there was nothing to compare with): a
+                                // lower rung takes the place of the elector's highest rung held there, which is at least the cap,
+                                // as the elector holds as many rungs below it. A higher one is not kept. The row count is unchanged,
+                                // so the store-wide rule below is not asked.
+                                var highest = elections.Find(x => x.Signer == sig.SignerAddress && x.Epoch == epochHash).OrderByDescending(x => x.Rung).FirstOrDefault();
+                                if (highest == null || highest.Rung <= record.Rung) continue;
+                                elections.Delete(highest.Key);
+                                tally.Remove(highest.Signer ?? "", highest.Epoch ?? "");
+                                tally.Raise(epochHash, room);
+                            }
+                            else
+                            {
+                                tally.Raise(epochHash, room);
+                                if (tally.Rows >= ElectionTextsCap(tally, tally.Epochs.ContainsKey(epochHash) ? 0 : room))
+                                {
+                                    if (GivingWay(elections, tally, sig.SignerAddress) is not { } giving) continue;
+                                    elections.Delete(giving.Key);
+                                    tally.Remove(giving.Signer ?? "", giving.Epoch ?? "");
+                                }
                             }
                             elections.Insert(new WatchedElection
                             {
                                 Key = key, Signer = sig.SignerAddress, EffectiveFromHeight = record.EffectiveFromHeight,
                                 Record = JsonConvert.SerializeObject(bare), Signature = sig.Signature, Payload = payload, Rung = record.Rung, Ratified = ratified,
                                 Judged = true, Epoch = epochHash, EpochCap = Math.Max(room, tally.Epochs.TryGetValue(epochHash, out var held) ? held.Cap : 0),
+                                KeptAt = tally.NextKeptAt(),
                             });
                             tally.Add(sig.SignerAddress, epochHash, room);
                             continue;
@@ -693,16 +729,20 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
-        /// In a full store, the text that gives way to one of <paramref name="signer"/>: of the signer holding the most texts,
-        /// counting the new one (<paramref name="signer"/> itself when it holds as many), the oldest epoch's highest rung. None
-        /// when <paramref name="signer"/> holds nothing and nobody holds more than one: the new text is not kept.
+        /// In a full store, the text that gives way to one of <paramref name="signer"/>: of another signer holding more texts
+        /// than <paramref name="signer"/> would with the new one, the one it kept most recently (rows kept before
+        /// <see cref="WatchedElection.KeptAt"/> count as kept earliest; among them, the oldest epoch's highest rung). None when
+        /// no other signer holds more: the new text is compared but not kept, so a signer never pushes out a text of its own,
+        /// and a flood of one signer's texts only ever gives up its own latest rows, never one it kept before the flood.
+        /// Staleness is left to the window's prune.
         /// </summary>
         private static WatchedElection? GivingWay(ILiteCollection<WatchedElection> elections, ElectionTally tally, string signer)
         {
             var own = tally.Signers.TryGetValue(signer, out var n) ? n + 1 : 1;
             var most = tally.Signers.Where(h => h.Key != signer).OrderByDescending(h => h.Value).ThenBy(h => h.Key, StringComparer.Ordinal).FirstOrDefault();
-            var from = most.Key != null && most.Value > own ? most.Key : own > 1 ? signer : null;
-            return from == null ? null : elections.Find(x => x.Signer == from).OrderBy(x => x.EffectiveFromHeight).ThenByDescending(x => x.Rung).FirstOrDefault();
+            if (most.Key == null || most.Value <= own) return null;
+            return elections.Find(x => x.Signer == most.Key)
+                .OrderByDescending(x => x.KeptAt ?? long.MinValue).ThenBy(x => x.EffectiveFromHeight).ThenByDescending(x => x.Rung).FirstOrDefault();
         }
 
         /// <summary>The record field for field, with no signatures (evidence carries the one it names beside it). Copied, never reparsed.</summary>

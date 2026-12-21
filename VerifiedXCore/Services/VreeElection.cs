@@ -1231,7 +1231,8 @@ namespace VerifiedXCore.Services
         /// while following the chain, within the window, since this process started); the longer reading counts, so producers that stamp the blocks
         /// after a stall at its start hide it only from a node that was not following the chain through it.</para>
         /// <para>Undecided, so not refused: a reading of a block this node holds when it did not note when it took E - 1 and E
-        /// itself (it was not following the chain then, or it restarted since). The block times alone then decide nothing
+        /// itself (it was not following the chain then, or it restarted since), or took E - 1 later than
+        /// BlockValidatorService.FutureBlockAllowanceSeconds after E - 1's own time (it was catching up). The block times alone then decide nothing
         /// against the record: a stall the blocks read short may have been stamped short, and a node cannot tell an honestly
         /// short gap from one stamped so. Block times still give the rungs a stall opened (<paramref name="openRung"/>), which
         /// never read past what the chain stood, but a text kept on an undecided reading alone holds no room of its own in the
@@ -1300,8 +1301,13 @@ namespace VerifiedXCore.Services
                 : effective < tip.Height ? (BlockAt(effective + 1)?.Timestamp is { } next
                     ? Math.Max(next, effective + 1 < tip.Height ? BlockAt(effective + 2)?.Timestamp ?? next : next) : null)
                 : ArrivalAt(tip.Height) is { } tookTip ? Math.Max(carrier.Timestamp, tookTip) : carrier.Timestamp;   // noted only if taken while following
-            // What this node saw itself, whatever the blocks are stamped: how long it held E - 1 as its tip before E came.
+            // What this node saw itself, whatever the blocks are stamped: how long it held E - 1 as its tip before E came. Only
+            // when it took E - 1 on time, within the most a producer may stamp ahead of the clock of E - 1's own time: one that
+            // took it later was catching up (whatever it counted itself as), and its times say nothing of the stall. Then the
+            // reading is the blocks' alone, so undecided. Stamping E - 1 early only makes it look taken late; E's own arrival is
+            // not gated, so a stall the producers after it stamp short is still read from when this node took E.
             long? seen = ArrivalAt(effective - 1) is { } tookStall && ArrivalAt(effective) is { } tookNext
+                && (stalled == null || tookStall - stalled.Timestamp <= BlockValidatorService.FutureBlockAllowanceSeconds)
                 ? Math.Min(tookNext - tookStall, SlashingEvidence.WindowBlocks * Globals.BlockTime / 1_000) : null;   // a clock jump is believed no further than the window
             if ((stalled == null || arrived == null) && seen == null) return $"this node does not hold the blocks at {effective - 1} to {effective + 1}";
             stood = Math.Max(stalled != null && arrived != null ? arrived.Value - stalled.Timestamp : 0, seen ?? 0);
