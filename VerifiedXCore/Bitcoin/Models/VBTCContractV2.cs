@@ -281,6 +281,21 @@ namespace VerifiedXCore.Bitcoin.Models
             }
         }
 
+        /// <summary>
+        /// The most entries a vault's withdrawal history in this wallet keeps: the newest. The record is one document,
+        /// written during block apply on every node whose wallet holds the vault, and a vault with many withdrawals grew it
+        /// past the size a document can be written at, which failed that node's apply.
+        /// </summary>
+        public const int MaxWithdrawalHistory = 1_000;
+
+        /// <summary>Drops the oldest entries of <paramref name="contract"/>'s withdrawal history beyond <see cref="MaxWithdrawalHistory"/>.</summary>
+        internal static void KeepNewestHistory(VBTCContractV2 contract)
+        {
+            var history = contract.WithdrawalHistory;
+            if (history != null && history.Count > MaxWithdrawalHistory)
+                history.RemoveRange(0, history.Count - MaxWithdrawalHistory);
+        }
+
         public static void AddWithdrawalRecord(string smartContractUID, VBTCWithdrawalHistory record)
         {
             try
@@ -296,6 +311,7 @@ namespace VerifiedXCore.Bitcoin.Models
                     }
 
                     contract.WithdrawalHistory.Add(record);
+                    KeepNewestHistory(contract);
                     contracts.UpdateSafe(contract);
                 }
             }
