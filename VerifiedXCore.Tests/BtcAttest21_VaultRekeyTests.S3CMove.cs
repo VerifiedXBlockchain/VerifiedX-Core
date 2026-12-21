@@ -631,10 +631,13 @@ namespace VerifiedXCore.Tests
                 VfxTx Call(TransactionType type, string data) => new() { TransactionType = type, FromAddress = Minter.Address, ToAddress = Signers[1].Address, Hash = Guid.NewGuid().ToString("N"), Data = data };
                 var transfer = Call(TransactionType.NFT_TX, $"[{{\"Function\":\"Transfer()\",\"ContractUID\":\"{vault}\"}}]");
                 var sale = Call(TransactionType.NFT_SALE, $"{{\"Function\":\"Sale_Complete()\",\"ContractUID\":\"{vault}\"}}");
+                // A sale's start names the vault's next owner and locks it, which refuses its move and re-key from then.
+                var saleStart = Call(TransactionType.NFT_SALE, $"{{\"Function\":\"Sale_Start()\",\"ContractUID\":\"{vault}\"}}");
+                var manualSaleStart = Call(TransactionType.NFT_SALE, $"{{\"Function\":\"M_Sale_Start()\",\"ContractUID\":\"{vault}\"}}");
                 var recover = Call(TransactionType.RESERVE, "{\"Function\":\"Recover()\",\"RecoveryAddress\":\"xR\",\"RecoverySigScript\":\"s\"}");
                 var otherTransfer = Call(TransactionType.NFT_TX, "[{\"Function\":\"Transfer()\",\"ContractUID\":\"another-nft\"}]");
 
-                foreach (var change in new[] { transfer, sale, recover })
+                foreach (var change in new[] { transfer, sale, saleStart, manualSaleStart, recover })
                     foreach (var moving in new[] { rekey, again })
                     {
                         var state = new BtcAttestBlockRules.State();
@@ -650,6 +653,7 @@ namespace VerifiedXCore.Tests
 
                 // The producer keeps the first of them, as validation would.
                 Assert.Single(VerifiedXCore.Data.TransactionData.ClosingPasses(new List<VfxTx> { rekey, transfer }));
+                Assert.Single(VerifiedXCore.Data.TransactionData.ClosingPasses(new List<VfxTx> { saleStart, rekey }));
 
                 Globals.S3CVaultMoveHeight = long.MaxValue;                                       // below the height: as before
                 var before = new BtcAttestBlockRules.State();
