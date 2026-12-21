@@ -107,6 +107,37 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// Four starts from one address at once, while its network's count has room: three are being checked, so they hold
+        /// the address's three places, and the fourth waits for them rather than being refused. When one of the three
+        /// verifies, the fourth is checked; when all three fail, the fourth is refused unchecked, so the address still has
+        /// at most three failed checks a minute.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task FourStartsInFlightFromOneAddress_TheFourthWaitsForTheThree(bool oneVerifies)
+        {
+            await Start();
+            using var checks = new CountedChecks();
+            const string group = "net:198.51.100.0/24";
+            var source = new FrostSignatureChecks.Source(group, Shared: false, group, "198.51.100.20");
+            var inFlight = Enumerable.Range(0, FrostSignatureChecks.FailuresPerAddressAMinute).Select(_ => FrostSignatureChecks.TakeForStartRouteForTests(source)).ToList();
+            Assert.All(inFlight, check => Assert.NotNull(check));
+            var message = "a start's text";
+            var fourth = Task.Run(() => (Checked: FrostSignatureChecks.CheckedOnce(source, Leader.Address, message, SignedBy(Leader, message), null, 300, out var busy), Busy: busy));
+            await Task.Delay(150);
+            Assert.False(fourth.IsCompleted);
+            if (oneVerifies) FrostSignatureChecks.Release(inFlight[0]!.Value);
+            else foreach (var check in inFlight) FrostSignatureChecks.SettleForTests(check!.Value);
+            var (ok, wasBusy) = await fourth;
+            Assert.Equal(oneVerifies, ok);
+            Assert.Equal(!oneVerifies, wasBusy);
+            if (oneVerifies) foreach (var check in inFlight.Skip(1)) FrostSignatureChecks.SettleForTests(check!.Value);
+            // The three that failed (or the two, beside the one that verified and the fourth's): never more than three.
+            Assert.Equal(oneVerifies ? 2 : 3, FrostSignatureChecks.FailedByAddressForTests(group, "198.51.100.20"));
+        }
+
+        /// <summary>
         /// One /24 holds at most its eight places for key ceremonies under way here (two owners' delegated starts, each within
         /// its owner's seven): a ninth delegated start from it, by a third owner, is
         /// refused, and once the eight have gone two minutes without a step their places are free and the next start is

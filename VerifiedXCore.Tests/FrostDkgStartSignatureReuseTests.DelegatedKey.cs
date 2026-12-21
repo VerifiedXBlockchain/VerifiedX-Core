@@ -594,6 +594,60 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A check taken at the end of a minute whose signature fails in the next gives back nothing from the new minute: the
+        /// leader's count and the network's count over sessions each keep what the new minute took.
+        /// </summary>
+        [Fact]
+        public async Task ACheckTakenAtAMinutesEnd_FailingInTheNext_GivesBackNothingFromTheNewMinute()
+        {
+            await Start();
+            using var checks = new CountedChecks();
+            var leader = NewKey();
+            var session = HeldCeremony(4, leader);
+            var late = FrostSignatureChecks.TakeForSession(session, leader.Address, "via:198.18.3.1");
+            Assert.NotNull(late);
+            checks.Now += 60_001; // the next minute
+            var next = FrostSignatureChecks.TakeForSession(session, leader.Address, "via:198.18.3.1");
+            Assert.NotNull(next);
+            FrostSignatureChecks.NoteVerifiedForSession(session, leader.Address, "message", "signature");
+            Assert.Equal(1, FrostSignatureChecks.AcrossUsedForTests("leader:" + leader.Address));
+            Assert.Equal(1, FrostSignatureChecks.AcrossUsedForTests("network via:198.18.3.1"));
+            FrostSignatureChecks.GiveBack(late); // the late one's signature did not verify
+            Assert.Equal(1, FrostSignatureChecks.AcrossUsedForTests("leader:" + leader.Address));
+            Assert.Equal(1, FrostSignatureChecks.AcrossUsedForTests("network via:198.18.3.1"));
+        }
+
+        /// <summary>
+        /// Names counted over sessions are bounded: past the bound a new name is refused for the minute while the names
+        /// already counted keep their counts, and once their minute ends room is made again.
+        /// </summary>
+        [Fact]
+        public async Task NamesCountedOverSessions_AreBounded()
+        {
+            await Start();
+            using var checks = new CountedChecks();
+            var prior = FrostSignatureChecks.MaxAcrossSessions;
+            FrostSignatureChecks.MaxAcrossSessions = 100;
+            try
+            {
+                // Each leader's check counts two names: the leader's own and the connection's.
+                for (var i = 0; FrostSignatureChecks.AcrossNamesForTests() < FrostSignatureChecks.MaxAcrossSessions; i++)
+                {
+                    var each = NewKey();
+                    Assert.NotNull(FrostSignatureChecks.TakeForSession(HeldCeremony(4, each), each.Address, $"via:198.19.{i}.1"));
+                }
+                var leader = NewKey();
+                var session = HeldCeremony(4, leader);
+                Assert.Null(FrostSignatureChecks.TakeForSession(session, leader.Address, "via:198.18.250.1"));
+                Assert.Equal(FrostSignatureChecks.MaxAcrossSessions, FrostSignatureChecks.AcrossNamesForTests());
+                checks.Now += 60_001;
+                Assert.NotNull(FrostSignatureChecks.TakeForSession(session, leader.Address, "via:198.18.250.1"));
+                Assert.Equal(2, FrostSignatureChecks.AcrossNamesForTests());
+            }
+            finally { FrostSignatureChecks.MaxAcrossSessions = prior; }
+        }
+
+        /// <summary>
         /// The tiebreak sequence (nine copies of a web wallet's start, then the coordinator's), with a neighbour on the
         /// coordinator's /24 using its network's whole count from ten addresses, and the copiers, from their /64, sending
         /// bad signatures for the coordinator's key, four from each address, and eight more a minute. None of theirs is

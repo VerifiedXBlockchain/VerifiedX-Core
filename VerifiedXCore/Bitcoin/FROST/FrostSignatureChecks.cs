@@ -84,7 +84,9 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// traffic can take another's: each network holds at most its own count's worth of address parts (an address part is
         /// kept only while it has a failed check counted) and <see cref="FirstChecksPerNetworkAMinute"/> first-check records
         /// of 8 bytes, the table of sources holds at most <see cref="MaxSources"/> networks, and all of it is dropped once its
-        /// minute ends (<see cref="DropEndedAddressParts"/>).
+        /// minute ends (<see cref="DropEndedAddressParts"/>). At most about 150 MB when every one of 10,000 networks uses all
+        /// of it in one minute: about 94 MB of first-check records (331 slots of about 28 bytes, times 10,000), about 42 MB
+        /// for 30 IPv6 address strings a network, and about 12 MB for checks in flight and the entries themselves.
         /// </summary>
         private static int _addressParts;
         /// <summary>The networks with address parts, in the order their minute began, so ended minutes are dropped in turn.</summary>
@@ -117,9 +119,12 @@ namespace VerifiedXCore.Bitcoin.FROST
             _withAddressParts.Enqueue((key, entry.WindowStartMs));
         }
 
-        /// <summary>The 64-bit record of an address's first check (<see cref="Failures.FirstChecked"/>).</summary>
+        /// <summary>The key of <see cref="AddressHash"/>, made once a process, so its records cannot be worked out elsewhere.</summary>
+        private static readonly byte[] AddressHashKey = System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
+
+        /// <summary>The 64-bit record of an address's first check (<see cref="Failures.FirstChecked"/>), keyed with <see cref="AddressHashKey"/>.</summary>
         private static long AddressHash(string address) =>
-            BitConverter.ToInt64(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(address)), 0);
+            BitConverter.ToInt64(System.Security.Cryptography.HMACSHA256.HashData(AddressHashKey, System.Text.Encoding.UTF8.GetBytes(address)), 0);
 
         /// <summary>Whether an address's first check this minute failed (it then counts as one of its failed checks).</summary>
         private static bool FirstCheckFailed(Failures entry, string address) =>
@@ -258,12 +263,15 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// source that finds the table of sources full (<see cref="MaxSources"/>) is checked uncounted instead of refused:
         /// for the start and backup routes, which were never refused for that before they were counted.
         /// </summary>
-        public static Reservation? TryReserve(Source source, bool checkedWhenFull = false) => TryReserve(source, checkedWhenFull, track: false);
+        public static Reservation? TryReserve(Source source, bool checkedWhenFull = false) => TryReserve(source, checkedWhenFull, track: false, out _);
 
         /// <param name="track">The check is settled by the caller (<see cref="Settle"/> when it fails): while it is made, its
         /// address's part counts it as in flight, not as a failure (<see cref="TryFirstCheck"/>).</param>
-        private static Reservation? TryReserve(Source source, bool checkedWhenFull, bool track)
+        /// <param name="waitFor">With <paramref name="track"/>: the address's three are used only with checks still being made,
+        /// so the caller waits for one of them to end rather than refusing this one (<see cref="CheckedOnce"/>).</param>
+        private static Reservation? TryReserve(Source source, bool checkedWhenFull, bool track, out bool waitFor)
         {
+            waitFor = false;
             if (source.Key.Length == 0) return new Reservation(source, 0, 0);
             var part = HasAddressPart(source);
             lock (_failed)
@@ -272,7 +280,13 @@ namespace VerifiedXCore.Bitcoin.FROST
                 DropEndedAddressParts(now);
                 if (Used(source.Key, now) >= FailuresPerSourceAMinute) return null;
                 if (source.Shared && Used(OthersKey, now) >= FailuresAMinuteFromOthers) return null;
-                if (part && FailedByAddress(source.Key, source.Exact!, now) >= FailuresPerAddressAMinute) return null;
+                if (part && FailedByAddress(source.Key, source.Exact!, now) >= FailuresPerAddressAMinute)
+                {
+                    // Checks in flight hold places of the three, so the bound holds while they are made; one that verifies
+                    // gives its place back, so a node's fourth start made beside three of its own waits for them.
+                    waitFor = track && InFlightByAddress(source.Key, source.Exact!, now) > 0;
+                    return null;
+                }
                 if (!HasRoomFor(source.Key, now)) return checkedWhenFull ? new Reservation(Uncounted, 0, 0) : null;
                 var sourceWindow = Count(source.Key, now, part ? source.Exact : null, track);
                 var othersWindow = source.Shared ? Count(OthersKey, now) : 0;
@@ -480,10 +494,17 @@ namespace VerifiedXCore.Bitcoin.FROST
             var now = TimeUtil.GetTime();
             if (signedAt != null && FrostReadAuth.WasVerified(signer, message, signature, now, skew)) return true;
             var waitFor = false;
-            Reservation? Take() => TryReserve(source, checkedWhenFull: true, track: true) ?? TryFirstCheck(source, out waitFor);
+            Reservation? Take()
+            {
+                if (TryReserve(source, checkedWhenFull: true, track: true, out var waitForOwn) is { } own) { waitFor = false; return own; }
+                var first = TryFirstCheck(source, out var waitForFirst);
+                waitFor = waitForOwn || waitForFirst;
+                return first;
+            }
             var reserved = Take();
             // Another check from this address is being made (a node sending two starts at once): what it ends in decides
-            // whether this one is a first check, so it is waited for, a moment at most.
+            // whether this one is a first check, or has a place of the address's three, so it is waited for, a moment at most.
+            // The wait ends as soon as that check settles (one signature check), and is never longer than a second.
             for (var waited = 0; reserved == null && waitFor && waited < 50; waited++)
             {
                 Thread.Sleep(20);
@@ -650,21 +671,35 @@ namespace VerifiedXCore.Bitcoin.FROST
             : key.StartsWith("signer:", StringComparison.Ordinal) ? ChecksPerParticipantAMinute
             : ChecksPerValidatorAMinute; // validator:<address>, and network via:<a bonded validator's connection>
 
-        private static bool TryTakeAcross(string key)
+        /// <summary>
+        /// Names counted over sessions at once, at most. Past <see cref="AcrossSessionsBeforePruning"/> finished minutes are
+        /// dropped (at most once a second while nothing more can be dropped); a new name that still finds this many is
+        /// refused for the minute. The names are the signers held sessions allow, so an honest node is far below it.
+        /// </summary>
+        internal static int MaxAcrossSessions = 65_536;
+        private static long _acrossPrunedAtMs = long.MinValue;
+
+        /// <summary>Takes one of <paramref name="key"/>'s count over sessions: the minute it was taken in, or -1 when the count is used.</summary>
+        private static long TryTakeAcross(string key)
         {
             lock (_acrossSessions)
             {
                 var now = NowMs();
                 if (!_acrossSessions.TryGetValue(key, out var entry) || now - entry.WindowStartMs >= 60_000)
                 {
-                    if (!_acrossSessions.ContainsKey(key) && _acrossSessions.Count >= AcrossSessionsBeforePruning)
+                    if (!_acrossSessions.ContainsKey(key) && _acrossSessions.Count >= Math.Min(AcrossSessionsBeforePruning, MaxAcrossSessions)
+                        && (now - _acrossPrunedAtMs >= 1_000 || _acrossSessions.Count >= MaxAcrossSessions))
+                    {
+                        _acrossPrunedAtMs = now;
                         foreach (var done in _acrossSessions.Where(e => now - e.Value.WindowStartMs >= 60_000).Select(e => e.Key).ToList())
                             _acrossSessions.Remove(done);
+                    }
+                    if (!_acrossSessions.ContainsKey(key) && _acrossSessions.Count >= MaxAcrossSessions) return -1;
                     entry = (now, 0);
                 }
-                if (entry.Used >= LimitOf(key)) return false;
+                if (entry.Used >= LimitOf(key)) return -1;
                 _acrossSessions[key] = (entry.WindowStartMs, entry.Used + 1);
-                return true;
+                return entry.WindowStartMs;
             }
         }
 
@@ -676,15 +711,18 @@ namespace VerifiedXCore.Bitcoin.FROST
         }
 
         /// <summary>Tests only: what a count over sessions holds in its current minute.</summary>
+        internal static int AcrossNamesForTests() { lock (_acrossSessions) return _acrossSessions.Count; }
+
         internal static int AcrossUsedForTests(string key)
         {
             lock (_acrossSessions) return _acrossSessions.TryGetValue(key, out var entry) && NowMs() - entry.WindowStartMs < 60_000 ? entry.Used : 0;
         }
 
-        private static void GiveBackAcross(string key)
+        /// <summary>Gives one back to <paramref name="key"/>'s count over sessions, only in the minute it was taken in.</summary>
+        private static void GiveBackAcross(string key, long windowStartMs)
         {
             lock (_acrossSessions)
-                if (_acrossSessions.TryGetValue(key, out var entry) && entry.Used > 0)
+                if (_acrossSessions.TryGetValue(key, out var entry) && entry.WindowStartMs == windowStartMs && entry.Used > 0)
                 {
                     if (entry.Used == 1) _acrossSessions.Remove(key);
                     else _acrossSessions[key] = (entry.WindowStartMs, entry.Used - 1);
@@ -747,14 +785,18 @@ namespace VerifiedXCore.Bitcoin.FROST
             internal readonly string Role;
             internal readonly string? Beside;
             internal readonly long WindowStartMs;
+            /// <summary>The minutes of the counts over sessions it took (<see cref="Role"/>'s, <see cref="Beside"/>'s).</summary>
+            internal readonly long RoleWindowMs, BesideWindowMs;
             internal int GivenBack;
 
-            internal SessionCheck(SessionChecks checks, string signer, (string Role, string? Beside) keys, long windowStartMs)
+            internal SessionCheck(SessionChecks checks, string signer, (string Role, string? Beside) keys, long windowStartMs, long roleWindowMs, long besideWindowMs)
             {
                 Checks = checks;
                 Signer = signer;
                 (Role, Beside) = keys;
                 WindowStartMs = windowStartMs;
+                RoleWindowMs = roleWindowMs;
+                BesideWindowMs = besideWindowMs;
             }
         }
 
@@ -801,10 +843,12 @@ namespace VerifiedXCore.Bitcoin.FROST
                     if (countKey == signer) checks.Verified.Remove(signer); // a new minute: what verified in the last is checked again
                 }
                 if (entry.Used >= perSession) return null;
-                if (!TryTakeAcross(keys.Role)) return null;
-                if (keys.Beside != null && !TryTakeAcross(keys.Beside)) { GiveBackAcross(keys.Role); return null; }
+                var roleWindow = TryTakeAcross(keys.Role);
+                if (roleWindow < 0) return null;
+                var besideWindow = -1L;
+                if (keys.Beside != null && (besideWindow = TryTakeAcross(keys.Beside)) < 0) { GiveBackAcross(keys.Role, roleWindow); return null; }
                 checks.BySigner[countKey] = (entry.WindowStartMs, entry.Used + 1);
-                return new SessionCheck(checks, countKey, (keys.Role, keys.Beside), entry.WindowStartMs);
+                return new SessionCheck(checks, countKey, (keys.Role, keys.Beside), entry.WindowStartMs, roleWindow, besideWindow);
             }
         }
 
@@ -812,8 +856,8 @@ namespace VerifiedXCore.Bitcoin.FROST
         public static void GiveBack(SessionCheck? check)
         {
             if (check == null || Interlocked.Exchange(ref check.GivenBack, 1) == 1) return;
-            GiveBackAcross(check.Role);
-            if (check.Beside != null) GiveBackAcross(check.Beside);
+            GiveBackAcross(check.Role, check.RoleWindowMs);
+            if (check.Beside != null) GiveBackAcross(check.Beside, check.BesideWindowMs);
             var checks = check.Checks;
             lock (checks)
                 if (checks.BySigner.TryGetValue(check.Signer, out var entry) && entry.WindowStartMs == check.WindowStartMs && entry.Used > 0)
@@ -889,7 +933,7 @@ namespace VerifiedXCore.Bitcoin.FROST
         }
 
         /// <summary>Tests only: a start route's place, tracked, as <see cref="CheckedOnce"/> takes it.</summary>
-        internal static Reservation? TakeForStartRouteForTests(Source source) => TryReserve(source, checkedWhenFull: true, track: true) ?? TryFirstCheck(source, out _);
+        internal static Reservation? TakeForStartRouteForTests(Source source) => TryReserve(source, checkedWhenFull: true, track: true, out _) ?? TryFirstCheck(source, out _);
 
         /// <summary>Tests only: <see cref="Settle"/>.</summary>
         internal static void SettleForTests(Reservation reservation) => Settle(reservation);
@@ -901,6 +945,9 @@ namespace VerifiedXCore.Bitcoin.FROST
         }
 
         /// <summary>Tests only: the address parts kept now over every network (their minutes ended or not).</summary>
+        /// <summary>Tests only: an address's failed checks this minute (<see cref="FailedByAddress"/>).</summary>
+        internal static int FailedByAddressForTests(string networkKey, string address) { lock (_failed) return FailedByAddress(networkKey, address, NowMs()); }
+
         internal static int AllAddressPartsForTests() { lock (_failed) return _addressParts; }
 
         /// <summary>Tests only: drops what ended minutes hold, as the next check does.</summary>
@@ -916,6 +963,6 @@ namespace VerifiedXCore.Bitcoin.FROST
         internal static int SourcesForTests() { lock (_failed) return _failed.Count; }
 
         /// <summary>Tests only.</summary>
-        internal static void Clear() { lock (_failed) { _failed.Clear(); _withAddressParts.Clear(); _addressParts = 0; } _checksThrough.Clear(); _keyEndpoints.Clear(); _bySession.Clear(); lock (_acrossSessions) _acrossSessions.Clear(); lock (_bonded) _bonded.Clear(); }
+        internal static void Clear() { lock (_failed) { _failed.Clear(); _withAddressParts.Clear(); _addressParts = 0; } _checksThrough.Clear(); _keyEndpoints.Clear(); _bySession.Clear(); lock (_acrossSessions) { _acrossSessions.Clear(); _acrossPrunedAtMs = long.MinValue; } lock (_bonded) _bonded.Clear(); }
     }
 }
