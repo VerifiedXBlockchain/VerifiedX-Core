@@ -22,7 +22,8 @@ namespace VerifiedXCore.Tests
     /// A measurement of the blocks a vault's waiting withdrawal requests make every node apply, on one vault whose coins are
     /// all held by pinned withdrawals of one coin each, so no request can be paid or take coins. Everything goes through the
     /// node's own path: the coins are credited by Bitcoin reports, the pinned withdrawals are requests pinned in blocks, and
-    /// the waiting ones are requests of <see cref="BtcWithdrawals.MinRequestSats"/> in one block, applied with UpdateTreis.
+    /// the waiting ones are requests in one block, applied with UpdateTreis: each of <see cref="BtcWithdrawals.MinRequestSats"/>,
+    /// or more where its fee rate needs it, and every one accepted by block validation first.
     /// Measured, each on the same state:
     /// <list type="bullet">
     /// <item>the block that holds the waiting requests (each is tried on coins as the block's transactions are applied), and
@@ -73,7 +74,11 @@ namespace VerifiedXCore.Tests
 
         private static long Tip => Globals.LastBlock.Height;
         private static AttestationMetaRow Meta => BtcAttestStore.GetMeta()!;
-        private static decimal RequestBtc => BtcWithdrawals.MinRequestSats / 100_000_000M;
+        /// <summary>
+        /// What a request at <paramref name="feeRate"/> takes: the least a vault takes, or more where the least fee of its
+        /// Bitcoin transaction (154 vB at the rate) would leave its destination less than the 546-sat dust floor.
+        /// </summary>
+        private static long RequestSatsAt(int feeRate) => Math.Max(BtcWithdrawals.MinRequestSats, 154L * feeRate + 546);
 
         /// <summary>Bitcoin mines the transactions in one block and buries it; the validators report it. Returns the report transactions.</summary>
         private async Task<List<VfxTx>> MineAndReport(params BtcTx[] txs)
@@ -99,7 +104,7 @@ namespace VerifiedXCore.Tests
             {
                 Timestamp = TimeUtil.GetTime(), FromAddress = Minter.Address, ToAddress = Minter.Address, Amount = 0.0M, Fee = 0, Nonce = 0,
                 TransactionType = TransactionType.VBTC_V2_WITHDRAWAL_REQUEST,
-                Data = JsonConvert.SerializeObject(new { Function = "VBTCWithdrawalRequest()", ContractUID = vault, BTCAddress = BtcDest, Amount = RequestBtc, FeeRate = feeRate, UniqueId = Guid.NewGuid().ToString("N") }),
+                Data = JsonConvert.SerializeObject(new { Function = "VBTCWithdrawalRequest()", ContractUID = vault, BTCAddress = BtcDest, Amount = RequestSatsAt(feeRate) / 100_000_000M, FeeRate = feeRate, UniqueId = Guid.NewGuid().ToString("N") }),
             };
             tx.Fee = VerifiedXCore.Services.FeeCalcService.CalculateTXFee(tx);
             tx.Build();
@@ -113,6 +118,22 @@ namespace VerifiedXCore.Tests
             var h = Tip + 1;
             while ((h % BtcAttestRules.TakeRetryBlocks == 0) != retry) h++;
             return h;
+        }
+
+        /// <summary>Every transaction is accepted by block validation at <paramref name="height"/>, as the block's own would be.</summary>
+        private static async Task AllValid(long height, VfxTx[] txs)
+        {
+            foreach (var tx in txs)
+            {
+                var (ok, why) = await Verify(tx, height);
+                Assert.True(ok, why);
+            }
+        }
+
+        private static async Task AllValidThenApply(long height, VfxTx[] txs)
+        {
+            await AllValid(height, txs);
+            await Apply(height, txs);
         }
 
         private sealed record Measured(double Ms, long PinnedSetReads, long WithdrawalQueries, long WithdrawalRows);
@@ -151,20 +172,18 @@ namespace VerifiedXCore.Tests
             await MineAndReport(Pay(null, Enumerable.Range(0, pinned).Select(_ => (vault.Script, CoinSats)).ToArray()));
             await MineAndReport();
             for (var done = 0; done < pinned; done += PinsPerBlock)
-                await Apply(Tip + 1, Enumerable.Range(0, Math.Min(PinsPerBlock, pinned - done)).Select(_ => Request(vault.Uid, PinnedFeeRate)).ToArray());
+                await AllValidThenApply(Tip + 1, Enumerable.Range(0, Math.Min(PinsPerBlock, pinned - done)).Select(_ => Request(vault.Uid, PinnedFeeRate)).ToArray());
             Assert.Equal(pinned, BtcAttestStore.WithdrawalsOf(vault.Uid, VaultWithdrawalState.Pinned).Count);
             Assert.Empty(BtcAttestStore.FreeCoinsOf(vault.Uid));
             _out.WriteLine($"setup: {pinned:N0} coins credited and each held by a pinned withdrawal, in {setup.Elapsed.TotalSeconds:N0} s");
 
             // ── The block that holds the waiting requests ───────────────────────────────────────────────────────
             var requests = Enumerable.Range(0, waiting).Select(i => Request(vault.Uid, eachItsOwnRate ? WaitingFeeRate + i : WaitingFeeRate)).ToArray();
-            if (waiting > 0)
-            {
-                var (ok, why) = await Verify(requests[0], Tip + 1);
-                Assert.True(ok, why);
-            }
             var rates = eachItsOwnRate ? "each at its own fee rate" : "at one fee rate";
             var holdingHeight = Next(retry: false);
+            var judged = Stopwatch.StartNew();
+            await AllValid(holdingHeight, requests);
+            _out.WriteLine($"block validation of the {waiting:N0} requests (every one accepted): {judged.Elapsed.TotalMilliseconds:N0} ms");
             var holding = await Timed(counts, () => Apply(holdingHeight, requests));
             Note($"{waiting:N0} requests {rates} against {pinned:N0} pinned withdrawals, the block that holds them", holding);
             Assert.Equal(waiting, BtcAttestStore.WithdrawalsOf(vault.Uid, VaultWithdrawalState.Waiting).Count);
