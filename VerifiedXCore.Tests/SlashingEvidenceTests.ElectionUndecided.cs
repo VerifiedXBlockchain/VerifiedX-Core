@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Mvc;
+using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using VerifiedXCore.Data;
 using VerifiedXCore.Models;
@@ -1073,6 +1074,51 @@ namespace VerifiedXCore.Tests
                 }
                 Compare();
             }
+        }
+
+        /// <summary>
+        /// A ratifying record arrives first as a copy stripped of one signature, so its other signers' texts are kept as lone
+        /// undecided ones, holding no room, in an epoch that holds 29 more. When the real record comes, each of those texts
+        /// ratifies, and the epoch's room rises once: its rows are read once, not once for each signer.
+        /// </summary>
+        [Fact]
+        public async Task AStrippedCopyThenTheRealRecord_ReadsTheEpochOnceAtMost()
+        {
+            var restore = SchemeTwo();
+            try
+            {
+                await StartTheChain(3);
+                var start = Tip;
+                await Craft(Ordinary(40));
+                EvidenceWatcher.ForgetForTests();
+                ElectionsFrom(start + 10);
+                var effective = start + 15;
+                var signers = new[] { Signers[1], Signers[2], Signers[3], Casters[3] };
+                var filler = Casters[4];
+                await AsValidator(Signers[0], async () =>
+                {
+                    StartupService.SetLastBlock();   // as at a start: every reading undecided
+                    for (var rung = 2; rung <= 30; rung++) await Probe(SignedBy(Passing(effective, rung, 0), filler));
+                    var real = RatifiedBy(effective, 1, signers);
+                    var stripped = JsonConvert.DeserializeObject<CasterMembershipRecord>(JsonConvert.SerializeObject(real))!;
+                    stripped.Signatures = stripped.Signatures.Take(signers.Length - 1).ToList();
+                    await Probe(stripped);
+                    Assert.Equal(signers.Length - 1, signers.Count(v => ElectionTextsOf(v) == 1));
+                    var epoch = ElectionTexts(filler).First().Epoch;
+                    var epochRows = ElectionTexts().Count(x => x.Epoch == epoch);
+                    Assert.Equal(0, EvidenceWatcher.ElectionEpochRoomForTests(epoch));
+
+                    var before = EvidenceWatcher.ElectionRowsReadForTests;
+                    await Probe(real);
+                    var read = EvidenceWatcher.ElectionRowsReadForTests - before;
+                    Assert.InRange(read, 1, epochRows + 1);
+                    var room = EvidenceWatcher.ElectionEpochRoomForTests(epoch);
+                    Assert.True(room > 0);
+                    Assert.All(ElectionTexts().Where(x => x.Epoch == epoch), x => Assert.Equal(room, x.EpochCap));
+                    Assert.All(signers, v => Assert.True(Assert.Single(ElectionTexts(v)).Ratified));
+                });
+            }
+            finally { restore(); }
         }
     }
 }

@@ -769,14 +769,14 @@ namespace VerifiedXCore.Services
                             // The text kept alone is the one this record ratified with: its epoch opened, whatever this node reads,
                             // and holds the room of the rungs it opened from now on (a text kept on an undecided reading held none).
                             // The tally is read before the row is written: after a restart it is counted from the rows, and
-                            // would already read this row's larger room. The room is written on every row of the epoch either way.
+                            // would otherwise already read this row's larger room and never write it on the epoch's other rows.
                             var tally = Tally(elections);
                             first.Ratified = true;
                             first.Undecided = false;
                             first.EpochCap = Math.Max(first.EpochCap, roomFor);
                             elections.Update(first);
                             tally.Restand(first);
-                            RaiseRoom(elections, tally, epochHash, roomFor, everyRow: true);
+                            RaiseRoom(elections, tally, epochHash, roomFor);
                         }
                         if (first == null)
                         {
@@ -948,11 +948,14 @@ namespace VerifiedXCore.Services
         /// An epoch read as having opened more rungs holds more room from now on: in the tally, and on every row of the epoch
         /// on disk, so the room counted again after a restart is the room held now, whichever of the epoch's rows remain.
         /// </summary>
-        private static void RaiseRoom(ILiteCollection<WatchedElection> elections, ElectionTally tally, string epochHash, long cap, bool everyRow = false)
+        private static void RaiseRoom(ILiteCollection<WatchedElection> elections, ElectionTally tally, string epochHash, long cap)
         {
-            // everyRow: write the room on the epoch's rows even when the tally already held it (a row was written first).
-            if (!tally.Raise(epochHash, cap) && !everyRow) return;
-            foreach (var row in elections.Find(x => x.Epoch == epochHash).Where(x => x.EpochCap < cap).ToList())
+            // Only when the room rose: the epoch's rows are read once for each rise, never once for each text. Every caller
+            // reads the tally before it writes a row of its own, so a rise is always seen here.
+            if (!tally.Raise(epochHash, cap)) return;
+            var rows = elections.Find(x => x.Epoch == epochHash).ToList();
+            Interlocked.Add(ref _electionRowsRead, rows.Count);
+            foreach (var row in rows.Where(x => x.EpochCap < cap))
             {
                 row.EpochCap = cap;
                 elections.Update(row);
