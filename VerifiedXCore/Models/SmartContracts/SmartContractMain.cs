@@ -555,6 +555,8 @@ namespace VerifiedXCore.Models.SmartContracts
         /// <summary>
         /// As <see cref="GenerateSmartContractInMemory(string)"/>, giving the read work its budget counted
         /// (<see cref="VerifiedXCore.Trillium.ContractReadWork.UnitsOf"/>): 0 when it ran without one (no read budget open).
+        /// <paramref name="readUnits"/> is set to the work spent also when the read fails with anything but a limit's stop,
+        /// before that is thrown on: a body can run a long while and then fail, and that work counts as a finished read's.
         /// </summary>
         internal static SmartContractMain GenerateSmartContractInMemory(string scText, out long readUnits)
         {
@@ -580,6 +582,12 @@ namespace VerifiedXCore.Models.SmartContracts
             }
             catch (VerifiedXCore.Trillium.ContractReadLimitException ex) { throw Refused(refusedKey, ex.Message); }
             catch (global::Trillium.CodeAnalysis.EvaluationLimitException ex) { throw Refused(refusedKey, ex.Message); }
+            catch
+            {
+                var spent = budget.Spent;
+                readUnits = VerifiedXCore.Trillium.ContractReadWork.UnitsOf(spent.CompileWork, spent.CallWork, spent.Steps);
+                throw;
+            }
         }
 
         /// <summary>How long, in seconds, admission keeps a body's read that a limit stopped (<see cref="GenerateSmartContractInMemory(string, out long)"/>).</summary>

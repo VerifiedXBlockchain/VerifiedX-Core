@@ -1052,9 +1052,13 @@ namespace VerifiedXCore.Services
             var mark = ContractClock.HeightMark;
             var heightBefore = ContractClock.HeightNow();
             SmartContractMain? decompiled;
-            long units;
+            long units = 0;
             try { decompiled = SmartContractMain.GenerateSmartContractInMemory(body, out units); }
-            catch { return (null, false); }
+            catch
+            {
+                CountStoredRead(units);                                         // the work a failed read spent counts too
+                return (null, false);
+            }
             CountStoredRead(units);
             var answer = (RoyaltyIn(decompiled), decompiled?.Features?.Any(f => f != null && f.FeatureName == FeatureName.Evolving) == true);
 

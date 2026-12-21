@@ -382,7 +382,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 return false; // a settled failure, until its hold lapses
             var mark = VerifiedXCore.Services.ContractClock.HeightMark;
             bool isV1;
-            long units;
+            long units = 0;
             // The stored body this reads counts toward the block's read work (from Globals.StoredBodyReadCountHeight), as the
             // rewrite rules' and a sale completion's reads do: each read had a budget, but nothing bounded a block of them.
             try { isV1 = DeclaresVbtcV1(SmartContractMain.GenerateSmartContractInMemory(scState.ContractData, out units)); }
@@ -392,6 +392,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 var failedAt = VerifiedXCore.Services.ContractClock.HeightHandedSince(mark);
                 if (failedAt == null || (failedAt == heightBefore && VerifiedXCore.Services.ContractClock.HeightNow() == heightBefore))
                     DecompileFailureSettled(FailureKey("v1", scState.SmartContractUID, digest, ex), failedAt);
+                VerifiedXCore.Services.LedgerIntegrityRules.CountStoredRead(units); // the work a failed read spent counts too
                 return false; // not cached: asked again next time, or once a settled failure's hold lapses
             }
             DecompileSucceededFor(failureKey, runLimited);
