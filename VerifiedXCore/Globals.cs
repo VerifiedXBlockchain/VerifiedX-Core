@@ -1754,6 +1754,15 @@ namespace VerifiedXCore
         public static long ExitCancelBeforePinHeight = long.MaxValue;
         public const long ExitCancelBeforePinTestnetHeight = 420_700L;
         /// <summary>
+        /// From this height a withdrawal request takes at least Bitcoin.Attestation.BtcWithdrawals.MinRequestSats from each
+        /// watched vault it draws on. Each request waits as a row that every block's retry passes read. At a few hundred sats
+        /// of escrow each, hundreds of thousands of them held for their window made those passes take tens of seconds,
+        /// for under a bitcoin that came back on expiry.
+        /// Unset (long.MaxValue) on mainnet. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long WithdrawalMinimumHeight = long.MaxValue;
+        public const long WithdrawalMinimumTestnetHeight = 420_700L;
+        /// <summary>
         /// From this checkpoint the finality commitment takes the committed collections by a set hash kept up to date by the rows
         /// written since the checkpoint before (Services.CheckpointAccumulator), not by reading every row at every checkpoint, whose
         /// work grew with every account ever made. The first checkpoint from the height chains from nothing.
