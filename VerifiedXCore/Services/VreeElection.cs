@@ -1220,35 +1220,54 @@ namespace VerifiedXCore.Services
         /// <see cref="BindingRefusal"/> reads it (<see cref="StallSeconds"/>; the rung from <see cref="TipTimestampAgeSeconds"/>).
         /// For a block this node holds, the tip stood at E - 1 from E - 1's time until E was in place, and the blocks after E
         /// are crafted once their parents are the tip: the stand is read from E - 1's time to the later of the next two
-        /// blocks' (as many as this node holds; for E at the tip, to when this node took it, if it took it while following the
-        /// chain (<see cref="NoteArrival"/>), and otherwise (after a restart, while downloading or catching up) to E's own time, as nothing says when E arrived). Whenever E itself was crafted (just after E - 1, or
+        /// blocks' (as many as this node holds; for E at the tip, to when this node took it, if it noted that and took E - 1
+        /// on time (<see cref="NoteArrival"/>), and otherwise (after a restart, or having taken E - 1 late, catching up) to E's own time). Whenever E itself was crafted (just after E - 1, or
         /// late, at the stall's end), that is the longest E - 1 can have been the tip, unless the two producers after it both
         /// stamped their blocks early. With no stall it is three block gaps, and a producer may stamp at most
         /// BlockValidatorService.FutureBlockAllowanceSeconds ahead of the clock, far below <see cref="ElectSeconds"/>: no block
         /// time opens a rung for a block the chain moved through. A stall also reads as opening the epochs of the blocks next to
         /// it whose next two blocks reach past it (at most two on each side), with the rungs its length opened. The stand is
-        /// also read as this node saw it: from when it took E - 1 as its tip to when it took E (<see cref="NoteArrival"/>,
-        /// while following the chain, within the window, since this process started); the longer reading counts, so producers that stamp the blocks
-        /// after a stall at its start hide it only from a node that was not following the chain through it.</para>
+        /// also read as this node saw it: from when it took E - 1 as its tip to when it took E (<see cref="NoteArrival"/>, while
+        /// synced, within the window, since this process started), if it took E - 1 on time; the longer reading counts, so
+        /// producers that stamp the blocks after a stall at its start hide it only from a node that did not take E - 1 on time.
+        /// A node that took E - 1 on time and E late for its own reasons (its link or its download stalled) reads its own lag as
+        /// a stall: node-local, bounded by the rung cap and the store's limit, and never part of what it adopts.</para>
+        /// <para>Undecided, so not refused: a reading of a block this node holds when it did not note when it took E - 1 and E
+        /// itself (it was not following the chain then, or it restarted since), or took E - 1 later than
+        /// BlockValidatorService.FutureBlockAllowanceSeconds after E - 1's own time (it was catching up). The block times alone then decide nothing
+        /// against the record: a stall the blocks read short may have been stamped short, and a node cannot tell an honestly
+        /// short gap from one stamped so. Block times still give the rungs a stall opened (<paramref name="openRung"/>), which
+        /// never read past what the chain stood, but a text kept on an undecided reading alone holds no room of its own in the
+        /// evidence watcher's store: it is kept in its elector's share, and in a full store gives way first to texts of electors
+        /// holding fewer. A node with its own arrival times reads as it did.</para>
         /// <para>Not refused: a record this node holds or its own block at E carries, and rung 0 of a rotation, which opens
         /// at the lapse with no stall. Refused: a record above the next block (this node does not hold the block its stall is
         /// at), and one whose blocks this node does not hold (it cannot be judged here, as <see cref="OwnChainCarries"/> cannot).</para>
         /// </summary>
-        public static string? NeverOpenedRefusal(CasterMembershipRecord? r) => NeverOpenedRefusal(r, out _);
+        public static string? NeverOpenedRefusal(CasterMembershipRecord? r) => NeverOpenedRefusal(r, out _, out _);
 
         /// <summary>As <see cref="NeverOpenedRefusal(CasterMembershipRecord?)"/>, and the highest rung signed in the record's epoch by rule 6, read for every record whose blocks this node holds, also one it does not refuse for another reason (-1 when the stand opened no election, or cannot be read).</summary>
-        public static string? NeverOpenedRefusal(CasterMembershipRecord? r, out int openRung)
+        public static string? NeverOpenedRefusal(CasterMembershipRecord? r, out int openRung) => NeverOpenedRefusal(r, out openRung, out _);
+
+        /// <summary>
+        /// As <see cref="NeverOpenedRefusal(CasterMembershipRecord?, out int)"/>; <paramref name="undecided"/> when the record is
+        /// not refused only because this node has no arrival times of its own for the stall, and the block times read its rung
+        /// as never opened.
+        /// </summary>
+        public static string? NeverOpenedRefusal(CasterMembershipRecord? r, out int openRung, out bool undecided)
         {
             openRung = -1;
+            undecided = false;
             if (r == null || !IsElectionRecord(r)) return null;
             var tip = Globals.LastBlock;
             var effective = r.EffectiveFromHeight;
             if (tip == null || tip.Height < 0 || !Active(effective)) return null;
-            var refusal = StandRefusal(r, tip, out openRung, out var carrier);
+            var refusal = StandRefusal(r, tip, out openRung, out var carrier, out var fromBlockTimesAlone);
             // Measured first, so the rungs a stall opened are known for the records that open their epoch whatever it reads.
             if (refusal == null || (r.ChangeType == ScheduledRotationChangeType && r.Rung == 0)) return null;
             if (CasterMembershipStore.GetBySeq(r.RecordSeq) is { } held && string.Equals(held.RecordHash, r.RecordHash, StringComparison.OrdinalIgnoreCase)) return null;
             if (carrier?.MembershipRecord != null && string.Equals(carrier.MembershipRecord.RecordHash, r.RecordHash, StringComparison.OrdinalIgnoreCase)) return null;
+            if (fromBlockTimesAlone) { undecided = true; return null; }
             return refusal;
         }
 
@@ -1256,12 +1275,14 @@ namespace VerifiedXCore.Services
         /// The stall reading of <see cref="NeverOpenedRefusal(CasterMembershipRecord?, out int)"/>: why the tip did not stand long
         /// enough at the block before <paramref name="r"/>'s effective height for its rung, or null; <paramref name="openRung"/> is
         /// the highest rung signed there by rule 6 when the stand opened an election (-1 otherwise); <paramref name="carrier"/>
-        /// this node's block at the effective height, when it holds one at or below the tip.
+        /// this node's block at the effective height, when it holds one at or below the tip; <paramref name="fromBlockTimesAlone"/>
+        /// when the refusal reads a stall of blocks this node holds from their times only, with no arrival time of its own.
         /// </summary>
-        private static string? StandRefusal(CasterMembershipRecord r, Block tip, out int openRung, out Block? carrier)
+        private static string? StandRefusal(CasterMembershipRecord r, Block tip, out int openRung, out Block? carrier, out bool fromBlockTimesAlone)
         {
             openRung = -1;
             carrier = null;
+            fromBlockTimesAlone = false;
             var effective = r.EffectiveFromHeight;
             var rotation = r.ChangeType == ScheduledRotationChangeType;
             if (effective > tip.Height + 1) return $"this node does not hold block {effective - 1}, where its stall would be";
@@ -1278,15 +1299,25 @@ namespace VerifiedXCore.Services
             }
             carrier = BlockAt(effective);
             var stalled = BlockAt(effective - 1);
+            // Whether this node took E - 1 on time: within the most a producer may stamp ahead of the clock of E - 1's own time.
+            var tookStallOnTime = stalled != null && ArrivalAt(effective - 1) is { } tookE1 && tookE1 - stalled.Timestamp <= BlockValidatorService.FutureBlockAllowanceSeconds;
             long? arrived = carrier == null ? null
                 : effective < tip.Height ? (BlockAt(effective + 1)?.Timestamp is { } next
                     ? Math.Max(next, effective + 1 < tip.Height ? BlockAt(effective + 2)?.Timestamp ?? next : next) : null)
-                : ArrivalAt(tip.Height) is { } tookTip ? Math.Max(carrier.Timestamp, tookTip) : carrier.Timestamp;   // noted only if taken while following
-            // What this node saw itself, whatever the blocks are stamped: how long it held E - 1 as its tip before E came.
+                // For E at the tip, when this node took it stands in for the blocks after it, only if it took E - 1 on time: one
+                // that took E - 1 late (catching up, or after a restart) would read its own lag as the stall.
+                : tookStallOnTime && ArrivalAt(tip.Height) is { } tookTip ? Math.Max(carrier.Timestamp, tookTip) : carrier.Timestamp;
+            // What this node saw itself, whatever the blocks are stamped: how long it held E - 1 as its tip before E came. Only
+            // when it took E - 1 on time, within the most a producer may stamp ahead of the clock of E - 1's own time: one that
+            // took it later was catching up (whatever it counted itself as), and its times say nothing of the stall. Then the
+            // reading is the blocks' alone, so undecided. Stamping E - 1 early only makes it look taken late; E's own arrival is
+            // not gated, so a stall the producers after it stamp short is still read from when this node took E.
             long? seen = ArrivalAt(effective - 1) is { } tookStall && ArrivalAt(effective) is { } tookNext
+                && (stalled == null || tookStall - stalled.Timestamp <= BlockValidatorService.FutureBlockAllowanceSeconds)
                 ? Math.Min(tookNext - tookStall, SlashingEvidence.WindowBlocks * Globals.BlockTime / 1_000) : null;   // a clock jump is believed no further than the window
             if ((stalled == null || arrived == null) && seen == null) return $"this node does not hold the blocks at {effective - 1} to {effective + 1}";
             stood = Math.Max(stalled != null && arrived != null ? arrived.Value - stalled.Timestamp : 0, seen ?? 0);
+            fromBlockTimesAlone = seen == null;
             if (stood < ElectSeconds) return $"the chain did not stall at {effective - 1}: it stood {stood}s there, and an election opens at {ElectSeconds}s";
             var open = ClockRungAt(stood, rotation);
             openRung = open + 1;
@@ -1309,9 +1340,11 @@ namespace VerifiedXCore.Services
         private static LiteDB.ILiteCollection<BlockArrival>? Arrivals() => DbContext.DB_Config?.GetCollection<BlockArrival>(ArrivalCollection);
 
         /// <summary>
-        /// A block was stored as the tip (BlockchainData.AddBlock). Only on a node following the chain: synced, not resyncing,
-        /// and with no peer known to be past the next block. One catching up takes blocks as they come, and a pause in its
-        /// download is no stall. At most the evidence window is kept.
+        /// A block was stored as the tip (BlockchainData.AddBlock). Only on a synced node that is not resyncing, whatever its
+        /// peers report: the time is believed for a stall only when this node took the stall's block within
+        /// BlockValidatorService.FutureBlockAllowanceSeconds of that block's own time (<see cref="StandRefusal"/>), so a node
+        /// that took it while catching up reads the stall as undecided, and a peer reporting a height far past this node cannot
+        /// make it so. At most the evidence window is kept.
         /// </summary>
         internal static void NoteArrival(long height, long at)
         {
@@ -1327,16 +1360,10 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
-        /// Whether this node, at <paramref name="height"/>, is following the chain as it is made, so the time it took a block is
-        /// when the chain reached it: synced, not resyncing, and with no peer known past the next block. One catching up takes
-        /// blocks as they come.
+        /// Whether this node notes when it takes a block: synced and not resyncing. Peer heights do not count: whether a time is
+        /// believed is decided where it is read, against the block's own time (<see cref="StandRefusal"/>).
         /// </summary>
-        private static bool FollowingTheChain(long height) => Globals.IsChainSynced && !Globals.IsResyncing && !PeersKnownPast(height + 1);
-
-        /// <summary>Whether a peer this node knows reports a height past <paramref name="height"/>: this node is behind.</summary>
-        private static bool PeersKnownPast(long height) =>
-            Globals.Nodes.Values.Any(n => n.NodeHeight > height) || Globals.ValidatorNodes.Values.Any(n => n.NodeHeight > height)
-            || Globals.BlockCasterNodes.Values.Any(n => n.NodeHeight > height);
+        private static bool FollowingTheChain(long height) => Globals.IsChainSynced && !Globals.IsResyncing;
 
         /// <summary>
         /// The tip moved down to <paramref name="height"/> (a rollback or restore), or the node started (0): the times of the

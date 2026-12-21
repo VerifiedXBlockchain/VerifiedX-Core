@@ -45,7 +45,7 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// Blocks dated <paramref name="gaps"/> seconds after their parents, taken one by one, the last one
-        /// <paramref name="ending"/> seconds ago.
+        /// <paramref name="ending"/> seconds ago, by a node following the chain: each noted as taken at its own time.
         /// </summary>
         private async Task Craft(IEnumerable<long> gaps, long ending = 20)
         {
@@ -53,6 +53,15 @@ namespace VerifiedXCore.Tests
             DateTheChainBack(list.Sum() + ending);
             foreach (var g in list) _datedAfterParent.Enqueue(g);
             await Advance(list.Count);
+            TookEachBlockOnTime();
+        }
+
+        /// <summary>Every block this node noted taking, noted instead as taken at its own time, as a node that was live took it.</summary>
+        private static void TookEachBlockOnTime()
+        {
+            var arrivals = DbContext.DB_Config.GetCollection<VreeElection.BlockArrival>(VreeElection.ArrivalCollection);
+            foreach (var row in arrivals.FindAll().ToList())
+                if (BlockchainData.GetBlockByHeight(row.Id) is { } block) { row.At = block.Timestamp; arrivals.Update(row); }
         }
 
         private static IEnumerable<long> Ordinary(int blocks) => Enumerable.Repeat(1L, blocks);
@@ -296,6 +305,7 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// This node took a block two hours ago, followed a branch above it, and rolled back to it (fork recovery). The block it
         /// then takes on top of it reads no stall: the time it spent on the branch it left is no stand of the chain at that block.
+        /// With no time of its own for the block it rolled back to, the reading is undecided: not refused, and no rung opened.
         /// </summary>
         [Fact]
         public async Task ABlockTakenAgainAfterARollback_ReadsNoStall()
@@ -313,43 +323,51 @@ namespace VerifiedXCore.Tests
             await AsValidator(Signers[0], async () =>
             {
                 await Task.CompletedTask;
-                Assert.Contains($"did not stall at {kept}", VreeElection.NeverOpenedRefusal(RungOf(kept + 1, 0)));
+                Assert.Null(VreeElection.NeverOpenedRefusal(RungOf(kept + 1, 0), out var openRung, out var undecided));
+                Assert.True(undecided);
+                Assert.Equal(-1, openRung);
             });
         }
 
         /// <summary>
-        /// A synced node that fell behind (its peers are five blocks past it) catches up: the blocks it takes then are not
-        /// noted as taken while following the chain, so the time it was behind reads as no stall.
+        /// A synced node took a block on time two hours ago, then fell behind (its peers are five blocks past it) and catches
+        /// up. Its peers' heights do not stop it noting when it takes blocks, and it took the block before on time, so the time
+        /// it was behind reads as a stall: its own lag, counted node-locally (bounded by the rung cap and the store's limit).
+        /// The blocks it took while catching up, each long after its own time, read undecided.
         /// </summary>
         [Fact]
-        public async Task CatchingUpAfterFallingBehind_ReadsNoStall()
+        public async Task CatchingUpAfterFallingBehind_ReadsItsOwnLag_AndTheBlocksTakenLateAsUndecided()
         {
             var peer = "10.9.9.9";
             try
             {
                 await StartTheChain(3);
                 var start = Tip;
-                await Craft(Ordinary(16));
+                await Craft(Ordinary(16), ending: StoodSeconds);
                 ElectionsFrom(start + 10);
                 var behind = Tip;
-                VreeElection.NoteArrival(behind, TimeUtil.GetTime() - StoodSeconds);   // as this node took it, before it fell behind
                 Globals.Nodes[peer] = new NodeInfo { NodeIP = peer, NodeHeight = behind + 5 };
                 for (var i = 0; i < 3; i++) Assert.True(await Take(Next()));
-                Assert.Null(VreeElection.ArrivalAt(behind + 1));
+                Assert.NotNull(VreeElection.ArrivalAt(behind + 1));
                 await AsValidator(Signers[0], async () =>
                 {
                     await Task.CompletedTask;
-                    Assert.Contains($"did not stall at {behind}", VreeElection.NeverOpenedRefusal(RungOf(behind + 1, 0)));
+                    Assert.Null(VreeElection.NeverOpenedRefusal(RungOf(behind + 1, 0), out var openRung, out var undecided));
+                    Assert.False(undecided);
+                    Assert.True(openRung >= 0);
+                    Assert.Null(VreeElection.NeverOpenedRefusal(RungOf(behind + 2, 0), out openRung, out undecided));
+                    Assert.True(undecided);
+                    Assert.Equal(-1, openRung);
                 });
             }
             finally { Globals.Nodes.TryRemove(peer, out _); }
         }
 
         /// <summary>
-        /// A synced node that fell behind takes the tip while its peers are five blocks past it, long after the block before was
-        /// made, and then loses that peer before the next block. The tip is read up to its own time, not to when this node took
-        /// it: the lag of a node catching up is no stall, and a lone text for that block's election, through the probe route,
-        /// is not kept.
+        /// A synced node that fell behind took the block before the tip late, long after its own time (it was catching up), and
+        /// then the tip. The tip is read up to its own time, not to when this node took it: the lag of a node catching up opens
+        /// no rung. The reading is undecided, so a lone text for that block's election, through the probe route, is kept in its
+        /// elector's share, holding no room.
         /// </summary>
         [Fact]
         public async Task AtTheTip_ANodeCatchingUpReadsNoStall()
@@ -362,18 +380,19 @@ namespace VerifiedXCore.Tests
                 await Craft(Ordinary(15), ending: 1_000);
                 ElectionsFrom(start + 10);
                 Globals.Nodes[peer] = new NodeInfo { NodeIP = peer, NodeHeight = Tip + 5 };
+                VreeElection.NoteArrival(Tip, TimeUtil.GetTime());   // it took the block before the tip 1,000 s after that block's time
                 Assert.True(await Take(Next()));
-                Assert.Null(VreeElection.ArrivalAt(Tip));
-                // The peer is then lost (a disconnect, or a height poll that timed out) before the next block: the tip was
-                // still taken while behind.
+                Assert.NotNull(VreeElection.ArrivalAt(Tip));
                 Globals.Nodes[peer].NodeHeight = -1;
                 var elector = Signers[2];
                 await AsValidator(Signers[0], async () =>
                 {
-                    Assert.Contains($"did not stall at {Tip - 1}", VreeElection.NeverOpenedRefusal(RungOf(Tip, 0)));
+                    Assert.Null(VreeElection.NeverOpenedRefusal(RungOf(Tip, 0), out var openRung, out var undecided));
+                    Assert.True(undecided);
+                    Assert.Equal(-1, openRung);
                     await Probe(SignedBy(RungOf(Tip, 0), elector));
                 });
-                Assert.Equal(0, ElectionTextsOf(elector));
+                Assert.Equal(1, ElectionTextsOf(elector));
             }
             finally { Globals.Nodes.TryRemove(peer, out _); }
         }
@@ -413,12 +432,14 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// For the block at the tip, the stand is read up to when this node took it, as it noted that while following the chain.
         /// A node that restarted holds no such time (startup forgets them): a lone text for the block before the tip is then read
-        /// up to the tip's own time, and a chain that moved on there in a second is no stall, however long the node was down.
-        /// Once this node has taken the tip itself, long after the block before it, the same text is kept. A rollback forgets the
-        /// time of the block it rolls back to.
+        /// up to the tip's own time, and a chain that moved on there in a second opens no rung, however long the node was down;
+        /// with no times of its own the reading is undecided, so the text is kept in its elector's share, holding no room.
+        /// Taking the tip itself, long after the block before it, does not change that: nothing says when it took the block
+        /// before, so its wait may be its own lag. A node that took the block before on time and the tip 1,000 s later reads
+        /// the stall. A rollback forgets the time of the block it rolls back to.
         /// </summary>
         [Fact]
-        public async Task AtTheTip_ARestartedNodeReadsNoStall_AndOneThatTookTheTipLateDoes()
+        public async Task AtTheTip_ARestartedNodeReadsUndecided_EvenOnceItTookTheTipLate_AndOneThatTookTheBlockBeforeOnTimeReadsTheStall()
         {
             await StartTheChain(3);
             var start = Tip;
@@ -429,12 +450,23 @@ namespace VerifiedXCore.Tests
             await AsValidator(Signers[0], async () =>
             {
                 VreeElection.ForgetArrivalsFrom(0);   // as at a start (StartupService.SetLastBlock)
-                Assert.Contains($"did not stall at {Tip - 1}", VreeElection.NeverOpenedRefusal(RungOf(Tip, 0)));
+                Assert.Null(VreeElection.NeverOpenedRefusal(RungOf(Tip, 0), out var openRung, out var undecided));
+                Assert.True(undecided);
+                Assert.Equal(-1, openRung);
                 await Probe(SignedBy(RungOf(Tip, 0), first));
-                Assert.Equal(0, ElectionTextsOf(first));
+                Assert.Equal(1, ElectionTextsOf(first));
 
-                // This node took the tip now, following the chain, 1,000 s after the block before it was crafted.
+                // This node took the tip now, 1,000 s after the block before it was crafted: still undecided after a restart.
                 VreeElection.NoteArrival(Tip, TimeUtil.GetTime());
+                Assert.Null(VreeElection.NeverOpenedRefusal(RungOf(Tip, 0), out openRung, out undecided));
+                Assert.True(undecided);
+                Assert.Equal(-1, openRung);
+
+                // Had it taken the block before on time, the wait reads as the stall.
+                VreeElection.NoteArrival(Tip - 1, BlockchainData.GetBlockByHeight(Tip - 1)!.Timestamp);
+                Assert.Null(VreeElection.NeverOpenedRefusal(RungOf(Tip, 0), out openRung, out undecided));
+                Assert.False(undecided);
+                Assert.True(openRung >= 0);
                 await Probe(SignedBy(RungOf(Tip, 0), second));
                 Assert.Equal(1, ElectionTextsOf(second));
 
@@ -444,7 +476,9 @@ namespace VerifiedXCore.Tests
                 Assert.True(await BlockRollbackUtility.RollbackBlocksFast(1));
                 Assert.Null(VreeElection.ArrivalAt(rolledBack));
                 Assert.Null(VreeElection.ArrivalAt(Tip));
-                Assert.Contains($"did not stall at {Tip - 1}", VreeElection.NeverOpenedRefusal(RungOf(Tip, 0)));
+                Assert.Null(VreeElection.NeverOpenedRefusal(RungOf(Tip, 0), out openRung, out undecided));
+                Assert.True(undecided);
+                Assert.Equal(-1, openRung);
             });
         }
 
@@ -660,6 +694,7 @@ namespace VerifiedXCore.Tests
                     Assert.True(Assert.Single(ElectionTexts(alone)).Ratified);
 
                     for (var i = 0; i < 3; i++) Assert.True(await Take(Next()));
+                    TookEachBlockOnTime();
                     Assert.Contains($"did not stall at {effective - 1}", VreeElection.NeverOpenedRefusal(Passing(effective, 2, 0)));
                     EvidenceWatcher.ForgetForTests();   // as a restart
                     Assert.Equal(5, EvidenceWatcher.ElectionTextsHeldForTests());   // the four signers of the ratified record, and the lone one
@@ -749,6 +784,7 @@ namespace VerifiedXCore.Tests
                     await Probe(SignedBy(Passing(stall + 1, 1, 0), culprit));
                     Assert.Equal(1, ElectionTextsOf(culprit));
                     for (var i = 0; i < 3; i++) Assert.True(await Take(Next()));
+                    TookEachBlockOnTime();
                     var second = SignedBy(Passing(stall + 1, 1, 1), culprit);
                     Assert.Contains($"did not stall at {stall}", VreeElection.NeverOpenedRefusal(second));
                     EvidenceWatcher.ForgetForTests();   // as a restart
@@ -792,8 +828,8 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// One elector filling the store at the epoch that opened, with 40 rungs it may sign there, pushes out no other
-        /// elector's text, of a higher rung either: in a full store it gives up its own oldest epoch's highest rung. A third
-        /// elector's text then takes the place of one of the filler's, the elector holding the most.
+        /// elector's text, of a higher rung either, nor one of its own: in a full store its further texts are not kept. A third
+        /// elector's text then takes the place of the filler's most recently kept, the elector holding the most.
         /// </summary>
         [Fact]
         public async Task OneElectorFillingTheStore_PushesOutNoOtherElectorsText()
@@ -815,11 +851,11 @@ namespace VerifiedXCore.Tests
                     for (var rung = 0; rung < 40; rung++) await Probe(SignedBy(RungOf(stall + 1, rung), filler));
                     Assert.Equal(total - 1, ElectionTextsOf(filler));
                     Assert.Equal(50, Assert.Single(ElectionTexts(other)).Rung);
-                    Assert.Equal(Enumerable.Range(0, total - 2).Append(39), ElectionTexts(filler).Select(x => x.Rung).OrderBy(r => r));
+                    Assert.Equal(Enumerable.Range(0, total - 1), ElectionTexts(filler).Select(x => x.Rung).OrderBy(r => r));
 
                     await Probe(SignedBy(RungOf(stall + 1, 0), third));
                     Assert.Equal(1, ElectionTextsOf(third));
-                    Assert.Equal(total - 2, ElectionTextsOf(filler));
+                    Assert.Equal(Enumerable.Range(0, total - 2), ElectionTexts(filler).Select(x => x.Rung).OrderBy(r => r));
                     Assert.Equal(1, ElectionTextsOf(other));
                     Assert.Equal(total, ElectionTexts().Count);
                 });
