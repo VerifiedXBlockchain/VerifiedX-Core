@@ -4277,8 +4277,12 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     Success = true,
                     Message = "Sign both LeaderAuthMessages with your private key (ECDSA secp256k1) and submit via ExecuteMPCCeremonyRaw. " +
                         "Also sign the messages in RetrySessions and submit them, so the ceremony can rerun without validators that fail it." +
-                        (delegationMessage == null ? "" : " Sign DelegationMessage too and submit it as DelegationSignature: it lets this node's single-use coordinator key sign this vault's ceremony starts and round messages."),
+                        (delegationMessage == null ? "" : " Sign DelegationMessage too and submit it as DelegationSignature: it lets this node's single-use coordinator key sign this vault's ceremony starts and round messages.") +
+                        " Optionally sign PriorityFeeTransaction's Hash and submit the transaction with its Signature as PriorityFeeTransaction: if every validator's key ceremony places are taken, this node sends it (a fee of " +
+                        $"{VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.DkgPriorityFeePerPlace} VFX, nothing sent) so the ceremony gets places; with free places it is never sent.",
                     DelegationMessage = delegationMessage,
+                    // Sent only if validators' places are full (DkgPriorityFee); it lapses unsent once the owner sends anything else.
+                    PriorityFeeTransaction = VerifiedXCore.Bitcoin.FROST.DkgPriorityFee.Template(payload.OwnerAddress),
                     CoordinatorAddress = coordinatorAddress,
                     CeremonyId = ceremonyId,
                     SessionId = sessionId,
@@ -4326,6 +4330,12 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 var shareDistMessage = $"{payload.SessionId}.{payload.OwnerAddress}.{payload.ShareDistributionTimestamp}";
                 if (!SignatureService.VerifySignature(payload.OwnerAddress, shareDistMessage, payload.ShareDistributionSignature))
                     return JsonConvert.SerializeObject(new { Success = false, Message = "Invalid share distribution signature" });
+
+                // Optional priority fee (see PrepareMPCCeremonyRaw): held, and sent only if validators' places are full.
+                if (payload.PriorityFeeTransaction != null) VerifiedXCore.Bitcoin.FROST.DkgPriorityFee.Normalize(payload.PriorityFeeTransaction);
+                if (payload.PriorityFeeTransaction != null
+                    && VerifiedXCore.Bitcoin.FROST.DkgPriorityFee.Refusal(payload.PriorityFeeTransaction, payload.OwnerAddress) is { } feeRefusal)
+                    return JsonConvert.SerializeObject(new { Success = false, Message = feeRefusal });
 
                 // Optional pre-signed sessions for reruns (see PrepareMPCCeremonyRaw).
                 var retryAuths = new List<VerifiedXCore.Bitcoin.FROST.Models.PreSignedLeaderAuth>();
@@ -4475,7 +4485,9 @@ namespace VerifiedXCore.Bitcoin.Controllers
                                 else if (round == 3) ceremony.Status = CeremonyStatus.Round3InProgress;
                             },
                             new[] { preSignedAuth }.Concat(retryAuths).ToList(),
-                            n => FrostDkgAttestation.PreCeremonyShortfall(n, ceremony.IsS3C, allValidators.Count));
+                            n => FrostDkgAttestation.PreCeremonyShortfall(n, ceremony.IsS3C, allValidators.Count),
+                            payPriorityFee: payload.PriorityFeeTransaction == null ? null
+                                : () => VerifiedXCore.Bitcoin.FROST.DkgPriorityFee.SendAndWaitAsync(payload.PriorityFeeTransaction));
                         ceremony.ExcludedValidators = dkgRun.Excluded.Count > 0 ? dkgRun.Excluded : null;
 
                         var dkgResult = dkgRun.Result;
@@ -6712,6 +6724,11 @@ namespace VerifiedXCore.Bitcoin.Controllers
 
     public class ExecuteMPCCeremonyRawPayload
     {
+        /// <summary>
+        /// Optional: PrepareMPCCeremonyRaw's PriorityFeeTransaction, signed by the owner (its Hash). Sent only if validators'
+        /// key ceremony places are full (DkgPriorityFee); never sent otherwise.
+        /// </summary>
+        public VerifiedXCore.Models.Transaction? PriorityFeeTransaction { get; set; }
         public string OwnerAddress { get; set; } = "";
         public string CeremonyId { get; set; } = "";
         public string SessionId { get; set; } = "";

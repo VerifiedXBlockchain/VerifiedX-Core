@@ -163,12 +163,23 @@ namespace VerifiedXCore.Bitcoin.Attestation
             BtcWithdrawals.FreeCoinsRead(vault.SmartContractUID, vault.ScriptHex, db, () =>
             {
                 var credits = new Dictionary<long, long>();
-                return BtcAttestStore.FreeCoinsOf(vault.SmartContractUID, db)
+                // Each coin's key looked up once per script in the read, not once per coin: a vault's coins share a few
+                // keys, and a vault of many coins read every one of them again for each withdrawal applied in a block.
+                var keyOfScript = new Dictionary<string, string?>(StringComparer.Ordinal);
+                bool Under(VaultCoinRow c)
+                {
+                    var script = c.ScriptHex ?? "\0" + c.SmartContractUID;   // a coin with no script is its vault's first key's
+                    if (!keyOfScript.TryGetValue(script, out var keyScript))
+                        keyOfScript[script] = keyScript = BtcAttestStore.ScriptRowOfCoin(c, db)?.ScriptHex;
+                    return string.Equals(keyScript, vault.ScriptHex, StringComparison.Ordinal);
+                }
+                var all = BtcAttestStore.FreeCoinsOf(vault.SmartContractUID, db);
+                return (all
                     .Where(c => c.ValueSats > 0)
                     .Where(c => !c.IsCoinbase || meta.TipHeight >= c.CreatedInHeight + BtcAttestRules.CoinbaseMaturity)
-                    .Where(c => IsUnder(c, vault, db))
+                    .Where(Under)
                     .Where(c => c.RequiredDepthAtCredit == 0 || BtcDepositMaturity.Mature(c, meta, db, credits))
-                    .ToList();
+                    .ToList(), all.Count);
             });
 
         /// <summary>Whether a coin is held under this key (script) of its vault.</summary>

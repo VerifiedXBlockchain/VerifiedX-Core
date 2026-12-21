@@ -82,6 +82,19 @@ namespace VerifiedXCore.Bitcoin.Attestation
         internal static Func<int, TimeSpan> LeadDeadline = inputs => TimeSpan.FromSeconds(Math.Min(LeadSliceSeconds, 60 + 30 * Math.Max(1, inputs)));
         /// <summary>The longest one run leads one pinned transaction.</summary>
         internal const int LeadSliceSeconds = 300;
+        /// <summary>
+        /// The longest one pass leads pinned transactions, all rows together. Each run was capped, but a pass led every due
+        /// row one after another, so rows that each used their slice held the rows behind them for as long as there were rows.
+        /// A pass that uses it up leaves the rest for the next pass, which begins with them (<see cref="_resumeAt"/>).
+        /// Replaceable for tests.
+        /// </summary>
+        internal static TimeSpan PassLeadBudget = TimeSpan.FromSeconds(LeadSliceSeconds);
+        /// <summary>The clock a pass measures its budget by. Replaceable for tests.</summary>
+        internal static Func<DateTime> PassClock = () => DateTime.UtcNow;
+        /// <summary>The first row a pass whose budget ran out did not lead: the next pass begins with it.</summary>
+        private static string? _resumeAt;
+        /// <summary>Tests only.</summary>
+        internal static void ForgetResumePoint() => _resumeAt = null;
         /// <summary>Which of the key's holders answer now. Replaceable for tests.</summary>
         internal static Func<List<VBTCValidator>, Task<List<VBTCValidator>>> Reachable = FrostMPCService.ProbeValidatorReachability;
         /// <summary>Tests only: runs the ceremony instead of ExecuteFROSTWithdrawal, given the holders asked and the threshold.</summary>
@@ -139,7 +152,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             var led = new List<string>();
             var pinned = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var row in BtcAttestStore.WithdrawalsInState(VaultWithdrawalState.Pinned).OrderBy(r => r.RequestVfxHeight).ThenBy(r => r.Ref, StringComparer.Ordinal))
+            var rows = BtcAttestStore.WithdrawalsInState(VaultWithdrawalState.Pinned).OrderBy(r => r.RequestVfxHeight).ThenBy(r => r.Ref, StringComparer.Ordinal).ToList();
+            // Begun where the last pass ran out of its budget, so the rows behind slow ones are reached in turn.
+            var resume = _resumeAt == null ? -1 : rows.FindIndex(r => string.Equals(r.Ref, _resumeAt, StringComparison.Ordinal));
+            if (resume > 0) rows = rows.Skip(resume).Concat(rows.Take(resume)).ToList();
+            _resumeAt = null;
+            var passStarted = PassClock();
+            foreach (var row in rows)
             {
               pinned.UnionWith(row.Pins.Where(p => !p.Dead).Select(p => p.Txid));
               // One withdrawal that cannot be led (a fault in its vault's data, a signer that throws) must not stop
@@ -180,6 +199,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
                 // The rows are led one after another: a run that does not end would keep every row after it from being led.
                 var deadline = LeadDeadline(pin.Inputs.Count);
+                // A run is begun only within what is left of the pass's budget: the first run of the pass is cut to it, and
+                // a later run that would outlast it is not begun. A row not led is where the next pass begins.
+                var remaining = PassLeadBudget - (PassClock() - passStarted);
+                if (remaining <= TimeSpan.Zero || (led.Count > 0 && deadline > remaining))
+                {
+                    _resumeAt ??= row.Ref;
+                    continue;
+                }
+                if (deadline > remaining) deadline = remaining;
                 var lead = new CancellationTokenSource(deadline);
                 bool ok;
                 string detail;

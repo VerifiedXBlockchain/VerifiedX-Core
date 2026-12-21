@@ -501,10 +501,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>Before a block's transactions: requests that were never pinned and are past their window are closed and refunded.</summary>
         public static void OnBlockStart(long vfxHeight, LiteDatabase? db = null)
         {
+            OpenPinBudget(vfxHeight, db); // first: every try of this block counts against it
             try
             {
                 var exits = new HashSet<string>(StringComparer.Ordinal);
                 var pinnedByVault = new Dictionary<string, List<VaultWithdrawalRow>>(StringComparer.Ordinal);
+                // The key of each of those pinned rows' coins, worked out once for all the waiting rows of their vault: closing a
+                // waiting row below changes coins' holders and status, never the script a coin pays nor a vault's keys.
+                var keysOfPins = new Dictionary<VaultPin, string?>();
                 foreach (var row in BtcAttestStore.WaitingWithdrawalsRequestedBefore(vfxHeight - VBTCWithdrawalRequest.EXPIRY_BLOCKS, db)
                              .OrderBy(w => w.RequestVfxHeight).ThenBy(w => w.Ref, StringComparer.Ordinal))
                 {
@@ -514,13 +518,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         // so that it can take that one's coins without having to be requested again.
                         if (!pinnedByVault.TryGetValue(row.SmartContractUID, out var pinned))
                             pinnedByVault[row.SmartContractUID] = pinned = BtcAttestStore.WithdrawalsOf(row.SmartContractUID, VaultWithdrawalState.Pinned, db);
-                        if (vfxHeight <= KeptForTakeoverUntil(row, pinned, vfxHeight)) continue;
+                        if (vfxHeight <= KeptForTakeoverUntil(row, pinned, vfxHeight, keysOfPins)) continue;
                         Close(row, VaultWithdrawalState.Expired, vfxHeight, db, $"it could not be pinned within {VBTCWithdrawalRequest.EXPIRY_BLOCKS} blocks ({row.WaitingReason})");
                     }
                     else if (exits.Add($"{row.RequestHash}@{row.RequestVfxHeight}"))
                         ExpireExit(row, vfxHeight, db); // an exit is failed as a whole, once
                 }
                 RetryWaitingForTakeover(vfxHeight, db);
+                RetryHeldByPinBudget(vfxHeight, db); // from Globals.VaultPinBudgetHeight
                 PayBackShares(vfxHeight, db); // from Globals.VaultShortfallSharedFromStartHeight
                 RefundUnpaidExitParts(vfxHeight, db); // from Globals.ExitPartRefundHeight
                 RaiseStuckExitFees(vfxHeight, db); // and sweeps' (plan 8.8)
@@ -581,6 +586,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (OwnVaultDestination(row, vfxHeight, db) is { } ownVault)
             {
                 NoteWaiting(row, ownVault, db);
+                return false;
+            }
+            // The block's tries have read their share of vault coins (from Globals.VaultPinBudgetHeight): fixed on coins later.
+            // Only choosing coins is held back: a payment Bitcoin already shows for it is claimed above, so a row it paid is
+            // never left waiting, where its requester could cancel it and be refunded as well.
+            if (PinBudgetSpent(vfxHeight, db))
+            {
+                NoteWaiting(row, PinBudgetWaitingReason, db);
                 return false;
             }
             row.ShortfallShareSats = ShareLeftUnpaid(row, figure ??= ShortfallOf(row.SmartContractUID, vfxHeight, db), 0);

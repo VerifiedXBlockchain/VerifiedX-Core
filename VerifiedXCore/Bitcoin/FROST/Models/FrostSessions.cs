@@ -727,6 +727,8 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             static bool Above((decimal Ticket, decimal Balance) a, (decimal Ticket, decimal Balance) b) =>
                 a.Ticket > b.Ticket || (a.Ticket == b.Ticket && a.Balance > b.Balance);
             var mine = Each(leaderAddress, (held.TryGetValue(leaderAddress, out var own) ? own : 0) + 1);
+            // A full room's place goes only to a leader that paid the priority fee for each place it would hold.
+            if (mine.Ticket < DkgPriorityFeePerPlace) return null;
             var lowest = places.Where(s => !string.Equals(s.LeaderAddress, leaderAddress, StringComparison.Ordinal) && !HoldsItsShares(s))
                 .Select(s => (Session: s, Each: Each(s.LeaderAddress ?? "", held[s.LeaderAddress ?? ""])))
                 .OrderBy(x => x.Each.Ticket).ThenBy(x => x.Each.Balance).ThenBy(x => x.Session.Stage).ThenByDescending(x => x.Session.StartTimestamp).ThenBy(x => x.Session.SessionId, StringComparer.Ordinal)
@@ -736,6 +738,31 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
 
         /// <summary>How many blocks back the fees a creation's leader paid count for its place in a full room.</summary>
         public const int DkgTicketBlocks = 50;
+
+        /// <summary>
+        /// The fees a creation's leader must have paid for each place it would hold, over the last <see cref="DkgTicketBlocks"/>
+        /// blocks, to take a place when every place is taken (<see cref="DkgPlaceToTake"/>). Without it a full room's places went
+        /// to whoever paid more than the owner, and an ordinary owner had paid next to nothing: keeping every owner out cost a
+        /// few thousandths of a VFX. A web wallet's owner signs this fee beforehand and its coordinator sends it only when needed
+        /// (DkgPriorityFee). With free places nothing is asked.
+        /// </summary>
+        public static decimal DkgPriorityFeePerPlace { get; internal set; } = 1M;
+
+        /// <summary>
+        /// Why a creation's start finds no place in a full room: the priority fee (<see cref="DkgPriorityFee.Marker"/>, which a
+        /// coordinator holding the owner's signed fee answers by sending it) when this leader paid less than it for each place
+        /// it would hold, else <see cref="DkgRoomFullReason"/>.
+        /// </summary>
+        public static string DkgFullRoomRefusal(IEnumerable<DKGSession> sessions, long nowSeconds, string? leaderAddress, Func<string, decimal>? ticketOf = null)
+        {
+            if (string.IsNullOrEmpty(leaderAddress)) return DkgRoomFullReason;
+            var held = sessions.Count(s => DkgIsUnderWay(s, nowSeconds) && string.IsNullOrEmpty(s.RekeyOf) && string.Equals(s.LeaderAddress, leaderAddress, StringComparison.Ordinal));
+            var paid = (ticketOf ?? LeaderTicketNow)(leaderAddress);
+            var needed = DkgPriorityFeePerPlace * (held + 1);
+            return paid < needed
+                ? $"{DkgPriorityFee.Marker}: every key ceremony place here is taken; a place goes to a leader that paid at least {DkgPriorityFeePerPlace} VFX in fees for each place it holds over the last {DkgTicketBlocks} blocks ({needed} VFX for this one, {paid} VFX paid)."
+                : DkgRoomFullReason;
+        }
         private static readonly object TicketGate = new();
         private static (long Tip, Dictionary<string, decimal> Fees)? _ticketFees;
         /// <summary>Tests only: what each leader spent, in place of the blocks.</summary>

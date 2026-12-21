@@ -10,5 +10,11 @@
         /// gets the same answer, so the download is not retried on its own.
         /// </summary>
         public bool Refused { get; set; }
+
+        /// <summary>
+        /// Refused for want of room only (the node's asset storage bound, or the disk's free space): the same download is taken
+        /// once room is freed, so it is tried again later rather than parked.
+        /// </summary>
+        public bool NoRoom { get; set; }
     }
 }

@@ -186,8 +186,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// and had to be made again at the right moment. Its requester can still cancel it at any time.
         /// Not kept for a destination that is an address of its own vault (<see cref="OwnVaultDestination"/>, judged at
         /// <paramref name="atHeight"/>, the next block when not given): it is refused those coins too, and only waits for its refund.
+        /// <paramref name="keysOfPins"/>, when given, keeps the key of each pin's coins once worked out, for the other waiting
+        /// withdrawals of the same vault judged against the same pinned rows: nothing between them changes a coin's key.
         /// </summary>
-        internal static long KeptForTakeoverUntil(VaultWithdrawalRow waiting, IEnumerable<VaultWithdrawalRow> pinnedOnItsVault, long? atHeight = null)
+        internal static long KeptForTakeoverUntil(VaultWithdrawalRow waiting, IEnumerable<VaultWithdrawalRow> pinnedOnItsVault, long? atHeight = null,
+            Dictionary<VaultPin, string?>? keysOfPins = null)
         {
             if (waiting.IsBridgeExit || waiting.State != VaultWithdrawalState.Waiting || string.IsNullOrEmpty(waiting.DestinationScriptHex)) return 0;
             if (OwnVaultDestination(waiting, atHeight ?? (Globals.LastBlock?.Height ?? 0) + 1, null) != null) return 0;
@@ -201,16 +204,25 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (pinned.IsBridgeExit && height < Globals.ExitPartTakeoverHeight) continue;
                 var newest = pinned.Pins.LastOrDefault(p => !p.Dead);
                 if (newest == null) continue;
-                // Coins of a replaced key are never a withdrawal's to take (a sweep takes them).
-                if (current != null && BtcVaultKeys.KeyOfCoins(newest.Inputs)?.ScriptHex != current.ScriptHex) continue;
                 var pays = newest.FeeRate > 0 ? newest.FeeRate : pinned.FeeRate;
                 if (pays >= waiting.FeeRate) continue; // never takeable by this one
+                // Coins of a replaced key are never a withdrawal's to take (a sweep takes them).
+                if (current != null && KeyOfPinnedCoins(newest, keysOfPins) != current.ScriptHex) continue;
                 // An exit part counts from its newest transaction: then it is either raised (and counted again from the
                 // raise) or can be raised no further and is taken.
                 var from = pinned.IsBridgeExit ? newest.PinnedAtVfxHeight : MovingSince(pinned);
                 until = Math.Max(until, from + BtcAttestRules.StuckPinBlocks + BtcAttestRules.TakeRetryBlocks);
             }
             return until;
+        }
+
+        /// <summary>The key a pin's coins are all held under (BtcVaultKeys.KeyOfCoins), read once per pin when <paramref name="known"/> is given.</summary>
+        private static string? KeyOfPinnedCoins(VaultPin pin, Dictionary<VaultPin, string?>? known)
+        {
+            if (known == null) return BtcVaultKeys.KeyOfCoins(pin.Inputs)?.ScriptHex;
+            if (!known.TryGetValue(pin, out var key))
+                known[pin] = key = BtcVaultKeys.KeyOfCoins(pin.Inputs)?.ScriptHex;
+            return key;
         }
 
         /// <summary>The first block at which a waiting withdrawal is closed and refunded if it is still not pinned.</summary>

@@ -52,6 +52,46 @@ namespace VerifiedXCore.Tests
             finally { Globals.CeremonyLivenessHeight = prior; }
         }
 
+        /// <summary>
+        /// Three seats go quiet and out together: P drops by three while the reference falls only at the pace. One of them
+        /// comes back on its running clock. Raised into the reference as a new seat, its return held the reference where it
+        /// was, so seats taking turns through the queue kept it above P for good. From the height it is counted as it sits in
+        /// P and the reference keeps falling at the pace.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ASeatComingBackOnItsRunningClock_DoesNotRaiseTheReference_FromTheHeight(bool rule)
+        {
+            var prior = (Globals.CeremonyLivenessHeight, Globals.ClockedReturnReferenceHeight);
+            try
+            {
+                Globals.CeremonyLivenessHeight = Seats;
+                Globals.ClockedReturnReferenceHeight = rule ? Seats : long.MaxValue;
+                await EightSeats();
+                Globals.SeatSuspendedExitBlocks = 500;
+                var gone = _old[7];
+                SeatState State(V v) => ValidatorSeats.Row(v.Address)!.State;
+                await Apply(850, Heartbeats(_old.Take(5)));
+                await Apply(900);                                         // _old[5.._7] suspended, their clocks from 900
+                var h = 950L;
+                for (; State(gone) != SeatState.Out; h += 50) await Apply(h, Heartbeats(_old.Take(5)));
+                Assert.All(_old.Skip(5).Take(3), v => Assert.Equal(SeatState.Out, State(v)));
+
+                // It queues again and comes back into P, its clock still running.
+                for (; State(gone) != SeatState.Seat; h += 50) await Apply(h, Heartbeats(_old.Take(5).Append(gone)));
+                Assert.NotNull(ValidatorSeats.Row(gone.Address)!.ExitClockFromHeight);
+                var entered = ValidatorSeats.Row(gone.Address)!.EnteredAtHeight;
+                var before = ValidatorSeats.SetInForceAt(entered)!.Reference;   // the set before its return
+                var at = ValidatorSeats.SetAt(entered)!;
+                Assert.Equal(6, at.Members.Count);
+                Assert.True(before > at.Members.Count, $"reference {before} before its return");
+                var paced = before - ValidatorSeats.LeavesAt(at.Members.Count);
+                Assert.Equal(rule ? Math.Max(at.Members.Count, paced) : paced + 1, at.Reference);
+            }
+            finally { (Globals.CeremonyLivenessHeight, Globals.ClockedReturnReferenceHeight) = prior; }
+        }
+
         /// <summary>A seat that serves a whole exit time after it returned earns a fresh clock.</summary>
         [Fact]
         public async Task ASeatThatServesAWholeExitTime_HasItsClockCleared()

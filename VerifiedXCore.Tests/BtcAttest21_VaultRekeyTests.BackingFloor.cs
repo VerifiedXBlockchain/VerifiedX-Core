@@ -47,6 +47,34 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// From BackingFourInputsHeight a deposit backs only when it is worth its input four times over at the most an exit
+        /// part bears (more than 36,800 sats): coins just above the 160 sat/vB floor could pay no exit part's fee. Below the
+        /// height both back, as above.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task FromTheHeight_ADepositBacksOnlyWhenWorthItsInputFourTimesOver(bool rule)
+        {
+            var prior = (Globals.CoinBacksHeight, Globals.ReportV3RemainderRulesHeight, Globals.BackingFourInputsHeight);
+            Globals.CoinBacksHeight = 1;
+            Globals.ReportV3RemainderRulesHeight = 1;
+            Globals.BackingFourInputsHeight = rule ? 1 : long.MaxValue;
+            try
+            {
+                await Start();
+                Assert.Equal(rule ? 640 : 160, BtcVaultKeys.BackingFeeRate(Tip + 1));
+                var vault = await CreateVault(H1 + 1);
+                await Deposit(vault.Script, 30_000);
+                await Deposit(vault.Script, 40_000);
+                Assert.Equal(70_000, BtcAttestStore.Total(vault.Uid).HeldSats);
+                Assert.Equal(rule ? 30_000 : 0, BtcVaultKeys.UnbackedSats(vault.Uid));
+                Assert.Equal(rule ? 40_000 : 70_000, BtcVaultKeys.BackingSats(vault.Uid));
+            }
+            finally { (Globals.CoinBacksHeight, Globals.ReportV3RemainderRulesHeight, Globals.BackingFourInputsHeight) = prior; }
+        }
+
+        /// <summary>
         /// From the same height the change a withdrawal leaves backs only when it too can pay its input at the exit ceiling: a
         /// few hundred sats of change counted at face value, as CS's dust deposits did. Below the height it backs, as before.
         /// Larger change backs either way.

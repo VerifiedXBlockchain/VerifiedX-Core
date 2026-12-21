@@ -320,8 +320,9 @@ namespace VerifiedXCore.Services
         {
             using var faults = NodeStateFaultException.Watching();
             // A vault's young sats, backing and sweep fees, read once per vault for this judgment (or for the block or pool
-            // pass it is part of): each owner debit and each figure rule read them again.
-            using var vaultFigures = VerifiedXCore.Bitcoin.Attestation.VaultFigureReads.Open();
+            // pass it is part of): each owner debit and each figure rule read them again. An admission alone also takes what
+            // earlier admissions read while the store was not written (VaultFigureReads).
+            using var vaultFigures = VerifiedXCore.Bitcoin.Attestation.VaultFigureReads.Open(admission: blockHeight == null && !blockVerify && !blockDownloads);
             // From StoredReadBudgetHeight (the block's height; admission: tip + 1) every contract body read while the
             // transaction is judged runs within a budget of its own, and a read a limit stops refuses it.
             var readHeight = blockHeight ?? (Globals.LastBlock?.Height ?? 0) + 1;
@@ -891,7 +892,8 @@ namespace VerifiedXCore.Services
                 return (txResult, contractBodyError);
             // From ContractBlockReadBudgetHeight one transaction never carries more read work than a whole block may hold:
             // selectable then means it fits a block.
-            if (LedgerIntegrityRules.CarriedReadOverBlockBudget(carriedReadUnits, dataReaderHeight) is { } overBudget)
+            if ((blockHeight == null ? LedgerIntegrityRules.CarriedReadOverAdmissionRoom(carriedReadUnits, dataReaderHeight)
+                    : LedgerIntegrityRules.CarriedReadOverBlockBudget(carriedReadUnits, dataReaderHeight)) is { } overBudget)
                 return (txResult, overBudget);
 
             // NEW-26 (follow-up): a vBTC V2 vault's code (deposit address, DKG data) never changes after creation.
@@ -2297,8 +2299,6 @@ namespace VerifiedXCore.Services
                                     return (txResult, "SC does not exist.");
                                 if (scStateTreiRec != null)
                                 {
-                                    var scMain = SmartContractMain.GenerateSmartContractInMemory(scStateTreiRec.ContractData);
-
                                     if(!scStateTreiRec.IsLocked)
                                         return (txResult, "This NFT has not been locked for purchase.");
 
@@ -2326,6 +2326,9 @@ namespace VerifiedXCore.Services
                                     if ((txRequest.Amount + txRequest.Fee + transactions.Select(x => x.Amount + x.Fee).Sum()) > from.Balance)  // not sure about this... double check.
                                         return (txResult, "Amount exceeds balance.");
 
+                                    // The stored body is read once the sale is shown to be this sender's to complete: read first, any
+                                    // funded account naming any contract ran its read before being refused, at no cost to it.
+                                    var scMain = LedgerIntegrityRules.ReadSoldContract(scStateTreiRec.ContractData);
                                     if (scMain == null)
                                         return (txResult, "Failed to decompile smart contract.");
 

@@ -1759,6 +1759,60 @@ namespace VerifiedXCore
         public static long ContractBlockReadBudgetHeight = long.MaxValue;
         public const long ContractBlockReadBudgetTestnetHeight = 420_700L;
         /// <summary>
+        /// From this height a coin backs its vault's vBTC only when it is worth its input four times over at the most an exit
+        /// part bears (BtcVaultKeys.BackingFeeRate: 640 sat/vB, a coin of more than 36,800 sats). A vault holding only coins
+        /// just above the 160 sat/vB floor could pay no exit part from them: the part's fee at the rate it must bear came to
+        /// more than the part, so exits routed to it waited and failed, and its own withdrawals paid out a fraction of their
+        /// face value. A smaller coin is still held and swept, and backs once a sweep brings it into a coin that does. Unset
+        /// (long.MaxValue) on mainnet and testnet. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long BackingFourInputsHeight = long.MaxValue;
+        public const long BackingFourInputsTestnetHeight = 420_700L;
+        /// <summary>
+        /// From this height a new seat waits in the queue while the Base list keeps a seat from outside P (one an outage
+        /// suspended, or one on its way back: ValidatorSeats.KeptOnBaseListOutsideP). Taking that seat's place in P put one
+        /// more address on the list than the reference counts, so a coalition just under a third of P reached the contract's
+        /// veto and could hold mints for good. Unset (long.MaxValue) on mainnet and testnet. Testnet value in
+        /// GlobalsNetworkHeights.
+        /// </summary>
+        public static long KeptSeatsHoldJoinsHeight = long.MaxValue;
+        public const long KeptSeatsHoldJoinsTestnetHeight = 420_700L;
+        /// <summary>
+        /// From this height the stop on public key ceremonies counts the seats that asked to leave as gone, for a new vault's
+        /// key (ValidatorSeats.CeremoniesStoppedAt): they take part in no new key, and participation is counted against the
+        /// seats that stay, so with many seats waiting to leave a small part of P could make a key. Re-keys are judged as
+        /// before. Unset (long.MaxValue) on mainnet. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long CeremonyStopCountsLeavingHeight = long.MaxValue;
+        public const long CeremonyStopCountsLeavingTestnetHeight = 420_700L;
+        /// <summary>
+        /// From this height the withdrawals a block tries to fix on coins read a vault's free coins within a budget for the
+        /// block (BtcWithdrawals.PinCoinReadBudget): each try read every free coin of its vault again, so a vault of many
+        /// coins and many requests made a block's apply grow with coins times requests. A withdrawal not tried once the
+        /// budget is spent keeps waiting and is tried again by the retry of every waiting withdrawal (TakeRetryBlocks).
+        /// Bridge exits are not held back. Unset (long.MaxValue) on mainnet. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long VaultPinBudgetHeight = long.MaxValue;
+        public const long VaultPinBudgetTestnetHeight = 420_700L;
+        /// <summary>
+        /// From this height the stored contract bodies a transaction's judgment reads count toward the block's read work
+        /// with the bodies it carries (<see cref="MaxBlockContractReadWork"/>): a sale completion's, and those the rewrite
+        /// rules read for a stored body's Royalty and Evolving features. Each read was bounded, but nothing bounded a block of
+        /// them. Each counts what its read spent, also where this node answered from what it kept of an earlier read of the
+        /// same body, so every node sums the same. Unset (long.MaxValue) on mainnet and testnet. Testnet value in
+        /// GlobalsNetworkHeights.
+        /// </summary>
+        public static long StoredBodyReadCountHeight = long.MaxValue;
+        public const long StoredBodyReadCountTestnetHeight = 420_700L;
+        /// <summary>
+        /// From this height a seat that comes back into P with its exit clock still running (one that went out and queued
+        /// again on the same clock) is counted in the seats' reference as it sits in P, and does not raise it as a new seat
+        /// does: raised, a coalition taking turns through the queue held the reference above P, and ceremonies stopped for
+        /// good. Unset (long.MaxValue) on mainnet and testnet. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long ClockedReturnReferenceHeight = long.MaxValue;
+        public const long ClockedReturnReferenceTestnetHeight = 420_700L;
+        /// <summary>
         /// From this height a vault's books follow what can happen to them: a coin credited by a backfill in a Bitcoin block
         /// whose credits ask more than the usual depth waits the most depth (later blocks were fixed without its credit); a
         /// payment settled by a transaction the chain did not fix adds nothing to the sweep-rate ring; and the fees a sweep

@@ -1,3 +1,4 @@
+using System;
 using System.Linq;
 using System.Threading.Tasks;
 using VerifiedXCore.Bitcoin.Attestation;
@@ -59,6 +60,53 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// An owner debit sent to a node is judged on its own (admission), each with a scope of its own: every one, refused
+        /// ones included, walked the vault's recent coins again. Admissions now take what an earlier admission read while the
+        /// store was not written, with the verdicts of reading each time; a write reads again, and a block's judgment always
+        /// reads within its own operation.
+        /// </summary>
+        [Fact]
+        public async Task OwnerDebitAdmissions_ReadTheVaultsFiguresOnceAcrossAdmissions_UntilAWrite_AndABlockReadsItsOwn()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1, keyHolders: Signers);
+            await Deposit(vault.Script, 150_000);
+            for (var i = 0; i < 4; i++) await Deposit(vault.Script, 20_000);       // recent coins
+            var transfers = Enumerable.Range(0, 8).Select(i => Transfer(vault.Uid, 0.00002M * (i + 1), _other)).ToList();
+
+            async Task<(string[] Verdicts, long Reads)> Admit(bool memo)
+            {
+                VaultFigureReads.OffForTests = !memo;
+                try
+                {
+                    var before = VaultFigureReads.ReadsForTests;
+                    var verdicts = new string[transfers.Count];
+                    for (var i = 0; i < transfers.Count; i++)
+                    {
+                        var (ok, why) = await VerifiedXCore.Services.TransactionValidatorService.VerifyTX(transfers[i]);   // admission
+                        verdicts[i] = ok ? "ok" : why;
+                    }
+                    return (verdicts, VaultFigureReads.ReadsForTests - before);
+                }
+                finally { VaultFigureReads.OffForTests = false; }
+            }
+
+            var each = await Admit(memo: false);
+            var across = await Admit(memo: true);
+            Assert.Equal(each.Verdicts, across.Verdicts);
+            Assert.Contains("ok", across.Verdicts);
+            Assert.True(across.Reads <= 3, $"{across.Reads} reads across eight admissions");   // each figure of the vault once
+            Assert.Equal(0, (await Admit(memo: true)).Reads);                                   // and none again while unwritten
+
+            BtcAttestStore.SaveMeta(BtcAttestStore.GetMeta()!);                                  // a write: read again
+            Assert.True((await Admit(memo: true)).Reads > 0);
+
+            var beforeBlock = VaultFigureReads.ReadsForTests;
+            await Verify(transfers[0], Tip + 1);                                                // a block's judgment reads its own
+            Assert.True(VaultFigureReads.ReadsForTests > beforeBlock);
+        }
+
+        /// <summary>
         /// A vault's young sats are kept through a block's pins: a coin saved with nothing changed but its pins (unspent and
         /// pinned are both held) and a withdrawal row saved do not read them again, as each withdrawal a block fixed made it read
         /// every recent coin of the vault once more. Any other write does: a coin's value, a new coin, the meta, a key row.
@@ -117,6 +165,139 @@ namespace VerifiedXCore.Tests
                 BtcDepositMaturity.YoungSats(vault.Uid);
                 Assert.Equal(5, VaultFigureReads.ReadsInScope);
             }
+        }
+
+        /// <summary>
+        /// Withdrawals applied in one block on a vault of many free coins: each one reads the vault's free coins again (the
+        /// one before it set some aside), and each read looked up every coin's key. A read now looks up each script's key
+        /// once, so the lookups no longer grow with the coins times the withdrawals. Through the node's own block apply.
+        /// </summary>
+        [Fact]
+        public async Task WithdrawalsInOneBlock_LookUpACoinsKeyOncePerScript_NotOncePerCoinForEachWithdrawal()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1, keyHolders: Signers);
+            var deposit = await Deposit(vault.Script, 200_000);
+            var model = BtcAttestStore.Coin(Outpoint(deposit, 0))!;
+            const int coinCount = 2_000;
+            var coins = Enumerable.Range(0, coinCount).Select(i =>
+            {
+                var c = BtcAttestStore.Coin(model.Outpoint)!;
+                c.Outpoint = $"{i:x64}:7";
+                c.ValueSats = 10_000;
+                return c;
+            }).ToList();
+            BtcAttestStore.Db.GetCollection<VaultCoinRow>(BtcAttestStore.Coins).InsertBulk(coins);
+            BtcAttestStore.NoteWritten();
+            Assert.True(BtcAttestStore.FreeCoinsOf(vault.Uid).Count >= coinCount);
+
+            var requests = Enumerable.Range(0, 7).Select(_ => Request(vault.Uid, 0.0001M, feeRate: 10)).ToList();
+            foreach (var r in requests) Assert.True((await Verify(r, Tip + 1)).Ok);
+            var before = BtcAttestStore.ScriptRowOfCoinCallsForTests;
+            await Apply(Tip + 1, requests.ToArray());
+            var lookups = BtcAttestStore.ScriptRowOfCoinCallsForTests - before;
+
+            Assert.All(requests, r => Assert.Equal(VaultWithdrawalState.Pinned, Row(r, vault.Uid).State));
+            // Seven reads of over 2,000 coins looked up over 14,000 keys; now a few for each withdrawal.
+            Assert.True(lookups < coinCount, $"{lookups} key lookups for 7 withdrawals over {coinCount} coins");
+        }
+
+        /// <summary>
+        /// From VaultPinBudgetHeight the withdrawals a block tries to fix read a vault's free coins within a budget for the
+        /// block: a vault's coins are counted when a pass first reads them and again after each fix. Once it is spent, the
+        /// block's other requests keep waiting, with the reason, and the next block's start fixes them in turn, each block
+        /// within its own budget, so a long queue on a vault of many coins is paid within blocks, not left to expire. Through
+        /// the node's own block apply.
+        /// </summary>
+        [Fact]
+        public async Task FromItsHeight_ABlocksTriesReadFreeCoinsWithinABudget_AndTheRestAreFixedByTheRetry()
+        {
+            var prior = (Globals.VaultPinBudgetHeight, BtcWithdrawals.PinCoinReadBudgetForTests);
+            try
+            {
+                await Start();
+                var vault = await CreateVault(H1 + 1, keyHolders: Signers);
+                var deposit = await Deposit(vault.Script, 200_000);
+                var model = BtcAttestStore.Coin(Outpoint(deposit, 0))!;
+                const int coinCount = 2_000;
+                var coins = Enumerable.Range(0, coinCount).Select(i =>
+                {
+                    var c = BtcAttestStore.Coin(model.Outpoint)!;
+                    c.Outpoint = $"{i:x64}:7";
+                    c.ValueSats = 10_000;
+                    return c;
+                }).ToList();
+                BtcAttestStore.Db.GetCollection<VaultCoinRow>(BtcAttestStore.Coins).InsertBulk(coins);
+                BtcAttestStore.NoteWritten();
+
+                var requests = Enumerable.Range(0, 7).Select(_ => Request(vault.Uid, 0.0001M, feeRate: 10)).ToList();
+                foreach (var r in requests) Assert.True((await Verify(r, Tip + 1)).Ok);
+                Globals.VaultPinBudgetHeight = 0;
+                BtcWithdrawals.PinCoinReadBudgetForTests = 3_000;   // a read and a half of this vault's coins
+                await Apply(Tip + 1, requests.ToArray());
+
+                int Pinned() => requests.Count(r => Row(r, vault.Uid).State == VaultWithdrawalState.Pinned);
+                // The first try reads 2,001 coins and is fixed; the second reads them again, and then the budget is spent.
+                Assert.Equal(2, Pinned());
+                Assert.All(requests.Where(r => Row(r, vault.Uid).State != VaultWithdrawalState.Pinned),
+                    r => Assert.Equal(BtcWithdrawals.PinBudgetWaitingReason, Row(r, vault.Uid).WaitingReason));
+                Assert.True(BtcWithdrawals.PinBudgetUsedForTests >= 3_000 && BtcWithdrawals.PinBudgetUsedForTests < 3 * (coinCount + 1));
+
+                // Each next block's start fixes two more of them, ahead of anything else, within that block's budget.
+                Assert.Equal(5, BtcAttestStore.WithdrawalsHeldByPinBudget().Count);
+                for (var block = 0; block < 3; block++)
+                {
+                    var before = Pinned();
+                    await Apply(Tip + 1);
+                    Assert.Equal(Math.Min(7, before + 2), Pinned());
+                }
+                Assert.Equal(7, Pinned());
+                Assert.Empty(BtcAttestStore.WithdrawalsHeldByPinBudget());
+                Assert.All(requests, r => Assert.Single(Assert.Single(Row(r, vault.Uid).Pins).Inputs));
+            }
+            finally { (Globals.VaultPinBudgetHeight, BtcWithdrawals.PinCoinReadBudgetForTests) = prior; }
+        }
+
+        /// <summary>
+        /// The next block's start tries the held-back withdrawals themselves, not every waiting row of their vaults: a request
+        /// that cannot be built (its fee leaves nothing to pay), ahead of them by its fee rate, would otherwise spend the
+        /// block's budget on its own failed read every block and hold the payable ones back until they expired.
+        /// </summary>
+        [Fact]
+        public async Task AnUnbuildableHigherFeeRequest_DoesNotHoldBackThePayableOnesTheBudgetHeld_FromTheNextBlock()
+        {
+            var prior = (Globals.VaultPinBudgetHeight, BtcWithdrawals.PinCoinReadBudgetForTests);
+            try
+            {
+                await Start();
+                var vault = await CreateVault(H1 + 1, keyHolders: Signers);
+                // Sixty coins of 10,000 sats from one Bitcoin transaction, and no larger coin.
+                await MineAndReport(Pay(null, Enumerable.Range(0, 60).Select(_ => (vault.Script, 10_000L)).ToArray()));
+
+                // 0.0052 needs at least 53 of them: more than a transaction may spend (MaxInputs), so it cannot be built.
+                var unbuildable = Request(vault.Uid, 0.0052M, feeRate: 20);
+                var payable = Enumerable.Range(0, 3).Select(_ => Request(vault.Uid, 0.0001M, feeRate: 10)).ToList();
+                var all = payable.Prepend(unbuildable).ToList();
+                foreach (var r in all) { var (ok, why) = await Verify(r, Tip + 1); Assert.True(ok, why); }
+                Globals.VaultPinBudgetHeight = 0;
+                BtcWithdrawals.PinCoinReadBudgetForTests = 30;   // under one read of this vault's 60 coins: one try a block
+                await Apply(Tip + 1, all.ToArray());
+
+                // The block tries the higher fee rate first; its failed read spends the budget and the payable three are held back.
+                Assert.Equal(VaultWithdrawalState.Waiting, Row(unbuildable, vault.Uid).State);
+                Assert.NotEqual(BtcWithdrawals.PinBudgetWaitingReason, Row(unbuildable, vault.Uid).WaitingReason);
+                Assert.All(payable, r => Assert.Equal(BtcWithdrawals.PinBudgetWaitingReason, Row(r, vault.Uid).WaitingReason));
+
+                // From the next block one payable request is fixed a block; the unbuildable one is not tried ahead of them.
+                for (var block = 1; block <= 3; block++)
+                {
+                    if ((Tip + 1) % BtcAttestRules.TakeRetryBlocks == 0) break;   // the retry of every row would try it first
+                    await Apply(Tip + 1);
+                    Assert.Equal(block, payable.Count(r => Row(r, vault.Uid).State == VaultWithdrawalState.Pinned));
+                    Assert.Equal(VaultWithdrawalState.Waiting, Row(unbuildable, vault.Uid).State);
+                }
+            }
+            finally { (Globals.VaultPinBudgetHeight, BtcWithdrawals.PinCoinReadBudgetForTests) = prior; }
         }
     }
 }

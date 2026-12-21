@@ -67,9 +67,14 @@ namespace VerifiedXCore.Bitcoin.Services
 
         /// <summary>
         /// Dedicated short-timeout HttpClient for health check probes.
-        /// Uses a 5-second timeout so we don't wait 30 seconds per offline validator.
+        /// Uses a 5-second timeout so we don't wait 30 seconds per offline validator. On a connection pool of its own: on
+        /// the short requests' pool, a few slow pin, backup or report requests to a validator used up the 5 seconds and a
+        /// working validator was marked unreachable.
         /// </summary>
-        private static readonly HttpClient _probeHttpClient = FrostPeerHttp.ForShortRequests(TimeSpan.FromSeconds(5), FrostPeerHttp.ShortAnswerBytes);
+        private static readonly HttpClient _probeHttpClient = FrostPeerHttp.ForProbes(TimeSpan.FromSeconds(5));
+
+        /// <summary>Tests only: the client the reachability probe asks through.</summary>
+        internal static HttpClient ProbeHttpForTests => _probeHttpClient;
 
         /// <summary>The client a vault's pins are read through: a short request whose answer grows with the vault's signed withdrawals.</summary>
         private static HttpClient _pinsHttpClient = FrostPeerHttp.ForShortRequests(TimeSpan.FromSeconds(5), FrostPeerHttp.PinsAnswerBytes);
@@ -295,9 +300,12 @@ namespace VerifiedXCore.Bitcoin.Services
         /// Attempts of a web wallet's ceremony whose owner delegated it to a coordinator key on this node (from the signed-start
         /// height): that key gives each failed attempt up on the participants, as a leader's own key does, so the attempts are
         /// bounded by what the owner signs beforehand (three signatures each), not by the room. Six validators taking turns
-        /// spent all six attempts there was.
+        /// spent all six attempts there was. As many as a node's own ceremony has (<see cref="MaxDkgAttempts"/>): with 32,
+        /// above about 320 participants fewer validators than the participation floor leaves room for, taking turns to fail
+        /// one attempt each, spent every attempt before the floor ended the ceremony, and no public vault could be created
+        /// from a web wallet.
         /// </summary>
-        public const int MaxDelegatedDkgAttempts = 32;
+        public const int MaxDelegatedDkgAttempts = MaxDkgAttempts;
 
         /// <summary>A signer's answer to Round 2: a few flat fields, the share among them.</summary>
         private static readonly VerifiedXCore.Utilities.JsonShape Round2ShareAnswerShape = new(MaxDepth: 2, MaxItems: 16, MaxContainers: 2, MaxStringBytes: 4096, ObjectRoot: true);
@@ -374,9 +382,11 @@ namespace VerifiedXCore.Bitcoin.Services
             IReadOnlyList<PreSignedLeaderAuth>? preSignedAuths = null,
             Func<int, string?>? participantShortfall = null,
             string? rekeyOf = null,
-            Func<string>? newContractUid = null)
+            Func<string>? newContractUid = null,
+            Func<Task<bool>>? payPriorityFee = null)
         {
             var run = new FrostDkgRun();
+            var priorityFeeSent = false;
             if (!FrostLibraryGate.Ready) { run.Error = FrostLibraryGate.Unavailable; return run; }
             var leaderAddress = ownerAddress;
             var attempts = preSignedAuths is { Count: > 0 }
@@ -446,8 +456,21 @@ namespace VerifiedXCore.Bitcoin.Services
                 }
 
                 run.Error = outcome.Error ?? "The key ceremony failed.";
+                // Validators whose places were full and that asked for the priority fee: with the owner's signed fee held, it
+                // is sent once and the ceremony runs again with them, rather than without them.
+                var askedForFee = outcome.Failed.Where(f => f.Value == PriorityFeeNeededFailure).Select(f => f.Key).ToHashSet(StringComparer.Ordinal);
+                var feePaid = false;
+                // Only with another attempt left to run with them: paid on the last one, the owner paid for nothing.
+                if (askedForFee.Count > 0 && payPriorityFee != null && !priorityFeeSent && attempt < attempts)
+                {
+                    priorityFeeSent = true;
+                    feePaid = await payPriorityFee();
+                    LogUtility.Log($"[FROST MPC] DKG attempt {attempt}: {askedForFee.Count} validator(s) asked for the priority fee; " +
+                        (feePaid ? "sent and mined, running again with them." : "it could not be paid."), "FrostMPCService.CoordinateDKGCeremony");
+                }
                 foreach (var (address, reason) in outcome.Failed)
                 {
+                    if (feePaid && askedForFee.Contains(address)) continue;
                     run.Excluded.TryAdd(address, reason);
                     // Only a fault its own output shows is remembered; any other failure sits out this ceremony only.
                     if (outcome.Proven.Contains(address) && !outcome.Busy.Contains(address))
@@ -461,6 +484,9 @@ namespace VerifiedXCore.Bitcoin.Services
             LogUtility.Log($"[FROST MPC] DKG ceremony {ceremonyId} failed after {run.Attempts} attempt(s): {run.Error}", "FrostMPCService.CoordinateDKGCeremony");
             return run;
         }
+
+        /// <summary>A validator refused the start: its places are full and the leader has not paid the priority fee (DkgPriorityFee).</summary>
+        public const string PriorityFeeNeededFailure = "refused the DKG start: its places are full and a priority fee is needed";
 
         /// <summary>
         /// Why a dealer's Round 2 output is not one sealed package for each of <paramref name="recipientIds"/>, each within
@@ -624,6 +650,13 @@ namespace VerifiedXCore.Bitcoin.Services
                             attempt.Proven.Add(address);
                         }
                 }
+                // A participant that does not take its Round 2 set as a manifest is sent the whole set, and its commitment is
+                // carried in every other participant's manifest. A few such at the largest P brought the leader's upload back to
+                // the whole set for each participant. Beyond what the upload budget holds they are left out of this attempt,
+                // and the rerun goes on without them.
+                if (attempt.Failed.Count == 0)
+                    foreach (var address in OverRound2UploadBudget(commitments, pullsRound2))
+                        attempt.Failed[address] = "does not take its Round 2 set as a manifest, beyond what the ceremony's upload holds";
                 if (attempt.Failed.Count > 0)
                 {
                     attempt.Error = $"Round 1 failed for {attempt.Failed.Count} of {validators.Count} validators.";
@@ -796,7 +829,10 @@ namespace VerifiedXCore.Bitcoin.Services
                         var errorBody = await response.Content.ReadAsStringAsync();
                         LogUtility.Log($"[FROST MPC] DKG Start REJECTED by {validator.ValidatorAddress}: HTTP {(int)response.StatusCode} — {errorBody}",
                             "FrostMPCService.BroadcastDKGStart");
-                        failures[validator.ValidatorAddress] = $"refused the DKG start (HTTP {(int)response.StatusCode})";
+                        // Its places full and this leader not paying for one: answered by the owner's priority fee, if held
+                        // (CoordinateDKGCeremony), not by leaving the validator out.
+                        failures[validator.ValidatorAddress] = errorBody.Contains(VerifiedXCore.Bitcoin.FROST.DkgPriorityFee.Marker, StringComparison.Ordinal)
+                            ? PriorityFeeNeededFailure : $"refused the DKG start (HTTP {(int)response.StatusCode})";
                         if (response.StatusCode == System.Net.HttpStatusCode.TooManyRequests) noRoom[validator.ValidatorAddress] = true;
                     }
                 }
@@ -914,6 +950,37 @@ namespace VerifiedXCore.Bitcoin.Services
                 "FrostMPCService.CollectDKGRound1Commitments");
             if (pullsRound2 != null) foreach (var address in pulls.Keys) pullsRound2.Add(address);
             return commitments.ToDictionary(kvp => kvp.Key, kvp => kvp.Value, StringComparer.Ordinal);
+        }
+
+        /// <summary>
+        /// The most a DKG attempt's Round 2 may add to the leader's upload for participants that do not take their set as a
+        /// manifest (each is sent the whole set, and its commitment is carried in every other participant's manifest).
+        /// </summary>
+        internal static long MaxRound2WholeSetUploadBytes = 64L * 1024 * 1024;
+
+        /// <summary>
+        /// The participants that do not take their Round 2 set as a manifest beyond what <see cref="MaxRound2WholeSetUploadBytes"/>
+        /// holds, in address order. None when no participant takes a manifest (a network on earlier builds, where every one is
+        /// sent the whole set as before manifests) or every one does.
+        /// </summary>
+        internal static List<string> OverRound2UploadBudget(IReadOnlyDictionary<string, string> commitments, IReadOnlySet<string> pullsRound2)
+        {
+            var notPulling = commitments.Keys.Where(a => !pullsRound2.Contains(a)).OrderBy(a => a, StringComparer.Ordinal).ToList();
+            var pulling = commitments.Count - notPulling.Count;
+            if (notPulling.Count == 0 || pulling == 0) return new List<string>();
+            // As sent: each commitment a JSON string under its address (escapes included), in UTF-8.
+            static long Sent(string? text) => Encoding.UTF8.GetByteCount(JsonConvert.ToString(text ?? ""));
+            long wholeSet = 0;
+            foreach (var (address, commitment) in commitments) wholeSet += Sent(address) + Sent(commitment) + 2;
+            var over = new List<string>();
+            long used = 0;
+            foreach (var address in notPulling)
+            {
+                var cost = wholeSet + (Sent(address) + Sent(commitments[address]) + 2) * pulling;
+                if (used + cost <= MaxRound2WholeSetUploadBytes) used += cost;
+                else over.Add(address);
+            }
+            return over;
         }
 
         /// <summary>

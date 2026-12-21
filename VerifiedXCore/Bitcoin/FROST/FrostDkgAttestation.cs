@@ -497,7 +497,7 @@ namespace VerifiedXCore.Bitcoin.FROST
 
         /// <summary>Why a public key ceremony is refused while the seats have fallen below 90% of their reference.</summary>
         public const string CeremoniesStoppedReason =
-            "Key ceremonies are stopped: the validator seats have fallen below 90% of their reference count (an outage, or heartbeats left out of blocks). They start again when enough seats are back.";
+            "Key ceremonies are stopped: the validator seats have fallen below 90% of their reference count (an outage, heartbeats left out of blocks, or seats that asked to leave). They start again when enough seats are back.";
 
         /// <summary>Whether a contract created now (at the next block) must carry validator attestations.</summary>
         public static bool RequiredForNextBlock => (Globals.LastBlock?.Height ?? -1) + 1 >= Globals.VbtcV2DkgAttestationHeight;
@@ -565,12 +565,12 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// public ceremony needs at least 90% of the funded active public validators; an S3C ceremony its whole pool. A
         /// ceremony with fewer could complete and produce a real key whose contract is refused.
         /// </summary>
-        public static string? PreCeremonyShortfall(int reachable, bool isS3C, int s3cPoolSize, double share = PublicParticipationShare)
+        public static string? PreCeremonyShortfall(int reachable, bool isS3C, int s3cPoolSize, double share = PublicParticipationShare, bool rekey = false)
         {
             if (!RequiredForNextBlock) return null;
             var next = (Globals.LastBlock?.Height ?? -1) + 1;
             var bySeats = !isS3C && next >= Globals.SeatRolesHeight;
-            if (bySeats && VerifiedXCore.Services.ValidatorSeats.CeremoniesStoppedAt(next)) return CeremoniesStoppedReason;
+            if (bySeats && VerifiedXCore.Services.ValidatorSeats.CeremoniesStoppedAt(next, countLeaving: !rekey)) return CeremoniesStoppedReason;
             // The seats as the contract check counts them: from SlashBurnHeight without those slashed before the block, which
             // stay in the set until the next change point but take no part.
             var basis = isS3C ? s3cPoolSize
@@ -699,7 +699,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             // roles height a public ceremony's participants are the seats instead: bonded, aged 30 days, public, and not
             // decided by whose heartbeats were mined.
             var bySeats = !feature.IsS3C && judgedAt.HasValue && judgedAt.Value >= Globals.SeatRolesHeight;
-            if (eligibleAsSaved == null && bySeats && VerifiedXCore.Services.ValidatorSeats.CeremoniesStoppedAt(judgedAt!.Value))
+            if (eligibleAsSaved == null && bySeats && VerifiedXCore.Services.ValidatorSeats.CeremoniesStoppedAt(judgedAt!.Value, countLeaving: rekeyOf == null))
                 return CeremoniesStoppedReason;
             // A set saved when the key fell due (VaultDepositScriptRow.EligibleWhenDue) is the one the ceremony was made for.
             var eligible = eligibleAsSaved != null ? new HashSet<string>(eligibleAsSaved, StringComparer.Ordinal)

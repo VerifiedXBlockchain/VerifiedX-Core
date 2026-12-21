@@ -257,6 +257,16 @@ namespace VerifiedXCore.Services
         public static IEnumerable<ValidatorSeatRow> AllRows(LiteDatabase? db = null) =>
             (db == null && Db == null) ? Enumerable.Empty<ValidatorSeatRow>() : Rows(db).FindAll().Where(r => r.Address != SeededMarker);
 
+        /// <summary>
+        /// A seat outside P that the Base list keeps (BaseSignerSetPolicy.TargetV6, from Globals.BaseListReferenceRuleHeight):
+        /// one an outage suspended (finality, or the attestation outage), or one on its way back into P (queued, returning).
+        /// Never an S3C seat.
+        /// </summary>
+        internal static bool KeptOnBaseListOutsideP(ValidatorSeatRow r, LiteDatabase? db = null) =>
+            !r.IsS3C
+            && ((r.State == SeatState.Suspended && (r.SuspendedForFinality || VerifiedXCore.Bitcoin.Attestation.BtcReportOutage.IsSuspended(r.Address, db)))
+                || (r.State == SeatState.Queued && r.Returning));
+
         private static void Save(ValidatorSeatRow row, LiteDatabase? db)
         {
             row.LastModifiedHeight = StateWriteContext.StampHeight;
@@ -285,12 +295,23 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// Whether key ceremonies are stopped for a block at <paramref name="height"/>: P in force is below 90% of its
-        /// reference count. False before the first set.
+        /// reference count. False before the first set. From Globals.CeremonyStopCountsLeavingHeight, for a new vault's key
+        /// (<paramref name="countLeaving"/>), the seats that asked to leave (<see cref="Leaving"/>) count as gone: they take
+        /// part in no new key, and participation is counted against the seats that stay, so counted as present they let a
+        /// small part of P make a key while many seats waited to leave. A re-key is not judged so: it moves keys off the
+        /// seats that are leaving.
         /// </summary>
-        public static bool CeremoniesStoppedAt(long height, LiteDatabase? db = null)
+        public static bool CeremoniesStoppedAt(long height, LiteDatabase? db = null, bool countLeaving = false)
         {
             var set = SetInForceAt(height, db);
-            return set != null && (long)set.Members.Count * 10 < (long)set.Reference * 9;
+            if (set == null) return false;
+            long present = set.Members.Count;
+            if (countLeaving && height >= Globals.CeremonyStopCountsLeavingHeight)
+            {
+                var leaving = Leaving(height, db);
+                present -= set.Members.Count(leaving.Contains);
+            }
+            return present * 10 < (long)set.Reference * 9;
         }
 
         /// <summary>Whether <paramref name="address"/> is a seat for a block at <paramref name="height"/>.</summary>
@@ -507,8 +528,11 @@ namespace VerifiedXCore.Services
             // could not vote at once (all of P when nobody could), which the pace would take a change point per seat to undo.
             // A seat suspended for its own silence, and every new seat, still take their turn.
             var repaired = height >= Globals.TrustModelRepairHeight;
+            // From KeptSeatsHoldJoinsHeight the seats on their way back go first: a new seat held for a kept one (below) is
+            // then judged after every kept seat that comes back at this change point, not passed over for it.
+            var returnsFirst = height >= Globals.KeptSeatsHoldJoinsHeight;
             foreach (var row in rows.Where(r => admit && r.State == SeatState.Queued)
-                         .OrderBy(r => r.AgedAtHeight).ThenBy(r => r.Address, StringComparer.Ordinal).ToList())
+                         .OrderBy(r => returnsFirst && !r.Returning).ThenBy(r => r.AgedAtHeight).ThenBy(r => r.Address, StringComparer.Ordinal).ToList())
             {
                 // From the liveness height a returning seat's exit is counted from its first suspension, whatever it sent since:
                 // a heartbeat now and then restarted the count, so seats coming back and going quiet again kept the reference
@@ -539,9 +563,17 @@ namespace VerifiedXCore.Services
                     }
                     continue;
                 }
+                // From KeptSeatsHoldJoinsHeight a new seat waits while the Base list keeps a seat from outside P: taking its place
+                // put one more address on the list than the reference counts, and a coalition just under a third of P reached
+                // the contract's veto. A seat on its way back still enters, and with it the hold ends.
+                if (!row.Returning && height >= Globals.KeptSeatsHoldJoinsHeight
+                    && rows.Any(r => r.State != SeatState.Seat && KeptOnBaseListOutsideP(r, db))) continue;
                 var outsideThePace = repaired && row.Returning && row.SuspendedForFinality;
                 if (outsideThePace ? seated >= MaxSeats : joins == 0 || seated >= MaxSeats) continue;
-                if (!row.Returning) newSeats++;                               // a returning seat is counted already
+                // A returning seat is counted already. From ClockedReturnReferenceHeight so is one coming back on its running exit
+                // clock: it is in the reference while it sits in P, and raising it as a new seat let seats taking turns through
+                // the queue hold the reference above P for good.
+                if (!row.Returning && !(height >= Globals.ClockedReturnReferenceHeight && row.ExitClockFromHeight != null)) newSeats++;
                 row.State = SeatState.Seat;
                 row.EnteredAtHeight = height;
                 row.Returning = false;
