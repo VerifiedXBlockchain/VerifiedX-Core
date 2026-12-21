@@ -588,7 +588,7 @@ namespace VerifiedXCore.Tests
             {
                 Globals.FrostFFIAvailable = true;
                 FrostMPCService.RecentDkgFailures[named[0].ValidatorAddress] = (TimeUtil.GetTime() + 600, "failed a ceremony before");
-                FrostMPCService.AttemptRunnerForTests = (uid, session, participants, auth) =>
+                FrostMPCService.AttemptRunnerForTests = (uid, session, participants, auth, wholeSet) =>
                 {
                     seen.Add(participants.Select(p => p.ValidatorAddress).ToList());
                     var attempt = new FrostMPCService.DkgAttempt { Error = "one did not finish" };

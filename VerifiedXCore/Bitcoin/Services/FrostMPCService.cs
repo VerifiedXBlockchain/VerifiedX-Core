@@ -277,8 +277,11 @@ namespace VerifiedXCore.Bitcoin.Services
             public string? StartBodyHash;
         }
 
-        /// <summary>Test seam: runs one attempt (contract UID, session, participants, auth) in place of the validator network.</summary>
-        internal static Func<string, string, List<VBTCValidator>, PreSignedLeaderAuth?, Task<DkgAttempt>>? AttemptRunnerForTests;
+        /// <summary>
+        /// Test seam: runs one attempt (contract UID, session, participants, auth, and whether nobody is left out for the upload
+        /// budget) in place of the validator network.
+        /// </summary>
+        internal static Func<string, string, List<VBTCValidator>, PreSignedLeaderAuth?, bool, Task<DkgAttempt>>? AttemptRunnerForTests;
 
         /// <summary>
         /// Attempts per ceremony: each failed attempt drops the participants that caused it, so the participation floor
@@ -458,7 +461,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     $"Validators: {running.Count}, Threshold: {threshold}%, PreSigned: {auth != null}", "FrostMPCService.CoordinateDKGCeremony");
 
                 var outcome = AttemptRunnerForTests != null
-                    ? await AttemptRunnerForTests(contractUid, sessionId, running, auth)
+                    ? await AttemptRunnerForTests(contractUid, sessionId, running, auth, sendWholeSet)
                     : await RunDkgAttempt(contractUid, sessionId, leaderAddress, running, threshold, progressCallback, auth, rekeyOf, participantShortfall, sendWholeSet);
                 if (outcome.Result != null)
                 {
@@ -685,9 +688,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 // the whole set for each participant. Beyond what the upload budget holds they are left out of this attempt,
                 // and the rerun goes on without them, but only as many as the participation floor can spare: the rest are sent
                 // the whole set, as before manifests, rather than the ceremony failing while validators run older builds.
-                // Once the ceremony has brought those back to meet the floor (sendWholeSet), none is left out again.
-                if (attempt.Failed.Count == 0 && !sendWholeSet)
-                    foreach (var address in LeftOutForTheUploadBudget(commitments, pullsRound2, participantShortfall))
+                if (attempt.Failed.Count == 0)
+                    foreach (var address in LeftOutThisAttempt(commitments, pullsRound2, participantShortfall, sendWholeSet))
                         attempt.Failed[address] = UploadBudgetLeftOutFailure;
                 if (attempt.Failed.Count > 0)
                 {
@@ -1026,6 +1028,14 @@ namespace VerifiedXCore.Bitcoin.Services
             var over = OverRound2UploadBudget(commitments, pullsRound2);
             return over.Count == 0 ? over : over.Take(SpareForTheFloor(commitments.Count, participantShortfall)).ToList();
         }
+
+        /// <summary>
+        /// The participants an attempt leaves out for the Round 2 upload budget (<see cref="LeftOutForTheUploadBudget"/>): none
+        /// once the ceremony has brought those back to meet the floor (<paramref name="sendWholeSet"/>), so nobody is left out again.
+        /// </summary>
+        internal static List<string> LeftOutThisAttempt(IReadOnlyDictionary<string, string> commitments, IReadOnlySet<string> pullsRound2,
+            Func<int, string?>? participantShortfall, bool sendWholeSet) =>
+            sendWholeSet ? new List<string>() : LeftOutForTheUploadBudget(commitments, pullsRound2, participantShortfall);
 
         /// <summary>
         /// How many of <paramref name="count"/> participants can be left out with the rest still meeting the participation floor:
