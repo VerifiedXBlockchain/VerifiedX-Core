@@ -53,6 +53,37 @@ namespace VerifiedXCore.Tests
             Assert.True(watch.ElapsedMilliseconds < 3_000, $"{watch.ElapsedMilliseconds} ms");
         }
 
+        /// <summary>
+        /// A mint this node sent is taken as done (the lock marked minted, a retry refused) only when every provider that answers
+        /// holds it in a block and succeeded. Taken from the first provider with a receipt, one provider's wrong success marked a
+        /// mint that reverted as done. One that reverted, as any provider holds it, is a no; one a provider does not hold yet is
+        /// not yet; a provider that cannot be read is passed over.
+        /// </summary>
+        [Fact]
+        public async Task AMintsReceipt_IsASuccessOnlyWhenEveryProviderThatAnswersHoldsItSucceeded()
+        {
+            UserBridgeMintService.MintReceiptForTests = null;
+            var tx = "0x" + new string('a', 64);
+            FakeBaseRpc Holding(bool? succeeded)
+            {
+                var p = Provider();
+                if (succeeded is bool s) p.Receipts[tx] = FakeBaseRpc.Receipt(tx, s);
+                return p;
+            }
+            Configure(Holding(true), Holding(false));
+            Assert.False(await UserBridgeMintService.MintReceiptAsync(tx));                     // one wrong success marks nothing
+            Configure(Holding(true), Holding(null));
+            Assert.Null(await UserBridgeMintService.MintReceiptAsync(tx));                      // one that does not hold it yet: not yet
+            Configure(Holding(true), Holding(true));
+            Assert.True(await UserBridgeMintService.MintReceiptAsync(tx));
+            var down = Provider();
+            down.On = (_, _) => throw new InvalidOperationException("down");
+            Configure(down, Holding(true));
+            Assert.True(await UserBridgeMintService.MintReceiptAsync(tx));
+            Configure(down);
+            Assert.Null(await UserBridgeMintService.MintReceiptAsync(tx));                      // none read: not yet
+        }
+
         [Fact]
         public async Task EveryProviderSayingYes_IsAYes()
         {

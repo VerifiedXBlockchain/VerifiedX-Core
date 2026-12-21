@@ -547,9 +547,13 @@ namespace VerifiedXCore.Bitcoin.Services
             if (MintReceiptForTests != null) return await MintReceiptForTests(txHash);
             try
             {
-                // Advisory: where this node's own mint transaction stands; the contract judged the mint.
-                var receipt = await BaseRpc.AdvisoryAnyAsync(web3 => web3.Eth.Transactions.GetTransactionReceipt.SendRequestAsync(txHash)); // any provider that has it
-                return receipt == null ? null : receipt.Status?.Value == 1;
+                // Advisory: where this node's own mint transaction stands; the contract judged the mint. Succeeded only when
+                // every provider that answers holds it succeeded: one provider's wrong answer no longer marks a reverted mint done.
+                return await BaseRpc.AdvisoryEveryProviderAgreesAsync(async web3 =>
+                {
+                    var receipt = await web3.Eth.Transactions.GetTransactionReceipt.SendRequestAsync(txHash);
+                    return receipt == null ? (bool?)null : receipt.Status?.Value == 1;
+                });
             }
             catch { return null; }
         }
