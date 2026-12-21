@@ -655,6 +655,79 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// Participants an attempt left out for the Round 2 upload budget took the floor's whole spare. Kept out, one ordinary
+        /// failure in the next attempt ended the ceremony, which the whole-set push would have finished. They failed nothing,
+        /// so they come back, sent the whole set, before a shortfall is declared. Nobody else is left out again for the budget.
+        /// </summary>
+        [Fact]
+        public async Task ThoseLeftOutForTheUploadBudget_ComeBackBeforeTheCeremonyFallsShort()
+        {
+            var validators = Validators(20);
+            var overBudget = validators.Take(5).Select(v => v.ValidatorAddress).ToList();           // the floor of 15 spares five
+            var failing = validators[10].ValidatorAddress;
+            var ran = new List<List<string>>();
+            FrostMPCService.AttemptRunnerForTests = (uid, session, participants, auth) =>
+            {
+                var listed = participants.Select(p => p.ValidatorAddress).ToList();
+                ran.Add(listed);
+                var attempt = new FrostMPCService.DkgAttempt();
+                if (ran.Count == 1) foreach (var a in overBudget) attempt.Failed[a] = FrostMPCService.UploadBudgetLeftOutFailure;
+                else if (ran.Count == 2) attempt.Failed[failing] = "did not finish the key ceremony";
+                else attempt.Result = ResultFor(uid, participants);
+                if (attempt.Result == null) attempt.Error = "failed";
+                return Task.FromResult(attempt);
+            };
+            try
+            {
+                var run = await FrostMPCService.CoordinateDKGCeremony("c", "xOwner", validators, 51,
+                    participantShortfall: n => n >= 15 ? null : $"Only {n} validator(s) are reachable");
+                Assert.NotNull(run.Result);
+                Assert.Equal(15, ran[1].Count);                                                         // the five sat out the second
+                Assert.Equal(19, ran[2].Count);                                                         // and came back for the third
+                Assert.All(overBudget, a => Assert.Contains(a, run.Result!.ParticipantAddresses));
+                Assert.DoesNotContain(failing, run.Result!.ParticipantAddresses);
+                Assert.False(run.Excluded.ContainsKey(overBudget[0]));
+            }
+            finally { FrostMPCService.AttemptRunnerForTests = null; }
+        }
+
+        /// <summary>
+        /// With those left out for the upload budget sitting out, one validator saying its places are full put the ceremony one
+        /// short of the floor, and the owner's priority fee was paid for it. Those left out count as there: they come back at no
+        /// fee, and the one asking is left out as any refusal.
+        /// </summary>
+        [Fact]
+        public async Task OneValidatorAskingForTheFee_IsNotPaidFor_WhileThoseLeftOutForTheBudgetCanComeBack()
+        {
+            var validators = Validators(20);
+            var overBudget = validators.Take(5).Select(v => v.ValidatorAddress).ToList();
+            var asker = validators[10].ValidatorAddress;
+            var sent = 0;
+            var attempts = 0;
+            FrostMPCService.AttemptRunnerForTests = (uid, session, participants, auth) =>
+            {
+                var attempt = new FrostMPCService.DkgAttempt();
+                attempts++;
+                if (attempts == 1) foreach (var a in overBudget) attempt.Failed[a] = FrostMPCService.UploadBudgetLeftOutFailure;
+                else if (attempts == 2) { attempt.Failed[asker] = FrostMPCService.PriorityFeeNeededFailure; attempt.Busy.Add(asker); }
+                else attempt.Result = ResultFor(uid, participants);
+                if (attempt.Result == null) attempt.Error = "failed";
+                return Task.FromResult(attempt);
+            };
+            try
+            {
+                var run = await FrostMPCService.CoordinateDKGCeremony("c", "xOwner", validators, 51,
+                    participantShortfall: n => n >= 15 ? null : $"Only {n} validator(s) are reachable",
+                    payPriorityFee: () => { sent++; return Task.FromResult(true); });
+                Assert.Equal(0, sent);
+                Assert.NotNull(run.Result);
+                Assert.DoesNotContain(asker, run.Result!.ParticipantAddresses);
+                Assert.Equal(19, run.Result!.ParticipantAddresses.Count);
+            }
+            finally { FrostMPCService.AttemptRunnerForTests = null; }
+        }
+
+        /// <summary>
         /// At the most participants a ceremony takes, fewer validators than the participation floor leaves room for (40 of 512,
         /// under a tenth) refusing one attempt each in turn do not use up a delegated ceremony's attempts: it outlasts them and
         /// makes the key, as a node's own ceremony does.
