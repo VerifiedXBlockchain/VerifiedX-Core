@@ -12,12 +12,14 @@ namespace VerifiedXCore.Tests
     public partial class BtcAttest21_VaultRekeyTests
     {
         /// <summary>
-        /// A key holder's word of where it is costs a signature check, and anyone may name a recorded holder: from many
-        /// addresses, each its own source, the checks a minute were 60 for every address. Callers not at the address held for
-        /// the holder now share one budget; the holder at that address keeps its own, whatever the others sent.
+        /// A key holder's word of where it is costs a signature check, and anyone may name a recorded holder. Words that do
+        /// not verify are counted with their sender's network alone (FrostSignatureChecks), never in a budget every sender
+        /// shares: forged words from three networks are each refused unchecked past their own count, and a holder that moved,
+        /// saying so from a network of its own, is checked and kept at once, with no minute to wait. Only the holder's words
+        /// that verify use its own count of words. At the address held for it the holder keeps its own budget as before.
         /// </summary>
         [Fact]
-        public async Task TheHoldersWordChecksFromManySources_ShareOneBudget_AndTheHolderAtItsHeldAddressKeepsItsOwn()
+        public async Task ForgedHolderWords_AreCountedByTheirNetwork_AndAHolderThatMovedIsCheckedThroughThem()
         {
             await Start();
             await CreateVault(H1 + 1, keyHolders: Signers);
@@ -25,8 +27,11 @@ namespace VerifiedXCore.Tests
             var at = TimeUtil.GetTime();
             var now = 1_000_000L;
             var priorNow = BtcReportSignatureBudget.NowMs;
+            var priorChecksNow = FrostSignatureChecks.NowMs;
             BtcReportSignatureBudget.Clear();
+            FrostSignatureChecks.Clear();
             BtcReportSignatureBudget.NowMs = () => now;
+            FrostSignatureChecks.NowMs = () => now;
             FrostHolderIdentity.ForgetForTests(onDisk: true);
             using var server = new TestServer(new WebHostBuilder().UseStartup<FrostStartup>());
             try
@@ -35,25 +40,21 @@ namespace VerifiedXCore.Tests
                 var kept = await Announce(server, AnnounceQuery(holder, MovedTo, at - 10), MovedTo);
                 Assert.True(kept.Code == HttpStatusCode.OK, kept.Body.ToString());
 
-                // Forged words from three sources: between them, one shared minute of checks.
-                var checkedForged = 0;
+                // Forged words from three networks: each refused unchecked past its own count.
                 for (var source = 0; source < 3; source++)
                 {
                     var from = $"52.{source + 2}.0.1";
-                    for (var i = 0; i < BtcReportSignatureBudget.ChecksPerSourceAMinute; i++)
-                        if ((await Announce(server, AnnounceQuery(holder, from, at, signedBy: Signers[0]), from)).Code == HttpStatusCode.Forbidden) checkedForged++;
+                    for (var i = 0; i < FrostSignatureChecks.FailuresPerSourceAMinute; i++)
+                        Assert.Equal(HttpStatusCode.Forbidden, (await Announce(server, AnnounceQuery(holder, Spread(from, i), at, signedBy: Signers[0]), Spread(from, i))).Code);
+                    Assert.Equal(HttpStatusCode.TooManyRequests, (await Announce(server, AnnounceQuery(holder, from, at, signedBy: Signers[0]), from)).Code);
                 }
-                Assert.Equal(BtcReportSignatureBudget.ChecksAMinuteFromOthers - 1, checkedForged);   // the holder's first word was one of them
-                var refused = await Announce(server, AnnounceQuery(holder, "52.9.0.1", at), "52.9.0.1");
-                Assert.Equal(HttpStatusCode.TooManyRequests, refused.Code);
                 Assert.Equal(MovedTo, KeptFor(holder));
 
                 // The holder, at the address held for it, is checked and kept as ever.
                 var again = await Announce(server, AnnounceQuery(holder, MovedTo, at), MovedTo);
                 Assert.True(again.Code == HttpStatusCode.OK, again.Body.ToString());
 
-                // A minute on, a holder that moved is checked again.
-                now += 60_000;
+                // The holder moves, and says so from a network none of the forgeries came from: checked and kept, in the same minute.
                 var moved = await Announce(server, AnnounceQuery(holder, "52.9.0.1", at + 1), "52.9.0.1");
                 Assert.True(moved.Code == HttpStatusCode.OK, moved.Body.ToString());
                 Assert.Equal("52.9.0.1", KeptFor(holder));
@@ -61,7 +62,9 @@ namespace VerifiedXCore.Tests
             finally
             {
                 BtcReportSignatureBudget.NowMs = priorNow;
+                FrostSignatureChecks.NowMs = priorChecksNow;
                 BtcReportSignatureBudget.Clear();
+                FrostSignatureChecks.Clear();
                 FrostHolderIdentity.ForgetForTests(onDisk: true);
             }
         }
