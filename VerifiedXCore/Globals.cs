@@ -1754,6 +1754,15 @@ namespace VerifiedXCore
         public static long ExitCancelBeforePinHeight = long.MaxValue;
         public const long ExitCancelBeforePinTestnetHeight = 420_700L;
         /// <summary>
+        /// From this height a stored contract body's read counts toward a block's read work (StoredBodyReadCountHeight) once in
+        /// the block. A later read of the same body in that block counts nothing; the producer counts the same way, and a
+        /// transaction it leaves out gives its bodies back. Counted at every read, every transaction naming a vault cost a whole
+        /// vault read, so a block took about ninety of them, and a few heavy mints queued first held every later one out.
+        /// Unset (long.MaxValue) on mainnet. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long StoredReadOncePerBlockHeight = long.MaxValue;
+        public const long StoredReadOncePerBlockTestnetHeight = 420_700L;
+        /// <summary>
         /// From this height a seat's attestation-outage record (Bitcoin.Attestation.BtcReportOutage) speaks only for the
         /// suspension it was written at. It goes when its seat leaves that suspension (out, or a request to leave served), as
         /// it already did on a return. A seat counts as suspended for the outage only while it is still suspended at that
