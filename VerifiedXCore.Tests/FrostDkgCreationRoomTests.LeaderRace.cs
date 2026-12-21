@@ -177,7 +177,8 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// The same start signed in full, arriving after an unsigned copy of it opened the session, makes the session its
-        /// leader's only while the leader holds fewer signed places than its cap.
+        /// leader's only while the leader holds fewer signed places than its cap. A delegated one's places are its coordinator
+        /// key's: made the coordinator's, it does not count against the leader's own.
         /// </summary>
         [Fact]
         public void TheSameStartSignedInFull_MakesTheSessionItsLeaders_OnlyWithinItsCap()
@@ -187,12 +188,15 @@ namespace VerifiedXCore.Tests
             for (var i = 0; i < FrostSessionStorage.MAX_DKG_SESSIONS_PER_LEADER - 1; i++) Place("xNear", $"10.{i}.0.0/24");
             var a = Place("xNear", "10.60.0.0/24"); a.LeaderSigned = false;
             var b = Place("xNear", "10.61.0.0/24"); b.LeaderSigned = false;
+            var c = Place("xNear", "10.62.0.0/24"); c.LeaderSigned = false;
 
-            Assert.True(FrostSessionStorage.MakeLeaderSigned(a, "xCoordinator", now));        // the last signed place
+            Assert.True(FrostSessionStorage.MakeLeaderSigned(a, "xNear", now));               // the last signed place
             Assert.True(a.LeaderSigned);
-            Assert.Equal("xCoordinator", a.ContentSigner);
+            Assert.Equal("xNear", a.ContentSigner);
             Assert.False(FrostSessionStorage.MakeLeaderSigned(b, "xNear", now));              // over the cap: left as it was
             Assert.False(b.LeaderSigned);
+            Assert.True(FrostSessionStorage.MakeLeaderSigned(c, "xCoordinator", now));        // the coordinator key's own places
+            Assert.Equal("xCoordinator", c.ContentSigner);
         }
 
         /// <summary>A start of this leader's under an untagged id: signed over its whole content, or by its session and time only.</summary>
