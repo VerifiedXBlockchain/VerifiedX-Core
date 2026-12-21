@@ -296,13 +296,21 @@ namespace VerifiedXCore
             Globals.BaseListReferenceRuleHeight = Math.Max(Globals.BaseListReferenceRuleHeight, Globals.BaseBridgeV6Height);
             // The floor rides on the seats' attestation, which a payout needs only from the roles height.
             Globals.BaseBurnFloorHeight = Math.Max(Globals.BaseBurnFloorHeight, Globals.SeatRolesHeight);
-            // On mainnet the rules that keep a recovery's and a token credit's writes within a row's size limit start no later
+            // On mainnet the rules that keep a recovery's, a token credit's and every other bounded row's writes within a row's size limit start no later
             // than an incomplete apply stops the chain (it holds the slashing digest from EvidenceRecordHeight): a write that
             // failed between the two would stop it for good. (Testnet and Marigold set them together or already run both.)
             if (!Globals.IsTestNet)
             {
                 Globals.CsReportV3RulesHeight = Math.Min(Globals.CsReportV3RulesHeight, Globals.EvidenceRecordHeight);
                 Globals.TokenEntryBoundHeight = Math.Min(Globals.TokenEntryBoundHeight, Globals.EvidenceRecordHeight);
+                // The other rules that bound a state row's size: an NFT's purchase keys by count and length, a sale's fields
+                // (its cancelled buyers among them), and a watched vault's ledger moved to one row per holder (the contract
+                // row held every holder). The NFT bounds also start with the report-v3 rules, so the next mainnet release
+                // carries them, and the field bound no later than the listing-key rule, from which cancelled buyers are kept.
+                Globals.NftPurchaseKeyCapHeight = Math.Min(Globals.NftPurchaseKeyCapHeight, Math.Min(Globals.EvidenceRecordHeight, Globals.CsReportV3RulesHeight));
+                Globals.NftSaleFieldBoundHeight = Math.Min(Globals.NftSaleFieldBoundHeight,
+                    Math.Min(Math.Min(Globals.EvidenceRecordHeight, Globals.CsReportV3RulesHeight), Globals.SaleListingKeyHeight));
+                Globals.VaultLedgerHeight = Math.Min(Globals.VaultLedgerHeight, Globals.EvidenceRecordHeight);
             }
             // A correction or resume list this node cannot apply as every node does (a malformed entry, one at or below the
             // burn height) stops it here, as unreadable chain epochs do.

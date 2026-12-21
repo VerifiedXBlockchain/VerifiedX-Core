@@ -698,9 +698,11 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// On mainnet the rules that keep a recovery's and a token credit's writes within a row's size limit
-        /// (CsReportV3RulesHeight, TokenEntryBoundHeight) start no later than an incomplete apply stops the chain
-        /// (EvidenceRecordHeight): set later, they are moved to it; set earlier, they stay. Testnet keeps its own values.
+        /// On mainnet the rules that keep a state row within its size limit (CsReportV3RulesHeight, TokenEntryBoundHeight, the
+        /// NFT purchase-key and sale-field bounds, the vault ledger's move to one row per holder) start no later than an
+        /// incomplete apply stops the chain (EvidenceRecordHeight): set later, they are moved to it; set earlier, they stay.
+        /// The NFT bounds also start with the report-v3 rules, and the sale-field bound no later than the listing-key rule.
+        /// Testnet keeps its own values.
         /// </summary>
         [Fact]
         public void OnMainnet_TheRowSizeRules_StartNoLaterThanTheEvidenceHeight()
@@ -710,13 +712,24 @@ namespace VerifiedXCore.Tests
             Globals.SlashableMessageV2Height = Globals.CanonicalSignatureHeight = Globals.DataDatesAsTextHeight = Globals.EvidenceRecordHeight = 5_000_000;
             Globals.CsReportV3RulesHeight = 6_000_000;
             Globals.TokenEntryBoundHeight = long.MaxValue;
+            Globals.NftPurchaseKeyCapHeight = Globals.NftSaleFieldBoundHeight = Globals.VaultLedgerHeight = long.MaxValue;
+            Globals.SaleListingKeyHeight = long.MaxValue;
             Globals.ApplyNetworkHeights();
             Assert.Equal(5_000_000, Globals.EvidenceRecordHeight);
             Assert.Equal(5_000_000, Globals.CsReportV3RulesHeight);
             Assert.Equal(5_000_000, Globals.TokenEntryBoundHeight);
+            Assert.Equal(5_000_000, Globals.NftPurchaseKeyCapHeight);                           // the other row bounds too
+            Assert.Equal(5_000_000, Globals.NftSaleFieldBoundHeight);
+            Assert.Equal(5_000_000, Globals.VaultLedgerHeight);
             Globals.CsReportV3RulesHeight = 4_000_000;
             Globals.ApplyNetworkHeights();
             Assert.Equal(4_000_000, Globals.CsReportV3RulesHeight);
+            Assert.Equal(4_000_000, Globals.NftPurchaseKeyCapHeight);                           // the NFT bounds ride with report-v3
+            Assert.Equal(4_000_000, Globals.NftSaleFieldBoundHeight);
+            Globals.SaleListingKeyHeight = 3_000_000;
+            Globals.ApplyNetworkHeights();
+            Assert.Equal(3_000_000, Globals.NftSaleFieldBoundHeight);                           // never after the listing-key rule
+            Assert.Equal(4_000_000, Globals.NftPurchaseKeyCapHeight);
 
             StartTestnetNode(new Config.Config { TestNet = true });
             Assert.Equal(Globals.CsReportV3RulesTestnetHeight, Globals.CsReportV3RulesHeight);
