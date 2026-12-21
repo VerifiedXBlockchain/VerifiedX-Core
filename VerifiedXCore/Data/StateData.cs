@@ -5277,6 +5277,7 @@ namespace VerifiedXCore.Data
                     if (contract.WithdrawalHistory == null)
                         contract.WithdrawalHistory = new List<VBTCWithdrawalHistory>();
                     contract.WithdrawalHistory.Add(historyEntry);
+                    VBTCContractV2.KeepNewestHistory(contract);
 
                     contract.WithdrawalStatus = VBTCWithdrawalStatus.Completed;
                     contract.ActiveWithdrawalRequestHash = null;
