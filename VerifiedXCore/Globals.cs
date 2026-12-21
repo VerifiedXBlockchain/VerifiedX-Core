@@ -1736,6 +1736,15 @@ namespace VerifiedXCore
         public static long TokenEntryBoundHeight = long.MaxValue;
         public const long TokenEntryBoundTestnetHeight = 420_700L;
         /// <summary>
+        /// From this height a holder's cancellation of a bridge exit is taken only while no part of the exit has been fixed on
+        /// Bitcoin coins (pinned). Before it a cancellation was taken until one block before a pinned transaction could be
+        /// signed, so at signing time the absence of a cancellation was two blocks deep while the pin was SettleBlocks
+        /// (MAX_REORG_DEPTH) deep: a reorganisation that brought the cancellation back could refund a burn whose Bitcoin was
+        /// paid. Unset (long.MaxValue) on mainnet. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long ExitCancelBeforePinHeight = long.MaxValue;
+        public const long ExitCancelBeforePinTestnetHeight = 420_700L;
+        /// <summary>
         /// From this checkpoint the finality commitment takes the committed collections by a set hash kept up to date by the rows
         /// written since the checkpoint before (Services.CheckpointAccumulator), not by reading every row at every checkpoint, whose
         /// work grew with every account ever made. The first checkpoint from the height chains from nothing.

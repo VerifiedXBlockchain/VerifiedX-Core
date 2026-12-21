@@ -128,6 +128,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (vault == null) return $"vault {uid} is not in state";
             if (!vault.Feature.IsS3C) return "Only an S3C vault is moved by its owner; a public vault's key is replaced by the validators.";
             if (!string.Equals(tx.FromAddress, vault.OwnerAddress, StringComparison.Ordinal)) return "Only the vault's owner moves its key.";
+            // A reserve's key does not move a vault's key: every way the value of a vault a reserve holds can leave waits out
+            // the reserve's delay and can be called back or recovered, and a move hands the vault's Bitcoin to a new key at once.
+            if ((tx.FromAddress ?? "").StartsWith("xRBX", StringComparison.Ordinal))
+                return "A reserve account does not move a vault's key: transfer the vault to a normal address first (the transfer waits out the reserve's delay).";
+            if (ChangingHandsRefusal(uid) is { } changingHands) return changingHands;
             if (!string.Equals(tx.ToAddress, tx.FromAddress, StringComparison.Ordinal) || tx.Amount != 0M) return "A move request sends nothing: to its owner, for 0.";
             var key = BtcAttestStore.ScriptRowForVault(uid, db);
             if (key == null || !string.Equals(key.SmartContractUID, uid, StringComparison.Ordinal)) return $"no vault {uid} is watched (a move names the vault's UID exactly)";
@@ -144,6 +149,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (to.FirstOrDefault(a => !eligible.Contains(a)) is { } notS3C) return $"{notS3C} is not an S3C validator that can hold a key.";
             return null;
         }
+
+        /// <summary>
+        /// Why vault <paramref name="vaultUid"/>'s key is not moved now, or null: the vault is changing hands. A new owner is named
+        /// (a sale under way, a reserve's delayed transfer, a recovery's handover) and the vault is locked until that completes or
+        /// is called back. Its key is not moved under the new owner it is being handed to: once the change completes, that owner
+        /// opens its own move.
+        /// </summary>
+        internal static string? ChangingHandsRefusal(string vaultUid) =>
+            SmartContractStateTrei.GetSmartContractHeader(vaultUid) is { } header && (header.NextOwner != null || header.IsLocked)
+                ? "The vault is changing hands (on sale, in a delayed transfer or held for a recovery's handover): its key is not moved until that completes or is called back."
+                : null;
 
         /// <summary>Whether a pinned withdrawal was pinned below <paramref name="vfxHeight"/> (one with no pin kept counts as pinned before).</summary>
         private static bool PinnedBefore(VaultWithdrawalRow row, long vfxHeight) =>

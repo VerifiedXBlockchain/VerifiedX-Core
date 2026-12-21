@@ -618,13 +618,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public const string OneFinalityVoteReason = "A block carries a voter's vote for a checkpoint at most once.";
         public const string OneBookingReason = "A block books a payment at most once.";
         public const string RequestOnceReason = "A block mines or books a withdrawal request's part on a vault at most once.";
-        public const string MoveAndOwnerChangeReason = "A block does not carry an S3C vault's move request or re-key beside a change of its owner.";
+        public const string MoveAndOwnerChangeReason = "A block does not carry an S3C vault's move request or re-key beside a change of its owner, or the start of one.";
         public const string ExitControlOnceReason = "A block carries at most one control of a burn's exit, and none beside the burn's exit itself.";
 
         /// <summary>
         /// What a transaction may change of who owns contracts within its block, as block apply runs it: one contract's owner (a
-        /// Transfer() or TokenContractOwnerChange() call, or a sale's completion), or every contract of an address (a reserve
-        /// account's callback or recovery). Both null for any other transaction.
+        /// Transfer() or TokenContractOwnerChange() call, or a sale's completion), or one contract's start of changing hands (a
+        /// sale's start, which names its next owner and locks it: an S3C vault's move and re-key are refused from then), or every
+        /// contract of an address (a reserve account's callback or recovery). Both null for any other transaction.
         /// </summary>
         internal static (string? Contract, string? AllOf) OwnerChangeOf(Transaction tx, long height)
         {
@@ -639,7 +640,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 {
                     var data = ConsensusData.ParseObjectNoDates(tx.Data, height);
                     var function = (string?)data["Function"];
-                    return function is "Sale_Complete()" or "M_Sale_Complete()" ? (Vault(data["ContractUID"]?.ToObject<string?>()), null) : (null, null);
+                    return function is "Sale_Complete()" or "M_Sale_Complete()" or "Sale_Start()" or "M_Sale_Start()"
+                        ? (Vault(data["ContractUID"]?.ToObject<string?>()), null) : (null, null);
                 }
                 var (called, contract) = LedgerIntegrityRules.DispatchedCall(tx.Data, height);
                 return called is "Transfer()" or "TokenContractOwnerChange()" && !string.IsNullOrEmpty(contract) ? (Vault(contract), null) : (null, null);

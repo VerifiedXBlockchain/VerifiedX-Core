@@ -2577,9 +2577,11 @@ namespace VerifiedXCore.Services
                 {
                     var jobj = ConsensusData.ParseObjectNoDates(tx.Data, height);
                     var function = (string?)jobj["Function"];
+                    // The sold contract's code is read from its header: the full state builds every ledger row a vault
+                    // has, which sizing the read does not need.
                     if ((function == "Sale_Complete()" || function == "M_Sale_Complete()")
                         && jobj["ContractUID"]?.ToObject<string?>() is { } uid
-                        && SmartContractStateTrei.GetSmartContractState(uid) is { } sold)
+                        && SmartContractStateTrei.GetSmartContractHeader(uid) is { } sold)
                         ReadSoldContract(sold.ContractData);
                 }
                 return reads.Stopped != null ? long.MaxValue : work.Units;

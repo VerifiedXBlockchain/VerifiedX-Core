@@ -65,6 +65,54 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        /// <summary>
+        /// A burn the chain has attested already is never attested again, so a seat refuses to sign it before reading Base:
+        /// askers repeating real, attested burns spend none of the seat's reads. A burn not yet attested is read and signed.
+        /// </summary>
+        [Fact]
+        public async Task AnAttestedBurn_IsRefusedBeforeAnyBaseRead()
+        {
+            await Start();
+            using var seats = new SeatsInForce(Signers, rolesHeight: Tip);
+            var me = Signers[0];
+            AccountData.GetAccounts().InsertSafe(new Account { Address = me.Address, PublicKey = me.Pub, PrivateKey = me.Key.secret.ToString("x"), IsValidating = true });
+            var (priorAddress, priorSeam) = (Globals.ValidatorAddress, BaseBridgeService.BurnEventsForTests);
+            Globals.ValidatorAddress = me.Address;
+            var attested = NewBurn();
+            var fresh = NewBurn();
+            var reads = 0;
+            BaseBridgeService.BurnEventsForTests = (hash, vfxExit) =>
+            {
+                reads++;
+                return (true, new BaseBridgeService.BurnEventInfo { AmountSats = 400_000, Destination = BtcDest, Burner = SeatBurner }, "");
+            };
+            BurnAttestations.ResetReadsForTests();
+            VerifiedXCore.Data.DbContext.DB_BtcAttest.GetCollection<BurnAttestationRow>(BurnAttestations.Collection).Insert(new BurnAttestationRow
+            {
+                Id = $"{VerifiedXCore.Services.ConsensusMessageFormatter.NormalizeHash(attested)}|{BurnAttestations.BtcExit}", BurnHash = attested, BurnType = BurnAttestations.BtcExit,
+                AmountSats = 400_000, Destination = BtcDest, Burner = SeatBurner, RecordedAtHeight = Tip,
+            });
+            try
+            {
+                BurnAttestations.Claim Claim(string burn) => new() { BurnHash = burn, BurnType = BurnAttestations.BtcExit, AmountSats = 400_000, Destination = BtcDest, Burner = SeatBurner };
+                for (var i = 0; i < 20; i++)
+                {
+                    var (signature, refusal) = await BurnAttestations.SignAsync(Claim(attested), 1, $"asker{i % 8}");
+                    Assert.Null(signature);
+                    Assert.Contains("attested already", refusal);
+                }
+                Assert.Equal(0, reads);
+                var signed = await BurnAttestations.SignAsync(Claim(fresh), 1, Signers[1].Address);
+                Assert.True(signed.Signature != null, signed.Refusal);
+                Assert.True(reads > 0);
+            }
+            finally
+            {
+                (Globals.ValidatorAddress, BaseBridgeService.BurnEventsForTests) = (priorAddress, priorSeam);
+                BurnAttestations.ResetReadsForTests();
+            }
+        }
+
         /// <summary>A refund of an exit to VFX is read first as one to Bitcoin: that read is no miss, and an honest asker's refunds are all signed.</summary>
         [Fact]
         public async Task ValidRefundsOfExitsToVfx_AreNoMisses()
