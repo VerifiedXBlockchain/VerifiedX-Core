@@ -1542,6 +1542,64 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 return;
                             }
 
+                            // A manifest's set is assembled before the session's gate is taken, and the gate is held only to
+                            // check and keep a set: a request waiting on slow origins with the gate held kept every other Round 2
+                            // request for the session waiting too, the leader's whole set among them. Requests assembled at the
+                            // same time share their origin reads (FrostRound2Delivery.SessionReads).
+                            Dictionary<string, string>? assembledFromManifest = null;
+                            if (asManifest)
+                            {
+                                if (string.IsNullOrEmpty(session.Round1SecretPackage))
+                                {
+                                    context.Response.StatusCode = StatusCodes.Status400BadRequest;
+                                    await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "Round 1 secret package not found - DKG start may have failed" }));
+                                    return;
+                                }
+                                // The set as the leader's hashes give it: carried, this node's own, or pulled from each origin.
+                                var (manifest, manifestRefusal) = FrostRound2Delivery.Parse(body, session.ParticipantAddresses);
+                                if (manifest == null)
+                                {
+                                    context.Response.StatusCode = StatusCodes.Status400BadRequest;
+                                    await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = manifestRefusal }));
+                                    return;
+                                }
+                                Dictionary<string, string> assembled;
+                                List<string> need;
+                                using (session.Round2Reads.Assembling())
+                                    (assembled, need) = await FrostRound2Delivery.AssembleAsync(manifest,
+                                        member => member == Globals.ValidatorAddress && session.Round1Commitments.TryGetValue(member, out var own) ? own : null,
+                                        (member, cancel) => session.Round2Reads.ReadAsync(member, manifest.Hashes[member],
+                                            read => FrostRound2Delivery.PullDkgCommitmentAsync(member, sessionId, read), FrostRound2Delivery.PerOriginWait, cancel),
+                                        context.RequestAborted);
+                                if (need.Count > 0)
+                                {
+                                    if (!string.IsNullOrEmpty(session.Round2Secret) && !string.IsNullOrEmpty(session.GeneratedSharesJson))
+                                    {
+                                        // Made meanwhile from another request: answered as every request after it is.
+                                        context.Response.StatusCode = StatusCodes.Status200OK;
+                                        await context.Response.WriteAsync(JsonConvert.SerializeObject(new
+                                        {
+                                            Success = true,
+                                            Message = "Round 2 shares were generated before",
+                                            SessionId = sessionId,
+                                            SharesGenerated = true,
+                                            GeneratedShares = session.GeneratedSharesJson
+                                        }, Formatting.Indented));
+                                        return;
+                                    }
+                                    // Nothing is kept: the leader sends these, and the set is made again from the start.
+                                    context.Response.StatusCode = StatusCodes.Status409Conflict;
+                                    await context.Response.WriteAsync(JsonConvert.SerializeObject(new Dictionary<string, object>
+                                    {
+                                        ["Success"] = false,
+                                        ["Message"] = "Some commitments could not be got from their origins.",
+                                        [FrostRound2Delivery.NeedField] = need,
+                                    }));
+                                    return;
+                                }
+                                assembledFromManifest = assembled;
+                            }
+
                             // One Round 2 per session: two requests at once (the leader's signed request replayed by a
                             // participant) each sealed with their own one-time keys, the last one stored, and the leader
                             // relayed the other's ciphertext; a reveal then failed to open it and the dealer was dropped
@@ -1587,35 +1645,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                             // Build BTreeMap<Identifier, Package> JSON that FROST native expects.
                             // Each commitment is a serialized round1::Package containing its own FROST Identifier.
                             // We parse each as a JSON object, extract the identifier, and use it as the map key.
-                            Dictionary<string, string>? addressCommitments;
-                            if (asManifest)
-                            {
-                                // The set as the leader's hashes give it: carried, this node's own, or pulled from each origin.
-                                var (manifest, manifestRefusal) = FrostRound2Delivery.Parse(body, session.ParticipantAddresses);
-                                if (manifest == null)
-                                {
-                                    context.Response.StatusCode = StatusCodes.Status400BadRequest;
-                                    await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = manifestRefusal }));
-                                    return;
-                                }
-                                var (assembled, need) = await FrostRound2Delivery.AssembleAsync(manifest,
-                                    member => member == Globals.ValidatorAddress && session.Round1Commitments.TryGetValue(member, out var own) ? own : null,
-                                    (member, cancel) => FrostRound2Delivery.PullDkgCommitmentAsync(member, sessionId, cancel), context.RequestAborted);
-                                if (need.Count > 0)
-                                {
-                                    // Nothing is kept: the leader sends these, and the set is made again from the start.
-                                    context.Response.StatusCode = StatusCodes.Status409Conflict;
-                                    await context.Response.WriteAsync(JsonConvert.SerializeObject(new Dictionary<string, object>
-                                    {
-                                        ["Success"] = false,
-                                        ["Message"] = "Some commitments could not be got from their origins.",
-                                        [FrostRound2Delivery.NeedField] = need,
-                                    }));
-                                    return;
-                                }
-                                addressCommitments = assembled;
-                            }
-                            else addressCommitments = JsonConvert.DeserializeObject<Dictionary<string, string>>(body);
+                            var addressCommitments = asManifest ? assembledFromManifest : JsonConvert.DeserializeObject<Dictionary<string, string>>(body);
                             if (FrostRequestBodyLimits.CommitmentSetRefusal(addressCommitments) is { } setRefusal)
                             {
                                 context.Response.StatusCode = StatusCodes.Status400BadRequest;
