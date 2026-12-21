@@ -324,6 +324,11 @@ namespace VerifiedXCore.Bitcoin.Services
             if (_vbtcV2ContractCache.TryGetValue(scState.SmartContractUID, out var cached) && cached.DataDigest == digest && cached.Plain == plain
                 && (cached.Budgeted || !budgeted) && (cached.RunLimited || !runLimited))
                 return cached.IsV2;
+            // From Globals.StoredReadOncePerBlockHeight a body is read once in a block for this check too, whichever contract
+            // names it: a later check there takes the first answer (a failure's too, which is not cached), and runs nothing.
+            var onceKey = VerifiedXCore.Services.LedgerIntegrityRules.StoredReadOnce() ? $"v2|{plain}|{digest}" : null;
+            if (onceKey != null && VerifiedXCore.Trillium.ContractReadWork.TryAnswered(onceKey, out var answered) && answered is bool knownV2)
+                return knownV2;
 
             bool isV2;
             try
@@ -347,11 +352,13 @@ namespace VerifiedXCore.Bitcoin.Services
                 ErrorLogUtility.LogError($"IsVbtcV2Contract: contract {scState.SmartContractUID} could not be decompiled: {ex.Message}",
                     "VBTCService.IsVbtcV2Contract()");
                 DecompileFailureSettled(FailureKey("v2", scState.SmartContractUID, digest, ex));
+                if (onceKey != null) VerifiedXCore.Trillium.ContractReadWork.NoteFirstRead(onceKey, 0, false);
                 return false; // not cached: asked again next time, or once a settled failure's hold lapses
             }
 
             DecompileSucceededFor(failureKey, runLimited);
             _vbtcV2ContractCache[scState.SmartContractUID] = (digest, plain, budgeted, runLimited, isV2);
+            if (onceKey != null) VerifiedXCore.Trillium.ContractReadWork.NoteFirstRead(onceKey, 0, isV2);
             return isV2;
         }
 
@@ -381,11 +388,17 @@ namespace VerifiedXCore.Bitcoin.Services
             var budgeted = VerifiedXCore.Trillium.ContractReadScope.IsOpen; // as for V2
             var runLimited = ReadIsRunLimited;
             var failureKey = FailureKey("v1", scState.SmartContractUID, digest);
+            // From Globals.StoredReadOncePerBlockHeight a timeless body is read once in a block, whichever contract names it: a
+            // later check there takes the answer the first gave (a failure's too), and runs and counts nothing.
+            var onceKey = RuleHeight >= Globals.PathAuditRulesHeight ? VerifiedXCore.Services.LedgerIntegrityRules.V1ReadKey(digest) : null;
+            if (onceKey != null && VerifiedXCore.Services.LedgerIntegrityRules.StoredReadOnce()
+                && VerifiedXCore.Trillium.ContractReadWork.TryAnswered(onceKey, out var answered) && answered is bool knownV1)
+                return knownV1;
             if (_vbtcV1ContractCache.TryGetValue(scState.SmartContractUID, out var cached) && cached.DataDigest == digest
                 && (cached.ReadAt == null || cached.ReadAt == VerifiedXCore.Services.ContractClock.HeightNow())
                 && (cached.Budgeted || !budgeted) && (cached.RunLimited || !runLimited))
             {
-                VerifiedXCore.Services.LedgerIntegrityRules.CountStoredRead(cached.Units);
+                VerifiedXCore.Services.LedgerIntegrityRules.CountStoredRead(cached.Units, onceKey, cached.IsV1);
                 return cached.IsV1;
             }
 
@@ -406,11 +419,11 @@ namespace VerifiedXCore.Bitcoin.Services
                 var failedAt = VerifiedXCore.Services.ContractClock.HeightHandedSince(mark);
                 if (failedAt == null || (failedAt == heightBefore && VerifiedXCore.Services.ContractClock.HeightNow() == heightBefore))
                     DecompileFailureSettled(FailureKey("v1", scState.SmartContractUID, digest, ex), failedAt);
-                VerifiedXCore.Services.LedgerIntegrityRules.CountStoredRead(units); // the work a failed read spent counts too
+                VerifiedXCore.Services.LedgerIntegrityRules.CountStoredRead(units, onceKey, false); // the work a failed read spent counts too
                 return false; // not cached: asked again next time, or once a settled failure's hold lapses
             }
             DecompileSucceededFor(failureKey, runLimited);
-            VerifiedXCore.Services.LedgerIntegrityRules.CountStoredRead(units);
+            VerifiedXCore.Services.LedgerIntegrityRules.CountStoredRead(units, onceKey, isV1);
 
             // Kept only when it was read at one height: outside a block the tip can move while the code runs.
             var readAt = VerifiedXCore.Services.ContractClock.HeightHandedSince(mark);

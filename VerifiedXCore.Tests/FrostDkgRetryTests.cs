@@ -422,7 +422,7 @@ namespace VerifiedXCore.Tests
             var validators = Validators(162);
             var saboteurs = validators.Take(3).Select(v => v.ValidatorAddress).ToHashSet();
             var seen = new List<(string Uid, int Count)>();
-            FrostMPCService.AttemptRunnerForTests = (uid, session, participants, auth) =>
+            FrostMPCService.AttemptRunnerForTests = (uid, session, participants, auth, wholeSet) =>
             {
                 seen.Add((uid, participants.Count));
                 var attempt = new FrostMPCService.DkgAttempt();
@@ -454,7 +454,7 @@ namespace VerifiedXCore.Tests
             var validators = Validators(162);
             var saboteurs = validators.Take(3).Select(v => v.ValidatorAddress).ToHashSet();
             var seen = new List<string>();
-            FrostMPCService.AttemptRunnerForTests = (uid, session, participants, auth) =>
+            FrostMPCService.AttemptRunnerForTests = (uid, session, participants, auth, wholeSet) =>
             {
                 seen.Add(uid);
                 var attempt = new FrostMPCService.DkgAttempt();
@@ -491,7 +491,7 @@ namespace VerifiedXCore.Tests
                 "refused the DKG start (HTTP 403)", "did not answer the DKG start", "did not answer Round 2" };
             var refusing = validators.Take(refusals.Length).Select(v => v.ValidatorAddress).ToList();
             var cheat = validators[refusals.Length].ValidatorAddress;
-            FrostMPCService.AttemptRunnerForTests = (uid, session, participants, auth) =>
+            FrostMPCService.AttemptRunnerForTests = (uid, session, participants, auth, wholeSet) =>
             {
                 var attempt = new FrostMPCService.DkgAttempt();
                 if (participants.Any(p => p.ValidatorAddress == cheat))
@@ -524,7 +524,7 @@ namespace VerifiedXCore.Tests
             var validators = Validators(162);
             var inTurn = validators.Take(6).Select(v => v.ValidatorAddress).ToList();
             var attempts = 0;
-            FrostMPCService.AttemptRunnerForTests = (uid, session, participants, auth) =>
+            FrostMPCService.AttemptRunnerForTests = (uid, session, participants, auth, wholeSet) =>
             {
                 attempts++;
                 var attempt = new FrostMPCService.DkgAttempt();
@@ -585,7 +585,7 @@ namespace VerifiedXCore.Tests
         {
             var validators = Validators(162);
             var inTurn = validators.Take(7).Select(v => v.ValidatorAddress).ToList();
-            FrostMPCService.AttemptRunnerForTests = (uid, session, participants, auth) =>
+            FrostMPCService.AttemptRunnerForTests = (uid, session, participants, auth, wholeSet) =>
             {
                 var attempt = new FrostMPCService.DkgAttempt();
                 var listed = participants.Select(p => p.ValidatorAddress).ToHashSet();
@@ -652,6 +652,85 @@ namespace VerifiedXCore.Tests
             var leftOut = FrostMPCService.LeftOutForTheUploadBudget(mixed, pulling, creationFloor);
             Assert.Equal(16, leftOut.Count);
             Assert.Null(creationFloor(162 - leftOut.Count));
+            // An attempt leaves them out, but none once the ceremony has brought them back to meet the floor.
+            Assert.Equal(leftOut, FrostMPCService.LeftOutThisAttempt(mixed, pulling, creationFloor, sendWholeSet: false));
+            Assert.Empty(FrostMPCService.LeftOutThisAttempt(mixed, pulling, creationFloor, sendWholeSet: true));
+        }
+
+        /// <summary>
+        /// Participants an attempt left out for the Round 2 upload budget took the floor's whole spare. Kept out, one ordinary
+        /// failure in the next attempt ended the ceremony, which the whole-set push would have finished. They failed nothing,
+        /// so they come back, sent the whole set, before a shortfall is declared. Nobody else is left out again for the budget.
+        /// </summary>
+        [Fact]
+        public async Task ThoseLeftOutForTheUploadBudget_ComeBackBeforeTheCeremonyFallsShort()
+        {
+            var validators = Validators(20);
+            var overBudget = validators.Take(5).Select(v => v.ValidatorAddress).ToList();           // the floor of 15 spares five
+            var failing = validators[10].ValidatorAddress;
+            var ran = new List<List<string>>();
+            var wholeSets = new List<bool>();
+            FrostMPCService.AttemptRunnerForTests = (uid, session, participants, auth, wholeSet) =>
+            {
+                var listed = participants.Select(p => p.ValidatorAddress).ToList();
+                ran.Add(listed);
+                wholeSets.Add(wholeSet);
+                var attempt = new FrostMPCService.DkgAttempt();
+                if (ran.Count == 1) foreach (var a in overBudget) attempt.Failed[a] = FrostMPCService.UploadBudgetLeftOutFailure;
+                else if (ran.Count == 2) attempt.Failed[failing] = "did not finish the key ceremony";
+                else attempt.Result = ResultFor(uid, participants);
+                if (attempt.Result == null) attempt.Error = "failed";
+                return Task.FromResult(attempt);
+            };
+            try
+            {
+                var run = await FrostMPCService.CoordinateDKGCeremony("c", "xOwner", validators, 51,
+                    participantShortfall: n => n >= 15 ? null : $"Only {n} validator(s) are reachable");
+                Assert.NotNull(run.Result);
+                Assert.Equal(15, ran[1].Count);                                                         // the five sat out the second
+                Assert.Equal(19, ran[2].Count);                                                         // and came back for the third
+                Assert.Equal(new[] { false, false, true }, wholeSets);                                  // with nobody left out for the budget again
+                Assert.All(overBudget, a => Assert.Contains(a, run.Result!.ParticipantAddresses));
+                Assert.DoesNotContain(failing, run.Result!.ParticipantAddresses);
+                Assert.False(run.Excluded.ContainsKey(overBudget[0]));
+            }
+            finally { FrostMPCService.AttemptRunnerForTests = null; }
+        }
+
+        /// <summary>
+        /// With those left out for the upload budget sitting out, one validator saying its places are full put the ceremony one
+        /// short of the floor, and the owner's priority fee was paid for it. Those left out count as there: they come back at no
+        /// fee, and the one asking is left out as any refusal.
+        /// </summary>
+        [Fact]
+        public async Task OneValidatorAskingForTheFee_IsNotPaidFor_WhileThoseLeftOutForTheBudgetCanComeBack()
+        {
+            var validators = Validators(20);
+            var overBudget = validators.Take(5).Select(v => v.ValidatorAddress).ToList();
+            var asker = validators[10].ValidatorAddress;
+            var sent = 0;
+            var attempts = 0;
+            FrostMPCService.AttemptRunnerForTests = (uid, session, participants, auth, wholeSet) =>
+            {
+                var attempt = new FrostMPCService.DkgAttempt();
+                attempts++;
+                if (attempts == 1) foreach (var a in overBudget) attempt.Failed[a] = FrostMPCService.UploadBudgetLeftOutFailure;
+                else if (attempts == 2) { attempt.Failed[asker] = FrostMPCService.PriorityFeeNeededFailure; attempt.Busy.Add(asker); }
+                else attempt.Result = ResultFor(uid, participants);
+                if (attempt.Result == null) attempt.Error = "failed";
+                return Task.FromResult(attempt);
+            };
+            try
+            {
+                var run = await FrostMPCService.CoordinateDKGCeremony("c", "xOwner", validators, 51,
+                    participantShortfall: n => n >= 15 ? null : $"Only {n} validator(s) are reachable",
+                    payPriorityFee: () => { sent++; return Task.FromResult(true); });
+                Assert.Equal(0, sent);
+                Assert.NotNull(run.Result);
+                Assert.DoesNotContain(asker, run.Result!.ParticipantAddresses);
+                Assert.Equal(19, run.Result!.ParticipantAddresses.Count);
+            }
+            finally { FrostMPCService.AttemptRunnerForTests = null; }
         }
 
         /// <summary>
@@ -664,7 +743,7 @@ namespace VerifiedXCore.Tests
         {
             var validators = Validators(512);
             var inTurn = validators.Take(40).Select(v => v.ValidatorAddress).ToList();
-            FrostMPCService.AttemptRunnerForTests = (uid, session, participants, auth) =>
+            FrostMPCService.AttemptRunnerForTests = (uid, session, participants, auth, wholeSet) =>
             {
                 var attempt = new FrostMPCService.DkgAttempt();
                 var listed = participants.Select(p => p.ValidatorAddress).ToHashSet();
@@ -687,7 +766,7 @@ namespace VerifiedXCore.Tests
         {
             var validators = Validators(20);
             var attempts = 0;
-            FrostMPCService.AttemptRunnerForTests = (uid, session, participants, auth) =>
+            FrostMPCService.AttemptRunnerForTests = (uid, session, participants, auth, wholeSet) =>
             {
                 attempts++;
                 var attempt = new FrostMPCService.DkgAttempt { Error = "failed" };
@@ -711,7 +790,7 @@ namespace VerifiedXCore.Tests
         public async Task AFailureThatNamesNobody_IsNotRetried()
         {
             var attempts = 0;
-            FrostMPCService.AttemptRunnerForTests = (uid, session, participants, auth) =>
+            FrostMPCService.AttemptRunnerForTests = (uid, session, participants, auth, wholeSet) =>
             {
                 attempts++;
                 return Task.FromResult(new FrostMPCService.DkgAttempt { Error = "No validator returned a usable key ceremony result." });
@@ -726,7 +805,7 @@ namespace VerifiedXCore.Tests
         public async Task AttemptsAreCapped()
         {
             var attempts = 0;
-            FrostMPCService.AttemptRunnerForTests = (uid, session, participants, auth) =>
+            FrostMPCService.AttemptRunnerForTests = (uid, session, participants, auth, wholeSet) =>
             {
                 attempts++;
                 var attempt = new FrostMPCService.DkgAttempt { Error = "failed" };
@@ -743,7 +822,7 @@ namespace VerifiedXCore.Tests
         public async Task PreSignedSessions_OneAttemptEach_InOrder()
         {
             var sessions = new List<string>();
-            FrostMPCService.AttemptRunnerForTests = (uid, session, participants, auth) =>
+            FrostMPCService.AttemptRunnerForTests = (uid, session, participants, auth, wholeSet) =>
             {
                 sessions.Add(session);
                 var attempt = new FrostMPCService.DkgAttempt { Error = "failed" };
@@ -762,8 +841,8 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>Fails any attempt that includes one of these participants (like the mainnet validators that never finish).</summary>
-        private static Func<string, string, List<VBTCValidator>, PreSignedLeaderAuth?, Task<FrostMPCService.DkgAttempt>> FailWhenPresent(
-            HashSet<string> bad, List<int> participantCounts) => (uid, session, participants, auth) =>
+        private static Func<string, string, List<VBTCValidator>, PreSignedLeaderAuth?, bool, Task<FrostMPCService.DkgAttempt>> FailWhenPresent(
+            HashSet<string> bad, List<int> participantCounts) => (uid, session, participants, auth, wholeSet) =>
         {
             participantCounts.Add(participants.Count);
             var attempt = new FrostMPCService.DkgAttempt();

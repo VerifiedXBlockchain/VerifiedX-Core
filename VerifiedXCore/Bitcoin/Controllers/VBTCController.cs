@@ -3923,12 +3923,12 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     return JsonConvert.SerializeObject(new { Success = false, Message = "This move was opened by an earlier owner of the vault: send a move request of your own first." });
                 var next = Services.VBTCService.NextBlockHeight;
                 var keyUid = VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.NewKeyUid(key, payload.OwnerAddress);
-                var sessionId = RawCeremonySessionId(payload.OwnerAddress, next);
                 var startTimestamp = TimeUtil.GetTime();
                 var signedStarts = VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.StartSignedActive(next);
                 var coordinator = signedStarts ? VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKeys.NewFor(keyUid)?.Address : null;
                 if (signedStarts && coordinator == null)
                     return JsonConvert.SerializeObject(new { Success = false, Message = CoordinatorKeysFull });
+                var sessionId = RawCeremonySessionId(payload.OwnerAddress, next, coordinator);
                 return JsonConvert.SerializeObject(new
                 {
                     Success = true,
@@ -4180,9 +4180,10 @@ namespace VerifiedXCore.Bitcoin.Controllers
         /// another leader's start under the id cannot take it first. Below the height an untagged id, which starts without
         /// a full signature may still use.
         /// </summary>
-        internal static string RawCeremonySessionId(string ownerAddress, long height) =>
+        /// <param name="coordinatorAddress">The coordinator key the owner delegates to, when there is one: its tag is in the id.</param>
+        internal static string RawCeremonySessionId(string ownerAddress, long height, string? coordinatorAddress = null) =>
             VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.StartSignedActive(height)
-                ? VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.NewSessionId(ownerAddress)
+                ? VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.NewSessionId(ownerAddress, coordinatorAddress)
                 : Guid.NewGuid().ToString();
 
         /// <summary>
@@ -4227,17 +4228,9 @@ namespace VerifiedXCore.Bitcoin.Controllers
 
                 var threshold = FrostDkgAttestation.CreationThresholdPercent(VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight, isS3C: false); // the percentage the ceremony is asked for
 
-                // Generate session ID and ceremony ID
-                var sessionId = RawCeremonySessionId(payload.OwnerAddress, VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight);
+                // Generate ceremony ID (the contract UID); the session ID follows the coordinator key, whose tag it carries
                 var ceremonyId = FrostDkgAttestation.NewContractUid(payload.OwnerAddress); // NEW-26: the contract UID
 
-                // Generate timestamps for the leader auth messages
-                var startTimestamp = TimeUtil.GetTime();
-                var shareDistTimestamp = startTimestamp + 1; // Slightly different to avoid collision
-
-                // Construct the exact messages the web wallet needs to sign
-                var startMessage = $"{sessionId}.{payload.OwnerAddress}.{startTimestamp}";
-                var shareDistMessage = $"{sessionId}.{payload.OwnerAddress}.{shareDistTimestamp}";
 
                 // Sessions for reruns: a ceremony drops participants that fail it and runs again, and each run needs its
                 // own session signed by the owner. Signing these is optional; without them the ceremony runs once.
@@ -4252,12 +4245,21 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     signedStarts ? 0 : VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKeys.OptionalKeepFree)?.Address;
                 if (signedStarts && coordinatorAddress == null)
                     return JsonConvert.SerializeObject(new { Success = false, Message = CoordinatorKeysFull });
+                var sessionId = RawCeremonySessionId(payload.OwnerAddress, VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight, coordinatorAddress);
+
+                // Generate timestamps for the leader auth messages
+                var startTimestamp = TimeUtil.GetTime();
+                var shareDistTimestamp = startTimestamp + 1; // Slightly different to avoid collision
+
+                // Construct the exact messages the web wallet needs to sign
+                var startMessage = $"{sessionId}.{payload.OwnerAddress}.{startTimestamp}";
+                var shareDistMessage = $"{sessionId}.{payload.OwnerAddress}.{shareDistTimestamp}";
                 string? DelegationFor(string uid) => coordinatorAddress == null ? null
                     : VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.DelegationMessage(VerifiedXCore.Services.ConsensusMessageFormatter.NetworkName, uid, coordinatorAddress);
                 var delegationMessage = DelegationFor(ceremonyId);
                 var retrySessions = Enumerable.Range(1, Services.FrostMPCService.PreSignedAttemptsFor(signedStarts) - 1).Select(i =>
                 {
-                    var retrySessionId = RawCeremonySessionId(payload.OwnerAddress, VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight);
+                    var retrySessionId = RawCeremonySessionId(payload.OwnerAddress, VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight, coordinatorAddress);
                     var retryStart = startTimestamp + 2 * i;
                     var retryUid = coordinatorAddress != null ? FrostDkgAttestation.NewContractUid(payload.OwnerAddress) : null;
                     return new

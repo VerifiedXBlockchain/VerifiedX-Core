@@ -121,7 +121,7 @@ namespace VerifiedXCore.Tests
             }
 
             for (var i = 0; i < FrostSignatureChecks.FailuresPerSourceAMinute; i++)
-                Assert.Equal(HttpStatusCode.Forbidden, (await SendFrom(server, "203.0.113.70", "GET", path, Junk())).Status);
+                Assert.Equal(HttpStatusCode.Forbidden, (await SendFrom(server, Nth("203.0.113.70", i), "GET", path, Junk())).Status);
             // Past its count, its network is refused unchecked, from any of its addresses.
             var refused = await SendFrom(server, "203.0.113.70", "GET", path, Junk());
             Assert.Equal(HttpStatusCode.TooManyRequests, refused.Status);
@@ -136,7 +136,7 @@ namespace VerifiedXCore.Tests
             var networks = FrostSignatureChecks.FailuresAMinuteFromOthers / FrostSignatureChecks.FailuresPerSourceAMinute;
             for (var n = 1; n < networks; n++)
                 for (var i = 0; i < FrostSignatureChecks.FailuresPerSourceAMinute; i++)
-                    Assert.Equal(HttpStatusCode.Forbidden, (await SendFrom(server, $"203.0.{114 + n}.1", "GET", path, Junk())).Status);
+                    Assert.Equal(HttpStatusCode.Forbidden, (await SendFrom(server, Nth($"203.0.{114 + n}.1", i), "GET", path, Junk())).Status);
             Assert.Equal(HttpStatusCode.TooManyRequests, (await SendFrom(server, "203.0.115.1", "GET", path, Junk())).Status);
             Assert.Equal(HttpStatusCode.Forbidden, (await SendFrom(server, "192.0.2.1", "GET", path, Junk())).Status);
             var elsewhere = await SendFrom(server, "192.0.2.1", "GET", path, Signed(Holder));
@@ -182,11 +182,11 @@ namespace VerifiedXCore.Tests
                 return h => { h[FrostReadAuth.CallerHeader] = Holder.Address; h[FrostReadAuth.TimestampHeader] = t.ToString(); h[FrostReadAuth.SignatureHeader] = signature; h["Sec-Fetch-Site"] = "cross-site"; };
             }
             for (var i = 0; i < FrostSignatureChecks.FailuresPerSourceAMinute - 1; i++)
-                Assert.Equal(HttpStatusCode.Forbidden, (await SendFrom(server, "203.0.113.70", "GET", path, Read(Unfunded))).Status);
+                Assert.Equal(HttpStatusCode.Forbidden, (await SendFrom(server, Nth("203.0.113.70", i), "GET", path, Read(Unfunded))).Status);
             // The participant's own reads from that network verify, and take nothing from what is left.
             for (var i = 0; i < 3; i++)
             {
-                var read = await SendFrom(server, "203.0.113.70", "GET", path, Read(Holder));
+                var read = await SendFrom(server, "203.0.113.90", "GET", path, Read(Holder));
                 Assert.NotEqual(HttpStatusCode.Forbidden, read.Status);
                 Assert.NotEqual(HttpStatusCode.TooManyRequests, read.Status);
             }
@@ -206,7 +206,7 @@ namespace VerifiedXCore.Tests
             FrostSessionStorage.DKGSessions[id].Round1Commitments.TryAdd(Holder.Address, "the accuser's commitment");
             var report = JsonConvert.SerializeObject(new { Accuser = Holder.Address, Signature = SignedBy(Unfunded, "not the report") });
             for (var i = 0; i < FrostSignatureChecks.FailuresPerSourceAMinute; i++)
-                Assert.Equal(HttpStatusCode.Forbidden, (await SendFrom(server, "203.0.113.120", "POST", $"/frost/dkg/reveal/{id}", body: report)).Status);
+                Assert.Equal(HttpStatusCode.Forbidden, (await SendFrom(server, Nth("203.0.113.120", i), "POST", $"/frost/dkg/reveal/{id}", body: report)).Status);
             var refused = await SendFrom(server, "203.0.113.120", "POST", $"/frost/dkg/reveal/{id}", body: report);
             Assert.Equal(HttpStatusCode.TooManyRequests, refused.Status);
             Assert.Contains(FrostSignatureChecks.Busy, refused.Body);
@@ -228,7 +228,7 @@ namespace VerifiedXCore.Tests
                 });
             }
             for (var i = 0; i < FrostSignatureChecks.FailuresPerSourceAMinute; i++)
-                Assert.Equal(HttpStatusCode.Forbidden, (await SendFrom(server, "203.0.113.80", "POST", "/frost/dkg/abort", body: Abort(Unfunded))).Status);
+                Assert.Equal(HttpStatusCode.Forbidden, (await SendFrom(server, Nth("203.0.113.80", i), "POST", "/frost/dkg/abort", body: Abort(Unfunded))).Status);
             Assert.Equal(HttpStatusCode.TooManyRequests, (await SendFrom(server, "203.0.113.80", "POST", "/frost/dkg/abort", body: Abort(Unfunded))).Status);
             Assert.False(FrostSessionStorage.DKGSessions[id].IsAborted);
 
@@ -276,7 +276,7 @@ namespace VerifiedXCore.Tests
 
                 // A watched vault's session, from anywhere: another signature than the one it holds is checked, and counted.
                 for (var i = 0; i < FrostSignatureChecks.FailuresPerSourceAMinute; i++)
-                    Assert.Equal(HttpStatusCode.Forbidden, (await SendFrom(server, "203.0.113.90", "GET", $"/frost/sign/share/{watchedId}", Headers(watchedId, SignedBy(Unfunded, $"{watchedId}.{Leader.Address}.{t}")))).Status);
+                    Assert.Equal(HttpStatusCode.Forbidden, (await SendFrom(server, Nth("203.0.113.90", i), "GET", $"/frost/sign/share/{watchedId}", Headers(watchedId, SignedBy(Unfunded, $"{watchedId}.{Leader.Address}.{t}")))).Status);
                 Assert.Equal(HttpStatusCode.TooManyRequests, (await SendFrom(server, "203.0.113.90", "GET", $"/frost/sign/share/{watchedId}", Headers(watchedId, SignedBy(Unfunded, $"{watchedId}.{Leader.Address}.{t}")))).Status);
                 // The start signature the session holds is matched as it is, from that network too.
                 var matched = await SendFrom(server, "203.0.113.90", "GET", $"/frost/sign/share/{watchedId}", Headers(watchedId, FrostSessionStorage.SigningSessions[watchedId].LeaderStartSignature!));
@@ -293,7 +293,7 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(HttpStatusCode.TooManyRequests, busy.Status);
                 Assert.Equal(HttpStatusCode.Forbidden, (await SendFrom(server, "203.0.113.91", "POST", "/frost/sign/abort", body: Abort(watchedId, startSignature, null))).Status);   // none carried: refused unchecked
                 for (var i = 0; i < FrostSignatureChecks.FailuresPerSourceAMinute; i++)
-                    Assert.Equal(HttpStatusCode.Forbidden, (await SendFrom(server, "203.0.114.90", "POST", "/frost/sign/abort", body: Abort(watchedId, startSignature, junkContent))).Status);
+                    Assert.Equal(HttpStatusCode.Forbidden, (await SendFrom(server, Nth("203.0.114.90", i), "POST", "/frost/sign/abort", body: Abort(watchedId, startSignature, junkContent))).Status);
                 Assert.Equal(HttpStatusCode.TooManyRequests, (await SendFrom(server, "203.0.114.90", "POST", "/frost/sign/abort", body: Abort(watchedId, startSignature, junkContent))).Status);
                 Assert.True(FrostSessionStorage.SigningSessions.ContainsKey(watchedId));
 
