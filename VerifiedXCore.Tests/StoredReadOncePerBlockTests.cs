@@ -134,13 +134,13 @@ namespace VerifiedXCore.Tests
             using (var block = VerifiedXCore.Trillium.ContractReadWork.BeginBlock())
             {
                 var first = VerifiedXCore.Trillium.ContractReadWork.Begin();
-                VerifiedXCore.Trillium.ContractReadWork.NoteStoredOnce("body", 7);
+                VerifiedXCore.Trillium.ContractReadWork.NoteFirstRead("body", 7, null);
                 first.Dispose();
                 Assert.Equal(7, first.Units);
                 first.GiveBackBodies();                                        // left out of the block
                 using var next = VerifiedXCore.Trillium.ContractReadWork.Begin();
-                VerifiedXCore.Trillium.ContractReadWork.NoteStoredOnce("body", 7);
-                VerifiedXCore.Trillium.ContractReadWork.NoteStoredOnce("body", 7);
+                VerifiedXCore.Trillium.ContractReadWork.NoteFirstRead("body", 7, null);
+                VerifiedXCore.Trillium.ContractReadWork.NoteFirstRead("body", 7, null);
                 Assert.Equal(7, next.Units);                                   // counted again once, and once only
             }
 

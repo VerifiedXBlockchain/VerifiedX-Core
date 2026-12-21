@@ -18,11 +18,14 @@ namespace VerifiedXCore.Trillium
 
         private long _units;
 
-        /// <summary>A block's scope (<see cref="BeginBlock"/>): the stored bodies whose read it has counted, by digest.</summary>
-        private readonly HashSet<string>? _bodies;
+        /// <summary>
+        /// A block's scope (<see cref="BeginBlock"/>): the stored reads it has counted, by key, each with the answer the read
+        /// gave, so a later read of the same body in the block takes that answer and runs nothing (<see cref="TryAnswered"/>).
+        /// </summary>
+        private readonly Dictionary<string, object?>? _answers;
 
-        /// <summary>The stored bodies this scope's reads were the first in their block to count (<see cref="GiveBackBodies"/>).</summary>
-        private List<string>? _firstBodies;
+        /// <summary>The stored reads this scope's work was the first in its block to count (<see cref="GiveBackBodies"/>).</summary>
+        private List<string>? _firstReads;
 
         /// <summary>The units summed in this scope.</summary>
         public long Units => Interlocked.Read(ref _units);
@@ -30,7 +33,7 @@ namespace VerifiedXCore.Trillium
         private ContractReadWork(ContractReadWork? outer, bool block)
         {
             _outer = outer;
-            if (block) _bodies = new HashSet<string>(StringComparer.Ordinal);
+            if (block) _answers = new Dictionary<string, object?>(StringComparer.Ordinal);
         }
 
         private volatile bool _disposed;
@@ -53,8 +56,8 @@ namespace VerifiedXCore.Trillium
         public static ContractReadWork Begin() => Open(block: false);
 
         /// <summary>
-        /// Sums a block's read work on this flow until disposed, counting each stored body's read once in it
-        /// (<see cref="NoteStoredOnce"/>): block validation, and the producer's choice of the block's transactions.
+        /// Sums a block's read work on this flow until disposed, reading and counting each stored body once in it
+        /// (<see cref="NoteFirstRead"/>): block validation, and the producer's choice of the block's transactions.
         /// </summary>
         public static ContractReadWork BeginBlock() => Open(block: true);
 
@@ -65,51 +68,60 @@ namespace VerifiedXCore.Trillium
             return work;
         }
 
-        /// <summary>
-        /// A stored body's read of <paramref name="units"/>, counted once in the block scope open on this flow: a later read of
-        /// the body with digest <paramref name="bodyDigest"/> in that block adds nothing. With no block scope open (admission),
-        /// counted every time, as <see cref="Note"/>.
-        /// </summary>
-        internal static void NoteStoredOnce(string bodyDigest, long units)
+        private static ContractReadWork? BlockScope()
         {
-            ContractReadWork? block = null;
             for (var work = Live; work != null; work = work._outer)
-                if (!work._disposed && work._bodies != null) { block = work; break; }
+                if (!work._disposed && work._answers != null) return work;
+            return null;
+        }
+
+        /// <summary>
+        /// The first read in its block of the stored read <paramref name="key"/>: its <paramref name="units"/> count and its
+        /// <paramref name="answer"/> is kept, so a later read of the same body in the block takes the answer and runs and counts
+        /// nothing (<see cref="TryAnswered"/>). With no block scope open (admission), counted as <see cref="Note"/>, every time.
+        /// </summary>
+        internal static void NoteFirstRead(string key, long units, object? answer)
+        {
+            var block = BlockScope();
             if (block != null)
             {
-                lock (block._bodies!)
-                    if (!block._bodies.Add(bodyDigest)) return;
+                lock (block._answers!)
+                {
+                    if (block._answers.ContainsKey(key)) return;
+                    block._answers[key] = answer;
+                }
                 for (var work = Live; work != null && work != block; work = work._outer)
-                    if (!work._disposed) (work._firstBodies ??= new List<string>()).Add(bodyDigest);
+                    if (!work._disposed) (work._firstReads ??= new List<string>()).Add(key);
             }
             Note(units);
         }
 
-        /// <summary>Whether the block scope open on this flow has counted the read of the body with digest <paramref name="bodyDigest"/>.</summary>
-        internal static bool IsCounted(string bodyDigest)
+        /// <summary>The answer the block scope open on this flow kept for the stored read <paramref name="key"/>, if it has read it.</summary>
+        internal static bool TryAnswered(string key, out object? answer)
         {
-            for (var work = Live; work != null; work = work._outer)
-            {
-                if (work._disposed || work._bodies == null) continue;
-                lock (work._bodies) return work._bodies.Contains(bodyDigest);
-            }
-            return false;
+            answer = null;
+            var block = BlockScope();
+            if (block == null) return false;
+            lock (block._answers!) return block._answers.TryGetValue(key, out answer);
         }
 
+        /// <summary>Whether the block scope open on this flow has read and counted the stored read <paramref name="key"/>.</summary>
+        internal static bool IsCounted(string key) => TryAnswered(key, out _);
+
         /// <summary>
-        /// The transaction this scope summed is not taken into the block: the stored bodies it was the first to count are no
-        /// longer counted there, so the next transaction that reads one counts it, as block validation will.
+        /// The transaction this scope summed is not taken into the block: the stored reads it was the first to count, and their
+        /// answers, are no longer the block's, so the next transaction that reads one reads and counts it, as block validation will.
         /// </summary>
         public void GiveBackBodies()
         {
-            var first = _firstBodies;
+            var first = _firstReads;
             if (first == null) return;
-            _firstBodies = null;
+            _firstReads = null;
             for (var work = _outer; work != null; work = work._outer)
             {
-                if (work._bodies == null) continue;
-                lock (work._bodies)
-                    foreach (var body in first) work._bodies.Remove(body);
+                if (work._answers == null) continue;
+                lock (work._answers)
+                    foreach (var key in first) work._answers.Remove(key);
                 return;
             }
         }
