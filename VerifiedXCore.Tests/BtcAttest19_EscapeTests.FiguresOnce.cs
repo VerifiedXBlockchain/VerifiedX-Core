@@ -299,5 +299,51 @@ namespace VerifiedXCore.Tests
             }
             finally { (Globals.VaultPinBudgetHeight, BtcWithdrawals.PinCoinReadBudgetForTests) = prior; }
         }
-    }
+    
+        /// <summary>
+        /// A block's start tries held-back withdrawals vault by vault, in an order the block's height turns. A requester whose
+        /// vault's every try spends the block's budget (more coins than it) sends, every block, an unbuildable request at a higher
+        /// fee rate behind one that spends the budget first, and cancels the last one to have its escrow back. Tried first by fee
+        /// rate alone it held another vault's payable withdrawal back every block until it expired; now that one is paid
+        /// within a few blocks. Through the node's own block apply.
+        /// </summary>
+        [Fact]
+        public async Task AVaultsUnbuildableHigherFeeRequestEveryBlock_DoesNotHoldAnotherVaultsWithdrawalBack()
+        {
+            var prior = (Globals.VaultPinBudgetHeight, BtcWithdrawals.PinCoinReadBudgetForTests);
+            try
+            {
+                await Start();
+                var spender = await CreateVault(H1 + 1, keyHolders: Signers);
+                await MineAndReport(Pay(null, Enumerable.Range(0, 60).Select(_ => (spender.Script, 10_000L)).ToArray()));
+                var honest = await CreateVault(Tip + 1, keyHolders: Signers);
+                await Deposit(honest.Script, 200_000);
+                VerifiedXCore.Models.Transaction Cancel(VerifiedXCore.Models.Transaction request) => SignedBy(Minter, Minter.Address, VerifiedXCore.Models.TransactionType.VBTC_V2_WITHDRAWAL_CANCEL,
+                    new { Function = "VBTCWithdrawalCancel()", ContractUID = spender.Uid, WithdrawalRequestHash = request.Hash, FailureProof = "" });
+                VerifiedXCore.Models.Transaction Unbuildable() => Request(spender.Uid, 0.0052M, feeRate: 20);           // more coins than a transaction may spend
+
+                var payable = Request(honest.Uid, 0.0001M, feeRate: 10);
+                var held = Unbuildable();
+                Globals.VaultPinBudgetHeight = 0;
+                BtcWithdrawals.PinCoinReadBudgetForTests = 30;                                // under one read of the spender's 60 coins
+                // A small request on the spender's vault at the highest rate is tried first (a block tries its requests by fee
+                // rate) and spends the block's budget: the unbuildable request and the honest vault's withdrawal are held.
+                await Apply(Tip + 1, Request(spender.Uid, 0.0001M, feeRate: 30), held, payable);
+                Assert.Equal(BtcWithdrawals.PinBudgetWaitingReason, Row(held, spender.Uid).WaitingReason);
+                Assert.Equal(BtcWithdrawals.PinBudgetWaitingReason, Row(payable, honest.Uid).WaitingReason);
+
+                // Every block the spender cancels its last request and sends another, held behind the budget its last one spent.
+                var paidAfter = 0;
+                for (var block = 1; block <= 24 && paidAfter == 0; block++)
+                {
+                    var next = Unbuildable();
+                    await Apply(Tip + 1, Cancel(held), next);
+                    held = next;
+                    if (Row(payable, honest.Uid).State == VaultWithdrawalState.Pinned) paidAfter = block;
+                }
+                Assert.True(paidAfter > 0, "the honest vault's withdrawal was held back in every block");
+            }
+            finally { (Globals.VaultPinBudgetHeight, BtcWithdrawals.PinCoinReadBudgetForTests) = prior; }
+        }
+}
 }
