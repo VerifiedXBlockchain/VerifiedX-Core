@@ -86,7 +86,10 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// of 8 bytes, the table of sources holds at most <see cref="MaxSources"/> networks, and all of it is dropped once its
         /// minute ends (<see cref="DropEndedAddressParts"/>). At most about 150 MB when every one of 10,000 networks uses all
         /// of it in one minute: about 94 MB of first-check records (331 slots of about 28 bytes, times 10,000), about 42 MB
-        /// for 30 IPv6 address strings a network, and about 12 MB for checks in flight and the entries themselves.
+        /// for 30 IPv6 address strings a network, and about 12 MB for checks in flight and the entries themselves. On top of
+        /// that, up to about 20 MB more, the same order: the check-through's address parts past a network's count (8 a
+        /// session a minute, up to about 10 MB) and the counts over sessions (<see cref="MaxAcrossSessions"/>, at most
+        /// about 10 MB).
         /// </summary>
         private static int _addressParts;
         /// <summary>The networks with address parts, in the order their minute began, so ended minutes are dropped in turn.</summary>
@@ -283,7 +286,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                 if (part && FailedByAddress(source.Key, source.Exact!, now) >= FailuresPerAddressAMinute)
                 {
                     // Checks in flight hold places of the three, so the bound holds while they are made; one that verifies
-                    // gives its place back, so a node's fourth start made beside three of its own waits for them.
+                    // gives its place back, so a node's fourth start made beside three of its own waits (CheckedOnce) until
+                    // a place is free or none of the address's checks is still being made, a second at most.
                     waitFor = track && InFlightByAddress(source.Key, source.Exact!, now) > 0;
                     return null;
                 }
@@ -504,7 +508,8 @@ namespace VerifiedXCore.Bitcoin.FROST
             var reserved = Take();
             // Another check from this address is being made (a node sending two starts at once): what it ends in decides
             // whether this one is a first check, or has a place of the address's three, so it is waited for, a moment at most.
-            // The wait ends as soon as that check settles (one signature check), and is never longer than a second.
+            // It is asked again every 20 ms, and the wait ends once this check is taken, once the address has no check still
+            // being made (it is then taken or refused), or after a second.
             for (var waited = 0; reserved == null && waitFor && waited < 50; waited++)
             {
                 Thread.Sleep(20);
@@ -677,7 +682,8 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// refused for the minute. The names are the signers held sessions allow, so an honest node is far below it.
         /// </summary>
         internal static int MaxAcrossSessions = 65_536;
-        private static long _acrossPrunedAtMs = long.MinValue;
+        /// <summary>When finished minutes were last dropped from the counts over sessions; none yet when null.</summary>
+        private static long? _acrossPrunedAtMs;
 
         /// <summary>Takes one of <paramref name="key"/>'s count over sessions: the minute it was taken in, or -1 when the count is used.</summary>
         private static long TryTakeAcross(string key)
@@ -688,7 +694,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                 if (!_acrossSessions.TryGetValue(key, out var entry) || now - entry.WindowStartMs >= 60_000)
                 {
                     if (!_acrossSessions.ContainsKey(key) && _acrossSessions.Count >= Math.Min(AcrossSessionsBeforePruning, MaxAcrossSessions)
-                        && (now - _acrossPrunedAtMs >= 1_000 || _acrossSessions.Count >= MaxAcrossSessions))
+                        && (_acrossPrunedAtMs is not { } prunedAt || now - prunedAt >= 1_000 || _acrossSessions.Count >= MaxAcrossSessions))
                     {
                         _acrossPrunedAtMs = now;
                         foreach (var done in _acrossSessions.Where(e => now - e.Value.WindowStartMs >= 60_000).Select(e => e.Key).ToList())
@@ -710,9 +716,17 @@ namespace VerifiedXCore.Bitcoin.FROST
             lock (through) return NowMs() - through.WindowStartMs < 60_000 ? through.Used : 0;
         }
 
-        /// <summary>Tests only: what a count over sessions holds in its current minute.</summary>
+        /// <summary>Tests only: counts <paramref name="names"/> made-up names over sessions in the current minute, one check each.</summary>
+        internal static void CountAcrossNamesForTests(int names)
+        {
+            lock (_acrossSessions)
+                for (var i = 0; i < names; i++) _acrossSessions[$"signer:xFiller{i:D6}"] = (NowMs(), 1);
+        }
+
+        /// <summary>Tests only: the names counted over sessions now (their minutes ended or not).</summary>
         internal static int AcrossNamesForTests() { lock (_acrossSessions) return _acrossSessions.Count; }
 
+        /// <summary>Tests only: what a count over sessions holds in its current minute.</summary>
         internal static int AcrossUsedForTests(string key)
         {
             lock (_acrossSessions) return _acrossSessions.TryGetValue(key, out var entry) && NowMs() - entry.WindowStartMs < 60_000 ? entry.Used : 0;
@@ -944,10 +958,10 @@ namespace VerifiedXCore.Bitcoin.FROST
             lock (_failed) return _failed.TryGetValue(networkKey, out var entry) && entry.FirstChecked != null ? entry.FirstChecked.Count : 0;
         }
 
-        /// <summary>Tests only: the address parts kept now over every network (their minutes ended or not).</summary>
         /// <summary>Tests only: an address's failed checks this minute (<see cref="FailedByAddress"/>).</summary>
         internal static int FailedByAddressForTests(string networkKey, string address) { lock (_failed) return FailedByAddress(networkKey, address, NowMs()); }
 
+        /// <summary>Tests only: the address parts kept now over every network (their minutes ended or not).</summary>
         internal static int AllAddressPartsForTests() { lock (_failed) return _addressParts; }
 
         /// <summary>Tests only: drops what ended minutes hold, as the next check does.</summary>
@@ -963,6 +977,6 @@ namespace VerifiedXCore.Bitcoin.FROST
         internal static int SourcesForTests() { lock (_failed) return _failed.Count; }
 
         /// <summary>Tests only.</summary>
-        internal static void Clear() { lock (_failed) { _failed.Clear(); _withAddressParts.Clear(); _addressParts = 0; } _checksThrough.Clear(); _keyEndpoints.Clear(); _bySession.Clear(); lock (_acrossSessions) { _acrossSessions.Clear(); _acrossPrunedAtMs = long.MinValue; } lock (_bonded) _bonded.Clear(); }
+        internal static void Clear() { lock (_failed) { _failed.Clear(); _withAddressParts.Clear(); _addressParts = 0; } _checksThrough.Clear(); _keyEndpoints.Clear(); _bySession.Clear(); lock (_acrossSessions) { _acrossSessions.Clear(); _acrossPrunedAtMs = null; } lock (_bonded) _bonded.Clear(); }
     }
 }

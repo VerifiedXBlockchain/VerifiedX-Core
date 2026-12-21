@@ -648,6 +648,46 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// Names whose minute has ended are dropped once the counts over sessions pass 4,096, from the first time, well
+        /// before the bound of 65,536: the next new name finds only itself and what the new minute counted.
+        /// </summary>
+        [Fact]
+        public async Task NamesWhoseMinuteEnded_AreDropped_OnceTheTablePasses4096()
+        {
+            await Start();
+            using var checks = new CountedChecks();
+            FrostSignatureChecks.CountAcrossNamesForTests(4_096);
+            checks.Now += 60_001;
+            var leader = NewKey();
+            Assert.NotNull(FrostSignatureChecks.TakeForSession(HeldCeremony(4, leader), leader.Address, "via:198.18.251.1"));
+            Assert.Equal(2, FrostSignatureChecks.AcrossNamesForTests());
+        }
+
+        /// <summary>
+        /// An honest node at its busiest stays far below the bound on names counted over sessions: every one of the 200 key
+        /// ceremonies a node holds at once, each led by a leader of its own and run by 64 validators, with a check from the
+        /// leader and from each validator on its own connection, counts a few hundred names.
+        /// </summary>
+        [Fact]
+        public async Task AnHonestNodeAtItsBusiest_CountsFarFewerNamesThanTheBound()
+        {
+            await Start();
+            using var checks = new CountedChecks();
+            var validators = Enumerable.Range(0, 64).Select(i => (Address: $"xValidator{i:D4}{Guid.NewGuid():N}", Via: $"via:198.18.{200 + i / 250}.{i % 250 + 1}")).ToList();
+            for (var c = 0; c < FrostSessionStorage.MAX_DKG_SESSIONS; c++)
+            {
+                var leader = NewKey();
+                var session = HeldCeremony(4, leader);
+                session.ParticipantAddresses = validators.Select(v => v.Address).ToList();
+                Assert.NotNull(FrostSignatureChecks.TakeForSession(session, leader.Address, $"via:198.19.{c / 250}.{c % 250 + 1}"));
+                foreach (var (address, via) in validators) FrostSignatureChecks.TakeForSession(session, address, via);
+            }
+            var names = FrostSignatureChecks.AcrossNamesForTests();
+            Assert.True(names <= 2 * FrostSessionStorage.MAX_DKG_SESSIONS + 2 * validators.Count, $"{names} names");
+            Assert.True(names * 100 < FrostSignatureChecks.MaxAcrossSessions, $"{names} names");
+        }
+
+        /// <summary>
         /// The tiebreak sequence (nine copies of a web wallet's start, then the coordinator's), with a neighbour on the
         /// coordinator's /24 using its network's whole count from ten addresses, and the copiers, from their /64, sending
         /// bad signatures for the coordinator's key, four from each address, and eight more a minute. None of theirs is
