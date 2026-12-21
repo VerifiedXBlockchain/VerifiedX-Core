@@ -65,13 +65,15 @@ namespace VerifiedXCore.P2P
                     return;
                 }
                 var token = context.Request.Query["id"].ToString();
-                if (token.Length > 0)
-                    context.Response.OnStarting(() =>
+                context.Response.OnStarting(() =>
+                {
+                    if (context.Response.StatusCode == StatusCodes.Status101SwitchingProtocols)
                     {
-                        if (context.Response.StatusCode == StatusCodes.Status101SwitchingProtocols)
-                            GiveBack(token);
-                        return Task.CompletedTask;
-                    });
+                        if (token.Length > 0) GiveBack(token);
+                        MarkHubOpened(context);
+                    }
+                    return Task.CompletedTask;
+                });
                 await next(context);
             });
         }
@@ -131,6 +133,16 @@ namespace VerifiedXCore.P2P
             {
                 return null;
             }
+        }
+
+        /// <summary>The connection's place in the limits that admitted it is one a hub connection has opened on.</summary>
+        private static void MarkHubOpened(HttpContext context)
+        {
+            var items = context.Features.Get<IConnectionItemsFeature>()?.Items;
+            if (items == null) return;
+            if (items.TryGetValue(typeof(P2PConnectionLimits), out var guard) && guard is P2PConnectionLimits limits
+                && items.TryGetValue(typeof(P2PConnectionLimits.Held), out var held) && held is P2PConnectionLimits.Held place)
+                limits.HubOpenedOn(place);
         }
 
         private static void GiveBack(string token)

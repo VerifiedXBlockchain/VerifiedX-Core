@@ -11,6 +11,9 @@ namespace VerifiedXCore.P2P
     /// all sources together. The port serves the peer hubs (/blockchain and /beacon, or an adjudicator's), and each open
     /// hub connection may hold a message of up to the hub's receive limit (about 1.2 MB) before the message is complete.
     /// Nothing after the connection counts such a message, so the number of connections is what bounds that memory.
+    /// When every source that is not a known validator or caster together holds the whole of their total, the places are
+    /// shared by network (<see cref="TryAdmit"/>): a newcomer from a network holding fewer places than the network holding
+    /// the most takes one of that network's places, so a few networks holding every place do not keep the rest out.
     /// </summary>
     public sealed class P2PConnectionLimits
     {
@@ -37,6 +40,13 @@ namespace VerifiedXCore.P2P
         /// limits decide before Kestrel's does.
         /// </summary>
         public const int ServerTotal = Total + KnownTotal + 64;
+        /// <summary>
+        /// How long the P2P port keeps a connection open that is waiting for its next request (or its first). An open hub
+        /// connection is an upgraded connection, which this does not apply to; it is closed by the hub's own client timeout.
+        /// </summary>
+        public static readonly TimeSpan WaitingConnectionTimeout = TimeSpan.FromSeconds(10);
+        /// <summary>The prefix lengths of the networks that share the total when it is full: an IPv4 /24, an IPv6 /48.</summary>
+        private const int ShareV4Bits = 24, ShareV6Bits = 48;
 
         /// <summary>The limits the running P2P port enforces.</summary>
         public static readonly P2PConnectionLimits Server = new(PerSource, PerIPv6Site, Total, KnownTotal, IsKnownValidatorOrCaster);
@@ -69,6 +79,9 @@ namespace VerifiedXCore.P2P
         private readonly object _gate = new();
         private readonly Dictionary<string, List<Held>> _bySource = new(StringComparer.Ordinal);
         private readonly Dictionary<string, int> _bySite = new(StringComparer.Ordinal);
+        /// <summary>The places of sources that are not known, by network (<see cref="ShareV4Bits"/>, <see cref="ShareV6Bits"/>).</summary>
+        private readonly Dictionary<string, List<Held>> _othersByNetwork = new(StringComparer.Ordinal);
+        private long _admitted;
 
         private sealed class Budget
         {
@@ -85,6 +98,12 @@ namespace VerifiedXCore.P2P
             public string? Address;
             public ConnectionContext? Connection;
             public object? Budget;
+            /// <summary>The network this place is shared by when the total is full; null for a known address's place.</summary>
+            public string? Network;
+            /// <summary>The order places were admitted in: a lower number is older.</summary>
+            public long Order;
+            /// <summary>Whether a hub connection has opened on this connection (its WebSocket answered 101).</summary>
+            public bool HubOpened;
         }
 
         /// <param name="perSource">Connections one source may hold.</param>
@@ -111,6 +130,7 @@ namespace VerifiedXCore.P2P
         {
             options.Limits.MaxConcurrentConnections = ServerTotal;
             options.Limits.MaxConcurrentUpgradedConnections = Total + KnownTotal;
+            options.Limits.KeepAliveTimeout = WaitingConnectionTimeout;
             options.ListenAnyIP(port, listen => listen.Use(limits.Guard));
         }
 
@@ -142,6 +162,7 @@ namespace VerifiedXCore.P2P
                 if (place == null) return;
                 // A hub connection negotiated over this connection holds a place of these limits until its socket opens.
                 connection.Items[typeof(P2PConnectionLimits)] = this;
+                connection.Items[typeof(Held)] = place;
                 try { await next(connection); }
                 finally { Release(place); }
             };
@@ -150,6 +171,10 @@ namespace VerifiedXCore.P2P
         /// <summary>
         /// A place for a connection from <paramref name="remote"/>, or null when there is none for it. The source is the
         /// host for IPv4 and the /64 network for IPv6 (one IPv6 host is handed a /64 and can use every address in it).
+        /// When the total of sources that are not known is full, a newcomer from a network (an IPv4 /24, an IPv6 /48)
+        /// holding fewer places than the network holding the most takes one of that network's places: one whose connection
+        /// has not opened a hub first, the oldest first. That connection is closed. A known validator's or caster's place
+        /// is never taken, and a newcomer still needs room under its own source's and IPv6 site's limits.
         /// </summary>
         internal Held? TryAdmit(IPAddress? remote, ConnectionContext? connection = null)
         {
@@ -159,38 +184,101 @@ namespace VerifiedXCore.P2P
             var site = remote!.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6 && !remote.IsIPv4MappedToIPv6
                 ? RemoteIp.Group(remote, v6Bits: 48) : null;
             var budget = _isKnown(address) ? _known : _others;
+            var network = budget == _others ? RemoteIp.Group(remote, v4Bits: ShareV4Bits, v6Bits: ShareV6Bits) : null;
+            Held? givenUp = null;
+            Held held;
             lock (_gate)
             {
                 // Read under the gate CloseAll takes: a ban recorded before this is seen here, and a connection admitted
                 // before it is in the list CloseAll closes.
                 if (Globals.BannedIPs?.ContainsKey(address) == true) return null;
-                if (budget.Held >= budget.Total) return null;
                 _bySource.TryGetValue(source, out var places);
                 if (places?.Count >= _perSource) return null;
                 if (site != null && _bySite.TryGetValue(site, out var atSite) && atSite >= _perIPv6Site) return null;
+                if (budget.Held >= budget.Total)
+                {
+                    givenUp = network == null ? null : PlaceToGiveUp(network);
+                    if (givenUp == null) return null;
+                    ReleaseLocked(givenUp);
+                }
                 if (places == null) _bySource[source] = places = new List<Held>();
-                var held = new Held { Source = source, Site = site, Address = address, Connection = connection, Budget = budget };
+                held = new Held { Source = source, Site = site, Address = address, Connection = connection, Budget = budget, Network = network, Order = ++_admitted };
                 places.Add(held);
                 if (site != null) _bySite[site] = _bySite.TryGetValue(site, out var n) ? n + 1 : 1;
+                if (network != null)
+                {
+                    if (!_othersByNetwork.TryGetValue(network, out var inNetwork)) _othersByNetwork[network] = inNetwork = new List<Held>();
+                    inNetwork.Add(held);
+                }
                 budget.Held++;
-                return held;
             }
+            // Outside the gate: closing runs the closed connection's own release, which takes it.
+            givenUp?.Connection?.Abort(new ConnectionAbortedException("Its place was given to a network holding fewer."));
+            return held;
+        }
+
+        /// <summary>
+        /// The place a newcomer from <paramref name="newcomerNetwork"/> takes when the total is full: of the networks holding
+        /// the most places, and only if they hold more than the newcomer's, the one whose connection has not opened a hub
+        /// first, the oldest first. Null when no network holds more than the newcomer's.
+        /// </summary>
+        private Held? PlaceToGiveUp(string newcomerNetwork)
+        {
+            var newcomerHolds = _othersByNetwork.TryGetValue(newcomerNetwork, out var own) ? own.Count : 0;
+            var most = _othersByNetwork.Count == 0 ? 0 : _othersByNetwork.Values.Max(p => p.Count);
+            if (most <= newcomerHolds) return null;
+            Held? chosen = null;
+            foreach (var inNetwork in _othersByNetwork.Values)
+            {
+                if (inNetwork.Count != most) continue;
+                foreach (var place in inNetwork)
+                    if (chosen == null || (!place.HubOpened && chosen.HubOpened)
+                        || (place.HubOpened == chosen.HubOpened && place.Order < chosen.Order))
+                        chosen = place;
+            }
+            return chosen;
         }
 
         internal void Release(Held place)
         {
-            lock (_gate)
-            {
-                if (!_bySource.TryGetValue(place.Source, out var places) || !places.Remove(place)) return;
-                if (places.Count == 0) _bySource.Remove(place.Source);
-                if (place.Site != null && _bySite.TryGetValue(place.Site, out var atSite))
-                {
-                    if (atSite <= 1) _bySite.Remove(place.Site);
-                    else _bySite[place.Site] = atSite - 1;
-                }
-                ((Budget)place.Budget!).Held--;
-            }
+            lock (_gate) ReleaseLocked(place);
         }
+
+        private void ReleaseLocked(Held place)
+        {
+            if (!_bySource.TryGetValue(place.Source, out var places) || !places.Remove(place)) return;
+            if (places.Count == 0) _bySource.Remove(place.Source);
+            if (place.Site != null && _bySite.TryGetValue(place.Site, out var atSite))
+            {
+                if (atSite <= 1) _bySite.Remove(place.Site);
+                else _bySite[place.Site] = atSite - 1;
+            }
+            if (place.Network != null && _othersByNetwork.TryGetValue(place.Network, out var inNetwork)
+                && inNetwork.Remove(place) && inNetwork.Count == 0)
+                _othersByNetwork.Remove(place.Network);
+            ((Budget)place.Budget!).Held--;
+        }
+
+        /// <summary>Marks a connection's place as one a hub connection has opened on: such a place is taken after the rest.</summary>
+        internal void HubOpenedOn(Held place)
+        {
+            lock (_gate) place.HubOpened = true;
+        }
+
+        /// <summary>Tests only: the places held by sources that are not known, by network.</summary>
+        internal Dictionary<string, int> OthersByNetwork()
+        {
+            lock (_gate) return _othersByNetwork.ToDictionary(e => e.Key, e => e.Value.Count, StringComparer.Ordinal);
+        }
+
+        /// <summary>Tests only: whether <paramref name="place"/> is still held (not given back, nor given up to a newcomer).</summary>
+        internal bool IsHeld(Held place)
+        {
+            lock (_gate) return _bySource.TryGetValue(place.Source, out var places) && places.Contains(place);
+        }
+
+        /// <summary>The network a source that is not known shares the total by: an IPv4 /24, an IPv6 /48.</summary>
+        internal static string? NetworkOf(IPAddress? remote) => RemoteIp.Group(remote, v4Bits: ShareV4Bits, v6Bits: ShareV6Bits);
 
         /// <summary>Connections held now: from every source, or from the one <paramref name="remote"/> counts against.</summary>
         internal int HeldCount(IPAddress? remote = null)

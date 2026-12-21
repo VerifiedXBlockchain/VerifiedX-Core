@@ -660,7 +660,12 @@ namespace VerifiedXCore.Tests
                 // Other outsiders take every place left in the outsiders' total.
                 for (var i = 1; limits.HeldCount() < P2PConnectionLimits.ValidatorPortTotal; i++)
                     fillers.Add(limits.TryAdmit(IPAddress.Parse($"198.51.100.{i}"))!);
-                Assert.Null(limits.TryAdmit(IPAddress.Parse("203.0.113.9")));
+                // The full total: a newcomer from the network holding the most is refused; one from a network holding
+                // fewer takes a place of that network, not of the loopback source's sockets.
+                Assert.Null(limits.TryAdmit(IPAddress.Parse("198.51.100.250")));
+                Assert.NotNull(limits.TryAdmit(IPAddress.Parse("203.0.113.9")));
+                Assert.Equal(P2PConnectionLimits.PerSource, limits.HeldCount(IPAddress.Loopback));
+                Assert.All(sockets, s => Assert.Equal(System.Net.WebSockets.WebSocketState.Open, s.State));
 
                 // A known validator still opens its sockets, apart from them.
                 using var validator = await OpenSocketAsync("[::1]", port, "/consensus");
