@@ -1754,6 +1754,15 @@ namespace VerifiedXCore
         public static long ExitCancelBeforePinHeight = long.MaxValue;
         public const long ExitCancelBeforePinTestnetHeight = 420_700L;
         /// <summary>
+        /// From this height a block's start tries a vault's held-back withdrawals (BtcWithdrawals.HeldInTurn) in an order the
+        /// height turns, as it already turns the vaults, not highest fee rate first. A requester filing an unbuildable request at
+        /// the highest rate every block put it first in its vault every block, and its failed read spent the block's budget,
+        /// so the vault's other held withdrawals were never tried until they expired.
+        /// Unset (long.MaxValue) on mainnet. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long HeldRowsTurnHeight = long.MaxValue;
+        public const long HeldRowsTurnTestnetHeight = 420_700L;
+        /// <summary>
         /// From this checkpoint the finality commitment takes the committed collections by a set hash kept up to date by the rows
         /// written since the checkpoint before (Services.CheckpointAccumulator), not by reading every row at every checkpoint, whose
         /// work grew with every account ever made. The first checkpoint from the height chains from nothing.
