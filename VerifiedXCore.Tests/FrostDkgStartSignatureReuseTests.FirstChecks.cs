@@ -107,7 +107,8 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// One /24 holds at most its eight places for key ceremonies under way here: a ninth delegated start from it is
+        /// One /24 holds at most its eight places for key ceremonies under way here (two owners' delegated starts, each within
+        /// its owner's seven): a ninth delegated start from it, by a third owner, is
         /// refused, and once the eight have gone two minutes without a step their places are free and the next start is
         /// taken. This is what bounds a network's ceremonies started within the leader's window.
         /// </summary>
@@ -120,17 +121,17 @@ namespace VerifiedXCore.Tests
             var held = new System.Collections.Generic.List<DKGSession>();
             for (var i = 0; i < FrostSessionStorage.MAX_DKG_SESSIONS_PER_SOURCE; i++)
             {
-                var (start, _) = WebWalletStart();
+                var (start, _) = WebWalletStart(Signers[2 + i % 2]); // two owners, each within its own seven
                 await SendStart(server, $"198.51.100.{100 + i}", start);
                 held.Add(FrostSessionStorage.DKGSessions[start.SessionId]);
             }
-            var (ninth, _) = WebWalletStart();
+            var (ninth, _) = WebWalletStart(Signers[1]);
             var (status, body) = await SendFrom(server, "198.51.100.150", "POST", "/frost/dkg/start", body: JsonConvert.SerializeObject(ninth));
             Assert.True(status == HttpStatusCode.TooManyRequests, $"{status} {body}");
             Assert.Contains("from this network", body);
             var now = TimeUtil.GetTime();
             foreach (var s in held) { s.StartTimestamp = now - FrostSessionStorage.DKG_UNPROGRESSED_SECONDS - 1; s.LastProgressTimestamp = s.StartTimestamp; }
-            var (tenth, _) = WebWalletStart();
+            var (tenth, _) = WebWalletStart(Signers[1]);
             await SendStart(server, "198.51.100.151", tenth);
         }
 

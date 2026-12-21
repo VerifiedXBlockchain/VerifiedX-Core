@@ -43,9 +43,9 @@ namespace VerifiedXCore.Tests
         private static SignedStartsFrom Gate(bool atTheHeight) => new(Globals.LastBlock.Height + (atTheHeight ? 1 : 2));
 
         /// <summary>A web wallet's delegated start, as the coordinating node sends it: the owner's session id, delegation and the coordinator's signature over the whole start.</summary>
-        private (FrostDKGStartRequest Start, FrostCoordinatorKey Coordinator) WebWalletStart()
+        private (FrostDKGStartRequest Start, FrostCoordinatorKey Coordinator) WebWalletStart(V? by = null)
         {
-            var owner = Signers[3];
+            var owner = by ?? Signers[3];
             var uid = FrostDkgAttestation.NewContractUid(owner.Address);
             var coordinator = FrostCoordinatorKeys.NewFor(uid)!;
             return (DelegatedStart(uid, owner, coordinator, sessionId: FrostDkgLeaderAuth.NewSessionId(owner.Address)), coordinator);
