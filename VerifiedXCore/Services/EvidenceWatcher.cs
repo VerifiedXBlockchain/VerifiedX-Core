@@ -669,7 +669,9 @@ namespace VerifiedXCore.Services
                 // (no arrival times of this node's own, and the block times read no such rung) holds no room of its own: it
                 // is kept in its elector's share of the room the store already holds.
                 var opened = VreeElection.NeverOpenedRefusal(record, out var openRung, out var undecided) == null || ratified;
-                var roomFor = undecided && !ratified && openRung < 0 ? 0 : EpochRoom(epoch.Electors.Count, openRung);
+                // A record that ratifies opened its own rung, whatever this node reads: its room covers that rung too.
+                var roomRung = ratified ? Math.Max(openRung, record.Rung) : openRung;
+                var roomFor = undecided && !ratified && openRung < 0 ? 0 : EpochRoom(epoch.Electors.Count, roomRung);
                 foreach (var sig in verified.Take(epoch.RatifyNeeded))
                 {
                     if (string.IsNullOrEmpty(sig?.SignerAddress) || string.IsNullOrEmpty(sig.Signature) || !epoch.Electors.ContainsKey(sig.SignerAddress)) continue;
@@ -683,11 +685,14 @@ namespace VerifiedXCore.Services
                         {
                             // The text kept alone is the one this record ratified with: its epoch opened, whatever this node reads,
                             // and holds the room of the rungs it opened from now on (a text kept on an undecided reading held none).
+                            // The tally is read before the row is written: after a restart it is counted from the rows, and
+                            // would already read this row's larger room. The room is written on every row of the epoch either way.
+                            var tally = Tally(elections);
                             first.Ratified = true;
                             first.Undecided = false;
                             first.EpochCap = Math.Max(first.EpochCap, roomFor);
                             elections.Update(first);
-                            RaiseRoom(elections, Tally(elections), epochHash, roomFor);
+                            RaiseRoom(elections, tally, epochHash, roomFor, everyRow: true);
                         }
                         if (first == null)
                         {
@@ -782,9 +787,10 @@ namespace VerifiedXCore.Services
         /// An epoch read as having opened more rungs holds more room from now on: in the tally, and on every row of the epoch
         /// on disk, so the room counted again after a restart is the room held now, whichever of the epoch's rows remain.
         /// </summary>
-        private static void RaiseRoom(ILiteCollection<WatchedElection> elections, ElectionTally tally, string epochHash, long cap)
+        private static void RaiseRoom(ILiteCollection<WatchedElection> elections, ElectionTally tally, string epochHash, long cap, bool everyRow = false)
         {
-            if (!tally.Raise(epochHash, cap)) return;
+            // everyRow: write the room on the epoch's rows even when the tally already held it (a row was written first).
+            if (!tally.Raise(epochHash, cap) && !everyRow) return;
             foreach (var row in elections.Find(x => x.Epoch == epochHash).Where(x => x.EpochCap < cap).ToList())
             {
                 row.EpochCap = cap;

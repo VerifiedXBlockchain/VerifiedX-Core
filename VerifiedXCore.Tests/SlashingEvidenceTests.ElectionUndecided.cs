@@ -864,5 +864,154 @@ namespace VerifiedXCore.Tests
             }
             finally { restore(); }
         }
+        /// <summary>
+        /// As above, with the held texts ratifying before anything reads the store's count after a restart: the room raised
+        /// still reaches every text of the epoch, so it is intact after another restart with the ratified texts gone.
+        /// </summary>
+        [Fact]
+        public async Task RoomRaisedWhenATextRatifiesFirstAfterARestart_ReachesEveryRow()
+        {
+            var restore = SchemeTwo();
+            try
+            {
+                await StartTheChain(3);
+                var start = Tip;
+                await Craft(Ordinary(40));
+                EvidenceWatcher.ForgetForTests();
+                ElectionsFrom(start + 10);
+                var effective = start + 15;
+                var signers = new[] { Signers[1], Signers[2], Signers[3], Casters[3] };
+                var other = Casters[4];
+                await AsValidator(Signers[0], async () =>
+                {
+                    StartupService.SetLastBlock();   // as at a start
+                    await Probe(SignedBy(Passing(effective, 2, 0), other));
+                    foreach (var v in signers) await Probe(SignedBy(Passing(effective, 1, 0), v));
+                    var epoch = Assert.Single(ElectionTexts(other)).Epoch;
+
+                    EvidenceWatcher.ForgetForTests();   // a restart: the next text read counts the store again
+                    await Probe(RatifiedBy(effective, 1, signers));
+                    var room = EvidenceWatcher.ElectionEpochRoomForTests(epoch);
+                    Assert.True(room > 0);
+                    Assert.All(ElectionTexts(), x => Assert.Equal(room, x.EpochCap));
+
+                    var store = DbContext.DB_Config.GetCollection<EvidenceWatcher.WatchedElection>(EvidenceWatcher.ElectionCollection);
+                    foreach (var v in signers) store.DeleteMany(x => x.Signer == v.Address);   // as when the window or a full store takes them
+                    EvidenceWatcher.ForgetForTests();
+                    Assert.Equal(room, EvidenceWatcher.ElectionEpochRoomForTests(epoch));
+                });
+            }
+            finally { restore(); }
+        }
+
+        /// <summary>
+        /// A text kept as decided by a version before the undecided flag has no such field. After a restart (the database
+        /// opened again, no migration) it reads as undecided, as the code says: in a full store, its signer, holding the most,
+        /// gives it up before its newer decided texts.
+        /// </summary>
+        [Fact]
+        public async Task ARowWithNoUndecidedFlag_ReadsAsUndecided_AndGivesWayFirst()
+        {
+            EvidenceWatcher.MaxElectionTextsForTests = 4;
+            var restore = SchemeTwo();
+            try
+            {
+                await StartTheChain(3);
+                var start = Tip;
+                await Craft(Ordinary(16).Concat(Stall).Concat(Ordinary(4)));
+                EvidenceWatcher.ForgetForTests();
+                var stall = Tip - 6;
+                ElectionsFrom(start + 10);
+                var (holder, other) = (Signers[1], Signers[2]);
+                await AsValidator(Signers[0], async () =>
+                {
+                    foreach (var rung in new[] { 1, 2, 3 }) await Probe(SignedBy(Passing(stall + 1, rung, 0), holder));
+                    await Probe(SignedBy(Passing(stall + 1, 1, 0), other));
+                    Assert.All(ElectionTexts(), x => Assert.False(x.IsUndecided));
+                    var raw = DbContext.DB_Config.GetCollection(EvidenceWatcher.ElectionCollection);
+                    var doc = raw.FindAll().Single(d => d["Signer"].AsString == holder.Address && d["Rung"].AsInt32 == 1);
+                    Assert.True(doc.Remove("Undecided"));   // as an earlier version wrote it
+                    Assert.True(raw.Update(doc));
+                });
+                EvidenceWatcher.ForgetForTests();
+                DbContext.CloseDB();
+                DbContext.Initialize();
+                await AsValidator(Signers[0], async () =>
+                {
+                    var old = Assert.Single(ElectionTexts(holder), x => x.Rung == 1);
+                    Assert.Null(old.Undecided);
+                    Assert.True(old.IsUndecided);
+                    await Probe(SignedBy(Passing(stall + 1, 2, 0), other));
+                    Assert.Equal(new[] { 2, 3 }, ElectionTexts(holder).Select(x => x.Rung).OrderBy(r => r));
+                    Assert.Equal(2, ElectionTextsOf(other));
+                });
+            }
+            finally { EvidenceWatcher.MaxElectionTextsForTests = null; restore(); }
+        }
+
+        /// <summary>
+        /// Through real block adds: the stall block crafted 199 s before this node takes it (released late) reads undecided for
+        /// the next block's election; one crafted 27 s before this node takes it (on time) reads as this node saw it, a moment's
+        /// wait, so its lone text is refused.
+        /// </summary>
+        [Fact]
+        public async Task TheStallBlockTakenThroughABlockAdd_LateReadsUndecided_OnTimeReadsWhatTheNodeSaw()
+        {
+            await StartTheChain(3);
+            var start = Tip;
+            await Craft(Ordinary(16), ending: 200);
+            ElectionsFrom(start + 10);
+            var late = Tip + 1;
+            foreach (var gap in new[] { 1L, 1L, 1L, 1L }) _datedAfterParent.Enqueue(gap);
+            for (var i = 0; i < 4; i++) Assert.True(await Take(Next()));
+            Assert.True(VreeElection.ArrivalAt(late)!.Value - BlockchainData.GetBlockByHeight(late)!.Timestamp > BlockValidatorService.FutureBlockAllowanceSeconds);
+
+            var onTime = Tip + 1;
+            foreach (var gap in new[] { 170L, 1L, 1L, 1L }) _datedAfterParent.Enqueue(gap);
+            for (var i = 0; i < 4; i++) Assert.True(await Take(Next()));
+            Assert.True(VreeElection.ArrivalAt(onTime)!.Value - BlockchainData.GetBlockByHeight(onTime)!.Timestamp <= BlockValidatorService.FutureBlockAllowanceSeconds);
+
+            var elector = Signers[2];
+            await AsValidator(Signers[0], async () =>
+            {
+                Assert.Null(VreeElection.NeverOpenedRefusal(RungOf(late + 1, 0), out _, out var undecided));
+                Assert.True(undecided);
+                Assert.Contains($"did not stall at {onTime}", VreeElection.NeverOpenedRefusal(RungOf(onTime + 1, 0)));
+                await Probe(SignedBy(RungOf(late + 1, 0), elector));
+                await Probe(SignedBy(RungOf(onTime + 1, 0), elector));
+            });
+            Assert.Equal(late + 1, Assert.Single(ElectionTexts(elector)).EffectiveFromHeight);
+        }
+
+        /// <summary>
+        /// A record that ratifies opened its own rung, whatever this node reads: on a restarted node, at a block the chain moved
+        /// through, a ratified record for rung 20 sizes its epoch's room for rungs up to 20 for every elector.
+        /// </summary>
+        [Fact]
+        public async Task ARatifiedRecordsRoom_CoversItsOwnRung()
+        {
+            const int rung = 20;
+            var restore = SchemeTwo();
+            try
+            {
+                await StartTheChain(3);
+                var start = Tip;
+                await Craft(Ordinary(40));
+                EvidenceWatcher.ForgetForTests();
+                ElectionsFrom(start + 10);
+                var effective = start + 15;
+                var signers = new[] { Signers[1], Signers[2], Signers[3], Casters[3] };
+                await AsValidator(Signers[0], async () =>
+                {
+                    StartupService.SetLastBlock();   // as at a start
+                    Assert.Null(VreeElection.NeverOpenedRefusal(Passing(effective, rung, 0), out var openRung, out _));
+                    Assert.Equal(-1, openRung);
+                    await Probe(RatifiedBy(effective, rung, signers));
+                    var epoch = ElectionTexts().First().Epoch;
+                    Assert.Equal((long)EpochOf(effective).Electors.Count * (rung + 2), EvidenceWatcher.ElectionEpochRoomForTests(epoch));
+                });
+            }
+            finally { restore(); }
+        }
     }
 }
