@@ -277,8 +277,11 @@ namespace VerifiedXCore.Bitcoin.Services
             public string? StartBodyHash;
         }
 
-        /// <summary>Test seam: runs one attempt (contract UID, session, participants, auth) in place of the validator network.</summary>
-        internal static Func<string, string, List<VBTCValidator>, PreSignedLeaderAuth?, Task<DkgAttempt>>? AttemptRunnerForTests;
+        /// <summary>
+        /// Test seam: runs one attempt (contract UID, session, participants, auth, and whether nobody is left out for the upload
+        /// budget) in place of the validator network.
+        /// </summary>
+        internal static Func<string, string, List<VBTCValidator>, PreSignedLeaderAuth?, bool, Task<DkgAttempt>>? AttemptRunnerForTests;
 
         /// <summary>
         /// Attempts per ceremony: each failed attempt drops the participants that caused it, so the participation floor
@@ -417,12 +420,29 @@ namespace VerifiedXCore.Bitcoin.Services
                 }
             }
 
+            // Participants an attempt left out for the Round 2 upload budget (UploadBudgetLeftOutFailure): they failed nothing,
+            // so they are kept apart from the dropped ones. Left out, the floor's whole spare went to them and one ordinary failure
+            // later ended the ceremony. They sit out while the floor holds without them, and come back, sent the whole set, before
+            // a shortfall is declared or the priority fee is paid for.
+            var budgetLeftOut = new Dictionary<string, string>(StringComparer.Ordinal);
+            var sendWholeSet = false;
+            string? ShortfallOf(int count) => count < FrostDkgAttestation.MinParticipants
+                ? $"Only {count} validator(s) remain; a key ceremony needs at least {FrostDkgAttestation.MinParticipants}."
+                : participantShortfall?.Invoke(count);
+
             for (int attempt = 1; attempt <= attempts; attempt++)
             {
                 participants = participants.Where(v => !run.Excluded.ContainsKey(v.ValidatorAddress)).ToList();
-                var shortfall = participants.Count < FrostDkgAttestation.MinParticipants
-                    ? $"Only {participants.Count} validator(s) remain; a key ceremony needs at least {FrostDkgAttestation.MinParticipants}."
-                    : participantShortfall?.Invoke(participants.Count);
+                var running = sendWholeSet ? participants : participants.Where(v => !budgetLeftOut.ContainsKey(v.ValidatorAddress)).ToList();
+                var shortfall = ShortfallOf(running.Count);
+                if (shortfall != null && !sendWholeSet && running.Count < participants.Count)
+                {
+                    sendWholeSet = true;
+                    running = participants;
+                    shortfall = ShortfallOf(running.Count);
+                    LogUtility.Log($"[FROST MPC] Bringing back {budgetLeftOut.Count} validator(s) left out for the Round 2 upload budget, sent the whole set: " +
+                        "without them the ceremony would fall short of its participation floor.", "FrostMPCService.CoordinateDKGCeremony");
+                }
                 if (shortfall != null)
                 {
                     run.Error = run.Excluded.Count == 0 ? shortfall
@@ -438,11 +458,11 @@ namespace VerifiedXCore.Bitcoin.Services
                     : (auth?.ContractUid ?? newContractUid?.Invoke() ?? (rekeyOf == null ? FrostDkgAttestation.NewContractUid(ownerAddress) : FrostDkgAttestation.NewContractUid()));
                 var sessionId = !string.IsNullOrEmpty(auth?.SessionId) ? auth!.SessionId : FrostDkgLeaderAuth.NewSessionId(leaderAddress);
                 LogUtility.Log($"[FROST MPC] DKG attempt {attempt}/{attempts}. Ceremony: {ceremonyId}, Contract: {contractUid}, Session: {sessionId}, " +
-                    $"Validators: {participants.Count}, Threshold: {threshold}%, PreSigned: {auth != null}", "FrostMPCService.CoordinateDKGCeremony");
+                    $"Validators: {running.Count}, Threshold: {threshold}%, PreSigned: {auth != null}", "FrostMPCService.CoordinateDKGCeremony");
 
                 var outcome = AttemptRunnerForTests != null
-                    ? await AttemptRunnerForTests(contractUid, sessionId, participants, auth)
-                    : await RunDkgAttempt(contractUid, sessionId, leaderAddress, participants, threshold, progressCallback, auth, rekeyOf, participantShortfall);
+                    ? await AttemptRunnerForTests(contractUid, sessionId, running, auth, sendWholeSet)
+                    : await RunDkgAttempt(contractUid, sessionId, leaderAddress, running, threshold, progressCallback, auth, rekeyOf, participantShortfall, sendWholeSet);
                 if (outcome.Result != null)
                 {
                     run.Result = outcome.Result;
@@ -464,8 +484,9 @@ namespace VerifiedXCore.Bitcoin.Services
                 // when the ceremony needs them: a validator's word that its places are full is not checked, so the fee is
                 // spent only when leaving out those that asked for it would breach the participation floor and keeping them
                 // meets it. Otherwise they are left out, as any refusal, as a validator that failed a recent ceremony is.
-                bool Breaches(int count) => count < FrostDkgAttestation.MinParticipants || participantShortfall?.Invoke(count) != null;
-                var leftWithout = participants.Count(p => !outcome.Failed.ContainsKey(p.ValidatorAddress));
+                // Those left out for the upload budget count as there: they come back before the floor is breached, at no fee.
+                bool Breaches(int count) => ShortfallOf(count) != null;
+                var leftWithout = running.Count(p => !outcome.Failed.ContainsKey(p.ValidatorAddress)) + (participants.Count - running.Count);
                 if (askedForFee.Count > 0 && payPriorityFee != null && !priorityFeeSent && attempt < attempts
                     && Breaches(leftWithout) && !Breaches(leftWithout + askedForFee.Count))
                 {
@@ -477,6 +498,11 @@ namespace VerifiedXCore.Bitcoin.Services
                 foreach (var (address, reason) in outcome.Failed)
                 {
                     if (feePaid && askedForFee.Contains(address)) continue;
+                    if (reason == UploadBudgetLeftOutFailure && !sendWholeSet)
+                    {
+                        budgetLeftOut[address] = reason;                       // failed nothing: apart, to come back if the floor needs it
+                        continue;
+                    }
                     run.Excluded.TryAdd(address, reason);
                     // Only a fault its own output shows is remembered; any other failure sits out this ceremony only.
                     if (outcome.Proven.Contains(address) && !outcome.Busy.Contains(address))
@@ -490,6 +516,9 @@ namespace VerifiedXCore.Bitcoin.Services
             LogUtility.Log($"[FROST MPC] DKG ceremony {ceremonyId} failed after {run.Attempts} attempt(s): {run.Error}", "FrostMPCService.CoordinateDKGCeremony");
             return run;
         }
+
+        /// <summary>A participant this attempt left out for the Round 2 upload budget (<see cref="LeftOutForTheUploadBudget"/>).</summary>
+        public const string UploadBudgetLeftOutFailure = "does not take its Round 2 set as a manifest, beyond what the ceremony's upload holds";
 
         /// <summary>A validator refused the start: its places are full and the leader has not paid the priority fee (DkgPriorityFee).</summary>
         public const string PriorityFeeNeededFailure = "refused the DKG start: its places are full and a priority fee is needed";
@@ -600,7 +629,8 @@ namespace VerifiedXCore.Bitcoin.Services
             Action<int, int>? progressCallback,
             PreSignedLeaderAuth? preSignedAuth,
             string? rekeyOf = null,
-            Func<int, string?>? participantShortfall = null)
+            Func<int, string?>? participantShortfall = null,
+            bool sendWholeSet = false)
         {
             var attempt = new DkgAttempt();
             try
@@ -663,8 +693,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 // and the rerun goes on without them, but only as many as the participation floor can spare: the rest are sent
                 // the whole set, as before manifests, rather than the ceremony failing while validators run older builds.
                 if (attempt.Failed.Count == 0)
-                    foreach (var address in LeftOutForTheUploadBudget(commitments, pullsRound2, participantShortfall))
-                        attempt.Failed[address] = "does not take its Round 2 set as a manifest, beyond what the ceremony's upload holds";
+                    foreach (var address in LeftOutThisAttempt(commitments, pullsRound2, participantShortfall, sendWholeSet))
+                        attempt.Failed[address] = UploadBudgetLeftOutFailure;
                 if (attempt.Failed.Count > 0)
                 {
                     attempt.Error = $"Round 1 failed for {attempt.Failed.Count} of {validators.Count} validators.";
@@ -1002,6 +1032,14 @@ namespace VerifiedXCore.Bitcoin.Services
             var over = OverRound2UploadBudget(commitments, pullsRound2);
             return over.Count == 0 ? over : over.Take(SpareForTheFloor(commitments.Count, participantShortfall)).ToList();
         }
+
+        /// <summary>
+        /// The participants an attempt leaves out for the Round 2 upload budget (<see cref="LeftOutForTheUploadBudget"/>): none
+        /// once the ceremony has brought those back to meet the floor (<paramref name="sendWholeSet"/>), so nobody is left out again.
+        /// </summary>
+        internal static List<string> LeftOutThisAttempt(IReadOnlyDictionary<string, string> commitments, IReadOnlySet<string> pullsRound2,
+            Func<int, string?>? participantShortfall, bool sendWholeSet) =>
+            sendWholeSet ? new List<string>() : LeftOutForTheUploadBudget(commitments, pullsRound2, participantShortfall);
 
         /// <summary>
         /// How many of <paramref name="count"/> participants can be left out with the rest still meeting the participation floor:
