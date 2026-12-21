@@ -272,8 +272,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                 DropEndedAddressParts(now);
                 if (Used(source.Key, now) >= FailuresPerSourceAMinute) return null;
                 if (source.Shared && Used(OthersKey, now) >= FailuresAMinuteFromOthers) return null;
-                if (part && UsedByAddress(source.Key, source.Exact!, now)
-                    + (_failed.TryGetValue(source.Key, out var counted) && now - counted.WindowStartMs < 60_000 && FirstCheckFailed(counted, source.Exact!) ? 1 : 0) >= FailuresPerAddressAMinute) return null;
+                if (part && FailedByAddress(source.Key, source.Exact!, now) >= FailuresPerAddressAMinute) return null;
                 if (!HasRoomFor(source.Key, now)) return checkedWhenFull ? new Reservation(Uncounted, 0, 0) : null;
                 var sourceWindow = Count(source.Key, now, part ? source.Exact : null, track);
                 var othersWindow = source.Shared ? Count(OthersKey, now) : 0;
@@ -336,7 +335,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                 var now = NowMs();
                 DropEndedAddressParts(now);
                 // Not for an address that has used its own part (its network's, or its own count): that one sent junk.
-                if (network ? UsedByAddress(source.Key, source.Exact!, now) >= FailuresPerAddressAMinute : Used(source.Key, now) >= FailuresPerSourceAMinute) return null;
+                if (network ? FailedByAddress(source.Key, source.Exact!, now) >= FailuresPerAddressAMinute : Used(source.Key, now) >= FailuresPerSourceAMinute) return null;
                 // Counted like any check, so only where the table of sources has room for it.
                 if (!HasRoomFor(source.Key, now)) return null;
                 if (now - through.WindowStartMs >= 60_000) { through.WindowStartMs = now; through.Used = 0; }
@@ -856,6 +855,11 @@ namespace VerifiedXCore.Bitcoin.FROST
             }
             return entry.WindowStartMs;
         }
+
+        /// <summary>An address's failed checks this minute: its part of its network's count, and its first check if that failed.</summary>
+        private static int FailedByAddress(string networkKey, string address, long now) =>
+            UsedByAddress(networkKey, address, now)
+            + (_failed.TryGetValue(networkKey, out var entry) && now - entry.WindowStartMs < 60_000 && FirstCheckFailed(entry, address) ? 1 : 0);
 
         private static int InFlightByAddress(string networkKey, string address, long now) =>
             _failed.TryGetValue(networkKey, out var entry) && now - entry.WindowStartMs < 60_000 && entry.InFlight != null
