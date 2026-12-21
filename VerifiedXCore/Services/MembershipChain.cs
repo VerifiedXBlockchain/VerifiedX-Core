@@ -81,6 +81,26 @@ namespace VerifiedXCore.Services
         /// <summary>The height of the block being judged in this flow, or null.</summary>
         public static long? JudgedHeight => _judged.Value?.Height;
 
+        /// <summary>The block being judged in this flow, or null.</summary>
+        internal static Block? JudgedBlock => _judged.Value;
+
+        /// <summary>
+        /// From Globals.ReportV3RemainderRulesHeight, the anchor shipped in the release when <paramref name="block"/> is the block
+        /// that starts the chain by carrying it (no chain below it, its run beginning with the anchor); else null. That block's
+        /// certificate is the anchor committee's: the casters the anchor names are the ones producing at the chain's start, so
+        /// it is judged by them, downloaded or not. Before, it was the one block a downloaded chain took with no certificate.
+        /// </summary>
+        public static CasterMembershipRecord? AnchorStartedBy(Block? block)
+        {
+            if (block == null || !Configured || block.Height < Globals.ReportV3RemainderRulesHeight || block.Height < Globals.MembershipChainHeight)
+                return null;
+            if (block.MembershipRun is not { Count: > 0 } run || run[0] == null
+                || !string.Equals(run[0].RecordHash, Globals.MembershipAnchorRecordHash, StringComparison.OrdinalIgnoreCase))
+                return null;
+            if (ShippedAnchor() is not { } anchor || ChainBefore(block.Height) != null) return null;
+            return anchor;
+        }
+
         /// <summary>
         /// Marks this flow as judging <paramref name="block"/> until the result is disposed. Every committee read inside it
         /// (the certificate, the transactions' votes and senders) then reads the chain's record, or the election or reset
@@ -258,12 +278,38 @@ namespace VerifiedXCore.Services
         /// </summary>
         public static string? NotStartedRefusal(Block block)
         {
-            if (!Configured || block.Height < Globals.MembershipChainStartRequiredHeight || block.Height - Globals.MembershipChainHeight <= StartWindowBlocks) return null;
+            if (!Configured) return null;
+            // From Globals.ReportV3RemainderRulesHeight, with the anchor shipped in the release so every producer can carry it,
+            // there is no window: a block at the chain's height or past it follows the anchor or carries it. Downloaded
+            // blocks of a window were taken without a certificate, and a peer feeding a fresh node could make them.
+            var noWindow = block.Height >= Globals.ReportV3RemainderRulesHeight && ShippedAnchor() != null;
+            if (noWindow ? block.Height < Globals.MembershipChainHeight
+                    : block.Height < Globals.MembershipChainStartRequiredHeight || block.Height - Globals.MembershipChainHeight <= StartWindowBlocks)
+                return null;
             if (ChainBefore(block.Height) != null) return null;
             if (block.MembershipRun is { Count: > 0 } run && run[0] != null
                 && string.Equals(run[0].RecordHash, Globals.MembershipAnchorRecordHash, StringComparison.OrdinalIgnoreCase))
                 return null;
-            return $"the membership chain has not started {StartWindowBlocks} blocks after block {Globals.MembershipChainHeight}: a block past that follows the anchor record, or carries it";
+            return noWindow
+                ? $"the membership chain has not started: a block from block {Globals.MembershipChainHeight} follows the anchor record, or carries it"
+                : $"the membership chain has not started {StartWindowBlocks} blocks after block {Globals.MembershipChainHeight}: a block past that follows the anchor record, or carries it";
+        }
+
+        /// <summary>
+        /// The anchor record shipped in the release (Globals.MembershipAnchorRecordJson), when it is there and hashes to the
+        /// pinned anchor hash; else null. A release constant: the same on every node of a release.
+        /// </summary>
+        public static CasterMembershipRecord? ShippedAnchor()
+        {
+            var json = Globals.MembershipAnchorRecordJson;
+            if (string.IsNullOrEmpty(json) || string.IsNullOrEmpty(Globals.MembershipAnchorRecordHash)) return null;
+            try
+            {
+                var record = BoundedJson.Parse(json, BoundedJson.ValidatorApi).ToObject<CasterMembershipRecord>();
+                return record != null && string.Equals(record.RecordHash, Globals.MembershipAnchorRecordHash, StringComparison.OrdinalIgnoreCase)
+                    && CasterMembershipStore.ComputeRecordHash(record) == record.RecordHash ? record : null;
+            }
+            catch { return null; }
         }
 
         /// <summary>
@@ -400,7 +446,8 @@ namespace VerifiedXCore.Services
                 var run = new List<CasterMembershipRecord>();
                 if (head == null)
                 {
-                    prev = CasterMembershipStore.GetSince(-1).FirstOrDefault(r => string.Equals(r.RecordHash, Globals.MembershipAnchorRecordHash, StringComparison.OrdinalIgnoreCase));
+                    prev = CasterMembershipStore.GetSince(-1).FirstOrDefault(r => string.Equals(r.RecordHash, Globals.MembershipAnchorRecordHash, StringComparison.OrdinalIgnoreCase))
+                        ?? ShippedAnchor(); // the copy the release ships, for a node that never received it
                     if (prev == null) return; // this node does not hold the anchor: another producer starts the chain
                     run.Add(prev);
                     block.MembershipRun = run;

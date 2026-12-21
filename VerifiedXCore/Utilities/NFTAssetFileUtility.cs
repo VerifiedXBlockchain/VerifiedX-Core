@@ -156,28 +156,43 @@ namespace VerifiedXCore.Utilities
             }
         }
 
+        /// <summary>The asset name a vBTC contract's built-in logo goes by.</summary>
+        public const string DefaultVBTCLogoName = "defaultvBTC.png";
+
         /// <summary>
-        /// Copies the built-in defaultvBTC.png into the smart contract's local asset folder
-        /// (DBs/Assets*/{scUID}/) so the token has its image on disk without any beacon download.
-        /// Used while Globals.VBTCDefaultAssetOnly is true.
+        /// Makes sure the built-in defaultvBTC.png is on disk, kept once outside the per-contract asset folders, so the
+        /// token has its image without any beacon download. Nothing is written into the contract's own asset folder (that
+        /// folder's bytes count towards the room every asset download shares): <see cref="NFTAssetPath"/> gives the shared
+        /// logo for a vBTC contract that has no copy of its own. Copies earlier builds wrote into a contract's folder are
+        /// left as they are and still found first. Used while Globals.VBTCDefaultAssetOnly is true.
         /// </summary>
         public static async Task<bool> AssociateDefaultVBTCLogo(string scUID)
         {
             try
             {
-                var source = GetvBTCDefaultLogoLocation();
-                if (!File.Exists(source))
+                if (!File.Exists(GetvBTCDefaultLogoLocation()))
                     await GeneratevBTCDefaultLogo();
-
-                var dest = CreateNFTAssetPath("defaultvBTC.png", scUID);
-                if (!File.Exists(dest))
-                    File.Copy(source, dest);
-
                 return true;
             }
             catch (Exception ex)
             {
                 ErrorLogUtility.LogError(ex.ToString(), "NFTAssetFileUtility.AssociateDefaultVBTCLogo()");
+                return false;
+            }
+        }
+
+        /// <summary>Whether <paramref name="scUID"/> is a vBTC V2 contract this node knows: its record, or a local contract with the tokenization feature.</summary>
+        private static bool IsVbtcContract(string scUID)
+        {
+            try
+            {
+                if (Bitcoin.Models.VBTCContractV2.GetContract(scUID) != null) return true;
+                var sc = SmartContractMain.SmartContractData.GetSmartContract(scUID);
+                return sc?.Features?.Exists(x => x.FeatureName == FeatureName.TokenizationV2) == true;
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError(ex.ToString(), "NFTAssetFileUtility.IsVbtcContract()");
                 return false;
             }
         }
@@ -356,6 +371,9 @@ namespace VerifiedXCore.Utilities
                         {
                             var originPath = CreateNFTAssetPath(asset, scUID);
                             var thumbsPath = CreateNFTAssetPath(asset, scUID, true);
+                            // A vBTC contract's built-in logo is kept outside its folder (AssociateDefaultVBTCLogo).
+                            if (!File.Exists(originPath) && NFTAssetPath(asset, scUID) is var found && found != "NA")
+                                originPath = found;
 
                             if (File.Exists(originPath))
                             {
@@ -441,9 +459,14 @@ namespace VerifiedXCore.Utilities
             
         }
         /// <summary>The per-contract asset folder (with trailing separator). scUID must already be stripped of ':'.</summary>
+        /// <summary>Test seam: the folder the contracts' asset folders are made in (null: the node's own).</summary>
+        internal static string? AssetRootForTests;
+
         private static string AssetFolder(string scUidFolder)
         {
             var assetLocation = Globals.IsTestNet != true ? "Assets" : "AssetsTestNet";
+            if (AssetRootForTests != null)
+                return AssetRootForTests + assetLocation + Path.DirectorySeparatorChar + scUidFolder + Path.DirectorySeparatorChar;
             if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
             {
                 string homeDirectory = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
@@ -542,6 +565,13 @@ namespace VerifiedXCore.Utilities
                 if (fileExist)
                 {
                     return newPath;
+                }
+                // A vBTC contract's built-in logo is kept once, outside the contract folders (AssociateDefaultVBTCLogo).
+                if (!getThumbs && fileName == DefaultVBTCLogoName && IsVbtcContract(scUID))
+                {
+                    var shared = GetvBTCDefaultLogoLocation();
+                    if (File.Exists(shared))
+                        return shared;
                 }
             }
             catch (Exception ex)

@@ -122,8 +122,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 {
                     if (!BtcReport.TryParse(tx.Data, out var stalled, out var parseReason) || stalled == null)
                         return (false, parseReason ?? "The stalled Bitcoin report does not parse.");
-                    // One copy of a stalled report waits in the mempool, as one of a report does.
-                    if (admission && CopyInMempool(tx, stalled.Hash(), height))
+                    // One copy of a stalled report waits in the mempool, as one of a report does; under the evidence rule one
+                    // report of a block, replaced only by one bringing more signers with no credit yet (checked before it is verified).
+                    if (admission && (BtcReportOutage.EvidenceRule(height) ? !HeldInMempool(tx) && StalledCoverInMempool(tx, stalled, height) : CopyInMempool(tx, stalled.Hash(), height)))
                         return (false, "This stalled Bitcoin report is already in the mempool.");
                     var refusal = BtcReportOutage.Refusal(stalled, height, tx.Timestamp);
                     if (refusal != null)
@@ -161,19 +162,33 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 case TransactionType.VBTC_V2_BURN_ATTESTATION:
                 {
                     var attested = VerifiedXCore.Bitcoin.Services.BurnAttestations.Parse(tx.Data, height);
+                    // A copy of a held attestation is refused before its signatures are checked, as a report's is: anyone
+                    // can wrap one waiting to be mined anew, and each copy carried a signature check per seat.
+                    if (admission && attested != null && BurnAttestationInMempool(attested.Claim.BurnHash, attested.Claim.BurnType, tx.Hash))
+                        return (false, "An attestation of this burn is already in the mempool.");
                     if (VerifiedXCore.Bitcoin.Services.BurnAttestations.Refusal(attested, height) is { } refusal)
                         return (false, $"Burn attestation refused: {refusal}");
-                    if (admission && BurnAttestationInMempool(attested!.Claim.BurnHash, attested.Claim.BurnType, tx.Hash))
-                        return (false, "An attestation of this burn is already in the mempool.");
                     return (true, "Transaction has been verified.");
                 }
                 case TransactionType.FINALITY_VOTES:
                 {
                     var votes = VerifiedXCore.Services.Finality.Parse(tx.Data, height);
+                    // A vote already held is refused before any vote is checked, as a report's copy is: a held
+                    // transaction's votes wrapped anew, or some of them, carried a signature check each.
+                    if (admission && votes != null && FinalityVotesInMempool(votes, tx.Hash))
+                        return (false, "A vote this transaction carries is already in the mempool.");
                     if (VerifiedXCore.Services.Finality.Refusal(votes, height) is { } refusal)
                         return (false, $"Finality votes refused: {refusal}");
-                    if (admission && FinalityVotesInMempool(votes!, tx.Hash))
-                        return (false, "A vote this transaction carries is already in the mempool.");
+                    return (true, "Transaction has been verified.");
+                }
+                case TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL:
+                {
+                    var control = BtcWithdrawals.ParseExitControl(tx.Data, height);
+                    // One control of a burn waits in the mempool; a copy is refused before its signature is checked.
+                    if (admission && control != null && BtcWithdrawals.ExitControlInMempool(control.BurnHash, tx.Hash))
+                        return (false, "A control of this burn's exit is already in the mempool.");
+                    if (BtcWithdrawals.ExitControlRefusal(control, height) is { } refusal)
+                        return (false, $"Exit control refused: {refusal}");
                     return (true, "Transaction has been verified.");
                 }
                 default:
@@ -193,6 +208,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (tx.TransactionType == TransactionType.FINALITY_VOTES)
                 return VerifiedXCore.Services.Finality.Parse(tx.Data, (Globals.LastBlock?.Height ?? 0) + 1) is { } votes && FinalityVotesInMempool(votes, tx.Hash)
                     ? "A vote this transaction carries is already in the mempool." : null;
+            // One control of a burn's exit waits in the mempool, as one attestation of a burn does.
+            if (tx.TransactionType == TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL)
+                return BtcWithdrawals.ParseExitControl(tx.Data, (Globals.LastBlock?.Height ?? 0) + 1) is { } control && BtcWithdrawals.ExitControlInMempool(control.BurnHash, tx.Hash)
+                    ? "A control of this burn's exit is already in the mempool." : null;
             // One attestation of a burn waits in the mempool: two copies arriving together both passed the check before it.
             if (tx.TransactionType == TransactionType.VBTC_V2_BURN_ATTESTATION)
                 return VerifiedXCore.Bitcoin.Services.BurnAttestations.Parse(tx.Data, (Globals.LastBlock?.Height ?? 0) + 1) is { } burn
@@ -200,7 +219,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     ? "An attestation of this burn is already in the mempool." : null;
             if (ReportHashOf(tx) is not { } reportHash)
                 return null;
-            if (CopyInMempool(tx, reportHash, (Globals.LastBlock?.Height ?? 0) + 1))
+            var next = (Globals.LastBlock?.Height ?? 0) + 1;
+            if (tx.TransactionType == TransactionType.VBTC_V2_BTC_STALLED_REPORT && BtcReportOutage.EvidenceRule(next))
+                return BtcReport.TryParse(tx.Data, out var stalled, out _) && stalled != null && StalledCoverInMempool(tx, stalled, next)
+                    ? "This stalled Bitcoin report is already in the mempool." : null;
+            if (CopyInMempool(tx, reportHash, next))
                 return tx.TransactionType switch
                 {
                     TransactionType.VBTC_V2_BTC_REPORT => "This Bitcoin report is already in the mempool.",
@@ -217,8 +240,56 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         internal static void DropCopiesReplacedBy(Transaction tx)
         {
-            if (ReportHashOf(tx) is { } reportHash)
-                DropOtherCopies(tx, reportHash);
+            if (ReportHashOf(tx) is not { } reportHash) return;
+            if (tx.TransactionType == TransactionType.VBTC_V2_BTC_STALLED_REPORT && BtcReportOutage.EvidenceRule((Globals.LastBlock?.Height ?? 0) + 1))
+            {
+                DropOtherStalledOfTheBlock(tx);
+                return;
+            }
+            DropOtherCopies(tx, reportHash);
+        }
+
+        /// <summary>The covering (BtcReportOutage.CoverageKey) of a pooled stalled report on the state as it stands, or null.</summary>
+        private static string? CoverOf(Transaction tx, AttestationMetaRow meta) =>
+            BtcReport.TryParse(tx.Data, out var report, out _) && report != null ? BtcReportOutage.CoverageKey(meta, report) : null;
+
+        /// <summary>
+        /// Under the evidence rule: whether the mempool holds another stalled report of the same block that brings at least as
+        /// many signers with no credit yet. Without signature checks, so a flood of variants of one block costs a node one
+        /// full check each only while each brings more; the honest record, with most honest seats, is taken at once.
+        /// </summary>
+        private static bool StalledCoverInMempool(Transaction tx, BtcReport report, long height)
+        {
+            try
+            {
+                var meta = BtcAttestStore.GetMeta();
+                if (meta == null) return false;
+                var cover = BtcReportOutage.CoverageKey(meta, report);
+                var brings = BtcReportOutage.FreshSignerCount(report, height);
+                foreach (var other in TransactionData.GetPool().Find(x => x.TransactionType == TransactionType.VBTC_V2_BTC_STALLED_REPORT).ToList())
+                {
+                    if (string.Equals(other.Hash, tx.Hash, StringComparison.Ordinal)) continue;
+                    if (!BtcReport.TryParse(other.Data, out var held, out _) || held == null) continue;
+                    if (BtcReportOutage.CoverageKey(meta, held) == cover && BtcReportOutage.FreshSignerCount(held, height) >= brings) return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        /// <summary>Takes out the other stalled reports of the same block once one that brings more is in the mempool.</summary>
+        private static void DropOtherStalledOfTheBlock(Transaction tx)
+        {
+            try
+            {
+                var meta = BtcAttestStore.GetMeta();
+                if (meta == null || CoverOf(tx, meta) is not { } cover) return;
+                var pool = TransactionData.GetPool();
+                foreach (var other in pool.Find(x => x.TransactionType == TransactionType.VBTC_V2_BTC_STALLED_REPORT).ToList())
+                    if (!string.Equals(other.Hash, tx.Hash, StringComparison.Ordinal) && CoverOf(other, meta) == cover)
+                        pool.DeleteManySafe(x => x.Hash == other.Hash);
+            }
+            catch { }
         }
 
         /// <summary>The hash of the report or rewind <paramref name="tx"/> carries; null for any other transaction.</summary>
@@ -527,15 +598,59 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public readonly HashSet<string> AttestedBurns = new(StringComparer.Ordinal);
             /// <summary>The finality votes this block carries ("target epoch|voter").</summary>
             public readonly HashSet<string> FinalityVotes = new(StringComparer.Ordinal);
+            /// <summary>The S3C vaults a move request or re-key of this block names, each with its owner before the block.</summary>
+            public readonly Dictionary<string, string> MovingVaults = new(StringComparer.Ordinal);
+            /// <summary>The contracts a transaction of this block may give a new owner.</summary>
+            public readonly HashSet<string> OwnerChangedContracts = new(StringComparer.Ordinal);
+            /// <summary>The addresses a reserve callback or recovery of this block may move contracts away from.</summary>
+            public readonly HashSet<string> OwnersMovingAway = new(StringComparer.Ordinal);
+            /// <summary>The burns a holder's exit control of this block names.</summary>
+            public readonly HashSet<string> ControlledBurns = new(StringComparer.Ordinal);
+            /// <summary>The burns an exit to Bitcoin of this block redeems.</summary>
+            public readonly HashSet<string> ExitedBurns = new(StringComparer.Ordinal);
         }
 
         public const string OneReportReason = "A block carries at most one Bitcoin report or rewind.";
         public const string OneBumpReason = "A block carries at most one fee bump for a withdrawal.";
+        public const string OneMoveReason = "A block carries at most one move request or re-key for a vault.";
         public const string OneRekeyReason = "A block carries at most one re-key for a vault.";
         public const string OneBurnAttestationReason = "A block carries at most one attestation of a burn.";
         public const string OneFinalityVoteReason = "A block carries a voter's vote for a checkpoint at most once.";
         public const string OneBookingReason = "A block books a payment at most once.";
         public const string RequestOnceReason = "A block mines or books a withdrawal request's part on a vault at most once.";
+        public const string MoveAndOwnerChangeReason = "A block does not carry an S3C vault's move request or re-key beside a change of its owner, or the start of one.";
+        public const string ExitControlOnceReason = "A block carries at most one control of a burn's exit, and none beside the burn's exit itself.";
+
+        /// <summary>
+        /// What a transaction may change of who owns contracts within its block, as block apply runs it: one contract's owner (a
+        /// Transfer() or TokenContractOwnerChange() call, or a sale's completion), or one contract's start of changing hands (a
+        /// sale's start, which names its next owner and locks it: an S3C vault's move and re-key are refused from then), or every
+        /// contract of an address (a reserve account's callback or recovery). Both null for any other transaction.
+        /// </summary>
+        internal static (string? Contract, string? AllOf) OwnerChangeOf(Transaction tx, long height)
+        {
+            try
+            {
+                if (tx.TransactionType == TransactionType.RESERVE)
+                {
+                    var function = (string?)ConsensusData.ParseObjectNoDates(tx.Data, height)["Function"];
+                    return function is "CallBack()" or "Recover()" ? (null, tx.FromAddress) : (null, null);
+                }
+                if (tx.TransactionType == TransactionType.NFT_SALE)
+                {
+                    var data = ConsensusData.ParseObjectNoDates(tx.Data, height);
+                    var function = (string?)data["Function"];
+                    return function is "Sale_Complete()" or "M_Sale_Complete()" or "Sale_Start()" or "M_Sale_Start()"
+                        ? (Vault(data["ContractUID"]?.ToObject<string?>()), null) : (null, null);
+                }
+                // From OwnerChangeTypesHeight only in a transaction whose functions block apply runs: the same text in a plain
+                // payment's Data changes nothing.
+                if (height >= Globals.OwnerChangeTypesHeight && !LedgerIntegrityRules.ContractFunctionTypes.Contains(tx.TransactionType)) return (null, null);
+                var (called, contract) = LedgerIntegrityRules.DispatchedCall(tx.Data, height);
+                return called is "Transfer()" or "TokenContractOwnerChange()" && !string.IsNullOrEmpty(contract) ? (Vault(contract), null) : (null, null);
+            }
+            catch (Exception) { return (null, null); }   // a transaction whose data does not read changes no owner when applied
+        }
 
         /// <summary>
         /// The same holds for fee bumps of one withdrawal: each is judged against the withdrawal's newest transaction
@@ -543,6 +658,51 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public static (bool Ok, string Reason) TryRegister(Transaction tx, State state)
         {
+            // From the S3C vault move height, an S3C vault's move request or re-key is judged against its owner before the block
+            // (the move's owner, the proof's), and a change of that owner applied first in the block made the re-key apply as
+            // refused: accepted by validation, its key never recorded. The two do not share a block; the first in it stays.
+            var next = (Globals.LastBlock?.Height ?? 0) + 1;
+            if (BtcVaultKeys.MoveActive(next))
+            {
+                var moving = tx.TransactionType == TransactionType.VBTC_V2_S3C_VAULT_MOVE ? BtcVaultKeys.MoveVaultOf(tx)
+                    : tx.TransactionType == TransactionType.VBTC_V2_VAULT_REKEY && BtcRekey.TryParse(tx.Data, out var r, out _) && r != null ? r.ContractUID : null;
+                if (!string.IsNullOrEmpty(moving) && VerifiedXCore.Bitcoin.Services.VBTCChainView.GetVault(moving) is { } vault && vault.Feature.IsS3C)
+                {
+                    var uid = Vault(moving);
+                    if (state.OwnerChangedContracts.Contains(uid) || state.OwnersMovingAway.Contains(vault.OwnerAddress ?? ""))
+                        return (false, MoveAndOwnerChangeReason);
+                    state.MovingVaults[uid] = vault.OwnerAddress ?? "";
+                }
+                else
+                {
+                    var (contract, allOf) = OwnerChangeOf(tx, next);
+                    if (contract != null)
+                    {
+                        if (state.MovingVaults.ContainsKey(contract)) return (false, MoveAndOwnerChangeReason);
+                        state.OwnerChangedContracts.Add(contract);
+                    }
+                    if (!string.IsNullOrEmpty(allOf))
+                    {
+                        if (state.MovingVaults.ContainsValue(allOf)) return (false, MoveAndOwnerChangeReason);
+                        state.OwnersMovingAway.Add(allOf);
+                    }
+                }
+            }
+            // Each control is judged against the burn's exit and controls before the block: a second, or the burn's exit beside it,
+            // would find what the first changed (a cancelled burn's exit is refused; a rate below one just asked for).
+            if (BtcWithdrawals.ExitControlActive((Globals.LastBlock?.Height ?? 0) + 1))
+            {
+                if (tx.TransactionType == TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL)
+                {
+                    var burn = VerifiedXCore.Bitcoin.Models.VBTCBridgeBtcExitState.NormalizeBurn(BtcWithdrawals.ParseExitControl(tx.Data, (Globals.LastBlock?.Height ?? 0) + 1)?.BurnHash ?? tx.Hash);
+                    return !state.ExitedBurns.Contains(burn) && state.ControlledBurns.Add(burn) ? (true, "") : (false, ExitControlOnceReason);
+                }
+                if (BtcWithdrawals.ExitBurnOf(tx) is { Length: > 0 } exited)
+                {
+                    if (state.ControlledBurns.Contains(exited)) return (false, ExitControlOnceReason);
+                    state.ExitedBurns.Add(exited);
+                }
+            }
             // Each votes transaction is judged against a state without this block's other votes: a voter and target once a block.
             if (tx.TransactionType == TransactionType.FINALITY_VOTES)
             {
@@ -564,6 +724,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 var bumped = BtcWithdrawals.FeeBumpRef(tx);
                 return bumped == null || state.BumpedWithdrawals.Add(bumped) ? (true, "") : (false, OneBumpReason);
+            }
+            // A move request is judged against the vault's key before the block, as a re-key is: a second, or a re-key of
+            // the same vault in the same block, would find the key the first one changed (a new set would refuse a re-key
+            // made for the old one). One of either a vault a block.
+            if (tx.TransactionType == TransactionType.VBTC_V2_S3C_VAULT_MOVE)
+            {
+                var moved = BtcVaultKeys.MoveVaultOf(tx) ?? tx.Hash;
+                return state.RekeyedVaults.Add(moved) ? (true, "") : (false, OneMoveReason);
             }
             // Each re-key is judged against the vault's key before the block; a second would find it replaced.
             if (tx.TransactionType == TransactionType.VBTC_V2_VAULT_REKEY)
@@ -617,7 +785,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             foreach (var tx in approved)
             {
                 // Reports, rewinds and re-keys share one system name and carry no nonce: one held back says nothing of the others.
-                var hasSender = !string.IsNullOrEmpty(tx.FromAddress) && !BtcAttestTx.IsAttestationType(tx.TransactionType);
+                // Nor do private transactions (Privacy.PrivateTransactionTypes.CutSender).
+                var hasSender = !string.IsNullOrEmpty(Privacy.PrivateTransactionTypes.CutSender(tx)) && !BtcAttestTx.IsAttestationType(tx.TransactionType);
                 if (hasSender && blockedSenders.Contains(tx.FromAddress)) continue;
                 if (TryRegister(tx, state).Ok) result.Add(tx);
                 else if (hasSender) blockedSenders.Add(tx.FromAddress);

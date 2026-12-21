@@ -347,6 +347,17 @@ namespace VerifiedXCore.P2P
             return Math.Max(Globals.LastBlock.Height, _MaxHeight);
         }
 
+        /// <summary>
+        /// The height the network has reached as <paramref name="reported"/> (each peer's own answer) says: the highest
+        /// that at least two peers report, or the one peer's when only one reports; -1 when none does. A height only one
+        /// of several peers claims is not taken as the network's, so one peer cannot make the others look behind.
+        /// </summary>
+        public static long NetworkHeight(IEnumerable<long> reported)
+        {
+            var highest = reported.Where(h => h >= 0).OrderByDescending(h => h).Take(2).ToList();
+            return highest.Count == 0 ? -1 : highest[highest.Count - 1];
+        }
+
         #endregion
 
         #region Hub Dispose
@@ -443,6 +454,7 @@ namespace VerifiedXCore.P2P
                 hubConnection = new HubConnectionBuilder().WithBoundedReplies()
                        .WithUrl(url, options =>
                        {
+                           options.Transports = HubTransports.Allowed;
                            options.StayAtItsHost();
                        })                       
                        .Build();
@@ -659,7 +671,11 @@ namespace VerifiedXCore.P2P
                 var url = "http://" + peerIP + ":" + Globals.Port + "/blockchain";
                 // Runs inside the asking peer's hub call: bounded, and the connection closed, or the call held its slot
                 // for as long as the peer did not answer and the connection stayed open after it.
-                await using var connection = new HubConnectionBuilder().WithBoundedReplies().WithUrl(url, options => options.StayAtItsHost()).Build();
+                await using var connection = new HubConnectionBuilder().WithBoundedReplies().WithUrl(url, options =>
+                {
+                    options.Transports = HubTransports.Allowed;
+                    options.StayAtItsHost();
+                }).Build();
                 string response = "";
                 using var cts = new CancellationTokenSource(ConnectCallTimeout);
                 await connection.StartAsync(cts.Token);
@@ -833,6 +849,9 @@ namespace VerifiedXCore.P2P
         #endregion
 
         #region Get Block
+        /// <summary>How long a peer has to answer a request for one block. Test seam.</summary>
+        internal static int BlockRequestTimeoutMs = 10_000;
+
         public static async Task<Block> GetBlock(long height, NodeInfo node) //base example
         {
             //if (Interlocked.Exchange(ref node.IsSendingBlock, 1) != 0)
@@ -843,7 +862,7 @@ namespace VerifiedXCore.P2P
             Block Block = null;
             try
             {
-                var source = new CancellationTokenSource(10000);
+                var source = new CancellationTokenSource(BlockRequestTimeoutMs);
                 Block = await node.Connection.InvokeCoreAsync<Block>("SendBlock", args: new object?[] { height - 1 }, source.Token);
                 if (Block != null)
                 {
@@ -860,6 +879,9 @@ namespace VerifiedXCore.P2P
                 {
                     node.TotalDataSent += blockSize;
                     node.SendingBlockTime += (DateTime.Now - startTime).Milliseconds;
+                    // An answer that took more than half the time allowed: the peer is passed over for a while (BlockDownloadService).
+                    if ((DateTime.Now - startTime).TotalMilliseconds > BlockRequestTimeoutMs / 2)
+                        node.SlowAnswerUntil = TimeUtil.GetTime() + BlockDownloadService.NO_PROGRESS_EXIT_SECONDS;
                 }
             }
 
@@ -1137,6 +1159,7 @@ namespace VerifiedXCore.P2P
                     options.Headers.Add("walver", Globals.CLIVersion);
                     options.Headers.Add("uplReq", uplReq);
                     options.Headers.Add("dwnlReq", dwnlReq);
+                    options.Transports = HubTransports.Allowed;
                     // The beacon is named by whoever sent the NFT: no redirect, and never this machine (BeaconClient.NewBeaconHandler).
                     options.StayAtItsHost(refuseLocalOnly: true);
                 })
@@ -1241,6 +1264,7 @@ namespace VerifiedXCore.P2P
                     options.Headers.Add("walver", Globals.CLIVersion);
                     options.Headers.Add("uplReq", uplReq);
                     options.Headers.Add("dwnlReq", dwnlReq);
+                    options.Transports = HubTransports.Allowed;
                     // The beacon is named by whoever sent the NFT: no redirect, and never this machine (BeaconClient.NewBeaconHandler).
                     options.StayAtItsHost(refuseLocalOnly: true);
                 })
@@ -1501,9 +1525,12 @@ namespace VerifiedXCore.P2P
                 Reference = beaconRef
             };
 
+            // Every name is checked before the beacon is asked; the contract's folder is made by the download that saves
+            // an asset in it, once the node's asset storage has room for it (BeaconClient.Receive_New).
             foreach (var asset in bdd.Assets)
             {
-                var path = NFTAssetFileUtility.CreateNFTAssetPath(asset, bdd.SmartContractUID);
+                if (!NFTAssetFileUtility.TryResolveAssetPath(asset, bdd.SmartContractUID, false, out _))
+                    throw new ArgumentException($"Unsafe NFT asset path refused. File: '{asset}', Contract: '{bdd.SmartContractUID}'");
             }
 
             foreach (var locator in locators)

@@ -258,6 +258,64 @@ namespace VerifiedXCore.Tests
             return tx;
         }
 
+        /// <summary>
+        /// A lock from a sender without the vBTC is refused for its balance before the Bitcoin already locked is summed over
+        /// every open lock: the balance is the sender's own row, the sum reads the whole bridge.
+        /// </summary>
+        [Fact]
+        public async Task ALockFromASenderWithoutTheVbtc_IsRefusedForItsBalance_BeforeTheCeilingIsRead()
+        {
+            var other = new PrivateKey("secp256k1");
+            var otherPub = "04" + Convert.ToHexString(other.publicKey().toString()).ToLowerInvariant();
+            var otherAddress = AccountData.GetHumanAddress(otherPub);
+            StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = otherAddress, Balance = 100M, Nonce = 0 });
+
+            var overTheCeiling = LockFrom(other, otherPub, otherAddress, 60_000_000); // 1.5 + 0.6 > 2, and it holds no vBTC
+            foreach (var (ok, why) in new[] { await InBlock(overTheCeiling, Height + 1), await TransactionValidatorService.VerifyTX(overTheCeiling) })
+            {
+                Assert.False(ok);
+                Assert.Contains("Insufficient vBTC balance", why);
+                Assert.DoesNotContain(BridgeLockCeiling.CeilingPrefix, why);
+            }
+            // The holder of the vBTC is still held to the ceiling.
+            var (held, heldWhy) = await InBlock(Lock(60_000_000), Height + 1);
+            Assert.False(held);
+            Assert.Contains(BridgeLockCeiling.CeilingPrefix, heldWhy);
+        }
+
+        /// <summary>
+        /// The Bitcoin locked is summed once for each state of the lock store: kept while the tip and the store stand, read
+        /// again once the store's writer writes a lock, the store is replaced, or the tip moves.
+        /// </summary>
+        [Fact]
+        public void TheLockedTotal_IsReadOnceForEachStateOfTheLocks()
+        {
+            Assert.Equal(150_000_000, BridgeLockCeiling.LockedSats());
+            // A row put there by anything but the store's writer is not seen until the store's state moves: the figure is kept.
+            Locked("not-through-the-writer", 10_000_000);
+            Assert.Equal(150_000_000, BridgeLockCeiling.LockedSats());
+
+            // A draw through the store's writer: read again.
+            Assert.True(VBTCBridgeLockState.ApplyPartialUnlock("old-1", 0.5M, 50_000_000));
+            Assert.Equal(100_000_000 + 10_000_000, BridgeLockCeiling.LockedSats());
+            // A lock inserted by apply: read again.
+            var lockTx = new Transaction { Hash = "lock-tx", FromAddress = _holder, Timestamp = 1 };
+            Assert.Equal(VBTCBridgeLockState.LockInsert.Inserted,
+                VBTCBridgeLockState.InsertFromLockTx(lockTx, Contract, "applied", 0.2M, 20_000_000, "0x" + new string('1', 40), Height + 1));
+            Assert.Equal(130_000_000, BridgeLockCeiling.LockedSats());
+
+            // The store replaced (a wipe or a restore marks it so): read again.
+            Locked("restored", 1_000_000);
+            Assert.Equal(130_000_000, BridgeLockCeiling.LockedSats());
+            VBTCBridgeLockState.NoteChanged();
+            Assert.Equal(131_000_000, BridgeLockCeiling.LockedSats());
+
+            // A new tip: read again.
+            Locked("next-block", 2_000_000);
+            Globals.LastBlock = new Block { Height = Height + 1, Hash = "next" };
+            Assert.Equal(133_000_000, BridgeLockCeiling.LockedSats());
+        }
+
         [Fact]
         public async Task WithNoSeatsInForce_FromTheHeight_NoLockIsTaken()
         {

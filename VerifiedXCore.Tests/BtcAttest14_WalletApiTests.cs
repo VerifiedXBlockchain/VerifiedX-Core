@@ -441,6 +441,32 @@ namespace VerifiedXCore.Tests
 
         // ── The wallet's own records and the node's browser wallet ──────────────────────────────────────────
 
+        /// <summary>
+        /// The wallet's record of a vault keeps its newest withdrawals only (VBTCContractV2.MaxWithdrawalHistory): it is one
+        /// document written during block apply, and a vault with many withdrawals grew it past the size a document can be
+        /// written at. One more paid withdrawal on a full history drops the oldest entry and lists the new one last.
+        /// </summary>
+        [Fact]
+        public async Task TheWalletsRecordOfAVault_KeepsItsNewestWithdrawals()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1);
+            await Deposit(vault.Script, 150_000);
+            VBTCContractV2.SaveContract(new VBTCContractV2
+            {
+                SmartContractUID = vault.Uid, OwnerAddress = Minter.Address, DepositAddress = vault.Address, ValidatorAddressesSnapshot = new List<string>(),
+                WithdrawalHistory = Enumerable.Range(0, VBTCContractV2.MaxWithdrawalHistory).Select(i => new VBTCWithdrawalHistory { RequestHash = $"old{i:D4}", Amount = 0.0001M }).ToList(),
+            });
+
+            var paid = await Request(vault.Uid, 0.001M);
+            await Confirm(Row(paid, vault.Uid).Pins[0].TxHex);
+            var history = VBTCContractV2.GetContract(vault.Uid)!.WithdrawalHistory;
+            Assert.Equal(VBTCContractV2.MaxWithdrawalHistory, history.Count);
+            Assert.Equal(paid.Hash, history[^1].RequestHash);
+            Assert.DoesNotContain(history, h => h.RequestHash == "old0000");               // the oldest dropped
+            Assert.Contains(history, h => h.RequestHash == "old0001");
+        }
+
         [Fact]
         public async Task TheWalletsRecordOfAVault_FollowsWhatTheChainDid()
         {
@@ -564,6 +590,38 @@ namespace VerifiedXCore.Tests
             var (ok, why) = await Verify(signed, Tip + 1);
             Assert.False(ok);
             Assert.Equal($"The withdrawal's Bitcoin address is not an address on this network: {NotAnAddress}", why);
+        }
+
+        /// <summary>
+        /// From WithdrawalMinimumHeight a request takes at least BtcWithdrawals.MinRequestSats from each watched vault. Both raw
+        /// builders refuse one below it before anything is signed (the chain would refuse it after), and build one at it.
+        /// </summary>
+        [Fact]
+        public async Task FromTheMinimumHeight_TheRawWithdrawalBuilders_RefuseARequestBelowTheMinimum_BeforeItIsSigned()
+        {
+            var prior = Globals.WithdrawalMinimumHeight;
+            try
+            {
+                await Start();
+                var vault = await CreateVault(H1 + 1);
+                await Deposit(vault.Script, 150_000);
+                Globals.WithdrawalMinimumHeight = Tip + 1;
+
+                async Task<JObject> Single(decimal amount) => JObject.Parse(await _api.GetRawRequestWithdrawalTxData(new VBTCWithdrawalPayload
+                    { SmartContractUID = vault.Uid, RequestorAddress = Minter.Address, BTCAddress = BtcDest, Amount = amount, FeeRate = 10 }));
+                async Task<JObject> Multi(decimal amount) => JObject.Parse(await _api.GetRawRequestWithdrawalMultiTxData(new VBTCWithdrawalMultiRawPayload
+                    { RequestorAddress = Minter.Address, BTCAddress = BtcDest, TotalAmount = amount, FeeRate = 10 }));
+                foreach (var build in new Func<decimal, Task<JObject>>[] { Single, Multi })
+                {
+                    var refused = await build(0.00009999M);
+                    Assert.False((bool)refused["Success"]!, refused.ToString());
+                    Assert.Contains("at least 10000 sats from each vault", (string)refused["Message"]!);
+                    Assert.Null(refused["Hash"]);
+                    var atMinimum = await build(0.0001M);
+                    Assert.True((bool)atMinimum["Success"]!, atMinimum.ToString());
+                }
+            }
+            finally { Globals.WithdrawalMinimumHeight = prior; }
         }
 
         /// <summary>

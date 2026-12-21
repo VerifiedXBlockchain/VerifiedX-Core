@@ -3,15 +3,18 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Numerics;
+using System.Threading.Tasks;
 using Nethereum.ABI;
 using Nethereum.Util;
 using Newtonsoft.Json.Linq;
+using VerifiedXCore.Bitcoin.Models;
 using VerifiedXCore.Bitcoin.Services;
 using VerifiedXCore.Data;
 using VerifiedXCore.EllipticCurve;
 using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
 using VerifiedXCore.Utilities;
+using Xunit;
 
 namespace VerifiedXCore.Tests
 {
@@ -35,6 +38,7 @@ namespace VerifiedXCore.Tests
         private readonly string _priorContract = BaseBridgeService.ContractAddress;
         private readonly int _priorChainId = BaseBridgeService.BaseChainId;
         private readonly Func<long> _priorClock = BaseRpc.Clock;
+        private readonly int _priorCatchUpInterval = BaseBridgeExitWatchService.CatchUpReadIntervalMs;
         private readonly List<FakeBaseRpc> _providers = new();
 
         /// <summary>The layer's clock, in seconds.</summary>
@@ -57,10 +61,13 @@ namespace VerifiedXCore.Tests
             BaseBridgeExitWatchService.ResetSpanForTests();
             BaseBridgeExitWatchService.ResetRewindForTests();
             BaseBridgeExitWatchService.ForgetRescansForTests();
+            BaseBridgeExitWatchService.CatchUpReadIntervalMs = 0; // the catch-up reader reads its ranges one after another
         }
 
         public virtual void Dispose()
         {
+            BaseBridgeExitWatchService.StopCatchUpForTests();
+            BaseBridgeExitWatchService.CatchUpReadIntervalMs = _priorCatchUpInterval;
             foreach (var p in _providers) p.Dispose();
             BaseRpc.Clock = _priorClock;
             BaseRpc.ForgetChainChecksForTests();
@@ -77,6 +84,33 @@ namespace VerifiedXCore.Tests
             try { DbContext.CloseDB(); } catch { }
             Globals.CustomPath = _priorCustomPath;
             try { Directory.Delete(_tempRoot, recursive: true); } catch { }
+        }
+
+        /// <summary>
+        /// Polls as the watch loop does, and waits for the catch-up reader each poll starts, until it has nothing left to read
+        /// again (BridgeExitSyncState.CatchUpFromBlock).
+        /// </summary>
+        protected static async Task CatchUp(int maxPolls = 40)
+        {
+            for (var i = 0; i < maxPolls; i++)
+            {
+                await BaseBridgeExitWatchService.ReadUntilCaughtUpAsync();
+                await BaseBridgeExitWatchService.CatchUpTask;
+                if (BridgeExitSyncState.GetOrCreate().CatchUpFromBlock == null) return;
+            }
+            Assert.True(false, $"the catch-up reader did not read its range in {maxPolls} polls (it is at block {BridgeExitSyncState.GetOrCreate().CatchUpFromBlock})");
+        }
+
+        /// <summary>
+        /// The VFX tip moves past the redemption watch of the block that holds <paramref name="burn"/>'s redemption, as the
+        /// chain holds it now (below the finality enforce height): from here that redemption is final, and the watch lets
+        /// the burn go.
+        /// </summary>
+        protected static void PassTheRedemptionWatchOf(string burn)
+        {
+            var at = VBTCBridgeConsumedBurn.RedeemedAtHeight(burn);
+            Assert.NotNull(at);
+            Globals.LastBlock = new Block { Height = at!.Value + BurnExitConsensusService.RedemptionWatchBlocks + 1, Timestamp = Globals.LastBlock.Timestamp };
         }
 
         protected FakeBaseRpc Provider(long? chainId = null)

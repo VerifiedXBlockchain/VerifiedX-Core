@@ -92,11 +92,14 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// The ContractUID a transaction creates (Mint(), TokenDeploy(), vBTC V2 contract create), or null. The
         /// "already deployed" checks read committed state only, so two creations of one UID in the same block both
-        /// passed and the second credited its own supply under the first's contract.
+        /// passed and the second credited its own supply under the first's contract. From Globals.TypeDefinedFieldsHeight
+        /// only a transaction of a type whose Data state application runs as a contract call (<see cref="ContractFunctionTypes"/>)
+        /// creates anything: the same fields in another type's Data create nothing and are not read as a creation.
         /// </summary>
-        public static string? CreatedContractUid(Transaction tx)
+        public static string? CreatedContractUid(Transaction tx, long height)
         {
             if (tx?.Data == null) return null;
+            if (height >= Globals.TypeDefinedFieldsHeight && !ContractFunctionTypes.Contains(tx.TransactionType)) return null;
             try
             {
                 var (_, _, uid, function, _) = TransactionUtility.GetSCTXFunctionAndUID(tx);
@@ -355,6 +358,21 @@ namespace VerifiedXCore.Services
         public const int MaxTokenAccounts = 1000;
         public const int MaxTokenNameLength = 64;
         public const int MaxTokenTickerLength = 16;
+        /// <summary>
+        /// From Globals.TokenEntryBoundHeight: the characters an address's token entries may carry together (ids, names and
+        /// tickers) before it takes another token. A thousand entries of tokens deployed within the name limits carry well
+        /// under it; only entries of tokens deployed before those limits, with names of any length, reach it, far below the
+        /// size at which the row could no longer be written.
+        /// </summary>
+        public const int MaxTokenAccountTextChars = 1_000_000;
+
+        /// <summary>The characters <paramref name="accounts"/> carry in their ids, names and tickers.</summary>
+        public static long TokenAccountsText(IEnumerable<TokenAccount>? accounts) =>
+            accounts?.Sum(t => (long)(t?.SmartContractUID?.Length ?? 0) + (t?.TokenName?.Length ?? 0) + (t?.TokenTicker?.Length ?? 0)) ?? 0;
+
+        /// <summary>Whether <paramref name="accounts"/> may take a new token entry at <paramref name="height"/>: by count, and from Globals.TokenEntryBoundHeight by text.</summary>
+        public static bool TokenAccountsHaveRoom(IReadOnlyCollection<TokenAccount>? accounts, long height) =>
+            (accounts?.Count ?? 0) < MaxTokenAccounts && (height < Globals.TokenEntryBoundHeight || TokenAccountsText(accounts) < MaxTokenAccountTextChars);
 
         /// <summary>
         /// Why crediting <paramref name="scUID"/> to <paramref name="address"/> would add a token account the address has
@@ -362,12 +380,14 @@ namespace VerifiedXCore.Services
         /// document, read whole by every transaction from or to it: anyone could add one with each token deployed and
         /// sent to it (round 33). The apply finds a holder's account by exact UID, as here.
         /// </summary>
-        public static string? TokenAccountRoom(string? address, string? scUID)
+        public static string? TokenAccountRoom(string? address, string? scUID, long height)
         {
             if (string.IsNullOrEmpty(address) || string.IsNullOrEmpty(scUID)) return null;
             var accounts = VerifiedXCore.Data.StateData.GetSpecificAccountStateTrei(address)?.TokenAccounts;
-            if (accounts == null || accounts.Count < MaxTokenAccounts || accounts.Any(x => x.SmartContractUID == scUID)) return null;
-            return $"An address holds at most {MaxTokenAccounts} tokens; {address} holds no more.";
+            if (accounts == null || TokenAccountsHaveRoom(accounts, height) || accounts.Any(x => x.SmartContractUID == scUID)) return null;
+            return accounts.Count >= MaxTokenAccounts
+                ? $"An address holds at most {MaxTokenAccounts} tokens; {address} holds no more."
+                : $"An address's token entries carry at most {MaxTokenAccountTextChars} characters of ids, names and tickers; {address}'s take no more tokens.";
         }
 
         /// <summary>Addresses a token may ban, and the length of one.</summary>
@@ -412,9 +432,9 @@ namespace VerifiedXCore.Services
                     return null;
                 }
                 case "TokenTransfer()":
-                    return TokenAccountRoom(Read(() => Text(j["ToAddress"])), scUID);
+                    return TokenAccountRoom(Read(() => Text(j["ToAddress"])), scUID, height);
                 case "TokenMint()":
-                    return TokenAccountRoom(Read(() => Text(j["FromAddress"])), scUID);
+                    return TokenAccountRoom(Read(() => Text(j["FromAddress"])), scUID, height);
                 case "TokenBanAddress()":
                 {
                     // A ban was any string, up to the transaction cap, and any number of them (round 33).
@@ -491,11 +511,22 @@ namespace VerifiedXCore.Services
             var move = ContractFunctionTypes.Contains(tx.TransactionType) && function == "Transfer()";
             if (!sale && !move) return null;
             uid = SmartContractStateTrei.GetSmartContractHeader(uid)?.SmartContractUID ?? uid;
-            if (!VerifiedXCore.Bitcoin.Attestation.BtcAttestBalance.IsAttestedVault(uid)) return null;
-            var young = VerifiedXCore.Bitcoin.Attestation.BtcDepositMaturity.YoungSats(uid);
-            return young > VerifiedXCore.Bitcoin.Attestation.BtcDepositMaturity.UsualTierSats
+            return YoungCoinsHoldBackAChangeOfHands(uid) is long young
                 ? $"Vault {uid} holds {young} sats of deposits not yet buried as deep as their value asks; it changes hands once they are."
                 : null;
+        }
+
+        /// <summary>
+        /// The sats of deposits not yet buried as deep as their value asks that a watched vault holds, when they are more than
+        /// <see cref="VerifiedXCore.Bitcoin.Attestation.BtcDepositMaturity.UsualTierSats"/> (the vault does not change hands
+        /// then); null otherwise. The rule <see cref="VaultChangesHandsWithMatureCoins"/> and a reserve's delayed transfer as it
+        /// settles (StateData.UpdateTreiFromReserve) read it alike.
+        /// </summary>
+        public static long? YoungCoinsHoldBackAChangeOfHands(string uid)
+        {
+            if (!VerifiedXCore.Bitcoin.Attestation.BtcAttestBalance.IsAttestedVault(uid)) return null;
+            var young = VerifiedXCore.Bitcoin.Attestation.BtcDepositMaturity.YoungSats(uid);
+            return young > VerifiedXCore.Bitcoin.Attestation.BtcDepositMaturity.UsualTierSats ? young : null;
         }
 
         /// <summary>
@@ -780,7 +811,7 @@ namespace VerifiedXCore.Services
         public static string? CreatedUidWasNeverBurned(Transaction tx, long height)
         {
             if (height < Globals.PathAuditRulesHeight) return null;
-            var uid = CreatedContractUid(tx);
+            var uid = CreatedContractUid(tx, height);
             return uid != null && RetiredContractUid.IsRetired(uid)
                 ? $"Contract UID {uid} was burned; a burned contract's UID is never created again."
                 : null;
@@ -794,7 +825,7 @@ namespace VerifiedXCore.Services
         public static string? CreatedUidIsNotAnothersVault(Transaction tx, long height)
         {
             if (height < Globals.VaultUidBoundHeight) return null;
-            var uid = CreatedContractUid(tx);
+            var uid = CreatedContractUid(tx, height);
             return uid != null && VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.IsBoundUidForm(uid)
                    && !VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.UidBoundTo(uid, tx.FromAddress)
                 ? "This UID is a vBTC V2 vault UID made for another address; only that address creates a contract under it."
@@ -806,9 +837,9 @@ namespace VerifiedXCore.Services
         /// coins and its withdrawals are kept under that UID and are never deleted. Any creation, at any height (only
         /// these rules write a watched script). Null when the rule passes.
         /// </summary>
-        public static string? CreatedUidWasNeverWatched(Transaction tx)
+        public static string? CreatedUidWasNeverWatched(Transaction tx, long height)
         {
-            var uid = CreatedContractUid(tx);
+            var uid = CreatedContractUid(tx, height);
             if (uid == null) return null;
             if (VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.ScriptRowForVault(uid) != null) return VaultCreatedBefore;
             // Nor under the UID the chain fixed for a due key's successor (plan 8.8): an S3C vault made in seconds by a
@@ -978,8 +1009,8 @@ namespace VerifiedXCore.Services
 
         // ── A stored body's Royalty and Evolving features are read once ──────────────────────────────────────────
 
-        /// <summary>The most stored bodies whose features are kept; past it the record is started again. (Tests lower it.)</summary>
-        internal static int MaxStoredFeatureReads = 4_096;
+        /// <summary>The most stored bodies whose features are kept per generation (<see cref="TwoGenerationCache{TKey, TValue}"/>). (Tests lower it.)</summary>
+        internal static int MaxStoredFeatureReads = 16_384;
 
         /// <summary>
         /// What <see cref="StoredFeatures"/> read, by the SHA-256 of the body. ReadAt: the chain height the code was handed
@@ -987,10 +1018,15 @@ namespace VerifiedXCore.Services
         /// (VerifiedXCore.Trillium.ContractReadScope open). RunLimited: each run within ContractRunLimits.Contract (all but
         /// a block below Globals.ContractRunLimitsHeight).
         /// </summary>
-        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (long? ReadAt, bool Budgeted, bool RunLimited, (decimal Amount, string PayTo)? Royalty, bool Evolving)> _storedFeatureReads = new(StringComparer.Ordinal);
+        private static readonly VerifiedXCore.Utilities.TwoGenerationCache<string, (long? ReadAt, bool Budgeted, bool RunLimited, (decimal Amount, string PayTo)? Royalty, bool Evolving, long Units)> _storedFeatureReads = new(16_384, StringComparer.Ordinal);
 
-        /// <summary>Tests only: forgets every stored body's features.</summary>
-        internal static void ForgetStoredFeatureReads() => _storedFeatureReads.Clear();
+        /// <summary>Tests only: forgets every stored body's features and every kept timeless verdict.</summary>
+        internal static void ForgetStoredFeatureReads()
+        {
+            _storedFeatureReads.Clear();
+            SmartContractMain.ForgetRefusedReads();
+            _timelessVerdicts.Clear();
+        }
 
         /// <summary>
         /// The Royalty feature and whether the Evolving feature is present, for a contract body kept in state, read by
@@ -1006,28 +1042,54 @@ namespace VerifiedXCore.Services
         private static ((decimal Amount, string PayTo)? Royalty, bool Evolving) StoredFeatures(string? body)
         {
             if (string.IsNullOrEmpty(body)) return (null, false);
-            var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(body)));
+            var bodyDigest = BodyDigest(body);
+            // A body whose only outside call is the clock (dateProc) gives the same features for the same clock: in a block
+            // the block's time and the height it is handed, and it is kept by that clock too. At admission the clock is this
+            // node's own, which moves between blocks: kept for the block's tip, a date passing before the next block left an
+            // old answer, and read every time, each refused rewrite of such a body re-read it. It is kept for the second of
+            // this node's clock it was read in, as the same read in that second would answer (a date it names falling inside
+            // that second answers as of its start). Admission only: a block reads under its own clock, above.
+            var timeless = FeaturesAreTimeless(body, bodyDigest);
+            var clockOnly = !timeless && FeaturesAreClockOnly(body, bodyDigest);
+            var digest = !clockOnly ? bodyDigest
+                : ContractClock.IsSet ? $"{bodyDigest}|block|{ContractClock.BlockTime}|{ContractClock.HeightNow()}"
+                : $"{bodyDigest}|now|{VerifiedXCore.Utilities.TimeUtil.GetTime()}|{ContractClock.HeightNow()}";
             var budgeted = VerifiedXCore.Trillium.ContractReadScope.IsOpen;
             var runLimited = !(ContractClock.BlockHeight is long judged && judged < Globals.ContractRunLimitsHeight);
-            if (_storedFeatureReads.TryGetValue(digest, out var kept)
+            // From StoredReadOncePerBlockHeight a body whose answer is kept is read once in a block: a later read there takes
+            // the answer the first gave (a failure's too), and runs and counts nothing.
+            var onceKey = timeless || clockOnly ? "features|" + digest : null;
+            if (onceKey != null && StoredReadOnce() && VerifiedXCore.Trillium.ContractReadWork.TryAnswered(onceKey, out var known)
+                && known is ValueTuple<(decimal, string)?, bool> answered)
+                return answered;
+            if (_storedFeatureReads.TryGet(digest, out var kept)
                 && (kept.ReadAt == null || kept.ReadAt == ContractClock.HeightNow())
                 && (kept.Budgeted || !budgeted)
                 && (kept.RunLimited || !runLimited))
+            {
+                // What the read spent counts again, as a fresh read would (StoredBodyReadCountHeight): every node sums the same.
+                CountStoredRead(kept.Units, onceKey, (kept.Royalty, kept.Evolving));
                 return (kept.Royalty, kept.Evolving);
+            }
 
-            var timeless = FeaturesAreTimeless(body);
             var mark = ContractClock.HeightMark;
             var heightBefore = ContractClock.HeightNow();
             SmartContractMain? decompiled;
-            try { decompiled = SmartContractMain.GenerateSmartContractInMemory(body); }
-            catch { return (null, false); }
+            long units = 0;
+            try { decompiled = SmartContractMain.GenerateSmartContractInMemory(body, out units); }
+            catch
+            {
+                CountStoredRead(units, onceKey, (((decimal, string)?)null, false)); // the work a failed read spent counts too
+                return (null, false);
+            }
             var answer = (RoyaltyIn(decompiled), decompiled?.Features?.Any(f => f != null && f.FeatureName == FeatureName.Evolving) == true);
+            CountStoredRead(units, onceKey, answer);
 
             var readAt = ContractClock.HeightHandedSince(mark);
-            if (timeless && (readAt == null || (readAt == heightBefore && ContractClock.HeightNow() == heightBefore)))
+            if ((timeless || clockOnly) && (readAt == null || (readAt == heightBefore && ContractClock.HeightNow() == heightBefore)))
             {
-                if (_storedFeatureReads.Count >= MaxStoredFeatureReads) _storedFeatureReads.Clear();
-                _storedFeatureReads[digest] = (readAt, budgeted, runLimited, answer.Item1, answer.Item2);
+                _storedFeatureReads.Capacity = MaxStoredFeatureReads;
+                _storedFeatureReads.Set(digest, (readAt, budgeted, runLimited, answer.Item1, answer.Item2, units));
             }
             return answer;
         }
@@ -1138,7 +1200,7 @@ namespace VerifiedXCore.Services
         public static string? VbtcV2DkgAttestation(Transaction tx, long height)
         {
             if (height < Globals.VbtcV2DkgAttestationHeight) return null;
-            var uid = CreatedContractUid(tx);
+            var uid = CreatedContractUid(tx, height);
             if (uid == null) return null;
             var payload = SmartContractDeployBinding.ReadPayload(tx.Data, height);
             // Whether this creation makes a vault is asked of the body's code. Code that is not timeless can answer no
@@ -1239,8 +1301,24 @@ namespace VerifiedXCore.Services
         /// </summary>
         public static bool ContractCodeIsTimeless(string? body) => NotTimelessBecause(body) == null;
 
+        /// <summary><see cref="ContractCodeIsTimeless(string?)"/> for a body whose digest (<see cref="BodyDigest"/>) the caller has.</summary>
+        public static bool ContractCodeIsTimeless(string? body, string digest) => NotTimelessBecause(body, conversionsArePure: false, clockAllowed: false, digest) == null;
+
         /// <summary>Why a body's code is not timeless; null when it is.</summary>
         public static string? NotTimelessBecause(string? body) => NotTimelessBecause(body, conversionsArePure: false);
+
+        /// <summary>The SHA-256 of a body's text, in upper-case hex: the key the timeless verdicts and the stored features are kept by.</summary>
+        public static string BodyDigest(string body) =>
+            Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(body)));
+
+        /// <summary>
+        /// The verdicts of <see cref="NotTimelessBecause(string?, bool, bool, string?)"/>, by body digest and mode. Decided from
+        /// the text alone, so the same for the same text on every node at every time; each caller (a vault check, a legacy
+        /// vBTC check, a rewrite's royalty) parsed the body again, also for a stranger's refused call.
+        /// </summary>
+        private static readonly VerifiedXCore.Utilities.TwoGenerationCache<string, string?> _timelessVerdicts = new(16_384, StringComparer.Ordinal);
+        /// <summary>Bodies parsed for a timeless verdict on this thread (tests).</summary>
+        [ThreadStatic] internal static long TimelessParses;
 
         /// <summary>
         /// The language's type conversions, written as one-argument calls (string(x), int(x), bool(x), any(x)): each reads
@@ -1253,11 +1331,24 @@ namespace VerifiedXCore.Services
         /// Whether reading a body gives the same features whenever and wherever it runs, for <see cref="StoredFeatures"/>:
         /// as <see cref="ContractCodeIsTimeless"/>, with the type conversions taken as pure too. Changes no verdict.
         /// </summary>
-        private static bool FeaturesAreTimeless(string body) => NotTimelessBecause(body, conversionsArePure: true) == null;
+        private static bool FeaturesAreTimeless(string body, string? digest = null) => NotTimelessBecause(body, conversionsArePure: true, clockAllowed: false, digest) == null;
 
-        private static string? NotTimelessBecause(string? body, bool conversionsArePure)
+        /// <summary>As <see cref="FeaturesAreTimeless"/>, with the clock (dateProc) as the one outside call allowed.</summary>
+        private static bool FeaturesAreClockOnly(string body, string? digest = null) => NotTimelessBecause(body, conversionsArePure: true, clockAllowed: true, digest) == null;
+
+        private static string? NotTimelessBecause(string? body, bool conversionsArePure, bool clockAllowed = false, string? digest = null)
         {
             if (string.IsNullOrEmpty(body)) return "it is empty";
+            var key = $"{digest ?? BodyDigest(body)}|{(conversionsArePure ? 1 : 0)}{(clockAllowed ? 1 : 0)}";
+            if (_timelessVerdicts.TryGet(key, out var kept)) return kept;
+            var verdict = ParseNotTimelessBecause(body, conversionsArePure, clockAllowed);
+            _timelessVerdicts.Set(key, verdict);
+            return verdict;
+        }
+
+        private static string? ParseNotTimelessBecause(string body, bool conversionsArePure, bool clockAllowed)
+        {
+            TimelessParses++;
             try
             {
                 var text = System.Text.Encoding.Unicode.GetString(SmartContractUtility.Decompress(Convert.FromBase64String(body)));
@@ -1278,7 +1369,7 @@ namespace VerifiedXCore.Services
                         pending.Push(child);
                 }
                 var outside = calls.FirstOrDefault(name => !declared.Contains(name) && !PureBuiltins.Contains(name)
-                    && !(conversionsArePure && TypeConversions.Contains(name)));
+                    && !(conversionsArePure && TypeConversions.Contains(name)) && !(clockAllowed && name == "dateProc"));
                 return outside == null ? null : $"it calls {outside}()";
             }
             catch { return "it cannot be read"; }
@@ -1302,11 +1393,11 @@ namespace VerifiedXCore.Services
             && ContractCodeIsTimeless(body);
 
         /// <summary>The deposit script a vault creation would register, as hex; null when the transaction creates no vault.</summary>
-        public static string? CreatedVaultDepositScript(Transaction tx)
+        public static string? CreatedVaultDepositScript(Transaction tx, long height)
         {
             try
             {
-                if (CreatedContractUid(tx) == null) return null;
+                if (CreatedContractUid(tx, height) == null) return null;
                 var payload = SmartContractDeployBinding.ReadPayload(tx.Data);
                 if (string.IsNullOrEmpty(payload.Data)) return null;
                 if (!ContractCodeIsTimeless(payload.Data)) return null;
@@ -1396,6 +1487,9 @@ namespace VerifiedXCore.Services
             var readLimits = !inBlock || height >= Globals.ContractReadLimitsHeight;
             if (readLimits) alsoRefused = alsoRefused.Concat(UncountedBuiltins).ToArray();
             using var budget = readLimits ? VerifiedXCore.Trillium.ContractReadBudget.Begin() : null;
+            // What the budget counted, added to the block's carried-body read work as the judgment ends, however it ends
+            // (disposed before the budget is). Read nowhere else: only these reads are counted (ContractReadWork).
+            using var counted = new CountsReadWork(budget);
             // Every spelling of the key the code that runs the body reads: always at admission, in a block from
             // ContractBodyKeySpellingHeight. Below it a block's bodies are found as they always were.
             var everySpelling = !inBlock || height >= Globals.ContractBodyKeySpellingHeight;
@@ -1493,6 +1587,28 @@ namespace VerifiedXCore.Services
                 }
             }
             return null;
+        }
+
+        /// <summary>
+        /// The reads a carried body gets on every node in judging and applying its transaction: the one counted here, the vBTC
+        /// V1 or vault creation rules' own read of it in validation (VbtcV1Creation, CreatedVaultDepositScript), and the apply's.
+        /// The block's sum counts each carried body that many times over: counted once, a block of heavy mints held up to four
+        /// times <see cref="Globals.MaxBlockContractReadWork"/> of real reading.
+        /// </summary>
+        public const int CarriedBodyReads = 4;
+
+        /// <summary>Adds what a carried-body read's budget counted, for each of its reads (<see cref="CarriedBodyReads"/>), to the open ContractReadWork scopes when disposed.</summary>
+        private readonly struct CountsReadWork : IDisposable
+        {
+            private readonly VerifiedXCore.Trillium.ContractReadBudget? _budget;
+            public CountsReadWork(VerifiedXCore.Trillium.ContractReadBudget? budget) => _budget = budget;
+            public void Dispose()
+            {
+                if (_budget == null) return;
+                var spent = _budget.Spent;
+                var once = VerifiedXCore.Trillium.ContractReadWork.UnitsOf(spent.CompileWork, spent.CallWork, spent.Steps);
+                VerifiedXCore.Trillium.ContractReadWork.Note(once > long.MaxValue / CarriedBodyReads ? long.MaxValue : once * CarriedBodyReads);
+            }
         }
 
         /// <summary>
@@ -2217,10 +2333,11 @@ namespace VerifiedXCore.Services
         public static string? ContractUids(Transaction tx, long? height = null)
         {
             if (tx == null || string.IsNullOrEmpty(tx.Data)) return null;
-            var created = CreatedContractUid(tx);
+            var at = height ?? ((Globals.LastBlock?.Height ?? 0) + 1);
+            var created = CreatedContractUid(tx, at);
             if (created != null && !CreationUidFormat.IsMatch(created))
                 return $"Contract UID '{created}' must be lowercase hex, ':' and digits.";
-            var asciiFromHere = (height ?? ((Globals.LastBlock?.Height ?? 0) + 1)) >= Globals.PathAuditRulesHeight;
+            var asciiFromHere = at >= Globals.PathAuditRulesHeight;
             // The format's "$" also matches before a final line break: "abc:1\n" was created, and from the rule below
             // every transaction naming it was refused, freezing what it held (fifth review, round 27).
             if (created != null && asciiFromHere && created.EndsWith('\n'))
@@ -2270,18 +2387,30 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>Every contract UID named in the transaction data (any depth), plus the debit keys (privacy payloads).</summary>
-        public static HashSet<string> ReferencedContractUids(Transaction tx)
+        public static HashSet<string> ReferencedContractUids(Transaction tx) => ReferencedContractUids(tx, anyValue: false);
+
+        /// <summary>
+        /// <see cref="ReferencedContractUids(Transaction)"/>, and with <paramref name="anyValue"/> also each contract field whose
+        /// value is not a string (a number, an object), counted by its JSON text: a typed reader turns such a value into a
+        /// UID and looks it up, though the lookups by name above pass over it.
+        /// </summary>
+        public static HashSet<string> ReferencedContractUids(Transaction tx, bool anyValue)
         {
             var uids = new HashSet<string>(StringComparer.Ordinal);
             try
             {
                 var root = Newtonsoft.Json.Linq.JToken.Parse(tx.Data);
                 foreach (var prop in (root as Newtonsoft.Json.Linq.JContainer)?.Descendants().OfType<Newtonsoft.Json.Linq.JProperty>() ?? Enumerable.Empty<Newtonsoft.Json.Linq.JProperty>())
-                    if (UidFieldNames.Contains(prop.Name) && prop.Value.Type == Newtonsoft.Json.Linq.JTokenType.String)
+                {
+                    if (!UidFieldNames.Contains(prop.Name)) continue;
+                    if (prop.Value.Type == Newtonsoft.Json.Linq.JTokenType.String)
                     {
                         var v = (string?)prop.Value;
                         if (!string.IsNullOrEmpty(v)) uids.Add(v);
                     }
+                    else if (anyValue && prop.Value.Type != Newtonsoft.Json.Linq.JTokenType.Null)
+                        uids.Add("\u0000" + prop.Value.ToString(Newtonsoft.Json.Formatting.None)); // apart from any string UID
+                }
             }
             catch { }
             foreach (var (key, _) in SameBlockDebitGuard.GetDebits(tx))
@@ -2293,14 +2422,14 @@ namespace VerifiedXCore.Services
         /// <summary>NEW-06: registers a block transaction's contract creation; the reason when its UID was already created in this block.</summary>
         public const string SameDepositAddressInBlock = "Another vault created in this block has the same deposit address.";
 
-        public static string? RegisterCreationInBlock(Transaction tx, HashSet<string> createdInBlock, long height = 0)
+        public static string? RegisterCreationInBlock(Transaction tx, HashSet<string> createdInBlock, long height)
         {
-            var uid = CreatedContractUid(tx);
+            var uid = CreatedContractUid(tx, height);
             if (uid != null && !createdInBlock.Add(uid)) return $"Duplicate creation of contract {uid} within block.";
             // One deposit address, one vault: the creation rule looks at the vaults already in state, so two
             // creations naming one address could share a block; the second would then be a vault the chain does not
             // watch, reading the first one's Bitcoin.
-            if (uid != null && height >= Globals.PathAuditRulesHeight && CreatedVaultDepositScript(tx) is { } script && !createdInBlock.Add("script:" + script))
+            if (uid != null && height >= Globals.PathAuditRulesHeight && CreatedVaultDepositScript(tx, height) is { } script && !createdInBlock.Add("script:" + script))
                 return SameDepositAddressInBlock;
             return null;
         }
@@ -2315,7 +2444,7 @@ namespace VerifiedXCore.Services
         /// The transaction types StateData runs a contract's functions for (UpdateTreis' dispatch). Only these move a
         /// contract by Transfer() or Burn(); the same text in another transaction's Data (a plain payment) does nothing.
         /// </summary>
-        private static readonly HashSet<TransactionType> ContractFunctionTypes = new()
+        internal static readonly HashSet<TransactionType> ContractFunctionTypes = new()
         {
             TransactionType.NFT_TX, TransactionType.NFT_MINT, TransactionType.NFT_BURN,
             TransactionType.FTKN_MINT, TransactionType.FTKN_TX, TransactionType.FTKN_BURN,
@@ -2339,6 +2468,8 @@ namespace VerifiedXCore.Services
             public readonly HashSet<string> TokenVotes = new(StringComparer.Ordinal);
             /// <summary>The token contracts a block's TokenMint() calls mint.</summary>
             public readonly HashSet<string> TokenMints = new(StringComparer.OrdinalIgnoreCase);
+            /// <summary>The senders of a block's registrations and heartbeats.</summary>
+            public readonly HashSet<string> ValidatorSenders = new(StringComparer.Ordinal);
         }
 
         private static readonly System.Text.RegularExpressions.Regex AdnrNameGrammar =
@@ -2396,8 +2527,7 @@ namespace VerifiedXCore.Services
             var kept = new List<Transaction>();
             foreach (var tx in afterCoinbase)
             {
-                // The Bitcoin attestation's transactions share one sender name and carry no nonce.
-                var sender = VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType) ? null : tx.FromAddress ?? "";
+                var sender = ProposalCutSender(tx);
                 var take = (sender == null || !cutSenders.Contains(sender))
                     && (MempoolSizeUtility.InPriorityLane(tx) ? laneLeft-- > 0 : othersLeft-- > 0);
                 if (take) kept.Add(tx);
@@ -2406,7 +2536,202 @@ namespace VerifiedXCore.Services
             return kept;
         }
 
+        /// <summary>
+        /// The sender whose later transactions a proposal's cut leaves out with the one it cuts (so no nonce gap is left), or
+        /// null when there is none to hold back: the Bitcoin attestation's transactions share one sender name and carry no
+        /// nonce, and so do the ZK-authorized private ones (Privacy.PrivateTransactionTypes.CutSender). Node-local.
+        /// </summary>
+        private static string? ProposalCutSender(Transaction tx) =>
+            VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType)
+            || VerifiedXCore.Privacy.PrivateTransactionTypes.CutSender(tx) == null && VerifiedXCore.Privacy.PrivateTransactionTypes.IsZkAuthorizedPrivate(tx.TransactionType)
+                ? null
+                : tx.FromAddress ?? "";
+
+        /// <summary>
+        /// From <see cref="Globals.StoredBodyReadCountHeight"/> (the height being judged, ContractReadScope): adds a stored
+        /// body's read work to the block's (ContractReadWork). Called only where the units are the same on every node: a read
+        /// that runs each time it is asked, or one answered from a kept read with that read's units. From
+        /// <see cref="Globals.StoredReadOncePerBlockHeight"/> the body with digest <paramref name="bodyDigest"/> counts once in a
+        /// block when its answer is kept (<paramref name="onceKey"/>, with <paramref name="answer"/>; ContractReadWork.NoteFirstRead):
+        /// a later read there takes the answer and runs nothing. A read whose answer is not kept (a sale's) counts every time.
+        /// </summary>
+        internal static void CountStoredRead(long units, string? onceKey = null, object? answer = null)
+        {
+            if (units <= 0 || VerifiedXCore.Trillium.ContractReadScope.Height is not long height || height < Globals.StoredBodyReadCountHeight) return;
+            if (onceKey != null && height >= Globals.StoredReadOncePerBlockHeight) VerifiedXCore.Trillium.ContractReadWork.NoteFirstRead(onceKey, units, answer);
+            else VerifiedXCore.Trillium.ContractReadWork.Note(units);
+        }
+
+        /// <summary>Whether a stored read judged now is read once in its block (<see cref="Globals.StoredReadOncePerBlockHeight"/>).</summary>
+        internal static bool StoredReadOnce() =>
+            VerifiedXCore.Trillium.ContractReadScope.Height is long height && height >= Globals.StoredBodyReadCountHeight && height >= Globals.StoredReadOncePerBlockHeight;
+
+        /// <summary>The key a block keeps the V1 check's answer for a timeless body under (<see cref="CountStoredRead"/>).</summary>
+        internal static string V1ReadKey(string bodyDigest) => "v1|" + bodyDigest;
+
+        /// <summary>
+        /// The stored body a sale completion reads (TransactionValidatorService.VerifyTX), counted toward the block's read work
+        /// from <see cref="Globals.StoredBodyReadCountHeight"/>. Read every time it is asked, with no cache.
+        /// </summary>
+        internal static SmartContractMain? ReadSoldContract(string? contractData)
+        {
+            var read = SmartContractMain.GenerateSmartContractInMemory(contractData!, out var units);
+            CountStoredRead(units);                                             // nothing kept: read and counted every time
+            return read;
+        }
+
+        /// <summary>
+        /// The stored-body read work a block counts for <paramref name="tx"/> at <paramref name="height"/>, for the producer's
+        /// choice (<see cref="WithinContractReadBudget"/>): the same reads (the rewrite rules' features of the stored body and a
+        /// sale completion's body) under the same clock and read budget, so the same units the block's judgment counts.
+        /// long.MaxValue when a read is stopped or fails, so the transaction is left for a later block.
+        /// </summary>
+        internal static long StoredReadUnitsAsJudged(Transaction tx, long height)
+        {
+            // An attestation transaction is judged before any of these reads (VerifyTX), so it counts none (MayReadContractCode).
+            if (VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType)) return 0;
+            try
+            {
+                using var work = VerifiedXCore.Trillium.ContractReadWork.Begin();
+                using var reads = VerifiedXCore.Trillium.ContractReadScope.Begin(height);
+                RoyaltyUnchangedByRewrite(tx, height);
+                EvolutionNeedsAnEvolvingContract(tx, height);
+                VbtcV1Frozen(tx, height);                                       // reads a named contract's stored code to tell a V1 one
+                if (tx.TransactionType == TransactionType.NFT_SALE && tx.Data != null)
+                {
+                    var jobj = ConsensusData.ParseObjectNoDates(tx.Data, height);
+                    var function = (string?)jobj["Function"];
+                    // The sold contract's code is read from its header: the full state builds every ledger row a vault
+                    // has, which sizing the read does not need.
+                    if ((function == "Sale_Complete()" || function == "M_Sale_Complete()")
+                        && jobj["ContractUID"]?.ToObject<string?>() is { } uid
+                        && SmartContractStateTrei.GetSmartContractHeader(uid) is { } sold)
+                        ReadSoldContract(sold.ContractData);
+                }
+                return reads.Stopped != null ? long.MaxValue : work.Units;
+            }
+            catch { return long.MaxValue; }
+        }
+
+        /// <summary>
+        /// Whether judging <paramref name="tx"/> at <paramref name="height"/> may read contract code the block's read allowance
+        /// counts: it carries a contract body, or it is a sale completion or a rewrite or evolution of a stored body
+        /// (<see cref="StoredReadUnitsAsJudged"/>). A vote, a name registration or a payment with data reads none. One whose data
+        /// cannot be read is taken as reading (the producer then leaves it for a later block, never takes more than fits).
+        /// </summary>
+        internal static bool MayReadContractCode(Transaction tx, long height)
+        {
+            if (tx?.Data == null || VerifiedXCore.Privacy.PrivateTransactionTypes.IsPrivateTransaction(tx.TransactionType)
+                || VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType)) return false;
+            try
+            {
+                if (CarriedContractBodies(tx.Data).Any()) return true;
+                if (tx.TransactionType == TransactionType.NFT_SALE) return true;
+                var payload = SmartContractDeployBinding.ReadPayload(tx.Data, height);
+                // From StoredBodyReadCountHeight one naming a stored contract may read its code to tell a V1 contract (VbtcV1Frozen).
+                if (height >= Globals.StoredBodyReadCountHeight && height >= Globals.VbtcV1RetirementHeight && !string.IsNullOrEmpty(payload.ContractUID)) return true;
+                var function = payload.Function;
+                return function != null && (ContractRewritingFunctions.Contains(function) || EvolutionFunctions.Contains(function));
+            }
+            catch { return true; }
+        }
+
+        /// <summary>
+        /// From <see cref="Globals.StoredReadOncePerBlockHeight"/>, for the producer's pass over its pool: whether judging
+        /// <paramref name="tx"/> adds no read work to the block being chosen. It carries no contract body, it is no sale and no
+        /// rewrite or evolution (whose reads are their own), and the contract it names, whose code the V1 check reads, is one
+        /// the open block scope has read already. Read from the contract's header, nothing run. The producer's final choice
+        /// (<see cref="WithinContractReadBudget"/>) counts it exactly.
+        /// </summary>
+        internal static bool ReadsOnlyCountedBodies(Transaction tx, long height)
+        {
+            if (height < Globals.StoredReadOncePerBlockHeight || tx?.Data == null || tx.TransactionType == TransactionType.NFT_SALE) return false;
+            try
+            {
+                if (CarriedContractBodies(tx.Data).Any()) return false;
+                var payload = SmartContractDeployBinding.ReadPayload(tx.Data, height);
+                if (payload.Function != null && (ContractRewritingFunctions.Contains(payload.Function) || EvolutionFunctions.Contains(payload.Function))) return false;
+                return !string.IsNullOrEmpty(payload.ContractUID) && SmartContractStateTrei.GetSmartContractHeader(payload.ContractUID) is { ContractData: { Length: > 0 } body }
+                    && VerifiedXCore.Trillium.ContractReadWork.IsCounted(V1ReadKey(BodyDigest(body)));
+            }
+            catch { return false; }
+        }
+
+        public const string CarriedReadOverBudget = "The contract code the block's transactions carry costs more to read than a block may";
+
+        /// <summary>
+        /// At admission, from <see cref="Globals.ContractBlockReadBudgetHeight"/>: why one transaction's carried-body read work
+        /// of <paramref name="units"/> is more than a block's producer takes (nine tenths of the cap,
+        /// <see cref="WithinContractReadBudget"/>); null when it is not. Admitted up to the whole cap, one between the two was
+        /// never taken into a block and was verified again on every block until it aged out. Blocks keep the whole cap.
+        /// </summary>
+        public static string? CarriedReadOverAdmissionRoom(long units, long height) =>
+            height >= Globals.ContractBlockReadBudgetHeight && units > Globals.MaxBlockContractReadWork / 10 * 9
+                ? $"{CarriedReadOverBudget}: {units} units, at most {Globals.MaxBlockContractReadWork / 10 * 9} for one transaction to be admitted (a block's producer takes nine tenths of {Globals.MaxBlockContractReadWork})."
+                : null;
+
+        /// <summary>
+        /// From <see cref="Globals.ContractBlockReadBudgetHeight"/>: why carried-body read work of <paramref name="units"/>
+        /// (one transaction's, or a block's so far) is more than a block at <paramref name="height"/> may hold; null when it is not.
+        /// </summary>
+        public static string? CarriedReadOverBlockBudget(long units, long height) =>
+            height >= Globals.ContractBlockReadBudgetHeight && units > Globals.MaxBlockContractReadWork
+                ? $"{CarriedReadOverBudget}: {units} units, at most {Globals.MaxBlockContractReadWork}."
+                : null;
+
+        /// <summary>
+        /// The producer's choice of a block's transactions after <see cref="WithinTransactionCap"/>: from
+        /// <see cref="Globals.ContractBlockReadBudgetHeight"/> those carrying contract bodies are taken in order while the
+        /// read work they carry stays within nine tenths of <see cref="Globals.MaxBlockContractReadWork"/>, each read as the
+        /// block will judge it (its clock, the block's height). A sender with one left out has its later ones left out too,
+        /// so no nonce gap is left; what is left out stays in the pool for a later block. The tenth spare covers the block's
+        /// clock being read differently here (the producer passes the block's own timestamp).
+        /// </summary>
+        public static List<Transaction> WithinContractReadBudget(List<Transaction> chosen, long height, long? blockTimestamp = null)
+        {
+            if (height < Globals.ContractBlockReadBudgetHeight) return chosen;
+            var room = Globals.MaxBlockContractReadWork / 10 * 9;
+            long used = 0;
+            var cutSenders = new HashSet<string>(StringComparer.Ordinal);
+            var kept = new List<Transaction>();
+            using var clock = ContractClock.ForBlock(blockTimestamp ?? VerifiedXCore.Utilities.TimeUtil.GetTime(), height);
+            // As block validation sums it: a stored body's read counts once in the block (StoredReadOncePerBlockHeight).
+            using var block = VerifiedXCore.Trillium.ContractReadWork.BeginBlock();
+            foreach (var tx in chosen)
+            {
+                var sender = ProposalCutSender(tx);
+                if (sender != null && cutSenders.Contains(sender)) continue;
+                using var txReads = VerifiedXCore.Trillium.ContractReadWork.Begin();
+                long units = 0;
+                // Read as validation reads it: a key spelled with escapes carries a body too. A private transaction's Data is
+                // its payload, which block validation never reads as a contract body: it costs nothing here either.
+                if (tx.Data != null && !VerifiedXCore.Privacy.PrivateTransactionTypes.IsPrivateTransaction(tx.TransactionType))
+                {
+                    using var work = VerifiedXCore.Trillium.ContractReadWork.Begin();
+                    ContractBodyAllowed(tx, height, inBlock: true);
+                    units = work.Units;
+                }
+                // The stored bodies its judgment reads count too (StoredBodyReadCountHeight).
+                if (height >= Globals.StoredBodyReadCountHeight && tx.Data != null && !VerifiedXCore.Privacy.PrivateTransactionTypes.IsPrivateTransaction(tx.TransactionType))
+                {
+                    var stored = StoredReadUnitsAsJudged(tx, height);
+                    units = stored == long.MaxValue || units > long.MaxValue - stored ? long.MaxValue : units + stored;
+                }
+                if (units > 0 && (units > room || used + units > room))
+                {
+                    txReads.GiveBackBodies();                                   // not in the block: a later one reading them counts them
+                    if (sender != null) cutSenders.Add(sender);
+                    continue;
+                }
+                used += units;
+                kept.Add(tx);
+            }
+            return kept;
+        }
+
         public const string TokenMintedTwiceInBlock = "A block carries one TokenMint() per token contract";
+
+        public const string ValidatorTxTwiceInBlock = "A block carries one registration or heartbeat per sender";
 
         public const string TokenVotedTwiceInBlock = "A block carries one token vote per holder and topic";
 
@@ -2440,6 +2765,12 @@ namespace VerifiedXCore.Services
         /// </summary>
         public static string? RegisterNftStepInBlock(Transaction tx, NftStepState state, long height)
         {
+            // From CsReportV3RulesHeight one registration or heartbeat per sender in a block: each is judged against the
+            // blocks before it (TransactionValidatorService.ValidatorTxRateRefusal), so a block could carry any number from
+            // one address, each rewriting the epoch's signer-set row.
+            if (height >= Globals.CsReportV3RulesHeight
+                && (tx.TransactionType == TransactionType.VBTC_V2_VALIDATOR_REGISTER || tx.TransactionType == TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT))
+                return state.ValidatorSenders.Add(tx.FromAddress ?? "") ? null : $"{ValidatorTxTwiceInBlock}: {tx.FromAddress}";
             // From VoteTopicRulesHeight one TokenVoteTopicCast() per (holder, topic) in a block: each was judged against
             // the votes stored before the block, and the apply counts every one, so two raised the tally by two while one
             // vote row was kept.

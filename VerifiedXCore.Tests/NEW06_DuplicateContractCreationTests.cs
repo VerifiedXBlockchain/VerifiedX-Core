@@ -87,8 +87,8 @@ namespace VerifiedXCore.Tests
         public void NEW06_PoC_SecondCreationOfTheSameUidInABlock_Refused()
         {
             var seen = new HashSet<string>();
-            Assert.Null(LedgerIntegrityRules.RegisterCreationInBlock(Deploy(_a, 1000), seen));
-            var second = LedgerIntegrityRules.RegisterCreationInBlock(Deploy(_b, int.MaxValue), seen);
+            Assert.Null(LedgerIntegrityRules.RegisterCreationInBlock(Deploy(_a, 1000), seen, 0));
+            var second = LedgerIntegrityRules.RegisterCreationInBlock(Deploy(_b, int.MaxValue), seen, 0);
             Assert.NotNull(second);
             Assert.Contains("Duplicate creation", second);
         }
@@ -116,8 +116,8 @@ namespace VerifiedXCore.Tests
                 TransactionType = TransactionType.FTKN_MINT,
                 Data = JsonConvert.SerializeObject(new[] { new { Function = "TokenDeploy()", ContractUID = "another-uid:1", Data = "x" } }),
             };
-            Assert.Null(LedgerIntegrityRules.RegisterCreationInBlock(first, seen));
-            Assert.Null(LedgerIntegrityRules.RegisterCreationInBlock(other, seen));
+            Assert.Null(LedgerIntegrityRules.RegisterCreationInBlock(first, seen, 0));
+            Assert.Null(LedgerIntegrityRules.RegisterCreationInBlock(other, seen, 0));
         }
 
         [Fact]

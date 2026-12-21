@@ -34,6 +34,7 @@ namespace VerifiedXCore.Services
     /// <item>It is computed as block t + 1 starts, so it covers the state through block t, and stored: a replay computes it
     /// again, a snapshot copies it, the rollback guard sees it.</item>
     /// </list>
+    /// From <see cref="Globals.CommitmentFormatV3Height"/> an account row that holds nothing is left out (<see cref="CheckpointCommitment.HoldsNothing"/>).
     /// The whole state, not the rows written since the checkpoint before: a rollback writes back the rows it restores at
     /// its own height, so which rows carry a write height in a window differs between nodes whose state is the same.
     /// The state is a few megabytes; it is read once a checkpoint.
@@ -42,6 +43,8 @@ namespace VerifiedXCore.Services
     {
         public const string Collection = "finality_commitments";
         private const string Domain = "VFX_CHECKPOINT_COMMITMENT_V1";
+        /// <summary>From Globals.CommitmentAccumulatorHeight: the kept collections by their set hash (CheckpointAccumulator).</summary>
+        private const string DomainV4 = "VFX_CHECKPOINT_COMMITMENT_V4";
 
         private static ILiteCollection<CheckpointCommitmentRow> Rows(LiteDatabase? db) =>
             (db ?? BtcAttestStore.Db).GetCollection<CheckpointCommitmentRow>(Collection);
@@ -70,23 +73,49 @@ namespace VerifiedXCore.Services
             // The first checkpoint from CommitmentDefaultFieldsHeight chains from nothing, as the gate's first one does: the
             // commitment before it was taken under the old rule, where a node upgraded in place and a node that replayed the
             // chain can differ on the same state, and chaining it would carry that difference past the height.
-            var chains = Active(previousHeight)
-                && (checkpoint < Globals.CommitmentDefaultFieldsHeight || previousHeight >= Globals.CommitmentDefaultFieldsHeight);
+            // So does the first checkpoint of every later format (FormatHeights).
+            var chains = Active(previousHeight) && SameFormat(previousHeight, checkpoint);
             var previous = chains ? Rows(db).FindById(previousHeight)?.Commitment ?? "" : "";
-            var (commitment, rows) = Compute(checkpoint, previous);
+            var (commitment, rows) = CheckpointAccumulator.Active(checkpoint)
+                ? ComposeV4(checkpoint, previous, CheckpointAccumulator.BringTo(checkpoint, db))
+                : Compute(checkpoint, previous);
             Rows(db).Upsert(new CheckpointCommitmentRow
             {
                 Height = checkpoint, Commitment = commitment, Previous = previous, Rows = rows,
                 LastModifiedHeight = StateWriteContext.StampHeight,
             });
+            // From the format that hashes live votes only, the others are read by nothing: they go, so the votes kept stay
+            // bounded by the seats and the epochs a rule reads, not by every vote ever carried.
+            if (checkpoint >= Globals.CommitmentFormatV3Height)
+                Finality.PruneVotesBelow(Finality.LiveVoteFloor(checkpoint, db), db);
         }
+
+        /// <summary>The heights from which the commitment's format changed: a checkpoint chains only to one of its own format.</summary>
+        private static IEnumerable<long> FormatHeights => new[] { Globals.CommitmentDefaultFieldsHeight, Globals.CommitmentFormatV3Height, Globals.CommitmentAccumulatorHeight };
+
+        private static bool SameFormat(long a, long b) => FormatHeights.All(h => (a >= h) == (b >= h));
+
+        /// <summary>
+        /// The fields of a collection's rows left out of the commitment from <see cref="Globals.CommitmentFormatV3Height"/>: values
+        /// that depend on the path a node took to the state, not on the chain. An account row's StateRoot is the root of the
+        /// copy of the last block that wrote it on this node: a relayer can edit it outside the block hash, a fast rollback,
+        /// a repair or a peer's rows stamp it differently, and no rule reads it.
+        /// </summary>
+        private static readonly Dictionary<string, string[]> PathFields = new(StringComparer.Ordinal)
+        {
+            ["astate"] = new[] { "StateRoot" },
+        };
 
         /// <summary>
         /// The commitment of checkpoint <paramref name="checkpoint"/> from this node's state now: <paramref name="previous"/> and
-        /// every row of chain state, with the number of rows hashed.
+        /// every row of chain state, with the number of rows hashed. From Globals.CommitmentAccumulatorHeight the kept collections
+        /// enter by their set hash built whole (CheckpointAccumulator.FromScratch), which the kept value a block brings to the
+        /// checkpoint equals.
         /// </summary>
         public static (string Commitment, int Rows) Compute(long checkpoint, string previous)
         {
+            if (CheckpointAccumulator.Active(checkpoint))
+                return ComposeV4(checkpoint, previous, CheckpointAccumulator.FromScratch());
             using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             void Add(string s) { var b = Encoding.UTF8.GetBytes(s); sha.AppendData(BitConverter.GetBytes(b.Length)); sha.AppendData(b); }
             Add(Domain);
@@ -102,8 +131,19 @@ namespace VerifiedXCore.Services
                 // nodes that applied the same blocks: they are keyed by their address and UID, and the number is left out.
                 var natural = NaturalKeys.TryGetValue(tag, out var field) ? field : null;
                 var defaults = checkpoint >= Globals.CommitmentDefaultFieldsHeight ? DefaultFields(tag, db) : null;
-                var all = db.GetCollection(coll).FindAll()
-                    .Select(doc => (Key: Canonical(natural == null ? doc["_id"] : doc[natural]), Row: CanonicalRow(doc, dropId: natural != null, defaults)))
+                var omit = checkpoint >= Globals.CommitmentFormatV3Height && PathFields.TryGetValue(tag, out var fields) ? fields : null;
+                // From the same format, the finality votes some rule can still read (Finality.LiveVoteFloor), through the index on
+                // their target epoch: every vote ever carried made each checkpoint slower without bound.
+                var source = checkpoint >= Globals.CommitmentFormatV3Height && tag == "fnvotes"
+                    ? db.GetCollection(coll).Find(Query.GTE(nameof(FinalityVoteRow.TargetEpoch), Finality.LiveVoteFloor(checkpoint, db)))
+                    : db.GetCollection(coll).FindAll();
+                // From the same format an account row that holds nothing (every field but its key at its class's value) is left
+                // out: a fast rollback of the block that first paid an address took the amount back but left the row, which a
+                // node that replayed those blocks never held, so the two committed differently while their balances agreed.
+                var emptyRows = checkpoint >= Globals.CommitmentFormatV3Height && tag == "astate" ? DefaultFields(tag, db) : null;
+                var all = source
+                    .Where(doc => emptyRows == null || !HoldsNothing(doc, emptyRows))
+                    .Select(doc => (Key: Canonical(natural == null ? doc["_id"] : doc[natural]), Row: CanonicalRow(doc, dropId: natural != null, defaults, omit)))
                     .OrderBy(r => r.Key, StringComparer.Ordinal);
                 Add(tag);
                 foreach (var (key, row) in all)
@@ -115,6 +155,52 @@ namespace VerifiedXCore.Services
             }
             return (Convert.ToHexString(sha.GetHashAndReset()).ToLowerInvariant(), rows);
         }
+
+        /// <summary>
+        /// From Globals.CommitmentAccumulatorHeight: the domain, the checkpoint, <paramref name="previous"/>, the kept collections'
+        /// set hash and element count, then each collection hashed whole (CheckpointAccumulator.WholeTags) as below the height.
+        /// </summary>
+        private static (string Commitment, int Rows) ComposeV4(long checkpoint, string previous, (string Digest, long Count) kept)
+        {
+            using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            void Add(string s) { var b = Encoding.UTF8.GetBytes(s); sha.AppendData(BitConverter.GetBytes(b.Length)); sha.AppendData(b); }
+            Add(DomainV4);
+            Add(checkpoint.ToString(CultureInfo.InvariantCulture));
+            Add(previous ?? "");
+            Add(kept.Digest);
+            Add(kept.Count.ToString(CultureInfo.InvariantCulture));
+            var rows = kept.Count;
+            foreach (var (tag, sourceDb, coll) in StateSnapshotService.CommittedSources.Where(s => CheckpointAccumulator.WholeTags.Contains(s.Tag)).OrderBy(s => s.Tag, StringComparer.Ordinal))
+            {
+                var db = sourceDb() ?? throw new NodeStateFaultException($"the state database of '{tag}' is not open, so checkpoint {checkpoint}'s commitment cannot be computed");
+                var defaults = DefaultFields(tag, db);
+                var source = tag == "fnvotes"
+                    ? db.GetCollection(coll).Find(Query.GTE(nameof(FinalityVoteRow.TargetEpoch), Finality.LiveVoteFloor(checkpoint, db)))
+                    : db.GetCollection(coll).FindAll();
+                Add(tag);
+                foreach (var (key, row) in source.Select(doc => (Key: Canonical(doc["_id"]), Row: CanonicalRow(doc, dropId: false, defaults, PathFieldsOf(tag))))
+                             .OrderBy(r => r.Key, StringComparer.Ordinal))
+                {
+                    Add(key);
+                    Add(row);
+                    rows++;
+                }
+            }
+            return (Convert.ToHexString(sha.GetHashAndReset()).ToLowerInvariant(), (int)Math.Min(int.MaxValue, rows));
+        }
+
+        /// <summary>The field a collection's rows are keyed by in the commitment, or null for their id.</summary>
+        internal static string? NaturalKeyOf(string tag) => NaturalKeys.TryGetValue(tag, out var field) ? field : null;
+
+        /// <summary>The path fields left out of a collection's rows (<see cref="PathFields"/>), or null.</summary>
+        internal static string[]? PathFieldsOf(string tag) => PathFields.TryGetValue(tag, out var fields) ? fields : null;
+
+        /// <summary>
+        /// Whether an account row holds nothing: every field but its address and the path fields (<see cref="PathFields"/>) at
+        /// its class's own value (no balance, nonce, locked balance, tokens, recovery account or code). Read alike on every node.
+        /// </summary>
+        internal static bool HoldsNothing(BsonDocument doc, BsonDocument defaults) =>
+            CanonicalRow(doc, dropId: true, defaults, PathFields["astate"].Append("Key").ToArray()) == "{}";
 
         /// <summary>The collections whose rows are keyed by a field of their own rather than their auto-numbered id.</summary>
         private static readonly Dictionary<string, string> NaturalKeys = new(StringComparer.Ordinal)
@@ -169,10 +255,10 @@ namespace VerifiedXCore.Services
         /// does not see a missing field as its class's value, so a rule must not select rows that way on a field older rows
         /// may lack.
         /// </summary>
-        internal static string CanonicalRow(BsonDocument doc, bool dropId = false, BsonDocument? defaults = null)
+        internal static string CanonicalRow(BsonDocument doc, bool dropId = false, BsonDocument? defaults = null, string[]? omit = null)
         {
             var sb = new StringBuilder("{");
-            foreach (var key in doc.Keys.Where(k => k != "LastModifiedHeight" && !(dropId && k == "_id")).OrderBy(k => k, StringComparer.Ordinal))
+            foreach (var key in doc.Keys.Where(k => k != "LastModifiedHeight" && !(dropId && k == "_id") && (omit == null || !omit.Contains(k))).OrderBy(k => k, StringComparer.Ordinal))
             {
                 var value = Canonical(doc[key]);
                 if (defaults != null && key != "_id" && value == (defaults.TryGetValue(key, out var unset) ? Canonical(unset) : "null")) continue;

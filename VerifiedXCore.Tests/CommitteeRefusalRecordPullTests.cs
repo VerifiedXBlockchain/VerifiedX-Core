@@ -293,6 +293,77 @@ namespace VerifiedXCore.Tests
             Assert.Equal(block.Height, Tip);
         }
 
+        /// <summary>
+        /// A pool unlock whose allocation amount no rule can read (an integer past the decimal range: the strict reader admits
+        /// it, the typed read throws). The block is refused for its own contents, so its producer can be left out at that
+        /// height, and the refusal counts towards no restore of this node's state. At admission it is refused, not thrown on.
+        /// </summary>
+        [Theory]
+        [InlineData("79228162514264337593543950336")]
+        [InlineData("-79228162514264337593543950336")]
+        public async Task AnUnlockWhoseAmountNoRuleCanRead_IsRefusedForItsContents_AndCountsTowardNoRestore(string amount)
+        {
+            await StartWithTheRecordBeforeTheChange();
+            Assert.True(CasterMembershipStore.TryAppend(_new, out var why, fromSync: true), why);
+            var honest = Unlock(_casters.Take(2));
+            var data = JObject.Parse(honest.Data);
+            data["Allocations"]![0]!["UnlockAmount"] = JToken.Parse(amount);
+            var sender = _casters[0];
+            var unlock = new VfxTx
+            {
+                Timestamp = honest.Timestamp, FromAddress = sender.Address, ToAddress = sender.Address, Amount = 0.0M, Fee = 0.0M, Nonce = 0,
+                TransactionType = TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK, Data = data.ToString(Formatting.None),
+            };
+            unlock.Build();
+            unlock.Signature = SignatureService.CreateSignature(unlock.Hash, sender.Key, sender.Pub);
+
+            var (admitted, reason) = await TransactionValidatorService.VerifyTX(unlock);
+            Assert.False(admitted);
+            Assert.StartsWith(TransactionValidatorService.UnreadableDataPrefix, reason);
+            Assert.False(BlockValidatorService.IsStateCorruptionSignal(reason));
+
+            var block = NextBlock(_casters.Take(3), unlock);
+            var counted = BlockValidatorService.ConsecutiveTxFailures;
+            Assert.False(await BlockValidatorService.ValidateBlock(block, false));
+            Assert.True(BlockValidatorService.WasRefusedForItsContents(block.Height, block.Hash));
+            Assert.Equal(counted, BlockValidatorService.ConsecutiveTxFailures);
+            Assert.Equal(block.Height - 1, Tip);
+        }
+
+        /// <summary>
+        /// A block's own guard reads a row of this node's store that no longer reads back, a catch answers for it, and the guard
+        /// refuses (as the vBTC overspend guard does with whatever it catches): the refusal is no verdict on the block. It is not
+        /// noted as refused for its contents, so its producer is not left out, and it counts towards no restore. The same guard
+        /// refusing with the store sound is a refusal for the block's contents.
+        /// </summary>
+        [Fact]
+        public async Task AGuardsRefusalWhileThisNodesStoreFailed_IsNotARefusalForTheBlocksContents()
+        {
+            await StartWithTheRecordBeforeTheChange();
+            Assert.True(CasterMembershipStore.TryAppend(_new, out var why, fromSync: true), why);
+            DbContext.DB_SmartContractStateTrei.GetCollection(DbContext.RSRV_SCSTATE_TREI)
+                .Insert(new LiteDB.BsonDocument { ["SmartContractUID"] = "damaged:row", ["Nonce"] = "not a number" });
+            var counted = BlockValidatorService.ConsecutiveTxFailures;
+            try
+            {
+                BlockValidatorService.BlockGuardForTests = _ =>
+                {
+                    try { SmartContractStateTrei.GetSmartContractState("damaged:row"); } catch (Exception) { }
+                    return "the guard could not read what it needs";
+                };
+                var block = NextBlock(_casters.Take(3), Unlock(_casters.Take(2)));
+                Assert.False(await BlockValidatorService.ValidateBlock(block, false));
+                Assert.False(BlockValidatorService.WasRefusedForItsContents(block.Height, block.Hash));
+                Assert.Equal(counted, BlockValidatorService.ConsecutiveTxFailures);
+
+                BlockValidatorService.BlockGuardForTests = _ => "the guard refuses this transaction";
+                var refused = NextBlock(_casters.Take(3), Unlock(_casters.Take(2)));
+                Assert.False(await BlockValidatorService.ValidateBlock(refused, false));
+                Assert.True(BlockValidatorService.WasRefusedForItsContents(refused.Height, refused.Hash));
+            }
+            finally { BlockValidatorService.BlockGuardForTests = null; }
+        }
+
         private static VerifiedXCore.P2P.P2PValidatorServer ValidatorHubCalledFrom(string ip)
         {
             var context = new Moq.Mock<Microsoft.AspNetCore.SignalR.HubCallerContext>();
@@ -642,6 +713,91 @@ namespace VerifiedXCore.Tests
             Assert.False(BridgeCasterConsensus.IsCommitteeRefusal("Bridge transaction has no sender."));
             Assert.False(BridgeCasterConsensus.IsCommitteeRefusal("This is a new account with no balance."));
             Assert.False(BridgeCasterConsensus.IsCommitteeRefusal(null));
+        }
+
+        // ── A newly seated caster's unlock on many vaults ────────────────────────────────────────
+
+        /// <summary>
+        /// A caster the newer record seats sends a pool unlock drawing on more vaults than a transaction of another kind may
+        /// name contracts. A node still on the record before it refuses the unlock for its sender, in the committee check's
+        /// own words (not for the count), so the refusal is the committee's: it asks for the record, adopts it, and takes
+        /// the block in the same pass.
+        /// </summary>
+        [Fact]
+        public async Task ANewlySeatedCastersUnlockOnManyVaults_IsRefusedForItsSender_AndTheBlockIsTakenOnceTheRecordIsPulled()
+        {
+            var priorCount = Globals.TransparentContractsNamedHeight;
+            try
+            {
+                Globals.TransparentContractsNamedHeight = 1;
+                await Start();
+                _old = Record(OldSeq, 50, "prev", _casters, "Promotion", _casters[3].Address);
+                DbContext.DB_Config!.GetCollection<CasterMembershipRecord>("rsrv_caster_membership").Upsert(_old.RecordSeq, _old);
+                CasterMembershipStore.InvalidateCache();
+                var seated = NewKey();
+                StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = seated.Address, Balance = 10M, Nonce = 0 });
+                var after = _casters.Append(seated).ToList();
+                _new = Record(OldSeq + 1, Tip + 1, _old.RecordHash, after, "Promotion", seated.Address);
+                var payload = CasterMembershipStore.CanonicalPayload(_new);
+                _new.Signatures = _casters.Select(m => new RecordSignature { SignerAddress = m.Address, Signature = SignatureService.CreateSignature(payload, m.Key, m.Pub) }).ToList();
+                PeersHoldTheNewRecord();
+
+                // Six vaults, a lock on each.
+                var vaults = Enumerable.Range(0, VerifiedXCore.Privacy.PrivateTransactionValidatorService.MaxContractsNamed + 2)
+                    .Select(i => $"{Guid.NewGuid():N}:{1790600000 + i}").ToList();
+                foreach (var vault in vaults)
+                    SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei { SmartContractUID = vault, ContractData = VbtcTestContracts.VbtcV2ContractData, MinterAddress = Minter.Address, OwnerAddress = Minter.Address });
+                const decimal share = 0.001M;
+                var allocations = vaults.Select(v =>
+                {
+                    var id = "lock-" + Guid.NewGuid().ToString("N");
+                    VBTCBridgeLockState.GetCollection().Insert(new VBTCBridgeLockState
+                    {
+                        LockId = id, SmartContractUID = v, OwnerAddress = Minter.Address, Amount = share, AmountSats = (long)(share * 100_000_000M),
+                        EvmDestination = "0x" + new string('a', 40), LockTimestamp = TimeUtil.GetTime(),
+                    });
+                    return new PoolUnlockAllocation { LockId = id, SmartContractUID = v, UnlockAmount = share };
+                }).ToList();
+                var amount = share * vaults.Count;
+                var sats = (long)(amount * 100_000_000M);
+                var burn = "0x" + Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N");
+                var voted = TimeUtil.GetTime();
+                var data = new JObject
+                {
+                    ["Function"] = "VBTCBridgePoolUnlock()", ["TotalAmount"] = amount, ["TotalAmountSats"] = sats, ["VfxDestinationAddress"] = Minter.Address,
+                    ["ExitBurnTxHash"] = burn, ["Allocations"] = JArray.FromObject(allocations),
+                    ["CasterConsensusVotes"] = JArray.FromObject(after.Select(c => new CasterConsensusVote
+                    {
+                        CasterAddress = c.Address, BaseBurnTxHash = burn, BurnType = "POOL_EXIT", Timestamp = voted,
+                        Signature = SignatureService.CreateSignature(BridgeCasterConsensus.BuildBoundVoteMessage(burn, "POOL_EXIT", sats, Minter.Address, voted), c.Key, c.Pub),
+                    })),
+                };
+                var unlock = new VfxTx
+                {
+                    Timestamp = TimeUtil.GetTime(), FromAddress = seated.Address, ToAddress = seated.Address, Amount = 0.0M, Fee = 0.0M, Nonce = 0,
+                    TransactionType = TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK, Data = data.ToString(Formatting.None),
+                };
+                unlock.Build();
+                unlock.Signature = SignatureService.CreateSignature(unlock.Hash, seated.Key, seated.Pub);
+                Assert.True(LedgerIntegrityRules.ReferencedContractUids(unlock, anyValue: true).Count > VerifiedXCore.Privacy.PrivateTransactionValidatorService.MaxContractsNamed);
+
+                // On the record before the change the refusal is the committee's, and no sign of a damaged state.
+                var (_, why) = await TransactionValidatorService.VerifyTX(unlock, false, true, false, null, false, Tip + 1, TimeUtil.GetTime());
+                Assert.Equal(BridgeTxRules.SubmitterNotInCommitteeReason, why);
+                Assert.True(BridgeCasterConsensus.IsCommitteeRefusal(why));
+                Assert.False(BlockValidatorService.IsStateCorruptionSignal(why));
+
+                var block = NextBlock(_casters, unlock);
+                var since = DateTime.UtcNow;
+                var taken = await BlockValidatorService.ValidateBlock(block, false);
+
+                Assert.Equal(new[] { TxStep }, StepsSince(since));           // refused once, under the record before the change
+                Assert.True(_pulls > 0);
+                Assert.Equal(_new.RecordSeq, HeldSeq());
+                Assert.True(taken);
+                Assert.Equal(block.Height, Tip);
+            }
+            finally { Globals.TransparentContractsNamedHeight = priorCount; }
         }
     }
 }

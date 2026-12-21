@@ -114,7 +114,7 @@ namespace VerifiedXCore.Services
             {
                 var effective = record.EffectiveFromHeight;
                 if (!ElectionTextV2.AppliesTo(record) || !Current(effective)) return;
-                if (!CasterMembershipStore.TryReadElectionMark(epoch.EpochHash, record.Rung, out var marked)) return;
+                if (!CasterMembershipStore.TryReadElectionMark(epoch.EpochHash, record.Rung, effective, out var marked)) return;
                 if (marked != null && string.Equals(marked, record.RecordHash, StringComparison.OrdinalIgnoreCase)) return;
                 var seen = $"E|{ConsensusMessageFormatter.NormalizeHash(epoch.EpochHash)}|{record.Rung}|{record.RecordHash.ToLowerInvariant()}";
                 if (WasSeen(seen)) return;

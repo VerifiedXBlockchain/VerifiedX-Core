@@ -76,6 +76,23 @@ namespace VerifiedXCore.Tests
             "VBTC.RequestWithdrawal", "VBTC.TransferVBTC", "VBTC.CreateVBTCContract",
         };
 
+        /// <summary>
+        /// Every externally signed route (its name ends in Raw, or begins GetRaw or SendRaw) runs while the wallet is locked: the
+        /// caller signs off the node, which unlocks and signs nothing. A new one left off the list refused a wallet that signs
+        /// elsewhere with 401 on every locked node (the S3C vault move's four were).
+        /// </summary>
+        [Fact]
+        public void EveryExternallySignedRoute_IsAllowedWhileLocked()
+        {
+            var raw = AllApiActions().Where(a =>
+            {
+                var action = a[(a.IndexOf('.') + 1)..];
+                return action.EndsWith("Raw", StringComparison.Ordinal) || action.StartsWith("GetRaw", StringComparison.Ordinal) || action.StartsWith("SendRaw", StringComparison.Ordinal);
+            }).ToList();
+            var missing = raw.Where(a => !LockedWalletPolicy.AllowedWhileLocked.Contains(a)).OrderBy(a => a, StringComparer.Ordinal).ToList();
+            Assert.True(missing.Count == 0, "Externally signed routes refused while locked: " + string.Join(", ", missing));
+        }
+
         [Fact]
         public void KeyBearingActions_AreNeverAllowedWhileLocked()
         {

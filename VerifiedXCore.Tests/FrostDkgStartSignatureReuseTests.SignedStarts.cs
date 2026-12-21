@@ -31,9 +31,9 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>A web wallet's creation from the height: the owner's delegation and the coordinator's signature over the whole start.</summary>
-        private FrostDKGStartRequest DelegatedStart(string uid, V owner, FrostCoordinatorKey coordinator, string? delegatedUid = null)
+        private FrostDKGStartRequest DelegatedStart(string uid, V owner, FrostCoordinatorKey coordinator, string? delegatedUid = null, string? sessionId = null)
         {
-            var start = UnsignedStart(Guid.NewGuid().ToString(), uid, owner);
+            var start = UnsignedStart(sessionId ?? Guid.NewGuid().ToString(), uid, owner);
             start.Network = ConsensusMessageFormatter.NetworkName;
             start.CoordinatorAddress = coordinator.Address;
             start.DelegationSignature = SignedBy(owner, FrostDkgLeaderAuth.DelegationMessage(start.Network, delegatedUid ?? uid, coordinator.Address));
@@ -105,17 +105,206 @@ namespace VerifiedXCore.Tests
             Assert.NotEqual(HttpStatusCode.Forbidden, (await Round2(coordinator.Sign(FrostDkgLeaderAuth.ContentMessage("ROUND2", start.SessionId, "{}")))).Item1);
         }
 
+        /// <summary>
+        /// From the liveness height a web wallet's delegated attempt is timed by its coordinator (and signed with the whole
+        /// start), the owner's signed time carried beside it: an attempt is aged on its own time, so attempts stalled one after
+        /// another no longer use up what the owner signed for. A start aged on its own time is still refused, as is one whose
+        /// owner's time was changed (the owner's signature and the coordinator's both cover it).
+        /// </summary>
         [Fact]
-        public async Task BelowTheHeight_NothingChanges()
+        public async Task FromTheLivenessHeight_ADelegatedAttempt_IsAgedOnItsCoordinatorsTime()
+        {
+            var client = await Participant();
+            using var gate = new SignedStartsFrom(Globals.LastBlock.Height + 1);
+            var priorLiveness = Globals.CeremonyLivenessHeight;
+            Globals.CeremonyLivenessHeight = Globals.LastBlock.Height + 1;
+            try
+            {
+                var owner = Holder;
+                var ownerTime = TimeUtil.GetTime() - 2_000;
+                FrostDKGStartRequest Start(long? ownerTimestamp, long timestamp, long? claimedOwnerTimestamp = null)
+                {
+                    var uid = VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.NewContractUid();
+                    var coordinator = FrostCoordinatorKeys.NewFor(uid);
+                    var start = UnsignedStart(Guid.NewGuid().ToString(), uid, owner, timestamp: ownerTimestamp ?? timestamp);
+                    start.Timestamp = timestamp;
+                    start.OwnerTimestamp = claimedOwnerTimestamp ?? ownerTimestamp;
+                    start.Network = ConsensusMessageFormatter.NetworkName;
+                    start.CoordinatorAddress = coordinator.Address;
+                    start.DelegationSignature = SignedBy(owner, FrostDkgLeaderAuth.DelegationMessage(start.Network, uid, coordinator.Address));
+                    start.BodySignature = coordinator.Sign(FrostDkgLeaderAuth.StartMessage(FrostDkgLeaderAuth.StartBodyHash(start)));
+                    return start;
+                }
+
+                var (status, body) = await Post(client, Start(ownerTime, TimeUtil.GetTime()));
+                Assert.True(status == HttpStatusCode.OK, body);
+                Assert.NotEqual(HttpStatusCode.OK, (await Post(client, Start(ownerTime, ownerTime))).Status);      // aged on its own time
+                Assert.NotEqual(HttpStatusCode.OK, (await Post(client, Start(null, ownerTime))).Status);           // the old form: the owner's time
+                Assert.NotEqual(HttpStatusCode.OK, (await Post(client, Start(ownerTime, TimeUtil.GetTime(), ownerTime + 1))).Status); // the owner's time changed
+            }
+            finally { Globals.CeremonyLivenessHeight = priorLiveness; }
+        }
+
+        /// <summary>
+        /// The session ids the raw creation route gives a web wallet are its owner's from the height: another leader's signed
+        /// start under one, reaching a participant first, is refused there and does not keep the id, and the owner's start
+        /// is then taken. An untagged id, as the route gave before, was taken by whichever signed start came first.
+        /// </summary>
+        [Fact]
+        public async Task AWebWalletsSessionId_IsItsOwners_FromTheHeight_SoAnotherLeaderCannotOpenItFirst()
+        {
+            var client = await Participant();
+            using var gate = new SignedStartsFrom(Globals.LastBlock.Height + 1);
+            var owner = Holder;
+
+            var sessionId = VerifiedXCore.Bitcoin.Controllers.VBTCController.RawCeremonySessionId(owner.Address, Globals.LastBlock.Height + 1);
+            Assert.True(FrostDkgLeaderAuth.IsTagged(sessionId));
+            Assert.StartsWith(FrostDkgLeaderAuth.LeaderTag(owner.Address) + ":", sessionId);
+            Assert.False(FrostDkgLeaderAuth.IsTagged(VerifiedXCore.Bitcoin.Controllers.VBTCController.RawCeremonySessionId(owner.Address, Globals.LastBlock.Height)));
+
+            V other = Leader;
+            FrostDKGStartRequest StartUnder(string id) // another funded leader's own start, signed in full, under the wallet's id
+            {
+                var t = TimeUtil.GetTime();
+                var start = new FrostDKGStartRequest
+                {
+                    SessionId = id, SmartContractUID = VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.NewContractUid(), LeaderAddress = other.Address, Timestamp = t,
+                    LeaderSignature = SignedBy(other, $"{id}.{other.Address}.{t}"), Network = ConsensusMessageFormatter.NetworkName,
+                    ParticipantAddresses = Signers.Select(s => s.Address).ToList(), RequiredThreshold = 51,
+                };
+                start.BodySignature = SignedBy(other, FrostDkgLeaderAuth.StartMessage(FrostDkgLeaderAuth.StartBodyHash(start)));
+                return start;
+            }
+            FrostDKGStartRequest Owners(string id)
+            {
+                var uid = VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.NewContractUid();
+                return DelegatedStart(uid, owner, FrostCoordinatorKeys.NewFor(uid)!, sessionId: id);
+            }
+
+            var (firstStatus, firstBody) = await Post(client, StartUnder(sessionId));
+            Assert.Equal(HttpStatusCode.Forbidden, firstStatus);
+            Assert.Contains("belongs to another leader", firstBody);
+            Assert.False(FrostSessionStorage.DKGSessions.ContainsKey(sessionId));
+            var (status, body) = await Post(client, Owners(sessionId));
+            Assert.True(status == HttpStatusCode.OK, body);
+
+            // An untagged id opened first by another leader's signed start is refused to the owner: why the route tags them.
+            var untagged = Guid.NewGuid().ToString();
+            Assert.True((await Post(client, StartUnder(untagged))).Status == HttpStatusCode.OK);
+            Assert.NotEqual(HttpStatusCode.OK, (await Post(client, Owners(untagged))).Status);
+        }
+
+        /// <summary>
+        /// Below the height a web wallet's start signed by its owner alone is taken as before; one delegated to a coordinator
+        /// is taken too, signed in full (its round messages then come from the coordinator only), and only with the owner's
+        /// delegation naming that coordinator, for that vault and network.
+        /// </summary>
+        [Fact]
+        public async Task BelowTheHeight_AStartByItsOwnerAlone_IsTakenAsBefore_AndADelegatedOneSignedInFull()
         {
             var client = await Participant();
             using var gate = new SignedStartsFrom(Globals.LastBlock.Height + 1_000);
             var uid = VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.NewContractUid();
             var (status, body) = await Post(client, UnsignedStart(Guid.NewGuid().ToString(), uid, Leader));   // a web wallet's creation, as today
             Assert.True(status == HttpStatusCode.OK, body);
-            // A delegated start is not taken before the height: older participants could not check it.
-            var coordinator = FrostCoordinatorKeys.NewFor("x");
-            Assert.Contains("delegation", (await Post(client, DelegatedStart(VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.NewContractUid(), Holder, coordinator))).Body);
+
+            var delegatedUid = VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.NewContractUid();
+            var coordinator = FrostCoordinatorKeys.NewFor(delegatedUid)!;
+            var forged = DelegatedStart(delegatedUid, Holder, coordinator);
+            forged.DelegationSignature = SignedBy(Leader, FrostDkgLeaderAuth.DelegationMessage(forged.Network, delegatedUid, coordinator.Address)); // not the owner
+            forged.BodySignature = coordinator.Sign(FrostDkgLeaderAuth.StartMessage(FrostDkgLeaderAuth.StartBodyHash(forged)));
+            Assert.Contains("delegation", (await Post(client, forged)).Body);
+            var noNetwork = DelegatedStart(delegatedUid, Holder, coordinator);
+            noNetwork.Network = null;
+            noNetwork.BodySignature = coordinator.Sign(FrostDkgLeaderAuth.StartMessage(FrostDkgLeaderAuth.StartBodyHash(noNetwork)));
+            Assert.Contains("names its network", (await Post(client, noNetwork)).Body);
+            var unsignedBody = DelegatedStart(delegatedUid, Holder, coordinator);
+            unsignedBody.BodySignature = null;
+            Assert.Contains("signed in full", (await Post(client, unsignedBody)).Body);
+
+            var delegated = DelegatedStart(delegatedUid, Holder, coordinator);
+            (status, body) = await Post(client, delegated);
+            Assert.True(status == HttpStatusCode.OK, body);
+            var session = FrostSessionStorage.DKGSessions[delegated.SessionId];
+            Assert.True(session.LeaderSigned);
+            Assert.Equal(coordinator.Address, session.ContentSigner);
+        }
+
+        /// <summary>
+        /// A validator says on /health that it takes a delegated start below the height; the coordinator delegates a web
+        /// wallet's ceremony there only when every participant says so, and runs it signed by the owner alone otherwise.
+        /// </summary>
+        [Fact]
+        public async Task BelowTheHeight_ACeremonyIsDelegatedOnlyWhenEveryParticipantSaysItTakesIt()
+        {
+            var client = await Participant();
+            var health = await (await client.GetAsync("/health")).Content.ReadAsStringAsync();
+            Assert.True(VerifiedXCore.Bitcoin.Services.FrostMPCService.TakesDelegatedStarts(health), health);
+            Assert.False(VerifiedXCore.Bitcoin.Services.FrostMPCService.TakesDelegatedStarts("{\"Success\":true,\"Message\":\"FROST Validator Online\"}"));
+
+            var key = FrostCoordinatorKeys.NewFor(VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.NewContractUid())!;
+            PreSignedLeaderAuth[] Auths() => new[] { new PreSignedLeaderAuth { Coordinator = key, DelegationSignature = "sig" }, new PreSignedLeaderAuth { Coordinator = key, DelegationSignature = "sig2" } };
+            var participants = new[] { "xA", "xB", "xC" }.Select(a => new VerifiedXCore.Bitcoin.Models.VBTCValidator { ValidatorAddress = a }).ToList();
+            var all = new System.Collections.Concurrent.ConcurrentDictionary<string, bool>(new[] { "xA", "xB", "xC" }.ToDictionary(a => a, _ => true));
+            var notC = new System.Collections.Concurrent.ConcurrentDictionary<string, bool>(new[] { "xA", "xB" }.ToDictionary(a => a, _ => true));
+
+            var auths = Auths();
+            VerifiedXCore.Bitcoin.Services.FrostMPCService.DelegateOnlyWhereTaken(auths, participants, all, startsSigned: false);
+            Assert.All(auths, a => Assert.Same(key, a.Coordinator));                     // every participant takes it: delegated
+            auths = Auths();
+            VerifiedXCore.Bitcoin.Services.FrostMPCService.DelegateOnlyWhereTaken(auths, participants, notC, startsSigned: false);
+            Assert.All(auths, a => { Assert.Null(a.Coordinator); Assert.Null(a.DelegationSignature); }); // one does not: the owner's alone
+            auths = Auths();
+            VerifiedXCore.Bitcoin.Services.FrostMPCService.DelegateOnlyWhereTaken(auths, participants, notC, startsSigned: true);
+            Assert.All(auths, a => Assert.Same(key, a.Coordinator));                     // from the height: unchanged
+        }
+
+        /// <summary>
+        /// The raw creation route below the height: Prepare offers the delegation; Execute runs without one as before, takes
+        /// one naming the key Prepare made, and refuses one that does not.
+        /// </summary>
+        [Fact]
+        public async Task TheRawCreationRoute_BelowTheHeight_OffersTheDelegation_AndTakesItWhenGiven()
+        {
+            await Start();
+            using var gate = new SignedStartsFrom(Globals.LastBlock.Height + 1_000);
+            var owner = Holder;
+            async Task<JObject> Execute(string ceremonyId, string? delegation)
+            {
+                var sessionId = Guid.NewGuid().ToString();
+                var t = TimeUtil.GetTime();
+                var payload = new ExecuteMPCCeremonyRawPayload
+                {
+                    OwnerAddress = owner.Address, CeremonyId = ceremonyId, SessionId = sessionId,
+                    StartTimestamp = t, StartSignature = SignedBy(owner, $"{sessionId}.{owner.Address}.{t}"),
+                    ShareDistributionTimestamp = t + 1, ShareDistributionSignature = SignedBy(owner, $"{sessionId}.{owner.Address}.{t + 1}"),
+                    DelegationSignature = delegation,
+                };
+                return JObject.Parse(await new VBTCController().ExecuteMPCCeremonyRaw(payload));
+            }
+
+            // Below the height a preparation offers the delegation only while half the store is free.
+            var priorMax = FrostCoordinatorKeys.MaxPending;
+            try
+            {
+                FrostCoordinatorKeys.MaxPending = 2 * (FrostCoordinatorKeys.PendingCount + 2);           // two short of half full
+                Assert.NotNull(FrostCoordinatorKeys.NewFor(Guid.NewGuid().ToString(), FrostCoordinatorKeys.OptionalKeepFree));
+                Assert.NotNull(FrostCoordinatorKeys.NewFor(Guid.NewGuid().ToString(), FrostCoordinatorKeys.OptionalKeepFree));
+                Assert.Null(FrostCoordinatorKeys.NewFor(Guid.NewGuid().ToString(), FrostCoordinatorKeys.OptionalKeepFree)); // half left
+                Assert.NotNull(FrostCoordinatorKeys.NewFor(Guid.NewGuid().ToString()));                                       // kept for the height
+            }
+            finally { FrostCoordinatorKeys.MaxPending = priorMax; }
+
+            var plain = await Execute(VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.NewContractUid(), null);
+            Assert.True(plain["Success"]!.Value<bool>(), plain.ToString());                // by its owner alone, as before
+
+            var uid = VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.NewContractUid();
+            var coordinator = FrostCoordinatorKeys.NewFor(uid)!;
+            var wrong = await Execute(uid, SignedBy(owner, FrostDkgLeaderAuth.DelegationMessage(ConsensusMessageFormatter.NetworkName, uid, "xSomeOtherKey")));
+            Assert.Contains("Invalid delegation signature", wrong["Message"]!.Value<string>());
+            var right = await Execute(uid, SignedBy(owner, FrostDkgLeaderAuth.DelegationMessage(ConsensusMessageFormatter.NetworkName, uid, coordinator.Address)));
+            Assert.True(right["Success"]!.Value<bool>(), right.ToString());
+            Assert.Null(FrostCoordinatorKeys.Peek(uid));                                   // its key taken by the ceremony
         }
 
         /// <summary>The raw creation route: from the height Execute takes the owner's delegation to the key made at Prepare, and only that.</summary>

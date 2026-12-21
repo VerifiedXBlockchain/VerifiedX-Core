@@ -66,6 +66,12 @@ namespace VerifiedXCore.Services
         /// suspended so it is not one of a finality link's voters.
         /// </summary>
         public bool SuspendedForFinality { get; set; }
+        /// <summary>
+        /// From Globals.CeremonyLivenessHeight: the change point a suspended seat's exit is counted from (its first suspension
+        /// for silence or an attestation outage), kept through a return and a later suspension, and cleared only once it has
+        /// served a whole exit time as a seat. Null when no clock runs (and below the height, so rows stay as they were).
+        /// </summary>
+        public long? ExitClockFromHeight { get; set; }
         public long LastModifiedHeight { get; set; }
     }
 
@@ -251,6 +257,28 @@ namespace VerifiedXCore.Services
         public static IEnumerable<ValidatorSeatRow> AllRows(LiteDatabase? db = null) =>
             (db == null && Db == null) ? Enumerable.Empty<ValidatorSeatRow>() : Rows(db).FindAll().Where(r => r.Address != SeededMarker);
 
+        /// <summary>
+        /// A seat outside P that the Base list keeps (BaseSignerSetPolicy.TargetV6, from Globals.BaseListReferenceRuleHeight):
+        /// one an outage suspended (finality, or the attestation outage), or one on its way back into P (queued, returning).
+        /// Never an S3C seat. From Globals.OutageRowsBoundHeight an attestation outage keeps it only for the suspension it is in.
+        /// </summary>
+        internal static bool KeptOnBaseListOutsideP(ValidatorSeatRow r, long height, LiteDatabase? db = null) =>
+            !r.IsS3C
+            && ((r.State == SeatState.Suspended && (r.SuspendedForFinality || OutageSuspended(r, height, db)))
+                || (r.State == SeatState.Queued && r.Returning));
+
+        private static bool OutageSuspended(ValidatorSeatRow r, long height, LiteDatabase? db) =>
+            VerifiedXCore.Bitcoin.Attestation.BtcReportOutage.RowsBound(height)
+                ? VerifiedXCore.Bitcoin.Attestation.BtcReportOutage.SuspendedAt(r.Address, r.SuspendedAtHeight, db)
+                : VerifiedXCore.Bitcoin.Attestation.BtcReportOutage.IsSuspended(r.Address, db);
+
+        /// <summary>From Globals.OutageRowsBoundHeight a seat leaving its suspension takes its attestation-outage record with it.</summary>
+        private static void ForgetOutage(ValidatorSeatRow row, long height, LiteDatabase? db)
+        {
+            if (VerifiedXCore.Bitcoin.Attestation.BtcReportOutage.RowsBound(height))
+                VerifiedXCore.Bitcoin.Attestation.BtcReportOutage.Forget(row.Address, db);
+        }
+
         private static void Save(ValidatorSeatRow row, LiteDatabase? db)
         {
             row.LastModifiedHeight = StateWriteContext.StampHeight;
@@ -279,12 +307,23 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// Whether key ceremonies are stopped for a block at <paramref name="height"/>: P in force is below 90% of its
-        /// reference count. False before the first set.
+        /// reference count. False before the first set. From Globals.CeremonyStopCountsLeavingHeight, for a new vault's key
+        /// (<paramref name="countLeaving"/>), the seats that asked to leave (<see cref="Leaving"/>) count as gone: they take
+        /// part in no new key, and participation is counted against the seats that stay, so counted as present they let a
+        /// small part of P make a key while many seats waited to leave. A re-key is not judged so: it moves keys off the
+        /// seats that are leaving.
         /// </summary>
-        public static bool CeremoniesStoppedAt(long height, LiteDatabase? db = null)
+        public static bool CeremoniesStoppedAt(long height, LiteDatabase? db = null, bool countLeaving = false)
         {
             var set = SetInForceAt(height, db);
-            return set != null && (long)set.Members.Count * 10 < (long)set.Reference * 9;
+            if (set == null) return false;
+            long present = set.Members.Count;
+            if (countLeaving && height >= Globals.CeremonyStopCountsLeavingHeight)
+            {
+                var leaving = Leaving(height, db);
+                present -= set.Members.Count(leaving.Contains);
+            }
+            return present * 10 < (long)set.Reference * 9;
         }
 
         /// <summary>Whether <paramref name="address"/> is a seat for a block at <paramref name="height"/>.</summary>
@@ -392,12 +431,14 @@ namespace VerifiedXCore.Services
                             row.State = SeatState.Out;
                             row.Returning = false;
                             Save(row, db);
+                            ForgetOutage(row, height, db);
                         }
                         else if (row.State == SeatState.Seat && !HasSignOfLife(row.LastSignOfLifeHeight, height, Globals.SeatSuspendBlocks))
                         {
                             row.State = SeatState.Suspended;
                             row.SuspendedAtHeight = height;
                             row.SuspendedForFinality = false;
+                            if (height >= Globals.CeremonyLivenessHeight) row.ExitClockFromHeight ??= height;
                             Save(row, db);
                         }
                         else if (row.State == SeatState.Seat && outage is long lastFinal && !Finality.VotedSince(row.Address, lastFinal, db))
@@ -418,6 +459,7 @@ namespace VerifiedXCore.Services
                             row.State = SeatState.Suspended;
                             row.SuspendedAtHeight = height;
                             row.SuspendedForFinality = false;
+                            if (height >= Globals.CeremonyLivenessHeight) row.ExitClockFromHeight ??= height;
                             Save(row, db);
                             VerifiedXCore.Bitcoin.Attestation.BtcReportOutage.NoteSuspended(row.Address, height, db);
                         }
@@ -434,11 +476,15 @@ namespace VerifiedXCore.Services
                             row.Returning = true;
                             Save(row, db);
                         }
-                        else if (row.State == SeatState.Suspended && row.LeaveRequestedAtHeight == 0 && height - row.SuspendedAtHeight >= Globals.SeatSuspendedExitBlocks)
+                        else if (row.State == SeatState.Suspended && row.LeaveRequestedAtHeight == 0
+                                 && (height - row.SuspendedAtHeight >= Globals.SeatSuspendedExitBlocks || ExitClockRanOut(row, height)))
                         {
-                            // Silent this long after its suspension: treated as an exit, and only now off the reference.
+                            // Silent this long after its suspension: treated as an exit, and only now off the reference. From
+                            // the liveness height the time is counted from its first suspension when it returned since and was
+                            // suspended again (ExitClockFromHeight): a later suspension does not push its exit back.
                             row.State = SeatState.Out;
                             Save(row, db);
+                            ForgetOutage(row, height, db);
                         }
                         break;
                     case SeatState.Out:
@@ -448,6 +494,9 @@ namespace VerifiedXCore.Services
                             row.QueuedAtHeight = height;
                             row.AgedAtHeight = AgedAt(bond!, row);
                             row.BondFundedSinceHeight = bond!.FundedSinceHeight;
+                            // Its clock from an earlier stint is kept: only a whole exit time served as a seat clears it. Cleared
+                            // here, a seat could go out, queue again and go quiet once more on a fresh clock, and a few seats
+                            // taking turns kept the reference above P, and ceremonies stopped, for good.
                             Save(row, db);
                         }
                         break;
@@ -493,13 +542,32 @@ namespace VerifiedXCore.Services
             // could not vote at once (all of P when nobody could), which the pace would take a change point per seat to undo.
             // A seat suspended for its own silence, and every new seat, still take their turn.
             var repaired = height >= Globals.TrustModelRepairHeight;
+            // From KeptSeatsHoldJoinsHeight the seats on their way back go first: a new seat held for a kept one (below) is
+            // then judged after every kept seat that comes back at this change point, not passed over for it.
+            var returnsFirst = height >= Globals.KeptSeatsHoldJoinsHeight;
             foreach (var row in rows.Where(r => admit && r.State == SeatState.Queued)
-                         .OrderBy(r => r.AgedAtHeight).ThenBy(r => r.Address, StringComparer.Ordinal).ToList())
+                         .OrderBy(r => returnsFirst && !r.Returning).ThenBy(r => r.AgedAtHeight).ThenBy(r => r.Address, StringComparer.Ordinal).ToList())
             {
+                // From the liveness height a returning seat's exit is counted from its first suspension, whatever it sent since:
+                // a heartbeat now and then restarted the count, so seats coming back and going quiet again kept the reference
+                // up, and ceremonies stopped, for good. Once that time has run it is off the reference and joins as a new seat,
+                // at the pace; going quiet in the queue then leaves it queued, not suspended back in. Its clock is kept (only a
+                // whole exit time served as a seat clears it): suspended again once it has entered, it is out at the next change
+                // point, so seats taking turns through the queue do not each buy another exit time in the reference.
+                if (row.Returning && ExitClockRanOut(row, height))
+                {
+                    row.Returning = false;
+                    row.SuspendedForFinality = false;
+                    Save(row, db);
+                }
                 if (!HasSignOfLife(row.LastSignOfLifeHeight, height, admitWindow))
                 {
                     if (row.Returning)
                     {
+                        // From the liveness height the exit clock keeps counting from the first suspension (a finality outage's
+                        // started none, so it starts here).
+                        if (height >= Globals.CeremonyLivenessHeight)
+                            row.ExitClockFromHeight ??= row.SuspendedForFinality ? height : row.SuspendedAtHeight;
                         row.State = SeatState.Suspended;
                         row.SuspendedAtHeight = height;
                         row.Returning = false;
@@ -509,9 +577,17 @@ namespace VerifiedXCore.Services
                     }
                     continue;
                 }
+                // From KeptSeatsHoldJoinsHeight a new seat waits while the Base list keeps a seat from outside P: taking its place
+                // put one more address on the list than the reference counts, and a coalition just under a third of P reached
+                // the contract's veto. A seat on its way back still enters, and with it the hold ends.
+                if (!row.Returning && height >= Globals.KeptSeatsHoldJoinsHeight
+                    && rows.Any(r => r.State != SeatState.Seat && KeptOnBaseListOutsideP(r, height, db))) continue;
                 var outsideThePace = repaired && row.Returning && row.SuspendedForFinality;
                 if (outsideThePace ? seated >= MaxSeats : joins == 0 || seated >= MaxSeats) continue;
-                if (!row.Returning) newSeats++;                               // a returning seat is counted already
+                // A returning seat is counted already. From ClockedReturnReferenceHeight so is one coming back on its running exit
+                // clock: it is in the reference while it sits in P, and raising it as a new seat let seats taking turns through
+                // the queue hold the reference above P for good.
+                if (!row.Returning && !(height >= Globals.ClockedReturnReferenceHeight && row.ExitClockFromHeight != null)) newSeats++;
                 row.State = SeatState.Seat;
                 row.EnteredAtHeight = height;
                 row.Returning = false;
@@ -519,6 +595,15 @@ namespace VerifiedXCore.Services
                 seated++;
                 if (!outsideThePace) joins--;
             }
+
+            // A seat that has served a whole exit time since it entered earns a fresh clock: only service clears it, so seats
+            // taking turns in P do not reset theirs.
+            if (height >= Globals.CeremonyLivenessHeight)
+                foreach (var row in rows.Where(r => r.State == SeatState.Seat && r.ExitClockFromHeight != null && height - r.EnteredAtHeight >= Globals.SeatSuspendedExitBlocks).ToList())
+                {
+                    row.ExitClockFromHeight = null;
+                    Save(row, db);
+                }
 
             var members = rows.Where(r => r.State == SeatState.Seat).Select(r => r.Address).OrderBy(a => a, StringComparer.Ordinal).ToList();
             // The reference falls only at the pace: by at most LeavesAt(n) a change point from the last set's, whatever took the
@@ -546,6 +631,7 @@ namespace VerifiedXCore.Services
             row.LeaveRequestedAtHeight = 0;
             row.LeaveToS3C = false;
             Save(row, db);
+            ForgetOutage(row, height, db);
         }
 
         /// <summary>From the finality enforce height a carried finality vote is a sign of life for its voter (Finality.Apply).</summary>
@@ -608,9 +694,18 @@ namespace VerifiedXCore.Services
         private static bool? DeclaredS3C(string? data, long height)
         {
             if (string.IsNullOrEmpty(data)) return null;
-            try { return ConsensusData.ParseObjectNoDates(data, height)["IsS3C"]?.ToObject<bool?>(); }
+            try
+            {
+                var flag = ConsensusData.ParseObjectNoDates(data, height)["IsS3C"];
+                // From the rule a JSON boolean only, which never throws; below it as it was read.
+                return height >= Globals.CsReportV3RulesHeight ? ConsensusData.StrictBool(flag) : flag?.ToObject<bool?>();
+            }
             catch (Exception ex) when (ex is Newtonsoft.Json.JsonException or InvalidCastException or FormatException or ArgumentException) { return null; }
         }
+
+        /// <summary>From Globals.CeremonyLivenessHeight: whether a seat's exit clock (<see cref="ValidatorSeatRow.ExitClockFromHeight"/>) has run its exit time.</summary>
+        private static bool ExitClockRanOut(ValidatorSeatRow row, long height) =>
+            height >= Globals.CeremonyLivenessHeight && row.ExitClockFromHeight is long from && height - from >= Globals.SeatSuspendedExitBlocks;
 
         // ── Rules ───────────────────────────────────────────────────────────────────────────────────────────
 

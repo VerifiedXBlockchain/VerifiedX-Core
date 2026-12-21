@@ -71,6 +71,14 @@ namespace VerifiedXCore.Tests
             return hash;
         }
 
+        /// <summary>A burn recorded as redeemed by the block at <paramref name="height"/>, written as applying that block writes it (stamped at its height).</summary>
+        private static bool ConsumedAt(string hash, string type, string vfxTxHash, long height)
+        {
+            VerifiedXCore.Data.StateWriteContext.SetHeight(height);
+            try { return VBTCBridgeConsumedBurn.TryMarkConsumed(hash, type, vfxTxHash, height); }
+            finally { VerifiedXCore.Data.StateWriteContext.Clear(); }
+        }
+
         private ProcessedBurnRecord Track(int n, BurnExitType type, BurnExitStatus status, Action<ProcessedBurnRecord>? set = null)
         {
             var record = new ProcessedBurnRecord
@@ -85,6 +93,26 @@ namespace VerifiedXCore.Tests
 
         // ── A pool unlock a reorganisation removed ──────────────────────────────────────────────────────────
 
+        /// <summary>
+        /// A pool unlock a reorganisation removed and a later block mined again, between two checks: the watch follows the
+        /// block that holds it now, so it is not ended by the finality of the block it was first seen in, while the later one
+        /// could still be taken back.
+        /// </summary>
+        [Fact]
+        public void ARedemptionMinedAgainInALaterBlock_IsWatchedFromThatBlock()
+        {
+            var record = Track(40, BurnExitType.VfxPoolUnlock, BurnExitStatus.Complete, r => { r.RedemptionSeenAtBlock = 1_000; r.CompletionVfxTxHash = "unlock-1"; });
+            var at = 1_000L;
+            int Check(long block) => ReopenUnlocksTheChainLost(block, redeemed: _ => true, inMempool: _ => false, stateIsSettled: () => true, redeemedAt: _ => at);
+
+            // Mined again at 1,400: the watch counts from there.
+            at = 1_400;
+            Assert.Equal(0, Check(1_000 + RedemptionWatchBlocks + 1));
+            Assert.Equal(1_400, record.RedemptionSeenAtBlock);                               // not ended by the first block's watch
+            Assert.Equal(0, Check(1_400 + RedemptionWatchBlocks + 1));
+            Assert.Equal(0, record.RedemptionSeenAtBlock);                                   // over from the block that holds it
+        }
+
         [Fact]
         public async Task APoolUnlockReadFromARecentBlock_ThatAReorganisationThenRemoves_IsVotedOnAgain()
         {
@@ -96,7 +124,7 @@ namespace VerifiedXCore.Tests
                 Data = JsonConvert.SerializeObject(new { Function = "BridgePoolUnlock()", ExitBurnTxHash = burn }),
             };
             BlockData.GetBlocks().Insert(new Block { Height = 990, Hash = "b990", Transactions = new List<Transaction> { unlock } });
-            Assert.True(VBTCBridgeConsumedBurn.TryMarkConsumed(burn, "POOL_UNLOCK", "unlock-tx", 990)); // as applying that block does
+            Assert.True(ConsumedAt(burn, "POOL_UNLOCK", "unlock-tx", 990)); // as applying that block does
             await (Task)typeof(BurnExitConsensusService).GetMethod("CatchUpSync", BindingFlags.NonPublic | BindingFlags.Static)!.Invoke(null, null)!;
 
             var record = ProcessedBurnForTests(burn);
@@ -124,29 +152,31 @@ namespace VerifiedXCore.Tests
         [Fact]
         public void OnlyAPoolUnlockTheChainHasSurelyLost_IsReopened()
         {
-            void Seen(ProcessedBurnRecord r) { r.RedemptionSeenAtBlock = 990; r.CompletionVfxTxHash = "tx-" + r.BaseBurnTxHash[^2..]; }
+            var B = RedemptionWatchBlocks + 1_000;                               // the checks, far enough up that a watch can be over
+            void Seen(ProcessedBurnRecord r) { r.RedemptionSeenAtBlock = B - 10; r.CompletionVfxTxHash = "tx-" + r.BaseBurnTxHash[^2..]; }
             var lost = Track(20, BurnExitType.VfxPoolUnlock, BurnExitStatus.Complete, Seen);
             var held = Track(21, BurnExitType.VfxPoolUnlock, BurnExitStatus.Complete, Seen);
             var backInMempool = Track(22, BurnExitType.VfxPoolUnlock, BurnExitStatus.Complete, Seen);
             var unread = Track(23, BurnExitType.VfxPoolUnlock, BurnExitStatus.Complete, Seen);
             var bitcoinExit = Track(24, BurnExitType.BtcExit, BurnExitStatus.Complete, Seen);
-            var ownSendWaiting = Track(25, BurnExitType.VfxPoolUnlock, BurnExitStatus.Complete, r => { Seen(r); r.CompletionBroadcastAtBlock = 998; });
-            var settled = Track(26, BurnExitType.VfxPoolUnlock, BurnExitStatus.Complete, r => { Seen(r); r.RedemptionSeenAtBlock = 1_000 - RedemptionWatchBlocks - 1; });
+            var ownSendWaiting = Track(25, BurnExitType.VfxPoolUnlock, BurnExitStatus.Complete, r => { Seen(r); r.CompletionBroadcastAtBlock = B - 2; });
+            var settled = Track(26, BurnExitType.VfxPoolUnlock, BurnExitStatus.Complete, r => { Seen(r); r.RedemptionSeenAtBlock = B - RedemptionWatchBlocks - 1; });
             var missingOnce = Track(27, BurnExitType.VfxPoolUnlock, BurnExitStatus.Complete, Seen);
 
             var missingOnceIsBack = false;
             int Check(long block) => ReopenUnlocksTheChainLost(block,
                 redeemed: burn => burn == held.BaseBurnTxHash || burn == settled.BaseBurnTxHash ? true : burn == unread.BaseBurnTxHash ? null : burn == missingOnce.BaseBurnTxHash ? missingOnceIsBack : false,
                 inMempool: tx => tx == backInMempool.CompletionVfxTxHash,
-                stateIsSettled: () => true);
+                stateIsSettled: () => true,
+                redeemedAt: burn => ProcessedBurnForTests(burn)?.RedemptionSeenAtBlock is long seen && seen > 0 ? seen : null); // held where it was seen
 
-            Assert.Equal(0, Check(1_000)); // first found missing: noted only
+            Assert.Equal(0, Check(B)); // first found missing: noted only
             missingOnceIsBack = true;      // a read that came back empty once, the redemption is there again
-            Assert.Equal(1, Check(1_000 + RedemptionMissingBlocks));
+            Assert.Equal(1, Check(B + RedemptionMissingBlocks));
 
             Assert.Equal(BurnExitStatus.Pending, lost.Status);
             Assert.All(new[] { held, backInMempool, unread, bitcoinExit, ownSendWaiting, settled, missingOnce }, r => Assert.Equal(BurnExitStatus.Complete, r.Status));
-            Assert.Equal(0, Check(1_010 + RedemptionMissingBlocks));
+            Assert.Equal(0, Check(B + 10 + RedemptionMissingBlocks));
             Assert.Equal(BurnExitStatus.Complete, missingOnce.Status); // its count started over
             Assert.Equal(0, settled.RedemptionSeenAtBlock);              // its watch over, read held once more: let go
         }
@@ -169,6 +199,119 @@ namespace VerifiedXCore.Tests
             Assert.NotNull(ProcessedBurnForTests(record.BaseBurnTxHash));
         }
 
+        // ── Watched until final (Globals.FinalityEnforceHeight) ─────────────────────────────────────────────
+
+        /// <summary>
+        /// The watch of a pool unlock ended 500 blocks after it was seen; with finality stalled, a reorganisation deeper than
+        /// that removed the unlock and nobody voted on it again. From the enforce height it ends once the block it was seen at
+        /// is final, the depth below which nothing rolls the node back.
+        /// </summary>
+        /// <summary>
+        /// A redemption the chain holds whose block could not be read is not judged by the block it was seen at: a later block
+        /// may hold it now, and the first one's finality says nothing of that. It stays watched until a read finds its block.
+        /// </summary>
+        [Fact]
+        public void ARedemptionWhoseBlockCouldNotBeRead_StaysWatched()
+        {
+            var record = Track(41, BurnExitType.VfxPoolUnlock, BurnExitStatus.Complete, r => { r.RedemptionSeenAtBlock = 1_000; r.CompletionVfxTxHash = "unlock-2"; });
+            long? at = null;
+            int Check(long block) => ReopenUnlocksTheChainLost(block, redeemed: _ => true, inMempool: _ => false, stateIsSettled: () => true, redeemedAt: _ => at);
+
+            Assert.Equal(0, Check(1_000 + RedemptionWatchBlocks + 1));
+            Assert.Equal(1_000, record.RedemptionSeenAtBlock);                               // not let go on an unread height
+            at = 1_000;
+            Assert.Equal(0, Check(1_000 + RedemptionWatchBlocks + 2));
+            Assert.Equal(0, record.RedemptionSeenAtBlock);                                   // read: over
+        }
+
+        [Fact]
+        public void FromTheEnforceHeight_AnUnlockIsWatchedUntilItsBlockIsFinal()
+        {
+            var (prior, priorConfig) = (Globals.FinalityEnforceHeight, DbContext.DB_Config);
+            Globals.FinalityEnforceHeight = 1;
+            DbContext.DB_Config = new LiteDB.LiteDatabase(new MemoryStream());          // the node's mark of the final checkpoint it accepted
+            try
+            {
+                if (BlockchainData.GetBlockByHeight(0) == null)                       // the chain is named by its block 0
+                    BlockData.GetBlocks().Insert(new Block { Height = 0, Hash = "genesis-" + _run, Transactions = new List<Transaction>() });
+                var record = Track(30, BurnExitType.VfxPoolUnlock, BurnExitStatus.Complete, r => { r.RedemptionSeenAtBlock = 990; r.CompletionVfxTxHash = "tx"; });
+                var held = true;
+                int Check(long block) => ReopenUnlocksTheChainLost(block, redeemed: _ => held, inMempool: _ => false, stateIsSettled: () => true, redeemedAt: _ => held ? 990L : null);
+
+                // 600 blocks on, nothing final: still watched though the chain holds it.
+                Assert.Equal(0, Check(990 + 600));
+                Assert.Equal(990, record.RedemptionSeenAtBlock);
+
+                // A reorganisation deeper than 500 blocks removes it: voted on again.
+                held = false;
+                Assert.Equal(0, Check(990 + 601));
+                Assert.Equal(1, Check(990 + 601 + RedemptionMissingBlocks));
+                Assert.Equal(BurnExitStatus.Pending, record.Status);
+
+                // Once the block it was seen at is final, the next read that finds it held lets it go.
+                var final = Track(31, BurnExitType.VfxPoolUnlock, BurnExitStatus.Complete, r => { r.RedemptionSeenAtBlock = 990; r.CompletionVfxTxHash = "tx2"; });
+                held = true;
+                VerifiedXCore.Services.Finality.NoteFinal(995, "final-995");
+                Assert.Equal(0, Check(1_000));
+                Assert.Equal(0, final.RedemptionSeenAtBlock);
+
+                // Below the enforce height the 500 blocks end it.
+                Globals.FinalityEnforceHeight = long.MaxValue;
+                var before = Track(32, BurnExitType.VfxPoolUnlock, BurnExitStatus.Complete, r => { r.RedemptionSeenAtBlock = 2_000; r.CompletionVfxTxHash = "tx3"; });
+                Assert.Equal(0, Check(2_000 + RedemptionWatchBlocks));
+                Assert.Equal(2_000, before.RedemptionSeenAtBlock);
+                Assert.Equal(0, Check(2_000 + RedemptionWatchBlocks + 1));
+                Assert.Equal(0, before.RedemptionSeenAtBlock);
+            }
+            finally { (Globals.FinalityEnforceHeight, DbContext.DB_Config) = (prior, priorConfig); }
+        }
+
+        /// <summary>
+        /// A caster restarted read back its last 500 blocks only: during a stall of finality an unlock older than that was
+        /// not watched again. From the enforce height it reads every block above the last final one.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task FromTheEnforceHeight_ARestartReadsBackEveryBlockAboveTheLastFinal(bool enforced)
+        {
+            var (prior, priorConfig) = (Globals.FinalityEnforceHeight, DbContext.DB_Config);
+            Globals.FinalityEnforceHeight = enforced ? 1 : long.MaxValue;
+            DbContext.DB_Config = new LiteDB.LiteDatabase(new MemoryStream());          // the node's mark of the final checkpoint it accepted
+            try
+            {
+                if (BlockchainData.GetBlockByHeight(0) == null)                       // the chain is named by its block 0
+                    BlockData.GetBlocks().Insert(new Block { Height = 0, Hash = "genesis-" + _run, Transactions = new List<Transaction>() });
+                Globals.LastBlock = new Block { Height = 1_000 + RedemptionWatchBlocks + 2_000 };   // the unlock is past the plain watch
+                var burn = Burn(33);
+                var unlock = new Transaction
+                {
+                    Hash = "unlock-old", TransactionType = TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK, FromAddress = "xCaster", ToAddress = "xHolder",
+                    Data = JsonConvert.SerializeObject(new { Function = "BridgePoolUnlock()", ExitBurnTxHash = burn }),
+                };
+                BlockData.GetBlocks().Insert(new Block { Height = 1_000, Hash = "b1000", Transactions = new List<Transaction> { unlock } });
+                await (Task)typeof(BurnExitConsensusService).GetMethod("CatchUpSync", BindingFlags.NonPublic | BindingFlags.Static)!.Invoke(null, null)!;
+
+                var record = ProcessedBurnForTests(burn);
+                if (!enforced)
+                {
+                    Assert.Null(record);                                             // past the plain watch: not read
+                    return;
+                }
+                Assert.NotNull(record);
+                Assert.Equal(1_000, record!.RedemptionSeenAtBlock);                  // watched again
+                var far = 2_001 + RedemptionWatchBlocks + 1_000;
+                Assert.Equal(0, CatchUpScanFrom(far));
+
+                // With block 2,000 final, the reading starts above it.
+                VerifiedXCore.Services.Finality.NoteFinal(2_000, "final-2000");
+                Assert.Equal(2_001, CatchUpScanFrom(far));
+                Assert.Equal(2_001, CatchUpScanFrom(far + 2_000));                   // every block above it, however many
+                Assert.Equal(Math.Max(0, 2_300 - RedemptionWatchBlocks), CatchUpScanFrom(2_300));   // and never fewer than the plain watch
+            }
+            finally { (Globals.FinalityEnforceHeight, DbContext.DB_Config) = (prior, priorConfig); }
+        }
+
         // ── A burn another caster's transaction paid ────────────────────────────────────────────────────────
 
         [Fact]
@@ -176,7 +319,7 @@ namespace VerifiedXCore.Tests
         {
             // This caster agreed to the exit; another was the handler. Fifty blocks on, its record is where its round ended.
             var paid = Track(30, BurnExitType.VfxPoolUnlock, BurnExitStatus.ConsensusReached, r => r.DetectedAtBlock = 900);
-            Assert.True(VBTCBridgeConsumedBurn.TryMarkConsumed(paid.BaseBurnTxHash, "POOL_UNLOCK", "handlers-tx", 905));
+            Assert.True(ConsumedAt(paid.BaseBurnTxHash, "POOL_UNLOCK", "handlers-tx", 905));
 
             await (Task)typeof(BurnExitConsensusService).GetMethod("CheckForStuckExits", BindingFlags.NonPublic | BindingFlags.Static)!.Invoke(null, null)!;
 
@@ -192,7 +335,7 @@ namespace VerifiedXCore.Tests
             // Bitcoin has paid one vault's part: the burn is recorded as redeemed, the exit on chain is still open.
             var exit = Track(32, BurnExitType.BtcExit, BurnExitStatus.VfxTxCreated);
             VBTCBridgeBtcExitState.GetCollection().Insert(new VBTCBridgeBtcExitState { BaseBurnTxHash = exit.BaseBurnTxHash, ExitTxHash = "exit-tx" });
-            Assert.True(VBTCBridgeConsumedBurn.TryMarkConsumed(exit.BaseBurnTxHash, "BTC_EXIT_COMPLETE", "report", 950));
+            Assert.True(ConsumedAt(exit.BaseBurnTxHash, "BTC_EXIT_COMPLETE", "report", 950));
 
             Assert.False(FollowRedemptionOnChain(exit, 1_000));
             Assert.Equal(BurnExitStatus.VfxTxCreated, exit.Status);
@@ -209,7 +352,7 @@ namespace VerifiedXCore.Tests
         {
             // This caster's round fell short; another caster's unlock then paid the burn.
             var paid = Track(33, BurnExitType.VfxPoolUnlock, BurnExitStatus.Pending);
-            Assert.True(VBTCBridgeConsumedBurn.TryMarkConsumed(paid.BaseBurnTxHash, "POOL_UNLOCK", "handlers-tx", 995));
+            Assert.True(ConsumedAt(paid.BaseBurnTxHash, "POOL_UNLOCK", "handlers-tx", 995));
 
             Assert.Empty(WithoutRedeemed(new List<ProcessedBurnRecord> { paid })); // no round for it
             Assert.Same(paid, ProcessedBurnForTests(paid.BaseBurnTxHash));          // and the caster still knows the burn
@@ -228,7 +371,7 @@ namespace VerifiedXCore.Tests
         {
             // A caster's alert made the record; the burn was paid before this caster looked it up on Base itself.
             var alerted = Track(34, BurnExitType.VfxPoolUnlock, BurnExitStatus.Pending, r => { r.AlertedBy = "xOtherCaster"; r.FoundOnBase = false; r.FieldsFromBase = false; });
-            Assert.True(VBTCBridgeConsumedBurn.TryMarkConsumed(alerted.BaseBurnTxHash, "POOL_UNLOCK", "handlers-tx", 995));
+            Assert.True(ConsumedAt(alerted.BaseBurnTxHash, "POOL_UNLOCK", "handlers-tx", 995));
             WithoutRedeemed(new List<ProcessedBurnRecord> { alerted });
 
             // Past the time an alert never found on Base is dropped, and past the time a completed record is held.
@@ -284,7 +427,7 @@ namespace VerifiedXCore.Tests
         {
             Globals.IsChainSynced = true;
             var held = Track(41, BurnExitType.VfxPoolUnlock, BurnExitStatus.Complete, r => { r.RedemptionSeenAtBlock = 990; r.CompletionVfxTxHash = "held-tx"; });
-            Assert.True(VBTCBridgeConsumedBurn.TryMarkConsumed(held.BaseBurnTxHash, "POOL_UNLOCK", "held-tx", 990));
+            Assert.True(ConsumedAt(held.BaseBurnTxHash, "POOL_UNLOCK", "held-tx", 990));
 
             Globals.LastBlock = new Block { Height = 990 + RedemptionWatchBlocks }; // the last block of the watch
             await StuckCheck();
@@ -315,7 +458,7 @@ namespace VerifiedXCore.Tests
                 RefundId = burn, BaseBurnTxHash = burn, BaseBurner = "0xburner", AmountSats = 100,
                 Reason = VBTCBridgeRefundState.BelowSmallestExitReason, VfxTxHash = "refund-tx", VfxHeight = height,
             }));
-            Assert.True(VBTCBridgeConsumedBurn.TryMarkConsumed(burn, "BRIDGE_REFUND", "refund-tx", height));
+            Assert.True(ConsumedAt(burn, "BRIDGE_REFUND", "refund-tx", height));
         }
 
         /// <summary>A reorganisation onto a branch without the refund: the state rolled back holds neither record.</summary>
@@ -398,7 +541,7 @@ namespace VerifiedXCore.Tests
 
             // A Bitcoin exit the chain paid, not refunded, is still dropped: Bitcoin may have paid it.
             var paidExit = Track(53, BurnExitType.BtcExit, BurnExitStatus.Pending);
-            Assert.True(VBTCBridgeConsumedBurn.TryMarkConsumed(paidExit.BaseBurnTxHash, "BTC_EXIT_COMPLETE", "report", 995));
+            Assert.True(ConsumedAt(paidExit.BaseBurnTxHash, "BTC_EXIT_COMPLETE", "report", 995));
             WithoutRedeemed(new List<ProcessedBurnRecord> { paidExit });
             Assert.Null(ProcessedBurnForTests(paidExit.BaseBurnTxHash));
         }
@@ -448,7 +591,7 @@ namespace VerifiedXCore.Tests
             // Redeemed but not refunded (Bitcoin has paid a part, the exit is open): this caster's own exit is kept too.
             var partPaid = Track(58, BurnExitType.BtcExit, BurnExitStatus.InConsensus, r => r.CompletionVfxTxHash = "sent-exit-tx");
             NoteShortRound(partPaid, TimeUtil.GetTime() - RetryBackoffDue);
-            Assert.True(VBTCBridgeConsumedBurn.TryMarkConsumed(partPaid.BaseBurnTxHash, "BTC_EXIT_COMPLETE", "report", 995));
+            Assert.True(ConsumedAt(partPaid.BaseBurnTxHash, "BTC_EXIT_COMPLETE", "report", 995));
 
             var sweep = Sweep();
 
@@ -500,7 +643,7 @@ namespace VerifiedXCore.Tests
             record.Status = BurnExitStatus.VfxTxCreated;
             record.IsRefund = true; // even were it left set
             VBTCBridgeBtcExitState.GetCollection().Insert(new VBTCBridgeBtcExitState { BaseBurnTxHash = record.BaseBurnTxHash, ExitTxHash = "exit-tx", IsComplete = true });
-            Assert.True(VBTCBridgeConsumedBurn.TryMarkConsumed(record.BaseBurnTxHash, "BTC_EXIT_COMPLETE", "report", 995));
+            Assert.True(ConsumedAt(record.BaseBurnTxHash, "BTC_EXIT_COMPLETE", "report", 995));
             Assert.True(FollowRedemptionOnChain(record, 1_000));
             Assert.False(record.IsRefund);
             Assert.Equal(0, record.RedemptionSeenAtBlock); // not watched: Bitcoin has paid it

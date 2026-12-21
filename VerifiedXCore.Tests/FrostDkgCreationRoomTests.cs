@@ -28,16 +28,19 @@ namespace VerifiedXCore.Tests
     /// leader's place; one that holds no more is refused as before. Driven through /frost/dkg/start on a participant.
     /// </summary>
     [Collection("DbContextSequential")]
-    public class FrostDkgCreationRoomTests : BtcAttestTestBase
+    public partial class FrostDkgCreationRoomTests : BtcAttestTestBase
     {
         private readonly bool _priorSynced = Globals.IsChainSynced;
         private readonly string _priorValidator = Globals.ValidatorAddress;
         private readonly List<string> _opened = new();
+        private readonly decimal _priorFeeFloor = FrostSessionStorage.DkgPriorityFeePerPlace;
 
         public FrostDkgCreationRoomTests() : base(realMainnetRules: false)
         {
             FrostSessionStorage.ForgetDkgStarts();
             FrostSessionStorage.ForgetLeaderBalances();
+            // The ranking above the priority fee's floor, as it was before the floor: the floor's own tests set it (PriorityFee).
+            FrostSessionStorage.DkgPriorityFeePerPlace = 0M;
         }
 
         public override void Dispose()
@@ -45,6 +48,7 @@ namespace VerifiedXCore.Tests
             foreach (var id in _opened) FrostSessionStorage.DKGSessions.TryRemove(id, out _);
             FrostSessionStorage.ForgetDkgStarts();
             FrostSessionStorage.ForgetLeaderBalances();
+            FrostSessionStorage.DkgPriorityFeePerPlace = _priorFeeFloor;
             Globals.IsChainSynced = _priorSynced;
             Globals.ValidatorAddress = _priorValidator;
             VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.InvalidateCache();

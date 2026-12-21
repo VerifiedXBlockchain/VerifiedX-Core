@@ -54,13 +54,16 @@ namespace VerifiedXCore.Bitcoin.FROST
             foreach (var old in _pending.Where(kv => DateTime.UtcNow - kv.Value.At > Kept).Select(kv => kv.Key).ToList()) _pending.TryRemove(old, out _);
         }
 
-        /// <summary>A new key for the ceremony <paramref name="ceremonyId"/> (its first attempt's vault UID); null when the store is full.</summary>
-        public static FrostCoordinatorKey? NewFor(string ceremonyId)
+        /// <summary>
+        /// A new key for the ceremony <paramref name="ceremonyId"/> (its first attempt's vault UID); null when the store is
+        /// full, or when no more than <paramref name="keepFree"/> places are left in it.
+        /// </summary>
+        public static FrostCoordinatorKey? NewFor(string ceremonyId, int keepFree = 0)
         {
             lock (Mut)
             {
                 DropExpired();
-                if (_pending.Count >= MaxPending) return null;
+                if (_pending.Count >= MaxPending - keepFree) return null;
                 var key = new FrostCoordinatorKey();
                 _pending[ceremonyId] = (key, DateTime.UtcNow);
                 return key;
@@ -78,5 +81,12 @@ namespace VerifiedXCore.Bitcoin.FROST
 
         /// <summary>Test hook.</summary>
         internal static int PendingCount => _pending.Count;
+
+        /// <summary>
+        /// The places a delegation offered where it is optional (below the signed-start height) leaves free: Prepare is not
+        /// signed, so preparations nobody runs could otherwise fill the store just before the height, where every Prepare
+        /// needs a key, and keep it full for an hour after.
+        /// </summary>
+        public static int OptionalKeepFree => MaxPending / 2;
     }
 }

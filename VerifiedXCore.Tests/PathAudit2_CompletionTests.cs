@@ -239,6 +239,38 @@ namespace VerifiedXCore.Tests
             Assert.DoesNotContain(Requester, ownWhy);                                      // the requester still completes
         }
 
+        /// <summary>
+        /// A legacy completion applied to a vault this node's wallet holds adds to the wallet's record of that vault, which
+        /// keeps its newest <see cref="VBTCContractV2.MaxWithdrawalHistory"/> withdrawals there as on the attested path: one
+        /// more on a full history drops the oldest and lists the new one last.
+        /// </summary>
+        [Fact]
+        public async Task ALegacyCompletion_KeepsTheWalletsNewestWithdrawals()
+        {
+            Assert.True(VBTCWithdrawalRequest.Save(new VBTCWithdrawalRequest
+            {
+                RequestorAddress = _requester.Address, SmartContractUID = _vault, Amount = 0.25M, BTCDestination = "tb1q066af78la3rqmnchc396keujllva6turs52749",
+                FeeRate = 10, Timestamp = 1_755_000_150, TransactionHash = _requestHash, Status = VBTCWithdrawalStatus.Requested, RequestBlockHeight = 150,
+            }));
+            VBTCContractV2.SaveContract(new VBTCContractV2
+            {
+                SmartContractUID = _vault, OwnerAddress = _requester.Address, ValidatorAddressesSnapshot = new List<string>(),
+                WithdrawalHistory = Enumerable.Range(0, VBTCContractV2.MaxWithdrawalHistory).Select(i => new VBTCWithdrawalHistory { RequestHash = $"old{i:D4}", Amount = 0.0001M }).ToList(),
+            });
+
+            var completion = Complete(_requester, _vault, new string('c', 64));
+            var (ok, why) = await VerifyInBlock(completion, Rule + 10);
+            Assert.True(ok, why);
+            await Apply(Rule + 10, completion);
+
+            Assert.True(Row().IsCompleted);
+            var history = VBTCContractV2.GetContract(_vault)!.WithdrawalHistory;
+            Assert.Equal(VBTCContractV2.MaxWithdrawalHistory, history.Count);
+            Assert.Equal(_requestHash, history[^1].RequestHash);
+            Assert.DoesNotContain(history, h => h.RequestHash == "old0000");               // the oldest dropped
+            Assert.Contains(history, h => h.RequestHash == "old0001");
+        }
+
         [Theory]
         [InlineData(VBTCWithdrawalStatus.Completed)]
         [InlineData(VBTCWithdrawalStatus.Cancelled)]

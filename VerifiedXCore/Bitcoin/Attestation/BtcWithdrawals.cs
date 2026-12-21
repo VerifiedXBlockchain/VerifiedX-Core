@@ -42,6 +42,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
         // ── Rules checked by VerifyTX ───────────────────────────────────────────────────────────────────────
 
         /// <summary>
+        /// The least a withdrawal request takes from each watched vault it draws on, from Globals.WithdrawalMinimumHeight:
+        /// 10,000 sats (0.0001 BTC). Below it the Bitcoin fee takes most of a payout anyway.
+        /// </summary>
+        public const long MinRequestSats = 10_000;
+
+        /// <summary>
         /// Why a withdrawal transaction is refused on a vault the chain watches; null when it is not refused here
         /// (other vaults, other types, or a transaction these rules allow). Judged for the block at <paramref name="atHeight"/>,
         /// the next one when not given.
@@ -82,9 +88,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         var feeRate = data["FeeRate"]?.ToObject<long?>() ?? 0;
                         if (feeRate > BtcCanonicalWithdrawal.MaxFeeRate)
                             return $"A withdrawal's fee rate is at most {BtcCanonicalWithdrawal.MaxFeeRate} sat/vB; this one names {feeRate}.";
+                        var judgedAt = atHeight ?? (Globals.LastBlock?.Height ?? 0) + 1;
                         foreach (var (vault, amount) in outflows)
                         {
                             var sats = (long)(amount * BtcAttestBalance.SatsPerBtc);
+                            // From WithdrawalMinimumHeight each part waits as a row the retry passes read every block: a part
+                            // too small to cost its requester anything held made those passes grow for almost nothing.
+                            if (judgedAt >= Globals.WithdrawalMinimumHeight && sats < MinRequestSats)
+                                return $"A withdrawal takes at least {MinRequestSats} sats from each vault it draws on; this one takes {sats} sats from vault {vault}.";
                             long fee;
                             try { fee = checked(BtcCanonicalWithdrawal.VSize(1) * feeRate); }
                             catch (OverflowException) { return "The withdrawal's fee rate is out of range."; }
@@ -106,6 +117,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         return IsWatched(tx) ? "Withdrawals from this vault are not cancelled by vote." : null;
                     case TransactionType.VBTC_V2_COIN_PIN:
                         return FeeBumpRefusal(tx, atHeight ?? (Globals.LastBlock?.Height ?? 0) + 1, out _, out _, out _, out _);
+                    case TransactionType.VBTC_V2_S3C_VAULT_MOVE:
+                        return BtcVaultKeys.MoveRequestRefusal(tx, atHeight ?? (Globals.LastBlock?.Height ?? 0) + 1);
                     case TransactionType.VBTC_V2_WITHDRAWAL_CANCEL:
                     {
                         if (!IsWatched(tx)) return null;
@@ -321,12 +334,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             if (!BtcAttestRules.Recording(vfxHeight)) return;
             Exception? failed = null;
+            // Each vault's figures, coins and the coins a rate may take are read once for the block's requests
+            // (RetryReadsOnce), not once per request and fee rate.
+            using var reads = RetryReadsOnce(db);
             foreach (var requested in InTurn(BtcAttestStore.WaitingWithdrawalsRequestedAt(vfxHeight, db).Where(w => !w.IsBridgeExit)))
             {
                 try
                 {
                     // Read again: fixing an earlier one of the block may have changed what this one can have.
                     var row = BtcAttestStore.Withdrawal(requested.Ref, db);
+                    BeginRowReads();
                     if (row != null) TryPin(row, vfxHeight, db);
                 }
                 catch (Exception ex)
@@ -378,7 +395,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         {
                             answered = true;
                             if (shown.IsRelease) CloseReleased(row, shown, report, vfxHeight, db);
-                            else Settle(row, spend.Txid, report, vfxHeight, db);
+                            else Settle(row, spend.Txid, report, vfxHeight, db, byUnfixedPayment: shown.ByUnfixedPayment == true);
                             continue;
                         }
                         // Not one of its transactions, but it pays this holder what it is owed: the transaction its signers
@@ -450,7 +467,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         // transaction too opens it again (from ShownPaymentHoldsItsCoinsHeight; before it, it stayed settled).
                         if (vfxHeight >= Globals.ShownPaymentHoldsItsCoinsHeight)
                             HoldItsPaymentsCoins(row, spend.Txid, pin.Inputs, db);
-                        Settle(row, spend.Txid, report, vfxHeight, db);
+                        Settle(row, spend.Txid, report, vfxHeight, db, byUnfixedPayment: pin.ByUnfixedPayment == true);
                         continue;
                     }
                     // Not unowed, from SharedCoinReplacementHeight: a transaction that settled another withdrawal (after a takeover
@@ -495,10 +512,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>Before a block's transactions: requests that were never pinned and are past their window are closed and refunded.</summary>
         public static void OnBlockStart(long vfxHeight, LiteDatabase? db = null)
         {
+            OpenPinBudget(vfxHeight, db); // first: every try of this block counts against it
             try
             {
                 var exits = new HashSet<string>(StringComparer.Ordinal);
                 var pinnedByVault = new Dictionary<string, List<VaultWithdrawalRow>>(StringComparer.Ordinal);
+                // The key of each of those pinned rows' coins, worked out once for all the waiting rows of their vault: closing a
+                // waiting row below changes coins' holders and status, never the script a coin pays nor a vault's keys.
+                var keysOfPins = new Dictionary<VaultPin, string?>();
                 foreach (var row in BtcAttestStore.WaitingWithdrawalsRequestedBefore(vfxHeight - VBTCWithdrawalRequest.EXPIRY_BLOCKS, db)
                              .OrderBy(w => w.RequestVfxHeight).ThenBy(w => w.Ref, StringComparer.Ordinal))
                 {
@@ -508,13 +529,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         // so that it can take that one's coins without having to be requested again.
                         if (!pinnedByVault.TryGetValue(row.SmartContractUID, out var pinned))
                             pinnedByVault[row.SmartContractUID] = pinned = BtcAttestStore.WithdrawalsOf(row.SmartContractUID, VaultWithdrawalState.Pinned, db);
-                        if (vfxHeight <= KeptForTakeoverUntil(row, pinned, vfxHeight)) continue;
+                        if (vfxHeight <= KeptForTakeoverUntil(row, pinned, vfxHeight, keysOfPins)) continue;
                         Close(row, VaultWithdrawalState.Expired, vfxHeight, db, $"it could not be pinned within {VBTCWithdrawalRequest.EXPIRY_BLOCKS} blocks ({row.WaitingReason})");
                     }
                     else if (exits.Add($"{row.RequestHash}@{row.RequestVfxHeight}"))
                         ExpireExit(row, vfxHeight, db); // an exit is failed as a whole, once
                 }
                 RetryWaitingForTakeover(vfxHeight, db);
+                RetryHeldByPinBudget(vfxHeight, db); // from Globals.VaultPinBudgetHeight
                 PayBackShares(vfxHeight, db); // from Globals.VaultShortfallSharedFromStartHeight
                 RefundUnpaidExitParts(vfxHeight, db); // from Globals.ExitPartRefundHeight
                 RaiseStuckExitFees(vfxHeight, db); // and sweeps' (plan 8.8)
@@ -575,6 +597,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (OwnVaultDestination(row, vfxHeight, db) is { } ownVault)
             {
                 NoteWaiting(row, ownVault, db);
+                return false;
+            }
+            // The block's tries have read their share of vault coins (from Globals.VaultPinBudgetHeight): fixed on coins later.
+            // Only choosing coins is held back: a payment Bitcoin already shows for it is claimed above, so a row it paid is
+            // never left waiting, where its requester could cancel it and be refunded as well.
+            if (PinBudgetSpent(vfxHeight, db))
+            {
+                NoteWaiting(row, PinBudgetWaitingReason, db);
                 return false;
             }
             row.ShortfallShareSats = ShareLeftUnpaid(row, figure ??= ShortfallOf(row.SmartContractUID, vfxHeight, db), 0);
@@ -651,7 +681,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             BtcAttestStore.SaveWithdrawal(row, db);
         }
 
-        private static void Settle(VaultWithdrawalRow row, string txid, Transaction report, long vfxHeight, LiteDatabase? db)
+        private static void Settle(VaultWithdrawalRow row, string txid, Transaction report, long vfxHeight, LiteDatabase? db, bool byUnfixedPayment = false)
         {
             // Its transaction paid an address of its own vault (a re-key gave the vault that address after the row was
             // fixed): the Bitcoin is still the vault's, and nothing was paid. Closed unpaid as a release is, its requester
@@ -706,7 +736,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
             request.CompletionTimestamp = report?.Timestamp;
             VBTCWithdrawalRequest.Save(request, true);
             if (!wasCompleted) VaultFigures.AddCompleted(row.SmartContractUID, request.Amount, db);
-            VaultFigures.OnWithdrawalPaid(row, db); // from Globals.SweepRateRingHeight: its rate joins the sweep rate's samples
+            // From Globals.SweepRateRingHeight its rate joins the sweep rate's samples. From VaultAccountingV3Height not for a
+            // payment by a transaction state did not fix for it: the rate on its row is the one requested, not anything
+            // Bitcoin was paid, so anyone paying one large withdrawal could raise every re-keyed vault's sweep rate.
+            if (byUnfixedPayment && vfxHeight >= Globals.VaultAccountingV3Height) VaultFigures.OnWithdrawalUnpaid(row, db); // and any sample it left goes
+            else VaultFigures.OnWithdrawalPaid(row, db);
             VBTCWithdrawalRequest.SaveCompletionRecord(request.TransactionHash, request.SmartContractUID, report?.Hash, report?.Timestamp); // the report is its completion
             NoteOnLocalRecord(request, completed: true);
             SCLogUtility.Log($"vBTC withdrawal {row.RequestHash} on {row.SmartContractUID} completed by Bitcoin transaction {txid} (reported in {report?.Hash}).", "BtcWithdrawals.Settle()");
@@ -803,6 +837,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                             Amount = request.Amount, BTCDestination = request.BTCDestination, RequestTime = request.Timestamp,
                             CompletionTime = request.CompletionTimestamp ?? 0, FeeRate = request.FeeRate,
                         });
+                    VBTCContractV2.KeepNewestHistory(local);
                 }
                 if (local.ActiveWithdrawalRequestHash == request.TransactionHash)
                 {
@@ -842,7 +877,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             IsCoinbase = c.IsCoinbase, SpentByTxid = c.SpentByTxid, SpentInHeight = c.SpentInHeight, PinnedToRef = c.PinnedToRef,
             AlsoPinnedTo = c.AlsoPinnedTo?.ToList(), ScriptHex = c.ScriptHex, LastModifiedHeight = c.LastModifiedHeight,
             CreditedAtVfxHeight = c.CreditedAtVfxHeight, VaultMade = c.VaultMade, BacksNothing = c.BacksNothing,
-            RequiredDepthAtCredit = c.RequiredDepthAtCredit,
+            RequiredDepthAtCredit = c.RequiredDepthAtCredit, ShallowBudget = c.ShallowBudget,
         };
     }
 }

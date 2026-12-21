@@ -51,6 +51,9 @@ namespace VerifiedXCore.Bitcoin.Models
         /// </summary>
         public string? BaseBurner { get; set; }
 
+        /// <summary>The block that last wrote the row (StateWriteContext.StampHeight): the snapshot copies the rows changed since a slot's height.</summary>
+        public long LastModifiedHeight { get; set; }
+
         public const string CollectionName = "rsrv_vbtc_bridge_btc_exits";
 
         public static ILiteCollection<VBTCBridgeBtcExitState> GetCollection()
@@ -71,12 +74,16 @@ namespace VerifiedXCore.Bitcoin.Models
             return h;
         }
 
+        /// <summary>Tests only: called with each burn the exit records are searched for.</summary>
+        internal static Action<string>? SearchedForTests;
+
         /// <summary>
         /// Exit record for a burn, matched on the NORMALIZED hash. An exact-string match let a
         /// case/0x variant of an already-used burn pass the duplicate check.
         /// </summary>
         public static VBTCBridgeBtcExitState? GetByBurnHash(string baseBurnTxHash)
         {
+            SearchedForTests?.Invoke(baseBurnTxHash);
             var n = NormalizeBurn(baseBurnTxHash);
             if (n.Length == 0 || DbContext.DB_VBTCWithdrawalRequests == null) return null; // no store at all holds nothing
             // A store that cannot be read throws: "no exit recorded" is an answer only from a store read in full.
@@ -88,7 +95,13 @@ namespace VerifiedXCore.Bitcoin.Models
         {
             var existing = GetByBurnHash(baseBurnTxHash);
             if (existing == null || !existing.IsFailedRecord) return false;
-            try { return GetCollection().Delete(existing.BaseBurnTxHash); }
+            try
+            {
+                var deleted = GetCollection().Delete(existing.BaseBurnTxHash);
+                // The snapshot's copy of the row goes with it (a diff copy reads only the rows that remain).
+                if (deleted) VerifiedXCore.Models.StateTombstone.Record(VerifiedXCore.Models.StateTombstone.COLL_BRIDGE_EXITS, existing.BaseBurnTxHash);
+                return deleted;
+            }
             catch (Exception ex)
             {
                 // A fault of this node's storage stops it as a failed apply, as the other writers here do; the caller still sees false.
@@ -135,6 +148,7 @@ namespace VerifiedXCore.Bitcoin.Models
             {
                 if (GetByBurnHash(rec.BaseBurnTxHash) != null)
                     return false;
+                rec.LastModifiedHeight = StateWriteContext.StampHeight;
                 GetCollection().Insert(rec);
                 return true;
             }
@@ -153,7 +167,11 @@ namespace VerifiedXCore.Bitcoin.Models
 
         public static bool Update(VBTCBridgeBtcExitState rec)
         {
-            try { return GetCollection().Update(rec); }
+            try
+            {
+                rec.LastModifiedHeight = StateWriteContext.StampHeight;
+                return GetCollection().Update(rec);
+            }
             catch (Exception ex)
             {
                 StateData.NoteApplyStepFailed(StateWriteContext.StampHeight, ex);
@@ -171,6 +189,7 @@ namespace VerifiedXCore.Bitcoin.Models
                 if (r == null) return;
                 r.IsComplete = true;
                 r.BtcTxHash = btcTxHash;
+                r.LastModifiedHeight = StateWriteContext.StampHeight;
                 c.Update(r);
             }
             catch (Exception ex)

@@ -27,8 +27,55 @@ namespace VerifiedXCore.Services
         /// as a replay-guard result rather than a state-trie problem.</summary>
         public const string TX_ALREADY_SENT_REASON = "This transactions has already been sent.";
 
+        /// <summary>
+        /// The start of the refusal of a transaction whose data a rule could not read (a throw caused by what it says, see
+        /// <see cref="StateData.IsTransactionDataFault"/>). The same on every node, so a block carrying it is refused for its
+        /// own contents; not a sign of this node's state being wrong.
+        /// </summary>
+        public const string UnreadableDataPrefix = "The transaction's data could not be read: ";
+
+        /// <summary>
+        /// From <see cref="Globals.CsReportV3RulesHeight"/>: why a registration's or heartbeat's IsS3C is refused (present
+        /// and neither a JSON boolean nor null), or null. Read as a typed boolean, an integer past its range threw.
+        /// </summary>
+        internal static string? DeclaredS3CRefusal(JObject data, long height)
+        {
+            if (height < Globals.CsReportV3RulesHeight) return null;
+            var flag = data["IsS3C"];
+            if (flag == null || flag.Type == JTokenType.Null || flag.Type == JTokenType.Boolean) return null;
+            return "IsS3C must be true, false or absent.";
+        }
+
+        /// <summary>From <see cref="Globals.CsReportV3RulesHeight"/>: the fewest blocks between one sender's registrations and heartbeats.</summary>
+        public const long ValidatorTxMinBlocks = 100;
+
+        /// <summary>
+        /// From <see cref="Globals.CsReportV3RulesHeight"/>: why a registration or heartbeat judged for the block at
+        /// <paramref name="height"/> is refused because its sender sent one in the <see cref="ValidatorTxMinBlocks"/> - 1 blocks
+        /// before it, or null. Both are free, and each one mined rewrote the epoch's signer-set row and was parsed again by
+        /// every scan of the window, so one address could fill blocks with them. Read from the committed blocks below the
+        /// height (the registry's kept window), not from a seat's sign of life, which finality votes raise too. A sender's
+        /// second in one block is refused by the block's own rule (LedgerIntegrityRules.RegisterNftStepInBlock). An exit is
+        /// never limited.
+        /// </summary>
+        internal static string? ValidatorTxRateRefusal(Transaction tx, long height)
+        {
+            if (height < Globals.CsReportV3RulesHeight || string.IsNullOrEmpty(tx.FromAddress)) return null;
+            if (tx.TransactionType != TransactionType.VBTC_V2_VALIDATOR_REGISTER && tx.TransactionType != TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT) return null;
+            if (height - 1 < 0 || ValidatorTxMinBlocks < 2) return null;
+            var last = VBTCValidatorRegistry.ValidatorTxsWithin(height - 1, (int)(ValidatorTxMinBlocks - 2))
+                .Where(x => (x.Tx.TransactionType == TransactionType.VBTC_V2_VALIDATOR_REGISTER || x.Tx.TransactionType == TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT)
+                    && string.Equals(x.Tx.FromAddress, tx.FromAddress, StringComparison.Ordinal))
+                .Select(x => (long?)x.Height).LastOrDefault();
+            return last is long at
+                ? $"A validator sends one registration or heartbeat every {ValidatorTxMinBlocks} blocks; {tx.FromAddress} sent one at block {at}."
+                : null;
+        }
+
         /// <summary>The start of the refusal of a transaction whose nonce is not the one its sender's state expects (TXHeightRule4).</summary>
         public const string InvalidNonceReason = "Invalid transaction nonce";
+        /// <summary>Why a transaction from an address with no account is refused.</summary>
+        public const string NewAccountNoBalanceReason = "This is a new account with no balance, or your wallet does not have all the blocks in the chain.";
 
         /// <summary>Whether a failure reason is that nonce refusal: the sender's state moved, and a transaction built again can pass.</summary>
         public static bool IsNonceRefusal(string? reason) => reason != null && reason.Contains(InvalidNonceReason, StringComparison.Ordinal);
@@ -272,13 +319,26 @@ namespace VerifiedXCore.Services
         public static async Task<(bool, string)> VerifyTX(Transaction txRequest, bool blockDownloads = false, bool blockVerify = false, bool twSkipVerify = false, Dictionary<string, long> processedNonces = null, bool skipPrivatePlonkProofVerification = false, long? blockHeight = null, long? blockTimestamp = null, string? blockValidator = null)
         {
             using var faults = NodeStateFaultException.Watching();
+            // A vault's young sats, backing and sweep fees, read once per vault for this judgment (or for the block or pool
+            // pass it is part of): each owner debit and each figure rule read them again. An admission alone also takes what
+            // earlier admissions read while the store was not written (VaultFigureReads).
+            using var vaultFigures = VerifiedXCore.Bitcoin.Attestation.VaultFigureReads.Open(admission: blockHeight == null && !blockVerify && !blockDownloads);
             // From StoredReadBudgetHeight (the block's height; admission: tip + 1) every contract body read while the
             // transaction is judged runs within a budget of its own, and a read a limit stops refuses it.
             var readHeight = blockHeight ?? (Globals.LastBlock?.Height ?? 0) + 1;
+            // Below it no budget, also when the caller (an API request) opened a scope: judged the same on every path.
+            using var noScope = readHeight >= Globals.StoredReadBudgetHeight ? null : VerifiedXCore.Trillium.ContractReadScope.Suspend();
             using var reads = readHeight >= Globals.StoredReadBudgetHeight ? VerifiedXCore.Trillium.ContractReadScope.Begin(readHeight) : null;
             (bool, string) verdict;
             try { verdict = await JudgeTX(txRequest, blockDownloads, blockVerify, twSkipVerify, processedNonces, skipPrivatePlonkProofVerification, blockHeight, blockTimestamp, blockValidator); }
             catch (VerifiedXCore.Trillium.ContractReadLimitException) when (reads?.Stopped != null) { verdict = (false, ""); }
+            // A fault of this node's store met while judging (a row that no longer reads back) is no verdict, in the one form
+            // every caller takes as such.
+            catch (Exception ex) when (ex is not NodeStateFaultException && StateData.IsNodeLocalFault(ex))
+            { throw new NodeStateFaultException($"Transaction {txRequest?.Hash} could not be judged on this node: {ex.Message}", ex); }
+            // A rule that throws on what the transaction says refuses it, on every node alike: thrown on, the block carrying it
+            // was refused without being refused for its contents, so its producer kept its turn at that height.
+            catch (Exception ex) when (StateData.IsTransactionDataFault(ex)) { verdict = (false, UnreadableDataPrefix + $"{ex.GetType().Name}: {ex.Message}"); }
             if (faults.Seen is { } fault)
                 throw new NodeStateFaultException($"Transaction {txRequest?.Hash} could not be judged on this node: {fault.Message}", fault);
             if (reads?.Stopped is { } stopped)
@@ -378,12 +438,37 @@ namespace VerifiedXCore.Services
                         return (false, "This transactions hash is not equal to the private hash.");
                     if (SignatureError(txRequest) is { } shieldSignatureError)
                         return (false, shieldSignatureError);
+                    // ... its sender has an account, which its own validator refuses it without in the same words (so only
+                    // the order of refusals changes), and it names no more inputs than a transfer may (EntryLimitRefusal,
+                    // from Globals.TransferInputsCapHeight) and, from Globals.ShieldContractsNamedHeight, no more contracts
+                    // than an unshield or private transfer may (a new rule): a shield from a fresh key or carrying many
+                    // entries no longer has what its data names looked up first.
+                    if (StateData.GetSpecificAccountStateTrei(txRequest.FromAddress) == null)
+                        return (false, NewAccountNoBalanceReason);
+                    if (EntryLimitRefusal(txRequest, dataReaderHeight) is { } shieldEntryLimitRefusal)
+                        return (false, shieldEntryLimitRefusal);
+                    if (dataReaderHeight >= Globals.ShieldContractsNamedHeight
+                        && LedgerIntegrityRules.ReferencedContractUids(txRequest, anyValue: true).Count > PrivateTransactionValidatorService.MaxContractsNamed)
+                        return (false, PrivateTransactionValidatorService.TooManyShieldContractsNamedReason);
                 }
                 // An unshield or private transfer is authorized only by its proof, checked last: from the height, the
                 // contracts its Data names are counted before any is looked up (a new rule, not a reordering).
-                else if (dataReaderHeight >= Globals.PrivateTxContractsNamedHeight
-                    && LedgerIntegrityRules.ReferencedContractUids(txRequest).Count > PrivateTransactionValidatorService.MaxContractsNamed)
-                    return (false, PrivateTransactionValidatorService.TooManyContractsNamedReason);
+                else
+                {
+                    // From Globals.PrivateTxEntryLimitsHeight, before any lookup: no more inputs than a transfer may carry
+                    // (the holder limit reads them as a transfer's and looks up the vault of each), and the contracts counted
+                    // whatever their fields' values (a number is read as a UID and looked up). New rules.
+                    if (dataReaderHeight >= Globals.PrivateTxEntryLimitsHeight)
+                    {
+                        if (TransferInputsRead(txRequest) is { Count: > Bitcoin.Services.VBTCService.MaxMultiTransferInputs })
+                            return (false, $"A vBTC transfer carries at most {Bitcoin.Services.VBTCService.MaxMultiTransferInputs} inputs.");
+                        if (LedgerIntegrityRules.ReferencedContractUids(txRequest, anyValue: true).Count > PrivateTransactionValidatorService.MaxContractsNamed)
+                            return (false, PrivateTransactionValidatorService.TooManyContractsNamedReason);
+                    }
+                    if (dataReaderHeight >= Globals.PrivateTxContractsNamedHeight
+                        && LedgerIntegrityRules.ReferencedContractUids(txRequest).Count > PrivateTransactionValidatorService.MaxContractsNamed)
+                        return (false, PrivateTransactionValidatorService.TooManyContractsNamedReason);
+                }
             }
             else if (VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(txRequest.TransactionType))
             {
@@ -414,6 +499,19 @@ namespace VerifiedXCore.Services
                     return (txResult, senderSignatureError);
                 if (EntryLimitRefusal(txRequest, dataReaderHeight) is { } entryLimitRefusal)
                     return (txResult, entryLimitRefusal);
+                // ... and, when it carries data, its sender has an account: the balance check below refuses a sender without
+                // one in the same words, and every transaction of this branch reaches it, so only the order of refusals
+                // changes. A fresh key's transaction no longer has the contracts and vaults its data names looked up first.
+                if (!string.IsNullOrEmpty(txRequest.Data) && txRequest.TransactionType != TransactionType.TKNZ_WD_ARB
+                    && StateData.GetSpecificAccountStateTrei(txRequest.FromAddress) == null)
+                    return (txResult, NewAccountNoBalanceReason);
+                // ... and it names no more contracts than its kind does when a wallet or caster makes it, counted whatever the
+                // value of each contract field: a sender with an account no longer has hundreds of made-up contracts looked up
+                // before its nonce and balance are checked. Outside block validation (admission, raw submission, the block
+                // builder: choices of this node) at every height; in a block from Globals.TransparentContractsNamedHeight.
+                if ((blockHeight == null || dataReaderHeight >= Globals.TransparentContractsNamedHeight)
+                    && ContractsNamedRefusal(txRequest, dataReaderHeight) is { } contractsNamedRefusal)
+                    return (txResult, contractsNamedRefusal);
             }
 
             // NEW-10: contract UIDs are exact (creation format; references equal the stored record's UID).
@@ -480,7 +578,14 @@ namespace VerifiedXCore.Services
                 return (false, vaultInTransitError);
 
             if (PrivateTransactionTypes.IsPrivateTransaction(txRequest.TransactionType))
-                return await PrivateTransactionValidatorService.VerifyPrivateTX(txRequest, blockDownloads, blockVerify, twSkipVerify, processedNonces, skipPrivatePlonkProofVerification, blockHeight, blockTimestamp);
+            {
+                var privateVerdict = await PrivateTransactionValidatorService.VerifyPrivateTX(txRequest, blockDownloads, blockVerify, twSkipVerify, processedNonces, skipPrivatePlonkProofVerification, blockHeight, blockTimestamp);
+                // Log-only, for one that passed every check: the fields its payload does not define (once per transaction,
+                // names only). Refuses nothing.
+                if (privateVerdict.Item1)
+                    PrivateTxUnknownFields.Note(txRequest);
+                return privateVerdict;
+            }
 
             // Bitcoin attestation: sender-less transactions with their own rules, judged from chain state alone. Block
             // validation passes the block's height; admission the height the transaction would be mined at.
@@ -511,6 +616,12 @@ namespace VerifiedXCore.Services
             if (txRequest.TransactionType == TransactionType.VBTC_V2_COIN_PIN
                 && !VerifiedXCore.Bitcoin.Attestation.BtcAttestRules.Recording(blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1)))
                 return (false, "A withdrawal's fee is raised only from the Bitcoin attestation's recording height.");
+            // An S3C vault's move request (type 53) is new with its height: refused before it, recording or not, so no build
+            // takes one that an older build refuses.
+            if (txRequest.TransactionType == TransactionType.VBTC_V2_S3C_VAULT_MOVE
+                && (!VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.MoveActive(blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1))
+                    || !VerifiedXCore.Bitcoin.Attestation.BtcAttestRules.Recording(blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1))))
+                return (false, "An S3C vault is moved by its owner only from the S3C vault move height.");
 
             // A bridge exit is checked against the bridge's locks and exits below only once its sender signed it: the same
             // hash and signature checks every transaction passes further down, so only the order of refusals changes.
@@ -521,11 +632,32 @@ namespace VerifiedXCore.Services
                 if (senderChecks.SignatureError(txRequest) is { } exitSignatureError)
                     return (txResult, exitSignatureError);
             }
+            // ... and an exit, its completion or its failure, where its branch below holds it to the committee, only once its
+            // sender is a committee caster: reading whether its burn was used, or finding its exit, reads the bridge's exit
+            // records. The same check, moved up from each branch.
+            var exitSubmitterHeight = blockHeight ?? (Globals.LastBlock.Height + 1);
+            var isExit = txRequest.TransactionType == TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC;
+            var isExitClose = txRequest.TransactionType == TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_COMPLETE || txRequest.TransactionType == TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_FAIL;
+            if ((isExit && exitSubmitterHeight >= Globals.BridgeBurnBindingHeight && exitSubmitterHeight >= Globals.BridgeIntraBlockGuardHeight)
+                || (isExitClose && exitSubmitterHeight >= Globals.BridgeIntraBlockGuardHeight))
+            {
+                try
+                {
+                    var (exitSubmitterOk, exitSubmitterReason) = BridgeTxRules.CheckSubmitter(txRequest.FromAddress, BridgeCasterConsensus.CountingCommitteeForHeight(exitSubmitterHeight));
+                    if (!exitSubmitterOk) return (txResult, exitSubmitterReason);
+                }
+                catch (Exception ex)
+                {
+                    // As each branch below answers a fault in its checks.
+                    ErrorLogUtility.LogError($"Failed to validate {txRequest.TransactionType}: {ex}", "TransactionValidatorService.VerifyTX()");
+                    return (txResult, isExit ? "Failed to validate bridge exit to BTC transaction." : "Failed to validate bridge exit to BTC complete transaction.");
+                }
+            }
 
             // Only from the recording height (no vault is watched before it): both read the transaction's data first and
             // refuse what they cannot read, which older builds did not do for historical blocks (fourth review, round 4).
             var watchedWithdrawalRefusal = VerifiedXCore.Bitcoin.Attestation.BtcAttestRules.Recording(blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1))
-                ? VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.Refusal(txRequest, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1)) ?? VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ExitRefusal(txRequest)
+                ? VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.Refusal(txRequest, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1)) ?? VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ExitRefusal(txRequest, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1))
                 : null;
             if (watchedWithdrawalRefusal != null)
                 return (false, watchedWithdrawalRefusal);
@@ -548,7 +680,7 @@ namespace VerifiedXCore.Services
             //Balance Check
             if (from == null && txRequest.TransactionType != TransactionType.TKNZ_WD_ARB)
             {
-                return (txResult, "This is a new account with no balance, or your wallet does not have all the blocks in the chain.");
+                return (txResult, NewAccountNoBalanceReason);
             }
             else
             {
@@ -749,9 +881,20 @@ namespace VerifiedXCore.Services
 
             // NEW-29: a carried contract body must be deterministic and terminate - checked on its syntax tree, before any
             // rule below runs the code.
-            var contractBodyError = LedgerIntegrityRules.ContractBodyAllowed(txRequest, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1), inBlock: blockHeight != null);
+            string? contractBodyError;
+            long carriedReadUnits;
+            using (var carriedWork = VerifiedXCore.Trillium.ContractReadWork.Begin()) // its units also count toward the block's (ContractReadWork)
+            {
+                contractBodyError = LedgerIntegrityRules.ContractBodyAllowed(txRequest, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1), inBlock: blockHeight != null);
+                carriedReadUnits = carriedWork.Units;
+            }
             if (contractBodyError != null)
                 return (txResult, contractBodyError);
+            // From ContractBlockReadBudgetHeight one transaction never carries more read work than a whole block may hold:
+            // selectable then means it fits a block.
+            if ((blockHeight == null ? LedgerIntegrityRules.CarriedReadOverAdmissionRoom(carriedReadUnits, dataReaderHeight)
+                    : LedgerIntegrityRules.CarriedReadOverBlockBudget(carriedReadUnits, dataReaderHeight)) is { } overBudget)
+                return (txResult, overBudget);
 
             // NEW-26 (follow-up): a vBTC V2 vault's code (deposit address, DKG data) never changes after creation.
             var vaultCodeError = LedgerIntegrityRules.VaultCodeUnchanged(txRequest, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1));
@@ -787,14 +930,14 @@ namespace VerifiedXCore.Services
             // decompiled - run in the Trillium interpreter - by the binding checks below. Check the signature first, so a
             // transaction nobody signed (naming any funded address) never reaches the interpreter. The hash check above
             // already binds the signed hash to this content. The same signature check still ends VerifyTX.
-            if (LedgerIntegrityRules.CreatedContractUid(txRequest) != null)
+            if (LedgerIntegrityRules.CreatedContractUid(txRequest, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1)) != null)
             {
                 var creationSignatureError = senderChecks.SignatureError(txRequest);
                 if (creationSignatureError != null)
                     return (txResult, creationSignatureError);
 
                 // Nothing is created under the UID of a vault the chain watches or ever watched.
-                var watchedUidError = LedgerIntegrityRules.CreatedUidWasNeverWatched(txRequest);
+                var watchedUidError = LedgerIntegrityRules.CreatedUidWasNeverWatched(txRequest, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1));
                 if (watchedUidError != null)
                     return (txResult, watchedUidError);
 
@@ -931,7 +1074,7 @@ namespace VerifiedXCore.Services
                                                     && ((deployedToken.TokenName?.Length ?? 0) > LedgerIntegrityRules.MaxTokenNameLength
                                                         || (deployedToken.TokenTicker?.Length ?? 0) > LedgerIntegrityRules.MaxTokenTickerLength))
                                                     return (txResult, $"A token's name is at most {LedgerIntegrityRules.MaxTokenNameLength} characters and its ticker {LedgerIntegrityRules.MaxTokenTickerLength}.");
-                                                if (deployedToken?.TokenSupply > 0 && LedgerIntegrityRules.TokenAccountRoom(txRequest.FromAddress, scUID) is { } noRoom)
+                                                if (deployedToken?.TokenSupply > 0 && LedgerIntegrityRules.TokenAccountRoom(txRequest.FromAddress, scUID, dataReaderHeight) is { } noRoom)
                                                     return (txResult, noRoom);
                                             }
 
@@ -1290,7 +1433,7 @@ namespace VerifiedXCore.Services
                                             if (blockHeight == null && !blockDownloads && !blockVerify
                                                 && (Globals.LastBlock?.Height ?? 0) + 1 >= Globals.VoteTopicRulesHeight
                                                 && LedgerIntegrityRules.TokenVoteKey(txRequest, dataReaderHeight) is { } voteKey
-                                                && TransactionData.GetPool().Find(x => x.FromAddress == txRequest.FromAddress && x.Hash != txRequest.Hash).Any(p => LedgerIntegrityRules.TokenVoteKey(p, dataReaderHeight) == voteKey))
+                                                && TransactionData.WaitingTokenVoteKeys(txRequest, dataReaderHeight).Contains(voteKey))
                                                 return (txResult, $"{LedgerIntegrityRules.TokenVotedTwiceInBlock}: this holder's vote on this topic is already pending.");
 
                                             break;
@@ -2156,8 +2299,6 @@ namespace VerifiedXCore.Services
                                     return (txResult, "SC does not exist.");
                                 if (scStateTreiRec != null)
                                 {
-                                    var scMain = SmartContractMain.GenerateSmartContractInMemory(scStateTreiRec.ContractData);
-
                                     if(!scStateTreiRec.IsLocked)
                                         return (txResult, "This NFT has not been locked for purchase.");
 
@@ -2185,6 +2326,9 @@ namespace VerifiedXCore.Services
                                     if ((txRequest.Amount + txRequest.Fee + transactions.Select(x => x.Amount + x.Fee).Sum()) > from.Balance)  // not sure about this... double check.
                                         return (txResult, "Amount exceeds balance.");
 
+                                    // The stored body is read once the sale is shown to be this sender's to complete: read first, any
+                                    // funded account naming any contract ran its read before being refused, at no cost to it.
+                                    var scMain = LedgerIntegrityRules.ReadSoldContract(scStateTreiRec.ContractData);
                                     if (scMain == null)
                                         return (txResult, "Failed to decompile smart contract.");
 
@@ -3560,6 +3704,8 @@ namespace VerifiedXCore.Services
             // VBTC V2 Validator Registration
             if (txRequest.TransactionType == TransactionType.VBTC_V2_VALIDATOR_REGISTER)
             {
+                if (ValidatorTxRateRefusal(txRequest, dataReaderHeight) is { } tooSoon)
+                    return (txResult, tooSoon);
                 var txData = txRequest.Data;
                 if (txData != null)
                 {
@@ -3568,6 +3714,8 @@ namespace VerifiedXCore.Services
                         var jobj = ConsensusData.ParseObjectNoDates(txData, dataReaderHeight);
                         var validatorAddress = jobj["ValidatorAddress"]?.ToObject<string>();
                         var ipAddress = jobj["IPAddress"]?.ToObject<string>();
+                        if (DeclaredS3CRefusal(jobj, dataReaderHeight) is { } s3cRefusal)
+                            return (txResult, s3cRefusal);
                         
                         if (string.IsNullOrEmpty(validatorAddress) || string.IsNullOrEmpty(ipAddress))
                             return (txResult, "Validator address and IP address cannot be null.");
@@ -3597,6 +3745,9 @@ namespace VerifiedXCore.Services
 
                         if (ValidatorBond.InExitWaitRefusal(validatorAddress, blockHeight ?? (Globals.LastBlock.Height + 1)) is { } registerInWait)
                             return (txResult, registerInWait);
+
+                        if (ValidatorBond.SpansFullRefusal(validatorAddress, blockHeight ?? (Globals.LastBlock.Height + 1)) is { } registerSpansFull)
+                            return (txResult, registerSpansFull);
 
                         // From the burn height a slashed address is ejected for good: no registration or heartbeat starts it again.
                         if (ValidatorBond.SlashedRefusal(validatorAddress, blockHeight ?? (Globals.LastBlock.Height + 1)) is { } registerSlashed)
@@ -3707,6 +3858,8 @@ namespace VerifiedXCore.Services
             // or when the validator's IP address has changed since last registration.
             if (txRequest.TransactionType == TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT)
             {
+                if (ValidatorTxRateRefusal(txRequest, dataReaderHeight) is { } tooSoon)
+                    return (txResult, tooSoon);
                 var txData = txRequest.Data;
                 if (txData != null)
                 {
@@ -3715,6 +3868,8 @@ namespace VerifiedXCore.Services
                         var jobj = ConsensusData.ParseObjectNoDates(txData, dataReaderHeight);
                         var validatorAddress = jobj["ValidatorAddress"]?.ToObject<string>();
                         var ipAddress = jobj["IPAddress"]?.ToObject<string>();
+                        if (DeclaredS3CRefusal(jobj, dataReaderHeight) is { } s3cRefusal)
+                            return (txResult, s3cRefusal);
 
                         if (string.IsNullOrEmpty(validatorAddress) || string.IsNullOrEmpty(ipAddress))
                             return (txResult, "Validator address and IP address cannot be null.");
@@ -3742,6 +3897,9 @@ namespace VerifiedXCore.Services
 
                         if (ValidatorBond.InExitWaitRefusal(validatorAddress, blockHeight ?? (Globals.LastBlock.Height + 1)) is { } heartbeatInWait)
                             return (txResult, heartbeatInWait);
+
+                        if (ValidatorBond.SpansFullRefusal(validatorAddress, blockHeight ?? (Globals.LastBlock.Height + 1)) is { } heartbeatSpansFull)
+                            return (txResult, heartbeatSpansFull);
 
                         // From the burn height a slashed address is ejected for good: no registration or heartbeat starts it again.
                         if (ValidatorBond.SlashedRefusal(validatorAddress, blockHeight ?? (Globals.LastBlock.Height + 1)) is { } heartbeatSlashed)
@@ -4319,14 +4477,16 @@ namespace VerifiedXCore.Services
                     if (VBTCBridgeLockState.GetByLockId(lockId) != null)
                         return (txResult, "Bridge LockId already exists on-chain.");
 
-                    // From SeatRolesHeight (in admission, the block it would enter) a lock that would take the Bitcoin locked
-                    // for vBTC.b past one bitcoin a seat is refused. A block's locks are counted together by BridgeIntraBlockGuard.
-                    if (Bitcoin.Services.BridgeLockCeiling.Refusal(amountSats.Value, blockHeight ?? Bitcoin.Services.VBTCService.NextBlockHeight) is { } overCeiling)
-                        return (txResult, overCeiling);
-
                     var spendCheck = await ValidateVbtcTransparentSpendForBridgeLock(lockScState, txRequest.FromAddress, amount.Value, blockVerify, blockDownloads, blockHeight ?? Bitcoin.Services.VBTCService.NextBlockHeight);
                     if (!spendCheck.Ok)
                         return (txResult, spendCheck.Message);
+
+                    // From SeatRolesHeight (in admission, the block it would enter) a lock that would take the Bitcoin locked
+                    // for vBTC.b past one bitcoin a seat is refused. A block's locks are counted together by BridgeIntraBlockGuard.
+                    // After the sender's balance: what is locked is summed over the open locks, and a sender without the vBTC
+                    // is refused first. Both refuse, so only the order of refusals changes.
+                    if (Bitcoin.Services.BridgeLockCeiling.Refusal(amountSats.Value, blockHeight ?? Bitcoin.Services.VBTCService.NextBlockHeight) is { } overCeiling)
+                        return (txResult, overCeiling);
                 }
                 catch (Exception ex)
                 {
@@ -4483,11 +4643,6 @@ namespace VerifiedXCore.Services
                     if (allocations == null || allocations.Type != JTokenType.Array || !allocations.HasValues)
                         return (txResult, "Allocations array is required for bridge pool unlock.");
 
-                    // It credits an address: a registered name burned on Base is resolved once, when the unlock is built
-                    // (from Globals.PoolUnlockCreditsAddressHeight).
-                    if (BridgeTxRules.PoolUnlockCreditRefusal(jobj, blockHeight ?? (Globals.LastBlock.Height + 1)) is { } creditRefusal)
-                        return (txResult, creditRefusal);
-
                     // Height-gated hardening (BridgeBurnBindingHeight): votes must come from the caster
                     // committee for this height and bind amount + destination; the Base burn must be a
                     // real VfxExitBurned event on the bridge contract matching them; the burn hash is
@@ -4495,6 +4650,21 @@ namespace VerifiedXCore.Services
                     var poolGateHeight = blockHeight ?? (Globals.LastBlock.Height + 1);
                     var poolStrict = poolGateHeight >= Globals.BridgeBurnBindingHeight;
                     var poolBurnHash = exitBurnTxHash!.Trim();
+
+                    // Shape tightening (gated by BridgeIntraBlockGuardHeight): committee submitter, canonical valid
+                    // destination, exact sats/decimal pair. Before the credit and attestation checks below, which read the
+                    // name table and the burn's attestations: every check here refuses, so only the order of refusals changes.
+                    if (poolStrict && poolGateHeight >= Globals.BridgeIntraBlockGuardHeight)
+                    {
+                        var (shapeOk, shapeReason) = BridgeTxRules.CheckPoolUnlockShape(txRequest.FromAddress, vfxDestAddr, totalAmount.Value, totalAmountSats.Value,
+                            BridgeCasterConsensus.CountingCommitteeForHeight(poolGateHeight));
+                        if (!shapeOk) return (txResult, shapeReason);
+                    }
+
+                    // It credits an address: a registered name burned on Base is resolved once, when the unlock is built
+                    // (from Globals.PoolUnlockCreditsAddressHeight).
+                    if (BridgeTxRules.PoolUnlockCreditRefusal(jobj, poolGateHeight) is { } creditRefusal)
+                        return (txResult, creditRefusal);
 
                     // From the seats' roles height the burn must be attested by two thirds of P first (TM-X2), whatever
                     // the committee voted.
@@ -4504,15 +4674,6 @@ namespace VerifiedXCore.Services
 
                     if (poolStrict)
                     {
-                        // Shape tightening (gated by BridgeIntraBlockGuardHeight): committee submitter,
-                        // canonical valid destination, exact sats/decimal pair.
-                        if (poolGateHeight >= Globals.BridgeIntraBlockGuardHeight)
-                        {
-                            var (shapeOk, shapeReason) = BridgeTxRules.CheckPoolUnlockShape(txRequest.FromAddress, vfxDestAddr, totalAmount.Value, totalAmountSats.Value,
-                                BridgeCasterConsensus.CountingCommitteeForHeight(poolGateHeight));
-                            if (!shapeOk) return (txResult, shapeReason);
-                        }
-
                         var votesTok = jobj["CasterConsensusVotes"];
                         if (votesTok == null || votesTok.Type != JTokenType.Array)
                             return (txResult, "Bridge pool unlock requires CasterConsensusVotes array.");
@@ -4651,7 +4812,8 @@ namespace VerifiedXCore.Services
 
                     // From Globals.ExitPartRefundHeight the Base address that burned, when carried, is written as a refund names it.
                     var exitBurner = "";
-                    if ((exitGateHeight >= Globals.ExitPartRefundHeight || exitGateHeight >= Globals.ExitBurnerRequiredHeight) && jobj["BaseBurner"] is { } exitBurnerToken)
+                    if ((exitGateHeight >= Globals.ExitPartRefundHeight || exitGateHeight >= Globals.ExitBurnerRequiredHeight || exitGateHeight >= Globals.BridgeBurnOutcomeHeight)
+                        && jobj["BaseBurner"] is { } exitBurnerToken)
                     {
                         if (exitBurnerToken.Type != JTokenType.String || !BridgeBurnRefundRules.IsBurnerAddress(exitBurnerToken.ToObject<string>()))
                             return (txResult, "A bridge exit's BaseBurner is a Base address (\"0x\" and 40 lower-case hex digits).");
@@ -4667,18 +4829,14 @@ namespace VerifiedXCore.Services
                     // destination, and the least payout and burner where the exit names them.
                     if (VerifiedXCore.Bitcoin.Services.BurnAttestations.ExitRefusal(VerifiedXCore.Bitcoin.Services.BurnAttestations.BtcExit,
                             exitBurnHash, jobj["TotalAmountSats"]?.ToObject<long?>() ?? amountSats.Value, btcDestination,
-                            exitGateHeight >= Globals.ExitMinPayoutHeight && jobj["MinPayoutSats"] != null ? exitMinPayout : null,
+                            exitGateHeight >= Globals.ExitMinPayoutHeight && (jobj["MinPayoutSats"] != null || exitGateHeight >= Globals.BridgeBurnOutcomeHeight) ? exitMinPayout : null,
                             string.IsNullOrEmpty(exitBurner) ? null : exitBurner, exitGateHeight) is { } exitNotAttested)
                         return (txResult, exitNotAttested);
 
                     if (exitStrict)
                     {
-                        // Submitter tightening (gated by BridgeIntraBlockGuardHeight): only the handler caster.
-                        if (exitGateHeight >= Globals.BridgeIntraBlockGuardHeight)
-                        {
-                            var (subOk, subReason) = BridgeTxRules.CheckSubmitter(txRequest.FromAddress, BridgeCasterConsensus.CountingCommitteeForHeight(exitGateHeight));
-                            if (!subOk) return (txResult, subReason);
-                        }
+                        // Submitter tightening (gated by BridgeIntraBlockGuardHeight): only the handler caster, checked with
+                        // the sender's signature above, before the bridge's records are read.
 
                         // V3 payloads carry TotalAmount/TotalAmountSats + Allocations; legacy carries Amount/AmountSats.
                         var exitTotal = jobj["TotalAmount"]?.ToObject<decimal?>() ?? amount.Value;
@@ -4816,8 +4974,7 @@ namespace VerifiedXCore.Services
                     var closeGateHeight = blockHeight ?? (Globals.LastBlock.Height + 1);
                     if (closeGateHeight >= Globals.BridgeIntraBlockGuardHeight)
                     {
-                        var (subOk, subReason) = BridgeTxRules.CheckSubmitter(txRequest.FromAddress, BridgeCasterConsensus.CountingCommitteeForHeight(closeGateHeight));
-                        if (!subOk) return (txResult, subReason);
+                        // The handler caster: checked before the exit records are read, above.
 
                         if (txRequest.TransactionType == TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_COMPLETE)
                         {
@@ -5149,7 +5306,8 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// Why a multi-contract vBTC withdrawal request or transfer names more inputs than its kind allows, or null: the
         /// limits VerifyTX checks further down, read from the data as those checks read it, for the rules that look up
-        /// each input before them. Data it cannot read is left to the transaction's own rules.
+        /// each input before them, and from Globals.TransferInputsCapHeight the same cap on any vBTC transfer's inputs.
+        /// Data it cannot read is left to the transaction's own rules.
         /// </summary>
         internal static string? EntryLimitRefusal(Transaction txRequest, long height)
         {
@@ -5157,6 +5315,11 @@ namespace VerifiedXCore.Services
                 return null;
             try
             {
+                // From Globals.TransferInputsCapHeight a vBTC transfer of any function carries no more inputs than a
+                // multi-contract one may: the holder limit (BtcVaultLedger.HolderLimitRefusal) reads them, as it does, and
+                // looks up the vault of each. A new rule, not a reordering.
+                if (height >= Globals.TransferInputsCapHeight && TransferInputsRead(txRequest) is { Count: > Bitcoin.Services.VBTCService.MaxMultiTransferInputs })
+                    return $"A vBTC transfer carries at most {Bitcoin.Services.VBTCService.MaxMultiTransferInputs} inputs.";
                 if (txRequest.TransactionType == TransactionType.VBTC_V2_WITHDRAWAL_REQUEST)
                 {
                     var jobj = ConsensusData.ParseObjectNoDates(txRequest.Data, height);
@@ -5178,6 +5341,141 @@ namespace VerifiedXCore.Services
                 ErrorLogUtility.LogError($"Failed to read the entry limit of a {txRequest.TransactionType} transaction: {ex}", "TransactionValidatorService.EntryLimitRefusal()");
             }
             return null;
+        }
+
+        /// <summary>
+        /// The start of the refusals <see cref="ContractsNamedRefusal"/> gives from the transaction alone, which
+        /// BlockValidatorService.IsStateCorruptionSignal leaves out. Its other refusals do not carry it: the committee's
+        /// (read from the membership record, which a node behind on it pulls) and a retired kind's (BtcLegacyFreeze).
+        /// </summary>
+        internal const string ContractsNamedPrefix = "Too many contracts named: ";
+
+        /// <summary>
+        /// Why a transaction that is neither private nor an attestation names more contracts than its kind does when a wallet
+        /// or caster makes it, or null. Contracts are counted as LedgerIntegrityRules.ReferencedContractUids counts them with
+        /// every value (a number too), before any is looked up. A multi-vault transfer draws on at most MaxMultiTransferInputs
+        /// contracts and a multi-vault withdrawal request on at most MaxMultiWithdrawalInputs; every other kind names one or
+        /// none, so it is held to the count an unshield or private transfer is held to
+        /// (PrivateTransactionValidatorService.MaxContractsNamed). A pool unlock, an exit to Bitcoin, and an exit's completion
+        /// or failure name the vault of each lock they draw on: one of these naming more is judged first by its sender, a
+        /// caster of the bridge's committee (the refusal is the committee check's own, so a node behind on its membership
+        /// record asks for a newer one), and then by <see cref="BridgeVaultsNamedRefusal"/>.
+        /// </summary>
+        internal static string? ContractsNamedRefusal(Transaction txRequest, long height)
+        {
+            if (string.IsNullOrEmpty(txRequest.Data))
+                return null;
+            var limit = txRequest.TransactionType switch
+            {
+                TransactionType.VBTC_V2_TRANSFER => Bitcoin.Services.VBTCService.MaxMultiTransferInputs,
+                TransactionType.VBTC_V2_WITHDRAWAL_REQUEST => Bitcoin.Services.VBTCService.MaxMultiWithdrawalInputs,
+                _ => PrivateTransactionValidatorService.MaxContractsNamed,
+            };
+            var named = LedgerIntegrityRules.ReferencedContractUids(txRequest, anyValue: true);
+            if (named.Count <= limit)
+                return null;
+            if (!NamesAVaultForEachLock(txRequest.TransactionType))
+                return $"{ContractsNamedPrefix}a {txRequest.TransactionType} transaction names at most {limit} contracts.";
+            // A completion or failure no longer accepted at its height is refused for its type, as BtcLegacyFreeze.Refusal
+            // refuses it further down, before anything is read for it.
+            if (VerifiedXCore.Bitcoin.Attestation.BtcLegacyFreeze.RetiredTypeRefusal(txRequest, height) is { } retired)
+                return retired;
+            try
+            {
+                var (member, notMember) = BridgeTxRules.CheckSubmitter(txRequest.FromAddress, BridgeCasterConsensus.CountingCommitteeForHeight(height));
+                if (!member)
+                    return notMember;
+            }
+            catch (Exception ex) when (ex is not VerifiedXCore.Data.NodeStateFaultException)
+            {
+                // No committee read: refused as the bridge's committee checks refuse when none can be read.
+                ErrorLogUtility.LogError($"Failed to read the bridge committee for a {txRequest.TransactionType} transaction: {ex}", "TransactionValidatorService.ContractsNamedRefusal()");
+                return BridgeTxRules.CommitteeUnavailableReason;
+            }
+            return BridgeVaultsNamedRefusal(txRequest, named, height);
+        }
+
+        /// <summary>
+        /// Why a bridge transaction from a committee caster names a contract that is not the vault of one of its entries, or
+        /// more vaults than its kind can draw on, or null. The entries are a pool unlock's or an exit's Allocations, a
+        /// failure's FailedAllocations, a completion's BtcWithdrawals. A plan is bounded only by its bytes: the casters'
+        /// planner (BridgePoolUnlockService) makes none whose allocations take more than MaxPlanBytes, so an unlock's, an
+        /// exit's or a failure's allocations take no more (a failure's are part of its exit's plan). A completion records a
+        /// vault with each Bitcoin transaction it pays (BtcTxHash lists them, joined by commas): it names no more vaults than
+        /// it names distinct Bitcoin transaction ids, each 64 hex characters, so within its size cap it names a few hundred at most,
+        /// as an unlock within MaxPlanBytes does. Nothing here reads this node's state, so every refusal carries
+        /// ContractsNamedPrefix.
+        /// </summary>
+        private static string? BridgeVaultsNamedRefusal(Transaction txRequest, HashSet<string> named, long height)
+        {
+            var type = txRequest.TransactionType;
+            var outside = $"{ContractsNamedPrefix}a {type} transaction names only the vaults of its entries.";
+            JObject jobj;
+            try { jobj = ConsensusData.ParseObjectNoDates(txRequest.Data, height); }
+            catch (Exception ex) when (ex is Newtonsoft.Json.JsonException or ArgumentException or FormatException or InvalidCastException)
+            { return outside; }
+            var vaults = new HashSet<string>(StringComparer.Ordinal);
+            if (type == TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_COMPLETE)
+            {
+                List<BtcExitWithdrawalRecord>? records;
+                try { records = jobj["BtcWithdrawals"] is JArray listed ? ConsensusData.ToObject<List<BtcExitWithdrawalRecord>>(listed, height) : null; }
+                catch (Exception ex) when (ex is Newtonsoft.Json.JsonException or ArgumentException or FormatException or InvalidCastException)
+                { records = null; }
+                foreach (var record in records ?? new List<BtcExitWithdrawalRecord>())
+                    if (!string.IsNullOrEmpty(record?.SmartContractUID)) vaults.Add(record.SmartContractUID);
+                if (!named.IsSubsetOf(vaults))
+                    return outside;
+                // One Bitcoin transaction for each vault: the handler records a vault with each transaction it joins into
+                // BtcTxHash. Read from the transaction alone, no exit record.
+                // Counted as distinct Bitcoin transaction ids (64 hex characters, as BridgeTxRules.IsBtcTxIdShape reads one):
+                // a list of short or repeated entries is no more Bitcoin transactions.
+                var paid = (jobj["BtcTxHash"]?.ToObject<string>() ?? "").Split(',')
+                    .Where(BridgeTxRules.IsBtcTxIdShape)
+                    .Select(t => { var id = t.Trim().ToLowerInvariant(); return id.StartsWith("0x", StringComparison.Ordinal) ? id[2..] : id; })
+                    .Distinct(StringComparer.Ordinal).Count();
+                return vaults.Count > paid
+                    ? $"{ContractsNamedPrefix}a completion names a vault for each Bitcoin transaction it names, at most {paid}."
+                    : null;
+            }
+            var entries = jobj[type == TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_FAIL ? "FailedAllocations" : "Allocations"];
+            List<PoolUnlockAllocation>? allocations;
+            try { allocations = entries is JArray array ? ConsensusData.ToObject<List<PoolUnlockAllocation>>(array, height) : null; }
+            catch (Exception ex) when (ex is Newtonsoft.Json.JsonException or ArgumentException or FormatException or InvalidCastException)
+            { allocations = null; }
+            if (allocations == null || allocations.Any(a => a == null))
+                return outside;
+            if (BridgePoolUnlockService.PlanBytes(allocations) > BridgePoolUnlockService.MaxPlanBytes)
+                return $"{ContractsNamedPrefix}a {type} transaction's allocations take at most {BridgePoolUnlockService.MaxPlanBytes} bytes, as the largest plan the casters make.";
+            foreach (var allocation in allocations)
+                if (!string.IsNullOrEmpty(allocation.SmartContractUID)) vaults.Add(allocation.SmartContractUID);
+            return named.IsSubsetOf(vaults) ? null : outside;
+        }
+
+        /// <summary>The bridge transactions a committee caster sends that name the vault of each lock they draw on.</summary>
+        private static bool NamesAVaultForEachLock(TransactionType type) =>
+            type is TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK or TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC
+                or TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_COMPLETE or TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_FAIL;
+
+        /// <summary>
+        /// The "Inputs" the holder limit reads from a vBTC transfer, found as BtcVaultLedger.HolderLimitRefusal finds them (a
+        /// VBTC_V2_TRANSFER, or a transfer function under another type; the object, or the first of an array), or null.
+        /// </summary>
+        private static JArray? TransferInputsRead(Transaction tx)
+        {
+            if (tx.TransactionType == TransactionType.VBTC_V2_BRIDGE_UNLOCK || tx.TransactionType == TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK)
+                return null;
+            try
+            {
+                var function = LedgerIntegrityRules.DispatchedCall(tx.Data).Function;
+                if (tx.TransactionType != TransactionType.VBTC_V2_TRANSFER && function != "TransferVBTCV2()" && function != Bitcoin.Services.VBTCService.MultiTransferFunction)
+                    return null;
+                // Read with the strict reader; data it refuses is left to the transaction's own rules.
+                var token = ConsensusData.Read(tx.Data);
+                var obj = token is JArray array ? array.FirstOrDefault() as JObject : token as JObject;
+                return obj?["Inputs"] as JArray;
+            }
+            catch (Exception ex) when (ex is Newtonsoft.Json.JsonException or ArgumentException or FormatException or InvalidCastException)
+            { return null; } // unreadable data is refused by the transaction's own rules
         }
 
         /// <summary>The recipient rule: one of the base sentinels, or a whole address. Null when it passes.</summary>
@@ -5389,7 +5687,10 @@ namespace VerifiedXCore.Services
             var colon = id.IndexOf(':');
             if (colon < 0 || !IsValidEvmTxHash32(id[..colon])) return false;
             var position = id[(colon + 1)..];
-            return position.Length is > 0 and <= 3 && position.All(c => c >= '0' && c <= '9') && (position == "0" || position[0] != '0');
+            // From BridgeBurnOutcomeHeight up to 9 digits, as BaseBridgeService.CanonicalBurnId writes a burn's position: at 3
+            // a burn at position 1000 or later in one Base transaction could be neither exited nor refunded.
+            var mostDigits = height >= Globals.BridgeBurnOutcomeHeight ? 9 : 3;
+            return position.Length > 0 && position.Length <= mostDigits && position.All(c => c >= '0' && c <= '9') && (position == "0" || position[0] != '0');
         }
 
         private static bool IsValidEvmTxHash32(string? h)

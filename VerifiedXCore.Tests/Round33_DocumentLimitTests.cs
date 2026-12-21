@@ -53,7 +53,7 @@ namespace VerifiedXCore.Tests
             StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei
             {
                 Key = _owner.Address, Balance = 100M, Nonce = 0,
-                TokenAccounts = new List<TokenAccount> { TokenAccount.CreateTokenAccount(TokenX, "X", "X", 1000M, 2) },
+                TokenAccounts = new List<TokenAccount> { TokenAccount.CreateTokenAccount(TokenX, "X", "X", 1000M, 2, 0) },
             });
         }
 
@@ -122,7 +122,7 @@ namespace VerifiedXCore.Tests
             StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei
             {
                 Key = victim, Balance = 1M, Nonce = 0,
-                TokenAccounts = Enumerable.Range(0, LedgerIntegrityRules.MaxTokenAccounts).Select(i => TokenAccount.CreateTokenAccount("junk" + i, "J", "J", 1M, 0)).ToList(),
+                TokenAccounts = Enumerable.Range(0, LedgerIntegrityRules.MaxTokenAccounts).Select(i => TokenAccount.CreateTokenAccount("junk" + i, "J", "J", 1M, 0, 0)).ToList(),
             });
             var (ok, why) = await TransactionValidatorService.VerifyTX(Transfer(victim, 1M));
             Assert.False(ok);
@@ -132,11 +132,79 @@ namespace VerifiedXCore.Tests
             StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei
             {
                 Key = holder, Balance = 1M, Nonce = 0,
-                TokenAccounts = Enumerable.Range(0, LedgerIntegrityRules.MaxTokenAccounts - 1).Select(i => TokenAccount.CreateTokenAccount("junk" + i, "J", "J", 1M, 0))
-                    .Append(TokenAccount.CreateTokenAccount(TokenX, "X", "X", 1M, 2)).ToList(),
+                TokenAccounts = Enumerable.Range(0, LedgerIntegrityRules.MaxTokenAccounts - 1).Select(i => TokenAccount.CreateTokenAccount("junk" + i, "J", "J", 1M, 0, 0))
+                    .Append(TokenAccount.CreateTokenAccount(TokenX, "X", "X", 1M, 2, 0)).ToList(),
             });
             var (heldOk, heldWhy) = await TransactionValidatorService.VerifyTX(Transfer(holder, 1M));
             Assert.True(heldOk, heldWhy);
+        }
+
+        /// <summary>
+        /// From TokenEntryBoundHeight an address whose token entries already carry LedgerIntegrityRules.MaxTokenAccountTextChars
+        /// characters (entries of tokens deployed before the name limits) is credited no new token, at admission and in a
+        /// block, though it has room by count; it is still credited a token it holds. Below the height it is credited.
+        /// </summary>
+        [Fact]
+        public async Task FromTheHeight_AnAddressWhoseTokenEntriesCarryTooMuchText_IsNotCreditedANewOne()
+        {
+            var prior = Globals.TokenEntryBoundHeight;
+            try
+            {
+                var victim = NewKey().Item3;
+                StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei
+                {
+                    Key = victim, Balance = 1M, Nonce = 0,
+                    TokenAccounts = Enumerable.Range(0, 10).Select(i => TokenAccount.CreateTokenAccount("old" + i, new string('n', 100_001), "J", 1M, 0, 0)).ToList(),
+                });
+                var height = (Globals.LastBlock?.Height ?? 0) + 1;
+                Globals.TokenEntryBoundHeight = height;
+                var (ok, why) = await TransactionValidatorService.VerifyTX(Transfer(victim, 1M));
+                Assert.False(ok);
+                Assert.Contains("characters of ids, names and tickers", why);
+                (ok, why) = await TransactionValidatorService.VerifyTX(Transfer(victim, 1M), false, true, false, null, false, height);
+                Assert.False(ok);
+                Assert.Contains("characters of ids, names and tickers", why);
+
+                var holder = NewKey().Item3;
+                StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei
+                {
+                    Key = holder, Balance = 1M, Nonce = 0,
+                    TokenAccounts = Enumerable.Range(0, 10).Select(i => TokenAccount.CreateTokenAccount("old" + i, new string('n', 100_001), "J", 1M, 0, 0))
+                        .Append(TokenAccount.CreateTokenAccount(TokenX, "X", "X", 1M, 2, 0)).ToList(),
+                });
+                (ok, why) = await TransactionValidatorService.VerifyTX(Transfer(holder, 1M));
+                Assert.True(ok, why);                                                        // its own token
+
+                Globals.TokenEntryBoundHeight = height + 1;                                  // below the height
+                (ok, why) = await TransactionValidatorService.VerifyTX(Transfer(victim, 1M));
+                Assert.True(ok, why);
+            }
+            finally { Globals.TokenEntryBoundHeight = prior; }
+        }
+
+        /// <summary>
+        /// From TokenEntryBoundHeight a holder's entry carries the token's name and ticker cut to the deploy limits, never through
+        /// the middle of a character: a name whose 64th code unit starts a two-unit character is cut before it. Below the
+        /// height an entry carries them whole.
+        /// </summary>
+        [Fact]
+        public void FromTheHeight_AHoldersEntry_CutsTheNameAndTicker_NeverThroughACharacter()
+        {
+            var prior = Globals.TokenEntryBoundHeight;
+            try
+            {
+                Globals.TokenEntryBoundHeight = 100;
+                var name = new string('a', 63) + "\U0001F600" + new string('b', 500);           // a two-unit character at units 63 and 64
+                var ticker = new string('t', 15) + "\U0001F600";
+                var entry = TokenAccount.CreateTokenAccount("old", name, ticker, 1M, 0, 100);
+                Assert.Equal(new string('a', 63), entry.TokenName);
+                Assert.Equal(new string('t', 15), entry.TokenTicker);
+                var plain = TokenAccount.CreateTokenAccount("old", new string('n', 500), new string('t', 40), 1M, 0, 100);
+                Assert.Equal(LedgerIntegrityRules.MaxTokenNameLength, plain.TokenName.Length);
+                Assert.Equal(LedgerIntegrityRules.MaxTokenTickerLength, plain.TokenTicker.Length);
+                Assert.Equal(name, TokenAccount.CreateTokenAccount("old", name, ticker, 1M, 0, 99).TokenName);   // below the height: whole
+            }
+            finally { Globals.TokenEntryBoundHeight = prior; }
         }
 
         /// <summary>A token's name and ticker are copied into every holder's account: bounded at deploy.</summary>

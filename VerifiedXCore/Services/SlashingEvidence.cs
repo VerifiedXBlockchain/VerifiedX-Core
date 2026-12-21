@@ -53,6 +53,13 @@ namespace VerifiedXCore.Services
         /// none has. The row itself, its amount and its digest entry stay as recorded: the correction is an entry of its own.
         /// </summary>
         public long? CorrectedAtHeight { get; set; }
+        /// <summary>
+        /// The block at which the correction or held burn this row's offence was pinned for could not have its writes worked
+        /// out from the rows (SlashingEvidence.PlanFaultIsNoOp, from CsReportV3RulesHeight): it is a no-op on every node, and
+        /// this mark, written alike by every node, says so to every later look (the node's checks, a restore, a rebuild,
+        /// which redoes it). Null otherwise, and so on every row written before the height.
+        /// </summary>
+        public long? PlanRefusedAtHeight { get; set; }
         /// <summary>As <see cref="DebitPending"/>, for a correction's credit: set while the correction is written and its credit not known to have landed.</summary>
         public bool CreditPending { get; set; }
         /// <summary>The signer's balance as the correction read it, before its credit.</summary>
@@ -140,6 +147,37 @@ namespace VerifiedXCore.Services
         public const int MaxDataChars = 32_768;
         /// <summary>A record with more casters than this is not a committee's: refused before any payload is built.</summary>
         public const int MaxRecordCasters = 256;
+
+        /// <summary>
+        /// The bounds a text of evidence is read with before any of it is turned into objects, wherever it comes from (the
+        /// operator's SubmitEvidence body, a record the watcher kept): an election record's replaced members as many as
+        /// evidence can hold, as admission and blocks take them (<see cref="RecordFormRefusal"/>); every other list and
+        /// member as plain JSON within the host's shape (casters at most 256, as <see cref="MaxRecordCasters"/>).
+        /// </summary>
+        public sealed class EvidenceRecordShape
+        {
+            [VerifiedXCore.Utilities.JsonBound(VerifiedXCore.Utilities.ListSize.EvidenceEntries)]
+            public List<string>? Replaced { get; set; }
+        }
+
+        /// <summary>One message of evidence: an election record's is <see cref="EvidenceRecordShape"/>.</summary>
+        public sealed class EvidenceMessageShape
+        {
+            public EvidenceRecordShape? Record { get; set; }
+        }
+
+        /// <summary>Evidence: its two messages.</summary>
+        public sealed class EvidenceShape
+        {
+            public EvidenceMessageShape? A { get; set; }
+            public EvidenceMessageShape? B { get; set; }
+        }
+
+        /// <summary>The body of the operator's SubmitEvidence route: { FromAddress, Evidence }.</summary>
+        public sealed class SubmitEvidenceShape
+        {
+            public EvidenceShape? Evidence { get; set; }
+        }
         /// <summary>The most offences recorded against one signer that burn nothing. An offence that burns is never refused by it.</summary>
         public const int MaxRowsPerSigner = 16;
 
@@ -1241,8 +1279,10 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// Why a record in election evidence carries more than the check reads, or null: no signatures (the evidence carries
         /// the one signature it names beside the record), each text field within <see cref="RecordStringBounds"/>, each caster
-        /// an object with fields within <see cref="CasterStringBounds"/>, and the replaced members at most
-        /// <see cref="MaxRecordCasters"/> addresses. Numbers are as the record has them.
+        /// an object with fields within <see cref="CasterStringBounds"/>, and the replaced members addresses. The replaced
+        /// members are in the text the signature covers, and a rung may replace as many as its election leaves candidates
+        /// for (VreeElection.ReplacedRefusal), so their count is bounded here only as a block bounds it, by
+        /// <see cref="MaxDataChars"/>: evidence a block takes is not refused for good here. Numbers are as the record has them.
         /// </summary>
         private static string? RecordFormRefusal(JObject record)
         {
@@ -1264,7 +1304,7 @@ namespace VerifiedXCore.Services
                 }
                 else if (p.Name.Equals(nameof(CasterMembershipRecord.Replaced), StringComparison.OrdinalIgnoreCase))
                 {
-                    if (p.Value.Type != JTokenType.Null && (p.Value is not JArray replaced || replaced.Count > MaxRecordCasters
+                    if (p.Value.Type != JTokenType.Null && (p.Value is not JArray replaced
                         || replaced.Any(r => r.Type != JTokenType.String || !Within(r, MaxReplacedAddressChars))))
                         return extra;
                 }

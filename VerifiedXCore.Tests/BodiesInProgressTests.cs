@@ -36,6 +36,28 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public void A_room_that_gives_each_source_its_first_place_beyond_the_total_bounds_only_the_places_after_it()
+        {
+            var bodies = new BoundedJsonBodies.BodiesInProgress(perSource: 10 * Mb, total: 10 * Mb, firstPlaceBeyondTotal: true);
+            using var a1 = bodies.Hold("a", 5 * Mb, null);
+            using var a2 = bodies.Hold("a", 5 * Mb, null);
+            Assert.True(a1.Granted && a2.Granted); // the total is used
+            Assert.False(bodies.Hold("a", 5 * Mb, null).Granted); // its own share is used
+
+            // Another source with nothing held still gets its first place, but not a second while the total is used.
+            using var b1 = bodies.Hold("b", 5 * Mb, null);
+            Assert.True(b1.Granted);
+            Assert.False(bodies.Hold("b", 5 * Mb, null).Granted);
+            Assert.Equal(15 * Mb, bodies.Held);
+
+            // Without it, as before, the total keeps the other source out.
+            var plain = new BoundedJsonBodies.BodiesInProgress(perSource: 10 * Mb, total: 10 * Mb);
+            using var p1 = plain.Hold("a", 5 * Mb, null);
+            using var p2 = plain.Hold("a", 5 * Mb, null);
+            Assert.False(plain.Hold("b", 5 * Mb, null).Granted);
+        }
+
+        [Fact]
         public void Small_bodies_and_bodies_the_server_refuses_are_not_counted()
         {
             var bodies = new BoundedJsonBodies.BodiesInProgress(perSource: 1 * Mb, total: 1 * Mb);

@@ -58,22 +58,33 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// taken, or null: of this epoch or the one before, a report hash, from a member of that epoch's set or one it
         /// benched, signed by the address over that hash as a report signature is, in its one spelling.
         /// </summary>
-        public static string? Refusal(string? address, Endorsement endorsement, long vfxHeight, LiteDatabase? db = null)
+        public static string? Refusal(string? address, Endorsement endorsement, long vfxHeight, LiteDatabase? db = null) =>
+            Refusal(address, endorsement, vfxHeight, db, out _);
+
+        /// <summary>
+        /// <see cref="Refusal(string?, Endorsement, long, LiteDatabase?)"/>, with the epoch's signer-set row it read when the
+        /// endorsement is taken. Everything judged on the endorsement alone (its epoch, its hash, its signature) comes before the
+        /// row is read: the row grows with the set and its endorsements, and a heartbeat that fails on its own is refused without
+        /// it. The verdict is the same in either order; only what a refused heartbeat costs changes.
+        /// </summary>
+        public static string? Refusal(string? address, Endorsement endorsement, long vfxHeight, LiteDatabase? db, out AttestationSignerSetRow? set)
         {
+            set = null;
             if (string.IsNullOrEmpty(address)) return "no address";
             var current = BtcAttestRules.EpochOf(vfxHeight);
             if (endorsement.Epoch != current && endorsement.Epoch != current - 1) return "an endorsement is of this epoch or the one before";
             if (endorsement.ReportHash.Length != 64 || !endorsement.ReportHash.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f'))
                 return "an endorsement names a report hash";
-            var set = BtcAttestStore.SignerSet(endorsement.Epoch, db);
-            // A seat suspended for an attestation outage endorses too: a report signature on chain is how it comes back (BtcReportOutage.HeldBack).
-            if (set == null || !(set.Addresses.Contains(address, StringComparer.Ordinal) || (set.Benched?.Contains(address, StringComparer.Ordinal) ?? false)
-                                 || (BtcReportOutage.Active(vfxHeight) && BtcReportOutage.IsSuspended(address, db))))
-                return "the endorser is not a signer of that epoch, nor benched in it";
             var halves = endorsement.Signature.Split('.', 2);
             if (halves.Length != 2 || !SignatureSpelling.IsCanonical(halves[0], halves[1])) return "the signature is not in its one spelling";
             if (!SignatureService.VerifySignature(address, BtcReport.SigningMessage(endorsement.ReportHash), endorsement.Signature))
                 return "the signature is not the endorser's over that report";
+            var row = BtcAttestStore.SignerSet(endorsement.Epoch, db);
+            // A seat suspended for an attestation outage endorses too: a report signature on chain is how it comes back (BtcReportOutage.HeldBack).
+            if (row == null || !(row.Addresses.Contains(address, StringComparer.Ordinal) || (row.Benched?.Contains(address, StringComparer.Ordinal) ?? false)
+                                 || (BtcReportOutage.Active(vfxHeight) && BtcReportOutage.IsSuspended(address, vfxHeight, db))))
+                return "the endorser is not a signer of that epoch, nor benched in it";
+            set = row;
             return null;
         }
 
@@ -81,8 +92,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static void OnHeartbeat(Transaction tx, long vfxHeight, LiteDatabase? db = null)
         {
             if (vfxHeight < Globals.SignerEndorsementHeight || tx.TransactionType != TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT) return;
-            if (!TryRead(tx.Data, vfxHeight, out var endorsement) || Refusal(tx.FromAddress, endorsement, vfxHeight, db) != null) return;
-            var row = BtcAttestStore.SignerSet(endorsement.Epoch, db)!;
+            // The row the check read is the one written: read once a heartbeat, not twice.
+            if (!TryRead(tx.Data, vfxHeight, out var endorsement) || Refusal(tx.FromAddress, endorsement, vfxHeight, db, out var row) != null || row == null) return;
             row.Endorsements ??= new Dictionary<string, List<ReportEndorsementEntry>>(StringComparer.Ordinal);
             var kept = row.Endorsements.TryGetValue(tx.FromAddress, out var list) ? list : new List<ReportEndorsementEntry>();
             kept.RemoveAll(e => e.ReportHash == endorsement.ReportHash);

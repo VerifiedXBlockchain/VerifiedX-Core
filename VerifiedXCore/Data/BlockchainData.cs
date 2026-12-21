@@ -118,7 +118,7 @@ namespace VerifiedXCore.Data
                         //transactionList.Add(coinbase_tx);
                         transactionList.Add(coinbase_tx2);
 
-                        transactionList.AddRange(LedgerIntegrityRules.WithinTransactionCap(PrivateTransactionTypes.TakeWhilePrivateTxCap(processedTxPool), transactionList.Count, height));
+                        transactionList.AddRange(LedgerIntegrityRules.WithinContractReadBudget(LedgerIntegrityRules.WithinTransactionCap(PrivateTransactionTypes.TakeWhilePrivateTxCap(processedTxPool), transactionList.Count, height), height, timestamp));
 
                         //need to only delete processed mempool tx's in event new ones get added while creating block.
                         //delete after block is added, so they can't  be re-added before block is over.
@@ -246,7 +246,7 @@ namespace VerifiedXCore.Data
                         //transactionList.Add(coinbase_tx);
                         transactionList.Add(coinbase_tx2);
 
-                        transactionList.AddRange(LedgerIntegrityRules.WithinTransactionCap(PrivateTransactionTypes.TakeWhilePrivateTxCap(processedTxPool), transactionList.Count, height));
+                        transactionList.AddRange(LedgerIntegrityRules.WithinContractReadBudget(LedgerIntegrityRules.WithinTransactionCap(PrivateTransactionTypes.TakeWhilePrivateTxCap(processedTxPool), transactionList.Count, height), height, timestamp));
 
                         //need to only delete processed mempool tx's in event new ones get added while creating block.
                         //delete after block is added, so they can't  be re-added before block is over.
@@ -390,7 +390,7 @@ namespace VerifiedXCore.Data
 
                         //We will skip during proof generation
                         if(!skipTXs)
-                            transactionList.AddRange(LedgerIntegrityRules.WithinTransactionCap(PrivateTransactionTypes.TakeWhilePrivateTxCap(processedTxPool), transactionList.Count, height));
+                            transactionList.AddRange(LedgerIntegrityRules.WithinContractReadBudget(LedgerIntegrityRules.WithinTransactionCap(PrivateTransactionTypes.TakeWhilePrivateTxCap(processedTxPool), transactionList.Count, height), height, timestamp));
                     }
                     else
                     {
@@ -409,7 +409,8 @@ namespace VerifiedXCore.Data
                         ValidatorAnswer = valAnswer
                     };
                     // From the VRF height: the producer's proof over its height's seed and the chain's mix, both hashed.
-                    if (!BlockVrf.Attach(block, Globals.LastBlock, AccountData.GetSingleAccount(Globals.ValidatorAddress)?.GetKey ?? ""))
+                    var vrfKey = KeyParsing.SigningKeyBytesFromStored(AccountData.GetSingleAccount(Globals.ValidatorAddress)?.GetKey);
+                    if (!BlockVrf.Attach(block, Globals.LastBlock, vrfKey == null ? "" : Convert.ToHexString(vrfKey)))
                     {
                         ErrorLogUtility.LogError("No VRF proof could be made for this block: its seed or the previous block's mix is not known.", "BlockchainData.CraftBlock_V5()");
                         return null;
@@ -531,7 +532,8 @@ namespace VerifiedXCore.Data
                         ValidatorAnswer = valAnswer
                     };
                     // From the VRF height: the producer's proof over its height's seed and the chain's mix, both hashed.
-                    if (!BlockVrf.Attach(block, Globals.LastBlock, AccountData.GetSingleAccount(Globals.ValidatorAddress)?.GetKey ?? ""))
+                    var vrfKey = KeyParsing.SigningKeyBytesFromStored(AccountData.GetSingleAccount(Globals.ValidatorAddress)?.GetKey);
+                    if (!BlockVrf.Attach(block, Globals.LastBlock, vrfKey == null ? "" : Convert.ToHexString(vrfKey)))
                     {
                         ErrorLogUtility.LogError("No VRF proof could be made for this block: its seed or the previous block's mix is not known.", "BlockchainData.CraftBlock_V5()");
                         return null;
@@ -841,6 +843,7 @@ namespace VerifiedXCore.Data
                 var currentTime = TimeUtil.GetTime();
                 Globals.BlockTimeDiff = currentTime - Globals.LastBlockAddedTimestamp;
                 Globals.LastBlockAddedTimestamp = currentTime;
+                VreeElection.NoteArrival(block.Height, currentTime);
 
                 Blockchain.AddBlockHeader(block);
 

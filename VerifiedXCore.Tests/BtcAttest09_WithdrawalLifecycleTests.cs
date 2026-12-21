@@ -478,6 +478,37 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// From WithdrawalMinimumHeight a request takes at least BtcWithdrawals.MinRequestSats from each watched vault it draws
+        /// on, as a block judges it and at admission. Each waits as a row every block's retry passes read, and requests of a
+        /// few hundred sats each kept hundreds of thousands of them waiting for almost nothing. Below the height, as before.
+        /// </summary>
+        [Fact]
+        public async Task FromTheHeight_ARequest_TakesAtLeastTheMinimumFromEachVault()
+        {
+            var prior = Globals.WithdrawalMinimumHeight;
+            try
+            {
+                await Start();
+                var vault = await CreateVault(H1 + 1);
+                await Deposit(vault.Script, 150_000);
+                Globals.WithdrawalMinimumHeight = Tip + 1;
+
+                const string Minimum = "at least 10000 sats from each vault";
+                await RefusedInBlock(Request(vault.Uid, 0.00009999M, feeRate: 10), Minimum);
+                var (admitted, why) = await VerifiedXCore.Services.TransactionValidatorService.VerifyTX(Request(vault.Uid, 0.00009999M, feeRate: 10));
+                Assert.False(admitted);
+                Assert.Contains(Minimum, why);
+                var atMinimum = await Mine(Request(vault.Uid, 0.0001M, feeRate: 10));          // exactly the minimum is taken
+                Assert.NotNull(Row(atMinimum, vault.Uid));
+
+                Globals.WithdrawalMinimumHeight = Tip + 2;                                     // below the height: as before
+                var small = await Mine(Request(vault.Uid, 0.00002086M, feeRate: 10));
+                Assert.NotNull(Row(small, vault.Uid));
+            }
+            finally { Globals.WithdrawalMinimumHeight = prior; }
+        }
+
+        /// <summary>
         /// A withdrawal of nearly all of a coin leaves a remainder too small to be a Bitcoin output. It is the vault's
         /// (the owner's, or another holder's), and nobody was debited for it, so it does not go to the miners: the
         /// change is made up to the smallest output out of the payout. Otherwise any holder could burn what is left

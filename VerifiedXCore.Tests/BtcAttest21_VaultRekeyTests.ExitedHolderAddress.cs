@@ -72,6 +72,61 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        /// <summary>
+        /// A validator that answers with a body of <c>length</c> bytes, sent as it is read; counts the most read of one answer
+        /// to a holder's word (POST /frost/holder/address), and how many such words it was sent.
+        /// </summary>
+        private sealed class AnsweringAtLength : HttpMessageHandler
+        {
+            private readonly int _length;
+            public int Asked;
+            public long MostRead;
+            public AnsweringAtLength(int length) => _length = length;
+
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancel)
+            {
+                var word = request.Method == HttpMethod.Post && request.RequestUri!.AbsolutePath == "/frost/holder/address";
+                if (word) Interlocked.Increment(ref Asked);
+                var body = new CountedBody(_length, word ? this : null);
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(body) });
+            }
+
+            private sealed class CountedBody : System.IO.Stream
+            {
+                private readonly int _length;
+                private readonly AnsweringAtLength? _owner;
+                private long _read;
+                public CountedBody(int length, AnsweringAtLength? owner) { _length = length; _owner = owner; }
+                public override int Read(byte[] buffer, int offset, int count)
+                {
+                    var n = (int)Math.Min(count, _length - _read);
+                    if (n <= 0) return 0;
+                    for (var i = 0; i < n; i++) buffer[offset + i] = (byte)' ';
+                    if (_read == 0 && n > 0) buffer[offset] = (byte)'{';
+                    _read += n;
+                    if (_owner != null) lock (_owner) _owner.MostRead = Math.Max(_owner.MostRead, _read);
+                    return n;
+                }
+                public override bool CanRead => true;
+                public override bool CanSeek => false;
+                public override bool CanWrite => false;
+                public override long Length => throw new NotSupportedException();
+                public override long Position { get => _read; set => throw new NotSupportedException(); }
+                public override void Flush() { }
+                public override long Seek(long offset, System.IO.SeekOrigin origin) => throw new NotSupportedException();
+                public override void SetLength(long value) => throw new NotSupportedException();
+                public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+            }
+        }
+
+        /// <summary>The address the <paramref name="i"/>th bad signature into a network's count is sent from: one address uses only a few of it.</summary>
+        private static string Spread(string ip, int i)
+        {
+            var bytes = IPAddress.Parse(ip).GetAddressBytes();
+            bytes[^1] = (byte)(bytes[^1] + i / FrostSignatureChecks.FailuresPerAddressAMinute);
+            return new IPAddress(bytes).ToString();
+        }
+
         private static string Word(V holder, string ip, long at, V? signedBy = null) =>
             SignatureService.CreateSignature(FrostHolderEndpoints.Message(holder.Address, ip, at), (signedBy ?? holder).Key, (signedBy ?? holder).Pub);
 
@@ -367,6 +422,16 @@ namespace VerifiedXCore.Tests
                 FrostPeerHttp.ShortHandlerForTests = new Answering { Answer = JsonConvert.SerializeObject(new { Success = false, Message = "Not kept.", SeenAt = MovedTo }) };
                 await KeepFoundWithShare(vault.Uid, gone, gone.Address);
                 Assert.Null(KeptFor(gone));
+
+                // A validator whose answer is far longer than a peer's reply may be: read only up to that bound, never whole,
+                // and nothing is kept from it.
+                FrostHolderEndpoints.ForgetFoundForTests();
+                var long_ = new AnsweringAtLength(4 * 1024 * 1024);
+                FrostPeerHttp.ShortHandlerForTests = long_;
+                await KeepFoundWithShare(vault.Uid, gone, gone.Address);
+                Assert.True(long_.Asked > 0);
+                Assert.True(long_.MostRead <= 2 * NodeHttp.MaxPeerReplyBytes, $"{long_.MostRead} bytes of a peer's answer read");
+                Assert.Null(KeptFor(gone));
             }
             finally
             {
@@ -584,7 +649,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public async Task AHolderThatStoppedValidating_IsLockedAgainByTheTimer_OnceNoKeyOfItsHoldsCoins()
+        public async Task AHolderThatStoppedValidating_KeepsItsPassword_AfterItsKeyIsEmptied_SoCoinsPaidThereLaterCanBeSigned()
         {
             const string password = "correct horse 12";
             const string share = "{\"header\":{\"version\":0},\"identifier\":\"04\",\"signing_share\":\"5ecre7\"}";
@@ -611,31 +676,33 @@ namespace VerifiedXCore.Tests
                 // Its old key still has coins to sweep: the password stays, and its operator is told so.
                 ClientCallService.ClearPasswordIfDue();
                 Assert.True(Globals.EncryptPassword.Length > 0);
-                Assert.Equal("while this node holds a share of a vault key that holds coins", ClientCallService.PasswordKeptFor());
+                Assert.Equal("while this node holds a share of a vault key", ClientCallService.PasswordKeptFor());
 
-                // The sweep confirms. It is a recorded holder still, with its share, of a key that holds nothing: there is
-                // nothing left to sign for, and the timer locks its wallet as it locks any other.
+                // The sweep confirms. It is a recorded holder still, with its share, of a key that holds nothing now. Bitcoin
+                // can still be paid to that key's address, and only its holders can move it: the timer keeps the password.
                 await ConfirmEverySweep(vault);
                 Assert.Equal(0, BtcVaultKeys.HeldUnder(BtcAttestStore.ScriptRow(old.ScriptHex)!));
                 FrostHolderIdentity.ForgetForTests();
                 Assert.Contains(gone.Address, FrostHolderIdentity.RecordedHolders());
+                Assert.False(FrostHolderIdentity.HoldsLiveKey(gone.Address));
                 Assert.Equal(gone.Address, FrostHolderIdentity.Current);
-                Assert.Equal("for about 10 minutes", ClientCallService.PasswordKeptFor());
-                ClientCallService.ClearPasswordIfDue();
-                Assert.Equal(0, Globals.EncryptPassword.Length);
-                Assert.True(KeystoreCrypto.IsSealed(FrostValidatorKeyStore.GetKeyPackage(vault, gone.Address)!.KeyPackage));
-
-                // Coins paid to that key later are again its holders' to move: unlocked, it stays unlocked and can sign.
-                // The answer worked out while the key was empty is still held when the timer next runs: it is not what
-                // the password is cleared on.
-                Assert.False(FrostHolderIdentity.HoldsLiveKey(gone.Address));
-                await Deposit(ScriptOf(old), 100_000);
-                Assert.False(FrostHolderIdentity.HoldsLiveKey(gone.Address));
-                Globals.EncryptPassword = Typed();
-                Assert.Equal("while this node holds a share of a vault key that holds coins", ClientCallService.PasswordKeptFor());
+                Assert.Equal("while this node holds a share of a vault key", ClientCallService.PasswordKeptFor());
                 ClientCallService.ClearPasswordIfDue();
                 Assert.True(Globals.EncryptPassword.Length > 0);
                 Assert.Equal(share, FrostValidatorKeyStore.GetKeyPackage(vault, gone.Address)!.KeyPackage);
+
+                // Coins paid to that key later are signed for with no unlock by its operator: the share still opens.
+                await Deposit(ScriptOf(old), 100_000);
+                ClientCallService.ClearPasswordIfDue();
+                Assert.True(Globals.EncryptPassword.Length > 0);
+                Assert.Equal(share, FrostValidatorKeyStore.GetKeyPackage(vault, gone.Address)!.KeyPackage);
+
+                // With no share of any recorded key left, the timer locks its wallet as it locks any other.
+                FrostValidatorKeyStore.DeleteKeyPackages(vault);
+                FrostHolderIdentity.ForgetForTests();
+                Assert.Equal("for about 10 minutes", ClientCallService.PasswordKeptFor());
+                ClientCallService.ClearPasswordIfDue();
+                Assert.Equal(0, Globals.EncryptPassword.Length);
 
                 // A validator is told what holds for it.
                 Globals.ValidatorAddress = Signers[0].Address;
@@ -659,20 +726,23 @@ namespace VerifiedXCore.Tests
             var at = TimeUtil.GetTime();
             var now = 1_000_000L;
             var priorNow = BtcReportSignatureBudget.NowMs;
+            var priorChecksNow = FrostSignatureChecks.NowMs;
             BtcReportSignatureBudget.Clear();
+            FrostSignatureChecks.Clear();
             BtcReportSignatureBudget.NowMs = () => now;
+            FrostSignatureChecks.NowMs = () => now;
             FrostHolderIdentity.ForgetForTests();
             using var server = new TestServer(new WebHostBuilder().UseStartup<FrostStartup>());
             try
             {
                 // A request that is refused before its signature is read takes nothing from its source's minute.
-                for (var i = 0; i < 2 * BtcReportSignatureBudget.ChecksPerSourceAMinute; i++)
+                for (var i = 0; i < 2 * FrostSignatureChecks.FailuresPerSourceAMinute; i++)
                     Assert.Equal(HttpStatusCode.Forbidden, (await Announce(server, AnnounceQuery(holder, busy, at - 2 * FrostHolderEndpoints.FreshSeconds), busy)).Code);
 
-                // One source has a minute's signatures checked: none is the holder's.
-                for (var i = 0; i < BtcReportSignatureBudget.ChecksPerSourceAMinute; i++)
+                // One source has a minute's signatures that do not verify checked (its network's count): none is the holder's.
+                for (var i = 0; i < FrostSignatureChecks.FailuresPerSourceAMinute; i++)
                 {
-                    var forged = await Announce(server, AnnounceQuery(holder, busy, at, signedBy: Signers[0]), busy);
+                    var forged = await Announce(server, AnnounceQuery(holder, Spread(busy, i), at, signedBy: Signers[0]), Spread(busy, i));
                     Assert.Equal(HttpStatusCode.Forbidden, forged.Code);
                     Assert.Contains("signature is not the holder's", forged.Body["Message"]!.ToString());
                 }
@@ -697,6 +767,8 @@ namespace VerifiedXCore.Tests
             finally
             {
                 BtcReportSignatureBudget.NowMs = priorNow;
+                FrostSignatureChecks.NowMs = priorChecksNow;
+                FrostSignatureChecks.Clear();
                 BtcReportSignatureBudget.Clear();
                 FrostHolderIdentity.ForgetForTests();
             }

@@ -53,8 +53,9 @@ namespace VerifiedXCore.Bitcoin.Models
 
         /// <summary>
         /// Burns this node read on Base and handed to the casters' consensus that the chain has not yet redeemed, each with
-        /// the Base block it was read in. A caster holds a burn's work only in memory; after a restart it reads Base again
-        /// from the oldest of these, however far behind the cursor that is (BaseBridgeExitWatchService.ConsumeRewind).
+        /// the Base block it was read in, kept until the chain redeems or refunds it. A caster holds a burn's work only in
+        /// memory; after a restart its catch-up reader reads Base again from the oldest of these, however far behind the cursor that is,
+        /// except one more than a day old whose fields were kept, which is handed back from them (BaseBridgeExitWatchService.ConsumeRewind).
         /// </summary>
         public List<OpenBridgeBurn> OpenBurns { get; set; } = new();
 
@@ -62,9 +63,30 @@ namespace VerifiedXCore.Bitcoin.Models
         /// The Base blocks of the oldest and the newest burn this node handed on but did not keep in <see cref="OpenBurns"/>
         /// because the list was full; null when there is none. A restart reads Base again from the oldest of these as well
         /// (BaseBridgeExitWatchService.ConsumeRewind), so the burns that fill the list cannot put another out of its reach.
+        /// While the node handles burns the range is also handed to the catch-up reader every so often
+        /// (BaseBridgeExitWatchService.ConsumeLeftOut): reading it sets it again only for the burns in it still open and
+        /// still left out, so it is cleared once none is.
         /// </summary>
         public long? LeftOutFromBlock { get; set; }
         public long? LeftOutToBlock { get; set; }
+
+        /// <summary>
+        /// The Base blocks the catch-up reader has still to read again, below the cursor: the oldest and the newest; null
+        /// when there are none. A restart, or the node beginning to handle burns, adds the stretch it reads again here
+        /// instead of moving the cursor back, so new burns are read at the head meanwhile. The reader reads the newest
+        /// first and moves the newest down as it reads (BaseBridgeExitWatchService.CatchUpAsync), so the last stretch is
+        /// read before an older range kept with it; a restart goes on from where it got to.
+        /// </summary>
+        public long? CatchUpFromBlock { get; set; }
+        public long? CatchUpToBlock { get; set; }
+
+        /// <summary>
+        /// Blocks added above the place the catch-up reader had got to in <see cref="CatchUpFromBlock"/> (a restart's last
+        /// stretch while an older range was being read), oldest and newest; null when there are none. Read first, newest
+        /// first; the older range then goes on from its place (BaseBridgeExitWatchService.AddToCatchUp).
+        /// </summary>
+        public long? CatchUpRecentFromBlock { get; set; }
+        public long? CatchUpRecentToBlock { get; set; }
 
         /// <summary>
         /// Base blocks the cursor moved past without their logs being read: the providers failed on the block alone many
@@ -122,10 +144,18 @@ namespace VerifiedXCore.Bitcoin.Models
         public string Destination { get; set; } = "";
 
         /// <summary>
-        /// Whether the burn's fields were kept, so it can be handed back without reading Base. A Bitcoin exit may have burned
-        /// to a destination that is empty once trimmed (Globals.BridgeUnpayableBurnRefundHeight refunds it).
+        /// Whether the burn's fields were kept, so it can be handed back without reading Base. Its destination may be empty:
+        /// a Bitcoin exit may have burned to one that is empty once trimmed (Globals.BridgeUnpayableBurnRefundHeight refunds
+        /// it), and a destination longer than a burn alert carries is kept as none (BaseBridgeExitWatchService.NoteOpenBurn).
+        /// The round reads the burn's own destination from Base.
         /// </summary>
-        public bool CanBeRetaken => ExitType != null && Amount > 0 && Burner.Length > 0
-            && (Destination.Length > 0 || ExitType == VerifiedXCore.Bitcoin.Services.BurnExitConsensusService.BurnExitType.BtcExit);
+        public bool CanBeRetaken => ExitType != null && Amount > 0 && !string.IsNullOrEmpty(Burner);
+
+        /// <summary>
+        /// The VFX block that holds the burn's redemption (or, for one older than a day of Base blocks, its refund) as this
+        /// node last read it; 0 while the chain holds none. The burn is dropped once that block is final
+        /// (BaseBridgeExitWatchService.PruneOpenBurns), and is not handed back while it is held.
+        /// </summary>
+        public long SettledAtVfx { get; set; }
     }
 }

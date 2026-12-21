@@ -136,7 +136,9 @@ namespace VerifiedXCore.Tests
                 // Kept for a restart with its empty destination, so it is handed back to the casters.
                 var kept = new OpenBridgeBurn { BurnId = NewBurn(), ExitType = BurnExitConsensusService.BurnExitType.BtcExit, Amount = sats / 100_000_000M, Burner = Burner, Destination = "" };
                 Assert.True(kept.CanBeRetaken);
-                Assert.False(new OpenBridgeBurn { BurnId = NewBurn(), ExitType = BurnExitConsensusService.BurnExitType.VfxPoolUnlock, Amount = 0.001M, Burner = Burner, Destination = "" }.CanBeRetaken);
+                // An exit to VFX kept without its destination (one longer than an alert carries) is handed back too: its round
+                // reads the destination from Base.
+                Assert.True(new OpenBridgeBurn { BurnId = NewBurn(), ExitType = BurnExitConsensusService.BurnExitType.VfxPoolUnlock, Amount = 0.001M, Burner = Burner, Destination = "" }.CanBeRetaken);
 
                 foreach (var blank in new[] { "", new string(' ', 26) })
                 {

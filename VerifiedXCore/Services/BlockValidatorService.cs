@@ -124,6 +124,9 @@ namespace VerifiedXCore.Services
                 return true;
             if (reason == TransactionValidatorService.TX_ALREADY_SENT_REASON)
                 return false;
+            // Data no rule could read: refused the same on every node, whatever this node's state.
+            if (reason.StartsWith(TransactionValidatorService.UnreadableDataPrefix, StringComparison.Ordinal))
+                return false;
             if (reason.StartsWith("Duplicate nullifier", StringComparison.Ordinal))
                 return false;
             if (reason.StartsWith("Duplicate withdrawal request", StringComparison.Ordinal))
@@ -136,6 +139,13 @@ namespace VerifiedXCore.Services
             if (reason.StartsWith("Duplicate Base burn", StringComparison.Ordinal))
                 return false;
             if (reason.StartsWith("Bridge lock ", StringComparison.Ordinal))
+                return false;
+            // Named on its own, not only through the prefix above that its wording happens to share.
+            if (reason.StartsWith(Bitcoin.Services.BridgeIntraBlockGuard.LockIdClaimedPrefix, StringComparison.Ordinal))
+                return false;
+            // A bridge transaction naming a lock it does not draw on: read from the transaction alone, refused the same on every node.
+            if (reason.StartsWith(Bitcoin.Services.BridgeIntraBlockGuard.RefundNamesLocksPrefix, StringComparison.Ordinal)
+                || reason.StartsWith(Bitcoin.Services.BridgeIntraBlockGuard.NamesLockItDoesNotDrawPrefix, StringComparison.Ordinal))
                 return false;
             // NEW-06 / NEW-07: producer-selection faults within one block, not local state corruption.
             if (reason.StartsWith("Duplicate creation", StringComparison.Ordinal))
@@ -165,6 +175,9 @@ namespace VerifiedXCore.Services
             // count) was judged by the transaction and this node's membership record alone. The record is in no snapshot,
             // so a restore refuses the block the same way; what changes the verdict is a newer record, which is asked for.
             if (Bitcoin.Services.BridgeCasterConsensus.IsCommitteeRefusalApartFromState(reason))
+                return false;
+            // Too many contracts named: read from the transaction alone, refused the same on every node.
+            if (reason.StartsWith(TransactionValidatorService.ContractsNamedPrefix, StringComparison.Ordinal))
                 return false;
             return true;
         }
@@ -492,7 +505,9 @@ namespace VerifiedXCore.Services
         /// records, which can differ from the ones that signed, so the exemption stays there.
         /// </summary>
         internal static bool DownloadNeedsCertificate(Block block)
-            => block.Height >= Globals.DownloadCertificateHeight && MembershipChain.ActiveAt(block.Height);
+            => block.Height >= Globals.DownloadCertificateHeight && MembershipChain.ActiveAt(block.Height)
+               // and the block that starts the chain by carrying the shipped anchor, judged by the anchor's committee
+               || MembershipChain.AnchorStartedBy(block) != null;
 
         /// <summary>
         /// A caster's commit rule (pure). With an agreed hash for the height, the block must match it — at the live tip
@@ -642,15 +657,20 @@ namespace VerifiedXCore.Services
                 if (notices) SeatNotices.PrimeIfNeeded(block.Height - 1);
                 var applied = await StateData.UpdateTreis(block);
                 // Once the block's state is in (the bonds and seats it moved): bonds funded, seats aged, queued or entered,
-                // and the join alarm, on a synced node. Display only; it never throws.
+                // and the join alarm, on a synced node. Display only, and told off the apply path: it never holds a block.
                 if (applied && Globals.IsChainSynced && !VerifiedXCore.Utilities.BlockRollbackUtility.IsResetTreisRunning)
-                    SeatNotices.AfterCommit(block.Height);
+                    SeatNotices.QueueAfterCommit(block.Height);
                 return applied;
             }
             catch (Exception ex)
             {
                 ErrorLogUtility.LogError($"[ValidateBlock] Applying block {block.Height} to the state threw: {ex.Message}", "BlockValidatorService.ApplyStateAsync()");
                 return false;
+            }
+            finally
+            {
+                // What the pool's checks kept from waiting transactions was read against the state before this block's.
+                Data.CacheTip.StateApplied();
             }
         }
 
@@ -659,8 +679,52 @@ namespace VerifiedXCore.Services
         /// a cap): hash → height. Recent heights only. A copy whose transactions do not match the merkle root it carries is
         /// not one: the producer signs the root, not the transactions, so anyone passing the block on can make such a copy.
         /// </summary>
-        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> _refusedForItsContents = new(StringComparer.Ordinal);
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (long Height, string Fingerprint)> _refusedForItsContents = new(StringComparer.Ordinal);
         private const long RefusedForItsContentsKeptBlocks = 100;
+
+        /// <summary>
+        /// S3C §0, below VbtcWithdrawalConcurrencyHeight: why a withdrawal request is refused as a second one for a contract in
+        /// its block (each contract it draws on noted in <paramref name="seen"/>), or null. This node failing to read a
+        /// contract (its store) refuses it, as no verdict on the block: watched as this node's fault (NodeStateFaultException),
+        /// the refusal blames no producer and counts towards no restore. Before, it skipped the guard, and this node could take
+        /// a block its peers refuse. Anything else thrown is the request's own and the same on every node: the guard's verdict
+        /// stays as it always was for the blocks it judges (mainnet below the height; testnet never runs it).
+        /// </summary>
+        internal static string? OnePerContractRefusal(Transaction tx, HashSet<string> seen)
+        {
+            try
+            {
+                var wScUID = JObject.Parse(tx.Data)["ContractUID"]?.ToObject<string>();
+                // Keyed by the stored contract's UID (LiteDB lookups ignore case and invisible characters).
+                if (!string.IsNullOrEmpty(wScUID))
+                    wScUID = SmartContractStateTrei.GetSmartContractState(wScUID)?.SmartContractUID ?? wScUID;
+                if (!string.IsNullOrEmpty(wScUID))
+                    return seen.Add(wScUID) ? null : $"Duplicate withdrawal request for contract {wScUID} within block.";
+                // Multi-contract request: no top-level ContractUID, so the serialization must register EVERY input contract,
+                // otherwise two multi requests drawing on the same vault could share a block and both open.
+                foreach (var (wMultiScUidRaw, _) in Bitcoin.Services.VBTCService.GetVbtcV2WithdrawalOutflows(tx))
+                {
+                    var wMultiScUid = SmartContractStateTrei.GetSmartContractState(wMultiScUidRaw)?.SmartContractUID ?? wMultiScUidRaw;
+                    if (!seen.Add(wMultiScUid)) return $"Duplicate withdrawal request for contract {wMultiScUid} within block.";
+                }
+                return null;
+            }
+            catch (Exception ex) when (StateData.IsNodeLocalFault(ex) || StateData.IsStoreDecodeFailure(ex))
+            {
+                var fault = ex as NodeStateFaultException ?? new NodeStateFaultException(
+                    $"This node could not read the contracts of withdrawal request {tx.Hash} to keep one per contract in the block: {ex.Message}", ex);
+                return fault.Message;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        /// <summary>Test seam: one more of the block's own guards, run after a transaction's rules passed (a refusal, or null).</summary>
+        internal static Func<Transaction, string?>? BlockGuardForTests;
+        /// <summary>The longest hash noted: a block hash, SHA-256 written as hex.</summary>
+        private const int MaxNotedHashLength = 64;
 
         /// <summary>
         /// Notes a refusal for a fault in the block's own contents. Called only after its producer's signature over its hash
@@ -669,9 +733,14 @@ namespace VerifiedXCore.Services
         /// </summary>
         private static void NoteRefusedForItsContents(Block block)
         {
+            if (NodeStateFaultException.SeenInCurrentWatch) return; // this node's fault, not the block's
             if (block.Height == 0 || string.IsNullOrEmpty(block.Hash) || block.PrevHash != Globals.LastBlock.Hash) return;
-            _refusedForItsContents[block.Hash] = block.Height;
-            foreach (var stale in _refusedForItsContents.Where(kv => kv.Value < block.Height - RefusedForItsContentsKeptBlocks).Select(kv => kv.Key).ToList())
+            // A block's hash is 64 hex characters: a longer one is no block's, and is not kept.
+            if (block.Hash.Length > MaxNotedHashLength) return;
+            // With the copy refused: every field its hash is made from is in what it carries, and copies with one hash can
+            // differ (a relayer can move text between fields the hash joins), so blame goes only with the copy judged.
+            _refusedForItsContents[block.Hash] = (block.Height, ProofUtility.CopyFingerprint(block));
+            foreach (var stale in _refusedForItsContents.Where(kv => kv.Value.Height < block.Height - RefusedForItsContentsKeptBlocks).Select(kv => kv.Key).ToList())
                 _refusedForItsContents.TryRemove(stale, out _);
         }
 
@@ -682,7 +751,11 @@ namespace VerifiedXCore.Services
         /// blocks checked meanwhile do not replace the answer.
         /// </summary>
         public static bool WasRefusedForItsContents(long height, string? hash) =>
-            !string.IsNullOrEmpty(hash) && _refusedForItsContents.TryGetValue(hash, out var at) && at == height;
+            !string.IsNullOrEmpty(hash) && _refusedForItsContents.TryGetValue(hash, out var at) && at.Height == height;
+
+        /// <summary>The fingerprint (<see cref="ProofUtility.CopyFingerprint"/>) of the copy of this block refused for its contents, or null.</summary>
+        public static string? RefusedCopyFingerprint(long height, string? hash) =>
+            !string.IsNullOrEmpty(hash) && _refusedForItsContents.TryGetValue(hash, out var at) && at.Height == height ? at.Fingerprint : null;
 
         /// <summary>Set by one validation of a block when it refused the block on the committee in this node's membership record.</summary>
         private sealed class CommitteeRefusal
@@ -729,6 +802,9 @@ namespace VerifiedXCore.Services
         /// </summary>
         public static async Task<bool> ValidateBlock(Block block, bool ignoreAdjSignatures, bool blockDownloads = false, bool validateOnly = false, bool updateCLI = false, bool skipCasterCheck = false, string? source = null)
         {
+            // Judged with no read budget of an API request this work may have been started from (each transaction's judgment
+            // opens its own): every node judges a block's reads alike.
+            using var noRequestBudget = VerifiedXCore.Trillium.ContractReadScope.Suspend();
             var refusal = new CommitteeRefusal();
             var result = await ValidateBlockOnce(block, ignoreAdjSignatures, blockDownloads, validateOnly, updateCLI, skipCasterCheck, source, refusal);
             if (result || !refusal.Noted || validateOnly)
@@ -758,6 +834,15 @@ namespace VerifiedXCore.Services
 
         private static async Task<bool> ValidateBlockOnce(Block block, bool ignoreAdjSignatures, bool blockDownloads, bool validateOnly, bool updateCLI, bool skipCasterCheck, string? source, CommitteeRefusal? committeeRefusal)
         {
+            // A fault of this node met anywhere while the block is judged (a stored row that no longer reads back, in a rule
+            // or in one of the block's own guards, even one a catch answered for): a refusal then is no verdict on the block,
+            // so it blames no producer and counts towards no restore.
+            using var nodeFaults = NodeStateFaultException.Watching();
+            // A vault's figures, read once per vault for the block's transactions (VaultFigureReads), not once per transaction.
+            using var vaultFigures = VerifiedXCore.Bitcoin.Attestation.VaultFigureReads.Open();
+            // The read work of the contract bodies the block's transactions carry, summed as each is judged (from
+            // ContractBlockReadBudgetHeight a block holds at most Globals.MaxBlockContractReadWork).
+            using var blockReadWork = VerifiedXCore.Trillium.ContractReadWork.BeginBlock();
             // ═══════════════════════════════════════════════════════════════
             // RECOVERY GUARD: Silently drop ALL incoming blocks when a recovery
             // operation is in progress. Without this, hundreds of blocks per second
@@ -1495,67 +1580,53 @@ namespace VerifiedXCore.Services
                                 if (effectiveTxResult.Item1 && blkTransaction.TransactionType == TransactionType.VBTC_V2_WITHDRAWAL_REQUEST
                                     && !Bitcoin.Services.VBTCService.WithdrawalConcurrencyActive(block.Height))
                                 {
-                                    try
+                                    if (OnePerContractRefusal(blkTransaction, blockWithdrawalContracts) is { } onePerContract)
+                                        effectiveTxResult = (false, onePerContract);
+                                }
+
+                                // The block's own running guards: a throw caused by what the transaction says refuses it, as in VerifyTX.
+                                try
+                                {
+                                    if (effectiveTxResult.Item1 && BlockGuardForTests?.Invoke(blkTransaction) is { } guardRefusal)
+                                        effectiveTxResult = (false, guardRefusal);
+
+                                    if (effectiveTxResult.Item1)
                                     {
-                                        var wScUID = JObject.Parse(blkTransaction.Data)["ContractUID"]?.ToObject<string>();
-                                        // Keyed by the stored contract's UID (LiteDB lookups ignore case and invisible characters).
-                                        if (!string.IsNullOrEmpty(wScUID))
-                                            wScUID = SmartContractStateTrei.GetSmartContractState(wScUID)?.SmartContractUID ?? wScUID;
-                                        if (!string.IsNullOrEmpty(wScUID))
-                                        {
-                                            if (!blockWithdrawalContracts.Add(wScUID))
-                                                effectiveTxResult = (false, $"Duplicate withdrawal request for contract {wScUID} within block.");
-                                        }
-                                        else
-                                        {
-                                            // Multi-contract request: no top-level ContractUID, so the
-                                            // serialization must register EVERY input contract — otherwise
-                                            // two multi requests drawing on the same vault could share a
-                                            // block and both open, defeating the per-contract gate.
-                                            foreach (var (wMultiScUidRaw, _) in Bitcoin.Services.VBTCService.GetVbtcV2WithdrawalOutflows(blkTransaction))
-                                            {
-                                                var wMultiScUid = SmartContractStateTrei.GetSmartContractState(wMultiScUidRaw)?.SmartContractUID ?? wMultiScUidRaw;
-                                                if (!blockWithdrawalContracts.Add(wMultiScUid))
-                                                {
-                                                    effectiveTxResult = (false, $"Duplicate withdrawal request for contract {wMultiScUid} within block.");
-                                                    break;
-                                                }
-                                            }
-                                        }
+                                        var duplicateCreation = LedgerIntegrityRules.RegisterCreationInBlock(blkTransaction, blockCreatedContracts, block.Height);
+                                        if (duplicateCreation != null)
+                                            effectiveTxResult = (false, duplicateCreation);
                                     }
-                                    catch { }
+
+                                    if (effectiveTxResult.Item1 && LedgerIntegrityRules.RegisterNftStepInBlock(blkTransaction, blockNftSteps, block.Height) is { } nftStep)
+                                        effectiveTxResult = (false, nftStep);
+                                    if (effectiveTxResult.Item1 && LedgerIntegrityRules.CarriedReadOverBlockBudget(blockReadWork.Units, block.Height) is { } overRead)
+                                        effectiveTxResult = (false, overRead);
+
+                                    // NEW-07: debits by one holder on one contract within the block may not exceed its balance.
+                                    if (effectiveTxResult.Item1)
+                                    {
+                                        var (debitOk, debitReason) = SameBlockDebitGuard.TryRegister(blkTransaction, blockDebitState);
+                                        if (!debitOk) effectiveTxResult = (false, debitReason);
+                                    }
+
+                                    if (effectiveTxResult.Item1)
+                                    {
+                                        var (attestOk, attestReason) = VerifiedXCore.Bitcoin.Attestation.BtcAttestBlockRules.TryRegister(blkTransaction, blockAttestState);
+                                        if (!attestOk) effectiveTxResult = (false, attestReason);
+                                    }
+
+                                    // Bridge: one redemption per Base burn and one draw per lock within a block
+                                    // (height-gated; see Globals.BridgeIntraBlockGuardHeight).
+                                    if (effectiveTxResult.Item1 && block.Height >= Globals.BridgeIntraBlockGuardHeight
+                                        && Bitcoin.Services.BridgeIntraBlockGuard.AppliesTo(blkTransaction.TransactionType))
+                                    {
+                                        var (bridgeOk, bridgeReason) = Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(blkTransaction, blockBridgeState, block.Height);
+                                        if (!bridgeOk) effectiveTxResult = (false, bridgeReason);
+                                    }
                                 }
-
-                                if (effectiveTxResult.Item1)
+                                catch (Exception guardEx) when (StateData.IsTransactionDataFault(guardEx))
                                 {
-                                    var duplicateCreation = LedgerIntegrityRules.RegisterCreationInBlock(blkTransaction, blockCreatedContracts, block.Height);
-                                    if (duplicateCreation != null)
-                                        effectiveTxResult = (false, duplicateCreation);
-                                }
-
-                                if (effectiveTxResult.Item1 && LedgerIntegrityRules.RegisterNftStepInBlock(blkTransaction, blockNftSteps, block.Height) is { } nftStep)
-                                    effectiveTxResult = (false, nftStep);
-
-                                // NEW-07: debits by one holder on one contract within the block may not exceed its balance.
-                                if (effectiveTxResult.Item1)
-                                {
-                                    var (debitOk, debitReason) = SameBlockDebitGuard.TryRegister(blkTransaction, blockDebitState);
-                                    if (!debitOk) effectiveTxResult = (false, debitReason);
-                                }
-
-                                if (effectiveTxResult.Item1)
-                                {
-                                    var (attestOk, attestReason) = VerifiedXCore.Bitcoin.Attestation.BtcAttestBlockRules.TryRegister(blkTransaction, blockAttestState);
-                                    if (!attestOk) effectiveTxResult = (false, attestReason);
-                                }
-
-                                // Bridge: one redemption per Base burn and one draw per lock within a block
-                                // (height-gated; see Globals.BridgeIntraBlockGuardHeight).
-                                if (effectiveTxResult.Item1 && block.Height >= Globals.BridgeIntraBlockGuardHeight
-                                    && Bitcoin.Services.BridgeIntraBlockGuard.AppliesTo(blkTransaction.TransactionType))
-                                {
-                                    var (bridgeOk, bridgeReason) = Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(blkTransaction, blockBridgeState, block.Height);
-                                    if (!bridgeOk) effectiveTxResult = (false, bridgeReason);
+                                    effectiveTxResult = (false, TransactionValidatorService.UnreadableDataPrefix + $"{guardEx.GetType().Name}: {guardEx.Message}");
                                 }
 
                                 if(effectiveTxResult.Item1 == false)
@@ -1590,6 +1661,7 @@ namespace VerifiedXCore.Services
                                     blkTransaction.TransactionType != TransactionType.VBTC_V2_WITHDRAWAL_COMPLETE &&
                                     blkTransaction.TransactionType != TransactionType.VBTC_V2_WITHDRAWAL_CANCEL &&
                                     blkTransaction.TransactionType != TransactionType.VBTC_V2_COIN_PIN &&
+                                    blkTransaction.TransactionType != TransactionType.VBTC_V2_S3C_VAULT_MOVE &&
                                     blkTransaction.TransactionType != TransactionType.VALIDATOR_EVIDENCE &&
                                     blkTransaction.TransactionType != TransactionType.VBTC_V2_WITHDRAWAL_VOTE &&
                                     blkTransaction.TransactionType != TransactionType.VBTC_V2_BRIDGE_LOCK &&
@@ -1801,7 +1873,7 @@ namespace VerifiedXCore.Services
                             // After TX_FAIL_RECOVERY_THRESHOLD consecutive failures, trigger full state rebuild.
                             // STATE-CORRUPTION-SIGNAL: replay-guard / in-block-duplicate rejections say
                             // nothing about the state trie and must not drive a rebuild.
-                            if (!validateOnly && IsStateCorruptionSignal(rejectBlockReason))
+                            if (!validateOnly && IsStateCorruptionSignal(rejectBlockReason) && !NodeStateFaultException.SeenInCurrentWatch)
                             {
                                 _txFailCount++;
 
@@ -2312,7 +2384,14 @@ namespace VerifiedXCore.Services
         //This method does not add block or update any treis
         public static async Task<bool> ValidateBlockForTask(Block block, bool ignoreAdjSignatures, bool blockDownloads = false)
         {
+            using var noRequestBudget = VerifiedXCore.Trillium.ContractReadScope.Suspend(); // as ValidateBlock
             using var judging = MembershipChain.Judging(block);
+            using var nodeFaults = NodeStateFaultException.Watching();
+            // A vault's figures, read once per vault for the block's transactions (VaultFigureReads), not once per transaction.
+            using var vaultFigures = VerifiedXCore.Bitcoin.Attestation.VaultFigureReads.Open();
+            // The read work of the contract bodies the block's transactions carry, summed as each is judged (from
+            // ContractBlockReadBudgetHeight a block holds at most Globals.MaxBlockContractReadWork).
+            using var blockReadWork = VerifiedXCore.Trillium.ContractReadWork.BeginBlock();
             bool result = false;
 
             if (block == null) return result; //null block submitted. reject 
@@ -2440,24 +2519,33 @@ namespace VerifiedXCore.Services
                             if (!MempoolNullifierTracker.TryAddBlockScopedNullifiers(transaction, blockPrivateNullifierKeys, out var nulErr, block.Height))
                                 effectiveTxResult = (false, nulErr ?? "Duplicate nullifier within block.");
                         }
-                        if (effectiveTxResult.Item1 && block.Height >= Globals.BridgeIntraBlockGuardHeight
-                            && Bitcoin.Services.BridgeIntraBlockGuard.AppliesTo(transaction.TransactionType))
+                        try
                         {
-                            var (bridgeOk, bridgeReason) = Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(transaction, blockBridgeStateTask, block.Height);
-                            if (!bridgeOk) effectiveTxResult = (false, bridgeReason);
+                            if (effectiveTxResult.Item1 && block.Height >= Globals.BridgeIntraBlockGuardHeight
+                                && Bitcoin.Services.BridgeIntraBlockGuard.AppliesTo(transaction.TransactionType))
+                            {
+                                var (bridgeOk, bridgeReason) = Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(transaction, blockBridgeStateTask, block.Height);
+                                if (!bridgeOk) effectiveTxResult = (false, bridgeReason);
+                            }
+                            if (effectiveTxResult.Item1)
+                            {
+                                var (debitOk, debitReason) = SameBlockDebitGuard.TryRegister(transaction, blockDebitStateTask);
+                                if (!debitOk) effectiveTxResult = (false, debitReason);
+                            }
+                            if (effectiveTxResult.Item1)
+                            {
+                                var (attestOk, attestReason) = VerifiedXCore.Bitcoin.Attestation.BtcAttestBlockRules.TryRegister(transaction, blockAttestStateTask);
+                                if (!attestOk) effectiveTxResult = (false, attestReason);
+                            }
+                            if (effectiveTxResult.Item1 && LedgerIntegrityRules.RegisterNftStepInBlock(transaction, blockNftStepsTask, block.Height) is { } nftStepTask)
+                                effectiveTxResult = (false, nftStepTask);
+                            if (effectiveTxResult.Item1 && LedgerIntegrityRules.CarriedReadOverBlockBudget(blockReadWork.Units, block.Height) is { } overReadTask)
+                                effectiveTxResult = (false, overReadTask);
                         }
-                        if (effectiveTxResult.Item1)
+                        catch (Exception guardEx) when (StateData.IsTransactionDataFault(guardEx))
                         {
-                            var (debitOk, debitReason) = SameBlockDebitGuard.TryRegister(transaction, blockDebitStateTask);
-                            if (!debitOk) effectiveTxResult = (false, debitReason);
+                            effectiveTxResult = (false, TransactionValidatorService.UnreadableDataPrefix + $"{guardEx.GetType().Name}: {guardEx.Message}");
                         }
-                        if (effectiveTxResult.Item1)
-                        {
-                            var (attestOk, attestReason) = VerifiedXCore.Bitcoin.Attestation.BtcAttestBlockRules.TryRegister(transaction, blockAttestStateTask);
-                            if (!attestOk) effectiveTxResult = (false, attestReason);
-                        }
-                        if (effectiveTxResult.Item1 && LedgerIntegrityRules.RegisterNftStepInBlock(transaction, blockNftStepsTask, block.Height) is { } nftStepTask)
-                            effectiveTxResult = (false, nftStepTask);
                         rejectBlock = effectiveTxResult.Item1 == false ? rejectBlock = true : false;
                         if (rejectBlock)
                         {

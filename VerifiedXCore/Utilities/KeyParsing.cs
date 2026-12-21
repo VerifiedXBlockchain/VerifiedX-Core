@@ -150,5 +150,27 @@ namespace VerifiedXCore.Utilities
         /// <summary>Canonical export of a stored key string (either stored form round-trips as before).</summary>
         public static string CanonicalKeyHexFromStored(string storedKeyHex) =>
             CanonicalKeyHex(BigInteger.Parse(storedKeyHex, NumberStyles.AllowHexSpecifier));
+
+        /// <summary>
+        /// The key an account signs with, as 32 big-endian bytes, from its stored key text: the text read as the node
+        /// reads it to sign its VFX transactions (a signed number) and reduced into [1, n-1], so the key is the one whose
+        /// public key the account stores. Every stored spelling of a key gives the same bytes: a wallet-generated key
+        /// ("0" before a top digit of 8 or more), an HD key ("00" and its bytes), and an account an older wallet
+        /// mis-imported (a negative number). Paths that turn the account's key into raw key bytes (Base signing, the
+        /// block VRF, opening key shares sealed to the validator) take it from here. Null when the text is not a stored
+        /// key, for example a locked wallet's encrypted record.
+        /// </summary>
+        public static byte[]? SigningKeyBytesFromStored(string? storedKeyHex)
+        {
+            var hex = (storedKeyHex ?? "").Trim();
+            if (hex.Length == 0 || hex.Length > 66 || !hex.All(Uri.IsHexDigit)) return null;
+            var value = Integer.modulo(BigInteger.Parse(hex, NumberStyles.AllowHexSpecifier), CurveOrder);
+            if (value.IsZero) return null;
+            var bytes = value.ToByteArray(isUnsigned: true, isBigEndian: true);
+            var key = new byte[32];
+            bytes.CopyTo(key, 32 - bytes.Length);
+            Array.Clear(bytes, 0, bytes.Length);
+            return key;
+        }
     }
 }

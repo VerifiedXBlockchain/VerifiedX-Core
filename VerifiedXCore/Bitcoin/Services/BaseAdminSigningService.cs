@@ -126,7 +126,20 @@ namespace VerifiedXCore.Bitcoin.Services
                     {
                         var kept = BaseSignerSetPolicy.KeptForRemovalV6At(signingTip);
                         if (unnamed.FirstOrDefault(t => kept.Contains(t.ToLowerInvariant())) is { } seat)
-                            return Fail($"{seat} is kept on the V6 list (a seat, or a seat inside its exit hold); name it in NotSigningOnBase if it no longer signs on Base");
+                            return Fail($"{seat} is kept on the V6 list (a seat, or a seat an outage suspended); name it in NotSigningOnBase if it no longer signs on Base");
+                        // From the Base list rule a removal may not leave fewer than the floor on the contract (what the members'
+                        // veto cancels), unless the operator names the validators it removes as no longer signing.
+                        // A validator change pending on the contract can run beside it, before or after: what it removes counts as gone.
+                        var ejectedNow = BaseSignerSetPolicy.EjectionsAt(signingTip).Keys.ToHashSet(StringComparer.Ordinal);
+                        if (unnamed.Any(t => !ejectedNow.Contains(t.ToLowerInvariant()))
+                            && BaseSignerSetPolicy.FloorV6(VerifiedXCore.Services.ValidatorSeats.ChangePointAtOrBelow(signingTip)) is int floor)
+                        {
+                            if (await BaseValidatorSyncService.StandingChangeRemovesAsync() is not { } changeRemoves)
+                                return Fail("Could not read the Base contract's pending validator change");
+                            var onList = targets.Where(t => view.Validators.Contains(t, StringComparer.OrdinalIgnoreCase)).ToList();
+                            if (view.Validators.Count - onList.Count - BaseSignerSetPolicy.AlsoRemoved(view.Validators, onList, changeRemoves) < floor)
+                                return Fail($"The removal would leave fewer than {floor} validators on the V6 list (two thirds of the seats' reference), counting the pending validator change; name them in NotSigningOnBase if they no longer sign on Base");
+                        }
                     }
                     else if (stillLive.LiveValidator(unnamed) is { } live)
                         return Fail($"{live} is still a registered vBTC validator (seen on VFX in the last {BaseSignerSetPolicy.RemovalLiveBlocks} blocks)");
@@ -156,9 +169,8 @@ namespace VerifiedXCore.Bitcoin.Services
 
             var account = AccountData.GetSingleAccount(Globals.ValidatorAddress);
             if (account == null) return Fail("Validator account not loaded");
-            var privHex = account.GetKey;
-            if (privHex.Length % 2 != 0) privHex = "0" + privHex;
-            var priv = HexByteUtility.HexToByte(privHex);
+            var priv = KeyParsing.SigningKeyBytesFromStored(account.GetKey);
+            if (priv == null) return Fail(BaseBridgeAttestationService.ValidatorKeyUnreadable);
             // Written before the signature is made: a proposal signed for must not be one this node then vetoes.
             beforeSigning?.Invoke();
             var signature = v3 ? ValidatorEthKeyService.EthSignMessageHex(digest, priv) : ValidatorEthKeyService.SignDigestHex(digest, priv);

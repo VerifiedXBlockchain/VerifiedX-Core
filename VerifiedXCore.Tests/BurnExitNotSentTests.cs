@@ -44,9 +44,11 @@ namespace VerifiedXCore.Tests
             BurnExitConsensusService.NoteExitNotSent(conflict, $"{TransactionData.MempoolRefusedPrefix} (it conflicts with one already waiting).");
             Assert.Equal(BurnExitConsensusService.BurnExitStatus.Pending, conflict.Status);
 
+            // A refusal that says "already" is no proof another caster's exit holds the burn: only the chain holding it is
+            // (BtcAttest12_BridgeExitTests.AnExitRefusedForALockDrawnInFull_IsPlannedAgain_AndOneTheChainHolds_IsHandled).
             var duplicate = Record();
             BurnExitConsensusService.NoteExitNotSent(duplicate, "TX Verify Failed: Exit burn transaction has already been consumed.");
-            Assert.Equal(BurnExitConsensusService.BurnExitStatus.Complete, duplicate.Status);   // another caster's exit, as before
+            Assert.Equal(BurnExitConsensusService.BurnExitStatus.Failed, duplicate.Status);
 
             var failed = Record();
             BurnExitConsensusService.NoteExitNotSent(failed, "TX Verify Failed: Bridge lock not found.");

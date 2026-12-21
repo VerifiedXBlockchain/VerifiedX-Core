@@ -1127,15 +1127,26 @@ namespace VerifiedXCore.Utilities
         private const long ServedByProducerKeptBlocks = 100;
 
         /// <summary>
-        /// What a copy carries that makes it the block it is: its hash and root, and for each transaction the fields its own
-        /// hash and signature are made from. Fields a node fills in while it validates (a transaction's height, its rating)
+        /// What a copy carries that makes it the block it is: its hash and root, every field the block hash is made from
+        /// (written each as a separate value, so text cannot move between fields as it can in the hash's own preimage, nor
+        /// between the signature entries of a carried membership run), and for each transaction the fields its own hash and
+        /// signature are made from. Fields a node fills in while it validates (a transaction's height, its rating)
         /// are left out, so the copy reads the same before and after validation. Amounts are taken as they are spelled
         /// (0.00001 is not 0.000010): a transaction's hash covers the spelling, so a re-spelled amount is another copy.
         /// </summary>
-        private static string CopyFingerprint(Block block)
+        internal static string CopyFingerprint(Block block)
         {
             static string Value(decimal amount) => amount.ToString(System.Globalization.CultureInfo.InvariantCulture); // keeps its scale
             var text = new StringBuilder(JsonConvert.SerializeObject(new[] { block.Hash, block.MerkleRoot }));
+            text.Append(JsonConvert.SerializeObject(new object?[]
+            {
+                block.Version, block.PrevHash, block.Timestamp, block.Validator, block.TotalValidators, block.ValidatorAnswer, block.ChainRefId,
+                block.VrfProof, block.VrfMix,
+            }));
+            // Each carried membership record whole, its body too: the block hash covers a record's sequence, hash and
+            // signatures only, and the contents check judges its body, so a copy with another body under the same hash is
+            // another copy.
+            text.Append(JsonConvert.SerializeObject(block.MembershipRun));
             foreach (var t in block.Transactions ?? new List<Transaction>())
                 text.Append(JsonConvert.SerializeObject(new object?[]
                 {
@@ -1151,6 +1162,11 @@ namespace VerifiedXCore.Utilities
             foreach (var stale in _servedByProducer.Where(kv => kv.Value.Height < block.Height - ServedByProducerKeptBlocks).Select(kv => kv.Key).ToList())
                 _servedByProducer.TryRemove(stale, out _);
         }
+
+        /// <summary>Whether the copy whose fingerprint (<see cref="CopyFingerprint"/>) is <paramref name="fingerprint"/> is the one its producer served this node.</summary>
+        internal static bool WasServedByItsProducer(string? hash, long height, string? fingerprint) =>
+            !string.IsNullOrEmpty(hash) && !string.IsNullOrEmpty(fingerprint) && _servedByProducer.TryGetValue(hash, out var served)
+            && served.Height == height && served.Fingerprint == fingerprint;
 
         /// <summary>Whether <paramref name="block"/> is, byte for byte in what it carries, the copy its producer served this node.</summary>
         internal static bool WasServedByItsProducer(Block? block) =>

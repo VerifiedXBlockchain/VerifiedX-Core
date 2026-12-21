@@ -381,5 +381,24 @@ namespace VerifiedXCore.Tests
             }
             finally { Globals.SweepAndStepAgreeHeight = prior; }
         }
+
+        /// <summary>
+        /// For every P from the rooms floor to the most seats, a key made by the 80% step alone (every seat that may refuse
+        /// stayed out) has a room of at least 1 at the pair's threshold (the rooms rule is the 90/55 pair's: a 67% key off the
+        /// pair is due as it is made, and moves to the pair). So from
+        /// CeremonyLivenessHeight, where any gain is enough, the step is allowed by the time the key it replaces is down to
+        /// room 0: those who stay out cannot hold it until the old key is below nothing.
+        /// </summary>
+        [Fact]
+        public void AKeyMadeAtTheStep_HasRoom_ForEverySeatCount()
+        {
+            for (var n = BtcVaultKeys.SeatRooms.RoomsFloorSeats; n <= FrostDkgAttestation.MaxParticipants; n++)
+            {
+                var seats = Enumerable.Range(0, n).Select(i => $"xP{i:D3}").ToList();
+                var rooms = BtcVaultKeys.SeatRooms.OfSeats(seats);
+                var holders = seats.Take(FrostDkgAttestation.SteppedRekeyParticipants(n)).ToList();
+                Assert.True(rooms.Room(holders, FrostDkgAttestation.PairThreshold(holders.Count)) >= 1, $"{n} seats");
+            }
+        }
     }
 }

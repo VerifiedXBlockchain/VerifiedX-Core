@@ -335,6 +335,11 @@ namespace VerifiedXCore.Data
             // store, which would then throw for good (round 33 added it; round 34). It was read only at a ledger's
             // compaction and a vault's creation.
             DropIndexOn(DB_VBTCWithdrawalRequests, VerifiedXCore.Bitcoin.Models.VBTCBridgeLockState.CollectionName, "$.SmartContractUID");
+            // The bridge's rows by height, for the snapshot's diff copy.
+            DB_VBTCWithdrawalRequests.GetCollection<VerifiedXCore.Bitcoin.Models.VBTCBridgeLockState>(VerifiedXCore.Bitcoin.Models.VBTCBridgeLockState.CollectionName).EnsureIndexSafe(x => x.LastModifiedHeight, false);
+            DB_VBTCWithdrawalRequests.GetCollection<VerifiedXCore.Bitcoin.Models.VBTCBridgeBtcExitState>(VerifiedXCore.Bitcoin.Models.VBTCBridgeBtcExitState.CollectionName).EnsureIndexSafe(x => x.LastModifiedHeight, false);
+            DB_VBTCWithdrawalRequests.GetCollection<VerifiedXCore.Bitcoin.Models.VBTCBridgeConsumedBurn>(VerifiedXCore.Bitcoin.Models.VBTCBridgeConsumedBurn.CollectionName).EnsureIndexSafe(x => x.LastModifiedHeight, false);
+            DB_VBTCWithdrawalRequests.GetCollection<VerifiedXCore.Bitcoin.Models.VBTCBridgeRefundState>(VerifiedXCore.Bitcoin.Models.VBTCBridgeRefundState.CollectionName).EnsureIndexSafe(x => x.LastModifiedHeight, false);
 
             //var peers = DbContext.DB_Peers.GetCollection<Peers>(DbContext.RSRV_PEERS);
             //peers.EnsureIndex(x => x.PeerIP, true);
@@ -698,6 +703,7 @@ namespace VerifiedXCore.Data
         public static void CloseDB()
         {
             Services.StateSnapshotService.StopRebuild(); // no background snapshot copy may read a store being closed
+            using var closing = DbBackgroundWork.BeginClose(); // nor any other background work (DbBackgroundWork) while the stores are disposed
             DB.Dispose();
             DB_Mempool.Dispose();
             DB_Wallet.Dispose();

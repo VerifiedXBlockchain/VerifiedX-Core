@@ -97,6 +97,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public readonly LiteDatabase? Db;
             public readonly Dictionary<long, long> Credits;
             public readonly Dictionary<string, long> Known = new(StringComparer.Ordinal);
+            /// <summary>Each spending transaction's vault inputs, read once: the outputs of one transaction share them.</summary>
+            public readonly Dictionary<string, List<VaultCoinRow>> InputsBySpender = new(StringComparer.Ordinal);
             public Reading(LiteDatabase? db, Dictionary<long, long> credits) { Db = db; Credits = credits; }
         }
 
@@ -127,9 +129,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static List<VaultCoinRow> InputsOf(VaultCoinRow coin, Reading reading)
         {
             var txid = coin.Outpoint[..coin.Outpoint.LastIndexOf(':')];
-            return Coins(reading.Db).Find(c => c.SpentByTxid == txid)
-                .Where(c => c.SpentByTxid == txid && c.SpentInHeight == coin.CreatedInHeight && c.SmartContractUID == coin.SmartContractUID)
-                .ToList();
+            if (!reading.InputsBySpender.TryGetValue(txid, out var spent))
+                reading.InputsBySpender[txid] = spent = Coins(reading.Db).Find(c => c.SpentByTxid == txid).Where(c => c.SpentByTxid == txid).ToList();
+            return spent.Where(c => c.SpentInHeight == coin.CreatedInHeight && c.SmartContractUID == coin.SmartContractUID).ToList();
         }
 
         /// <summary>
@@ -150,13 +152,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// coins older than itself). A coin under a stranded retired key is left out:
         /// it is taken off the vault's backing already (<see cref="BtcVaultKeys.StrandedSats"/>).
         /// </summary>
-        public static long YoungSats(string? scUID, LiteDatabase? db = null)
+        public static long YoungSats(string? scUID, LiteDatabase? db = null) =>
+            string.IsNullOrEmpty(scUID) ? 0 : VaultFigureReads.Read("young", scUID, 0, db, () => ReadYoungSats(scUID, db), // once per vault in an operation,
+                () => BtcAttestStore.HeldCoinsVersion);                    // a block's pins do not read it again
+
+        private static long ReadYoungSats(string scUID, LiteDatabase? db)
         {
-            if (string.IsNullOrEmpty(scUID)) return 0;
             var meta = BtcAttestStore.GetMeta(db);
             if (meta == null) return 0;
             var now = meta.EventsThroughHeight + BtcAttestRules.Depth;
             var reading = new Reading(db, new Dictionary<long, long>());                    // each block, each coin, read once
+            var stranded = new Dictionary<string, bool>(StringComparer.Ordinal);
             long young = 0;
             // Only this vault's recent coins are read (indexed by vault and height), not every vault's.
             foreach (var coin in BtcAttestStore.CoinsOfVaultMadeAbove(scUID, now - MostRequired, db))
@@ -165,7 +171,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (coin.Status != VaultCoinStatus.Unspent && coin.Status != VaultCoinStatus.Pinned) continue;
                 if (coin.BacksNothing) continue;                          // not in the backing to begin with
                 if (Mature(coin, meta, reading)) continue;
-                if (BtcAttestStore.ScriptRowOfCoin(coin, db)?.StrandedSinceVfxHeight > 0) continue;
+                // Each key's row read once in the call, not once per young coin.
+                if (!stranded.TryGetValue(coin.ScriptHex ?? "", out var underStrandedKey))
+                    stranded[coin.ScriptHex ?? ""] = underStrandedKey = BtcAttestStore.ScriptRowOfCoin(coin, db)?.StrandedSinceVfxHeight > 0;
+                if (underStrandedKey) continue;
                 young += coin.ValueSats;
             }
             return young;

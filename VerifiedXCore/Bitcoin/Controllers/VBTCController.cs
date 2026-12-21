@@ -2263,7 +2263,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 var preRegConcurrencyActive = Services.VBTCService.WithdrawalConcurrencyActive(Services.VBTCService.NextBlockHeight);
                 if (preRegConcurrencyActive)
                 {
-                    var floorError = Services.VBTCService.GetWithdrawalFeeFloorError(payload.Amount, payload.FeeRate, "vBTC V2 withdrawal request", Services.VBTCService.MinWithdrawalPayoutSats(payload.SmartContractUID));
+                    var floorError = Services.VBTCService.WithdrawalRequestFloorError(payload.Amount, payload.FeeRate, "vBTC V2 withdrawal request", payload.SmartContractUID);
                     if (floorError != null)
                         return JsonConvert.SerializeObject(new { Success = false, Message = floorError });
                 }
@@ -3181,7 +3181,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 var rawConcurrencyActive = Services.VBTCService.WithdrawalConcurrencyActive(Services.VBTCService.NextBlockHeight);
                 if (rawConcurrencyActive)
                 {
-                    var floorError = Services.VBTCService.GetWithdrawalFeeFloorError(payload.Amount, payload.FeeRate, "vBTC V2 withdrawal request", Services.VBTCService.MinWithdrawalPayoutSats(payload.SmartContractUID));
+                    var floorError = Services.VBTCService.WithdrawalRequestFloorError(payload.Amount, payload.FeeRate, "vBTC V2 withdrawal request", payload.SmartContractUID);
                     if (floorError != null)
                         return JsonConvert.SerializeObject(new { Success = false, Message = floorError });
                 }
@@ -3342,7 +3342,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 {
                     foreach (var allocation in allocations)
                     {
-                        var floorError = Services.VBTCService.GetWithdrawalFeeFloorError(allocation.Amount, payload.FeeRate, $"Withdrawal share from contract {allocation.SCUID}", Services.VBTCService.MinWithdrawalPayoutSats(allocation.SCUID));
+                        var floorError = Services.VBTCService.WithdrawalRequestFloorError(allocation.Amount, payload.FeeRate, $"Withdrawal share from contract {allocation.SCUID}", allocation.SCUID);
                         if (floorError != null)
                             return JsonConvert.SerializeObject(new { Success = false, Message = floorError });
                     }
@@ -3862,6 +3862,183 @@ namespace VerifiedXCore.Bitcoin.Controllers
 
         #endregion
 
+        #region S3C vault move (Attestation.BtcVaultKeys.S3CMove)
+
+        /// <summary>
+        /// Open the move of an S3C vault's key, signed by its owner's account on this node: the key is due from the block the
+        /// request is mined in. Refused while a withdrawal of the vault is pinned. Then call LeadS3CVaultMove. A web wallet
+        /// uses GetRawS3CVaultMoveTxData / SendRawS3CVaultMoveTx.
+        /// </summary>
+        [HttpPost("RequestS3CVaultMove")]
+        [ProducesResponseType(typeof(object), StatusCodes.Status200OK)]
+        public async Task<string> RequestS3CVaultMove([FromBody] VBTCS3CVaultMovePayload payload)
+        {
+            if (payload == null || string.IsNullOrEmpty(payload.SmartContractUID) || string.IsNullOrEmpty(payload.OwnerAddress))
+                return JsonConvert.SerializeObject(new { Success = false, Message = "SmartContractUID and OwnerAddress are required" });
+            var (ok, result) = await Services.VBTCService.RequestS3CVaultMove(payload.SmartContractUID, payload.OwnerAddress, MoveTargets(payload));
+            return JsonConvert.SerializeObject(ok ? new { Success = true, Message = "Move request broadcast. Once it is mined, call LeadS3CVaultMove.", Hash = result } : new { Success = false, Message = result, Hash = (string?)null });
+        }
+
+        /// <summary>
+        /// Lead the key ceremony that moves an S3C vault whose move is open, as its owner on this node, among the S3C
+        /// validators this node is configured with, and submit the re-key. Once the chain records the new key, the old key's
+        /// holders sweep its coins to it; if too few of them remain to sign, no sweep can be signed and the coins stay.
+        /// </summary>
+        [HttpPost("LeadS3CVaultMove")]
+        [ProducesResponseType(typeof(object), StatusCodes.Status200OK)]
+        public async Task<string> LeadS3CVaultMove([FromBody] VBTCS3CVaultMovePayload payload)
+        {
+            if (payload == null || string.IsNullOrEmpty(payload.SmartContractUID) || string.IsNullOrEmpty(payload.OwnerAddress))
+                return JsonConvert.SerializeObject(new { Success = false, Message = "SmartContractUID and OwnerAddress are required" });
+            var (ok, result) = await Services.VBTCService.LeadS3CVaultMove(payload.SmartContractUID, payload.OwnerAddress);
+            return JsonConvert.SerializeObject(ok ? new { Success = true, Message = "Re-key submitted: the vault's new key is recorded when it is mined.", Hash = result } : new { Success = false, Message = result, Hash = (string?)null });
+        }
+
+        /// <summary>The S3C validators a move names: the payload's, or this node's configured S3C pool.</summary>
+        private static List<string> MoveTargets(VBTCS3CVaultMovePayload payload) =>
+            payload.To is { Count: > 0 } to ? to : Services.S3CService.GetValidatorsForCeremony().Select(v => v.ValidatorAddress).ToList();
+
+        /// <summary>
+        /// For an owner whose wallet signs elsewhere: what to sign so that this node leads the key ceremony of an open move of
+        /// its S3C vault. The ceremony runs under the UID the chain reserved for the vault's next key (CeremonyId), once, among
+        /// exactly the S3C validators the move names. Sign StartMessage, ShareDistributionMessage and DelegationMessage (which
+        /// lets this node's single-use coordinator key sign the ceremony's starts and round messages for that UID only) and
+        /// submit them with ExecuteS3CVaultMoveRaw.
+        /// </summary>
+        [HttpPost("PrepareS3CVaultMoveRaw")]
+        [ProducesResponseType(typeof(object), StatusCodes.Status200OK)]
+        public string PrepareS3CVaultMoveRaw([FromBody] VBTCS3CVaultMovePayload payload)
+        {
+            try
+            {
+                if (payload == null || string.IsNullOrEmpty(payload.SmartContractUID) || string.IsNullOrEmpty(payload.OwnerAddress))
+                    return JsonConvert.SerializeObject(new { Success = false, Message = "SmartContractUID and OwnerAddress are required" });
+                var vault = Services.VBTCChainView.GetVault(payload.SmartContractUID);
+                if (vault == null || !vault.Feature.IsS3C || !string.Equals(vault.OwnerAddress, payload.OwnerAddress, StringComparison.Ordinal))
+                    return JsonConvert.SerializeObject(new { Success = false, Message = "Only the owner of an S3C vault in state moves its key." });
+                var key = VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.ScriptRowForVault(payload.SmartContractUID);
+                if (key == null || !(key.MoveRequestedAtVfxHeight > 0) || key.RekeyDueSinceVfxHeight <= 0)
+                    return JsonConvert.SerializeObject(new { Success = false, Message = "No move of this vault is open: send its move request first and wait until it is mined." });
+                if (!string.Equals(key.MoveRequestedBy, payload.OwnerAddress, StringComparison.Ordinal))
+                    return JsonConvert.SerializeObject(new { Success = false, Message = "This move was opened by an earlier owner of the vault: send a move request of your own first." });
+                var next = Services.VBTCService.NextBlockHeight;
+                var keyUid = VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.NewKeyUid(key, payload.OwnerAddress);
+                var startTimestamp = TimeUtil.GetTime();
+                var signedStarts = VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.StartSignedActive(next);
+                var coordinator = signedStarts ? VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKeys.NewFor(keyUid)?.Address : null;
+                if (signedStarts && coordinator == null)
+                    return JsonConvert.SerializeObject(new { Success = false, Message = CoordinatorKeysFull });
+                var sessionId = RawCeremonySessionId(payload.OwnerAddress, next, coordinator);
+                return JsonConvert.SerializeObject(new
+                {
+                    Success = true,
+                    Message = "Sign StartMessage, ShareDistributionMessage and DelegationMessage with the owner's key and submit them via ExecuteS3CVaultMoveRaw.",
+                    CeremonyId = keyUid, SessionId = sessionId, OwnerAddress = payload.OwnerAddress, CoordinatorAddress = coordinator,
+                    StartMessage = $"{sessionId}.{payload.OwnerAddress}.{startTimestamp}", StartTimestamp = startTimestamp,
+                    ShareDistributionMessage = $"{sessionId}.{payload.OwnerAddress}.{startTimestamp + 1}", ShareDistributionTimestamp = startTimestamp + 1,
+                    DelegationMessage = coordinator == null ? null
+                        : VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.DelegationMessage(VerifiedXCore.Services.ConsensusMessageFormatter.NetworkName, keyUid, coordinator),
+                });
+            }
+            catch (Exception ex) { return JsonConvert.SerializeObject(new { Success = false, Message = $"Error: {ApiErrorText.For(ex)}" }); }
+        }
+
+        /// <summary>
+        /// Runs the key ceremony of an open S3C vault move with what the owner signed for PrepareS3CVaultMoveRaw, and submits
+        /// the re-key. Answered when the ceremony ends.
+        /// </summary>
+        [HttpPost("ExecuteS3CVaultMoveRaw")]
+        [ProducesResponseType(typeof(object), StatusCodes.Status200OK)]
+        public async Task<string> ExecuteS3CVaultMoveRaw([FromBody] ExecuteS3CVaultMoveRawPayload payload)
+        {
+            try
+            {
+                if (payload == null || string.IsNullOrEmpty(payload.SmartContractUID) || string.IsNullOrEmpty(payload.OwnerAddress) || string.IsNullOrEmpty(payload.CeremonyId)
+                    || string.IsNullOrEmpty(payload.SessionId) || string.IsNullOrEmpty(payload.StartSignature) || string.IsNullOrEmpty(payload.ShareDistributionSignature))
+                    return JsonConvert.SerializeObject(new { Success = false, Message = "All fields are required" });
+                if (!SignatureService.VerifySignature(payload.OwnerAddress, $"{payload.SessionId}.{payload.OwnerAddress}.{payload.StartTimestamp}", payload.StartSignature))
+                    return JsonConvert.SerializeObject(new { Success = false, Message = "Invalid start signature" });
+                if (!SignatureService.VerifySignature(payload.OwnerAddress, $"{payload.SessionId}.{payload.OwnerAddress}.{payload.ShareDistributionTimestamp}", payload.ShareDistributionSignature))
+                    return JsonConvert.SerializeObject(new { Success = false, Message = "Invalid share distribution signature" });
+                VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKey? coordinator = null;
+                if (VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.StartSignedActive(Services.VBTCService.NextBlockHeight))
+                {
+                    coordinator = VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKeys.Peek(payload.CeremonyId);
+                    if (coordinator == null)
+                        return JsonConvert.SerializeObject(new { Success = false, Message = "No coordinator key is waiting for this ceremony: call PrepareS3CVaultMoveRaw again (a key is kept for an hour)." });
+                    if (string.IsNullOrEmpty(payload.DelegationSignature) || !SignatureService.VerifySignature(payload.OwnerAddress,
+                            VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.DelegationMessage(VerifiedXCore.Services.ConsensusMessageFormatter.NetworkName, payload.CeremonyId, coordinator.Address),
+                            payload.DelegationSignature))
+                        return JsonConvert.SerializeObject(new { Success = false, Message = "Invalid delegation signature" });
+                    if (!VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKeys.Claim(payload.CeremonyId, coordinator))
+                        return JsonConvert.SerializeObject(new { Success = false, Message = "This ceremony's coordinator key was taken by another request." });
+                }
+                var (ok, result) = await Services.VBTCService.LeadS3CVaultMove(payload.SmartContractUID, payload.OwnerAddress, new VerifiedXCore.Bitcoin.FROST.Models.PreSignedLeaderAuth
+                {
+                    SessionId = payload.SessionId, StartSignature = payload.StartSignature, StartTimestamp = payload.StartTimestamp,
+                    ShareDistributionSignature = payload.ShareDistributionSignature, ShareDistributionTimestamp = payload.ShareDistributionTimestamp,
+                    DelegationSignature = coordinator == null ? null : payload.DelegationSignature, Coordinator = coordinator,
+                }, payload.CeremonyId);
+                return JsonConvert.SerializeObject(ok ? new { Success = true, Message = "Re-key submitted: the vault's new key is recorded when it is mined.", Hash = result } : new { Success = false, Message = result, Hash = (string?)null });
+            }
+            catch (Exception ex) { return JsonConvert.SerializeObject(new { Success = false, Message = $"Error: {ApiErrorText.For(ex)}" }); }
+        }
+
+        /// <summary>Build an unsigned move request of an S3C vault for offline signing by its owner. Submit with SendRawS3CVaultMoveTx.</summary>
+        [HttpPost("GetRawS3CVaultMoveTxData")]
+        [ProducesResponseType(typeof(object), StatusCodes.Status200OK)]
+        public string GetRawS3CVaultMoveTxData([FromBody] VBTCS3CVaultMovePayload payload)
+        {
+            try
+            {
+                if (payload == null || string.IsNullOrEmpty(payload.SmartContractUID) || string.IsNullOrEmpty(payload.OwnerAddress))
+                    return JsonConvert.SerializeObject(new { Success = false, Message = "SmartContractUID and OwnerAddress are required" });
+                var tx = Services.VBTCService.BuildS3CVaultMoveTx(payload.SmartContractUID, payload.OwnerAddress, MoveTargets(payload));
+                // Before the wallet signs: the same rule block validation applies.
+                if (VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.MoveRequestRefusal(tx, (Globals.LastBlock?.Height ?? 0) + 1) is { } refusal)
+                    return JsonConvert.SerializeObject(new { Success = false, Message = refusal });
+                _pendingRawVbtcTxs[tx.Hash] = tx;
+                return JsonConvert.SerializeObject(new
+                {
+                    Success = true, Hash = tx.Hash, Timestamp = tx.Timestamp, FromAddress = tx.FromAddress, ToAddress = tx.ToAddress, Amount = tx.Amount,
+                    Fee = tx.Fee, Nonce = tx.Nonce, TransactionType = tx.TransactionType.ToString(), TransactionTypeId = (int)tx.TransactionType, Data = tx.Data,
+                    Message = "Sign the Hash field and submit via SendRawS3CVaultMoveTx."
+                });
+            }
+            catch (Exception ex) { return JsonConvert.SerializeObject(new { Success = false, Message = $"Error: {ApiErrorText.For(ex)}" }); }
+        }
+
+        /// <summary>Submit a move request built by GetRawS3CVaultMoveTxData and signed by the vault's owner.</summary>
+        [HttpPost("SendRawS3CVaultMoveTx")]
+        [ProducesResponseType(typeof(object), StatusCodes.Status200OK)]
+        public async Task<string> SendRawS3CVaultMoveTx([FromBody] RawVBTCTxSubmission body)
+        {
+            try
+            {
+                if (body == null || string.IsNullOrWhiteSpace(body.Hash) || string.IsNullOrWhiteSpace(body.Signature))
+                    return JsonConvert.SerializeObject(new { Success = false, Message = "Hash and Signature are required" });
+                if (!_pendingRawVbtcTxs.TryGetValue(body.Hash, out var pendingTx))
+                    return JsonConvert.SerializeObject(new { Success = false, Message = $"No pending transaction found for hash {body.Hash}. Call GetRawS3CVaultMoveTxData first." });
+                if (pendingTx.TransactionType != TransactionType.VBTC_V2_S3C_VAULT_MOVE)
+                    return JsonConvert.SerializeObject(new { Success = false, Message = $"Invalid TX type: {pendingTx.TransactionType}" });
+                pendingTx.Signature = body.Signature;
+                var (valid, reason) = await TransactionValidatorService.VerifyTX(pendingTx);
+                if (!valid)
+                    return JsonConvert.SerializeObject(new { Success = false, Message = $"Transaction verification failed: {reason}" });
+                var waitingOverspend = TransactionData.PendingOverspendReason(pendingTx);
+                if (waitingOverspend != null)
+                    return JsonConvert.SerializeObject(new { Success = false, Message = $"Not broadcast: together with this address's transactions still waiting to be mined it would overspend ({waitingOverspend}). Submit it again once they are mined." });
+                if (!_pendingRawVbtcTxs.TryRemove(body.Hash, out _))
+                    return JsonConvert.SerializeObject(new { Success = false, Message = $"Transaction {body.Hash} was already submitted." });
+                if (await TransactionData.SubmitOwnTransaction(pendingTx, pendingTx.FromAddress, pendingTx.Fee + pendingTx.Amount) is { } notTaken)
+                    return JsonConvert.SerializeObject(new { Success = false, Message = notTaken });
+                return JsonConvert.SerializeObject(new { Success = true, Hash = pendingTx.Hash, Message = "Move request broadcast. Once it is mined, the owner leads the key ceremony (LeadS3CVaultMove on a node holding its key)." });
+            }
+            catch (Exception ex) { return JsonConvert.SerializeObject(new { Success = false, Message = $"Error: {ApiErrorText.For(ex)}" }); }
+        }
+
+        #endregion
+
         #region Withdrawal Fee Bump Raw TX (vaults the chain watches)
 
         /// <summary>
@@ -3997,6 +4174,19 @@ namespace VerifiedXCore.Bitcoin.Controllers
         #region MPC Ceremony Raw (DKG with Pre-Signed Auth)
 
         /// <summary>
+        /// A session id for a web wallet's ceremony, whose starts name its owner as their leader. From the signed-start height
+        /// it is tagged with the owner (<see cref="VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.NewSessionId"/>): a
+        /// participant then takes it only from a start of that leader signed in full by the owner or its coordinator, so
+        /// another leader's start under the id cannot take it first. Below the height an untagged id, which starts without
+        /// a full signature may still use.
+        /// </summary>
+        /// <param name="coordinatorAddress">The coordinator key the owner delegates to, when there is one: its tag is in the id.</param>
+        internal static string RawCeremonySessionId(string ownerAddress, long height, string? coordinatorAddress = null) =>
+            VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.StartSignedActive(height)
+                ? VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.NewSessionId(ownerAddress, coordinatorAddress)
+                : Guid.NewGuid().ToString();
+
+        /// <summary>
         /// Prepare an MPC ceremony for web wallet use. Probes validators, generates session IDs,
         /// and returns the exact messages the web wallet must sign for leader authentication.
         /// Call this first, sign the messages client-side, then call ExecuteMPCCeremonyRaw.
@@ -4038,9 +4228,24 @@ namespace VerifiedXCore.Bitcoin.Controllers
 
                 var threshold = FrostDkgAttestation.CreationThresholdPercent(VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight, isS3C: false); // the percentage the ceremony is asked for
 
-                // Generate session ID and ceremony ID
-                var sessionId = Guid.NewGuid().ToString();
+                // Generate ceremony ID (the contract UID); the session ID follows the coordinator key, whose tag it carries
                 var ceremonyId = FrostDkgAttestation.NewContractUid(payload.OwnerAddress); // NEW-26: the contract UID
+
+
+                // Sessions for reruns: a ceremony drops participants that fail it and runs again, and each run needs its
+                // own session signed by the owner. Signing these is optional; without them the ceremony runs once.
+                // From the signed-start height (TM-K1) every start is signed in full: the owner signs once more for each attempt,
+                // delegating its starts and round messages to a single-use key this node makes for the ceremony. Each rerun
+                // runs under its own vault UID, given here so the owner's delegation for it can name it. Below the height the
+                // delegation is offered too, while half the store is free (FrostCoordinatorKeys.OptionalKeepFree): an owner that
+                // signs it has its starts signed in full (where every participant takes such a start), so they rank for a
+                // place in a full room; one that does not runs its ceremony signed by the owner alone, as before.
+                var signedStarts = VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.StartSignedActive(VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight);
+                var coordinatorAddress = VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKeys.NewFor(ceremonyId,
+                    signedStarts ? 0 : VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKeys.OptionalKeepFree)?.Address;
+                if (signedStarts && coordinatorAddress == null)
+                    return JsonConvert.SerializeObject(new { Success = false, Message = CoordinatorKeysFull });
+                var sessionId = RawCeremonySessionId(payload.OwnerAddress, VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight, coordinatorAddress);
 
                 // Generate timestamps for the leader auth messages
                 var startTimestamp = TimeUtil.GetTime();
@@ -4049,24 +4254,14 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 // Construct the exact messages the web wallet needs to sign
                 var startMessage = $"{sessionId}.{payload.OwnerAddress}.{startTimestamp}";
                 var shareDistMessage = $"{sessionId}.{payload.OwnerAddress}.{shareDistTimestamp}";
-
-                // Sessions for reruns: a ceremony drops participants that fail it and runs again, and each run needs its
-                // own session signed by the owner. Signing these is optional; without them the ceremony runs once.
-                // From the signed-start height (TM-K1) every start is signed in full: the owner signs once more for each attempt,
-                // delegating its starts and round messages to a single-use key this node makes for the ceremony. Each rerun
-                // runs under its own vault UID, given here so the owner's delegation for it can name it.
-                var signedStarts = VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.StartSignedActive(VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight);
-                var coordinatorAddress = signedStarts ? VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKeys.NewFor(ceremonyId)?.Address : null;
-                if (signedStarts && coordinatorAddress == null)
-                    return JsonConvert.SerializeObject(new { Success = false, Message = CoordinatorKeysFull });
                 string? DelegationFor(string uid) => coordinatorAddress == null ? null
                     : VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.DelegationMessage(VerifiedXCore.Services.ConsensusMessageFormatter.NetworkName, uid, coordinatorAddress);
                 var delegationMessage = DelegationFor(ceremonyId);
                 var retrySessions = Enumerable.Range(1, Services.FrostMPCService.PreSignedAttemptsFor(signedStarts) - 1).Select(i =>
                 {
-                    var retrySessionId = Guid.NewGuid().ToString();
+                    var retrySessionId = RawCeremonySessionId(payload.OwnerAddress, VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight, coordinatorAddress);
                     var retryStart = startTimestamp + 2 * i;
-                    var retryUid = signedStarts ? FrostDkgAttestation.NewContractUid(payload.OwnerAddress) : null;
+                    var retryUid = coordinatorAddress != null ? FrostDkgAttestation.NewContractUid(payload.OwnerAddress) : null;
                     return new
                     {
                         SessionId = retrySessionId,
@@ -4084,8 +4279,12 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     Success = true,
                     Message = "Sign both LeaderAuthMessages with your private key (ECDSA secp256k1) and submit via ExecuteMPCCeremonyRaw. " +
                         "Also sign the messages in RetrySessions and submit them, so the ceremony can rerun without validators that fail it." +
-                        (delegationMessage == null ? "" : " Sign DelegationMessage too and submit it as DelegationSignature: it lets this node's single-use coordinator key sign this vault's ceremony starts and round messages."),
+                        (delegationMessage == null ? "" : " Sign DelegationMessage too and submit it as DelegationSignature: it lets this node's single-use coordinator key sign this vault's ceremony starts and round messages.") +
+                        " Optionally sign PriorityFeeTransaction's Hash and submit the transaction with its Signature as PriorityFeeTransaction: if every validator's key ceremony places are taken, this node sends it (a fee of " +
+                        $"{VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.DkgPriorityFeePerPlace} VFX, nothing sent) so the ceremony gets places; with free places it is never sent.",
                     DelegationMessage = delegationMessage,
+                    // Sent only if validators' places are full (DkgPriorityFee); it lapses unsent once the owner sends anything else.
+                    PriorityFeeTransaction = VerifiedXCore.Bitcoin.FROST.DkgPriorityFee.Template(payload.OwnerAddress),
                     CoordinatorAddress = coordinatorAddress,
                     CeremonyId = ceremonyId,
                     SessionId = sessionId,
@@ -4134,6 +4333,12 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 if (!SignatureService.VerifySignature(payload.OwnerAddress, shareDistMessage, payload.ShareDistributionSignature))
                     return JsonConvert.SerializeObject(new { Success = false, Message = "Invalid share distribution signature" });
 
+                // Optional priority fee (see PrepareMPCCeremonyRaw): held, and sent only if validators' places are full.
+                if (payload.PriorityFeeTransaction != null) VerifiedXCore.Bitcoin.FROST.DkgPriorityFee.Normalize(payload.PriorityFeeTransaction);
+                if (payload.PriorityFeeTransaction != null
+                    && VerifiedXCore.Bitcoin.FROST.DkgPriorityFee.Refusal(payload.PriorityFeeTransaction, payload.OwnerAddress) is { } feeRefusal)
+                    return JsonConvert.SerializeObject(new { Success = false, Message = feeRefusal });
+
                 // Optional pre-signed sessions for reruns (see PrepareMPCCeremonyRaw).
                 var retryAuths = new List<VerifiedXCore.Bitcoin.FROST.Models.PreSignedLeaderAuth>();
                 foreach (var retry in (payload.RetrySessions ?? new List<RawCeremonySession>()).Take(Services.FrostMPCService.PreSignedAttemptsFor(VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.StartSignedActive(VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight)) - 1))
@@ -4152,15 +4357,19 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     });
                 }
 
-                // From the signed-start height (TM-K1): the owner's delegation to the coordinator key made at Prepare.
+                // From the signed-start height (TM-K1): the owner's delegation to the coordinator key made at Prepare. Below it,
+                // when the owner gave one: its starts are then signed in full where every participant takes such a start.
                 (VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKey Key, string Signature)? delegation = null;
-                if (VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.StartSignedActive(VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight))
+                var startsSigned = VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.StartSignedActive(VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight);
+                var coordinator = startsSigned || !string.IsNullOrEmpty(payload.DelegationSignature)
+                    ? VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKeys.Peek(payload.CeremonyId) : null;
+                if (startsSigned && string.IsNullOrEmpty(payload.DelegationSignature))
+                    return JsonConvert.SerializeObject(new { Success = false, Message = "DelegationSignature is required: sign the DelegationMessage PrepareMPCCeremonyRaw returned." });
+                if (startsSigned && coordinator == null)
+                    return JsonConvert.SerializeObject(new { Success = false, Message = "No coordinator key is waiting for this ceremony: call PrepareMPCCeremonyRaw again (a key is kept for an hour)." });
+                // Below the height, a delegation with no key waiting for it runs the ceremony signed by the owner alone.
+                if (coordinator != null && !string.IsNullOrEmpty(payload.DelegationSignature))
                 {
-                    if (string.IsNullOrEmpty(payload.DelegationSignature))
-                        return JsonConvert.SerializeObject(new { Success = false, Message = "DelegationSignature is required: sign the DelegationMessage PrepareMPCCeremonyRaw returned." });
-                    var coordinator = VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKeys.Peek(payload.CeremonyId);
-                    if (coordinator == null)
-                        return JsonConvert.SerializeObject(new { Success = false, Message = "No coordinator key is waiting for this ceremony: call PrepareMPCCeremonyRaw again (a key is kept for an hour)." });
                     if (!SignatureService.VerifySignature(payload.OwnerAddress,
                             VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.DelegationMessage(VerifiedXCore.Services.ConsensusMessageFormatter.NetworkName, payload.CeremonyId, coordinator.Address),
                             payload.DelegationSignature))
@@ -4241,7 +4450,9 @@ namespace VerifiedXCore.Bitcoin.Controllers
                             return;
                         }
 
-                        var activeValidators = await Services.FrostMPCService.ProbeValidatorReachability(allValidators);
+                        var takesDelegatedStarts = new System.Collections.Concurrent.ConcurrentDictionary<string, bool>(StringComparer.Ordinal);
+                        var activeValidators = await Services.FrostMPCService.ProbeValidatorReachability(allValidators, takesDelegatedStarts);
+                        Services.FrostMPCService.DelegateOnlyWhereTaken(new[] { preSignedAuth }.Concat(retryAuths), activeValidators, takesDelegatedStarts, startsSigned);
                         if (activeValidators.Count < 3)
                         {
                             ceremony.Status = CeremonyStatus.Failed;
@@ -4276,7 +4487,9 @@ namespace VerifiedXCore.Bitcoin.Controllers
                                 else if (round == 3) ceremony.Status = CeremonyStatus.Round3InProgress;
                             },
                             new[] { preSignedAuth }.Concat(retryAuths).ToList(),
-                            n => FrostDkgAttestation.PreCeremonyShortfall(n, ceremony.IsS3C, allValidators.Count));
+                            n => FrostDkgAttestation.PreCeremonyShortfall(n, ceremony.IsS3C, allValidators.Count),
+                            payPriorityFee: payload.PriorityFeeTransaction == null ? null
+                                : () => VerifiedXCore.Bitcoin.FROST.DkgPriorityFee.SendAndWaitAsync(payload.PriorityFeeTransaction));
                         ceremony.ExcludedValidators = dkgRun.Excluded.Count > 0 ? dkgRun.Excluded : null;
 
                         var dkgResult = dkgRun.Result;
@@ -5465,6 +5678,56 @@ namespace VerifiedXCore.Bitcoin.Controllers
             }
         }
 
+        /// <summary>
+        /// The 32 bytes the holder of a Base burn to Bitcoin signs, with the Base key that burned and as an EIP-191 message
+        /// (personal_sign of these bytes), to set its exit's fee rate (action Rate, a rate in sat/vB) or cancel it (action
+        /// Cancel). Submit the signature with SubmitBridgeExitControl.
+        /// </summary>
+        [HttpGet("GetBridgeExitControlDigest/{baseBurnTxHash}/{action}/{feeRate?}")]
+        [ProducesResponseType(typeof(object), StatusCodes.Status200OK)]
+        public Task<string> GetBridgeExitControlDigest(string baseBurnTxHash, string action, long feeRate = 0)
+        {
+            if (action is not (VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.RateAction or VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.CancelAction))
+                return Task.FromResult(JsonConvert.SerializeObject(new { Success = false, Message = "The action is Rate or Cancel." }));
+            var digest = VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ExitControlDigest(baseBurnTxHash, action, feeRate);
+            return Task.FromResult(JsonConvert.SerializeObject(new { Success = true, Message = "Sign these bytes with personal_sign (EIP-191) using the burning Base key.", Digest = "0x" + Convert.ToHexString(digest).ToLowerInvariant() }));
+        }
+
+        /// <summary>A holder's signed control of its exit (GetBridgeExitControlDigest), carried to the chain by this node.</summary>
+        public sealed class BridgeExitControlRequest
+        {
+            public string BaseBurnTxHash { get; set; } = "";
+            public string Action { get; set; } = "";
+            public long FeeRate { get; set; }
+            public string Signature { get; set; } = "";
+        }
+
+        /// <summary>
+        /// Carries a holder's signed control of its exit to the chain: a higher fee rate, or a cancellation before any of the
+        /// exit's transactions can be signed (refunded on Base). Checked as the chain checks it before it is sent.
+        /// </summary>
+        [HttpPost("SubmitBridgeExitControl")]
+        [ProducesResponseType(typeof(object), StatusCodes.Status200OK)]
+        public async Task<string> SubmitBridgeExitControl([FromBody] BridgeExitControlRequest req)
+        {
+            try
+            {
+                if (req == null) return JsonConvert.SerializeObject(new { Success = false, Message = "A control carries BaseBurnTxHash, Action, FeeRate and Signature." });
+                var control = new VerifiedXCore.Bitcoin.Attestation.ExitControl(req.BaseBurnTxHash ?? "", req.Action ?? "", req.FeeRate, req.Signature ?? "");
+                var next = (Globals.LastBlock?.Height ?? 0) + 1;
+                if (VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ExitControlRefusal(control, next) is { } refusal)
+                    return JsonConvert.SerializeObject(new { Success = false, Message = refusal });
+                var tx = VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.Create(TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL,
+                    VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ExitControlData(control));
+                var (ok, why) = await VerifiedXCore.Bitcoin.Attestation.BtcReportService.SubmitAsync(tx);
+                return JsonConvert.SerializeObject(new { Success = ok, Message = ok ? "The exit control was sent." : why, Hash = ok ? tx.Hash : null });
+            }
+            catch (Exception ex)
+            {
+                return JsonConvert.SerializeObject(new { Success = false, Message = $"Error: {ApiErrorText.For(ex)}" });
+            }
+        }
+
         #endregion
 
         #region Privacy (vBTC shielded pool, Phase 7)
@@ -6361,6 +6624,29 @@ namespace VerifiedXCore.Bitcoin.Controllers
     // Raw Withdrawal Cancel TX Payload
 
     /// <summary>A requester raises the Bitcoin fee of its pinned withdrawal (vaults the chain watches).</summary>
+    public class ExecuteS3CVaultMoveRawPayload
+    {
+        public string SmartContractUID { get; set; } = "";
+        public string OwnerAddress { get; set; } = "";
+        /// <summary>The key UID PrepareS3CVaultMoveRaw gave.</summary>
+        public string CeremonyId { get; set; } = "";
+        public string SessionId { get; set; } = "";
+        public long StartTimestamp { get; set; }
+        public string StartSignature { get; set; } = "";
+        public long ShareDistributionTimestamp { get; set; }
+        public string ShareDistributionSignature { get; set; } = "";
+        public string? DelegationSignature { get; set; }
+    }
+
+    public class VBTCS3CVaultMovePayload
+    {
+        public string SmartContractUID { get; set; } = "";
+        /// <summary>The vault's owner: it signs the move request and leads the key ceremony.</summary>
+        public string OwnerAddress { get; set; } = "";
+        /// <summary>The S3C validators to hold the new key. Empty: this node's configured S3C pool.</summary>
+        public List<string>? To { get; set; }
+    }
+
     public class VBTCWithdrawalFeeBumpPayload
     {
         public string SmartContractUID { get; set; } = "";
@@ -6440,6 +6726,11 @@ namespace VerifiedXCore.Bitcoin.Controllers
 
     public class ExecuteMPCCeremonyRawPayload
     {
+        /// <summary>
+        /// Optional: PrepareMPCCeremonyRaw's PriorityFeeTransaction, signed by the owner (its Hash). Sent only if validators'
+        /// key ceremony places are full (DkgPriorityFee); never sent otherwise.
+        /// </summary>
+        public VerifiedXCore.Models.Transaction? PriorityFeeTransaction { get; set; }
         public string OwnerAddress { get; set; } = "";
         public string CeremonyId { get; set; } = "";
         public string SessionId { get; set; } = "";

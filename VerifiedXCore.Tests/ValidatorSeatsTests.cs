@@ -253,6 +253,117 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// While the Base list keeps a seat from outside P (here one a finality outage suspended), a new seat waits in the
+        /// queue from the height: taking the kept seat's place in P put one more address on the list than the reference
+        /// counts. Once the kept seat is back in P the new one enters. Below the height it enters at once, as before.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ANewSeat_WaitsWhileTheBaseListKeepsASeatFromOutsideP_FromTheHeight(bool rule)
+        {
+            var prior = Globals.KeptSeatsHoldJoinsHeight;
+            try
+            {
+                Globals.KeptSeatsHoldJoinsHeight = rule ? Seats : long.MaxValue;
+                await EightSeats();
+                await Apply(650, _late.Take(1).Select(v => LifecycleTx(v, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT)).Concat(Heartbeats(_old.Take(8))).ToArray());
+                // _old[7] suspended by a finality outage after its last sign of life: the Base list keeps it.
+                var kept = ValidatorSeats.Row(_old[7].Address)!;
+                kept.State = SeatState.Suspended;
+                kept.SuspendedForFinality = true;
+                kept.SuspendedAtHeight = 680;
+                DbContext.DB_BtcAttest.GetCollection<ValidatorSeatRow>(ValidatorSeats.Collection).Upsert(kept);
+                Assert.True(ValidatorSeats.KeptOnBaseListOutsideP(kept, 700));
+
+                await Apply(700, Heartbeats(_old.Take(7)).Append(LifecycleTx(_late[0], TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT)).ToArray());
+                Assert.Equal(rule ? SeatState.Queued : SeatState.Seat, ValidatorSeats.Row(_late[0].Address)!.State);
+
+                // The kept seat comes back into P: the new one enters.
+                var h = 750L;
+                for (; ValidatorSeats.Row(_late[0].Address)!.State != SeatState.Seat && h <= 1_000; h += 50)
+                    await Apply(h, Heartbeats(_old.Take(8)).Append(LifecycleTx(_late[0], TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT)).ToArray());
+                Assert.Equal(SeatState.Seat, ValidatorSeats.Row(_late[0].Address)!.State);
+                if (rule) Assert.Equal(SeatState.Seat, ValidatorSeats.Row(_old[7].Address)!.State);   // it entered after the kept seat came back
+            }
+            finally { Globals.KeptSeatsHoldJoinsHeight = prior; }
+        }
+
+        /// <summary>
+        /// A seat suspended for its own silence while an attestation-outage record of an earlier suspension is still kept for its
+        /// address: below the height the record made the Base list keep it, and every new seat waited. From the height the record
+        /// speaks only for the suspension it was written at, so the new seat enters; a record of the suspension the seat is in
+        /// still keeps it.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task AnOutageRecordOfAnEarlierSuspension_HoldsNoNewSeat_FromTheHeight(bool rule)
+        {
+            var prior = (Globals.KeptSeatsHoldJoinsHeight, Globals.OutageRowsBoundHeight);
+            try
+            {
+                Globals.KeptSeatsHoldJoinsHeight = Seats;
+                Globals.OutageRowsBoundHeight = rule ? Seats : long.MaxValue;
+                await EightSeats();
+                await Apply(650, _late.Take(1).Select(v => LifecycleTx(v, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT)).Concat(Heartbeats(_old.Take(8))).ToArray());
+                var silent = ValidatorSeats.Row(_old[7].Address)!;
+                silent.State = SeatState.Suspended;                            // for its own silence, at 680
+                silent.SuspendedForFinality = false;
+                silent.SuspendedAtHeight = 680;
+                DbContext.DB_BtcAttest.GetCollection<ValidatorSeatRow>(ValidatorSeats.Collection).Upsert(silent);
+                VerifiedXCore.Bitcoin.Attestation.BtcReportOutage.NoteSuspended(silent.Address, 100, DbContext.DB_BtcAttest); // left by an earlier outage
+                Assert.Equal(!rule, ValidatorSeats.KeptOnBaseListOutsideP(silent, 700));
+
+                await Apply(700, Heartbeats(_old.Take(7)).Append(LifecycleTx(_late[0], TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT)).ToArray());
+                Assert.Equal(rule ? SeatState.Seat : SeatState.Queued, ValidatorSeats.Row(_late[0].Address)!.State);
+
+                // A record of the suspension it is in keeps it, from the height as before it.
+                VerifiedXCore.Bitcoin.Attestation.BtcReportOutage.NoteSuspended(silent.Address, 680, DbContext.DB_BtcAttest);
+                Assert.True(ValidatorSeats.KeptOnBaseListOutsideP(ValidatorSeats.Row(_old[7].Address)!, 750));
+            }
+            finally { (Globals.KeptSeatsHoldJoinsHeight, Globals.OutageRowsBoundHeight) = prior; }
+        }
+
+        /// <summary>
+        /// A new seat queued ahead of a kept seat that comes back at the same change point (an older bond, aged first) is not
+        /// passed over for it: the returning seat is taken first, and with it back the new one enters at that change point.
+        /// </summary>
+        [Fact]
+        public async Task ANewSeatAheadOfAReturningKeptSeat_EntersAtTheSameChangePoint()
+        {
+            var prior = (Globals.KeptSeatsHoldJoinsHeight, ValidatorSeats.MaxSeats);
+            try
+            {
+                Globals.KeptSeatsHoldJoinsHeight = Seats;
+                ValidatorSeats.MaxSeats = 8;
+                await EightSeats();
+                await Apply(650, _late.Take(1).Select(v => LifecycleTx(v, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT)).Concat(Heartbeats(_old.Take(8))).ToArray());
+                await Apply(700);                                              // P is full: the newcomer queues
+                Assert.Equal(SeatState.Queued, ValidatorSeats.Row(_late[0].Address)!.State);
+                ValidatorSeats.MaxSeats = prior.MaxSeats;
+
+                var seats = DbContext.DB_BtcAttest.GetCollection<ValidatorSeatRow>(ValidatorSeats.Collection);
+                var kept = ValidatorSeats.Row(_old[7].Address)!;
+                kept.State = SeatState.Queued;                                 // on its way back from a finality outage: kept on the Base list
+                kept.Returning = true;
+                kept.SuspendedForFinality = true;
+                kept.AgedAtHeight = 600;
+                seats.Upsert(kept);
+                var newcomer = ValidatorSeats.Row(_late[0].Address)!;
+                newcomer.AgedAtHeight = 1;                                     // aged before the returning seat: it sorts ahead of it
+                seats.Upsert(newcomer);
+                Assert.True(newcomer.AgedAtHeight < kept.AgedAtHeight);
+
+                await Apply(750, Heartbeats(_old.Take(8)).Append(LifecycleTx(_late[0], TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT)).ToArray());
+                await Apply(800, Heartbeats(_old.Take(8)).Append(LifecycleTx(_late[0], TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT)).ToArray());
+                Assert.Equal(SeatState.Seat, ValidatorSeats.Row(_old[7].Address)!.State);
+                Assert.Equal(SeatState.Seat, ValidatorSeats.Row(_late[0].Address)!.State);   // at the same change point
+            }
+            finally { (Globals.KeptSeatsHoldJoinsHeight, ValidatorSeats.MaxSeats) = prior; }
+        }
+
+        /// <summary>
         /// The first P is seeded with at most the ceiling: the longest aged first, then by address. The eight validators from
         /// before the bonds count as aged at the first look; two that registered after the grandfather height wait the full
         /// time, so they come last, and between them the lower address wins. The rest queue, and a full P takes none.

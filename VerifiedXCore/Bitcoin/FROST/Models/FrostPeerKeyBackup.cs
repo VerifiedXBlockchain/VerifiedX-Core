@@ -116,7 +116,13 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// times at once, each answer held while a slow reader took it. One that does not fit is answered 503 before
         /// anything is read for it, and may be asked again. A validator's answers never wait on another validator's, and
         /// one validator holds <see cref="AnswersAtOncePerValidator"/> places of the node's room, from however many
-        /// networks it asks.
+        /// networks it asks. The node's room bounds only the places a bonded validator holds beyond its first: a requester
+        /// that holds a locked validator bond at the tip (FrostConnectionLimits.HoldsLockedBond) and holds no place is always
+        /// given one, so however many validators ask together they cannot keep another validator's recovery out. What the
+        /// node holds then grows with the bonded validators that ask, one batch each, and so with the stake they hold. Every
+        /// other requester (a validator the registry lists whose bond does not hold, or a holder of a live key whose bond has
+        /// been released) is held to the room: a registration costs nothing to repeat, so many of them held as many places
+        /// beyond it.
         /// </summary>
         internal static readonly BoundedJsonBodies.BodiesInProgress AnswersInProgress = new(perSource: AnswersAtOncePerValidator * AnswerBatchBytes, total: 128L * 1024 * 1024);
 

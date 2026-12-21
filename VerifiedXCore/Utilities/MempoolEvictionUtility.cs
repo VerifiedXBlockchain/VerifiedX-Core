@@ -53,13 +53,15 @@ namespace VerifiedXCore.Utilities
         /// </summary>
         /// <summary>
         /// Transactions that stop being valid at a deadline: a reserve CallBack() or Recover() (until the send settles), a
-        /// vBTC V2 withdrawal cancel or vote, and attestations.
+        /// vBTC V2 withdrawal cancel or vote, attestations, and the casters' bridge transactions that carry the committee's
+        /// votes, which age out (a pool unlock, an exit to Bitcoin, a burn refund).
         /// </summary>
         internal static bool IsDeadlineBound(Transaction tx)
         {
             if (tx.TransactionType == TransactionType.VBTC_V2_WITHDRAWAL_CANCEL
                 || tx.TransactionType == TransactionType.VBTC_V2_WITHDRAWAL_VOTE
-                || VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType))
+                || VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType)
+                || IsVotedBridgeTransaction(tx))
                 return true;
             if (tx.TransactionType != TransactionType.RESERVE || string.IsNullOrEmpty(tx.Data))
                 return false;
@@ -72,6 +74,29 @@ namespace VerifiedXCore.Utilities
             {
                 return false;
             }
+        }
+
+        /// <summary>The casters' bridge transactions that carry the committee's votes: valid only until the votes age out.</summary>
+        internal static bool IsVotedBridgeTransaction(Transaction tx) => tx.TransactionType is TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK
+            or TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC or TransactionType.VBTC_V2_BRIDGE_BURN_REFUND;
+
+        /// <summary>
+        /// Whether <paramref name="tx"/>, a fee-free bridge transaction of a caster, would make room beyond its sender's share:
+        /// its sender has <see cref="ProtectedPerSender"/> deadline-bound entries waiting already. It then makes room only as
+        /// an ordinary transaction does, so one caster's many cannot keep displacing the pool's same-rated entries.
+        /// </summary>
+        private static bool BeyondSendersDeadlineShare(Transaction tx)
+        {
+            if (!IsVotedBridgeTransaction(tx) || string.IsNullOrEmpty(tx.FromAddress)) return false;
+            var pool = TransactionData.GetPool();
+            if (pool == null) return false;
+            // Read without their Data: only a reserve's is read, to tell its CallBack() or Recover() (IsDeadlineBound reads no
+            // other kind's).
+            return TransactionData.WaitingRows(pool, x => x.FromAddress == tx.FromAddress)
+                .Count(x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash
+                    && (x.TransactionType == TransactionType.RESERVE
+                        ? pool.FindById(x.Id) is { } reserve && IsDeadlineBound(reserve)
+                        : IsDeadlineBound(x.WithoutData()))) >= ProtectedPerSender;
         }
 
         /// <summary>How many of one sender's deadline-bound entries are kept from displacement by another deadline-bound one.</summary>
@@ -106,7 +131,7 @@ namespace VerifiedXCore.Utilities
 
             // A transaction valid only until a deadline may also displace same-rated ordinary entries: otherwise a pool
             // kept full of same-rated transfers holds it out until the deadline passes.
-            var deadlineBound = IsDeadlineBound(tx);
+            var deadlineBound = IsDeadlineBound(tx) && !BeyondSendersDeadlineShare(tx);
             // A transaction that pays a fee may also displace fee-free registrations, heartbeats and exits, whatever their rating:
             // otherwise a pool kept full of free ones refuses every transfer rated below them (a transfer under 0.1 VFX).
             var paysFee = tx.Fee > 0M;
@@ -178,11 +203,34 @@ namespace VerifiedXCore.Utilities
             }
             if (VerifiedXCore.Bitcoin.Services.VBTCService.PaddedTransferRefusal(tx) is { } padded)
                 return padded;
+            if (VbtcTransfersAhead(tx) >= MaxPendingVbtcTransfersPerSender)
+                return $"This address already has {MaxPendingVbtcTransfersPerSender} vBTC transfers waiting to be mined. Send more once they are in a block.";
+            if (VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.UnreadableAllocationsRefusal(tx) is { } unreadable)
+                return unreadable;
+            if (VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.NamesLockItDoesNotDrawRefusal(tx) is { } namesLocks)
+                return namesLocks;
             if (VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.FirstCopyRefusal(tx) is { } copy)
                 return copy;
             if (EvidencePendingRefusal(tx) is { } evidence)
                 return evidence;
             return null;
+        }
+
+        /// <summary>
+        /// The most vBTC transfers one sender has waiting in the mempool, as for plain transfers (TransactionRatingService
+        /// rates a sender's transfer F past 50 waiting). Every check of a sender's transfer, at admission and for each one a
+        /// producer takes, reads the sender's waiting transfers whole, so what one check reads stays bounded. Node-local.
+        /// </summary>
+        internal const int MaxPendingVbtcTransfersPerSender = 50;
+
+        /// <summary>The vBTC transfers from <paramref name="tx"/>'s sender already waiting in the mempool (not counting <paramref name="tx"/>).</summary>
+        internal static int VbtcTransfersAhead(Transaction tx)
+        {
+            if (tx.TransactionType != TransactionType.VBTC_V2_TRANSFER || string.IsNullOrEmpty(tx.FromAddress)) return 0;
+            var pool = TransactionData.GetPool();
+            if (pool == null) return 0;
+            return TransactionData.WaitingRows(pool, x => x.FromAddress == tx.FromAddress && x.TransactionType == TransactionType.VBTC_V2_TRANSFER)
+                .Count(x => x.FromAddress == tx.FromAddress && x.TransactionType == TransactionType.VBTC_V2_TRANSFER && x.Hash != tx.Hash);
         }
 
         /// <summary>
@@ -262,7 +310,7 @@ namespace VerifiedXCore.Utilities
             if (string.IsNullOrEmpty(tx.FromAddress)) return false;
             var pool = TransactionData.GetPool();
             if (pool == null) return false;
-            var others = pool.Find(x => x.FromAddress == tx.FromAddress).Where(x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash).ToList();
+            var others = TransactionData.WaitingRows(pool, x => x.FromAddress == tx.FromAddress).Where(x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash).ToList();
             if (tx.TransactionType != TransactionType.VBTC_V2_VALIDATOR_EXIT)
                 return others.Any(x => x.TransactionType == TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT || x.TransactionType == TransactionType.VBTC_V2_VALIDATOR_REGISTER);
 

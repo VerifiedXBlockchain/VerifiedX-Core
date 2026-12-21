@@ -8,13 +8,14 @@ namespace VerifiedXCore.Bitcoin.FROST
     /// it, so what it reads is bounded by what the route's own callers send, and by how much is being read at once:
     /// <list type="bullet">
     /// <item>a route takes a body of at most <see cref="MaxBytesFor"/>: <see cref="SmallBodyBytes"/>, except where a
-    /// ceremony sends more (<see cref="SigningBodyBytes"/> to start a signing and for its nonce set,
+    /// ceremony sends more (<see cref="SigningBodyBytes"/> to start a signing, for its nonce set what its signers make it,
     /// <see cref="ShareBatchBodyBytes"/> for a key ceremony's share batch, and for its commitment set what its own
     /// participants make it, up to <see cref="LargestBodyBytes"/>). A request that announces
     /// more is refused unread, and reading any body ends at that size;</item>
     /// <item>a body over <see cref="SmallBodyBytes"/> is counted as it is read, for as long as its request is served:
     /// one source holds at most <see cref="CountedPerSourceBytes"/> of what has been read, and each kind of caller
-    /// (the kinds <see cref="FrostConnectionLimits"/> keeps apart) <see cref="CountedPerKindBytes"/>. Reading ends
+    /// (the kinds <see cref="FrostConnectionLimits"/> keeps apart) <see cref="CountedPerKindBytes"/>, their signing bodies
+    /// apart from the rest (<see cref="CountedSigningPerSourceBytes"/>, <see cref="CountedSigningPerKindBytes"/>). Reading ends
     /// where there is no room for more. A request that announces a length there is no room for now is answered
     /// "busy" before any of it is read.</item>
     /// </list>
@@ -22,7 +23,11 @@ namespace VerifiedXCore.Bitcoin.FROST
     /// the ended read: 413 for a body longer than the route takes, 503 ("busy") where there was no room, which a
     /// caller may ask again.
     /// With one request at a time on a connection (both listeners speak HTTP/1.1 only), the bodies held for one kind
-    /// of caller are at most its connections times <see cref="SmallBodyBytes"/>, plus <see cref="CountedPerKindBytes"/>.
+    /// of caller are at most its connections times <see cref="SmallBodyBytes"/>, plus <see cref="CountedPerKindBytes"/> and
+    /// <see cref="CountedSigningPerKindBytes"/> (for validators, <see cref="CountedValidatorSigningBytes"/> instead of the latter),
+    /// and over every kind, the signing bodies of leaders found signed before they were read, <see cref="CountedLeaderSigningBytes"/>.
+    /// A key ceremony's Round 2 set or share batch found signed by its leader before it is read is counted in its ceremony's own
+    /// memory room instead (<see cref="FrostCeremonyPostAuth"/>).
     /// </summary>
     public sealed class FrostRequestBodyLimits
     {
@@ -77,6 +82,33 @@ namespace VerifiedXCore.Bitcoin.FROST
         public const long CountedPerSourceBytes = 2L * LargestBodyBytes;
         /// <summary>Counted bodies one kind of caller may have in progress.</summary>
         public const long CountedPerKindBytes = 4L * LargestBodyBytes;
+        /// <summary>
+        /// Counted bodies of the signing routes one kind of caller may have in progress, apart from
+        /// <see cref="CountedPerKindBytes"/>: a signing start is read before it can be told who sent it, so with one count
+        /// for both, signing starts from anyone (1 MB each, in full) held the room a key ceremony's commitment sets need,
+        /// and the leader dropped the validators they were refused at. An honest signing start is rarely over
+        /// <see cref="SmallBodyBytes"/> (some hundreds of inputs), and then one at a time for a vault.
+        /// </summary>
+        public const long CountedSigningPerKindBytes = 32L * SigningBodyBytes;
+        /// <summary>
+        /// Counted signing bodies one source may have in progress. A funded validator's address has this much of its own,
+        /// whatever other validators hold (<see cref="CountedValidatorSigningBytes"/>); other sources share
+        /// <see cref="CountedSigningPerKindBytes"/>, so holding that takes sixteen networks.
+        /// </summary>
+        public const long CountedSigningPerSourceBytes = 2L * SigningBodyBytes;
+        /// <summary>
+        /// Counted signing bodies all funded validators' addresses may have in progress: each one's own part, for as many
+        /// validators as a key ceremony can seat (as <see cref="FrostConnectionLimits.ValidatorTotal"/> is for connections).
+        /// </summary>
+        public const long CountedValidatorSigningBytes = CountedSigningPerSourceBytes * FrostDkgAttestation.MaxParticipants;
+        /// <summary>
+        /// Counted signing bodies all leaders found signed before their bodies are read (<see cref="FrostSigningPreAuth"/>)
+        /// may have in progress: one body for each leader, session and network at a time, for as many bodies as other
+        /// callers' connections carry at once (<see cref="FrostConnectionLimits.OtherTotal"/>, 256 MB), so the count is
+        /// never full while a leader can connect. It is what those connections could hold anyway: with it, other callers'
+        /// signing bodies are at most this and <see cref="CountedSigningPerKindBytes"/> together.
+        /// </summary>
+        public const long CountedLeaderSigningBytes = (long)FrostConnectionLimits.OtherTotal * SigningBodyBytes;
 
         /// <summary>
         /// The longest an address, a session id, a vault's or a key's UID, a hash or an outpoint may be in a request:
@@ -197,12 +229,33 @@ namespace VerifiedXCore.Bitcoin.FROST
             if (path.StartsWithSegments("/frost/dkg/shares", out var batchSession))
                 return Models.FrostSessionStorage.DKGSessions.TryGetValue((batchSession.Value ?? "").Trim('/'), out var forBatch)
                     ? Math.Max(SmallBodyBytes, ShareBatchBytes(forBatch.ParticipantAddresses?.Count ?? 0)) : SmallBodyBytes;
-            if (path.StartsWithSegments("/frost/sign/start") || path.StartsWithSegments("/frost/sign/round2"))
+            // A nonce set is as long as its session's signers make it; a session this node does not hold takes none (its
+            // route answers that without reading a body).
+            if (path.StartsWithSegments("/frost/sign/round2", out var signSession))
+                return Models.FrostSessionStorage.SigningSessions.TryGetValue((signSession.Value ?? "").Trim('/'), out var forSigning)
+                    ? (int)Math.Clamp(forSigning.MaxRound2BodyChars, SmallBodyBytes, SigningBodyBytes) : SmallBodyBytes;
+            if (path.StartsWithSegments("/frost/sign/start"))
                 return SigningBodyBytes;
             if (path.StartsWithSegments("/frost/backup/store"))
                 return BackupStoreBodyBytes;
             return SmallBodyBytes;
         }
+
+        /// <summary>Whether the route at <paramref name="path"/> is a signing route, whose bodies are counted apart (<see cref="CountedSigningPerKindBytes"/>).</summary>
+        internal static bool IsSigningRoute(PathString path) =>
+            path.StartsWithSegments("/frost/sign/start") || path.StartsWithSegments("/frost/sign/round2");
+
+        /// <summary>The count a kind of caller's signing bodies are held to, apart from its other bodies.</summary>
+        private sealed record SigningOf(object Kind);
+
+        /// <summary>The kind of funded validators' signing bodies: each address held to its own part (<see cref="CountedSigningPerSourceBytes"/>), all together to <see cref="CountedValidatorSigningBytes"/>.</summary>
+        private static readonly SigningOf OwnSlice = new(new object());
+
+        /// <summary>The kind of signing bodies whose leader was found signed before they were read: one for each leader, session and network at a time, all together held to <see cref="CountedLeaderSigningBytes"/>.</summary>
+        private static readonly SigningOf LeaderSlice = new(new object());
+
+        /// <summary>Marks a source's count of signing bodies, held apart from its other bodies (<see cref="CountedSigningPerSourceBytes"/>).</summary>
+        private const string SigningSourcePrefix = "signing ";
 
         /// <summary>
         /// HTTP middleware, ahead of every route: refuses a request that announces a longer body than its route takes
@@ -231,22 +284,69 @@ namespace VerifiedXCore.Bitcoin.FROST
             }
 
             var place = context.Features.Get<FrostConnectionLimits.Place>();
-            var counted = new CountedBody(place?.Bodies ?? Unplaced, place?.Source ?? "", place?.Budget);
-            if (announced != null && !counted.HasRoomFor(announced.Value))
+            object? kind = place?.Budget;
+            var source = place?.Source ?? "";
+            FrostSigningPreAuth.Outcome signed = default;
+            if (kind != null && IsSigningRoute(context.Request.Path))
             {
-                await Refuse(context, StatusCodes.Status503ServiceUnavailable, Busy);
-                return;
+                // A start or Round 2 whose leader's signature is in its headers is judged before its body is read: one
+                // that does not verify is refused unread (FrostSigningPreAuth).
+                signed = FrostSigningPreAuth.Check(context, source);
+                if (signed.Refusal != null)
+                {
+                    await Refuse(context, signed.Status, signed.Refusal);
+                    return;
+                }
+                // A funded validator's signing bodies have a slice of their own (its source's part, within a count that
+                // holds every validator a ceremony can seat): sixteen validators holding their parts left another
+                // validator's signing start no room. So have a leader's found signed, by session and network, wherever
+                // they come from. Other callers cannot be told apart before the body is read, and share their kind's count.
+                if (place!.ValidatorAddress != null) kind = OwnSlice;
+                else if (signed.Reading != null) (kind, source) = (LeaderSlice, signed.Reading);
+                else kind = new SigningOf(kind);
+                source = SigningSourcePrefix + source;
             }
-            var body = new CountedAsRead(context, max, counted);
-            context.Request.Body = body;
-            try { await next(); }
-            catch (Exception) when (body.Answered)
+            FrostCeremonyPostAuth.Outcome post = default;
+            if (kind != null && FrostCeremonyPostAuth.StepOf(context.Request.Path) != null)
             {
-                // The request was answered where its body ended; what its route then made of the ended read (an
-                // answer of its own, which cannot follow the one given) is not the request's outcome.
+                // A held key ceremony's Round 2 set or share batch is judged before its body is read: headers that do not
+                // verify are refused unread; a body is held to what the ceremony needs, signed by its leader or not, and is
+                // counted in the ceremony's own room, not in the room its kind of caller shares (FrostCeremonyPostAuth).
+                post = FrostCeremonyPostAuth.Check(context, announced ?? max);
+                if (post.Refusal != null)
+                {
+                    await Refuse(context, post.Status, post.Refusal);
+                    return;
+                }
+                if (post.Admitted != null) (kind, source) = (null, "ceremony post " + Interlocked.Increment(ref _ceremonyPosts));
             }
-            finally { counted.Uncount(); }
+            try
+            {
+                var counted = new CountedBody(place?.Bodies ?? Unplaced, source, kind);
+                if (announced != null && !counted.HasRoomFor(announced.Value))
+                {
+                    await Refuse(context, StatusCodes.Status503ServiceUnavailable, Busy);
+                    return;
+                }
+                var body = new CountedAsRead(context, max, counted);
+                context.Request.Body = body;
+                try { await next(); }
+                catch (Exception) when (body.Answered)
+                {
+                    // The request was answered where its body ended; what its route then made of the ended read (an
+                    // answer of its own, which cannot follow the one given) is not the request's outcome.
+                }
+                finally { counted.Uncount(); }
+            }
+            finally
+            {
+                FrostSigningPreAuth.Done(signed);
+                post.Admitted?.Dispose();
+            }
         }
+
+        /// <summary>Numbers the ceremony posts found signed, each counted as a source of its own (its room is its session's).</summary>
+        private static long _ceremonyPosts;
 
         private static Task Refuse(HttpContext context, int status, string message)
         {
@@ -264,12 +364,13 @@ namespace VerifiedXCore.Bitcoin.FROST
             lock (_gate)
             {
                 _bySource.TryGetValue(source, out var ofSource);
-                if (ofSource + bytes > CountedPerSourceBytes) return false;
+                if (ofSource + bytes > (kind is SigningOf ? CountedSigningPerSourceBytes : CountedPerSourceBytes)) return false;
                 long ofKind = 0;
                 if (kind != null)
                 {
                     _byKind.TryGetValue(kind, out ofKind);
-                    if (ofKind + bytes > CountedPerKindBytes) return false;
+                    if (ofKind + bytes > (ReferenceEquals(kind, OwnSlice) ? CountedValidatorSigningBytes : ReferenceEquals(kind, LeaderSlice) ? CountedLeaderSigningBytes
+                        : kind is SigningOf ? CountedSigningPerKindBytes : CountedPerKindBytes)) return false;
                 }
                 if (!count) return true;
                 if (kind != null) _byKind[kind] = ofKind + bytes;
@@ -299,6 +400,12 @@ namespace VerifiedXCore.Bitcoin.FROST
         internal long Counted()
         {
             lock (_gate) return _bySource.Values.Sum();
+        }
+
+        /// <summary>Tests only: the bytes of body counted now in the rooms kinds of caller share.</summary>
+        internal long CountedInSharedRooms()
+        {
+            lock (_gate) return _byKind.Values.Sum();
         }
 
         /// <summary>What one request's body is counted as, given back when the request has been served.</summary>

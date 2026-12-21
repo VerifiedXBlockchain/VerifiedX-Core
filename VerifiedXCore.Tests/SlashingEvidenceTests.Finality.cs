@@ -422,20 +422,25 @@ namespace VerifiedXCore.Tests
 
         // ── Rollback ────────────────────────────────────────────────────────────────────────────────
 
-        /// <summary>At a record-only height the evidence block is undone in place, and taken again records the same row and digest entry.</summary>
+        /// <summary>
+        /// At a record-only height the evidence block is undone by a restore and replay (with finality configured no block is
+        /// undone one transaction at a time), and taken again records the same row and digest entry.
+        /// </summary>
         [Fact]
-        public async Task ARecordOnlyEvidenceBlock_IsUndoneByTheFastRollback_AndItsReplayRecordsTheSame()
+        public async Task ARecordOnlyEvidenceBlock_IsUndoneByARestore_AndItsReplayRecordsTheSame()
         {
             await StartFinality(4);
             await AdvanceThrough(At(F + 3));
             if ((Tip + 1) % 2 == 1) await Advance(1); // a block after a checkpoint writes its commitment: undone only by a restore
             var below = Tip;
+            StateTreiStatusService.SetSynced(Tip);
+            await StateSnapshotService.UpdateCycleAsync(below, Globals.LastBlock.Hash);   // the slot the rollback restores
             var carrying = Next(Sent(Signers[0], DoubleVote(_voter, F, F + 1)), Sent(Signers[2], SurroundVote(_voter, (F, F + 3), (F + 1, F + 2))));
             Assert.True(await Take(carrying));
             var recorded = Image();
             var digest = JsonConvert.SerializeObject(SlashDigest.AllEntries());
             Assert.Equal(2, SlashingEvidence.AllRows().Count);
-            Assert.Null(BlockRollbackUtility.WhyNotIncremental(new[] { carrying }, below));
+            Assert.Contains("Finality is configured", BlockRollbackUtility.WhyNotIncremental(new[] { carrying }, below) ?? "");
 
             Assert.True(await BlockRollbackUtility.RollbackBlocksFast(1));
             Assert.Equal(below, Tip);
@@ -560,6 +565,104 @@ namespace VerifiedXCore.Tests
         /// per voter and target (a third is still compared), and forgets what the window passed. A carried vote whose block
         /// is gone (not yet settled) still pairs from its own text.
         /// </summary>
+        /// <summary>
+        /// A release raised the chain's epoch below a target: a seat's vote for it from before and its re-vote after are never
+        /// evidence together (the first names another epoch than its target's), so the watcher keeps no pair of them. Kept, the
+        /// pair held the double vote's place, and a real double vote of the re-traversed epoch was passed over as held.
+        /// </summary>
+        [Fact]
+        public async Task AfterTheChainsEpochIsRaised_AVoteAndItsReVote_AreNoPair_AndARealDoubleVoteIsKept()
+        {
+            await StartFinality(4);
+            await AdvanceThrough(At(F + 4));
+            UseWatcherAccount(Signers[1]);
+            FinalityVote Parsed(string text) { Assert.True(FinalityVote.TryParse(text, out var v, out var e), e); return v!; }
+            string Sig(string text) => SignatureService.CreateSignature(text, _voter.Key, _voter.Pub);
+            var prior = Globals.ChainEpochList;
+            try
+            {
+                var before = FinalityText(_voter, F + 1, F + 3);                         // epoch 0
+                EvidenceWatcher.SawFinalityVote(Parsed(before), Sig(before));
+                Globals.ChainEpochList = ChainEpochs.Parse($"{At(F + 2)}:1");           // raised below the target
+                var revote = FinalityText(_voter, F + 1, F + 3, fork: 1);               // the same target, the new epoch
+                Assert.NotEqual(Parsed(before).ChainId, Parsed(revote).ChainId);
+                EvidenceWatcher.SawFinalityVote(Parsed(revote), Sig(revote));
+                Assert.Empty(EvidenceWatcher.HeldPairs());
+
+                var doubled = FinalityText(_voter, F + 1, F + 3, fork: 2);              // a real double vote of the new epoch
+                EvidenceWatcher.SawFinalityVote(Parsed(doubled), Sig(doubled));
+                Assert.Contains(EvidenceWatcher.HeldPairs(), p => p.Key == DoubleKey(_voter, F + 3));
+            }
+            finally { Globals.ChainEpochList = prior; }
+        }
+
+        /// <summary>
+        /// A double vote kept as a pair before a release raised the chain's epoch below its target is never evidence after the
+        /// raise; kept, its votes took both places for that voter and target and its pair the offence's key, so a real double
+        /// vote of the re-traversed epoch was neither kept nor paired. The stale votes give up their places and the stale pair
+        /// its key, and the new double vote is kept.
+        /// </summary>
+        [Fact]
+        public async Task APairKeptBeforeTheEpochWasRaised_GivesWayToARealDoubleVoteOfTheNewEpoch()
+        {
+            await StartFinality(4);
+            await AdvanceThrough(At(F + 4));
+            UseWatcherAccount(Signers[1]);
+            FinalityVote Parsed(string text) { Assert.True(FinalityVote.TryParse(text, out var v, out var e), e); return v!; }
+            string Sig(string text) => SignatureService.CreateSignature(text, _voter.Key, _voter.Pub);
+            void Saw(string text) => EvidenceWatcher.SawFinalityVote(Parsed(text), Sig(text));
+            var prior = Globals.ChainEpochList;
+            try
+            {
+                Saw(FinalityText(_voter, F + 1, F + 3, fork: 0));
+                Saw(FinalityText(_voter, F + 1, F + 3, fork: 1));                        // a double vote of epoch 0: kept as a pair
+                var stale = Assert.Single(EvidenceWatcher.HeldPairs());
+                Assert.Equal(DoubleKey(_voter, F + 3), stale.Key);
+
+                Globals.ChainEpochList = ChainEpochs.Parse($"{At(F + 2)}:1");           // a release raises the epoch below the target
+                var newChain = ConsensusMessageFormatter.ChainIdAt(At(F + 3));
+                Saw(FinalityText(_voter, F + 1, F + 3, fork: 2));
+                Saw(FinalityText(_voter, F + 1, F + 3, fork: 3));                        // a real double vote of the new epoch
+                var pair = Assert.Single(EvidenceWatcher.HeldPairs());
+                Assert.Equal(DoubleKey(_voter, F + 3), pair.Key);
+                var evidence = JObject.Parse(pair.Evidence);
+                Assert.All(new[] { "A", "B" }, side => Assert.Contains(newChain, evidence[side]!["Text"]!.Value<string>()!));
+                // A vote naming the old epoch for that target is no longer even kept.
+                var before = EvidenceWatcher.FinalityVotesHeldForTests();
+                Saw(FinalityText(_voter, F + 1, F + 3, fork: 4, chain: Parsed(FinalityText(_voter, F, F + 1)).ChainId));   // the chain id below the raise
+                Assert.Equal(before, EvidenceWatcher.FinalityVotesHeldForTests());
+            }
+            finally { Globals.ChainEpochList = prior; }
+        }
+
+        /// <summary>
+        /// A pair kept before a release raised the chain's epoch below its target is dropped at the watcher's next tick, not
+        /// sent: the check would refuse it only for now, so sent and written back it held its key against the new epoch's.
+        /// </summary>
+        [Fact]
+        public async Task APairKeptBeforeTheEpochWasRaised_IsDroppedAtTheNextTick_NotSent()
+        {
+            await StartFinality(4);
+            await AdvanceThrough(At(F + 4));
+            UseWatcherAccount(Signers[1]);
+            FinalityVote Parsed(string text) { Assert.True(FinalityVote.TryParse(text, out var v, out var e), e); return v!; }
+            string Sig(string text) => SignatureService.CreateSignature(text, _voter.Key, _voter.Pub);
+            var prior = Globals.ChainEpochList;
+            try
+            {
+                foreach (var fork in new[] { 0, 1 })
+                {
+                    var t = FinalityText(_voter, F + 1, F + 3, fork: fork);
+                    EvidenceWatcher.SawFinalityVote(Parsed(t), Sig(t));
+                }
+                Assert.Single(EvidenceWatcher.HeldPairs());
+                Globals.ChainEpochList = ChainEpochs.Parse($"{At(F + 2)}:1");
+                Assert.Null(await EvidenceWatcher.TickAsync(DateTime.UtcNow));
+                Assert.Empty(EvidenceWatcher.HeldPairs());
+            }
+            finally { Globals.ChainEpochList = prior; }
+        }
+
         [Fact]
         public async Task TheWatcher_PairsGossipAndCarriedVotes_ReadsCarriedOnesBackFromTheirBlock_AndSendsThePair()
         {

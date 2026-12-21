@@ -246,24 +246,30 @@ namespace VerifiedXCore.Bitcoin.FROST
                 LogUtility.Log($"Vault re-key {held.Hash} (removed with block {row.RemovedAtHeight}): its key {keyUid} is recorded on this chain; no longer held.", "SignedRequestCarry.ResubmitDueAsync()");
                 return null;
             }
-            if (TimeUtil.GetTime() - row.HeldAt > GiveUpSeconds)
-            {
-                c.Delete(row.Id);
-                var line = $"Vault re-key {held.Hash} of {rekey!.ContractUID} (removed with block {row.RemovedAtHeight}) could not be recorded on this chain ({row.LastRefusal}). Bitcoin paid to its key {keyUid} is not the vault's here. Operator attention required.";
-                ErrorLogUtility.LogError(line, "SignedRequestCarry.ResubmitDueAsync()");
-                ConsoleWriterService.Output(line);
-                return null;
-            }
+            // Held past GiveUpSeconds it is let go, unless the chain takes it now (tried once more first: a key a set named
+            // before the last made becomes takeable only once its move finishes, BtcVaultKeys.SiblingTarget), or it is still
+            // waiting for that move (BtcVaultKeys.HeldForItsMove): either way the Bitcoin paid to its key is not left waiting
+            // for an operator.
+            var givingUp = TimeUtil.GetTime() - row.HeldAt > GiveUpSeconds && !VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.HeldForItsMove(rekey!);
             var pool = TransactionData.GetPool();
             var data = held.Data;
-            if (pool.Exists(x => x.TransactionType == TransactionType.VBTC_V2_VAULT_REKEY && x.Data == data)) return null;
+            if (!givingUp && pool.Exists(x => x.TransactionType == TransactionType.VBTC_V2_VAULT_REKEY && x.Data == data)) return null;
 
             var tx = VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.Create(TransactionType.VBTC_V2_VAULT_REKEY, data);
             var (ok, why) = await TransactionValidatorService.VerifyTX(tx);
+            if (ok && pool.Exists(x => x.TransactionType == TransactionType.VBTC_V2_VAULT_REKEY && x.Data == data)) return null;   // already in, and takeable
             if (ok)
             {
                 tx.TransactionRating = await TransactionRatingService.GetTransactionRating(tx);
                 if (!MempoolEvictionUtility.TryAdmitAndInsert(tx, pool, out var reason)) { why = reason; ok = false; }
+            }
+            if (!ok && givingUp)
+            {
+                c.Delete(row.Id);
+                var line = $"Vault re-key {held.Hash} of {rekey!.ContractUID} (removed with block {row.RemovedAtHeight}) could not be recorded on this chain ({why}). Bitcoin paid to its key {keyUid} is not the vault's here. Operator attention required.";
+                ErrorLogUtility.LogError(line, "SignedRequestCarry.ResubmitDueAsync()");
+                ConsoleWriterService.Output(line);
+                return null;
             }
             if (!ok)
             {

@@ -117,7 +117,10 @@ namespace VerifiedXCore.Extensions
             {
                 slim = col.GetSlim();
                 await slim.WaitAsync();  // ✅ Returns thread to pool while waiting
-                Result = cmd();
+                // From here the caller may not be waiting (a write it did not await): inside DbBackgroundWork, so closing the
+                // stores waits for it. While a close is under way nothing is written, and that counts as a failed write.
+                if (!VerifiedXCore.Data.DbBackgroundWork.Run(() => Result = cmd()))
+                    NoteFailure(col, new ObjectDisposedException("stores", "The stores are closing."));
             }
             catch (Exception ex)
             {
@@ -136,7 +139,9 @@ namespace VerifiedXCore.Extensions
             {
                 slim = col.GetSlim();
                 await slim.WaitAsync();  // ✅ Returns thread to pool while waiting
-                cmd();
+                // As above: inside DbBackgroundWork, and a write refused while the stores close counts as failed.
+                if (!VerifiedXCore.Data.DbBackgroundWork.Run(cmd))
+                    NoteFailure(col, new ObjectDisposedException("stores", "The stores are closing."));
             }
             catch (Exception ex)
             {

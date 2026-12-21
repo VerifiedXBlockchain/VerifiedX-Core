@@ -51,16 +51,32 @@ namespace VerifiedXCore.Trillium
 
         private ContractReadBudget(ContractReadBudget? prior) { _prior = prior; }
 
+        private volatile bool _disposed;
+
+        /// <summary>
+        /// The budget open on this flow, passing over one already disposed: work started inside a budget (a task run from
+        /// within it) keeps a copy of the flow's value after the budget closed, and would be counted against it for good.
+        /// </summary>
+        private static ContractReadBudget? Live
+        {
+            get
+            {
+                var budget = Current.Value;
+                while (budget != null && budget._disposed) budget = budget._prior;
+                return budget;
+            }
+        }
+
         /// <summary>Counts every contract run on this flow until disposed.</summary>
         public static ContractReadBudget Begin()
         {
-            var budget = new ContractReadBudget(Current.Value);
+            var budget = new ContractReadBudget(Live);
             Current.Value = budget;
             return budget;
         }
 
         /// <summary>The budget counting runs on this flow; null outside the contract-body rules.</summary>
-        internal static ContractReadBudget? Active => Current.Value;
+        internal static ContractReadBudget? Active => Live;
 
         /// <summary>What the read has spent so far.</summary>
         internal (int Runs, long CompileWork, long CallWork, long Steps, long TextWork) Spent => (_runs, _compileWork, _callWork, _steps, _textWork);
@@ -111,7 +127,11 @@ namespace VerifiedXCore.Trillium
 
         private static long Add(long a, long b) => a > long.MaxValue - b ? long.MaxValue : a + b;
 
-        public void Dispose() => Current.Value = _prior;
+        public void Dispose()
+        {
+            _disposed = true;
+            Current.Value = _prior;
+        }
     }
 
     /// <summary>
@@ -132,19 +152,55 @@ namespace VerifiedXCore.Trillium
 
         private ContractReadScope(ContractReadScope? outer, long height) { _outer = outer; _height = height; }
 
+        private volatile bool _disposed;
+
+        /// <summary>
+        /// The scope open on this flow, passing over one already disposed. Work an API request starts (a validator's block loop
+        /// begun from a request, say) keeps a copy of the request's flow after the request ends: read through it, block
+        /// validation and apply on that node ran within the request's budget, and once one read was stopped every later read
+        /// on that work failed, while every other node read without one.
+        /// </summary>
+        private static ContractReadScope? Live
+        {
+            get
+            {
+                var scope = Current.Value;
+                while (scope != null && scope._disposed) scope = scope._outer;
+                return scope;
+            }
+        }
+
         /// <summary>The height of the block the transaction being judged is for (admission: tip + 1); null outside a scope.</summary>
-        internal static long? Height => Current.Value?._height;
+        internal static long? Height => Live?._height;
 
         /// <summary>Why the first read a limit stopped was stopped; null while none was.</summary>
         public string? Stopped { get; private set; }
 
         /// <summary>Whether a transaction is being judged under the read budget on this flow.</summary>
-        public static bool IsOpen => Current.Value != null;
+        public static bool IsOpen => Live != null;
+
+        /// <summary>
+        /// No scope on this flow until disposed: a judgment below the rule's height reads as it always did, whether or not
+        /// its caller (an API request, ContractReadBudgetFilter) opened one.
+        /// </summary>
+        public static IDisposable Suspend()
+        {
+            var outer = Live;
+            Current.Value = null;
+            return new Resume(outer);
+        }
+
+        private sealed class Resume : IDisposable
+        {
+            private readonly ContractReadScope? _outer;
+            public Resume(ContractReadScope? outer) => _outer = outer;
+            public void Dispose() => Current.Value = _outer;
+        }
 
         /// <summary>Gives every contract read on this flow a budget of its own until disposed, judged for the block at <paramref name="height"/>.</summary>
         public static ContractReadScope Begin(long height)
         {
-            var scope = new ContractReadScope(Current.Value, height);
+            var scope = new ContractReadScope(Live, height);
             Current.Value = scope;
             return scope;
         }
@@ -156,7 +212,7 @@ namespace VerifiedXCore.Trillium
         /// </summary>
         internal static ContractReadBudget? BudgetForRead()
         {
-            var scope = Current.Value;
+            var scope = Live;
             if (scope == null || ContractReadBudget.Active != null) return null;
             if (scope.Stopped is { } why) throw new ContractReadLimitException(why);
             return ContractReadBudget.Begin();
@@ -165,13 +221,17 @@ namespace VerifiedXCore.Trillium
         /// <summary>A read within a budget from <see cref="BudgetForRead"/> was stopped by a limit: noted, and the exception to throw.</summary>
         internal static ContractReadLimitException Note(string why)
         {
-            Current.Value?.Record(why);
+            Live?.Record(why);
             return new ContractReadLimitException(why);
         }
 
         private void Record(string why) => Stopped ??= why;
 
-        public void Dispose() => Current.Value = _outer;
+        public void Dispose()
+        {
+            _disposed = true;
+            Current.Value = _outer;
+        }
     }
 
     /// <summary>Reading a transaction's contract bodies would cost more than <see cref="ContractReadBudget"/> allows.</summary>

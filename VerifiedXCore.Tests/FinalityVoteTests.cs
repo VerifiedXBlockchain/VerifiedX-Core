@@ -110,6 +110,63 @@ namespace VerifiedXCore.Tests
             Assert.False(FinalityVote.Conflict(v, Vote(10, 12, C, "xSomeoneElse"))); // another voter
         }
 
+        /// <summary>
+        /// After a chain epoch starts at or below a vote's target, the vote this node signed there names a chain the target no
+        /// longer has: evidence cannot name it, so it holds nothing back. A vote for the same target under the new chain and
+        /// a surround of it are signed, and the stale one is not sent again. An epoch starting above the target leaves the
+        /// vote binding: the surround is still refused.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void AVoteUnderAChainEpochItsTargetNoLongerHas_HoldsNothingBack(bool memory)
+        {
+            var priorEpochs = Globals.ChainEpochList;
+            FinalityVoteRecord.UseMemoryForTests(memory);
+            try
+            {
+                Assert.Null(FinalityVoteRecord.TrySign(Vote(21, 23), _key, _pub).Refusal);
+                Assert.NotNull(FinalityVoteRecord.BindingSignedFor(23));
+
+                Globals.ChainEpochList = new[] { new ChainEpochs.Entry(FinalityVote.HeightOf(24), 1) };   // above the target
+                Assert.Contains("conflict", FinalityVoteRecord.TrySign(Vote(20, 26), _key, _pub).Refusal);
+
+                Globals.ChainEpochList = new[] { new ChainEpochs.Entry(FinalityVote.HeightOf(23), 1) };   // at the target
+                Assert.Null(FinalityVoteRecord.BindingSignedFor(23));                       // not sent again
+                Assert.Null(FinalityVoteRecord.TrySign(Vote(20, 26), _key, _pub).Refusal);   // surrounds only the stale vote
+                Assert.Contains("conflict", FinalityVoteRecord.TrySign(Vote(21, 23, C), _key, _pub).Refusal); // the new one binds
+            }
+            finally
+            {
+                Globals.ChainEpochList = priorEpochs;
+                FinalityVoteRecord.UseMemoryForTests(true);
+            }
+        }
+
+        /// <summary>
+        /// A vote for the same target under the new chain epoch takes the place of the stale one in the record on disk (one row
+        /// per target), and is the one sent again.
+        /// </summary>
+        [Fact]
+        public void AVoteForTheSameTargetUnderANewChainEpoch_TakesTheStaleOnesPlace()
+        {
+            var priorEpochs = Globals.ChainEpochList;
+            FinalityVoteRecord.UseMemoryForTests(false);
+            try
+            {
+                Assert.Null(FinalityVoteRecord.TrySign(Vote(21, 23), _key, _pub).Refusal);
+                Globals.ChainEpochList = new[] { new ChainEpochs.Entry(FinalityVote.HeightOf(23), 1) };
+                var fresh = Vote(22, 23, C);
+                Assert.Null(FinalityVoteRecord.TrySign(fresh, _key, _pub).Refusal);
+                Assert.Equal(fresh.Text, FinalityVoteRecord.BindingSignedFor(23)!.Text);
+            }
+            finally
+            {
+                Globals.ChainEpochList = priorEpochs;
+                FinalityVoteRecord.UseMemoryForTests(true);
+            }
+        }
+
         [Fact]
         public void ThisNode_NeverSignsADoubleOrASurround_AndSignsTheSameVoteAgain()
         {

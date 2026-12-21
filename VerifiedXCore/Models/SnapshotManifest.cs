@@ -46,8 +46,10 @@ namespace VerifiedXCore.Models
         /// 7: a reserve row's later status changes are kept beside the slot's rows and applied on restore, not copied into
         /// the row. An older build would restore such a slot's rows with the statuses they had when copied in, so it must not
         /// take a slot of this build (and this build retakes the older slots once).
+        /// 8: the bridge's lock, exit, redeemed-burn and refund rows are copied by stamp. Rows written by an older build carry
+        /// none, so a slot last updated by one could miss their changes on its next cycle: every slot is retaken whole once.
         /// </remarks>
-        public const int CurrentSchemaVersion = 7;
+        public const int CurrentSchemaVersion = 8;
         public const int SlotCount = 3;
 
         /// <summary>Wave 5 deep anchors: dedicated slots refreshed on coarse cadences (~H-100 and

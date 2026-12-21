@@ -1,4 +1,5 @@
 using System;
+using System.Threading;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -165,20 +166,22 @@ namespace VerifiedXCore.Tests
         }, _minter);
 
         /// <summary>A completion shaped the way the wallet shapes a royalty-less one: one inner payment to the seller.</summary>
-        private Transaction SaleComplete(string uid)
+        private Transaction SaleComplete(string uid) => SaleCompleteFrom(uid, _owner);
+
+        private Transaction SaleCompleteFrom(string uid, (PrivateKey Key, string Pub, string Address) buyer)
         {
             var inner = Signed(new Transaction
             {
-                FromAddress = _owner.Address, ToAddress = _minter.Address, Amount = 10M, Fee = 0.00000100M, Nonce = 0,
+                FromAddress = buyer.Address, ToAddress = _minter.Address, Amount = 10M, Fee = 0.00000100M, Nonce = 0,
                 Timestamp = TimeUtil.GetTime(), TransactionType = TransactionType.NFT_SALE,
                 Data = JsonConvert.SerializeObject(new { Function = "Sale_Complete()", ContractUID = uid, Royalty = false, TXNum = "1/1" }),
-            }, _owner);
+            }, buyer);
             return Signed(new Transaction
             {
-                FromAddress = _owner.Address, ToAddress = _minter.Address, Amount = 0M, Fee = 0.00000100M, Nonce = 0,
+                FromAddress = buyer.Address, ToAddress = _minter.Address, Amount = 0M, Fee = 0.00000100M, Nonce = 0,
                 Timestamp = TimeUtil.GetTime(), TransactionType = TransactionType.NFT_SALE,
                 Data = JsonConvert.SerializeObject(new { Function = "Sale_Complete()", ContractUID = uid, Royalty = false, Transactions = new List<Transaction> { inner }, KeySign = Guid.NewGuid().ToString("N") }),
-            }, _owner);
+            }, buyer);
         }
 
         private Transaction Burn(string uid) => Signed(new Transaction
@@ -246,6 +249,310 @@ namespace VerifiedXCore.Tests
             Assert.DoesNotContain("costs more to read", whyBelow);
             var (_, whyBlockBelow) = await InBlock(sale, Gate - 1);
             Assert.DoesNotContain("costs more to read", whyBlockBelow);
+        }
+
+        // ── Stored-body reads count toward the block (StoredBodyReadCountHeight) ───────────────────────────────
+
+        /// <summary>The units a block's loop sums for <paramref name="tx"/> judged at <paramref name="height"/> (both loops open a ContractReadWork).</summary>
+        private async Task<long> BlockUnits(Transaction tx, long height)
+        {
+            using var block = VerifiedXCore.Trillium.ContractReadWork.Begin();
+            await InBlock(tx, height);
+            return block.Units;
+        }
+
+        /// <summary>
+        /// From StoredBodyReadCountHeight the stored body a sale completion reads counts toward the block's read work, as a
+        /// carried body's does: each read was bounded, but nothing bounded a block of them. Not below the height. The
+        /// producer counts the same units for it, so what it takes a block can hold.
+        /// </summary>
+        [Fact]
+        public async Task FromTheHeight_ASaleCompletionsStoredRead_CountsTowardTheBlock_AsTheProducerCountsIt()
+        {
+            var prior = Globals.StoredBodyReadCountHeight;
+            try
+            {
+                var uid = NewUid();
+                Stored(EvolvingWithRoyalty(uid, "for sale"), uid, _minter.Address, listed: true);
+                var sale = SaleComplete(uid);
+                TipAtGate();
+
+                Globals.StoredBodyReadCountHeight = Gate + 1;
+                Assert.Equal(0, await BlockUnits(sale, Gate));                                 // below the height: not counted
+
+                Globals.StoredBodyReadCountHeight = Gate;
+                var counted = await BlockUnits(sale, Gate);
+                Assert.True(counted > 0);
+                Assert.Equal(counted, await BlockUnits(sale, Gate));                           // the same every time it is judged
+                Assert.Equal(counted, LedgerIntegrityRules.StoredReadUnitsAsJudged(sale, Gate)); // and as the producer counts it
+            }
+            finally { Globals.StoredBodyReadCountHeight = prior; }
+        }
+
+        /// <summary>
+        /// From StoredBodyReadCountHeight the stored code the V1 check reads (VbtcV1Frozen, for any transaction naming a stored
+        /// contract, here a burn) counts toward the block's read work: the same for a fresh read and for the answer kept, and as
+        /// the producer counts it, which takes such a transaction as one that may read contract code. Not below the height.
+        /// </summary>
+        [Fact]
+        public async Task FromTheHeight_TheV1ChecksStoredRead_CountsTowardTheBlock_AsTheProducerCountsIt()
+        {
+            var prior = (Globals.StoredBodyReadCountHeight, Globals.VbtcV1RetirementHeight);
+            try
+            {
+                var uid = NewUid();
+                Stored(VbtcTestContracts.BuildContractData(uid, _minter.Address, new List<SmartContractFeatures> { Royalty() }, name: "Plain"), uid, _owner.Address);
+                var burn = Burn(uid);
+                TipAtGate();
+                Globals.VbtcV1RetirementHeight = 1;
+
+                Globals.StoredBodyReadCountHeight = Gate;
+                var counted = await BlockUnits(burn, Gate);                                   // a fresh read
+                Assert.True(counted > 0);
+                Assert.Equal(counted, await BlockUnits(burn, Gate));                           // the answer kept: the same units
+                Assert.Equal(counted, LedgerIntegrityRules.StoredReadUnitsAsJudged(burn, Gate)); // and as the producer counts it
+                Assert.True(LedgerIntegrityRules.MayReadContractCode(burn, Gate));
+
+                Globals.StoredBodyReadCountHeight = Gate + 1;                                  // below the height: not counted
+                Assert.Equal(0, await BlockUnits(burn, Gate));
+                Assert.False(LedgerIntegrityRules.MayReadContractCode(burn, Gate));
+            }
+            finally { (Globals.StoredBodyReadCountHeight, Globals.VbtcV1RetirementHeight) = prior; }
+        }
+
+        /// <summary>A timeless body whose features are built up by doubling and then end in one that is not a number: its read works, then fails.</summary>
+        private string FailingAfterWork(string uid, int doublings)
+        {
+            var source = NEW29_ContractCodeTests.Source(VbtcTestContracts.BuildContractData(uid, _minter.Address, new List<SmartContractFeatures> { Royalty() }, name: "Failing")).Replace("\r\n", "\n");
+            var at = source.IndexOf("let Features = ", StringComparison.Ordinal);
+            Assert.True(at >= 0);
+            var end = source.IndexOf('\n', at);
+            var features = "var Features = \"1\"\n" + string.Concat(Enumerable.Repeat("Features = Features + \":\" + Features\n", doublings)) + "Features = Features + \":x\"\n";
+            return NEW29_ContractCodeTests.Body(source.Substring(0, at) + features + source.Substring(end + 1));
+        }
+
+        /// <summary>
+        /// A stored body can read for a long while and then fail (a feature that is not a number). From StoredBodyReadCountHeight
+        /// the work such a failed read spent counts toward the block as a finished read's: for the V1 check (a burn naming the
+        /// contract) and for the rewrite rules' read (an evolve of it), each time it is judged, and as the producer counts it.
+        /// </summary>
+        [Fact]
+        public async Task FromTheHeight_AFailedStoredRead_CountsTheWorkItSpent()
+        {
+            var prior = (Globals.StoredBodyReadCountHeight, Globals.VbtcV1RetirementHeight);
+            try
+            {
+                var uid = NewUid();
+                Stored(FailingAfterWork(uid, 4), uid, _owner.Address);                         // within the read's limits: it fails on the feature
+                TipAtGate();
+                Globals.VbtcV1RetirementHeight = 1;
+                Globals.StoredBodyReadCountHeight = Gate;
+                foreach (var tx in new[] { Burn(uid), Evolve(uid, FailingAfterWork(uid, 1)) })
+                {
+                    var counted = await BlockUnits(tx, Gate);
+                    Assert.Equal(counted, await BlockUnits(tx, Gate));                           // read again, counted again
+                    Globals.StoredBodyReadCountHeight = Gate + 1;                                // what the block counts without stored reads (a carried body's)
+                    var carriedOnly = await BlockUnits(tx, Gate);
+                    Globals.StoredBodyReadCountHeight = Gate;
+                    Assert.True(counted > carriedOnly, "the failed read's work was not counted");
+                    if (tx.TransactionType == TransactionType.NFT_TX && tx.Data!.Contains("Evolve()"))
+                        Assert.False((await InBlock(tx, Gate)).Item1);                          // an unreadable stored body refuses the rewrite: in no block
+                    else
+                        Assert.Equal(counted - carriedOnly, LedgerIntegrityRules.StoredReadUnitsAsJudged(tx, Gate));   // a burn stays valid: as the producer counts it
+                }
+            }
+            finally { (Globals.StoredBodyReadCountHeight, Globals.VbtcV1RetirementHeight) = prior; }
+        }
+
+        /// <summary>
+        /// From StoredReadOncePerBlockHeight a stored body is read once in a block, whichever transactions and contracts name it:
+        /// a later V1 check there takes the first read's answer, a failed read's too. A block of transactions naming a body that
+        /// reads for a while and then fails runs that read once and counts it once. Below the height each ran it and counted it.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task AStoredBodyNamedAcrossABlock_IsReadOnce_AFailedReadToo_FromTheHeight(bool rule)
+        {
+            var prior = (Globals.StoredBodyReadCountHeight, Globals.VbtcV1RetirementHeight, Globals.StoredReadOncePerBlockHeight);
+            try
+            {
+                var uid = NewUid();
+                var other = NewUid();
+                var body = FailingAfterWork(uid, 4);
+                Stored(body, uid, _owner.Address);
+                Stored(body, other, _owner.Address);                                            // another contract with the same code
+                TipAtGate();
+                Globals.VbtcV1RetirementHeight = 1;
+                Globals.StoredBodyReadCountHeight = Gate;
+                Globals.StoredReadOncePerBlockHeight = rule ? Gate : long.MaxValue;
+                var one = await BlockUnits(Burn(uid), Gate);                                   // one read, outside a block's scope
+                Assert.True(one > 0);
+
+                var runs = 0;
+                SmartContractMain.DecompileForTests = text => { if (text == body) Interlocked.Increment(ref runs); };
+                async Task<(int Runs, long Units)> Block(params Transaction[] txs)
+                {
+                    runs = 0;
+                    using var block = ContractReadWork.BeginBlock();
+                    foreach (var tx in txs) await InBlock(tx, Gate);
+                    return (runs, block.Units);
+                }
+                var single = await Block(Burn(uid));                                           // every check's read of the body, once
+                Assert.Equal(one, single.Units);
+                var three = await Block(Burn(uid), Burn(other), Burn(uid));
+                Assert.Equal(rule ? single.Runs : 3 * single.Runs, three.Runs);                 // from the height no check runs it again
+                Assert.Equal(rule ? one : 3 * one, three.Units);
+            }
+            finally
+            {
+                SmartContractMain.DecompileForTests = null;
+                (Globals.StoredBodyReadCountHeight, Globals.VbtcV1RetirementHeight, Globals.StoredReadOncePerBlockHeight) = prior;
+            }
+        }
+
+        /// <summary>
+        /// The producer sizes a sale completion's stored read from the sold contract's header, which carries its code, and not
+        /// from its full state, which builds every ledger row the contract has (a vault's whole ledger). The units are the
+        /// ones the block counts.
+        /// </summary>
+        [Fact]
+        public async Task TheProducersSizingOfASaleCompletion_ReadsTheSoldContractsHeader_AndCountsWhatTheBlockCounts()
+        {
+            var prior = Globals.StoredBodyReadCountHeight;
+            var priorHook = SmartContractStateTrei.HeaderReadForTests;
+            try
+            {
+                var uid = NewUid();
+                Stored(EvolvingWithRoyalty(uid, "for sale"), uid, _minter.Address, listed: true);
+                var sale = SaleComplete(uid);
+                TipAtGate();
+                Globals.StoredBodyReadCountHeight = Gate;
+                var counted = await BlockUnits(sale, Gate);
+
+                var headerReads = new List<string>();
+                SmartContractStateTrei.HeaderReadForTests = headerReads.Add;
+                Assert.Equal(counted, LedgerIntegrityRules.StoredReadUnitsAsJudged(sale, Gate));
+                Assert.Contains(uid, headerReads);
+            }
+            finally
+            {
+                SmartContractStateTrei.HeaderReadForTests = priorHook;
+                Globals.StoredBodyReadCountHeight = prior;
+            }
+        }
+
+        /// <summary>
+        /// The rewrite rules read a stored body's features and keep what they read by the body's digest: from the height the
+        /// read's units count toward the block whether this node read the body or answered from what it kept, so a node
+        /// that read it before sums the block as one that never did. The producer counts the same.
+        /// </summary>
+        [Fact]
+        public async Task FromTheHeight_ARewritesStoredFeatureRead_CountsTheSame_WhetherReadOrKept()
+        {
+            var prior = Globals.StoredBodyReadCountHeight;
+            try
+            {
+                var uid = NewUid();
+                Stored(EvolvingWithRoyalty(uid, "first"), uid, _owner.Address);
+                var evolve = Evolve(uid, EvolvingWithRoyalty(uid, "evolved"));
+                TipAtGate();
+
+                Globals.StoredBodyReadCountHeight = Gate + 1;
+                LedgerIntegrityRules.ForgetStoredFeatureReads();
+                var carriedOnly = await BlockUnits(evolve, Gate);
+
+                Globals.StoredBodyReadCountHeight = Gate;
+                LedgerIntegrityRules.ForgetStoredFeatureReads();
+                var read = await BlockUnits(evolve, Gate);                                     // the stored body read
+                var kept = await BlockUnits(evolve, Gate);                                     // answered from what was kept
+                Assert.True(read > carriedOnly);
+                Assert.Equal(read, kept);
+
+                LedgerIntegrityRules.ForgetStoredFeatureReads();
+                Assert.Equal(read - carriedOnly, LedgerIntegrityRules.StoredReadUnitsAsJudged(evolve, Gate));
+            }
+            finally { Globals.StoredBodyReadCountHeight = prior; }
+        }
+
+        /// <summary>
+        /// A block whose carried bodies fit the cap but whose stored reads take it past is refused from the height, whether
+        /// this node had kept the stored bodies' features (warm) or reads them now (cold); the producer takes only what fits,
+        /// and the set it takes is within the cap.
+        /// </summary>
+        [Fact]
+        public async Task FromTheHeight_StoredReadsPastTheBlockCap_RefuseTheBlock_AndTheProducerTakesWhatFits()
+        {
+            var prior = (Globals.StoredBodyReadCountHeight, Globals.ContractBlockReadBudgetHeight, Globals.MaxBlockContractReadWork);
+            try
+            {
+                Globals.ContractBlockReadBudgetHeight = Gate;
+                TipAtGate();
+                var uids = Enumerable.Range(0, 2).Select(_ => NewUid()).ToList();
+                foreach (var uid in uids) Stored(EvolvingWithRoyalty(uid, "first"), uid, _owner.Address);
+                var evolves = uids.Select(uid => Evolve(uid, EvolvingWithRoyalty(uid, "evolved"))).ToList();
+
+                async Task<long> BlockOf(IEnumerable<Transaction> txs)
+                {
+                    using var block = VerifiedXCore.Trillium.ContractReadWork.Begin();
+                    foreach (var tx in txs) await InBlock(tx, Gate);
+                    return block.Units;
+                }
+
+                Globals.StoredBodyReadCountHeight = Gate + 1;
+                var carried = await BlockOf(evolves);                                        // the carried bodies alone
+                Globals.StoredBodyReadCountHeight = Gate;
+                foreach (var warm in new[] { false, true })
+                {
+                    if (!warm) LedgerIntegrityRules.ForgetStoredFeatureReads();
+                    var total = await BlockOf(evolves);
+                    Assert.True(total > carried);
+                    Globals.MaxBlockContractReadWork = (carried + total) / 2;                // the carried fit, the stored reads take it past
+                    Assert.Null(LedgerIntegrityRules.CarriedReadOverBlockBudget(carried, Gate));
+                    Assert.StartsWith(LedgerIntegrityRules.CarriedReadOverBudget, LedgerIntegrityRules.CarriedReadOverBlockBudget(total, Gate));
+
+                    if (!warm) LedgerIntegrityRules.ForgetStoredFeatureReads();
+                    var taken = LedgerIntegrityRules.WithinContractReadBudget(evolves, Gate);
+                    Assert.Single(taken);
+                    Assert.Null(LedgerIntegrityRules.CarriedReadOverBlockBudget(await BlockOf(taken), Gate));
+                    Globals.MaxBlockContractReadWork = prior.MaxBlockContractReadWork;
+                }
+            }
+            finally { (Globals.StoredBodyReadCountHeight, Globals.ContractBlockReadBudgetHeight, Globals.MaxBlockContractReadWork) = prior; }
+        }
+
+        /// <summary>
+        /// A completion is read against the stored body only once the sale is shown to be its sender's: one from anyone but
+        /// the buyer the listing names is refused on the listing alone, at admission and in a block, and the body is never
+        /// run for it. The buyer's own completion still reads it (and is refused here for what the body costs).
+        /// </summary>
+        [Fact]
+        public async Task ACompletionFromAnyoneButTheListedBuyer_IsRefusedBeforeTheStoredBodyIsRead()
+        {
+            var uid = NewUid();
+            var body = Grown(uid, 8, fromDate: _now - 3600);
+            Stored(body, uid, _minter.Address, listed: true); // listed for _owner
+            var stranger = NewKey();
+            StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = stranger.Address, Balance = 1000M, Nonce = 0 });
+            var reads = 0;
+            SmartContractMain.DecompileForTests = text => { if (text == body) Interlocked.Increment(ref reads); };
+            try
+            {
+                TipAtGate();
+                var (ok, why) = await Admit(SaleCompleteFrom(uid, stranger));
+                Assert.False(ok);
+                Assert.Contains("not locked for you", why);
+                var (okBlock, whyBlock) = await InBlock(SaleCompleteFrom(uid, stranger), Gate);
+                Assert.False(okBlock);
+                Assert.Contains("not locked for you", whyBlock);
+                Assert.Equal(0, reads);
+
+                var (okBuyer, whyBuyer) = await Admit(SaleComplete(uid));
+                Assert.False(okBuyer);
+                Assert.StartsWith(Refused, whyBuyer);
+                Assert.True(reads > 0);
+            }
+            finally { SmartContractMain.DecompileForTests = null; }
         }
 
         /// <summary>
@@ -430,5 +737,84 @@ namespace VerifiedXCore.Tests
             }
             Assert.False(ContractReadScope.IsOpen);
         }
+
+        /// <summary>
+        /// Work an API request starts (a validator's block loop begun from a request, say) keeps a copy of the request's flow.
+        /// Once the request's scope is disposed that work reads with no budget, as every other node does, even when a read
+        /// within the request was stopped; before, it read within the request's budget for good, and every read after a stop
+        /// failed. While the scope is open, the work still counts against it.
+        /// </summary>
+        [Fact]
+        public async Task WorkStartedWithinARequest_ReadsWithoutItsBudget_OnceTheRequestEnds()
+        {
+            var grown = Grown(NewUid(), 8, fromDate: null);
+            var requestEnded = new TaskCompletionSource();
+            var looked = new TaskCompletionSource();
+            Task<(bool OpenDuring, bool OpenAfter, int Features)> work;
+            using (var request = ContractReadScope.Begin(Gate))
+            {
+                Assert.Throws<ContractReadLimitException>(() => SmartContractMain.GenerateSmartContractInMemory(grown));
+                Assert.NotNull(request.Stopped);
+                work = Task.Run(async () =>
+                {
+                    var openDuring = ContractReadScope.IsOpen;
+                    looked.SetResult();
+                    await requestEnded.Task;
+                    return (openDuring, ContractReadScope.IsOpen, SmartContractMain.GenerateSmartContractInMemory(grown).Features.Count);
+                });
+                await looked.Task;                                                         // the work has looked while the request runs
+            }
+            requestEnded.SetResult();
+            var (openDuring, openAfter, features) = await work;
+            Assert.True(openDuring);
+            Assert.False(openAfter);
+            Assert.Equal(256, features);
+
+            // A read budget begun inside a judgment and closed is not counted against either.
+            Task<bool> later;
+            var budgetClosed = new TaskCompletionSource();
+            using (ContractReadBudget.Begin())
+                later = Task.Run(async () => { await budgetClosed.Task; return ContractReadBudget.Active == null; });
+            budgetClosed.SetResult();
+            Assert.True(await later);
+        }
+
+        /// <summary>
+        /// Block validation and apply read with no budget of a request the work may have been started from: within them the
+        /// flow's scope is suspended (each transaction's judgment opens its own), so a stopped request scope stops nothing.
+        /// </summary>
+        [Fact]
+        public void BlockValidationAndApply_SuspendTheFlowsReadScope_AtTheirEntry()
+        {
+            var grown = Grown(NewUid(), 8, fromDate: null);
+            using (var request = ContractReadScope.Begin(Gate))
+            {
+                Assert.Throws<ContractReadLimitException>(() => SmartContractMain.GenerateSmartContractInMemory(grown));
+                using (ContractReadScope.Suspend())
+                {
+                    Assert.False(ContractReadScope.IsOpen);
+                    Assert.Equal(256, SmartContractMain.GenerateSmartContractInMemory(grown).Features.Count);
+                }
+                Assert.True(ContractReadScope.IsOpen);
+            }
+
+            static string Body(string file, string signature)
+            {
+                var source = File.ReadAllText(Path.Combine(RepoRoot(), "VerifiedXCore", file));
+                var at = source.IndexOf(signature, StringComparison.Ordinal);
+                Assert.True(at >= 0, $"{signature} not found in {file}");
+                return source.Substring(at, Math.Min(900, source.Length - at));
+            }
+            foreach (var (file, signature) in new[]
+                     {
+                         (Path.Combine("Data", "StateData.cs"), "public static async Task<bool> UpdateTreis(Block block)"),
+                         (Path.Combine("Services", "BlockValidatorService.cs"), "public static async Task<bool> ValidateBlock(Block block,"),
+                         (Path.Combine("Services", "BlockValidatorService.cs"), "public static async Task<bool> ValidateBlockForTask(Block block,"),
+                     })
+                Assert.Contains("ContractReadScope.Suspend()", Body(file, signature));
+        }
+
+        private static string RepoRoot([System.Runtime.CompilerServices.CallerFilePath] string thisFile = "") =>
+            Path.GetFullPath(Path.Combine(Path.GetDirectoryName(thisFile)!, ".."));
     }
 }

@@ -32,8 +32,13 @@ namespace VerifiedXCore.Tests
         {
             ["Services/TransactionValidatorService.cs"] = new()
             {
-                // Who may send a pool unlock, an exit to Bitcoin, and an exit's completion or failure: the committee's members
-                // less those slashed by a block below the height, which the chain carries.
+                // Who may send a pool unlock, and (in one check before the exit branches) an exit to Bitcoin and an exit's
+                // completion or failure: the committee's members less those slashed by a block below the height, which the
+                // chain carries. The third: whether one of those four kinds naming more contracts than the count is from such
+                // a member (ContractsNamedRefusal), the same set the two checks above judge its sender by. Its refusal is the
+                // committee check's own (SubmitterNotInCommitteeReason / CommitteeUnavailableReason), so a node behind on its
+                // record reads it as a committee refusal, asks for a newer record and judges the block again
+                // (BlockValidatorService.NoteCommitteeRefusal).
                 ["CountingCommitteeForHeight"] = 3,
             },
             ["Services/BlockValidatorService.cs"] = new()
@@ -72,9 +77,10 @@ namespace VerifiedXCore.Tests
             {
                 // The committee as the chain carried it. Only the store's pure checks of a record's own fields and
                 // signatures (a run's records, and an election or seed reset the run that starts the chain keeps), and a
-                // name: nothing this node holds.
+                // name: nothing this node holds. And the hash of the anchor the release ships (ShippedAnchor), a constant
+                // of the release, the same on every node.
                 ["CasterMembershipStore.BootstrapResetChangeType"] = 2,
-                ["CasterMembershipStore.ComputeRecordHash"] = 2,
+                ["CasterMembershipStore.ComputeRecordHash"] = 3,
                 ["CasterMembershipStore.FieldHoldingTheSeparator"] = 2,
                 ["CasterMembershipStore.ValidateSuccessor"] = 1,
                 ["CasterMembershipStore.ValidateBootstrapReset"] = 1,

@@ -71,7 +71,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             {
                 if (!string.IsNullOrEmpty(Globals.ValidatorAddress)) return Globals.ValidatorAddress;
                 var last = LastValidatorAddress();
-                var filed = FrostValidatorKeyStore.Filings().Select(k => k.ValidatorAddress).Distinct(StringComparer.Ordinal).ToList();
+                var filed = FiledAddresses();
                 var wallet = WalletAddresses();
                 // A node with no address of its own (no wallet, no shares) is answered without reading the keys.
                 if (string.IsNullOrEmpty(last) && filed.Count == 0 && wallet.Count == 0) return "";
@@ -85,6 +85,26 @@ namespace VerifiedXCore.Bitcoin.FROST
                 }
                 return "";
             }
+        }
+
+        private static (List<string> Addresses, object? Store, int Records, DateTime At)? _filed;
+
+        /// <summary>
+        /// The addresses this node's shares are filed under: worked out again when a share is added, or every ten minutes.
+        /// Read on every use of <see cref="Current"/> by a key holder that has stopped validating (and by the checks of
+        /// whether it holds a share to sign with), a read of every share filed each time grew with every ceremony any
+        /// funded leader ran that named this node.
+        /// </summary>
+        internal static List<string> FiledAddresses()
+        {
+            var store = DbContext.DB_vBTC;
+            var records = FrostValidatorKeyStore.RecordCount();
+            var cached = _filed;
+            if (cached != null && ReferenceEquals(cached.Value.Store, store) && cached.Value.Records == records && DateTime.UtcNow - cached.Value.At < RecordedFor)
+                return cached.Value.Addresses;
+            var addresses = FrostValidatorKeyStore.Filings().Select(k => k.ValidatorAddress).Distinct(StringComparer.Ordinal).ToList();
+            _filed = (addresses, store, records, DateTime.UtcNow);
+            return addresses;
         }
 
         /// <summary>The addresses of this node's own wallet. Replaceable for tests.</summary>
@@ -139,23 +159,22 @@ namespace VerifiedXCore.Bitcoin.FROST
         public static bool HoldsLiveKey(string? address) => !string.IsNullOrEmpty(address) && LiveHolders().Contains(address);
 
         /// <summary>
-        /// Whether this node holds a share it can still be asked to sign with as a key holder: one filed under the
-        /// address it is a holder as, of a recorded key that still holds coins. With an encrypted wallet the share is
-        /// sealed under the wallet password and opens only while the password is in memory, so a node that no longer
-        /// validates keeps the password for as long as this holds, as a validator keeps it. Once none of its keys holds
-        /// coins there is nothing to sign for, and its wallet locks again like any other. With <paramref name="fresh"/>
-        /// the keys' coins are read now.
+        /// Whether this node holds a share it can be asked to sign with as a key holder: one filed under the address it is
+        /// a holder as, of a recorded vault key, current or retired, whether or not the key holds coins now. Bitcoin can be
+        /// paid to a key's address at any time, even after its sweep, and only its holders can move it. With an encrypted
+        /// wallet the share is sealed under the wallet password and opens only while the password is in memory, so a node
+        /// that no longer validates keeps the password for as long as this holds, as a validator keeps it.
         /// </summary>
-        public static bool HoldsAShareToSignWith(bool fresh = false)
+        public static bool HoldsAShareToSignWith()
         {
             var me = Current;
-            return !string.IsNullOrEmpty(me) && LiveHolders(fresh).Contains(me) && FrostValidatorKeyStore.Filings().Any(f => string.Equals(f.ValidatorAddress, me, StringComparison.Ordinal));
+            return !string.IsNullOrEmpty(me) && RecordedHolders().Contains(me) && FiledAddresses().Contains(me, StringComparer.Ordinal);
         }
 
         /// <summary>Tests only: forgets what is in memory (as a restart does); with <paramref name="onDisk"/>, the stopped address too.</summary>
         internal static void ForgetForTests(bool onDisk = false)
         {
-            _lastValidatorAddress = null; _live = null; _recorded = null;
+            _lastValidatorAddress = null; _live = null; _recorded = null; _filed = null;
             if (onDisk) try { Rows()?.DeleteAll(); } catch { }
         }
     }

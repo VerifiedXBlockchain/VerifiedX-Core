@@ -1,0 +1,328 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading.Tasks;
+using VerifiedXCore.Bitcoin.Attestation;
+using VerifiedXCore.Services;
+using VerifiedXCore.Extensions;
+using Xunit;
+
+namespace VerifiedXCore.Tests
+{
+    /// <summary>The stalled-report outage rule from StalledReportEvidenceHeight.</summary>
+    public partial class BtcAttest27_AttestationOutageTests
+    {
+        /// <summary>Runs <paramref name="body"/> with the rule in force from <paramref name="from"/>.</summary>
+        private static async Task WithEvidenceRule(long from, Func<Task> body)
+        {
+            var prior = Globals.StalledReportEvidenceHeight;
+            Globals.StalledReportEvidenceHeight = from;
+            try { await body(); }
+            finally { Globals.StalledReportEvidenceHeight = prior; }
+        }
+
+        /// <summary>
+        /// From the rule a Merkle proof sibling has one spelling: a report whose sibling carries an uppercase letter is
+        /// refused, stalled or with its quorum, and the same report as honest builders write it is taken. Below the rule the
+        /// uppercase one is still taken (blocks already made replay as before).
+        /// </summary>
+        [Fact]
+        public async Task FromTheRule_AProofSiblingSpelledInUppercase_IsRefused()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1);
+            var at = Deposited(vault.Script);
+
+            BtcReport Respelled()
+            {
+                var report = ReportOf(at);
+                var ev = report.Events.First(e => e.Branch is { Count: > 0 });
+                ev.Branch![0] = ev.Branch[0].ToUpperInvariant();
+                return report;
+            }
+
+            await WithEvidenceRule(Tip + 1, async () =>
+            {
+                await Refused(Stalled(Respelled(), Honest), "lowercase hex");
+                await Refused(Signed(Respelled(), _seats.Take(5)), "lowercase hex");
+                var coinbase = ReportOf(at);
+                coinbase.CoinbaseBranch![0] = coinbase.CoinbaseBranch[0].ToUpperInvariant();
+                await Refused(Stalled(coinbase, Honest), "lowercase hex");
+                Assert.True((await Verify(Stalled(ReportOf(at), Honest), Tip + 1)).Item1);
+            });
+
+            await WithEvidenceRule(long.MaxValue, async () => await Mine(Stalled(Respelled(), Honest)));
+        }
+
+        private static BtcReportOutage.StalledReportRow? Record(string hash) =>
+            BtcAttestStore.Db.GetCollection<BtcReportOutage.StalledReportRow>(BtcReportOutage.StalledReports).FindById(hash);
+
+        private static IEnumerable<string> Addresses(IEnumerable<V> seats) => seats.Select(s => s.Address).OrderBy(a => a, StringComparer.Ordinal);
+
+        /// <summary>A Bitcoin block paying the vault twice, buried; returns its height.</summary>
+        private long DepositedTwice(NBitcoin.Script vault)
+        {
+            var at = _btc.Mine(Pay(vault, 40_000), Pay(vault, 50_000));
+            _btc.MineEmpty(BtcAttestRules.Depth);
+            return at;
+        }
+
+        /// <summary>
+        /// Three signers record first a final report of a block that leaves out one of its two vault events. The honest report of
+        /// the same block is recorded after it, shows the first one incomplete, and its signers take part: at the change point
+        /// the three are suspended and no honest seat is. Under the old rule the honest report was refused as a second record
+        /// of the block, and the honest seats were the ones suspended.
+        /// </summary>
+        [Fact]
+        public async Task AFirstRecordThatLeavesOutAnEventOfItsOwnBlock_KeepsNoHonestRecordOut_AndEarnsItsSignersNothing() =>
+            await WithEvidenceRule(H1, async () =>
+            {
+                await Start();
+                var vault = await CreateVault(H1 + 1);
+                var at = DepositedTwice(vault.Script);
+                var full = ReportOf(at);
+                Assert.Equal(2, full.Events.Count);
+                var squat = ReportOf(at);
+                squat.Events.RemoveAt(1);
+
+                await Mine(Stalled(squat, Withholders));
+                await Mine(Stalled(full, Honest));
+
+                Assert.True(Record(squat.Hash())!.Incomplete);
+                Assert.False(Record(full.Hash())!.Incomplete);
+                Assert.Equal(Addresses(Honest), BtcReportOutage.At(Tip + Globals.AttestationOutageBlocks)!.TookPart.OrderBy(a => a, StringComparer.Ordinal));
+
+                await AdvanceTo(First);
+                foreach (var w in Withholders) Assert.Equal(SeatState.Suspended, StateOf(w));
+                foreach (var h in Honest) Assert.Equal(SeatState.Seat, StateOf(h));
+            });
+
+        /// <summary>A majority short of the quorum records first a report that leaves an event out: the honest record is still taken.</summary>
+        [Fact]
+        public async Task AMajorityThatRecordsFirst_CannotBenchTheHonestSigners() =>
+            await WithEvidenceRule(H1, async () =>
+            {
+                await Start();
+                var vault = await CreateVault(H1 + 1);
+                var at = DepositedTwice(vault.Script);
+                var squat = ReportOf(at);
+                squat.Events.RemoveAt(0);
+                var majority = _seats.Skip(3).ToList();   // four of seven, one short of the five a report needs
+                var honest = _seats.Take(3).ToList();
+
+                await Mine(Stalled(squat, majority));
+                await Mine(Stalled(ReportOf(at), honest));
+
+                Assert.True(Record(squat.Hash())!.Incomplete);
+                await AdvanceTo(First);
+                foreach (var m in majority) Assert.Equal(SeatState.Suspended, StateOf(m));
+                foreach (var h in honest) Assert.Equal(SeatState.Seat, StateOf(h));
+            });
+
+        /// <summary>
+        /// A seat whose signature comes later takes part: on the same report it is added to the record; under a later epoch its
+        /// report of the same block is recorded beside the first. Neither is refused as a second record of the block.
+        /// </summary>
+        [Fact]
+        public async Task ASeatThatSignsLater_TakesPart_OnTheSameReportOrUnderALaterEpoch() =>
+            await WithEvidenceRule(H1, async () =>
+            {
+                await Start();
+                var vault = await CreateVault(H1 + 1);
+                var at = Deposited(vault.Script);
+                var report = ReportOf(at);
+                var first = _seats.Take(2).ToList();
+
+                await Mine(Stalled(report, first));
+                var again = ReportOf(at);
+                Assert.Equal(report.Hash(), again.Hash());
+                await Mine(Stalled(again, first.Append(_seats[2])));             // the same report with one more signer
+                Assert.Equal(Addresses(_seats.Take(3)), Record(report.Hash())!.Signers);
+
+                await AdvanceTo(H1 + BtcAttestRules.EpochBlocks);                // a new epoch: a seat signs the block's report under it
+                var later = ReportOf(at);
+                Assert.NotEqual(report.Hash(), later.Hash());
+                await Mine(Stalled(later, new[] { _seats[3] }));
+                Assert.NotNull(Record(later.Hash()));
+
+                var outage = BtcReportOutage.At(Tip + Globals.AttestationOutageBlocks)!;
+                Assert.Equal(Addresses(_seats.Take(4)), outage.TookPart.OrderBy(a => a, StringComparer.Ordinal));
+            });
+
+        /// <summary>
+        /// A seat that took part already brings nothing a record needs: its next stalled report is refused before it is verified
+        /// (a bad signature does not change the answer), and one that a record already shows leaving out an event is refused.
+        /// </summary>
+        [Fact]
+        public async Task AReportFromSeatsThatTookPartAlready_OrOneShownIncomplete_IsRefusedBeforeItIsVerified() =>
+            await WithEvidenceRule(H1, async () =>
+            {
+                await Start();
+                var vault = await CreateVault(H1 + 1);
+                var at = DepositedTwice(vault.Script);
+                await Mine(Stalled(ReportOf(at), Honest));
+
+                var again = ReportOf(at);
+                again.Events.RemoveAt(1);
+                var tx = Stalled(again, Honest);
+                await Refused(tx, "taken part already");
+                var broken = ReportOf(at);
+                broken.Events.RemoveAt(0);
+                broken.Signatures = Honest.Select(h => new BtcReportSignature { ValidatorAddress = h.Address, Signature = "not a signature" }).ToList();
+                await Refused(BtcAttestTxValidator.Create(Models.TransactionType.VBTC_V2_BTC_STALLED_REPORT, broken.ToCanonicalJson()), "taken part already");
+
+                var omitting = ReportOf(at);
+                omitting.Events.RemoveAt(0);
+                await Refused(Stalled(omitting, Withholders), "leaves out a vault event");
+            });
+
+        /// <summary>
+        /// A vault created after an honest record, whose deposit sits in a block the record said held nothing, does not make the
+        /// record incomplete: when it was recorded no node watched that vault. Its signers keep their credit.
+        /// </summary>
+        [Fact]
+        public async Task AVaultRegisteredAfterARecord_DoesNotMakeItIncomplete() =>
+            await WithEvidenceRule(H1, async () =>
+            {
+                await Start();
+                var vault = await CreateVault(H1 + 1);
+                var laterAddress = NewTaprootAddress();
+                var early = _btc.Mine(Pay(ScriptOf(laterAddress), 60_000));        // paid before its vault exists on VFX
+                var at = Deposited(vault.Script);
+                Assert.True(early < at);
+                var honest = ReportOf(at);
+                await Mine(Stalled(honest, Honest));
+
+                await CreateVault(Tip + 1, laterAddress);                          // watched from a block below the record's
+                var backdated = ReportOf(early);
+                Assert.NotEmpty(backdated.Events);
+                await Mine(Stalled(backdated, new[] { _seats[4] }));
+
+                Assert.False(Record(honest.Hash())!.Incomplete);
+                Assert.Contains(Honest.First().Address, BtcReportOutage.At(Tip + Globals.AttestationOutageBlocks)!.TookPart);
+            });
+
+        /// <summary>
+        /// An endorsement counts only under the record's own epoch, where it is a signature the report could carry: one filed
+        /// under a later epoch's set earns its seat nothing, though the old rule credited it.
+        /// </summary>
+        [Fact]
+        public async Task AnEndorsementUnderAnotherEpoch_EarnsNoCredit() =>
+            await WithEvidenceRule(H1, async () =>
+            {
+                await Start();
+                var vault = await CreateVault(H1 + 1);
+                var report = ReportOf(Deposited(vault.Script));
+                var epoch = report.SignerEpoch;
+                await Mine(Stalled(report, _seats.Take(3)));
+                await Apply(Tip + 1, Heartbeat(_seats[3], epoch, report.Hash()));          // under the report's epoch
+                await AdvanceTo(H1 + BtcAttestRules.EpochBlocks);
+                Assert.True(Epoch > epoch);
+                await Apply(Tip + 1, Heartbeat(_seats[4], Epoch, report.Hash()));          // under the next epoch's set
+                Assert.Contains(_seats[4].Address, BtcAttestStore.SignerSet(Epoch)!.Endorsements!.Keys);
+
+                var tookPart = BtcReportOutage.At(Tip + Globals.AttestationOutageBlocks)!.TookPart;
+                Assert.Contains(_seats[3].Address, tookPart);
+                Assert.DoesNotContain(_seats[4].Address, tookPart);
+            });
+
+        /// <summary>
+        /// The mempool holds one stalled report of a block: a variant that brings no more signers with no credit yet is refused
+        /// before it is verified (broken signatures get the mempool's answer), one that brings more is taken and the held one
+        /// goes, and a report of another block waits beside it.
+        /// </summary>
+        [Fact]
+        public async Task TheMempool_HoldsOneStalledReportOfABlock_ReplacedOnlyByOneBringingMoreSigners() =>
+            await WithEvidenceRule(H1, async () =>
+            {
+                await Start();
+                var vault = await CreateVault(H1 + 1);
+                var at = DepositedTwice(vault.Script);
+                var later = Deposited(vault.Script);
+                var pool = VerifiedXCore.Data.TransactionData.GetPool();
+
+                var squat = ReportOf(at);
+                squat.Events.RemoveAt(1);
+                var held = Stalled(squat, _seats.Skip(5));                                   // two signers
+                Assert.True((await TransactionValidatorService.VerifyTX(held)).Item1);
+                pool.InsertSafe(held);
+
+                var variant = ReportOf(at);
+                variant.Events.RemoveAt(0);
+                variant.Signatures = _seats.Skip(3).Take(2).Select(v => new BtcReportSignature { ValidatorAddress = v.Address, Signature = "not a signature" }).ToList();
+                var (taken, why) = await TransactionValidatorService.VerifyTX(BtcAttestTxValidator.Create(Models.TransactionType.VBTC_V2_BTC_STALLED_REPORT, variant.ToCanonicalJson()));
+                Assert.False(taken);
+                Assert.Contains("already in the mempool", why);
+
+                var honest = Stalled(ReportOf(at), Honest);                                  // four signers
+                Assert.True((await TransactionValidatorService.VerifyTX(honest)).Item1);
+                Assert.Null(BtcAttestTxValidator.FirstCopyRefusal(honest));
+                pool.InsertSafe(honest);
+                BtcAttestTxValidator.DropCopiesReplacedBy(honest);
+                Assert.Null(pool.FindOne(x => x.Hash == held.Hash));
+
+                var otherBlock = Stalled(ReportOf(later), Honest);                           // says the first block was empty: another covering
+                Assert.Null(BtcAttestTxValidator.FirstCopyRefusal(otherBlock));
+            });
+
+        private static List<Models.Transaction> BlockLane(params Models.Transaction[] pool)
+        {
+            foreach (var tx in pool) tx.TransactionRating = Models.TransactionRating.A;
+            return BtcAttestBlockRules.KeepOnePerBlock(VerifiedXCore.Utilities.MempoolSizeUtility.SizeMempoolDown(pool.ToList()))
+                .Where(t => BtcAttestTx.IsAttestationType(t.TransactionType)).ToList();
+        }
+
+        /// <summary>
+        /// A block takes a waiting report or rewind ahead of any stalled report, however the stalled one is timed; between two
+        /// stalled reports it takes the one bringing more signers with no credit yet; a lone stalled report is still taken.
+        /// </summary>
+        [Fact]
+        public async Task ABlockTakesTheQuorumReportFirst_AndAmongStalledOnesTheOneBringingMoreSigners() =>
+            await WithEvidenceRule(H1, async () =>
+            {
+                await Start();
+                var vault = await CreateVault(H1 + 1);
+                var at = DepositedTwice(vault.Script);
+
+                var quorum = Signed(ReportOf(at), _seats.Take(5));
+                var squat = ReportOf(at);
+                squat.Events.RemoveAt(1);
+                squat.Signatures = _seats.Skip(5).Select(v => Sign(v, squat)).ToList();
+                var backdated = BtcAttestTxValidator.Create(Models.TransactionType.VBTC_V2_BTC_STALLED_REPORT, squat.ToCanonicalJson(), quorum.Timestamp - 120);
+                Assert.Equal(quorum.Hash, Assert.Single(BlockLane(backdated, quorum)).Hash);
+
+                var honest = ReportOf(at);
+                honest.Signatures = Honest.Select(v => Sign(v, honest)).ToList();
+                var later = BtcAttestTxValidator.Create(Models.TransactionType.VBTC_V2_BTC_STALLED_REPORT, honest.ToCanonicalJson(), backdated.Timestamp + 60);
+                Assert.Equal(later.Hash, Assert.Single(BlockLane(backdated, later)).Hash);
+                Assert.Equal(backdated.Hash, Assert.Single(BlockLane(backdated)).Hash);
+            });
+
+        /// <summary>
+        /// A seat suspended after a record was made adds its signature to that record: the signature is on chain since the
+        /// suspension, so the seat is no longer held back, though the record itself is older than the suspension.
+        /// </summary>
+        [Fact]
+        public async Task ASignatureAddedToAnOlderRecordAfterTheSuspension_EarnsTheSeatsReturn() =>
+            await WithEvidenceRule(H1, async () =>
+            {
+                await Start();
+                var vault = await CreateVault(H1 + 1);
+                var at = Deposited(vault.Script);
+                var report = ReportOf(at);
+                await Mine(Stalled(report, Honest));
+                await AdvanceTo(First);
+                var back = Withholders.First();
+                Assert.Equal(SeatState.Suspended, StateOf(back));
+                Assert.True(Epoch - report.SignerEpoch <= 1);                       // the report can still take signatures
+                Assert.True(BtcReportOutage.HeldBack(back.Address, First, Tip));
+
+                var again = ReportOf(at);
+                again.SignerEpoch = report.SignerEpoch;
+                Assert.Equal(report.Hash(), again.Hash());
+                await Mine(Stalled(again, new[] { back }));                          // the same report, its signature added
+                Assert.Contains(back.Address, Record(report.Hash())!.Signers);
+                Assert.False(BtcReportOutage.HeldBack(back.Address, First, Tip));
+            });
+    }
+}

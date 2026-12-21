@@ -229,6 +229,25 @@ namespace VerifiedXCore.Tests
             Assert.NotNull(VBTCWithdrawalRequest.GetByTransactionHash(paid.Hash, vault.Uid));
         }
 
+        /// <summary>
+        /// Once finality is configured even a block of plain transfers is not undone one transaction at a time: the state is
+        /// committed at every checkpoint, and undoing balances leaves rows a replay does not hold. Without finality a plain
+        /// block still is.
+        /// </summary>
+        [Fact]
+        public void OnceFinalityIsConfigured_APlainBlockIsRestoredAndReplayed_NotUndone()
+        {
+            var prior = Globals.FinalityVoteHeight;
+            try
+            {
+                Globals.FinalityVoteHeight = long.MaxValue;
+                Assert.Null(Undoing(Tip + 1));
+                Globals.FinalityVoteHeight = Tip + 1_000;                 // configured, even if not yet reached
+                Assert.Contains("Finality is configured", Undoing(Tip + 1) ?? "");
+            }
+            finally { Globals.FinalityVoteHeight = prior; }
+        }
+
         [Fact]
         public void ABlockThatAppliedTheForgedVfxBurn_IsNotUndoneOneTransactionAtATime()
         {

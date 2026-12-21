@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Threading.Tasks;
 using VerifiedXCore;
 using VerifiedXCore.Data;
@@ -74,7 +75,9 @@ namespace VerifiedXCore.Tests
                 StateData.TxApplyForTests = _ => throw (storageFault ? new System.IO.IOException("disk") : new InvalidOperationException("what the transaction says"));
                 var block = new Block { Height = 7, StateRoot = "sr", Transactions = new List<Transaction> { new Transaction { Hash = "t", FromAddress = "xA", ToAddress = "xB", Amount = 1M } } };
 
-                Assert.False(await StateData.UpdateTreis(block)); // either way the block did not apply in full
+                // A storage fault leaves this node without what the block wrote: the apply is incomplete. A throw caused by
+                // what the transaction says happens on every node alike, so the apply is as complete as anywhere else.
+                Assert.Equal(!storageFault, await StateData.UpdateTreis(block));
 
                 Assert.Equal(storageFault ? 7 : -1, StateData.BlockStartFailedAtHeight);
             }
@@ -83,6 +86,164 @@ namespace VerifiedXCore.Tests
                 StateData.TxApplyForTests = null;
                 StateData.BlockStartFailedAtHeight = prior;
             }
+        }
+
+        /// <summary>
+        /// A transaction's apply that throws for its data does not make the block's apply incomplete: an integer too large
+        /// for a later conversion (an OverflowException the step's own filter did not list) left every node's state marked
+        /// unfinished, so no node signed the next block. Faults of the node or its environment still do.
+        /// </summary>
+        [Theory]
+        [InlineData("overflow", true)]
+        [InlineData("format", true)]
+        [InlineData("io", false)]
+        [InlineData("node-state", false)]
+        [InlineData("http", false)]
+        [InlineData("cancelled", false)]
+        public async Task OnlyAFaultOfTheNodeOrItsEnvironment_MakesTheApplyIncomplete(string fault, bool applied)
+        {
+            Exception Fault() => fault switch
+            {
+                "overflow" => new OverflowException("Value was either too large or too small for an Int32."),
+                "format" => new FormatException("what the transaction says"),
+                "io" => new System.IO.IOException("disk"),
+                "node-state" => new NodeStateFaultException("this node lost a row"),
+                "http" => new System.Net.Http.HttpRequestException("no answer"),
+                _ => new OperationCanceledException(),
+            };
+            var prior = StateData.BlockStartFailedAtHeight;
+            try
+            {
+                StateData.BlockStartFailedAtHeight = -1;
+                StateData.TxApplyForTests = _ => throw Fault();
+                var block = new Block { Height = 8, StateRoot = "sr", Transactions = new List<Transaction> { new Transaction { Hash = "t8", FromAddress = "xA", ToAddress = "xB", Amount = 1M } } };
+
+                Assert.Equal(applied, await StateData.UpdateTreis(block));
+                Assert.Equal(applied, await BlockValidatorService.ApplyStateAsync(new Block { Height = 9, StateRoot = "sr", Transactions = new List<Transaction> { new Transaction { Hash = "t9", FromAddress = "xA", ToAddress = "xB", Amount = 1M } } }));
+            }
+            finally
+            {
+                StateData.TxApplyForTests = null;
+                StateData.BlockStartFailedAtHeight = prior;
+            }
+        }
+
+        /// <summary>
+        /// An account row of this node's store that no longer reads is a fault of this node, not of the transaction that
+        /// touches it: the read throws as one, and the block's apply is incomplete, though a throw the transaction's own data
+        /// causes is not. A key too long for any row to carry reads as no account.
+        /// </summary>
+        [Fact]
+        public async Task AnAccountRowThatNoLongerReads_IsAFaultOfThisNode_NotOfTheTransaction()
+        {
+            DbContext.DB_AccountStateTrei.GetCollection(DbContext.RSRV_ASTATE_TREI)
+                .Insert(new LiteDB.BsonDocument { ["Key"] = "xDamaged", ["Balance"] = "not a number", ["Nonce"] = 0 });
+
+            Assert.Throws<NodeStateFaultException>(() => StateData.GetSpecificAccountStateTrei("xDamaged"));
+            Assert.Null(StateData.GetSpecificAccountStateTrei(new string('x', 2_000)));
+
+            var block = new Block { Height = 10, StateRoot = "sr", Transactions = new List<Transaction> { new Transaction { Hash = "t10", FromAddress = "xA", ToAddress = "xDamaged", Amount = 1M } } };
+            Assert.False(await StateData.UpdateTreis(block));
+        }
+
+        /// <summary>
+        /// A stored row that no longer reads back into its class is a fault of this node, whichever reader meets it: its
+        /// exception came from the store's decoding. Inside a block's apply the block is then incomplete; taken for the
+        /// transaction's own fault, the step counted as done though its write was skipped. The same exception type thrown for
+        /// a transaction's data is still the transaction's fault.
+        /// </summary>
+        [Fact]
+        public async Task AStateRowThatNoLongerReads_IsAFaultOfThisNode_AtAnyReader()
+        {
+            DbContext.DB_SmartContractStateTrei.GetCollection(DbContext.RSRV_SCSTATE_TREI)
+                .Insert(new LiteDB.BsonDocument { ["SmartContractUID"] = "damaged:uid", ["Nonce"] = "not a number" });
+            var thrown = Record.Exception(() => SmartContractStateTrei.GetSmartContractState("damaged:uid"));
+            Assert.NotNull(thrown);
+            Assert.True(StateData.IsNodeLocalFault(thrown));
+            Assert.False(StateData.IsTransactionDataFault(thrown));
+            Assert.True(StateData.IsTransactionDataFault(new FormatException("what the transaction says")));
+
+            var prior = StateData.BlockStartFailedAtHeight;
+            try
+            {
+                StateData.TxApplyForTests = _ => SmartContractStateTrei.GetSmartContractState("damaged:uid");
+                var block = new Block { Height = 11, StateRoot = "sr", Transactions = new List<Transaction> { new Transaction { Hash = "t11", FromAddress = "xA", ToAddress = "xB", Amount = 1M } } };
+                Assert.False(await StateData.UpdateTreis(block));
+            }
+            finally
+            {
+                StateData.TxApplyForTests = null;
+                StateData.BlockStartFailedAtHeight = prior;
+            }
+
+        }
+
+        /// <summary>
+        /// A step whose own catch answers for a stored row that no longer decodes (as a rule's catch-all does) does not hide it:
+        /// the fault is noted where it is thrown, so a judgement watching for this node's faults (VerifyTX) reaches no verdict
+        /// and the block's apply is incomplete. A data fault swallowed the same way is still nobody's.
+        /// </summary>
+        [Fact]
+        public async Task AStoreDecodeFailureACatchSwallows_IsStillAFaultOfThisNode()
+        {
+            DbContext.DB_SmartContractStateTrei.GetCollection(DbContext.RSRV_SCSTATE_TREI)
+                .Insert(new LiteDB.BsonDocument { ["SmartContractUID"] = "swallowed:uid", ["Nonce"] = "not a number" });
+            static void ReadAndSwallow() { try { SmartContractStateTrei.GetSmartContractState("swallowed:uid"); } catch (Exception) { } }
+            static void DataFaultSwallowed() { try { throw new FormatException("what the transaction says"); } catch (Exception) { } }
+
+            using (var watch = NodeStateFaultException.Watching())
+            {
+                DataFaultSwallowed();
+                Assert.Null(watch.Seen);
+                ReadAndSwallow();
+                Assert.NotNull(watch.Seen);
+            }
+
+            var prior = StateData.BlockStartFailedAtHeight;
+            try
+            {
+                StateData.TxApplyForTests = _ => DataFaultSwallowed();
+                Assert.True(await StateData.UpdateTreis(new Block { Height = 12, StateRoot = "sr", Transactions = new List<Transaction> { new Transaction { Hash = "t12", FromAddress = "xA", ToAddress = "xB", Amount = 1M } } }));
+                StateData.TxApplyForTests = _ => ReadAndSwallow();
+                Assert.False(await StateData.UpdateTreis(new Block { Height = 13, StateRoot = "sr", Transactions = new List<Transaction> { new Transaction { Hash = "t13", FromAddress = "xA", ToAddress = "xB", Amount = 1M } } }));
+            }
+            finally
+            {
+                StateData.TxApplyForTests = null;
+                StateData.BlockStartFailedAtHeight = prior;
+            }
+        }
+
+        /// <summary>
+        /// Validation reaches no verdict on a transaction whose rule meets a stored row that no longer decodes, though the rule's
+        /// own catch answers for it (the vBTC transfer's check refuses whatever it catches): the transaction is neither refused
+        /// for its data nor its block for its contents. The same transfer naming a contract with no row is refused as before.
+        /// </summary>
+        [Fact]
+        public async Task ValidationReachesNoVerdict_OnATransactionWhoseRuleMeetsADamagedRow()
+        {
+            var key = new VerifiedXCore.EllipticCurve.PrivateKey("secp256k1");
+            var pub = "04" + Convert.ToHexString(key.publicKey().toString()).ToLowerInvariant();
+            var from = AccountData.GetHumanAddress(pub);
+            StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = from, Balance = 100M, Nonce = 0 });
+            DbContext.DB_SmartContractStateTrei.GetCollection(DbContext.RSRV_SCSTATE_TREI)
+                .Insert(new LiteDB.BsonDocument { ["SmartContractUID"] = "damaged:vault", ["Nonce"] = "not a number" });
+            Transaction Transfer(string uid)
+            {
+                var tx = new Transaction
+                {
+                    Timestamp = VerifiedXCore.Utilities.TimeUtil.GetTime(), FromAddress = from, ToAddress = from, Amount = 0M, Fee = 0.00001M, Nonce = 0,
+                    TransactionType = TransactionType.VBTC_V2_TRANSFER,
+                    Data = Newtonsoft.Json.JsonConvert.SerializeObject(new { Function = "TransferVBTCV2()", ContractUID = uid, ToAddress = from, Amount = 0.0001M }),
+                };
+                tx.Build();
+                tx.Signature = SignatureService.CreateSignature(tx.Hash, key, pub);
+                return tx;
+            }
+
+            await Assert.ThrowsAsync<NodeStateFaultException>(() => TransactionValidatorService.VerifyTX(Transfer("damaged:vault")));
+            var (ok, _) = await TransactionValidatorService.VerifyTX(Transfer("no:such:vault"));
+            Assert.False(ok);
         }
 
         /// <summary>

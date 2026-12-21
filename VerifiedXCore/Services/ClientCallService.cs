@@ -170,20 +170,17 @@ namespace VerifiedXCore.Services
             {
                 if(string.IsNullOrEmpty(Globals.ValidatorAddress) && Globals.AdjudicateAccount == null && !Globals.NFTsDownloading)
                 {
-                    // A node that stopped validating still signs for the vault keys it holds shares of while they hold
-                    // coins (a replaced key's sweep, withdrawals pinned under it), and its shares open only under the
-                    // password: it is kept until then, as it is while validating. With no password in memory the
-                    // operator is told once to unlock.
-                    // A held answer that says no is read again now before the password goes: coins may have come
-                    // to a key of this node's since it was worked out.
-                    if (VerifiedXCore.Bitcoin.FROST.FrostHolderIdentity.HoldsAShareToSignWith()
-                        || VerifiedXCore.Bitcoin.FROST.FrostHolderIdentity.HoldsAShareToSignWith(fresh: true))
+                    // A node that stopped validating still signs for the vault keys it holds shares of (a replaced key's
+                    // sweep, withdrawals pinned under it, coins paid to a key's address later), and its shares open only
+                    // under the password: it is kept while it holds one, as it is while validating. With no password in
+                    // memory the operator is told once to unlock.
+                    if (VerifiedXCore.Bitcoin.FROST.FrostHolderIdentity.HoldsAShareToSignWith())
                     {
                         if (Globals.EncryptPassword.Length > 0) _toldHolderIsLocked = false;
                         else if (!_toldHolderIsLocked)
                         {
                             _toldHolderIsLocked = true;
-                            LogUtility.Log("This node holds vault key shares sealed under the wallet password and the wallet is locked: it cannot sign for its keys until the wallet is unlocked. Once unlocked it stays unlocked while those keys hold coins.", "ClientCallService.ClearPasswordIfDue");
+                            LogUtility.Log("This node holds vault key shares sealed under the wallet password and the wallet is locked: it cannot sign for its keys until the wallet is unlocked. Once unlocked it stays unlocked while it holds those shares.", "ClientCallService.ClearPasswordIfDue");
                             Console.WriteLine("This node holds vault key shares and its wallet is locked. Unlock the wallet so it can sign for its keys.");
                         }
                         return;
@@ -205,8 +202,8 @@ namespace VerifiedXCore.Services
         {
             if (!string.IsNullOrEmpty(Globals.ValidatorAddress) || Globals.AdjudicateAccount != null) return "while this node validates";
             var holds = false;
-            try { holds = VerifiedXCore.Bitcoin.FROST.FrostHolderIdentity.HoldsAShareToSignWith() || VerifiedXCore.Bitcoin.FROST.FrostHolderIdentity.HoldsAShareToSignWith(fresh: true); } catch { }
-            return holds ? "while this node holds a share of a vault key that holds coins" : $"for about {Globals.PasswordClearTime} minutes";
+            try { holds = VerifiedXCore.Bitcoin.FROST.FrostHolderIdentity.HoldsAShareToSignWith(); } catch { }
+            return holds ? "while this node holds a share of a vault key" : $"for about {Globals.PasswordClearTime} minutes";
         }
         #endregion
 
@@ -292,9 +289,12 @@ namespace VerifiedXCore.Services
         /// Downloads the assets of every accepted download that is due. Each pass over a download counts as one attempt and is
         /// saved with the time of the next one, so the wait between attempts grows and holds across restarts. A download
         /// still missing files after <see cref="AssetQueue.MaxDownloadAttempts"/> attempts, or one whose asset this node
-        /// refuses (its kind, its length, or no room to keep it), is parked: it is not attempted again on its own until the
-        /// owner asks for the download again.
+        /// refuses (its kind or its length), is parked: it is not attempted again on its own until the owner asks for the
+        /// download again. One refused only for want of room is tried again every <see cref="NoRoomRetry"/>, without counting
+        /// an attempt: parked, it stayed parked after the room was freed.
         /// </summary>
+        internal static TimeSpan NoRoomRetry = TimeSpan.FromMinutes(30);
+
         internal static async Task DownloadAcceptedAssetsAsync(LiteDB.ILiteCollection<AssetQueue> aqDB, DateTime now)
         {
             var aqCompleteList = aqDB.Find(x => x.IsComplete == true && x.IsDownloaded == false &&
@@ -315,6 +315,7 @@ namespace VerifiedXCore.Services
                     // Counted before the beacon is asked, so a pass the node does not live through still counts.
                     aqDB.UpdateSafe(aq);
                     var refused = false;
+                    var noRoom = new HashSet<string>(StringComparer.Ordinal);
                     //attempt to get file again. call out to beacon
                     var assetList = aq.MediaListJson != null ? JsonConvert.DeserializeObject<List<string>>(aq.MediaListJson) : null;
                     foreach (string asset in assetList ?? new List<string>())
@@ -332,7 +333,8 @@ namespace VerifiedXCore.Services
                             BeaconResponse rsp = await BeaconClient.Receive_New(asset, beacon.IPAddress, beacon.Port, aq.SmartContractUID);
                             if (rsp.Refused)
                             {
-                                refused = true;
+                                if (rsp.NoRoom) noRoom.Add(asset);
+                                else refused = true;
                                 SCLogUtility.Log($"Asset download of {aq.SmartContractUID} parked: {asset} was refused ({rsp.Description}).", "ClientCallService.DownloadAcceptedAssetsAsync()");
                             }
                         }
@@ -347,7 +349,17 @@ namespace VerifiedXCore.Services
                     if (aq.IsDownloaded)
                         continue;
 
-                    if (refused)
+                    // Only when every asset still missing was refused for want of room is the pass not counted: an asset that
+                    // failed otherwise (not ready, an error) counts it, as before, so attempts stay limited.
+                    var missing = (assetList ?? new List<string>()).Where(a => !System.IO.File.Exists(NFTAssetFileUtility.NFTAssetPath(a, aq.SmartContractUID))).ToList();
+                    if (!refused && missing.Count > 0 && missing.All(noRoom.Contains))
+                    {
+                        // No room to keep it: taken once room is freed, so tried again later; this pass is not counted.
+                        aq.Attempts = Math.Max(0, aq.Attempts - 1);
+                        aq.NextAttempt = DateTime.UtcNow.Add(NoRoomRetry);
+                        SCLogUtility.Log($"Asset download of {aq.SmartContractUID} waits for room in the node's asset storage; tried again at {aq.NextAttempt:u}.", "ClientCallService.DownloadAcceptedAssetsAsync()");
+                    }
+                    else if (refused)
                         aq.Attempts = AssetQueue.MaxDownloadAttempts;
                     else if (aq.Attempts >= AssetQueue.MaxDownloadAttempts)
                         SCLogUtility.Log($"Asset download of {aq.SmartContractUID} parked after {aq.Attempts} attempts.", "ClientCallService.DownloadAcceptedAssetsAsync()");

@@ -29,7 +29,8 @@ namespace VerifiedXCore.Bitcoin.Services
             if (IsRefundedForTests != null) return await IsRefundedForTests(refundId);
             if (!BaseBridgeService.IsBridgeConfigured) return null;
             // Advisory: it only spares a send the contract would refuse; the contract refunds a burn id once whatever is read here.
-            var refunded = await BaseRpc.AdvisoryFirstAsync(web3 =>
+            // Refunded only when every provider that answers says so: one provider's yes does not stop the refund.
+            var refunded = await BaseRpc.AdvisoryEveryYesAsync(web3 =>
                 web3.Eth.GetContract(BaseBridgeService.CONTRACT_ABI, BaseBridgeService.ContractAddress).GetFunction("isBurnRefunded").CallAsync<bool>(refundId));
             return refunded.Answered ? refunded.Value : null;
         }
@@ -74,17 +75,19 @@ namespace VerifiedXCore.Bitcoin.Services
             return (new RefundSignatures(refund, view.MessageVersion == VbtcbTypedData.MessageVersionV6 ? BaseMintV6.InSignerOrder(signatures) : signatures.Values.ToList(), chainId, contract), null);
         }
 
-        /// <summary>The local account whose Base address (derived from its own key) is <paramref name="baseAddress"/>, or null.</summary>
+        /// <summary>
+        /// The local account whose Base address (derived from the key its public key is made from,
+        /// <see cref="KeyParsing.SigningKeyBytesFromStored"/>) is <paramref name="baseAddress"/>, or null.
+        /// </summary>
         internal static VerifiedXCore.Models.Account? AccountForBaseAddress(string baseAddress)
         {
             foreach (var account in AccountData.GetAccounts()?.FindAll() ?? Enumerable.Empty<VerifiedXCore.Models.Account>())
             {
                 try
                 {
-                    var key = account.GetKey;
-                    if (string.IsNullOrEmpty(key)) continue;
-                    if (key.Length % 2 != 0) key = "0" + key;
-                    if (string.Equals(ValidatorEthKeyService.DeriveBaseAddress(BoundedDecode.Hex(key, 33)), baseAddress, StringComparison.OrdinalIgnoreCase))
+                    var key = KeyParsing.SigningKeyBytesFromStored(account.GetKey);
+                    if (key == null) continue;
+                    if (string.Equals(ValidatorEthKeyService.DeriveBaseAddress(key), baseAddress, StringComparison.OrdinalIgnoreCase))
                         return account;
                 }
                 catch { }
@@ -108,9 +111,9 @@ namespace VerifiedXCore.Bitcoin.Services
             if (signed == null) return (false, reason ?? "Not enough signatures.");
             try
             {
-                var key = account.GetKey;
-                if (key.Length % 2 != 0) key = "0" + key;
-                var ethAccount = new Account(new EthECKey(BoundedDecode.Hex(key, 33), true), signed.ChainId);
+                var key = KeyParsing.SigningKeyBytesFromStored(account.GetKey);
+                if (key == null) return (false, "refundBurn not sent: the key of the refund's recipient cannot be read (is the wallet locked?)");
+                var ethAccount = new Account(new EthECKey(key, true), signed.ChainId);
                 var web3 = await BaseRpc.SenderAsync(ethAccount);
                 var refundBurn = web3.Eth.GetContract(BaseBridgeService.CONTRACT_ABI, signed.ContractAddress).GetFunction("refundBurn");
                 var sigBytes = signed.Signatures.Select(s => BoundedDecode.Hex(s.StartsWith("0x", StringComparison.OrdinalIgnoreCase) ? s[2..] : s, 65)).ToList();

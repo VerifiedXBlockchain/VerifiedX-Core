@@ -199,6 +199,106 @@ namespace VerifiedXCore.Tests
             Assert.Equal(FrostConnectionLimits.PerValidator, ConnectMany(ServerLimits(), Enumerable.Repeat(MovedIp, FrostConnectionLimits.PerValidator + 5)).Count);
         }
 
+        private static Transaction Heartbeat(string address, string ip, string hash) => new()
+        {
+            TransactionType = TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, FromAddress = address, ToAddress = address, Hash = hash,
+            Data = JsonConvert.SerializeObject(new { ValidatorAddress = address, IPAddress = ip, FrostPublicKey = "04ab", IsS3C = false }),
+        };
+
+        /// <summary>
+        /// A funded validator that moves its registered address with a heartbeat in every block, through as many addresses
+        /// as the settling window has blocks, is back at the same address at both ends of the window. It has the validator
+        /// room at none of them: every heartbeat in the window must name the address it has now.
+        /// </summary>
+        [Fact]
+        public void A_validator_cycling_through_addresses_block_by_block_has_the_room_at_none_of_them()
+        {
+            const string cycler = "xConnCycler";
+            var window = (int)FrostConnectionLimits.AddressSettleBlocks;
+            string IpAt(long block) => $"100.{64 + (int)(block % window) / 200}.{(int)(block % window) % 200}.1";
+            StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = cycler, Balance = 5_000M, Nonce = 0 });
+            const long from = 100, tip = 250;
+            BlockchainData.GetBlocks().InsertSafe(new Block { Height = from, Hash = $"h{from}", Transactions = new List<Transaction> { Register(cycler, IpAt(from), $"c{from}") } });
+            for (var block = from + 1; block <= tip; block++)
+                BlockchainData.GetBlocks().InsertSafe(new Block { Height = block, Hash = $"h{block}", Transactions = new List<Transaction> { Heartbeat(cycler, IpAt(block), $"c{block}") } });
+            Globals.LastBlock = new Block { Height = tip };
+            VBTCValidatorRegistry.InvalidateCache();
+            // The registry lists it at the same address now and a window ago.
+            Assert.Equal(IpAt(tip), VBTCValidatorRegistry.GetValidatorAt(cycler, tip)!.IPAddress);
+            Assert.Equal(IpAt(tip), VBTCValidatorRegistry.GetValidatorAt(cycler, tip - window)!.IPAddress);
+
+            var addresses = FrostConnectionLimits.FundedValidatorAddresses()!;
+            Assert.All(Enumerable.Range(0, window), i => Assert.DoesNotContain(IpAt(i), addresses));
+            // Its address now is counted with its network: a neighbour holding that network's places leaves it none.
+            var limits = ServerLimits();
+            Assert.Equal(FrostConnectionLimits.PerOtherSource, ConnectMany(limits, Enumerable.Repeat("100.64.50.8", 40)).Count);
+            Assert.Equal("100.64.50.1", IpAt(tip));
+            Assert.False(Connect(limits, IpAt(tip)).Admitted);
+            // A validator that kept its address keeps the room.
+            Assert.Contains(ValidatorIp, addresses);
+        }
+
+        /// <summary>
+        /// A connection whose address lost the validator room while it served a request is not kept counted for as long as
+        /// that request takes: at the next read of the validators that still finds it serving, it is closed and its place
+        /// given back.
+        /// </summary>
+        [Fact]
+        public async Task A_place_whose_address_lost_the_room_is_closed_at_the_next_read_if_it_is_still_serving()
+        {
+            var limits = ServerLimits();
+            var connections = ConnectMany(limits, Enumerable.Repeat(ValidatorIp, FrostConnectionLimits.PerValidator));
+            Assert.Equal(FrostConnectionLimits.PerValidator, connections.Count);
+            foreach (var c in connections) c.StartRequest(); // each serving a request that is read slowly
+
+            BlockchainData.GetBlocks().InsertSafe(new Block { Height = 11, Hash = "h11", Transactions = new List<Transaction> { Register("xConnValidator", "198.51.100.77", "r11a") } });
+            VBTCValidatorRegistry.InvalidateCache();
+            limits.ReadValidators();
+            // The read that finds the address moved lets the requests being served finish.
+            Assert.All(connections, c => Assert.False(c.ClosedByServer));
+            Assert.Equal(FrostConnectionLimits.PerValidator, limits.Counts().Held);
+
+            // The next read finds them still serving: they are closed and hold nothing.
+            limits.ReadValidators();
+            foreach (var c in connections) Assert.True(await c.ClosedByServerWithin(5000));
+            Assert.Equal(0, limits.Counts().Held);
+        }
+
+        /// <summary>
+        /// A node restarted before it could read who the validators are (not synced yet) places a validator's connections
+        /// with outsiders. Once it first reads the set, those connections are placed again: an idle one is closed at once,
+        /// one serving a request closes once that is answered, and the validator connects again into its own room.
+        /// </summary>
+        [Fact]
+        public async Task A_validators_connection_placed_before_the_set_was_first_read_is_placed_again_once_it_is()
+        {
+            Globals.IsChainSynced = false;
+            var limits = new FrostConnectionLimits(FrostConnectionLimits.FundedValidatorAddresses, () => Interlocked.Read(ref _clockMs));
+            limits.ReadValidators();
+            var idle = Connect(limits, ValidatorIp);
+            var serving = Connect(limits, ValidatorIp);
+            Assert.True(idle.Admitted && serving.Admitted);
+            Assert.Null(idle.Place.ValidatorAddress);
+            serving.StartRequest();
+
+            Globals.IsChainSynced = true;
+            limits.ReadValidators();
+            Assert.True(await idle.ClosedByServerWithin(5000));
+            Assert.False(serving.ClosedByServer);
+            Assert.True(serving.Place.IsDemoted);
+            serving.EndRequest();
+            serving.Place.CloseIfDemoted();
+            Assert.True(await serving.ClosedByServerWithin(5000));
+
+            var again = Connect(limits, ValidatorIp);
+            Assert.True(again.Admitted);
+            Assert.Equal(ValidatorIp, again.Place.ValidatorAddress);
+            // An outsider's connection is left as it was.
+            var outsider = Connect(limits, "198.51.100.8");
+            limits.ReadValidators();
+            Assert.False(await outsider.ClosedByServerWithin(200));
+        }
+
         /// <summary>
         /// Funded validators holding their own limit each, forty of them (more than the old room for every validator
         /// together), leave another funded validator its own room.
@@ -288,8 +388,12 @@ namespace VerifiedXCore.Tests
             Assert.True(await serving.ClosedByServerWithin(5000));
             Assert.True(SpinWait.SpinUntil(() => limits.Counts().Held == 0, TimeSpan.FromSeconds(5)));
 
-            // The old address is now counted with its network; the new one has the validator's room.
+            // The old address is now counted with its network; the new one has the validator's room once it has held it
+            // for the window.
             Assert.Equal(FrostConnectionLimits.PerOtherSource, ConnectMany(limits, Enumerable.Repeat(ValidatorIp, 40)).Count);
+            Globals.LastBlock = new Block { Height = 11 + FrostConnectionLimits.AddressSettleBlocks };
+            VBTCValidatorRegistry.InvalidateCache();
+            limits.ReadValidators();
             var atNewAddress = ConnectMany(limits, Enumerable.Repeat(newIp, 40));
             Assert.Equal(FrostConnectionLimits.PerValidator, atNewAddress.Count);
 
@@ -404,7 +508,7 @@ namespace VerifiedXCore.Tests
         [Fact]
         public void This_nodes_own_clients_fit_inside_one_sources_limit()
         {
-            var own = FrostPeerHttp.CeremonyConnectionsPerValidator + FrostPeerHttp.ShortConnectionsPerValidator;
+            var own = FrostPeerHttp.CeremonyConnectionsPerValidator + FrostPeerHttp.ShortConnectionsPerValidator + FrostPeerHttp.ProbeConnectionsPerValidator;
             Assert.True(own <= FrostConnectionLimits.PerValidator);
             Assert.True(own <= FrostConnectionLimits.PerOtherSource);
         }
@@ -448,6 +552,75 @@ namespace VerifiedXCore.Tests
                 lock (accepted) foreach (var peer in accepted) peer.Dispose();
                 await serving;
             }
+        }
+
+        /// <summary>
+        /// The reachability probe answers in its 5 seconds while every short-request connection to the validator is held by
+        /// a slow request: it has a pool of its own. On the short pool it waited behind them and timed out, and a working
+        /// validator was marked unreachable. Through the client FrostMPCService.ProbeValidatorReachability asks with.
+        /// </summary>
+        [Fact]
+        public async Task The_reachability_probe_answers_while_every_short_request_connection_is_held_by_a_slow_request()
+        {
+            var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            var accepted = new List<TcpClient>();
+            using var stop = new CancellationTokenSource();
+            // A validator that answers /health at once and holds every other request until the test ends.
+            var serving = Task.Run(async () =>
+            {
+                try
+                {
+                    while (true)
+                    {
+                        var peer = await listener.AcceptTcpClientAsync(stop.Token);
+                        lock (accepted) accepted.Add(peer);
+                        _ = AnswerHealthOnlyAsync(peer, stop.Token);
+                    }
+                }
+                catch (OperationCanceledException) { } // the test is over
+            });
+            try
+            {
+                using var shortClient = FrostPeerHttp.ForShortRequests(TimeSpan.FromSeconds(60));
+                var held = Enumerable.Range(0, FrostPeerHttp.ShortConnectionsPerValidator)
+                    .Select(_ => shortClient.GetStringAsync($"http://127.0.0.1:{port}/pins")).ToList();
+                var deadline = DateTime.UtcNow.AddSeconds(10);
+                while (DateTime.UtcNow < deadline) { lock (accepted) if (accepted.Count >= FrostPeerHttp.ShortConnectionsPerValidator) break; await Task.Delay(20); }
+                lock (accepted) Assert.Equal(FrostPeerHttp.ShortConnectionsPerValidator, accepted.Count);
+
+                var answer = await FrostMPCService.ProbeHttpForTests.GetStringAsync($"http://127.0.0.1:{port}/health");
+                Assert.Contains("\"Success\":true", answer);
+                Assert.All(held, r => Assert.False(r.IsCompleted));                 // the slow requests still hold their connections
+            }
+            finally
+            {
+                stop.Cancel();
+                listener.Stop();
+                lock (accepted) foreach (var peer in accepted) peer.Dispose();
+                await serving;
+            }
+        }
+
+        private static async Task AnswerHealthOnlyAsync(TcpClient peer, CancellationToken stop)
+        {
+            try
+            {
+                var stream = peer.GetStream();
+                var buffer = new byte[4096];
+                int read;
+                while ((read = await stream.ReadAsync(buffer, stop)) > 0)
+                {
+                    if (!Encoding.ASCII.GetString(buffer, 0, read).StartsWith("GET /health", StringComparison.Ordinal))
+                        await Task.Delay(Timeout.Infinite, stop);
+                    var body = "{\"Success\":true}";
+                    await stream.WriteAsync(Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Length: {body.Length}\r\n\r\n{body}"), stop);
+                }
+            }
+            catch (OperationCanceledException) { } // the test is over
+            catch (IOException) { }                // the client closed the connection
+            catch (ObjectDisposedException) { }    // the test closed it
         }
 
         private static async Task AnswerSlowlyAsync(TcpClient peer, CancellationToken stop)

@@ -172,6 +172,37 @@ namespace VerifiedXCore
             Globals.NftSaleFieldBoundHeight = Globals.IsTestNet ? Globals.NftSaleFieldBoundTestnetHeight : Globals.NftSaleFieldBoundHeight;
             Globals.MembershipUncarriedReplaceHeight = Globals.IsTestNet ? Globals.MembershipUncarriedReplaceTestnetHeight : Globals.MembershipUncarriedReplaceHeight;
             Globals.AttestationOutageSuspendHeight = Globals.IsTestNet ? Globals.AttestationOutageSuspendTestnetHeight : Globals.AttestationOutageSuspendHeight;
+            Globals.CsReportV3RulesHeight = Globals.IsTestNet ? Globals.CsReportV3RulesTestnetHeight : Globals.CsReportV3RulesHeight;
+            Globals.StalledReportEvidenceHeight = Globals.IsTestNet ? Globals.StalledReportEvidenceTestnetHeight : Globals.StalledReportEvidenceHeight;
+            Globals.CommitmentFormatV3Height = Globals.IsTestNet ? Globals.CommitmentFormatV3TestnetHeight : Globals.CommitmentFormatV3Height;
+            Globals.ExitHolderControlHeight = Globals.IsTestNet ? Globals.ExitHolderControlTestnetHeight : Globals.ExitHolderControlHeight;
+            Globals.ExpiredExitRefundHeight = Globals.IsTestNet ? Globals.ExpiredExitRefundTestnetHeight : Globals.ExpiredExitRefundHeight;
+            Globals.TokenEntryBoundHeight = Globals.IsTestNet ? Globals.TokenEntryBoundTestnetHeight : Globals.TokenEntryBoundHeight;
+            Globals.ExitCancelBeforePinHeight = Globals.IsTestNet ? Globals.ExitCancelBeforePinTestnetHeight : Globals.ExitCancelBeforePinHeight;
+            Globals.WithdrawalMinimumHeight = Globals.IsTestNet ? Globals.WithdrawalMinimumTestnetHeight : Globals.WithdrawalMinimumHeight;
+            Globals.MoveClosedOnChangeOfHandsHeight = Globals.IsTestNet ? Globals.MoveClosedOnChangeOfHandsTestnetHeight : Globals.MoveClosedOnChangeOfHandsHeight;
+            Globals.HeldRowsTurnHeight = Globals.IsTestNet ? Globals.HeldRowsTurnTestnetHeight : Globals.HeldRowsTurnHeight;
+            Globals.OwnerChangeTypesHeight = Globals.IsTestNet ? Globals.OwnerChangeTypesTestnetHeight : Globals.OwnerChangeTypesHeight;
+            Globals.StoredReadOncePerBlockHeight = Globals.IsTestNet ? Globals.StoredReadOncePerBlockTestnetHeight : Globals.StoredReadOncePerBlockHeight;
+            Globals.OutageRowsBoundHeight = Globals.IsTestNet ? Globals.OutageRowsBoundTestnetHeight : Globals.OutageRowsBoundHeight;
+            Globals.CommitmentAccumulatorHeight = Globals.IsTestNet ? Globals.CommitmentAccumulatorTestnetHeight : Globals.CommitmentAccumulatorHeight;
+            Globals.BaseListReferenceRuleHeight = Globals.IsTestNet ? Globals.BaseListReferenceRuleTestnetHeight : Globals.BaseListReferenceRuleHeight;
+            Globals.CeremonyLivenessHeight = Globals.IsTestNet ? Globals.CeremonyLivenessTestnetHeight : Globals.CeremonyLivenessHeight;
+            Globals.ContractBlockReadBudgetHeight = Globals.IsTestNet ? Globals.ContractBlockReadBudgetTestnetHeight : Globals.ContractBlockReadBudgetHeight;
+            Globals.BackingFourInputsHeight = Globals.IsTestNet ? Globals.BackingFourInputsTestnetHeight : Globals.BackingFourInputsHeight;
+            Globals.KeptSeatsHoldJoinsHeight = Globals.IsTestNet ? Globals.KeptSeatsHoldJoinsTestnetHeight : Globals.KeptSeatsHoldJoinsHeight;
+            Globals.CeremonyStopCountsLeavingHeight = Globals.IsTestNet ? Globals.CeremonyStopCountsLeavingTestnetHeight : Globals.CeremonyStopCountsLeavingHeight;
+            Globals.VaultPinBudgetHeight = Globals.IsTestNet ? Globals.VaultPinBudgetTestnetHeight : Globals.VaultPinBudgetHeight;
+            Globals.StoredBodyReadCountHeight = Globals.IsTestNet ? Globals.StoredBodyReadCountTestnetHeight : Globals.StoredBodyReadCountHeight;
+            Globals.ClockedReturnReferenceHeight = Globals.IsTestNet ? Globals.ClockedReturnReferenceTestnetHeight : Globals.ClockedReturnReferenceHeight;
+            Globals.VaultAccountingV3Height = Globals.IsTestNet ? Globals.VaultAccountingV3TestnetHeight : Globals.VaultAccountingV3Height;
+            Globals.BridgeBurnOutcomeHeight = Globals.IsTestNet ? Globals.BridgeBurnOutcomeTestnetHeight : Globals.BridgeBurnOutcomeHeight;
+            Globals.BaseBurnFloorHeight = Globals.IsTestNet ? Globals.BaseBurnFloorTestnetHeight : Globals.BaseBurnFloorHeight;
+            Globals.BaseBurnFloorBlock = Globals.IsTestNet ? Globals.BaseBurnFloorTestnetBlock : Globals.BaseBurnFloorBlock;
+            Globals.ReportV3RemainderRulesHeight = Globals.IsTestNet ? Globals.ReportV3RemainderRulesTestnetHeight : Globals.ReportV3RemainderRulesHeight;
+            Globals.BlockHashV2Height = Globals.IsTestNet ? Globals.BlockHashV2TestnetHeight : Globals.BlockHashV2Height;
+            Globals.S3CVaultMoveHeight = Globals.IsTestNet ? Globals.S3CVaultMoveTestnetHeight : Globals.S3CVaultMoveHeight;
+            Globals.BridgeGiveBackMinimumHeight = Globals.IsTestNet ? Globals.BridgeGiveBackMinimumTestnetHeight : Globals.BridgeGiveBackMinimumHeight;
             Globals.SweepAndStepAgreeHeight = Globals.IsTestNet ? Globals.SweepAndStepAgreeTestnetHeight : Globals.SweepAndStepAgreeHeight;
             Globals.BtcOwnNodeRequiredHeight = Globals.IsTestNet ? Globals.BtcOwnNodeRequiredTestnetHeight : Globals.BtcOwnNodeRequiredHeight;
             Globals.SaleEntriesPaymentsOnlyHeight = Globals.IsTestNet ? Globals.SaleEntriesPaymentsOnlyTestnetHeight : Globals.SaleEntriesPaymentsOnlyHeight;
@@ -182,6 +213,12 @@ namespace VerifiedXCore
             Globals.NftPurchaseKeyCapHeight = Globals.IsTestNet ? Globals.NftPurchaseKeyCapTestnetHeight : Globals.NftPurchaseKeyCapHeight;
             Globals.WithdrawalGateBlockHeightHeight = Globals.IsTestNet ? Globals.WithdrawalGateBlockHeightTestnetHeight : Globals.WithdrawalGateBlockHeightHeight;
             Globals.CommitmentDefaultFieldsHeight = Globals.IsTestNet ? Globals.CommitmentDefaultFieldsTestnetHeight : Globals.CommitmentDefaultFieldsHeight;
+            Globals.BridgeLockIdClaimHeight = Globals.IsTestNet ? Globals.BridgeLockIdClaimTestnetHeight : Globals.BridgeLockIdClaimHeight;
+            Globals.TransferInputsCapHeight = Globals.IsTestNet ? Globals.TransferInputsCapTestnetHeight : Globals.TransferInputsCapHeight;
+            Globals.ShieldContractsNamedHeight = Globals.IsTestNet ? Globals.ShieldContractsNamedTestnetHeight : Globals.ShieldContractsNamedHeight;
+            Globals.PrivateTxEntryLimitsHeight = Globals.IsTestNet ? Globals.PrivateTxEntryLimitsTestnetHeight : Globals.PrivateTxEntryLimitsHeight;
+            Globals.TransparentContractsNamedHeight = Globals.IsTestNet ? Globals.TransparentContractsNamedTestnetHeight : Globals.TransparentContractsNamedHeight;
+            Globals.TypeDefinedFieldsHeight = Globals.IsTestNet ? Globals.TypeDefinedFieldsTestnetHeight : Globals.TypeDefinedFieldsHeight;
             // END v2 testnet
             // The draw's and finality's clocks: the same on mainnet and the live testnet, whatever a custom testnet set before.
             Globals.CommitteeSeedLagBitcoinBlocks = Globals.CommitteeSeedLagStandardBitcoinBlocks;
@@ -216,6 +253,7 @@ namespace VerifiedXCore
             // The membership chain: its height and the record it starts from go together (Globals.MembershipAnchorRecordHash).
             Globals.MembershipChainHeight = Globals.IsTestNet ? Globals.MembershipChainTestnetHeight : Globals.MembershipChainHeight;
             Globals.MembershipAnchorRecordHash = Globals.IsTestNet ? Globals.MembershipAnchorRecordHashTestnet : Globals.MembershipAnchorRecordHash;
+            Globals.MembershipAnchorRecordJson = Globals.IsTestNet ? "" : Globals.MembershipAnchorRecordJson; // testnet's chain started long before
             if (Globals.IsTestNet) Globals.ShieldedSupplyCorrections.Clear(); // the testnet pool was never forged against
             Globals.ChainEpochList = Services.ChainEpochs.Parse(Globals.IsTestNet ? Globals.ChainEpochsTestnet : Globals.ChainEpochsMainnet);
             Globals.SlashCorrections = Globals.IsTestNet ? Globals.SlashCorrectionsTestnet : Globals.SlashCorrectionsMainnet;
@@ -261,6 +299,25 @@ namespace VerifiedXCore
             Globals.FinalitySlashBurnHeight = Math.Max(Globals.FinalitySlashBurnHeight, Math.Max(Globals.FinalityVoteHeight, Globals.SlashBurnHeight));
             Globals.FinalitySlashBurnHeight = Math.Max(Globals.FinalitySlashBurnHeight, Globals.SlashEjectionCapHeight);
             Globals.BaseBridgeV6Height = Math.Max(Globals.BaseBridgeV6Height, Globals.SeatRolesHeight);
+            Globals.BaseListReferenceRuleHeight = Math.Max(Globals.BaseListReferenceRuleHeight, Globals.BaseBridgeV6Height);
+            // The floor rides on the seats' attestation, which a payout needs only from the roles height.
+            Globals.BaseBurnFloorHeight = Math.Max(Globals.BaseBurnFloorHeight, Globals.SeatRolesHeight);
+            // On mainnet the rules that keep a recovery's, a token credit's and every other bounded row's writes within a row's size limit start no later
+            // than an incomplete apply stops the chain (it holds the slashing digest from EvidenceRecordHeight): a write that
+            // failed between the two would stop it for good. (Testnet and Marigold set them together or already run both.)
+            if (!Globals.IsTestNet)
+            {
+                Globals.CsReportV3RulesHeight = Math.Min(Globals.CsReportV3RulesHeight, Globals.EvidenceRecordHeight);
+                Globals.TokenEntryBoundHeight = Math.Min(Globals.TokenEntryBoundHeight, Globals.EvidenceRecordHeight);
+                // The other rules that bound a state row's size: an NFT's purchase keys by count and length, a sale's fields
+                // (its cancelled buyers among them), and a watched vault's ledger moved to one row per holder (the contract
+                // row held every holder). The NFT bounds also start with the report-v3 rules, so the next mainnet release
+                // carries them, and the field bound no later than the listing-key rule, from which cancelled buyers are kept.
+                Globals.NftPurchaseKeyCapHeight = Math.Min(Globals.NftPurchaseKeyCapHeight, Math.Min(Globals.EvidenceRecordHeight, Globals.CsReportV3RulesHeight));
+                Globals.NftSaleFieldBoundHeight = Math.Min(Globals.NftSaleFieldBoundHeight,
+                    Math.Min(Math.Min(Globals.EvidenceRecordHeight, Globals.CsReportV3RulesHeight), Globals.SaleListingKeyHeight));
+                Globals.VaultLedgerHeight = Math.Min(Globals.VaultLedgerHeight, Globals.EvidenceRecordHeight);
+            }
             // A correction or resume list this node cannot apply as every node does (a malformed entry, one at or below the
             // burn height) stops it here, as unreadable chain epochs do.
             Services.SlashCorrections.Validate(Globals.SlashCorrections, Globals.SlashBurnHeight);
@@ -469,6 +526,21 @@ namespace VerifiedXCore
         public const long CustomTestNetReportV2RulesHeight = 135_000;
         public const long CustomTestNetSecondCheckRulesHeight = 145_000;
         /// <summary>
+        /// The rules answering the third report of the outside review (Version 3): one height on Marigold for all of them.
+        /// Set on 20 December 2026 from Marigold's tip (about 171,000, some 290 blocks an hour), so every node runs them
+        /// before the block they start at, ahead of the testnet release at 420,700. A seat change point (107,500 + 110 x 600).
+        /// </summary>
+        public const long CustomTestNetReportV3RulesHeight = 173_500;
+        /// <summary>
+        /// The report-v3 follow-up rules merged on 20 December 2026 after the build Marigold rolled to that morning
+        /// (StoredBodyReadCountHeight, ClockedReturnReferenceHeight, KeptSeatsHoldJoinsHeight, BackingFourInputsHeight, and
+        /// CeremonyStopCountsLeavingHeight, VaultPinBudgetHeight): at
+        /// <see cref="CustomTestNetReportV3RulesHeight"/> the blocks from 173,500 until every node ran them were made without
+        /// them. A placeholder above Marigold's tip, to be set from the tip on the day the build carrying them rolls out. A
+        /// seat change point (107,500 + 155 x 600), as two of them act at change points.
+        /// </summary>
+        public const long CustomTestNetReportV3FollowUpRulesHeight = 200_500;
+        /// <summary>
         /// Marigold's height for the limits on reading a transaction's contract bodies (Globals.ContractReadLimitsHeight).
         /// Added with Marigold's tip about 111,500 on 11 December 2026, so a later block again: 120,000 leaves about a day
         /// (7,200 blocks a day) to upgrade every Marigold node first. Move it if the devnet is near it before the rollout.
@@ -612,6 +684,7 @@ namespace VerifiedXCore
             Globals.BaseCasterCatchUpHeight = CustomTestNetBaseCasterCatchUpHeight;
             Globals.MembershipChainHeight = CustomTestNetMembershipChainHeight;
             Globals.MembershipAnchorRecordHash = CustomTestNetMembershipAnchorRecordHash;
+            Globals.MembershipAnchorRecordJson = "";                                // none shipped on the custom testnet
             Globals.SeatAnchorHeight = CustomTestNetSeatAnchorHeight;
             Globals.SeatPopulationHeight = CustomTestNetSeatPopulationHeight;
             Globals.SeatRolesHeight = CustomTestNetSeatRolesHeight;
@@ -655,6 +728,38 @@ namespace VerifiedXCore
             Globals.NftSaleFieldBoundHeight = CustomTestNetSecondCheckRulesHeight;
             Globals.MembershipUncarriedReplaceHeight = CustomTestNetSecondCheckRulesHeight;
             Globals.AttestationOutageSuspendHeight = CustomTestNetSecondCheckRulesHeight;
+            Globals.CsReportV3RulesHeight = CustomTestNetReportV3RulesHeight;
+            Globals.StalledReportEvidenceHeight = CustomTestNetReportV3RulesHeight;
+            Globals.CommitmentFormatV3Height = CustomTestNetReportV3RulesHeight;
+            Globals.ExitHolderControlHeight = CustomTestNetReportV3RulesHeight;
+            Globals.ExpiredExitRefundHeight = CustomTestNetReportV3FollowUpRulesHeight;
+            Globals.TokenEntryBoundHeight = CustomTestNetReportV3FollowUpRulesHeight; // a rule for writes Marigold already makes
+            Globals.ExitCancelBeforePinHeight = CustomTestNetReportV3FollowUpRulesHeight; // a tightening of a rule Marigold already runs
+            Globals.WithdrawalMinimumHeight = CustomTestNetReportV3FollowUpRulesHeight;
+            Globals.MoveClosedOnChangeOfHandsHeight = CustomTestNetReportV3FollowUpRulesHeight;
+            Globals.HeldRowsTurnHeight = CustomTestNetReportV3FollowUpRulesHeight;
+            Globals.OwnerChangeTypesHeight = CustomTestNetReportV3FollowUpRulesHeight;
+            Globals.StoredReadOncePerBlockHeight = CustomTestNetReportV3FollowUpRulesHeight;
+            Globals.OutageRowsBoundHeight = CustomTestNetReportV3FollowUpRulesHeight;
+            Globals.CommitmentAccumulatorHeight = CustomTestNetReportV3RulesHeight;
+            Globals.BaseListReferenceRuleHeight = CustomTestNetReportV3RulesHeight;
+            Globals.CeremonyLivenessHeight = CustomTestNetReportV3RulesHeight;
+            Globals.ContractBlockReadBudgetHeight = CustomTestNetReportV3RulesHeight;
+            Globals.BackingFourInputsHeight = CustomTestNetReportV3FollowUpRulesHeight;
+            Globals.KeptSeatsHoldJoinsHeight = CustomTestNetReportV3FollowUpRulesHeight;
+            Globals.CeremonyStopCountsLeavingHeight = CustomTestNetReportV3FollowUpRulesHeight;
+            Globals.VaultPinBudgetHeight = CustomTestNetReportV3FollowUpRulesHeight;
+            Globals.StoredBodyReadCountHeight = CustomTestNetReportV3FollowUpRulesHeight;
+            Globals.ClockedReturnReferenceHeight = CustomTestNetReportV3FollowUpRulesHeight;
+            Globals.VaultAccountingV3Height = CustomTestNetReportV3RulesHeight;
+            Globals.BridgeBurnOutcomeHeight = CustomTestNetReportV3RulesHeight;
+            Globals.BaseBurnFloorHeight = CustomTestNetReportV3RulesHeight;
+            Globals.BaseBurnFloorBlock = 0;                                        // the rule live, no burn below it on the custom testnet
+            Globals.ReportV3RemainderRulesHeight = CustomTestNetReportV3RulesHeight;
+            Globals.BlockHashV2Height = CustomTestNetReportV3RulesHeight;
+            Globals.S3CVaultMoveHeight = CustomTestNetReportV3RulesHeight;
+            Globals.NoPlanRefundWaitBlocks = 600;                                // a shorter wait on the custom testnet
+            Globals.BridgeGiveBackMinimumHeight = CustomTestNetReportV3RulesHeight;
             Globals.SweepAndStepAgreeHeight = CustomTestNetSecondCheckRulesHeight;
             Globals.SaleEntriesPaymentsOnlyHeight = CustomTestNetSecondCheckRulesHeight;
             Globals.RewriteRuleTypesHeight = CustomTestNetSecondCheckRulesHeight;
@@ -664,6 +769,12 @@ namespace VerifiedXCore
             Globals.NftPurchaseKeyCapHeight = CustomTestNetSecondCheckRulesHeight;
             Globals.WithdrawalGateBlockHeightHeight = CustomTestNetSecondCheckRulesHeight;
             Globals.CommitmentDefaultFieldsHeight = CustomTestNetSecondCheckRulesHeight;
+            Globals.BridgeLockIdClaimHeight = CustomTestNetReportV3RulesHeight;
+            Globals.TransferInputsCapHeight = CustomTestNetReportV3RulesHeight;
+            Globals.ShieldContractsNamedHeight = CustomTestNetReportV3RulesHeight;
+            Globals.PrivateTxEntryLimitsHeight = CustomTestNetReportV3RulesHeight;
+            Globals.TransparentContractsNamedHeight = CustomTestNetReportV3RulesHeight;
+            Globals.TypeDefinedFieldsHeight = CustomTestNetReportV3RulesHeight;
             // END v2 marigold
             Globals.BaseBridgeV6Height = CustomTestNetBaseBridgeV6Height;
             Globals.SeatAgeBlocks = CustomTestNetSeatAgeBlocks;

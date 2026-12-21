@@ -421,5 +421,19 @@ namespace VerifiedXCore.Tests
             Assert.Equal("0x" + new string('3', 40), answer.Value<string>("EvmDestination"));
             Assert.False(string.IsNullOrEmpty(answer.Value<string>("Status")));
         }
+
+        /// <summary>
+        /// The mint threshold this node collects signatures to is the one the providers agree on (the signer view), never one
+        /// provider's word: an agreed 5 is 5, and with no agreed view it is the contract's floor of 2.
+        /// </summary>
+        [Fact]
+        public async Task TheMintThresholdCollectedTo_IsTheAgreedSignerViews()
+        {
+            BaseBridgeService.ContractAddress = Proxy;
+            BaseBridgeService.ReadSignerViewForTests = () => Task.FromResult<BaseBridgeService.SignerView?>(new BaseBridgeService.SignerView(new[] { "0x01" }, 4, 5, 0));
+            Assert.Equal(5, await BaseBridgeService.GetRequiredMintSignaturesFromChainAsync());
+            BaseBridgeService.ReadSignerViewForTests = () => Task.FromResult<BaseBridgeService.SignerView?>(null);
+            Assert.Equal(2, await BaseBridgeService.GetRequiredMintSignaturesFromChainAsync());
+        }
     }
 }

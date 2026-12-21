@@ -46,6 +46,12 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// <summary>The owner's (<see cref="LeaderAddress"/>) signature over <see cref="FrostDkgLeaderAuth.DelegationMessage"/>.</summary>
         [JsonBound(Bytes = FrostRequestBodyLimits.SignatureBytes)]
         public string? DelegationSignature { get; set; }
+        /// <summary>
+        /// From Globals.CeremonyLivenessHeight a web wallet's delegated start: the time its owner signed the session at
+        /// (<see cref="LeaderSignature"/> is over it), while <see cref="Timestamp"/> is the attempt's own, set and signed by
+        /// the coordinator. Before it the attempt took the owner's time, which a series of stalled attempts used up.
+        /// </summary>
+        public long? OwnerTimestamp { get; set; }
     }
 
     /// <summary>
@@ -67,10 +73,18 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         public static string StartBodyHash(FrostDKGStartRequest r) =>
             Sha256Hex($"{r.SessionId}|{r.SmartContractUID}|{r.LeaderAddress}|{r.Timestamp}|{r.RequiredThreshold}|{r.RekeyOf}|"
                 + string.Join(",", (r.ParticipantAddresses ?? new List<string>()).Where(a => !string.IsNullOrEmpty(a)).Distinct(StringComparer.Ordinal).OrderBy(a => a, StringComparer.Ordinal))
-                + (r.Network == null && r.CoordinatorAddress == null ? "" : $"|{r.Network}|{r.CoordinatorAddress}"));
+                + (r.Network == null && r.CoordinatorAddress == null ? "" : $"|{r.Network}|{r.CoordinatorAddress}")
+                + (r.OwnerTimestamp == null ? "" : $"|{r.OwnerTimestamp}"));
 
         /// <summary>From this height every key ceremony's start is signed in full, names its network, and its round messages are signed (TM-K1).</summary>
         public static bool StartSignedActive(long height) => height >= Globals.CeremonyStartSignedHeight;
+
+        /// <summary>
+        /// The field of a validator's /health answer saying it takes a web wallet's start delegated to a coordinator key below
+        /// the signed-start height (<see cref="StartSignature"/>). A validator on an earlier build refuses one: a web wallet's
+        /// ceremony is delegated below the height only when every participant says it takes it.
+        /// </summary>
+        public const string DelegatedStartsField = "DelegatedStarts";
 
         /// <summary>
         /// What a vault's owner signs to let the coordinating node run its ceremony: the network, the vault and the single-use
@@ -82,22 +96,26 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// <summary>
         /// Why a start is refused at <paramref name="height"/> for its signature (TM-K1), or null, with the address its content
         /// is signed by. From the height: it names this network, a coordinator only with the owner's delegation, and is signed
-        /// in full by its leader or that coordinator. Below it: as before, a start signed in full by its leader, or (a creation
-        /// only) none at all.
+        /// in full by its leader or that coordinator. Below it: a start signed in full by its leader, or by the coordinator a
+        /// web wallet's owner delegated to (naming this network, as from the height), or (a creation only) none at all.
         /// </summary>
-        public static (string? Refusal, string ContentSigner, bool Signed) StartSignature(FrostDKGStartRequest r, string startBodyHash, long height)
+        /// <param name="verify">How a signature is checked (signer, message, signature); the plain check when null. The start
+        /// route passes one counted with its sender's source (FrostSignatureChecks.CheckedOnce).</param>
+        public static (string? Refusal, string ContentSigner, bool Signed) StartSignature(FrostDKGStartRequest r, string startBodyHash, long height,
+            Func<string, string, string, bool>? verify = null)
         {
+            verify ??= VerifiedXCore.Services.SignatureService.VerifySignature;
             var gate = StartSignedActive(height);
             var delegated = !string.IsNullOrEmpty(r.CoordinatorAddress);
-            if (gate && !string.Equals(r.Network, VerifiedXCore.Services.ConsensusMessageFormatter.NetworkName, StringComparison.Ordinal))
+            if ((gate || delegated) && !string.Equals(r.Network, VerifiedXCore.Services.ConsensusMessageFormatter.NetworkName, StringComparison.Ordinal))
                 return ($"A key ceremony's start names its network ({VerifiedXCore.Services.ConsensusMessageFormatter.NetworkName}).", r.LeaderAddress, false);
-            if (delegated && (!gate || string.IsNullOrEmpty(r.DelegationSignature)
-                || !VerifiedXCore.Services.SignatureService.VerifySignature(r.LeaderAddress, DelegationMessage(r.Network, r.SmartContractUID, r.CoordinatorAddress), r.DelegationSignature)))
+            if (delegated && (string.IsNullOrEmpty(r.DelegationSignature)
+                || !verify(r.LeaderAddress, DelegationMessage(r.Network, r.SmartContractUID, r.CoordinatorAddress), r.DelegationSignature)))
                 return ("A coordinator signs a ceremony's start only with the owner's delegation naming it, for this vault and network.", r.LeaderAddress, false);
             var signer = delegated ? r.CoordinatorAddress! : r.LeaderAddress;
             var signed = !string.IsNullOrEmpty(r.BodySignature)
-                && VerifiedXCore.Services.SignatureService.VerifySignature(signer, StartMessage(startBodyHash), r.BodySignature);
-            if (gate && !signed)
+                && verify(signer, StartMessage(startBodyHash), r.BodySignature);
+            if ((gate || delegated) && !signed)
                 return ("A key ceremony's start is signed in full by its leader or the coordinator its owner named.", signer, false);
             if (!signed && (!string.IsNullOrEmpty(r.BodySignature) || !string.IsNullOrEmpty(r.RekeyOf)))
                 return ("A re-key's start is signed in full by its leader (and a signature given must be valid).", signer, false);
@@ -117,6 +135,25 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// </summary>
         public static string NewSessionId(string leaderAddress) => $"{LeaderTag(leaderAddress)}:{Guid.NewGuid()}";
 
+        /// <summary>The tag of the coordinator key a web wallet's owner delegated to, in the session ids made for it.</summary>
+        public static string CoordinatorTag(string? coordinatorAddress) => Sha256Hex("VFX-DKG-COORDINATOR|" + (coordinatorAddress ?? "")).Substring(0, 16);
+
+        /// <summary>
+        /// A new session id for a web wallet's ceremony its owner delegated to <paramref name="coordinatorAddress"/>: the
+        /// owner's tag, a colon, the coordinator key's tag, a colon, a GUID. The owner's signature over the id ("{id}.{owner}.
+        /// {time}") then binds the coordinator key too: a node the owner once delegated to, holding the owner's delegation
+        /// for another vault UID, cannot open this id first under its own key (<see cref="SessionIdRefusal"/>). The id still
+        /// begins with the owner's tag, as a validator on an earlier build reads it.
+        /// </summary>
+        public static string NewSessionId(string leaderAddress, string? coordinatorAddress) => string.IsNullOrEmpty(coordinatorAddress)
+            ? NewSessionId(leaderAddress)
+            : $"{LeaderTag(leaderAddress)}:{CoordinatorTag(coordinatorAddress)}:{Guid.NewGuid()}";
+
+        /// <summary>The coordinator key's tag a session id carries after its leader's (<see cref="NewSessionId(string, string?)"/>), or null.</summary>
+        public static string? CoordinatorTagOf(string? sessionId) =>
+            IsTagged(sessionId) && sessionId!.Length > 34 && sessionId[33] == ':' && sessionId.Skip(17).Take(16).All(c => (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))
+                ? sessionId.Substring(17, 16) : null;
+
         /// <summary>
         /// Everything a signing start says, as its leader signs it. The transaction's id and outpoints are not in it: the
         /// signer derives them from the unsigned transaction, which is.
@@ -133,6 +170,9 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
 
         /// <summary>A watched vault's signing Round 2, as its leader signs it: the session and the nonce set it sends.</summary>
         public static string SigningRound2Message(string sessionId, string body) => $"SIGN-ROUND2|{sessionId}|{Sha256Hex(body ?? "")}";
+
+        /// <summary>A watched vault's signing Round 2 sent as a manifest (FrostRound2Delivery), as its leader signs it.</summary>
+        public static string SigningRound2ManifestMessage(string sessionId, string body) => $"{VerifiedXCore.Bitcoin.FROST.FrostRound2Delivery.SigningManifestTag}|{sessionId}|{Sha256Hex(body ?? "")}";
 
         /// <summary>A watched vault's signing abort, as its leader signs it.</summary>
         public static string SigningAbortMessage(string sessionId) => $"SIGN-ABORT|{sessionId}";
@@ -158,7 +198,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// older coordinators) are taken for creations, except <see cref="LegacyRecoverySessionId"/> and ids beginning
         /// <see cref="AbortSessionIdPrefix"/>.
         /// </summary>
-        public static string? SessionIdRefusal(string? sessionId, string? leaderAddress, bool rekey, bool bodySigned)
+        public static string? SessionIdRefusal(string? sessionId, string? leaderAddress, bool rekey, bool bodySigned, string? coordinatorAddress = null)
         {
             var id = sessionId ?? "";
             // A key recovery request from a build before this one was signed over "frost-recovery.{address}.{timestamp}",
@@ -174,6 +214,10 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 return "This session id belongs to another leader.";
             if (tagged && !bodySigned)
                 return "A leader-tagged session is started only with its leader's signature over the whole start.";
+            // An id made for a delegated coordinator key is started only by that key: another key the owner once delegated to
+            // cannot open it first.
+            if (CoordinatorTagOf(id) is { } coordinatorTag && !string.Equals(coordinatorTag, CoordinatorTag(coordinatorAddress), StringComparison.Ordinal))
+                return "This session id belongs to another coordinator.";
             if (rekey && !tagged)
                 return "A re-key's session id is tagged with its leader.";
             return null;
@@ -344,6 +388,23 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// <summary>Prevout (value + scriptPubKey) of every input, in input order. REQUIRED.</summary>
         [JsonBound(ListSize.TransactionInputs)]
         public List<VerifiedXCore.Bitcoin.Models.PinnedWithdrawalCoin>? Prevouts { get; set; }
+
+        /// <summary>
+        /// Inputs of this transaction the leader already holds signed (FrostKeptSignatures). Not covered by the start's
+        /// signature and not needed to be: a holder keeps one only after checking it signs that input of the transaction
+        /// it has just authorized. Older holders ignore it.
+        /// </summary>
+        [JsonBound(ListSize.TransactionInputs)]
+        public List<KeptInputSignature>? KeptSignatures { get; set; }
+    }
+
+    /// <summary>A finished signature of one input of a transaction being signed.</summary>
+    public class KeptInputSignature
+    {
+        public int InputIndex { get; set; }
+        /// <summary>The 64-byte Schnorr signature, hex.</summary>
+        [JsonBound(Bytes = FrostRequestBodyLimits.NameBytes)]
+        public string Signature { get; set; } = "";
     }
 
     /// <summary>
@@ -383,6 +444,8 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         public string UnsignedTxHex { get; set; } = "";
         /// <summary>Prevouts in input order — validators rebuild sighashes from them.</summary>
         public List<VerifiedXCore.Bitcoin.Models.PinnedWithdrawalCoin> Prevouts { get; set; } = new();
+        /// <summary>The key's group public key, as this node keeps its signatures under it (FrostSignatureStore).</summary>
+        public string? GroupKey { get; set; }
     }
 
     /// <summary>
