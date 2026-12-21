@@ -353,6 +353,55 @@ namespace VerifiedXCore.Tests
             finally { Globals.VreeActivationHeight = priorVree; }
         }
 
+        /// <summary>
+        /// The history check's own fetch (the whole history, from seq -1) applies the peer routes' rule: a lone election text
+        /// (three signatures, fewer than any election ratifies with) for a block this node does not hold is left out before any
+        /// of its signatures is verified, wherever in the history it sits. Here it sits after the peers' last reset, with their
+        /// history taken without it.
+        /// </summary>
+        [Fact]
+        public async Task TheHistoryCheck_LeavesOutALoneElectionText_BeforeVerifyingAnyOfItsSignatures()
+        {
+            var priorVree = Globals.VreeActivationHeight;
+            Globals.VreeActivationHeight = 1;
+            var verifiedFor = new ConcurrentBag<string>();
+            try
+            {
+                var genesis = Genesis(1_000);
+                var ours = Chain(genesis, 1_100, 1_200);
+                var theirs = Chain(genesis, 1_150, 1_250, 1_350);
+                var prev = theirs[^1];
+                var lone = new CasterMembershipRecord
+                {
+                    RecordSeq = prev.RecordSeq + 1, EffectiveFromHeight = 1_400, PrevRecordHash = prev.RecordHash, ChangeType = VreeElection.EmergencyElectionChangeType,
+                    ChangedAddress = "", EpochHash = new string('e', 64), Rung = 0, SchemeVersion = VreeElection.SchemeVersionV1,
+                    Casters = prev.Casters.Select(c => new CasterInfo { Address = c.Address, PeerIP = c.PeerIP, PublicKey = c.PublicKey }).ToList(),
+                };
+                lone.RecordHash = CasterMembershipStore.ComputeRecordHash(lone);
+                var electors = Enumerable.Range(0, VreeElection.MinElectors - 1).Select(_ =>
+                {
+                    var key = new PrivateKey("secp256k1");
+                    var pub = "04" + Convert.ToHexString(key.publicKey().toString()).ToLowerInvariant();
+                    return (Key: key, Pub: pub, Address: AccountData.GetHumanAddress(pub));
+                }).ToList();
+                var payload = CasterMembershipStore.CanonicalPayload(lone);
+                lone.Signatures = electors.Select(e => new RecordSignature { SignerAddress = e.Address, Signature = SignatureService.CreateSignature(payload, e.Key, e.Pub) }).ToList();
+                Assert.NotNull(VreeElection.IncomingRefusal(lone));
+                Hold(ours);
+
+                SignatureService.BeforeVerifyOfForTests = a => verifiedFor.Add(a);
+                var served = theirs.Append(lone).ToList();
+                await PullAt(0, All(served));
+                await PullAt(300, All(served));
+
+                Assert.Equal(Peers.Length, WholeHistoriesAsked);
+                Assert.Equal(theirs.Select(r => r.RecordHash), HeldHashes());
+                Assert.DoesNotContain(verifiedFor, a => electors.Any(e => e.Address == a));
+                Assert.Contains(verifiedFor, a => _seedSigners.Any(e => e.Address == a));   // the history itself was verified
+            }
+            finally { SignatureService.BeforeVerifyOfForTests = null; Globals.VreeActivationHeight = priorVree; }
+        }
+
         [Fact]
         public async Task ACopyWithBadSignatures_DoesNotHideAGoodOne()
         {

@@ -478,5 +478,141 @@ namespace VerifiedXCore.Tests
             }
             finally { EvidenceWatcher.ElectionTextsFloorForTests = null; restore(); }
         }
+        /// <summary>
+        /// A restarted node (arrival times cleared as startup clears them). An elector fills the store's least size with lone
+        /// texts for blocks the chain moved through, each undecided and holding no room, then double-signs in an election whose
+        /// stall the blocks read as opened (a six-and-a-half-minute stall, whose room is below the least size, so the store stays
+        /// full). Its decided first text takes the place of its own newest roomless text, and the second pairs. A further
+        /// roomless text of its own still takes nothing's place.
+        /// </summary>
+        [Fact]
+        public async Task AFillerThatThenDoubleSignsInAnOpenedElection_IsPairedOnARestartedNode()
+        {
+            const int floor = 256, blocks = 64, rungs = floor / blocks;
+            EvidenceWatcher.ElectionTextsFloorForTests = floor;
+            var restore = SchemeTwo();
+            try
+            {
+                await StartTheChain(3);
+                var start = Tip;
+                await Craft(Ordinary(80).Concat(new[] { 1L, 400L }).Concat(Ordinary(4)));
+                var stall = Tip - 6;
+                ElectionsFrom(start + 10);
+                StartupService.SetLastBlock();   // as at a start: the arrival times are forgotten
+                EvidenceWatcher.ForgetForTests();
+                Assert.Null(VreeElection.ArrivalAt(stall));
+                var culprit = Signers[1];
+                Assert.True(EpochOf(stall + 1).Electors.Count * EvidenceWatcher.ElectionTextsPerElector < floor);
+                await AsValidator(Signers[0], async () =>
+                {
+                    for (var effective = start + 12; effective < start + 12 + blocks; effective++)
+                        for (var rung = 0; rung < rungs; rung++) await Probe(SignedBy(Passing(effective, rung, 0), culprit));
+                    Assert.Equal(floor, ElectionTextsOf(culprit));
+                    Assert.Equal(floor, ElectionTexts().Count);
+
+                    // Its roomless text takes no place of its own.
+                    await Probe(SignedBy(RungOf(start + 12 + blocks, 0), culprit));
+                    Assert.DoesNotContain(ElectionTexts(culprit), x => x.EffectiveFromHeight == start + 12 + blocks);
+
+                    Assert.Null(VreeElection.NeverOpenedRefusal(Passing(stall + 1, 1, 0), out _, out var undecided));
+                    Assert.False(undecided);
+                    await Probe(SignedBy(Passing(stall + 1, 1, 0), culprit));
+                    Assert.Contains(ElectionTexts(culprit), x => x.EffectiveFromHeight == stall + 1);
+                    Assert.Equal(floor, ElectionTexts().Count);
+                    await Probe(SignedBy(Passing(stall + 1, 1, 1), culprit));
+                });
+                var (ok, why) = await Verify(Sent(Signers[0], JObject.Parse(PairOf(culprit, stall, 1).Evidence)), Tip + 1);
+                Assert.True(ok, why);
+            }
+            finally { EvidenceWatcher.ElectionTextsFloorForTests = null; restore(); }
+        }
+
+        /// <summary>
+        /// At an elector's cap a lower rung takes the place of its highest rung that did not ratify, never of a ratified text:
+        /// an elector holding rungs 0 to 62 and a ratified text at rung 70 sends rung 63, which is not kept; the ratified text
+        /// stays and its conflict pairs. On a node following the chain, and on a restarted one.
+        /// </summary>
+        [Fact]
+        public async Task TheCapSwap_NeverRemovesARatifiedText()
+        {
+            const int cap = EvidenceWatcher.MaxElectionRungsPerElector, ratifiedRung = 70;
+            var restore = SchemeTwo();
+            try
+            {
+                await StartTheChain(3);
+                var start = Tip;
+                await Craft(Ordinary(16).Concat(Stall).Concat(Ordinary(4)));
+                EvidenceWatcher.ForgetForTests();
+                var stall = Tip - 6;
+                ElectionsFrom(start + 10);
+                var signers = new[] { Signers[1], Signers[2], Signers[3], Casters[3] };
+                await AsValidator(Signers[0], async () =>
+                {
+                    await Probe(RatifiedBy(stall + 1, ratifiedRung, signers));
+                    foreach (var (elector, restarted) in new[] { (signers[0], false), (signers[1], true) })
+                    {
+                        if (restarted) { StartupService.SetLastBlock(); EvidenceWatcher.ForgetForTests(); }
+                        for (var rung = 0; rung < cap - 1; rung++) await Probe(SignedBy(Passing(stall + 1, rung, 0), elector));
+                        Assert.Equal(cap, ElectionTextsOf(elector));
+                        await Probe(SignedBy(Passing(stall + 1, cap - 1, 0), elector));
+                        Assert.Equal(cap, ElectionTextsOf(elector));
+                        Assert.DoesNotContain(ElectionTexts(elector), x => x.Rung == cap - 1);
+                        Assert.True(Assert.Single(ElectionTexts(elector), x => x.Rung == ratifiedRung).Ratified);
+                        await Probe(SignedBy(Passing(stall + 1, ratifiedRung, 1), elector));
+                    }
+                });
+                foreach (var elector in signers.Take(2))
+                {
+                    var (ok, why) = await Verify(Sent(Signers[0], JObject.Parse(PairOf(elector, stall, ratifiedRung).Evidence)), Tip + 1);
+                    Assert.True(ok, why);
+                }
+            }
+            finally { restore(); }
+        }
+
+        /// <summary>
+        /// The cost of an elector's text at its cap: the store reads all of that signer's rows through the signer index (the
+        /// epoch is filtered after). With 4,032 rows of one elector held, one text at its cap reads 4,032 rows.
+        /// </summary>
+        [Fact]
+        public async Task AnElectorsTextAtItsCap_ReadsAllOfItsRows()
+        {
+            const int cap = EvidenceWatcher.MaxElectionRungsPerElector, otherEpochs = 62;
+            var restore = SchemeTwo();
+            try
+            {
+                await StartTheChain(3);
+                var start = Tip;
+                await Craft(Ordinary(16).Concat(Stall).Concat(Ordinary(4)));
+                EvidenceWatcher.ForgetForTests();
+                var stall = Tip - 6;
+                ElectionsFrom(start + 10);
+                var elector = Signers[1];
+                await AsValidator(Signers[0], async () =>
+                {
+                    for (var rung = 1; rung <= cap; rung++) await Probe(SignedBy(Passing(stall + 1, rung, 0), elector));
+                    var store = DbContext.DB_Config.GetCollection<EvidenceWatcher.WatchedElection>(EvidenceWatcher.ElectionCollection);
+                    var held = ElectionTexts(elector).First();
+                    for (var i = 0; i < otherEpochs * cap; i++)
+                        store.Insert(new EvidenceWatcher.WatchedElection
+                        {
+                            Key = $"cost|{i}", Signer = elector.Address, EffectiveFromHeight = held.EffectiveFromHeight, Record = held.Record, Signature = held.Signature,
+                            Payload = held.Payload, Rung = i % cap, Judged = true, Epoch = Hash(900 + i / cap), EpochCap = 0, KeptAt = i,
+                        });
+                    EvidenceWatcher.ForgetForTests();
+                    var rows = ElectionTextsOf(elector);
+                    Assert.Equal((otherEpochs + 1) * cap, rows);
+
+                    var before = EvidenceWatcher.ElectionRowsReadForTests;
+                    var clock = System.Diagnostics.Stopwatch.StartNew();
+                    await Probe(SignedBy(Passing(stall + 1, 0, 0), elector));
+                    clock.Stop();
+                    Assert.Contains(ElectionTexts(elector), x => x.Rung == 0 && x.EffectiveFromHeight == stall + 1);
+                    Assert.Equal(rows, EvidenceWatcher.ElectionRowsReadForTests - before);
+                    Console.WriteLine($"[cost] one text at its cap with {rows} rows of its elector held: {EvidenceWatcher.ElectionRowsReadForTests - before} rows read, {clock.ElapsedMilliseconds} ms for the probe");
+                });
+            }
+            finally { restore(); }
+        }
     }
 }
