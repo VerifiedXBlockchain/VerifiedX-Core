@@ -10,7 +10,7 @@ namespace VerifiedXCore.Bitcoin.FROST
     /// anything is read from it. Connections are counted in three separate budgets, so that no kind of caller can take
     /// another kind's room:
     /// <list type="bullet">
-    /// <item>the addresses of the registered vBTC validators that hold the validator balance share
+    /// <item>the addresses of the vBTC validators that hold a locked validator bond (<see cref="HoldsLockedBond"/>) share
     /// <see cref="ValidatorTotal"/> connections, one address at most <see cref="PerValidator"/>, so validators reach
     /// each other for signing, key ceremonies, backups and Bitcoin reports whatever other callers do;</item>
     /// <item>every other source shares <see cref="OtherTotal"/> connections, one network
@@ -89,10 +89,50 @@ namespace VerifiedXCore.Bitcoin.FROST
         }
 
         /// <summary>
-        /// The addresses of the registered vBTC validators that hold the validator balance now, as this node sees them;
-        /// null while it is not synced, when the registry says nothing either way. Holding the balance is what makes an
-        /// address cost something: a registration alone does not. Throws when the registry cannot be read: the scan
-        /// used is the one that reports a failed read instead of answering "nobody".
+        /// Whether <paramref name="address"/> is a validator wherever the FROST port gives a validator a slice of its own: it
+        /// holds a locked validator bond at the tip, read as ValidatorService.StopValidating reads it (the bond holds the stake
+        /// for a transaction mined in the next block, ValidatorBond.Holds). A registration in the registry's window is not
+        /// enough, and neither is a balance: a bond's stake cannot be sent while it is locked, so N addresses with a slice
+        /// hold N stakes at once. A bond in its exit wait still holds its stake, so a validator that has just exited keeps its
+        /// slice while it does. Before the bond's height there are no bonds, and the validator balance is read, as before.
+        /// Throws when the state cannot be read.
+        /// </summary>
+        public static bool HoldsLockedBond(string? address)
+        {
+            if (string.IsNullOrEmpty(address)) return false;
+            var next = (Globals.LastBlock?.Height ?? 0) + 1;
+            if (!VerifiedXCore.Services.ValidatorBond.Active(next)) return VBTCValidatorRegistry.HoldsValidatorBalance(address);
+            return VerifiedXCore.Services.ValidatorBond.Holds(VerifiedXCore.Services.ValidatorBond.Row(address), next);
+        }
+
+        /// <summary>
+        /// <see cref="HoldsLockedBond"/>, answered false when the state cannot be read (logged): for a slice that is only
+        /// ever given on top of what every caller has.
+        /// </summary>
+        public static bool HoldsLockedBondOrFalse(string? address)
+        {
+            try { return HoldsLockedBond(address); }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"Whether {address} holds a validator bond could not be read: {ex.Message}", "FrostConnectionLimits.HoldsLockedBondOrFalse");
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Blocks back the registrations and heartbeats are read for the address of a validator the registry no longer lists
+        /// (one that exited, or stopped sending heartbeats) whose bond still holds: the registry's window and a bond's exit wait.
+        /// </summary>
+        public const int BondedAddressBlocks = VBTCValidatorRegistry.SCAN_WINDOW + VerifiedXCore.Services.ValidatorBond.ExitWaitBlocks;
+
+        /// <summary>
+        /// The addresses of the vBTC validators that hold a locked bond at the tip (<see cref="HoldsLockedBond"/>), as this
+        /// node sees them; null while it is not synced, when the registry says nothing either way. Holding the bond is what
+        /// makes an address cost something: a registration alone does not. A validator the registry lists is at its
+        /// registered address; one it no longer lists whose bond still holds (it exited, and its stake waits) at the address
+        /// it said it is at, or its last registration or heartbeat in <see cref="BondedAddressBlocks"/> named, or the one it
+        /// was noted at as a key holder (FrostHolderEndpoints). Throws when the registry cannot be
+        /// read: the scan used is the one that reports a failed read instead of answering "nobody".
         /// </summary>
         /// <remarks>
         /// A validator's address has the room only once it has held it for <see cref="AddressSettleBlocks"/> blocks: a
@@ -109,26 +149,47 @@ namespace VerifiedXCore.Bitcoin.FROST
             var height = Globals.LastBlock.Height;
             Dictionary<string, string?> earlier;
             var namedWithin = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+            var lastNamed = new Dictionary<string, string>(StringComparer.Ordinal);
             using (VBTCValidatorRegistry.ReadingAside())
             {
                 earlier = VBTCValidatorRegistry.GetActiveValidatorsAt(height - AddressSettleBlocks)
                     .GroupBy(v => v.ValidatorAddress, StringComparer.Ordinal)
                     .ToDictionary(g => g.Key, g => g.First().IPAddress, StringComparer.Ordinal);
-                foreach (var (_, tx) in VBTCValidatorRegistry.ValidatorTxsWithin(height, (int)AddressSettleBlocks))
+                foreach (var (at, tx) in VBTCValidatorRegistry.ValidatorTxsWithin(height, BondedAddressBlocks))
                     if (AddressNamedBy(tx) is { } named)
                     {
+                        lastNamed[named.Validator] = named.Ip; // in block order: the last one named stands
+                        if (at < height - AddressSettleBlocks) continue;
                         if (!namedWithin.TryGetValue(named.Validator, out var list)) namedWithin[named.Validator] = list = new List<string>();
                         list.Add(named.Ip);
                     }
             }
             var addresses = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var validator in VBTCValidatorRegistry.FundedOnly(VBTCValidatorRegistry.GetActiveValidatorsAt(height)))
+            var listed = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var validator in VBTCValidatorRegistry.GetActiveValidatorsAt(height))
             {
+                if (validator == null || string.IsNullOrEmpty(validator.ValidatorAddress)) continue;
+                listed.Add(validator.ValidatorAddress);
+                if (!HoldsLockedBond(validator.ValidatorAddress)) continue;
                 if (earlier.TryGetValue(validator.ValidatorAddress, out var before) && !SameAddress(before, validator.IPAddress)) continue;
                 if (namedWithin.TryGetValue(validator.ValidatorAddress, out var named) && named.Any(ip => !SameAddress(ip, validator.IPAddress))) continue;
                 if (IPAddress.TryParse(validator.IPAddress, out var ip))
                     addresses.Add(RemoteIp.Text(ip)!);
             }
+            // A validator the registry no longer lists keeps its room while its bond holds (an exited key holder's stake waits
+            // out the key-share hold, months on some keys): at the address it said it is at itself, signed (its newest word,
+            // FrostHolderEndpoints), else at the last address it named on chain, else at the one it was noted at while it
+            // validated. One address for each, and only for an address whose bond holds.
+            var unlisted = lastNamed.Where(n => !listed.Contains(n.Key)).ToDictionary(n => n.Key, n => n.Value, StringComparer.Ordinal);
+            try
+            {
+                foreach (var (holder, at, signed) in FrostHolderEndpoints.KeptAddresses())
+                    if (!listed.Contains(holder) && (signed || !unlisted.ContainsKey(holder))) unlisted[holder] = at;
+            }
+            catch (Exception ex) { ErrorLogUtility.LogError($"The holders' kept addresses could not be read: {ex.Message}", "FrostConnectionLimits.FundedValidatorAddresses"); }
+            foreach (var (validator, at) in unlisted)
+                if (HoldsLockedBond(validator) && IPAddress.TryParse(at, out var ip))
+                    addresses.Add(RemoteIp.Text(ip)!);
             return addresses;
         }
 
@@ -212,6 +273,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             int limit;
             Budget? budget;
             string? validatorAddress = null;
+            string? other = null;
             if (remote != null && IPAddress.IsLoopback(remote))
             {
                 source = "loopback";
@@ -230,6 +292,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                 }
                 else
                 {
+                    other = address;
                     source = "other " + (RemoteIp.Group(remote) ?? "unknown");
                     limit = PerOtherSource;
                     budget = _otherBudget;
@@ -252,7 +315,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                     return null;
                 if (closed != null) ReleaseLocked(closed);
 
-                admitted = new Place(this, source, budget, connection, now) { ValidatorAddress = validatorAddress };
+                admitted = new Place(this, source, budget, connection, now) { ValidatorAddress = validatorAddress, OtherAddress = other };
                 if (!_bySource.TryGetValue(source, out held)) _bySource[source] = held = new List<Place>();
                 held.Add(admitted);
                 if (budget != null) budget.Held++;
@@ -293,11 +356,16 @@ namespace VerifiedXCore.Bitcoin.FROST
                     // is closed now, one serving a request closes once that is answered (TrackRequest), or at the next
                     // read that still finds it serving. Kept counted for as long as a request took, the places of
                     // addresses that had lost the room let one validator moving from address to address hold many.
+                    // The other way too: a connection placed as another caller's whose address now has a validator's room
+                    // (placed before this node first read the set, after a restart, or before its validator registered)
+                    // closes the same way, and its caller connects again into the validator's room. Kept, it was counted
+                    // with outsiders for as long as it stayed open.
                     foreach (var held in _bySource.Values.ToList())
                     {
                         foreach (var place in held.ToList())
                         {
-                            if (place.ValidatorAddress == null || read.Contains(place.ValidatorAddress)) continue;
+                            var placedAsOther = place.OtherAddress != null && read.Contains(place.OtherAddress);
+                            if (!placedAsOther && (place.ValidatorAddress == null || read.Contains(place.ValidatorAddress))) continue;
                             if (place.Requests > 0 && !place.Demoted) place.Demoted = true;
                             else
                             {
@@ -311,7 +379,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                 _readingValidatorsSince = null;
             }
             // Outside the lock: closing runs the closed connection's own release, which takes it.
-            foreach (var place in closing) place.Close("Its address no longer has a validator's room.");
+            foreach (var place in closing) place.Close("Its address no longer has the room it was placed in.");
         }
 
         /// <summary>The validator addresses held now. A stale set is read again in the background, never by the connection that noticed.</summary>
@@ -382,7 +450,12 @@ namespace VerifiedXCore.Bitcoin.FROST
             internal bool Released;
             /// <summary>The registered validator address this connection was placed for; null when placed as another source.</summary>
             internal string? ValidatorAddress;
-            /// <summary>Placed as a validator's, and its address no longer has that room: it closes after the request it serves, or at the next read of the validators if that is sooner.</summary>
+            /// <summary>The address of a connection placed as another source's (not loopback); null otherwise.</summary>
+            internal string? OtherAddress;
+            /// <summary>
+            /// Its place is no longer the one its address has (a validator's address that lost the room, or another caller's
+            /// address that gained it): it closes after the request it serves, or at the next read of the validators if that is sooner.
+            /// </summary>
             internal bool Demoted;
 
             internal Place(FrostConnectionLimits limits, string source, Budget? budget, ConnectionContext? connection, long now)
@@ -413,7 +486,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                     if (!Demoted || Requests > 0 || Released) return;
                     _limits.ReleaseLocked(this);
                 }
-                Close("Its address no longer has a validator's room.");
+                Close("Its address no longer has the room it was placed in.");
             }
 
             internal void RequestEnded()

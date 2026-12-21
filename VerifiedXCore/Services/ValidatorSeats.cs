@@ -260,12 +260,24 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// A seat outside P that the Base list keeps (BaseSignerSetPolicy.TargetV6, from Globals.BaseListReferenceRuleHeight):
         /// one an outage suspended (finality, or the attestation outage), or one on its way back into P (queued, returning).
-        /// Never an S3C seat.
+        /// Never an S3C seat. From Globals.OutageRowsBoundHeight an attestation outage keeps it only for the suspension it is in.
         /// </summary>
-        internal static bool KeptOnBaseListOutsideP(ValidatorSeatRow r, LiteDatabase? db = null) =>
+        internal static bool KeptOnBaseListOutsideP(ValidatorSeatRow r, long height, LiteDatabase? db = null) =>
             !r.IsS3C
-            && ((r.State == SeatState.Suspended && (r.SuspendedForFinality || VerifiedXCore.Bitcoin.Attestation.BtcReportOutage.IsSuspended(r.Address, db)))
+            && ((r.State == SeatState.Suspended && (r.SuspendedForFinality || OutageSuspended(r, height, db)))
                 || (r.State == SeatState.Queued && r.Returning));
+
+        private static bool OutageSuspended(ValidatorSeatRow r, long height, LiteDatabase? db) =>
+            VerifiedXCore.Bitcoin.Attestation.BtcReportOutage.RowsBound(height)
+                ? VerifiedXCore.Bitcoin.Attestation.BtcReportOutage.SuspendedAt(r.Address, r.SuspendedAtHeight, db)
+                : VerifiedXCore.Bitcoin.Attestation.BtcReportOutage.IsSuspended(r.Address, db);
+
+        /// <summary>From Globals.OutageRowsBoundHeight a seat leaving its suspension takes its attestation-outage record with it.</summary>
+        private static void ForgetOutage(ValidatorSeatRow row, long height, LiteDatabase? db)
+        {
+            if (VerifiedXCore.Bitcoin.Attestation.BtcReportOutage.RowsBound(height))
+                VerifiedXCore.Bitcoin.Attestation.BtcReportOutage.Forget(row.Address, db);
+        }
 
         private static void Save(ValidatorSeatRow row, LiteDatabase? db)
         {
@@ -419,6 +431,7 @@ namespace VerifiedXCore.Services
                             row.State = SeatState.Out;
                             row.Returning = false;
                             Save(row, db);
+                            ForgetOutage(row, height, db);
                         }
                         else if (row.State == SeatState.Seat && !HasSignOfLife(row.LastSignOfLifeHeight, height, Globals.SeatSuspendBlocks))
                         {
@@ -471,6 +484,7 @@ namespace VerifiedXCore.Services
                             // suspended again (ExitClockFromHeight): a later suspension does not push its exit back.
                             row.State = SeatState.Out;
                             Save(row, db);
+                            ForgetOutage(row, height, db);
                         }
                         break;
                     case SeatState.Out:
@@ -567,7 +581,7 @@ namespace VerifiedXCore.Services
                 // put one more address on the list than the reference counts, and a coalition just under a third of P reached
                 // the contract's veto. A seat on its way back still enters, and with it the hold ends.
                 if (!row.Returning && height >= Globals.KeptSeatsHoldJoinsHeight
-                    && rows.Any(r => r.State != SeatState.Seat && KeptOnBaseListOutsideP(r, db))) continue;
+                    && rows.Any(r => r.State != SeatState.Seat && KeptOnBaseListOutsideP(r, height, db))) continue;
                 var outsideThePace = repaired && row.Returning && row.SuspendedForFinality;
                 if (outsideThePace ? seated >= MaxSeats : joins == 0 || seated >= MaxSeats) continue;
                 // A returning seat is counted already. From ClockedReturnReferenceHeight so is one coming back on its running exit
@@ -617,6 +631,7 @@ namespace VerifiedXCore.Services
             row.LeaveRequestedAtHeight = 0;
             row.LeaveToS3C = false;
             Save(row, db);
+            ForgetOutage(row, height, db);
         }
 
         /// <summary>From the finality enforce height a carried finality vote is a sign of life for its voter (Finality.Apply).</summary>

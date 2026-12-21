@@ -643,6 +643,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     return function is "Sale_Complete()" or "M_Sale_Complete()" or "Sale_Start()" or "M_Sale_Start()"
                         ? (Vault(data["ContractUID"]?.ToObject<string?>()), null) : (null, null);
                 }
+                // From OwnerChangeTypesHeight only in a transaction whose functions block apply runs: the same text in a plain
+                // payment's Data changes nothing.
+                if (height >= Globals.OwnerChangeTypesHeight && !LedgerIntegrityRules.ContractFunctionTypes.Contains(tx.TransactionType)) return (null, null);
                 var (called, contract) = LedgerIntegrityRules.DispatchedCall(tx.Data, height);
                 return called is "Transfer()" or "TokenContractOwnerChange()" && !string.IsNullOrEmpty(contract) ? (Vault(contract), null) : (null, null);
             }

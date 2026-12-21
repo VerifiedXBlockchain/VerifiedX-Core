@@ -129,6 +129,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public static bool EvidenceRule(long vfxHeight) => Active(vfxHeight) && vfxHeight >= Globals.StalledReportEvidenceHeight;
 
+        /// <summary>From <see cref="Globals.OutageRowsBoundHeight"/>: a seat's record speaks only for the suspension it was written at.</summary>
+        public static bool RowsBound(long vfxHeight) => vfxHeight >= Globals.OutageRowsBoundHeight;
+
         // ── Recording ───────────────────────────────────────────────────────────────────────────────────────
 
         /// <summary>
@@ -372,6 +375,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static void KeepEarnedReturns(long vfxHeight, LiteDatabase? db)
         {
             var col = SuspendedRows(db);
+            // From OutageRowsBoundHeight a record whose seat has left the suspension it records (one left before the height) goes.
+            if (RowsBound(vfxHeight))
+                foreach (var left in col.FindAll().ToList().Where(r => !IsSuspended(r.Id, vfxHeight, db)))
+                    col.Delete(left.Id);
             foreach (var row in col.Find(r => !r.Earned).ToList())
             {
                 if (HeldBack(row.Id, row.SuspendedAtHeight, vfxHeight, db)) continue;
@@ -504,6 +511,22 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>Whether this address is a seat suspended for an attestation outage (its endorsements are taken, so it can come back).</summary>
         public static bool IsSuspended(string? address, LiteDatabase? db = null) =>
             !string.IsNullOrEmpty(address) && SuspendedRows(db).FindById(address) != null;
+
+        /// <summary>
+        /// <see cref="IsSuspended(string?, LiteDatabase?)"/> as judged at <paramref name="vfxHeight"/>. From
+        /// <see cref="Globals.OutageRowsBoundHeight"/> only while the address's seat is still in the suspension its record was
+        /// written at: a record an earlier suspension left says nothing of a later one.
+        /// </summary>
+        public static bool IsSuspended(string? address, long vfxHeight, LiteDatabase? db = null)
+        {
+            if (!RowsBound(vfxHeight)) return IsSuspended(address, db);
+            var seat = VerifiedXCore.Services.ValidatorSeats.Row(address, db);
+            return seat is { State: VerifiedXCore.Services.SeatState.Suspended, SuspendedForFinality: false } && SuspendedAt(seat.Address, seat.SuspendedAtHeight, db);
+        }
+
+        /// <summary>Whether this address holds a record of an attestation-outage suspension made at <paramref name="suspendedAt"/>.</summary>
+        public static bool SuspendedAt(string address, long suspendedAt, LiteDatabase? db = null) =>
+            SuspendedRows(db).FindById(address) is { } row && row.SuspendedAtHeight == suspendedAt;
 
         /// <summary>
         /// Whether a seat suspended at <paramref name="suspendedAt"/> must stay out though it has shown a sign of life: it was

@@ -333,6 +333,82 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// From HeldRowsTurnHeight a vault's own held-back withdrawals are turned by the height too, not tried highest fee rate
+        /// first: still round by round across vaults, the same for the same height whatever the input order, and every
+        /// withdrawal of a vault is its vault's first at some height. Below the height each vault keeps its fee order.
+        /// </summary>
+        [Fact]
+        public void FromTheHeight_AVaultsHeldWithdrawals_AreTurnedByTheHeightToo()
+        {
+            var prior = Globals.HeldRowsTurnHeight;
+            try
+            {
+                VaultWithdrawalRow Row(string vault, long feeRate, long requested) =>
+                    new() { SmartContractUID = vault, FeeRate = feeRate, RequestVfxHeight = requested, Ref = $"{vault}|{feeRate}|{requested}" };
+                var rows = new System.Collections.Generic.List<VaultWithdrawalRow>
+                {
+                    Row("vault-a", 5_000, 9), Row("vault-a", 10, 5), Row("vault-a", 20, 6), Row("vault-a", 30, 3),
+                    Row("vault-b", 5, 1), Row("vault-b", 50, 9),
+                };
+                Globals.HeldRowsTurnHeight = 100;
+                var firstOfA = new System.Collections.Generic.HashSet<string>();
+                for (long height = 100; height < 160; height++)
+                {
+                    var order = BtcWithdrawals.HeldInTurn(rows, height).ToList();
+                    Assert.Equal(order.Select(r => r.Ref), BtcWithdrawals.HeldInTurn(rows.AsEnumerable().Reverse(), height).Select(r => r.Ref));
+                    Assert.Equal(new[] { "vault-a", "vault-b" }, order.Take(2).Select(r => r.SmartContractUID).OrderBy(v => v));   // round by round
+                    firstOfA.Add(order.First(r => r.SmartContractUID == "vault-a").Ref);
+                }
+                Assert.Equal(4, firstOfA.Count);                                              // each of vault-a's leads it at some height
+                Assert.Equal("vault-a|5000|9", BtcWithdrawals.HeldInTurn(rows, 99).First(r => r.SmartContractUID == "vault-a").Ref); // below: fee order
+            }
+            finally { Globals.HeldRowsTurnHeight = prior; }
+        }
+
+        /// <summary>
+        /// Within one vault: its requester files, every block, an unbuildable request at the highest fee rate held behind the budget
+        /// a first try spent, and cancels the last. Tried first in its vault in every block, its failed read spent the block's
+        /// budget and the vault's payable held withdrawal was never tried until it expired. From the height it is paid within a
+        /// few blocks. Through the node's own block apply.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task AnUnbuildableTopFeeRequestEveryBlock_DoesNotHoldItsOwnVaultsWithdrawalBack_FromTheHeight(bool rule)
+        {
+            var prior = (Globals.VaultPinBudgetHeight, BtcWithdrawals.PinCoinReadBudgetForTests, Globals.HeldRowsTurnHeight);
+            try
+            {
+                await Start();
+                var vault = await CreateVault(H1 + 1, keyHolders: Signers);
+                await MineAndReport(Pay(null, Enumerable.Range(0, 60).Select(_ => (vault.Script, 10_000L)).ToArray()));
+                VerifiedXCore.Models.Transaction Cancel(VerifiedXCore.Models.Transaction request) => SignedBy(Minter, Minter.Address, VerifiedXCore.Models.TransactionType.VBTC_V2_WITHDRAWAL_CANCEL,
+                    new { Function = "VBTCWithdrawalCancel()", ContractUID = vault.Uid, WithdrawalRequestHash = request.Hash, FailureProof = "" });
+                VerifiedXCore.Models.Transaction Unbuildable() => Request(vault.Uid, 0.0052M, feeRate: 5_000);        // more coins than a transaction may spend
+
+                var payable = Request(vault.Uid, 0.0001M, feeRate: 10);
+                var held = Unbuildable();
+                Globals.VaultPinBudgetHeight = 0;
+                Globals.HeldRowsTurnHeight = rule ? 0 : long.MaxValue;
+                BtcWithdrawals.PinCoinReadBudgetForTests = 30;                                // under one read of the vault's 60 coins
+                await Apply(Tip + 1, Request(vault.Uid, 0.0001M, feeRate: 6_000), held, payable);
+                Assert.Equal(BtcWithdrawals.PinBudgetWaitingReason, Row(held, vault.Uid).WaitingReason);
+                Assert.Equal(BtcWithdrawals.PinBudgetWaitingReason, Row(payable, vault.Uid).WaitingReason);
+
+                var paidAfter = 0;
+                for (var block = 1; block <= 24 && paidAfter == 0; block++)
+                {
+                    var next = Unbuildable();
+                    await Apply(Tip + 1, Cancel(held), next);
+                    held = next;
+                    if (Row(payable, vault.Uid).State == VaultWithdrawalState.Pinned) paidAfter = block;
+                }
+                Assert.Equal(rule, paidAfter > 0);
+            }
+            finally { (Globals.VaultPinBudgetHeight, BtcWithdrawals.PinCoinReadBudgetForTests, Globals.HeldRowsTurnHeight) = prior; }
+        }
+
+        /// <summary>
         /// A block's start tries held-back withdrawals vault by vault, in an order the block's height turns. A requester whose
         /// vault's every try spends the block's budget (more coins than it) sends, every block, an unbuildable request at a higher
         /// fee rate behind one that spends the budget first, and cancels the last one to have its escrow back. Tried first by fee

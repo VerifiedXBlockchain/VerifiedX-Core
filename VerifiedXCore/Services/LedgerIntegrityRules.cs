@@ -1056,13 +1056,19 @@ namespace VerifiedXCore.Services
                 : $"{bodyDigest}|now|{VerifiedXCore.Utilities.TimeUtil.GetTime()}|{ContractClock.HeightNow()}";
             var budgeted = VerifiedXCore.Trillium.ContractReadScope.IsOpen;
             var runLimited = !(ContractClock.BlockHeight is long judged && judged < Globals.ContractRunLimitsHeight);
+            // From StoredReadOncePerBlockHeight a body whose answer is kept is read once in a block: a later read there takes
+            // the answer the first gave (a failure's too), and runs and counts nothing.
+            var onceKey = timeless || clockOnly ? "features|" + digest : null;
+            if (onceKey != null && StoredReadOnce() && VerifiedXCore.Trillium.ContractReadWork.TryAnswered(onceKey, out var known)
+                && known is ValueTuple<(decimal, string)?, bool> answered)
+                return answered;
             if (_storedFeatureReads.TryGet(digest, out var kept)
                 && (kept.ReadAt == null || kept.ReadAt == ContractClock.HeightNow())
                 && (kept.Budgeted || !budgeted)
                 && (kept.RunLimited || !runLimited))
             {
                 // What the read spent counts again, as a fresh read would (StoredBodyReadCountHeight): every node sums the same.
-                CountStoredRead(kept.Units);
+                CountStoredRead(kept.Units, onceKey, (kept.Royalty, kept.Evolving));
                 return (kept.Royalty, kept.Evolving);
             }
 
@@ -1073,11 +1079,11 @@ namespace VerifiedXCore.Services
             try { decompiled = SmartContractMain.GenerateSmartContractInMemory(body, out units); }
             catch
             {
-                CountStoredRead(units);                                         // the work a failed read spent counts too
+                CountStoredRead(units, onceKey, (((decimal, string)?)null, false)); // the work a failed read spent counts too
                 return (null, false);
             }
-            CountStoredRead(units);
             var answer = (RoyaltyIn(decompiled), decompiled?.Features?.Any(f => f != null && f.FeatureName == FeatureName.Evolving) == true);
+            CountStoredRead(units, onceKey, answer);
 
             var readAt = ContractClock.HeightHandedSince(mark);
             if ((timeless || clockOnly) && (readAt == null || (readAt == heightBefore && ContractClock.HeightNow() == heightBefore)))
@@ -2544,13 +2550,24 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// From <see cref="Globals.StoredBodyReadCountHeight"/> (the height being judged, ContractReadScope): adds a stored
         /// body's read work to the block's (ContractReadWork). Called only where the units are the same on every node: a read
-        /// that runs each time it is asked, or one answered from a kept read with that read's units.
+        /// that runs each time it is asked, or one answered from a kept read with that read's units. From
+        /// <see cref="Globals.StoredReadOncePerBlockHeight"/> the body with digest <paramref name="bodyDigest"/> counts once in a
+        /// block when its answer is kept (<paramref name="onceKey"/>, with <paramref name="answer"/>; ContractReadWork.NoteFirstRead):
+        /// a later read there takes the answer and runs nothing. A read whose answer is not kept (a sale's) counts every time.
         /// </summary>
-        internal static void CountStoredRead(long units)
+        internal static void CountStoredRead(long units, string? onceKey = null, object? answer = null)
         {
-            if (units > 0 && VerifiedXCore.Trillium.ContractReadScope.Height is long height && height >= Globals.StoredBodyReadCountHeight)
-                VerifiedXCore.Trillium.ContractReadWork.Note(units);
+            if (units <= 0 || VerifiedXCore.Trillium.ContractReadScope.Height is not long height || height < Globals.StoredBodyReadCountHeight) return;
+            if (onceKey != null && height >= Globals.StoredReadOncePerBlockHeight) VerifiedXCore.Trillium.ContractReadWork.NoteFirstRead(onceKey, units, answer);
+            else VerifiedXCore.Trillium.ContractReadWork.Note(units);
         }
+
+        /// <summary>Whether a stored read judged now is read once in its block (<see cref="Globals.StoredReadOncePerBlockHeight"/>).</summary>
+        internal static bool StoredReadOnce() =>
+            VerifiedXCore.Trillium.ContractReadScope.Height is long height && height >= Globals.StoredBodyReadCountHeight && height >= Globals.StoredReadOncePerBlockHeight;
+
+        /// <summary>The key a block keeps the V1 check's answer for a timeless body under (<see cref="CountStoredRead"/>).</summary>
+        internal static string V1ReadKey(string bodyDigest) => "v1|" + bodyDigest;
 
         /// <summary>
         /// The stored body a sale completion reads (TransactionValidatorService.VerifyTX), counted toward the block's read work
@@ -2559,7 +2576,7 @@ namespace VerifiedXCore.Services
         internal static SmartContractMain? ReadSoldContract(string? contractData)
         {
             var read = SmartContractMain.GenerateSmartContractInMemory(contractData!, out var units);
-            CountStoredRead(units);
+            CountStoredRead(units);                                             // nothing kept: read and counted every time
             return read;
         }
 
@@ -2571,6 +2588,8 @@ namespace VerifiedXCore.Services
         /// </summary>
         internal static long StoredReadUnitsAsJudged(Transaction tx, long height)
         {
+            // An attestation transaction is judged before any of these reads (VerifyTX), so it counts none (MayReadContractCode).
+            if (VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType)) return 0;
             try
             {
                 using var work = VerifiedXCore.Trillium.ContractReadWork.Begin();
@@ -2617,6 +2636,27 @@ namespace VerifiedXCore.Services
             catch { return true; }
         }
 
+        /// <summary>
+        /// From <see cref="Globals.StoredReadOncePerBlockHeight"/>, for the producer's pass over its pool: whether judging
+        /// <paramref name="tx"/> adds no read work to the block being chosen. It carries no contract body, it is no sale and no
+        /// rewrite or evolution (whose reads are their own), and the contract it names, whose code the V1 check reads, is one
+        /// the open block scope has read already. Read from the contract's header, nothing run. The producer's final choice
+        /// (<see cref="WithinContractReadBudget"/>) counts it exactly.
+        /// </summary>
+        internal static bool ReadsOnlyCountedBodies(Transaction tx, long height)
+        {
+            if (height < Globals.StoredReadOncePerBlockHeight || tx?.Data == null || tx.TransactionType == TransactionType.NFT_SALE) return false;
+            try
+            {
+                if (CarriedContractBodies(tx.Data).Any()) return false;
+                var payload = SmartContractDeployBinding.ReadPayload(tx.Data, height);
+                if (payload.Function != null && (ContractRewritingFunctions.Contains(payload.Function) || EvolutionFunctions.Contains(payload.Function))) return false;
+                return !string.IsNullOrEmpty(payload.ContractUID) && SmartContractStateTrei.GetSmartContractHeader(payload.ContractUID) is { ContractData: { Length: > 0 } body }
+                    && VerifiedXCore.Trillium.ContractReadWork.IsCounted(V1ReadKey(BodyDigest(body)));
+            }
+            catch { return false; }
+        }
+
         public const string CarriedReadOverBudget = "The contract code the block's transactions carry costs more to read than a block may";
 
         /// <summary>
@@ -2655,10 +2695,13 @@ namespace VerifiedXCore.Services
             var cutSenders = new HashSet<string>(StringComparer.Ordinal);
             var kept = new List<Transaction>();
             using var clock = ContractClock.ForBlock(blockTimestamp ?? VerifiedXCore.Utilities.TimeUtil.GetTime(), height);
+            // As block validation sums it: a stored body's read counts once in the block (StoredReadOncePerBlockHeight).
+            using var block = VerifiedXCore.Trillium.ContractReadWork.BeginBlock();
             foreach (var tx in chosen)
             {
                 var sender = ProposalCutSender(tx);
                 if (sender != null && cutSenders.Contains(sender)) continue;
+                using var txReads = VerifiedXCore.Trillium.ContractReadWork.Begin();
                 long units = 0;
                 // Read as validation reads it: a key spelled with escapes carries a body too. A private transaction's Data is
                 // its payload, which block validation never reads as a contract body: it costs nothing here either.
@@ -2676,6 +2719,7 @@ namespace VerifiedXCore.Services
                 }
                 if (units > 0 && (units > room || used + units > room))
                 {
+                    txReads.GiveBackBodies();                                   // not in the block: a later one reading them counts them
                     if (sender != null) cutSenders.Add(sender);
                     continue;
                 }

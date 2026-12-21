@@ -223,12 +223,19 @@ namespace VerifiedXCore.Bitcoin.Attestation
             held.GroupBy(w => w.SmartContractUID ?? "", StringComparer.Ordinal)
                 .SelectMany(vault =>
                 {
-                    var turn = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
-                        System.Text.Encoding.UTF8.GetBytes($"{vfxHeight}|{vault.Key}")));
-                    return InTurn(vault).Select((row, round) => (Row: row, Round: round, Turn: turn));
+                    var turn = TurnOf($"{vfxHeight}|{vault.Key}");
+                    // From Globals.HeldRowsTurnHeight a vault's own held withdrawals are turned by the height too, so no request
+                    // (an unbuildable one at the highest fee rate, sent every block) is first in its vault in every block.
+                    var inVault = vfxHeight >= Globals.HeldRowsTurnHeight
+                        ? vault.OrderBy(w => TurnOf($"{vfxHeight}|{w.Ref}"), StringComparer.Ordinal).ThenBy(w => w.Ref, StringComparer.Ordinal)
+                        : InTurn(vault);
+                    return inVault.Select((row, round) => (Row: row, Round: round, Turn: turn));
                 })
                 .OrderBy(x => x.Round).ThenBy(x => x.Turn, StringComparer.Ordinal).ThenBy(x => x.Row.Ref, StringComparer.Ordinal)
                 .Select(x => x.Row);
+
+        private static string TurnOf(string text) =>
+            Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text)));
 
         /// <summary>Tests only: what this block's budget has counted (-1 with none open).</summary>
         internal static long PinBudgetUsedForTests => _pinBudget?.Used ?? -1;

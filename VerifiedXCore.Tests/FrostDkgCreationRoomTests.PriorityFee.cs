@@ -116,7 +116,7 @@ namespace VerifiedXCore.Tests
             var asking = validators.Take(askingCount).Select(v => v.ValidatorAddress).ToHashSet(StringComparer.Ordinal);
             var needed = askingCount > 20 - 15;
             var sent = 0;
-            FrostMPCService.AttemptRunnerForTests = (uid, session, participants, auth) =>
+            FrostMPCService.AttemptRunnerForTests = (uid, session, participants, auth, wholeSet) =>
             {
                 var attempt = new FrostMPCService.DkgAttempt();
                 if (roomsFull && sent == 0 && participants.Any(p => asking.Contains(p.ValidatorAddress)))
@@ -166,7 +166,7 @@ namespace VerifiedXCore.Tests
             var refusing = validators.Skip(1).Take(otherRefusals).Select(v => v.ValidatorAddress).ToHashSet(StringComparer.Ordinal);
             var sent = 0;
             var attempts = 0;
-            FrostMPCService.AttemptRunnerForTests = (uid, session, participants, auth) =>
+            FrostMPCService.AttemptRunnerForTests = (uid, session, participants, auth, wholeSet) =>
             {
                 var attempt = new FrostMPCService.DkgAttempt();
                 if (attempts++ == 0)
@@ -234,7 +234,7 @@ namespace VerifiedXCore.Tests
         {
             var validators = Enumerable.Range(0, 20).Select(i => new VBTCValidator { ValidatorAddress = $"xV{i:D2}", IPAddress = "127.0.0.1" }).ToList();
             var sent = 0;
-            FrostMPCService.AttemptRunnerForTests = (uid, session, participants, auth) =>
+            FrostMPCService.AttemptRunnerForTests = (uid, session, participants, auth, wholeSet) =>
             {
                 var attempt = new FrostMPCService.DkgAttempt { Error = "places full" };
                 // More than the floor can spare, so only the last-attempt rule keeps the fee.
