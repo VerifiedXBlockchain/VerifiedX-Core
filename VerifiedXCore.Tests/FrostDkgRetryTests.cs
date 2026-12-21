@@ -627,6 +627,34 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The upload budget leaves out participants that do not take the manifest only as far as the participation floor can
+        /// spare them, in the budget's order; the rest are sent the whole set. While many validators run builds without the
+        /// manifest (60 of 162, about 23 of them within the budget), a creation held to 90% leaves out the 16 its floor
+        /// spares and goes on, where leaving out all that are over the budget breached the floor on every attempt.
+        /// </summary>
+        [Fact]
+        public void ParticipantsOverTheUploadBudget_AreLeftOut_OnlyAsFarAsTheParticipationFloorSparesThem()
+        {
+            var commitments = Enumerable.Range(0, 512).ToDictionary(i => $"x{i:D4}", _ => Newtonsoft.Json.JsonConvert.SerializeObject(new { header = new { version = 0 }, commitment = Enumerable.Repeat("0a1b2c3d", 3_000) }), StringComparer.Ordinal);
+            var fivePullNot = commitments.Keys.Skip(5).ToHashSet(StringComparer.Ordinal);
+            var over = FrostMPCService.OverRound2UploadBudget(commitments, fivePullNot);
+            Assert.Equal(4, over.Count);
+            Func<int, string?> FloorOf(int least) => n => n >= least ? null : $"Only {n} validator(s) are reachable";
+            Assert.Equal(over, FrostMPCService.LeftOutForTheUploadBudget(commitments, fivePullNot, FloorOf(502)));   // the floor spares ten
+            Assert.Equal(over.Take(2), FrostMPCService.LeftOutForTheUploadBudget(commitments, fivePullNot, FloorOf(510)));
+            Assert.Empty(FrostMPCService.LeftOutForTheUploadBudget(commitments, fivePullNot, FloorOf(512)));      // at the floor: none
+            Assert.Equal(3, FrostMPCService.SpareForTheFloor(FrostDkgAttestation.MinParticipants + 3, null)); // no floor of its own: the minimum
+
+            var mixed = Enumerable.Range(0, 162).ToDictionary(i => $"y{i:D3}", _ => Newtonsoft.Json.JsonConvert.SerializeObject(new { header = new { version = 0 }, commitment = Enumerable.Repeat("0a1b2c3d", 1_000) }), StringComparer.Ordinal);
+            var pulling = mixed.Keys.Skip(60).ToHashSet(StringComparer.Ordinal);                          // 60 on older builds
+            var creationFloor = FloorOf((int)Math.Ceiling(162 * 0.9));
+            Assert.True(FrostMPCService.OverRound2UploadBudget(mixed, pulling).Count > 16);
+            var leftOut = FrostMPCService.LeftOutForTheUploadBudget(mixed, pulling, creationFloor);
+            Assert.Equal(16, leftOut.Count);
+            Assert.Null(creationFloor(162 - leftOut.Count));
+        }
+
+        /// <summary>
         /// At the most participants a ceremony takes, fewer validators than the participation floor leaves room for (40 of 512,
         /// under a tenth) refusing one attempt each in turn do not use up a delegated ceremony's attempts: it outlasts them and
         /// makes the key, as a node's own ceremony does.
