@@ -123,11 +123,13 @@ namespace VerifiedXCore.Tests
             finally { Globals.ExitHolderControlHeight = prior; }
         }
 
+        /// <summary>Below Globals.ExitCancelBeforePinHeight: a cancel after the exit's part is pinned is taken until it may be signed.</summary>
         [Fact]
         public async Task ACancelAfterTheExit_WhileNothingCanBeSigned_ClosesItsParts_RestoresItsLocks_AndIsRefunded()
         {
-            var prior = (Globals.ExitHolderControlHeight, BtcWithdrawalSigner.SettleBlocksOverride);
+            var prior = (Globals.ExitHolderControlHeight, BtcWithdrawalSigner.SettleBlocksOverride, Globals.ExitCancelBeforePinHeight);
             BtcWithdrawalSigner.SettleBlocksOverride = 10;                                       // the production wait before signing
+            Globals.ExitCancelBeforePinHeight = long.MaxValue;                                   // below the height
             try
             {
                 var (vault, lockId, burn) = await AHoldersBurn();
@@ -145,7 +147,39 @@ namespace VerifiedXCore.Tests
                 await RefusedInBlock(HoldersExit(burn, (lockId, vault, 0.004M)), "cancelled its exit");
                 await Mine(Refund(burn, 400_000, HolderAddress, VBTCBridgeRefundState.HolderCancelledReason));
             }
-            finally { (Globals.ExitHolderControlHeight, BtcWithdrawalSigner.SettleBlocksOverride) = prior; }
+            finally { (Globals.ExitHolderControlHeight, BtcWithdrawalSigner.SettleBlocksOverride, Globals.ExitCancelBeforePinHeight) = prior; }
+        }
+
+        /// <summary>
+        /// From Globals.ExitCancelBeforePinHeight a holder's cancel is taken only while nothing of the exit is fixed on coins: a
+        /// pinned transaction is signed once its pin is SettleBlocks deep, and a cancel after the pin would be shallower than
+        /// that then. Refused in the block right after the pin, and applied anyway it changes nothing (the part stays pinned,
+        /// the burn is not refundable as cancelled); a higher fee rate is still taken. A cancel before the exit is taken as
+        /// before (ACancelBeforeTheExit_RefusesTheExit_AndTheWholeBurnIsRefundedToItsBurner).
+        /// </summary>
+        [Fact]
+        public async Task FromTheHeight_ACancelIsRefusedOnceAPartIsPinned_AndAppliedAnywayChangesNothing()
+        {
+            var prior = (Globals.ExitHolderControlHeight, BtcWithdrawalSigner.SettleBlocksOverride, Globals.ExitCancelBeforePinHeight);
+            BtcWithdrawalSigner.SettleBlocksOverride = 10;
+            try
+            {
+                var (vault, lockId, burn) = await AHoldersBurn();
+                Globals.ExitCancelBeforePinHeight = Tip + 1;
+                await Mine(HoldersExit(burn, (lockId, vault, 0.004M)));
+                Assert.Equal(VaultWithdrawalState.Pinned, Part(burn, vault).State);
+
+                var cancel = Control(burn, BtcWithdrawals.CancelAction);
+                await RefusedInBlock(cancel, "fixed on coins");
+                await Apply(Tip + 1, cancel);                                                   // applied anyway
+                Assert.Equal(VaultWithdrawalState.Pinned, Part(burn, vault).State);
+                Assert.False(Record(burn).IsFailedRecord);
+                var record = new BurnExitConsensusService.ProcessedBurnRecord { BaseBurnTxHash = burn, ExitType = BurnExitConsensusService.BurnExitType.BtcExit, Amount = 0.004M, BtcDestination = BtcDest };
+                Assert.NotEqual(VBTCBridgeRefundState.HolderCancelledReason, BurnExitConsensusService.RefundReasonFor(record, Tip + 1));
+                var (ok, why) = await Verify(Control(burn, BtcWithdrawals.RateAction, 30), Tip + 1);   // a higher rate still is
+                Assert.True(ok, why);
+            }
+            finally { (Globals.ExitHolderControlHeight, BtcWithdrawalSigner.SettleBlocksOverride, Globals.ExitCancelBeforePinHeight) = prior; }
         }
 
         [Fact]
