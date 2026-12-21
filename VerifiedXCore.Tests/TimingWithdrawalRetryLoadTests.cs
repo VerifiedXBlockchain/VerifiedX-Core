@@ -45,7 +45,7 @@ namespace VerifiedXCore.Tests
         private const long RetryHeight = 210_000;   // a multiple of the 30-block retry, above every custom testnet height
         private const long PlainHeight = RetryHeight + 1;
         private const long RequestFeeRate = 1;
-        private const long RequestSats = 700;        // the smallest request at 1 sat/vB: 154 vbytes of fee and 546 sats of payout
+        private const long RequestSats = BtcWithdrawals.MinRequestSats; // the smallest request a vault takes from Globals.WithdrawalMinimumHeight
         private const int RowsPerVault = 100;
         /// <summary>
         /// The block's coin-read budget, and the free coins of the vault that spends it: the node's own (50,000) for the
@@ -77,6 +77,8 @@ namespace VerifiedXCore.Tests
             StateWriteContext.Clear();
             DbContext.Initialize();
             Globals.LastBlock = new Block { Height = RetryHeight - 1 };
+            // The rules the measured blocks run under: every request at least the minimum a vault takes.
+            Assert.True(RetryHeight >= Globals.WithdrawalMinimumHeight, $"the withdrawal minimum starts at {Globals.WithdrawalMinimumHeight}");
         }
 
         public void Dispose()
