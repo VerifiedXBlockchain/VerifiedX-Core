@@ -441,6 +441,32 @@ namespace VerifiedXCore.Tests
 
         // ── The wallet's own records and the node's browser wallet ──────────────────────────────────────────
 
+        /// <summary>
+        /// The wallet's record of a vault keeps its newest withdrawals only (VBTCContractV2.MaxWithdrawalHistory): it is one
+        /// document written during block apply, and a vault with many withdrawals grew it past the size a document can be
+        /// written at. One more paid withdrawal on a full history drops the oldest entry and lists the new one last.
+        /// </summary>
+        [Fact]
+        public async Task TheWalletsRecordOfAVault_KeepsItsNewestWithdrawals()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1);
+            await Deposit(vault.Script, 150_000);
+            VBTCContractV2.SaveContract(new VBTCContractV2
+            {
+                SmartContractUID = vault.Uid, OwnerAddress = Minter.Address, DepositAddress = vault.Address, ValidatorAddressesSnapshot = new List<string>(),
+                WithdrawalHistory = Enumerable.Range(0, VBTCContractV2.MaxWithdrawalHistory).Select(i => new VBTCWithdrawalHistory { RequestHash = $"old{i:D4}", Amount = 0.0001M }).ToList(),
+            });
+
+            var paid = await Request(vault.Uid, 0.001M);
+            await Confirm(Row(paid, vault.Uid).Pins[0].TxHex);
+            var history = VBTCContractV2.GetContract(vault.Uid)!.WithdrawalHistory;
+            Assert.Equal(VBTCContractV2.MaxWithdrawalHistory, history.Count);
+            Assert.Equal(paid.Hash, history[^1].RequestHash);
+            Assert.DoesNotContain(history, h => h.RequestHash == "old0000");               // the oldest dropped
+            Assert.Contains(history, h => h.RequestHash == "old0001");
+        }
+
         [Fact]
         public async Task TheWalletsRecordOfAVault_FollowsWhatTheChainDid()
         {

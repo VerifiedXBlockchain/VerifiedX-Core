@@ -826,6 +826,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                             Amount = request.Amount, BTCDestination = request.BTCDestination, RequestTime = request.Timestamp,
                             CompletionTime = request.CompletionTimestamp ?? 0, FeeRate = request.FeeRate,
                         });
+                    VBTCContractV2.KeepNewestHistory(local);
                 }
                 if (local.ActiveWithdrawalRequestHash == request.TransactionHash)
                 {
