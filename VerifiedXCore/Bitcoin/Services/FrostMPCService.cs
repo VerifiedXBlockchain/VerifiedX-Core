@@ -460,8 +460,14 @@ namespace VerifiedXCore.Bitcoin.Services
                 // is sent once and the ceremony runs again with them, rather than without them.
                 var askedForFee = outcome.Failed.Where(f => f.Value == PriorityFeeNeededFailure).Select(f => f.Key).ToHashSet(StringComparer.Ordinal);
                 var feePaid = false;
-                // Only with another attempt left to run with them: paid on the last one, the owner paid for nothing.
-                if (askedForFee.Count > 0 && payPriorityFee != null && !priorityFeeSent && attempt < attempts)
+                // Only with another attempt left to run with them: paid on the last one, the owner paid for nothing. And only
+                // when the ceremony needs them: a validator's word that its places are full is not checked, so the fee is
+                // spent only when leaving out those that asked for it would breach the participation floor and keeping them
+                // meets it. Otherwise they are left out, as any refusal, as a validator that failed a recent ceremony is.
+                bool Breaches(int count) => count < FrostDkgAttestation.MinParticipants || participantShortfall?.Invoke(count) != null;
+                var leftWithout = participants.Count(p => !outcome.Failed.ContainsKey(p.ValidatorAddress));
+                if (askedForFee.Count > 0 && payPriorityFee != null && !priorityFeeSent && attempt < attempts
+                    && Breaches(leftWithout) && !Breaches(leftWithout + askedForFee.Count))
                 {
                     priorityFeeSent = true;
                     feePaid = await payPriorityFee();
