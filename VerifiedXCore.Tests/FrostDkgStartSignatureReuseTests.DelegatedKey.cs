@@ -788,11 +788,12 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// The table of sources of failed checks held full (10,000) by bad signatures from many /64s: a bad read from a new
-        /// network is still checked (and refused for its signature), not refused unchecked, and the table stays at its size.
+        /// The table of sources of failed checks held full (10,000) by bad signatures from many /64s, each inside its minute:
+        /// as before, a bad read of a held session from a new network is refused unchecked, and a start from a new network is
+        /// still checked, uncounted (refused for its signature), and the table stays at its size.
         /// </summary>
         [Fact]
-        public async Task ATableOfSourcesHeldFullFromManyNetworks_StillAdmitsANewOne()
+        public async Task ATableOfSourcesHeldFull_RefusesANewSourcesReadUnchecked_AndChecksAStartUncounted()
         {
             using var server = await ParticipantServer();
             using var gate = Gate(atTheHeight: true);
@@ -802,8 +803,7 @@ namespace VerifiedXCore.Tests
             {
                 var address = $"2001:db8:{n / 65536 % 65536:x}:{n % 65536:x}::1";
                 var group = RemoteIp.Group(IPAddress.Parse(address));
-                var source = new FrostSignatureChecks.Source("net:" + group, Shared: false, "net:" + group, address);
-                if (FrostSignatureChecks.TryReserve(source) is { } place) FrostSignatureChecks.Release(place);
+                Assert.NotNull(FrostSignatureChecks.TryReserve(new FrostSignatureChecks.Source("net:" + group, Shared: false, "net:" + group, address)));
             }
             var t = TimeUtil.GetTime();
             var (status, body) = await SendFrom(server, "198.18.200.1", "GET", $"/frost/dkg/result/{id}", h =>
@@ -812,76 +812,45 @@ namespace VerifiedXCore.Tests
                 h[FrostReadAuth.SignatureHeader] = SignedBy(Unfunded, FrostReadAuth.Message(FrostReadAuth.DkgResult, id, Leader.Address, t));
                 h["Sec-Fetch-Site"] = "cross-site";
             });
-            Assert.True(status == HttpStatusCode.Forbidden, $"{status} {body}");
-            Assert.True(FrostSignatureChecks.SourcesForTests() <= FrostSignatureChecks.MaxSources);
+            Assert.True(status == HttpStatusCode.TooManyRequests, $"{status} {body}");
+            var junk = NetworkStart(FrostDkgAttestation.NewContractUid(Leader.Address));
+            junk.BodySignature = SignedBy(Unfunded, FrostDkgLeaderAuth.StartMessage(FrostDkgLeaderAuth.StartBodyHash(junk)));
+            var (startStatus, startBody) = await SendFrom(server, "198.18.201.1", "POST", "/frost/dkg/start", body: JsonConvert.SerializeObject(junk));
+            Assert.True(startStatus == HttpStatusCode.Forbidden, $"{startStatus} {startBody}");
+            Assert.Equal(FrostSignatureChecks.MaxSources, FrostSignatureChecks.SourcesForTests());
         }
 
         /// <summary>
-        /// One /48 sends bad signatures from many of its /64s, ten addresses each, until all failed checks together reach
-        /// their count (FrostSignatureChecks.FailuresAMinuteInAll); one /64 alone puts no more than its own count into it.
-        /// Then a new /64 of the /48 is refused unchecked, but a bonded validator's pull, a kept coordinator's signed post and
-        /// read, and a coordinator's first post from an address not kept yet are all still checked and answered.
+        /// Each address's part of its network's count is kept in a table of its own: bad signatures from ten addresses in
+        /// each of many networks add one source per network to the table of sources, not one per address. When the table of
+        /// addresses is full, a new address is held to its network's count alone.
         /// </summary>
         [Fact]
-        public async Task TheCountOfAllFailedChecks_FilledFromOneSlash48_DoesNotRefuseValidatorsOrCoordinators()
+        public void AddressesPartsOfANetworksCount_DoNotFillTheTableOfSources()
         {
-            using var server = await ParticipantServer();
-            using var gate = Gate(atTheHeight: true);
             using var checks = new CountedChecks();
-            const string validatorIp = "198.51.100.77";
-            var validators = new FrostConnectionLimits(() => new[] { validatorIp, ValidatorIp });
-            validators.ReadValidators();
-            var (start, coordinator) = WebWalletStart();
-            await SendStart(server, StartedFrom, start);
-            var id = start.SessionId;
-            var session = FrostSessionStorage.DKGSessions[id];
-            Widen(session);
-            var path = $"/frost/dkg/round2/{id}";
-            var body = FrostRequestBodyLimits.MaxBytesFor(path);
-            var wasRead = false;
-            void Read(bool r) => wasRead = r;
-
-            // One /64, from ten addresses, more than they may: its own count, and no more, goes into the count of all.
-            for (var i = 0; i < 40; i++)
-                await Post(server, validators, $"2001:db8:48:1::{i % 10 + 1:x}", path, body, JunkSignedPostHeaders(FrostCeremonyPostAuth.Round2Step, id), Read, hold: false);
-            Assert.Equal(FrostSignatureChecks.FailuresPerSourceAMinute, FrostSignatureChecks.FailedForTests("all"));
-            // Then enough /64s of the /48 to fill it.
-            for (var n = 2; FrostSignatureChecks.FailedForTests("all") < FrostSignatureChecks.FailuresAMinuteInAll; n++)
+            for (var n = 0; n < 50; n++)
                 for (var a = 1; a <= 10; a++)
                 {
-                    var address = $"2001:db8:48:{n:x}::{a:x}";
+                    var address = $"203.{n}.0.{a}";
                     var group = RemoteIp.Group(IPAddress.Parse(address));
                     for (var i = 0; i < FrostSignatureChecks.FailuresPerAddressAMinute; i++)
-                        FrostSignatureChecks.TryReserve(new FrostSignatureChecks.Source("net:" + group, Shared: false, "net:" + group, address));
+                        Assert.NotNull(FrostSignatureChecks.TryReserve(new FrostSignatureChecks.Source("net:" + group, Shared: false, "net:" + group, address)));
                 }
-            var junkAt = TimeUtil.GetTime();
-            var (junkStatus, _) = await SendFrom(server, "2001:db8:48:ffff::1", "GET", $"/frost/dkg/result/{id}", h =>
-            {
-                h[FrostReadAuth.CallerHeader] = start.LeaderAddress; h[FrostReadAuth.TimestampHeader] = junkAt.ToString();
-                h[FrostReadAuth.SignatureHeader] = SignedBy(Unfunded, FrostReadAuth.Message(FrostReadAuth.DkgResult, id, start.LeaderAddress, junkAt));
-                h["Sec-Fetch-Site"] = "cross-site";
-            });
-            Assert.Equal(HttpStatusCode.TooManyRequests, junkStatus);
+            Assert.Equal(50, FrostSignatureChecks.SourcesForTests());
+            Assert.Equal(500, FrostSignatureChecks.AddressesForTests());
 
-            // A bonded validator, pulling as a participant: checked.
-            var pullAt = TimeUtil.GetTime();
-            using (var place = validators.TryAdmit(IPAddress.Parse(validatorIp)))
+            var prior = FrostSignatureChecks.MaxAddresses;
+            FrostSignatureChecks.MaxAddresses = FrostSignatureChecks.AddressesForTests();
+            try
             {
-                var (pull, pullBody) = await SendPlaced(server, place!, validatorIp, "GET", $"/frost/dkg/round1/{id}", h =>
-                {
-                    h[FrostReadAuth.CallerHeader] = Holder.Address;
-                    h[FrostReadAuth.TimestampHeader] = pullAt.ToString();
-                    h[FrostReadAuth.SignatureHeader] = SignedBy(Holder, FrostReadAuth.Message(FrostReadAuth.DkgRound1, id, Holder.Address, pullAt));
-                });
-                Assert.True(pull != HttpStatusCode.TooManyRequests && pull != HttpStatusCode.Forbidden, $"{pull} {pullBody}");
+                var group = RemoteIp.Group(IPAddress.Parse("198.18.50.1"));
+                var source = new FrostSignatureChecks.Source("net:" + group, Shared: false, "net:" + group, "198.18.50.1");
+                for (var i = 0; i < FrostSignatureChecks.FailuresPerSourceAMinute; i++) Assert.NotNull(FrostSignatureChecks.TryReserve(source));
+                Assert.Null(FrostSignatureChecks.TryReserve(source));
+                Assert.Equal(500, FrostSignatureChecks.AddressesForTests());
             }
-            // The coordinator, at the address its start came from (kept): its signed post read, its read answered.
-            await Post(server, validators, StartedFrom, path, body, CoordinatorPostHeaders(FrostCeremonyPostAuth.Round2Step, id, coordinator), Read, hold: false);
-            Assert.True(wasRead);
-            Assert.Equal(HttpStatusCode.Accepted, (await SendFrom(server, StartedFrom, "GET", $"/frost/dkg/result/{id}", FreshResultReadBy(coordinator.Address, coordinator.Sign, id, TimeUtil.GetTime()))).Status);
-            // The coordinator from an address not kept yet: its first post checked through, and read.
-            await Post(server, validators, "192.0.2.150", path, body, CoordinatorPostHeaders(FrostCeremonyPostAuth.Round2Step, id, coordinator), Read, hold: false);
-            Assert.True(wasRead, "the coordinator's first post from a new address");
+            finally { FrostSignatureChecks.MaxAddresses = prior; }
         }
 
         /// <summary>
@@ -1077,31 +1046,6 @@ namespace VerifiedXCore.Tests
             // The check from the last minute verifies now: it gives back nothing of this minute's.
             FrostSignatureChecks.Release(late!.Value);
             Assert.Equal(1, FrostSignatureChecks.ChecksThroughUsedForTests(session));
-        }
-
-        /// <summary>
-        /// The operator at the machine (a connection placed as loopback) reading a held session is still checked and
-        /// answered while the count of all failed checks is used.
-        /// </summary>
-        [Fact]
-        public async Task TheOperatorOnLoopback_IsStillCheckedWhileTheCountOfAllIsUsed()
-        {
-            using var server = await ParticipantServer();
-            using var gate = Gate(atTheHeight: true);
-            using var checks = new CountedChecks();
-            var id = (await StartedCeremony(server)).SessionId;
-            for (var n = 0; FrostSignatureChecks.FailedForTests("all") < FrostSignatureChecks.FailuresAMinuteInAll; n++)
-                for (var a = 1; a <= 10; a++)
-                {
-                    var address = $"2001:db8:48:{n:x}::{a:x}";
-                    var group = RemoteIp.Group(IPAddress.Parse(address));
-                    for (var i = 0; i < FrostSignatureChecks.FailuresPerAddressAMinute; i++)
-                        FrostSignatureChecks.TryReserve(new FrostSignatureChecks.Source("net:" + group, Shared: false, "net:" + group, address));
-                }
-            var limits = new FrostConnectionLimits(() => Array.Empty<string>());
-            using var place = limits.TryAdmit(IPAddress.Loopback);
-            var (status, body) = await SendPlaced(server, place!, "127.0.0.1", "GET", $"/frost/dkg/result/{id}", FreshResultRead(Leader, id, TimeUtil.GetTime()));
-            Assert.True(status == HttpStatusCode.Accepted, $"{status} {body}");
         }
 
         /// <summary>
