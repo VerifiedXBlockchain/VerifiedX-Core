@@ -1754,6 +1754,15 @@ namespace VerifiedXCore
         public static long ExitCancelBeforePinHeight = long.MaxValue;
         public const long ExitCancelBeforePinTestnetHeight = 420_700L;
         /// <summary>
+        /// From this height a stored contract body's read counts toward a block's read work (StoredBodyReadCountHeight) once in
+        /// the block. A later read of the same body in that block counts nothing; the producer counts the same way, and a
+        /// transaction it leaves out gives its bodies back. Counted at every read, every transaction naming a vault cost a whole
+        /// vault read, so a block took about ninety of them, and a few heavy mints queued first held every later one out.
+        /// Unset (long.MaxValue) on mainnet. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long StoredReadOncePerBlockHeight = long.MaxValue;
+        public const long StoredReadOncePerBlockTestnetHeight = 420_700L;
+        /// <summary>
         /// From this checkpoint the finality commitment takes the committed collections by a set hash kept up to date by the rows
         /// written since the checkpoint before (Services.CheckpointAccumulator), not by reading every row at every checkpoint, whose
         /// work grew with every account ever made. The first checkpoint from the height chains from nothing.

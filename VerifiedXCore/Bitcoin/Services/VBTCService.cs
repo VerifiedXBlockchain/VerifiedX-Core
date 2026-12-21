@@ -371,7 +371,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 && (cached.ReadAt == null || cached.ReadAt == VerifiedXCore.Services.ContractClock.HeightNow())
                 && (cached.Budgeted || !budgeted) && (cached.RunLimited || !runLimited))
             {
-                VerifiedXCore.Services.LedgerIntegrityRules.CountStoredRead(cached.Units);
+                VerifiedXCore.Services.LedgerIntegrityRules.CountStoredRead(cached.Units, digest);
                 return cached.IsV1;
             }
 
@@ -392,11 +392,11 @@ namespace VerifiedXCore.Bitcoin.Services
                 var failedAt = VerifiedXCore.Services.ContractClock.HeightHandedSince(mark);
                 if (failedAt == null || (failedAt == heightBefore && VerifiedXCore.Services.ContractClock.HeightNow() == heightBefore))
                     DecompileFailureSettled(FailureKey("v1", scState.SmartContractUID, digest, ex), failedAt);
-                VerifiedXCore.Services.LedgerIntegrityRules.CountStoredRead(units); // the work a failed read spent counts too
+                VerifiedXCore.Services.LedgerIntegrityRules.CountStoredRead(units, digest); // the work a failed read spent counts too
                 return false; // not cached: asked again next time, or once a settled failure's hold lapses
             }
             DecompileSucceededFor(failureKey, runLimited);
-            VerifiedXCore.Services.LedgerIntegrityRules.CountStoredRead(units);
+            VerifiedXCore.Services.LedgerIntegrityRules.CountStoredRead(units, digest);
 
             // Kept only when it was read at one height: outside a block the tip can move while the code runs.
             var readAt = VerifiedXCore.Services.ContractClock.HeightHandedSince(mark);
