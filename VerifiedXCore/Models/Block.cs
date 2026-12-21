@@ -141,7 +141,9 @@ namespace VerifiedXCore.Models
 		/// The text a block's hash is taken over from Globals.BlockHashV2Height: a tag, then each field written with its length
 		/// (<see cref="Field"/>), so no two blocks whose fields differ have the same text. The height is in it; the VRF proof and
 		/// mix from Globals.VrfMixHeight, and the run of membership records it carries, each record and signature by its
-		/// length too (<see cref="MembershipRunDigestV2"/>).
+		/// length too (<see cref="MembershipRunDigestV2"/>). It covers what the block store keeps of a block: the store reads
+		/// an empty text back as none and none (where a field starts empty) as empty, so the two are one field here, and a
+		/// block read back from the store has the hash it was made with.
 		/// </summary>
 		internal string PreimageV2()
 		{
@@ -161,16 +163,20 @@ namespace VerifiedXCore.Models
 			return sb.ToString();
 		}
 
-		/// <summary>A field as the version-2 block hash takes it: "-;" for none, else its length, ":", the text and ";".</summary>
+		/// <summary>
+		/// A field as the version-2 block hash takes it: "-;" for none or empty text (which the block store does not tell
+		/// apart), else its length, ":", the text and ";".
+		/// </summary>
 		internal static void Field(System.Text.StringBuilder sb, string? value)
 		{
-			if (value == null) { sb.Append("-;"); return; }
+			if (string.IsNullOrEmpty(value)) { sb.Append("-;"); return; }
 			sb.Append(value.Length.ToString(System.Globalization.CultureInfo.InvariantCulture)).Append(':').Append(value).Append(';');
 		}
 
 		/// <summary>
 		/// The digest of a carried run as the version-2 block hash covers it: the number of records, then each record's
-		/// sequence, hash, number of signatures and each signer and signature, every one written with its length.
+		/// sequence, hash, number of signatures and each signer and signature, every one written with its length. No
+		/// signature list counts as an empty one, as the block store reads it back.
 		/// </summary>
 		public static string MembershipRunDigestV2(IReadOnlyList<CasterMembershipRecord?> run)
 		{
@@ -182,7 +188,7 @@ namespace VerifiedXCore.Models
 				Field(sb, r.RecordSeq.ToString(System.Globalization.CultureInfo.InvariantCulture));
 				Field(sb, r.RecordHash);
 				var signatures = r.Signatures;
-				Field(sb, signatures == null ? null : signatures.Count.ToString(System.Globalization.CultureInfo.InvariantCulture));
+				Field(sb, (signatures?.Count ?? 0).ToString(System.Globalization.CultureInfo.InvariantCulture));
 				foreach (var s in signatures ?? new List<RecordSignature>())
 				{
 					Field(sb, s?.SignerAddress);
