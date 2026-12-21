@@ -1,5 +1,7 @@
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading.Tasks;
+using VerifiedXCore.Data;
 using VerifiedXCore.Models;
 using VerifiedXCore.Services;
 using Xunit;
@@ -38,10 +40,11 @@ namespace VerifiedXCore.Tests
                 Globals.BlockHashV2Height = block.Height;
                 Assert.NotEqual(a.GetBlockHash(), b.GetBlockHash());
 
-                // A missing field is not an empty one, and the run's signatures are each their own.
+                // A missing field and an empty one are one field (the block store reads each back as the other), and the
+                // run's signatures are each their own.
                 var none = Shifted(block, "a", null!);
                 var empty = Shifted(block, "a", "");
-                Assert.NotEqual(none.GetBlockHash(), empty.GetBlockHash());
+                Assert.Equal(none.GetBlockHash(), empty.GetBlockHash());
                 RecordSignature Sig(string s, string sig) => new() { SignerAddress = s, Signature = sig };
                 var one = new CasterMembershipRecord { RecordSeq = 1, RecordHash = "h", Signatures = new List<RecordSignature> { Sig("a", "b,c=d") } };
                 var two = new CasterMembershipRecord { RecordSeq = 1, RecordHash = "h", Signatures = new List<RecordSignature> { Sig("a", "b"), Sig("c", "d") } };
@@ -78,6 +81,56 @@ namespace VerifiedXCore.Tests
                 Assert.Equal("98448e8881db500ea60ee509216920511c05b14c6538d74f26efa794bcc97ae0", block.GetBlockHash());
             }
             finally { (Globals.BlockHashV2Height, Globals.VrfMixHeight, Globals.MembershipChainHeight) = prior; }
+        }
+
+        /// <summary>
+        /// A block as the block store gives it back: put into a collection of the blocks database (the store's own mapper) and
+        /// read again, as a node serves a block it holds to a peer that syncs or recovers.
+        /// </summary>
+        private static Block AsTheBlockStoreGivesItBack(Block block)
+        {
+            var store = DbContext.DB.GetCollection<Block>("rsrv_blocks_as_stored_test");
+            store.DeleteAll();
+            store.Insert(Relayed(block));
+            return store.FindAll().Single();
+        }
+
+        /// <summary>This node holds the four-caster record, pinned as the anchor of a membership chain that starts at the next block.</summary>
+        private async Task<CasterMembershipRecord> StartTheChainAtTheNextBlock()
+        {
+            await Start();
+            var anchor = Record(3, 50, "prev", Casters.Take(4), "Promotion", Casters[3].Address);
+            Hold(anchor);
+            Globals.MembershipChainHeight = Tip + 1;
+            Globals.MembershipAnchorRecordHash = anchor.RecordHash;
+            return anchor;
+        }
+
+        /// <summary>
+        /// From the height, a block whose carried record lists a signer with an empty signature and one with none (entries
+        /// the record's check passes over) is taken as its producer relays it and also as the block store gives it back: the
+        /// store reads an empty text as none and none as empty, and the hash does not tell them apart, so the copy a node
+        /// serves from its store keeps the block's hash.
+        /// </summary>
+        [Fact]
+        public async Task FromTheHeight_ABlockWithEmptyOrMissingRunEntries_ReadBackFromTheBlockStore_IsTaken()
+        {
+            var prior = Globals.BlockHashV2Height;
+            try
+            {
+                var anchor = await StartTheChainAtTheNextBlock();
+                Globals.BlockHashV2Height = Tip + 1;
+                var demotion = Next(anchor, Casters.Take(3), "Demotion", Casters[3].Address, 60);
+                demotion.Signatures.Add(new RecordSignature { SignerAddress = demotion.Signatures[0].SignerAddress, Signature = "" });
+                demotion.Signatures.Add(new RecordSignature { SignerAddress = demotion.Signatures[1].SignerAddress, Signature = null! });
+                var block = NextBlock(null, new List<CasterMembershipRecord> { anchor, demotion });
+
+                var served = AsTheBlockStoreGivesItBack(block);
+                Assert.Equal(block.Hash, served.GetBlockHash());
+                Assert.True(await BlockValidatorService.ValidateBlock(served, false));
+                Assert.Equal(block.Hash, BlockchainData.GetBlockByHeight(block.Height)!.Hash);
+            }
+            finally { Globals.BlockHashV2Height = prior; }
         }
 
         [Fact]
