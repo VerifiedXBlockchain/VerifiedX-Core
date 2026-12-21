@@ -82,7 +82,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var row = BtcAttestStore.SignerSet(endorsement.Epoch, db);
             // A seat suspended for an attestation outage endorses too: a report signature on chain is how it comes back (BtcReportOutage.HeldBack).
             if (row == null || !(row.Addresses.Contains(address, StringComparer.Ordinal) || (row.Benched?.Contains(address, StringComparer.Ordinal) ?? false)
-                                 || (BtcReportOutage.Active(vfxHeight) && BtcReportOutage.IsSuspended(address, db))))
+                                 || (BtcReportOutage.Active(vfxHeight) && BtcReportOutage.IsSuspended(address, vfxHeight, db))))
                 return "the endorser is not a signer of that epoch, nor benched in it";
             set = row;
             return null;

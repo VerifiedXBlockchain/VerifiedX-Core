@@ -541,8 +541,13 @@ namespace VerifiedXCore.Utilities
             /// <summary>What this host holds now, for tests and diagnostics.</summary>
             public long Held { get { lock (_gate) return _all; } }
 
-            /// <summary>Room for a body of the announced length, or of the server's limit when it is sent in pieces.</summary>
-            internal Place Hold(string source, long? announced, long? serverLimit)
+            /// <summary>
+            /// Room for a body of the announced length, or of the server's limit when it is sent in pieces.
+            /// <paramref name="firstPlaceBeyondTotal"/>, when given, says for this source alone whether its first body is
+            /// given even when the total is used (in place of the room's own setting): for a room whose callers are told
+            /// apart by what each one holds at stake, so that only a source that costs something has a place beyond it.
+            /// </summary>
+            internal Place Hold(string source, long? announced, long? serverLimit, bool? firstPlaceBeyondTotal = null)
             {
                 var bytes = announced ?? serverLimit ?? _perSource;
                 // A body the server will not take is refused by the server as it is read, and is not counted here.
@@ -550,7 +555,7 @@ namespace VerifiedXCore.Utilities
                 lock (_gate)
                 {
                     _bySource.TryGetValue(source, out var ofSource);
-                    var beyondTotal = _firstPlaceBeyondTotal && ofSource == 0;
+                    var beyondTotal = (firstPlaceBeyondTotal ?? _firstPlaceBeyondTotal) && ofSource == 0;
                     if (ofSource + bytes > _perSource || (_all + bytes > _total && !beyondTotal)) return new Place(this, source, 0, granted: false);
                     _bySource[source] = ofSource + bytes;
                     _all += bytes;

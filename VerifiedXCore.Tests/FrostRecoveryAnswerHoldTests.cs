@@ -407,13 +407,15 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// Other validators holding every place of the node's room, as many as could fill it, each with its first and
-        /// second answer: a validator holding none is still answered, and each of the others gets no third.
+        /// Other bonded validators holding every place of the node's room, as many as could fill it, each with its first and
+        /// second answer: a validator that holds its stake and holds no place is still answered, and each of the others gets
+        /// no third. (Before the bond's height the stake is the validator balance, which the requester holds here.)
         /// </summary>
         [Fact]
         public async Task Validators_that_fill_the_nodes_room_do_not_keep_another_validators_recovery_out()
         {
             KeepBackups(1);
+            StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = _me, Balance = 5_000M, Nonce = 0 });
             var answers = FrostPeerKeyBackup.AnswersInProgress;
             using var server = new Microsoft.AspNetCore.TestHost.TestServer(new WebHostBuilder().UseStartup<FrostStartup>());
             var client = server.CreateClient();
@@ -423,7 +425,7 @@ namespace VerifiedXCore.Tests
                 // Colluders take places until the room is full: the next colluder's second place is refused.
                 for (var i = 0; ; i++)
                 {
-                    var first = answers.Hold($"xColluder{i}", FrostPeerKeyBackup.AnswerBatchBytes, null);
+                    var first = answers.Hold($"xColluder{i}", FrostPeerKeyBackup.AnswerBatchBytes, null, firstPlaceBeyondTotal: true);
                     Assert.True(first.Granted);
                     held.Add(first);
                     var second = answers.Hold($"xColluder{i}", FrostPeerKeyBackup.AnswerBatchBytes, null);
