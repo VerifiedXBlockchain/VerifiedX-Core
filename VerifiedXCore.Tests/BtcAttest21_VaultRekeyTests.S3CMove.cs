@@ -824,6 +824,90 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A move its owner opened stayed open while the vault changed hands, and came back once the vault returned to that
+        /// owner: the set it named could then finish it, ahead of any new move in the block after. From the height the move is
+        /// closed in the block the vault changes hands. The vault's key stays due, the set stays authorised for a key it made on
+        /// another branch, and the owner opens its own move again. Through block apply.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task AMoveIsClosedWhenTheVaultChangesHands_AndDoesNotComeBackWithIt_FromTheHeight(bool rule)
+        {
+            var prior = (Globals.S3CVaultMoveHeight, Globals.MoveClosedOnChangeOfHandsHeight);
+            try
+            {
+                var vault = await S3CVaultAndANewPool();
+                Globals.S3CVaultMoveHeight = Tip + 1;
+                Globals.MoveClosedOnChangeOfHandsHeight = rule ? Tip + 1 : long.MaxValue;
+                await Apply(Tip + 1, MoveBy(Minter, vault, _otherPool.Select(p => p.Address)));
+                var other = Signers[1];
+                var code = SmartContractStateTrei.GetSmartContractState(vault)!.ContractData;    // a transfer carries the vault's code
+                VfxTx HandOver(V from, string to) => SignedBy(from, to, TransactionType.TKNZ_TX, new[] { new { Function = "Transfer()", ContractUID = vault, ToAddress = to, Data = code, MD5List = "NA" } });
+                await Apply(Tip + 1, HandOver(Minter, other.Address));
+                Assert.Equal(other.Address, SmartContractStateTrei.GetSmartContractState(vault)!.OwnerAddress);
+                await Apply(Tip + 1, HandOver(other, Minter.Address));
+                Assert.Equal(Minter.Address, SmartContractStateTrei.GetSmartContractState(vault)!.OwnerAddress);   // back with its opener
+
+                var key = BtcAttestStore.ScriptRowForVault(vault)!;
+                Assert.True(key.MoveRequestedAtVfxHeight > 0);                                    // the key stays due either way
+                var threshold = FrostDkgAttestation.RekeyThreshold(3);
+                var (ok, why) = await Verify(RekeyTx(vault, S3C(vault, _otherPool, threshold, Minter.Address).Proof), Tip + 1);
+                Assert.Equal(!rule, ok);                                                          // the old set finishes it only below
+                if (!rule) return;
+                Assert.Null(key.MoveTo);
+                Assert.Contains(key.MovedToBefore!, e => e.StartsWith(Minter.Address + "|", StringComparison.Ordinal));   // still named before
+
+                await Apply(Tip + 1, MoveBy(Minter, vault));                                     // its owner opens its own
+                (ok, why) = await Verify(RekeyTx(vault, S3C(vault, _pool, threshold, Minter.Address).Proof), Tip + 1);
+                Assert.True(ok, why);
+            }
+            finally { (Globals.S3CVaultMoveHeight, Globals.MoveClosedOnChangeOfHandsHeight) = prior; }
+        }
+
+        /// <summary>
+        /// A vault handed to a reserve before the height, with its move still open, and handed back to the move's opener by the
+        /// reserve's delayed transfer after it: the move is closed as the transfer settles (after its block's transactions),
+        /// so the set it named does not finish it. Through the reserve's own settlement.
+        /// </summary>
+        [Fact]
+        public async Task AMoveIsClosedWhenAReservesDelayedTransferHandsTheVaultBack()
+        {
+            var prior = (Globals.S3CVaultMoveHeight, Globals.MoveClosedOnChangeOfHandsHeight);
+            try
+            {
+                var vault = await S3CVaultAndANewPool();
+                Globals.S3CVaultMoveHeight = Tip + 1;
+                Globals.MoveClosedOnChangeOfHandsHeight = long.MaxValue;
+                await Apply(Tip + 1, MoveBy(Minter, vault, _otherPool.Select(p => p.Address)));
+                var reserve = NewReserveKey();
+                var state = SmartContractStateTrei.GetSmartContractState(vault)!;
+                state.OwnerAddress = reserve.Address;                                           // handed to the reserve before the height
+                state.NextOwner = Minter.Address;                                               // and sent back, delayed
+                state.IsLocked = true;
+                SmartContractStateTrei.GetSCST().Update(state);
+                Assert.NotNull(BtcAttestStore.ScriptRowForVault(vault)!.MoveTo);               // still open
+
+                Globals.MoveClosedOnChangeOfHandsHeight = Tip;
+                var row = new ReserveTransactions
+                {
+                    Id = Guid.NewGuid(), Hash = "rtx" + Guid.NewGuid().ToString("N"), FromAddress = reserve.Address, ToAddress = Minter.Address,
+                    TransactionType = TransactionType.NFT_TX, ConfirmTimestamp = 1, Timestamp = 1, Height = Tip, Signature = "",
+                    Data = JsonConvert.SerializeObject(new[] { new { Function = "Transfer()", ContractUID = vault, ToAddress = Minter.Address } }),
+                    ReserveTransactionStatus = ReserveTransactionStatus.Pending,
+                };
+                ReserveTransactions.GetReserveTransactionsDb()!.InsertSafe(row);
+                await StateData.UpdateTreiFromReserve(new List<ReserveTransactions> { row }, Globals.LastBlock);
+                Assert.Equal(Minter.Address, SmartContractStateTrei.GetSmartContractState(vault)!.OwnerAddress);
+
+                Assert.Null(BtcAttestStore.ScriptRowForVault(vault)!.MoveTo);                   // closed as it settled
+                var (ok, _) = await Verify(RekeyTx(vault, S3C(vault, _otherPool, FrostDkgAttestation.RekeyThreshold(3), Minter.Address).Proof), Tip + 1);
+                Assert.False(ok);
+            }
+            finally { (Globals.S3CVaultMoveHeight, Globals.MoveClosedOnChangeOfHandsHeight) = prior; }
+        }
+
+        /// <summary>
         /// A replacement is never refused (a move is never stuck on a set that has gone), the most recent earlier sets are kept
         /// up to their bound, and a set named before may be named again.
         /// </summary>

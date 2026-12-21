@@ -1754,6 +1754,15 @@ namespace VerifiedXCore
         public static long ExitCancelBeforePinHeight = long.MaxValue;
         public const long ExitCancelBeforePinTestnetHeight = 420_700L;
         /// <summary>
+        /// From this height an S3C vault that changes hands has its open move closed as it changes hands, also when a reserve's
+        /// delayed transfer settles (Bitcoin.Attestation.BtcVaultKeys.CloseMoveOnChangeOfHands): the set it named stays authorised only for a key it
+        /// made on another branch, and the vault's current owner opens its own move. Left open, a move came back to life
+        /// when its opener owned the vault again, and the set it named before could finish it.
+        /// Unset (long.MaxValue) on mainnet. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long MoveClosedOnChangeOfHandsHeight = long.MaxValue;
+        public const long MoveClosedOnChangeOfHandsTestnetHeight = 420_700L;
+        /// <summary>
         /// From this height a block's start tries a vault's held-back withdrawals (BtcWithdrawals.HeldInTurn) in an order the
         /// height turns, as it already turns the vaults, not highest fee rate first. A requester filing an unbuildable request at
         /// the highest rate every block put it first in its vault every block, and its failed read spent the block's budget,
