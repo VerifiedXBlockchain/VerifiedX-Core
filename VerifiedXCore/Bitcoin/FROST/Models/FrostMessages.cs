@@ -135,6 +135,25 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// </summary>
         public static string NewSessionId(string leaderAddress) => $"{LeaderTag(leaderAddress)}:{Guid.NewGuid()}";
 
+        /// <summary>The tag of the coordinator key a web wallet's owner delegated to, in the session ids made for it.</summary>
+        public static string CoordinatorTag(string? coordinatorAddress) => Sha256Hex("VFX-DKG-COORDINATOR|" + (coordinatorAddress ?? "")).Substring(0, 16);
+
+        /// <summary>
+        /// A new session id for a web wallet's ceremony its owner delegated to <paramref name="coordinatorAddress"/>: the
+        /// owner's tag, a colon, the coordinator key's tag, a colon, a GUID. The owner's signature over the id ("{id}.{owner}.
+        /// {time}") then binds the coordinator key too: a node the owner once delegated to, holding the owner's delegation
+        /// for another vault UID, cannot open this id first under its own key (<see cref="SessionIdRefusal"/>). The id still
+        /// begins with the owner's tag, as a validator on an earlier build reads it.
+        /// </summary>
+        public static string NewSessionId(string leaderAddress, string? coordinatorAddress) => string.IsNullOrEmpty(coordinatorAddress)
+            ? NewSessionId(leaderAddress)
+            : $"{LeaderTag(leaderAddress)}:{CoordinatorTag(coordinatorAddress)}:{Guid.NewGuid()}";
+
+        /// <summary>The coordinator key's tag a session id carries after its leader's (<see cref="NewSessionId(string, string?)"/>), or null.</summary>
+        public static string? CoordinatorTagOf(string? sessionId) =>
+            IsTagged(sessionId) && sessionId!.Length > 34 && sessionId[33] == ':' && sessionId.Skip(17).Take(16).All(c => (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))
+                ? sessionId.Substring(17, 16) : null;
+
         /// <summary>
         /// Everything a signing start says, as its leader signs it. The transaction's id and outpoints are not in it: the
         /// signer derives them from the unsigned transaction, which is.
@@ -179,7 +198,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// older coordinators) are taken for creations, except <see cref="LegacyRecoverySessionId"/> and ids beginning
         /// <see cref="AbortSessionIdPrefix"/>.
         /// </summary>
-        public static string? SessionIdRefusal(string? sessionId, string? leaderAddress, bool rekey, bool bodySigned)
+        public static string? SessionIdRefusal(string? sessionId, string? leaderAddress, bool rekey, bool bodySigned, string? coordinatorAddress = null)
         {
             var id = sessionId ?? "";
             // A key recovery request from a build before this one was signed over "frost-recovery.{address}.{timestamp}",
@@ -195,6 +214,10 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 return "This session id belongs to another leader.";
             if (tagged && !bodySigned)
                 return "A leader-tagged session is started only with its leader's signature over the whole start.";
+            // An id made for a delegated coordinator key is started only by that key: another key the owner once delegated to
+            // cannot open it first.
+            if (CoordinatorTagOf(id) is { } coordinatorTag && !string.Equals(coordinatorTag, CoordinatorTag(coordinatorAddress), StringComparison.Ordinal))
+                return "This session id belongs to another coordinator.";
             if (rekey && !tagged)
                 return "A re-key's session id is tagged with its leader.";
             return null;
