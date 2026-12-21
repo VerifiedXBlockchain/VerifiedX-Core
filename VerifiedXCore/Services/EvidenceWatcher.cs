@@ -418,11 +418,14 @@ namespace VerifiedXCore.Services
             if (_tally != null) return _tally;
             var tally = new ElectionTally();
             // A text of an earlier version names no epoch (and the store reads an empty one back as none): its own group, no room.
+            var counted = 0;
             foreach (var row in elections.FindAll())
             {
+                counted++;
                 tally.Add(row, row.EpochCap);
                 if (row.KeptAt is { } kept && kept > tally.LastKeptAt) tally.LastKeptAt = kept;
             }
+            Interlocked.Add(ref _electionRowsRead, counted);
             return _tally = tally;
         }
 
@@ -451,9 +454,9 @@ namespace VerifiedXCore.Services
                         catch (Exception) { record = null; }   // a row that does not read back makes no pair either
                         if (record != null && VreeElection.NeverOpenedRefusal(record) == null) continue;
                         elections.Delete(row.Key);
+                        _tally?.Remove(row);
                         dropped++;
                     }
-                    if (dropped > 0) _tally = null;
                 }
                 if (dropped > 0) LogUtility.Log($"Election texts for rungs that never opened dropped: {dropped}.", "EvidenceWatcher.DropTextsOfRungsThatNeverOpened()");
             }
@@ -986,7 +989,10 @@ namespace VerifiedXCore.Services
 
         private static long _electionRowsRead;
 
-        /// <summary>Test seam: the election rows read whole for a full store or an elector at its cap, since the process started.</summary>
+        /// <summary>
+        /// Test seam: the election rows read whole since the process started: to count the store (once a process, or after
+        /// a restart in tests), to raise an epoch's room (once for each rise), and by the tests' own whole-row reads.
+        /// </summary>
         internal static long ElectionRowsReadForTests => Interlocked.Read(ref _electionRowsRead);
 
         /// <summary>The record field for field, with no signatures (evidence carries the one it names beside it). Copied, never reparsed.</summary>
@@ -1399,7 +1405,15 @@ namespace VerifiedXCore.Services
             var elections = Elections();
             if (elections != null)
                 lock (ElectionLock)
-                    if (elections.DeleteMany(x => x.EffectiveFromHeight < floor) > 0) _tally = null;   // counted again when next read
+                {
+                    // Each row that goes leaves the store's count too, so the next text, perhaps on the block path, counts no row again.
+                    var gone = elections.Find(x => x.EffectiveFromHeight < floor).ToList();
+                    foreach (var row in gone)
+                    {
+                        elections.Delete(row.Key);
+                        _tally?.Remove(row);
+                    }
+                }
             // A finality vote goes once its target's checkpoint is below the window; one whose carrying block is settled lets go of its text.
             var finality = FinalityVotes();
             if (finality != null && Globals.FinalityEpochBlocks > 0)

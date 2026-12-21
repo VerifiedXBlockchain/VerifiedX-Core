@@ -689,6 +689,7 @@ namespace VerifiedXCore.Tests
                             Payload = held.Payload, Rung = i % cap, Judged = true, Epoch = Hash(900 + i / cap), EpochCap = 0, KeptAt = i,
                         });
                     EvidenceWatcher.ForgetForTests();
+                    EvidenceWatcher.ElectionEpochRoomForTests(held.Epoch);   // the store counted again, as once a process
                     var rows = ElectionTextsOf(elector);
                     Assert.Equal((otherEpochs + 1) * cap, rows);
 
@@ -1075,7 +1076,6 @@ namespace VerifiedXCore.Tests
                 Compare();
             }
         }
-
         /// <summary>
         /// A ratifying record arrives first as a copy stripped of one signature, so its other signers' texts are kept as lone
         /// undecided ones, holding no room, in an epoch that holds 29 more. When the real record comes, each of those texts
@@ -1119,6 +1119,53 @@ namespace VerifiedXCore.Tests
                 });
             }
             finally { restore(); }
+        }
+
+        /// <summary>
+        /// The window's prune takes its rows out of the store's count instead of dropping the count: the next text, perhaps
+        /// on the block path, reads no rows whole, and what the count holds is what counting the rows again gives.
+        /// </summary>
+        [Fact]
+        public async Task APrune_KeepsTheStoresCount_SoTheNextTextReadsNoRowsWhole()
+        {
+            var priorWindow = Globals.SigningRecordBlocks;
+            var restore = SchemeTwo();
+            try
+            {
+                await StartTheChain(3);
+                var start = Tip;
+                await Craft(Ordinary(16).Concat(Stall).Concat(Ordinary(4)));
+                EvidenceWatcher.ForgetForTests();
+                var stall = Tip - 6;
+                ElectionsFrom(start + 10);
+                var store = DbContext.DB_Config.GetCollection<EvidenceWatcher.WatchedElection>(EvidenceWatcher.ElectionCollection);
+                var (old, kept) = ("xOldSigner", "xKeptSigner");
+                for (var i = 0; i < 400; i++)
+                    store.Insert(new EvidenceWatcher.WatchedElection
+                    {
+                        Key = $"prune|{i}", Signer = i % 2 == 0 ? old : kept, EffectiveFromHeight = i % 2 == 0 ? 1 : stall + 1, Record = "{}", Signature = "x", Payload = "x",
+                        Rung = i % 64, Judged = true, Epoch = Hash(80_000 + i / 64), EpochCap = 8, KeptAt = i, Undecided = true,
+                    });
+                EvidenceWatcher.ForgetForTests();
+                EvidenceWatcher.ElectionEpochRoomForTests(Hash(80_000));   // counted, as once a process
+                Globals.SigningRecordBlocks = Tip - 5;   // the window now starts above the old rows
+                await EvidenceWatcher.TickAsync(DateTime.UtcNow);
+                Assert.Equal(200, EvidenceWatcher.ElectionTextsHeldForTests());
+                Assert.DoesNotContain(ElectionTexts(), x => x.Signer == old);
+
+                var elector = Signers[2];
+                var before = EvidenceWatcher.ElectionRowsReadForTests;
+                await AsValidator(Signers[0], async () => await Probe(SignedBy(Passing(stall + 1, 1, 0), elector)));
+                Assert.Equal(1, ElectionTextsOf(elector));
+                Assert.Equal(0, EvidenceWatcher.ElectionRowsReadForTests - before);
+
+                var held = Enumerable.Range(0, 7).Select(e => EvidenceWatcher.ElectionEpochRoomForTests(Hash(80_000 + e))).ToList();
+                var picks = EvidenceWatcher.PicksByTallyForTests(kept, Hash(80_000));
+                EvidenceWatcher.ForgetForTests();
+                Assert.Equal(held, Enumerable.Range(0, 7).Select(e => EvidenceWatcher.ElectionEpochRoomForTests(Hash(80_000 + e))).ToList());
+                Assert.Equal(picks, EvidenceWatcher.PicksByTallyForTests(kept, Hash(80_000)));
+            }
+            finally { Globals.SigningRecordBlocks = priorWindow; restore(); }
         }
     }
 }
