@@ -1074,7 +1074,7 @@ namespace VerifiedXCore.Services
                                                     && ((deployedToken.TokenName?.Length ?? 0) > LedgerIntegrityRules.MaxTokenNameLength
                                                         || (deployedToken.TokenTicker?.Length ?? 0) > LedgerIntegrityRules.MaxTokenTickerLength))
                                                     return (txResult, $"A token's name is at most {LedgerIntegrityRules.MaxTokenNameLength} characters and its ticker {LedgerIntegrityRules.MaxTokenTickerLength}.");
-                                                if (deployedToken?.TokenSupply > 0 && LedgerIntegrityRules.TokenAccountRoom(txRequest.FromAddress, scUID) is { } noRoom)
+                                                if (deployedToken?.TokenSupply > 0 && LedgerIntegrityRules.TokenAccountRoom(txRequest.FromAddress, scUID, dataReaderHeight) is { } noRoom)
                                                     return (txResult, noRoom);
                                             }
 

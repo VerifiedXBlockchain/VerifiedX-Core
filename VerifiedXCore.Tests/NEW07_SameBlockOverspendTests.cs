@@ -93,7 +93,7 @@ namespace VerifiedXCore.Tests
             StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei
             {
                 Key = _holder.Address, Balance = 100M, Nonce = 0,
-                TokenAccounts = new List<TokenAccount> { TokenAccount.CreateTokenAccount(Tok, "T", "T", 100M, 2) },
+                TokenAccounts = new List<TokenAccount> { TokenAccount.CreateTokenAccount(Tok, "T", "T", 100M, 2, 0) },
             });
             foreach (var k in new[] { _owner, _other })
                 StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = k.Address, Balance = 100M, Nonce = 0 });
@@ -514,7 +514,7 @@ namespace VerifiedXCore.Tests
         {
             var accounts = StateData.GetAccountStateTrei();
             var holder = accounts.FindOne(x => x.Key == _holder.Address);
-            holder.TokenAccounts = new List<TokenAccount> { TokenAccount.CreateTokenAccount(Tok, "T", "T", decimal.MaxValue, 2) };
+            holder.TokenAccounts = new List<TokenAccount> { TokenAccount.CreateTokenAccount(Tok, "T", "T", decimal.MaxValue, 2, 0) };
             accounts.UpdateSafe(holder);
         }
 

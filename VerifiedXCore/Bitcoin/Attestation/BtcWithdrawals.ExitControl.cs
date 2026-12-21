@@ -132,8 +132,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>
-        /// Why a recorded exit can no longer be cancelled, or null: something of it was paid, voided or refunded, or one of its
-        /// transactions has been fixed for <see cref="BtcWithdrawalSigner.SettleBlocks"/> - 1 blocks, so it may be signed.
+        /// Why a recorded exit can no longer be cancelled, or null: something of it was paid, voided or refunded, or, from
+        /// <see cref="Globals.ExitCancelBeforePinHeight"/>, any of its transactions was fixed on coins in an earlier block (before
+        /// it: fixed for <see cref="BtcWithdrawalSigner.SettleBlocks"/> - 1 blocks, so it may be signed). A pinned transaction is
+        /// signed once its pin is SettleBlocks deep; a cancellation taken in a later block would be shallower than that when
+        /// signing starts. One fixed in the cancellation's own block (a report earlier in it bringing the coins a waiting part
+        /// needed) is exactly as deep as the cancellation, which block validation judged against the state before the block:
+        /// the cancellation still applies, and undoes that pin long before it could be signed.
         /// </summary>
         private static string? ExitCancelWindowRefusal(VBTCBridgeBtcExitState exit, long height, LiteDatabase? db)
         {
@@ -142,6 +147,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (parts.Any(p => p.State is not (VaultWithdrawalState.Waiting or VaultWithdrawalState.Pinned) || RefundedByRule(p) || p.ReopenedAtBitcoinHeight > 0))
                 return "Part of the exit has been paid, voided or refunded: it can no longer be cancelled.";
             var firstPin = parts.SelectMany(p => p.Pins).Select(p => p.PinnedAtVfxHeight).DefaultIfEmpty(long.MaxValue).Min();
+            if (height >= Globals.ExitCancelBeforePinHeight)
+                return firstPin < height ? $"The exit's transactions were fixed on coins at block {firstPin}: it can no longer be cancelled." : null;
             if (firstPin != long.MaxValue && height >= firstPin + BtcWithdrawalSigner.SettleBlocks - 1)
                 return $"The exit's transactions were fixed at block {firstPin} and may be signed: it can no longer be cancelled.";
             return null;

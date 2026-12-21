@@ -505,6 +505,10 @@ namespace VerifiedXCore.Bitcoin.Services
             if (BaseBridgeService.CanonicalBurnId(c.BurnHash) is not { } canonical || canonical != c.BurnHash) return (null, "a burn is named by its id in its one spelling");
             if (!BridgeBurnRefundRules.IsBurnerAddress((c.Burner ?? "").ToLowerInvariant())) return (null, "a burn attestation names the burner");
             if (c.BurnType != BtcExit && c.MinPayoutSats != 0) return (null, "only an exit to Bitcoin names a least payout");
+            // A burn the chain has attested already is never attested again (Refusal): no signature for it can be used, so it
+            // is refused before any Base read. Asked of a real burn, such a request read Base for nothing and was never a miss,
+            // so askers repeating attested burns could spend this seat's reads for every other burn.
+            if (Row(c.BurnHash, c.BurnType) != null) return (null, "this burn is attested already: no attestation of it is taken again");
 
             var read = await ReadAsync(c.BurnHash, vfxExit: c.BurnType == PoolExit, asker);
             // A refund is of an exit to Bitcoin or, from Globals.BridgeUnpayableBurnRefundHeight, of an exit to VFX too
