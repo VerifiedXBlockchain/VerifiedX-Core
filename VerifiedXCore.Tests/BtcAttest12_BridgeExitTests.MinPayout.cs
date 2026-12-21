@@ -123,6 +123,55 @@ namespace VerifiedXCore.Tests
             await RefusedInBlock(Refund(burn, 400_000, reason: VBTCBridgeRefundState.MinPayoutExitFailedReason), "no exit that carried a minimum payout");
         }
 
+        /// <summary>
+        /// From ExpiredExitRefundHeight a burn whose exit expired by rule (its part could not be fixed on coins in time) is
+        /// refunded as a failed exit though the exit carried no least payout, once the seats' attestation of the burn is
+        /// NoPlanRefundWaitBlocks old: such a burn was exited, expired and exited again, never paid or refunded. Below the
+        /// height, and before the wait, it is not; the casters choose the reason by the same rule.
+        /// </summary>
+        [Fact]
+        public async Task FromTheHeight_ABurnWhoseExitExpired_IsRefundedOnceItsAttestationIsOldEnough()
+        {
+            var prior = (Globals.ExpiredExitRefundHeight, Globals.NoPlanRefundWaitBlocks, Globals.BridgeBurnOutcomeHeight);
+            try
+            {
+                await Start();
+                SeatTheCommittee();
+                Globals.ExitMinPayoutHeight = 1;
+                Globals.BridgeBurnRefundHeight = Tip + 1;
+                var vault = await CreateVault(Tip + 1);
+                await Deposit(vault.Script, 1_000_000);
+                var lockId = await Lock(vault.Uid, 0.004M);
+                await Mine(Request(vault.Uid, 0.005M));                                        // the vault's one coin goes to a withdrawal
+                var burn = NewBurn();
+                using var seats = new SeatsInForce(Signers, rolesHeight: Tip + 1);
+                Globals.BridgeBurnOutcomeHeight = Tip + 1;
+                await Mine(Attested(new BurnAttestations.Claim
+                {
+                    BurnHash = burn, BurnType = BurnAttestations.BtcExit, AmountSats = 400_000, Destination = BtcDest, Burner = SeatBurner,
+                }, Signers.Take(3)));
+                var attestedAt = Tip;
+                await Mine(ExitWithBurner(burn, (lockId, vault.Uid, 0.004M)));
+                await AdvanceTo(Tip + VBTCWithdrawalRequest.EXPIRY_BLOCKS + 1);
+                Assert.True(Record(burn).IsFailedRecord);
+                Assert.Equal(0, Record(burn).MinPayoutSats);
+                VfxTx RefundIt() => RefundNaming(burn, 400_000, VBTCBridgeRefundState.MinPayoutExitFailedReason, BtcDest);
+                var record = BtcExitRecord(burn, 400_000, BtcDest);
+
+                await RefusedInBlock(RefundIt(), "no exit that carried a minimum payout");            // below the height
+                Assert.NotEqual(VBTCBridgeRefundState.MinPayoutExitFailedReason, BurnExitConsensusService.RefundReasonFor(record, Tip + 1));
+                Globals.ExpiredExitRefundHeight = Tip + 1;
+                Globals.NoPlanRefundWaitBlocks = Tip + 1 - attestedAt + 3;
+                await RefusedInBlock(RefundIt(), "blocks old");                                        // before the wait
+                Assert.NotEqual(VBTCBridgeRefundState.MinPayoutExitFailedReason, BurnExitConsensusService.RefundReasonFor(record, Tip + 1));
+                for (var i = 0; i < 3; i++) await Apply(Tip + 1);
+                Assert.Equal(VBTCBridgeRefundState.MinPayoutExitFailedReason, BurnExitConsensusService.RefundReasonFor(record, Tip + 1));
+                await Mine(RefundIt());
+                Assert.True(VBTCBridgeConsumedBurn.IsConsumed(burn));
+            }
+            finally { (Globals.ExpiredExitRefundHeight, Globals.NoPlanRefundWaitBlocks, Globals.BridgeBurnOutcomeHeight) = prior; }
+        }
+
         [Fact]
         public async Task AnExitPartsFeeRaises_StopAtItsShareOfTheMinimum_AndItsTransactionSettlesTheExit()
         {

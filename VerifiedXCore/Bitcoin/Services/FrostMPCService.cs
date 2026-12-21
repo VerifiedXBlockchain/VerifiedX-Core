@@ -442,7 +442,7 @@ namespace VerifiedXCore.Bitcoin.Services
 
                 var outcome = AttemptRunnerForTests != null
                     ? await AttemptRunnerForTests(contractUid, sessionId, participants, auth)
-                    : await RunDkgAttempt(contractUid, sessionId, leaderAddress, participants, threshold, progressCallback, auth, rekeyOf);
+                    : await RunDkgAttempt(contractUid, sessionId, leaderAddress, participants, threshold, progressCallback, auth, rekeyOf, participantShortfall);
                 if (outcome.Result != null)
                 {
                     run.Result = outcome.Result;
@@ -460,8 +460,14 @@ namespace VerifiedXCore.Bitcoin.Services
                 // is sent once and the ceremony runs again with them, rather than without them.
                 var askedForFee = outcome.Failed.Where(f => f.Value == PriorityFeeNeededFailure).Select(f => f.Key).ToHashSet(StringComparer.Ordinal);
                 var feePaid = false;
-                // Only with another attempt left to run with them: paid on the last one, the owner paid for nothing.
-                if (askedForFee.Count > 0 && payPriorityFee != null && !priorityFeeSent && attempt < attempts)
+                // Only with another attempt left to run with them: paid on the last one, the owner paid for nothing. And only
+                // when the ceremony needs them: a validator's word that its places are full is not checked, so the fee is
+                // spent only when leaving out those that asked for it would breach the participation floor and keeping them
+                // meets it. Otherwise they are left out, as any refusal, as a validator that failed a recent ceremony is.
+                bool Breaches(int count) => count < FrostDkgAttestation.MinParticipants || participantShortfall?.Invoke(count) != null;
+                var leftWithout = participants.Count(p => !outcome.Failed.ContainsKey(p.ValidatorAddress));
+                if (askedForFee.Count > 0 && payPriorityFee != null && !priorityFeeSent && attempt < attempts
+                    && Breaches(leftWithout) && !Breaches(leftWithout + askedForFee.Count))
                 {
                     priorityFeeSent = true;
                     feePaid = await payPriorityFee();
@@ -593,7 +599,8 @@ namespace VerifiedXCore.Bitcoin.Services
             int threshold,
             Action<int, int>? progressCallback,
             PreSignedLeaderAuth? preSignedAuth,
-            string? rekeyOf = null)
+            string? rekeyOf = null,
+            Func<int, string?>? participantShortfall = null)
         {
             var attempt = new DkgAttempt();
             try
@@ -653,9 +660,10 @@ namespace VerifiedXCore.Bitcoin.Services
                 // A participant that does not take its Round 2 set as a manifest is sent the whole set, and its commitment is
                 // carried in every other participant's manifest. A few such at the largest P brought the leader's upload back to
                 // the whole set for each participant. Beyond what the upload budget holds they are left out of this attempt,
-                // and the rerun goes on without them.
+                // and the rerun goes on without them, but only as many as the participation floor can spare: the rest are sent
+                // the whole set, as before manifests, rather than the ceremony failing while validators run older builds.
                 if (attempt.Failed.Count == 0)
-                    foreach (var address in OverRound2UploadBudget(commitments, pullsRound2))
+                    foreach (var address in LeftOutForTheUploadBudget(commitments, pullsRound2, participantShortfall))
                         attempt.Failed[address] = "does not take its Round 2 set as a manifest, beyond what the ceremony's upload holds";
                 if (attempt.Failed.Count > 0)
                 {
@@ -981,6 +989,30 @@ namespace VerifiedXCore.Bitcoin.Services
                 else over.Add(address);
             }
             return over;
+        }
+
+        /// <summary>
+        /// The participants an attempt leaves out for the Round 2 upload budget: those <see cref="OverRound2UploadBudget"/> names,
+        /// in its order, but no more than the participation floor can spare (<see cref="SpareForTheFloor"/>), so the budget never
+        /// makes a ceremony fail that the whole-set push would complete. The rest are sent the whole set beyond the budget.
+        /// </summary>
+        internal static List<string> LeftOutForTheUploadBudget(IReadOnlyDictionary<string, string> commitments, IReadOnlySet<string> pullsRound2,
+            Func<int, string?>? participantShortfall)
+        {
+            var over = OverRound2UploadBudget(commitments, pullsRound2);
+            return over.Count == 0 ? over : over.Take(SpareForTheFloor(commitments.Count, participantShortfall)).ToList();
+        }
+
+        /// <summary>
+        /// How many of <paramref name="count"/> participants can be left out with the rest still meeting the participation floor:
+        /// the ceremony's minimum (<see cref="FrostDkgAttestation.MinParticipants"/>) and its own floor, as each attempt is judged.
+        /// </summary>
+        internal static int SpareForTheFloor(int count, Func<int, string?>? participantShortfall)
+        {
+            bool Meets(int n) => n >= FrostDkgAttestation.MinParticipants && participantShortfall?.Invoke(n) == null;
+            var spare = 0;
+            while (spare < count && Meets(count - spare - 1)) spare++;
+            return spare;
         }
 
         /// <summary>

@@ -299,5 +299,83 @@ namespace VerifiedXCore.Tests
             }
             finally { (Globals.VaultPinBudgetHeight, BtcWithdrawals.PinCoinReadBudgetForTests) = prior; }
         }
-    }
+    
+        /// <summary>
+        /// The order of held-back withdrawals at a block's start: every vault's first (its highest fee rate, then its oldest)
+        /// before any vault's second, and so on, each vault keeping its own order; the vaults of a round in an order the height
+        /// fixes, the same for the same height and turning from one height to the next, so each vault leads in some block.
+        /// </summary>
+        [Fact]
+        public void HeldWithdrawals_AreTriedRoundByRound_EachVaultInItsOwnOrder_TheVaultsTurnedByTheHeight()
+        {
+            VaultWithdrawalRow Row(string vault, long feeRate, long requested) =>
+                new() { SmartContractUID = vault, FeeRate = feeRate, RequestVfxHeight = requested, Ref = $"{vault}|{feeRate}|{requested}" };
+            var rows = new System.Collections.Generic.List<VaultWithdrawalRow>
+            {
+                Row("vault-a", 10, 5), Row("vault-a", 30, 7), Row("vault-a", 20, 6), Row("vault-a", 30, 3),
+                Row("vault-b", 5, 1), Row("vault-b", 50, 9),
+                Row("vault-c", 1, 1),
+            };
+            for (long height = 100; height < 140; height++)
+            {
+                var order = BtcWithdrawals.HeldInTurn(rows, height).ToList();
+                Assert.Equal(rows.Count, order.Count);
+                Assert.Equal(order.Select(r => r.Ref), BtcWithdrawals.HeldInTurn(rows.AsEnumerable().Reverse(), height).Select(r => r.Ref));   // the same whatever the input order
+                // Round by round: the first three are one of each vault, the next two vault-a's and vault-b's seconds.
+                Assert.Equal(new[] { "vault-a", "vault-b", "vault-c" }, order.Take(3).Select(r => r.SmartContractUID).OrderBy(v => v));
+                Assert.Equal(new[] { "vault-a", "vault-b" }, order.Skip(3).Take(2).Select(r => r.SmartContractUID).OrderBy(v => v));
+                // Each vault in its own order: the highest fee rate first, the older of two at the same rate first.
+                Assert.Equal(new[] { "vault-a|30|3", "vault-a|30|7", "vault-a|20|6", "vault-a|10|5" }, order.Where(r => r.SmartContractUID == "vault-a").Select(r => r.Ref));
+                Assert.Equal(new[] { "vault-b|50|9", "vault-b|5|1" }, order.Where(r => r.SmartContractUID == "vault-b").Select(r => r.Ref));
+            }
+            var leaders = Enumerable.Range(100, 40).Select(h => BtcWithdrawals.HeldInTurn(rows, h).First().SmartContractUID).Distinct().ToList();
+            Assert.Equal(3, leaders.Count);                                                  // every vault leads in some block
+        }
+
+        /// <summary>
+        /// A block's start tries held-back withdrawals vault by vault, in an order the block's height turns. A requester whose
+        /// vault's every try spends the block's budget (more coins than it) sends, every block, an unbuildable request at a higher
+        /// fee rate behind one that spends the budget first, and cancels the last one to have its escrow back. Tried first by fee
+        /// rate alone it held another vault's payable withdrawal back every block until it expired; now that one is paid
+        /// within a few blocks. Through the node's own block apply.
+        /// </summary>
+        [Fact]
+        public async Task AVaultsUnbuildableHigherFeeRequestEveryBlock_DoesNotHoldAnotherVaultsWithdrawalBack()
+        {
+            var prior = (Globals.VaultPinBudgetHeight, BtcWithdrawals.PinCoinReadBudgetForTests);
+            try
+            {
+                await Start();
+                var spender = await CreateVault(H1 + 1, keyHolders: Signers);
+                await MineAndReport(Pay(null, Enumerable.Range(0, 60).Select(_ => (spender.Script, 10_000L)).ToArray()));
+                var honest = await CreateVault(Tip + 1, keyHolders: Signers);
+                await Deposit(honest.Script, 200_000);
+                VerifiedXCore.Models.Transaction Cancel(VerifiedXCore.Models.Transaction request) => SignedBy(Minter, Minter.Address, VerifiedXCore.Models.TransactionType.VBTC_V2_WITHDRAWAL_CANCEL,
+                    new { Function = "VBTCWithdrawalCancel()", ContractUID = spender.Uid, WithdrawalRequestHash = request.Hash, FailureProof = "" });
+                VerifiedXCore.Models.Transaction Unbuildable() => Request(spender.Uid, 0.0052M, feeRate: 20);           // more coins than a transaction may spend
+
+                var payable = Request(honest.Uid, 0.0001M, feeRate: 10);
+                var held = Unbuildable();
+                Globals.VaultPinBudgetHeight = 0;
+                BtcWithdrawals.PinCoinReadBudgetForTests = 30;                                // under one read of the spender's 60 coins
+                // A small request on the spender's vault at the highest rate is tried first (a block tries its requests by fee
+                // rate) and spends the block's budget: the unbuildable request and the honest vault's withdrawal are held.
+                await Apply(Tip + 1, Request(spender.Uid, 0.0001M, feeRate: 30), held, payable);
+                Assert.Equal(BtcWithdrawals.PinBudgetWaitingReason, Row(held, spender.Uid).WaitingReason);
+                Assert.Equal(BtcWithdrawals.PinBudgetWaitingReason, Row(payable, honest.Uid).WaitingReason);
+
+                // Every block the spender cancels its last request and sends another, held behind the budget its last one spent.
+                var paidAfter = 0;
+                for (var block = 1; block <= 24 && paidAfter == 0; block++)
+                {
+                    var next = Unbuildable();
+                    await Apply(Tip + 1, Cancel(held), next);
+                    held = next;
+                    if (Row(payable, honest.Uid).State == VaultWithdrawalState.Pinned) paidAfter = block;
+                }
+                Assert.True(paidAfter > 0, "the honest vault's withdrawal was held back in every block");
+            }
+            finally { (Globals.VaultPinBudgetHeight, BtcWithdrawals.PinCoinReadBudgetForTests) = prior; }
+        }
+}
 }
