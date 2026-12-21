@@ -2556,6 +2556,7 @@ namespace VerifiedXCore.Services
                 using var reads = VerifiedXCore.Trillium.ContractReadScope.Begin(height);
                 RoyaltyUnchangedByRewrite(tx, height);
                 EvolutionNeedsAnEvolvingContract(tx, height);
+                VbtcV1Frozen(tx, height);                                       // reads a named contract's stored code to tell a V1 one
                 if (tx.TransactionType == TransactionType.NFT_SALE && tx.Data != null)
                 {
                     var jobj = ConsensusData.ParseObjectNoDates(tx.Data, height);
@@ -2584,7 +2585,10 @@ namespace VerifiedXCore.Services
             {
                 if (CarriedContractBodies(tx.Data).Any()) return true;
                 if (tx.TransactionType == TransactionType.NFT_SALE) return true;
-                var function = SmartContractDeployBinding.ReadPayload(tx.Data, height).Function;
+                var payload = SmartContractDeployBinding.ReadPayload(tx.Data, height);
+                // From StoredBodyReadCountHeight one naming a stored contract may read its code to tell a V1 contract (VbtcV1Frozen).
+                if (height >= Globals.StoredBodyReadCountHeight && height >= Globals.VbtcV1RetirementHeight && !string.IsNullOrEmpty(payload.ContractUID)) return true;
+                var function = payload.Function;
                 return function != null && (ContractRewritingFunctions.Contains(function) || EvolutionFunctions.Contains(function));
             }
             catch { return true; }

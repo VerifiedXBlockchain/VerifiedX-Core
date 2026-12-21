@@ -290,6 +290,37 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// From StoredBodyReadCountHeight the stored code the V1 check reads (VbtcV1Frozen, for any transaction naming a stored
+        /// contract, here a burn) counts toward the block's read work: the same for a fresh read and for the answer kept, and as
+        /// the producer counts it, which takes such a transaction as one that may read contract code. Not below the height.
+        /// </summary>
+        [Fact]
+        public async Task FromTheHeight_TheV1ChecksStoredRead_CountsTowardTheBlock_AsTheProducerCountsIt()
+        {
+            var prior = (Globals.StoredBodyReadCountHeight, Globals.VbtcV1RetirementHeight);
+            try
+            {
+                var uid = NewUid();
+                Stored(VbtcTestContracts.BuildContractData(uid, _minter.Address, new List<SmartContractFeatures> { Royalty() }, name: "Plain"), uid, _owner.Address);
+                var burn = Burn(uid);
+                TipAtGate();
+                Globals.VbtcV1RetirementHeight = 1;
+
+                Globals.StoredBodyReadCountHeight = Gate;
+                var counted = await BlockUnits(burn, Gate);                                   // a fresh read
+                Assert.True(counted > 0);
+                Assert.Equal(counted, await BlockUnits(burn, Gate));                           // the answer kept: the same units
+                Assert.Equal(counted, LedgerIntegrityRules.StoredReadUnitsAsJudged(burn, Gate)); // and as the producer counts it
+                Assert.True(LedgerIntegrityRules.MayReadContractCode(burn, Gate));
+
+                Globals.StoredBodyReadCountHeight = Gate + 1;                                  // below the height: not counted
+                Assert.Equal(0, await BlockUnits(burn, Gate));
+                Assert.False(LedgerIntegrityRules.MayReadContractCode(burn, Gate));
+            }
+            finally { (Globals.StoredBodyReadCountHeight, Globals.VbtcV1RetirementHeight) = prior; }
+        }
+
+        /// <summary>
         /// The rewrite rules read a stored body's features and keep what they read by the body's digest: from the height the
         /// read's units count toward the block whether this node read the body or answered from what it kept, so a node
         /// that read it before sums the block as one that never did. The producer counts the same.
