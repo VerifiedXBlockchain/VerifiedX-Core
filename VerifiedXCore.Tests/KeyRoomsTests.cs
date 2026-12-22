@@ -400,5 +400,22 @@ namespace VerifiedXCore.Tests
                 Assert.True(rooms.Room(holders, FrostDkgAttestation.PairThreshold(holders.Count)) >= 1, $"{n} seats");
             }
         }
+
+        /// <summary>
+        /// Every seat that was suspended comes back at one change point (Globals.SeatReturnsUnpacedHeight). A key made while they
+        /// were away, with as few seats in P as ceremonies are allowed and as few holders as they take, keeps room for theft and
+        /// for signing at every size.
+        /// </summary>
+        [Fact]
+        public void AKeyMadeWhileSeatsWereAway_KeepsRoom_WhenAllOfThemComeBackAtOnce()
+        {
+            for (var n = BtcVaultKeys.SeatRooms.RoomsFloorSeats; n <= FrostDkgAttestation.MaxParticipants; n++)
+            {
+                var seats = Enumerable.Range(0, n).Select(i => $"xP{i:D3}").ToList();
+                var inP = (n * 9 + 9) / 10;                               // fewer, and ceremonies are stopped
+                var holders = seats.Take(FrostDkgAttestation.PairParticipants(inP)).ToList();
+                Assert.True(BtcVaultKeys.SeatRooms.OfSeats(seats).Room(holders, FrostDkgAttestation.PairThreshold(holders.Count)) >= 1, $"{n} seats");
+            }
+        }
     }
 }
