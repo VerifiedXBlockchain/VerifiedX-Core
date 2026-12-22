@@ -1821,6 +1821,17 @@ namespace VerifiedXCore
         public static long ContractTextReadCountHeight = long.MaxValue;
         public const long ContractTextReadCountTestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this height an event of a Bitcoin report is proven at its transaction's own position in the block only
+        /// (Bitcoin.Attestation.BtcMerkle.RootFromBranch). Bitcoin pairs the last node of an odd tree level with itself, so a
+        /// transaction under one also proved at a later position the block does not have. And a coin made and spent within the
+        /// block shows a stalled report leaving its spend out only from the registration of the vault the coin is for, not of
+        /// any vault the transaction that made it pays (Bitcoin.Attestation.BtcReportOutage). The stalled reports recorded
+        /// before it are dropped as its block starts (Bitcoin.Attestation.BtcAttestApply.OnBlockStart), so an outage under way
+        /// then is counted from the first one recorded after. Unset (long.MaxValue) on mainnet and testnet.
+        /// </summary>
+        public static long BtcEventProofHeight = long.MaxValue;
+        public const long BtcEventProofTestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this height a seat's attestation-outage record (Bitcoin.Attestation.BtcReportOutage) speaks only for the
         /// suspension it was written at. It goes when its seat leaves that suspension (out, or a request to leave served), as
         /// it already did on a return. A seat counts as suspended for the outage only while it is still suspended at that

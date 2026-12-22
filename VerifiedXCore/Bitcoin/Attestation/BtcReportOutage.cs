@@ -229,9 +229,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>
         /// The events of a verified report carried as whole transactions, with the earliest block from which a record could have
         /// known each touched a vault: the registration of the vault key a new coin pays, 0 for a coin recorded before this state,
-        /// and for a coin made earlier in the same report that event's. A position takes the earliest of its effects.
+        /// and for a coin made earlier in the same report that event's; from <see cref="Globals.BtcEventProofHeight"/> that coin's
+        /// own, as the event may pay a vault registered later too. A position takes the earliest of its effects.
         /// </summary>
-        private static List<ProvenEvent> ProvenEvents(BtcReport report, BtcReportOutcome outcome, LiteDatabase? db)
+        private static List<ProvenEvent> ProvenEvents(BtcReport report, BtcReportOutcome outcome, long vfxHeight, LiteDatabase? db)
         {
             var made = new Dictionary<string, long>(StringComparer.Ordinal);
             var result = new List<ProvenEvent>();
@@ -251,7 +252,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 }
                 if (since == null) continue;
                 foreach (var effect in outcome.Effects.Where(e => e.Txid == txid && !e.IsSpend && !e.IsFreeze))
-                    made[effect.Outpoint] = since.Value;
+                    made[effect.Outpoint] = vfxHeight >= Globals.BtcEventProofHeight
+                        ? BtcAttestStore.ScriptRow(effect.ScriptHex, db)?.CreatedAtVfxHeight ?? long.MaxValue
+                        : since.Value;
                 result.Add(new ProvenEvent { Position = ev.Position, Since = since.Value });
             }
             return result;
@@ -336,7 +339,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
             var row = Claim(meta, report, vfxHeight);
             row.TxHash = tx.Hash;
-            row.Proven = ProvenEvents(report, outcome, db);
+            row.Proven = ProvenEvents(report, outcome, vfxHeight, db);
             row.LastModifiedHeight = StateWriteContext.StampHeight;
             var stale = col.Find(r => r.BaseKey != row.BaseKey).ToList();
             if (stale.Count > 0) KeepEarnedReturns(vfxHeight, db);
