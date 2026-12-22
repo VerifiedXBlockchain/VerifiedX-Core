@@ -1745,6 +1745,19 @@ namespace VerifiedXCore
         public static long TokenEntryBoundHeight = long.MaxValue;
         public const long TokenEntryBoundTestnetHeight = 420_700L;
         /// <summary>
+        /// From this height the texts a contract's code gives are held to a length where nodes keep them.
+        /// A contract's state row carries a token name and ticker no longer than a token deploy may declare: a body with the
+        /// TokenizationV2 feature is not deployed with TokenDeploy(), whatever its code calls (a vault is made with Mint()),
+        /// and what a transaction changes in a contract's row is written with a longer name or ticker cut
+        /// (Models.SmartContracts.TokenDetails.BoundText), in a row from before the height too. The move of ledgers out of
+        /// contract rows (VaultLedgerStore.MoveAll) writes a row's name and ticker as they are.
+        /// A vault is created with the DKG proof and the validator list its key ceremony writes
+        /// (FrostDkgAttestation.CreationTextRefusal), and its linked contract is no longer than an id.
+        /// On mainnet never after EvidenceRecordHeight (GlobalsNetworkHeights). Unset (long.MaxValue) on mainnet and testnet.
+        /// </summary>
+        public static long ContractTextBoundHeight = long.MaxValue;
+        public const long ContractTextBoundTestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this height a holder's cancellation of a bridge exit is taken only while no part of the exit has been fixed on
         /// Bitcoin coins (pinned). Before it a cancellation was taken until one block before a pinned transaction could be
         /// signed, so at signing time the absence of a cancellation was two blocks deep while the pin was SettleBlocks
@@ -1797,6 +1810,26 @@ namespace VerifiedXCore
         /// </summary>
         public static long StoredReadOncePerBlockHeight = long.MaxValue;
         public const long StoredReadOncePerBlockTestnetHeight = 420_700L;
+        /// <summary>
+        /// From this height the read work a block counts (ContractBlockReadBudgetHeight, StoredBodyReadCountHeight) includes
+        /// the length of the code read: its characters, its line breaks, its syntax errors and the text its runs work through
+        /// (Trillium.ContractReadUnits). Before it only the compile work, calls and steps of code that parses were counted, so
+        /// a body padded with line breaks counted as a short one, and one with a syntax error counted nothing. A vault the
+        /// chain watches is no longer read to tell whether it is a V1 contract (LedgerIntegrityRules.VbtcV1Frozen), so a
+        /// transaction on it takes none of the block's read work. Unset (long.MaxValue) on mainnet and testnet.
+        /// </summary>
+        public static long ContractTextReadCountHeight = long.MaxValue;
+        public const long ContractTextReadCountTestnetHeight = long.MaxValue;
+        /// <summary>
+        /// From this height a seat that comes back from a suspension, of whatever kind, is a seat again at the next change
+        /// point, outside the pace new seats enter at (ValidatorSeats): the reference counts it all along, so its return lets no
+        /// new stake into P. Before it a returning seat took a new seat's place in the pace, so four seats that fell silent and
+        /// came back in turn kept every new seat out. New seats enter in the order they queued, not in the order their bonds
+        /// aged, and a seat whose exit time has run out queues behind those already waiting. The places in P count the seats
+        /// that may come back. Unset (long.MaxValue) on mainnet and testnet.
+        /// </summary>
+        public static long SeatReturnsUnpacedHeight = long.MaxValue;
+        public const long SeatReturnsUnpacedTestnetHeight = long.MaxValue;
         /// <summary>
         /// From this height a seat's attestation-outage record (Bitcoin.Attestation.BtcReportOutage) speaks only for the
         /// suspension it was written at. It goes when its seat leaves that suspension (out, or a request to leave served), as

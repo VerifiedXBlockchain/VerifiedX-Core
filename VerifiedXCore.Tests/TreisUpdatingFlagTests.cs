@@ -346,6 +346,32 @@ namespace VerifiedXCore.Tests
             Assert.False(StateTreiStatusService.NeedsRepair());
         }
 
+        /// <summary>
+        /// The wallet's own record of a vault is on some nodes only: one refused for its size leaves the block, or the reserve
+        /// settlement, applied in full, as on a node that has none. A fault of the disk on it counts, and so does a refusal for
+        /// size on a row of the chain's in the same database.
+        /// </summary>
+        [Fact]
+        public async Task TheWalletsRecordOfAVault_RefusedForItsSize_LeavesTheBlockAndTheSettlementApplied_ADiskFaultDoesNot()
+        {
+            static Exception TooLarge() => new LiteDB.LiteException(0, "Document size exceed 1 limit");
+            static Action OnTheWalletsRecord(Func<Exception> fault) => () => DbContext.DB_vBTC.GetCollection<VerifiedXCore.Bitcoin.Models.VBTCContractV2>(DbContext.RSRV_VBTC_V2_CONTRACTS)
+                .Command<bool, VerifiedXCore.Bitcoin.Models.VBTCContractV2>(() => throw fault());
+            static Action OnTheChainsRow(Func<Exception> fault) => () => DbContext.DB_vBTC.GetCollection<VerifiedXCore.Bitcoin.Models.VBTCValidator>(DbContext.RSRV_VBTC_V2_VALIDATORS)
+                .Command<bool, VerifiedXCore.Bitcoin.Models.VBTCValidator>(() => throw fault());
+            static Exception Disk() => new IOException("disk");
+
+            Assert.Equal((true, -1), await ApplyWithSwallowedWrite(OnTheWalletsRecord(TooLarge), 14));
+            Assert.Equal((true, -1), await ApplyWithSwallowedWrite(OnTheWalletsRecord(() => new InvalidOperationException("not written", TooLarge())), 14));
+            Assert.True(await SettleWithSwallowedWrite(OnTheWalletsRecord(TooLarge)));
+            Assert.False(StateTreiStatusService.NeedsRepair());
+
+            Assert.Equal((false, 15), await ApplyWithSwallowedWrite(OnTheChainsRow(TooLarge), 15));
+            Assert.Equal((false, 16), await ApplyWithSwallowedWrite(OnTheWalletsRecord(Disk), 16));
+            Assert.False(await SettleWithSwallowedWrite(OnTheWalletsRecord(Disk)));
+            Assert.True(StateTreiStatusService.NeedsRepair());
+        }
+
         [Fact]
         public async Task NormalApply_ReturnsTrue_AndClearsTreisUpdating()
         {

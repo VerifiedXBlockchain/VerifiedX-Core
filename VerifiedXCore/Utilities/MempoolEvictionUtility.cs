@@ -351,6 +351,7 @@ namespace VerifiedXCore.Utilities
                     var same = string.Equals(pooled.Hash, tx.Hash, StringComparison.Ordinal) // the lookup ignores case
                         && string.Equals(pooled.Signature, tx.Signature, StringComparison.Ordinal);
                     reason = same ? "" : "A different transaction with this hash is in the mempool.";
+                    if (same) VerifiedXCore.Trillium.ContractAdmissionReads.NotePooled(tx);
                     return same;
                 }
 
@@ -374,6 +375,7 @@ namespace VerifiedXCore.Utilities
                     return false;
                 }
                 NoteInserted(tx);
+                VerifiedXCore.Trillium.ContractAdmissionReads.NotePooled(tx);
                 VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.DropCopiesReplacedBy(tx);
                 Evict(plan.victims);
                 return true;

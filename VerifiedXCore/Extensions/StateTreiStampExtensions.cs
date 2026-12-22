@@ -26,9 +26,12 @@ namespace VerifiedXCore.Extensions
             return entity;
         }
 
+        // A contract row's token name and ticker are held to their limits here, where every change a transaction makes to a row
+        // is written: at StatusHeight, which is the same block for a settlement made live and in a rebuild.
         private static SmartContractStateTrei Stamp(SmartContractStateTrei entity)
         {
             entity.LastModifiedHeight = StateWriteContext.StampHeight;
+            entity.TokenDetails?.BoundText(StateWriteContext.StatusHeight);
             return entity;
         }
 
@@ -71,11 +74,9 @@ namespace VerifiedXCore.Extensions
 
         private static IEnumerable<SmartContractStateTrei> Stamp(IEnumerable<SmartContractStateTrei> entities)
         {
-            var h = StateWriteContext.StampHeight;
             foreach (var e in entities)
             {
-                e.LastModifiedHeight = h;
-                yield return e;
+                yield return Stamp(e);
             }
         }
 

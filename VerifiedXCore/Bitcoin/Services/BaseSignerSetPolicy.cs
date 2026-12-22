@@ -117,7 +117,8 @@ namespace VerifiedXCore.Bitcoin.Services
             // them: taken off at once, one outage left the list to the few seats that kept signing, a minority that mints alone.
             // So do seats on their way back into P (queued, returning): the reference still counts them, and their return clears
             // the outage record. Taken off as the outage ended, the seats coming back together left the list to the few that
-            // had kept signing, and the floor kept only two thirds of the reference around them.
+            // had kept signing, and the floor kept only two thirds of the reference around them. (From SeatReturnsUnpacedHeight
+            // they come back into P together, at the change point that ends their suspension, and none is kept while it waits.)
             var suspended = changePoint >= Globals.BaseListReferenceRuleHeight
                 ? VerifiedXCore.Services.ValidatorSeats.AllRows()
                     .Where(r => !members.Contains(r.Address) && VerifiedXCore.Services.ValidatorSeats.KeptOnBaseListOutsideP(r, changePoint))

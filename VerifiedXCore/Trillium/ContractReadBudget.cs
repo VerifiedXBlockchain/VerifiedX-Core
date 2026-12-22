@@ -84,6 +84,9 @@ namespace VerifiedXCore.Trillium
         /// <summary>The call work of each run of the body being read (set by the rules before they read it).</summary>
         internal long CallWorkPerRun { get; set; }
 
+        /// <summary>The units of the length of the code read within this budget (ContractReadWork.TextUnits), for <see cref="ContractReadWork.Spent"/>.</summary>
+        internal long BodyText { get; set; }
+
         /// <summary>
         /// Compile work the body being read adds on top of its own text, as a block will compile it (set by the rules at
         /// admission: the clock function a block writes in front of it). Counted with the body's first run, and so in
@@ -129,6 +132,7 @@ namespace VerifiedXCore.Trillium
 
         public void Dispose()
         {
+            if (!_disposed) ContractReadWork.NoteSpent(ContractReadUnits.Of(this, BodyText).Counted(text: true));
             _disposed = true;
             Current.Value = _prior;
         }

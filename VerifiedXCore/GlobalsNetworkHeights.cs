@@ -178,12 +178,15 @@ namespace VerifiedXCore
             Globals.ExitHolderControlHeight = Globals.IsTestNet ? Globals.ExitHolderControlTestnetHeight : Globals.ExitHolderControlHeight;
             Globals.ExpiredExitRefundHeight = Globals.IsTestNet ? Globals.ExpiredExitRefundTestnetHeight : Globals.ExpiredExitRefundHeight;
             Globals.TokenEntryBoundHeight = Globals.IsTestNet ? Globals.TokenEntryBoundTestnetHeight : Globals.TokenEntryBoundHeight;
+            Globals.ContractTextBoundHeight = Globals.IsTestNet ? Globals.ContractTextBoundTestnetHeight : Globals.ContractTextBoundHeight;
             Globals.ExitCancelBeforePinHeight = Globals.IsTestNet ? Globals.ExitCancelBeforePinTestnetHeight : Globals.ExitCancelBeforePinHeight;
             Globals.WithdrawalMinimumHeight = Globals.IsTestNet ? Globals.WithdrawalMinimumTestnetHeight : Globals.WithdrawalMinimumHeight;
             Globals.MoveClosedOnChangeOfHandsHeight = Globals.IsTestNet ? Globals.MoveClosedOnChangeOfHandsTestnetHeight : Globals.MoveClosedOnChangeOfHandsHeight;
             Globals.HeldRowsTurnHeight = Globals.IsTestNet ? Globals.HeldRowsTurnTestnetHeight : Globals.HeldRowsTurnHeight;
             Globals.OwnerChangeTypesHeight = Globals.IsTestNet ? Globals.OwnerChangeTypesTestnetHeight : Globals.OwnerChangeTypesHeight;
             Globals.StoredReadOncePerBlockHeight = Globals.IsTestNet ? Globals.StoredReadOncePerBlockTestnetHeight : Globals.StoredReadOncePerBlockHeight;
+            Globals.ContractTextReadCountHeight = Globals.IsTestNet ? Globals.ContractTextReadCountTestnetHeight : Globals.ContractTextReadCountHeight;
+            Globals.SeatReturnsUnpacedHeight = Globals.IsTestNet ? Globals.SeatReturnsUnpacedTestnetHeight : Globals.SeatReturnsUnpacedHeight;
             Globals.OutageRowsBoundHeight = Globals.IsTestNet ? Globals.OutageRowsBoundTestnetHeight : Globals.OutageRowsBoundHeight;
             Globals.CommitmentAccumulatorHeight = Globals.IsTestNet ? Globals.CommitmentAccumulatorTestnetHeight : Globals.CommitmentAccumulatorHeight;
             Globals.BaseListReferenceRuleHeight = Globals.IsTestNet ? Globals.BaseListReferenceRuleTestnetHeight : Globals.BaseListReferenceRuleHeight;
@@ -309,6 +312,7 @@ namespace VerifiedXCore
             {
                 Globals.CsReportV3RulesHeight = Math.Min(Globals.CsReportV3RulesHeight, Globals.EvidenceRecordHeight);
                 Globals.TokenEntryBoundHeight = Math.Min(Globals.TokenEntryBoundHeight, Globals.EvidenceRecordHeight);
+                Globals.ContractTextBoundHeight = Math.Min(Globals.ContractTextBoundHeight, Globals.EvidenceRecordHeight);
                 // The other rules that bound a state row's size: an NFT's purchase keys by count and length, a sale's fields
                 // (its cancelled buyers among them), and a watched vault's ledger moved to one row per holder (the contract
                 // row held every holder). The NFT bounds also start with the report-v3 rules, so the next mainnet release
@@ -540,6 +544,12 @@ namespace VerifiedXCore
         /// seat change point (107,500 + 155 x 600), as two of them act at change points.
         /// </summary>
         public const long CustomTestNetReportV3FollowUpRulesHeight = 200_500;
+        /// <summary>
+        /// The rules answering the fourth report of the outside review (Version 4): one height on Marigold for all of them.
+        /// Provisional: set from Marigold's tip on the day the build carrying them rolls out. A seat change point
+        /// (107,500 + 205 x 600).
+        /// </summary>
+        public const long CustomTestNetReportV4RulesHeight = 230_500;
         /// <summary>
         /// Marigold's height for the limits on reading a transaction's contract bodies (Globals.ContractReadLimitsHeight).
         /// Added with Marigold's tip about 111,500 on 11 December 2026, so a later block again: 120,000 leaves about a day
@@ -775,6 +785,9 @@ namespace VerifiedXCore
             Globals.PrivateTxEntryLimitsHeight = CustomTestNetReportV3RulesHeight;
             Globals.TransparentContractsNamedHeight = CustomTestNetReportV3RulesHeight;
             Globals.TypeDefinedFieldsHeight = CustomTestNetReportV3RulesHeight;
+            Globals.ContractTextBoundHeight = CustomTestNetReportV4RulesHeight;
+            Globals.ContractTextReadCountHeight = CustomTestNetReportV4RulesHeight;
+            Globals.SeatReturnsUnpacedHeight = CustomTestNetReportV4RulesHeight;
             // END v2 marigold
             Globals.BaseBridgeV6Height = CustomTestNetBaseBridgeV6Height;
             Globals.SeatAgeBlocks = CustomTestNetSeatAgeBlocks;

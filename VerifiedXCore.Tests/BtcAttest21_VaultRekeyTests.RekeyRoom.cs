@@ -120,6 +120,49 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        /// <summary>Creations under way from ten networks hold as much memory as their room has: a re-key, which has a room of its own, is started all the same.</summary>
+        [Fact]
+        public async Task CreationsHoldingAllTheirMemory_LeaveAReKeyItsStart()
+        {
+            var priorEligible = BtcVaultKeyService.Eligible;
+            var priorSynced = Globals.IsChainSynced;
+            var priorValidator = Globals.ValidatorAddress;
+            try
+            {
+                var (vault, key, order) = await DueVaultWithTurns();
+                var turn = order.Single(a => BtcVaultKeyService.HoldsTurn(vault, a, Globals.LastBlock.Height));
+                Globals.IsChainSynced = true;
+                Globals.ValidatorAddress = order.First(a => a != turn);
+                VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.InvalidateCache();
+                FrostSessionStorage.ForgetDkgStarts();
+                FrostSessionStorage.DKGSessions.Clear();
+                var (now, megabyte) = (TimeUtil.GetTime(), new string('c', 512 * 1024));
+                for (var i = 0; i < 10 * FrostSessionStorage.MAX_DKG_SESSIONS_PER_SOURCE; i++)
+                {
+                    var s = new DKGSession
+                    {
+                        SessionId = Guid.NewGuid().ToString(), SmartContractUID = FrostDkgAttestation.NewContractUid(), LeaderAddress = "xFill" + i, LeaderSigned = true, SourceIp = $"203.0.{i / 8}.0/24",
+                        ParticipantAddresses = order.ToList(), RequiredThreshold = 51, StartTimestamp = now, LastProgressTimestamp = now,
+                    };
+                    for (var j = 0; j < 4; j++) s.Round1Commitments["xHeld" + j] = megabyte;
+                    Assert.True(FrostSessionStorage.DKGSessions.TryAdd(s.SessionId, s));
+                }
+
+                var client = new TestServer(new WebHostBuilder().UseStartup<FrostStartup>()).CreateClient();
+                var (status, body) = await PostRekeyStart(client, key, vault, Signer(turn), order, new List<string>());
+                Assert.True(status == HttpStatusCode.OK, $"{status}: {body}");
+            }
+            finally
+            {
+                BtcVaultKeyService.Eligible = priorEligible;
+                Globals.IsChainSynced = priorSynced;
+                Globals.ValidatorAddress = priorValidator;
+                FrostSessionStorage.DKGSessions.Clear();
+                FrostSessionStorage.ForgetDkgStarts();
+                VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.InvalidateCache();
+            }
+        }
+
         [Fact]
         public void TheReKeyPlaceGivenUp_IsOneWhoseLeaderDoesNotHoldItsTurn_AndNoneWhenAllDo()
         {

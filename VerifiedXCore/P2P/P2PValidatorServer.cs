@@ -834,7 +834,7 @@ namespace VerifiedXCore.P2P
                                     EvidenceAdmission.PenaliseRelayer(GetIP(Context), txReceived, evidenceVerdict, "P2PValidatorServer.SendTxToMempoolVals()");
                                     try
                                     {
-                                        TransactionData.RemoveRefusedFromPool(mempool, txReceived); // only the row identical to this copy
+                                        TransactionData.RemoveRefusedFromPool(mempool, txReceived, txResult.Item2); // only the row identical to this copy
                                     }
                                     catch (Exception ex)
                                     {
@@ -958,7 +958,7 @@ namespace VerifiedXCore.P2P
                                 EvidenceAdmission.PenaliseRelayer(GetIP(Context), txReceived, evidenceVerdict, "P2PValidatorServer.SendTxToMempoolVals()");
                                 try
                                 {
-                                    TransactionData.RemoveRefusedFromPool(mempool, txReceived); // only the row identical to this copy
+                                    TransactionData.RemoveRefusedFromPool(mempool, txReceived, txResult.Item2); // only the row identical to this copy
                                 }
                                 catch { }
 

@@ -314,7 +314,11 @@ namespace VerifiedXCore.Bitcoin.Services
                     await Task.Delay(TimeSpan.FromSeconds(CeremonyPollSeconds));
                     waited += CeremonyPollSeconds;
                 }
-                if (waited >= CeremonyMaxSeconds) return null;
+                if (waited >= CeremonyMaxSeconds)
+                {
+                    await controller.CancelCeremony(ceremonyId, requester); // no longer waited for: it pays no priority fee from here
+                    return null;
+                }
 
                 var createJson = await controller.CreateVBTCContract(new VBTCContractPayload
                 {

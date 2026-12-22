@@ -32,5 +32,17 @@
 
             return tokenDetails;
         }
+
+        /// <summary>
+        /// Cuts the name and ticker to the lengths a token deploy may declare, as a block at <paramref name="height"/> writes
+        /// them into the contract's state row, from Globals.ContractTextBoundHeight. Both are for display: no rule judges by the
+        /// row's, and a holder's entry copies them at the same lengths (TokenAccount.CreateTokenAccount).
+        /// </summary>
+        public void BoundText(long height)
+        {
+            if (height < Globals.ContractTextBoundHeight) return;
+            TokenName = TokenAccount.Cut(TokenName, VerifiedXCore.Services.LedgerIntegrityRules.MaxTokenNameLength);
+            TokenTicker = TokenAccount.Cut(TokenTicker, VerifiedXCore.Services.LedgerIntegrityRules.MaxTokenTickerLength);
+        }
     }
 }

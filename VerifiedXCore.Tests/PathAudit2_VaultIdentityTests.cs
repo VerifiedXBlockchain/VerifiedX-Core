@@ -1,11 +1,15 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Text;
 using System.Threading.Tasks;
 using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 using VerifiedXCore;
+using VerifiedXCore.Bitcoin.Controllers;
 using VerifiedXCore.Bitcoin.FROST;
 using VerifiedXCore.Bitcoin.Models;
 using VerifiedXCore.Bitcoin.Services;
@@ -33,10 +37,12 @@ namespace VerifiedXCore.Tests
     /// Transactions are judged as block validation judges them (VerifyTX at a block height) and applied with UpdateTreis.
     /// </summary>
     [Collection("DbContextSequential")]
-    public class PathAudit2_VaultIdentityTests : IDisposable
+    public partial class PathAudit2_VaultIdentityTests : IDisposable
     {
         private const long DkgRule = 50;
         private const long Rule = 200;
+        /// <summary>The timestamp of the block a test judges a transaction in, where contract code reads the block's clock.</summary>
+        private const long BlockTime = 1_795_000_000;
         private readonly string _tempRoot;
         private readonly string? _priorCustomPath = Globals.CustomPath;
         private readonly Block _priorLastBlock = Globals.LastBlock;
@@ -45,11 +51,12 @@ namespace VerifiedXCore.Tests
         private readonly long _priorRecord = Globals.BitcoinAttestationRecordHeight;
         private readonly long _priorBurnRule = Globals.VaultBurnRuleHeight;
         private readonly long _priorUidBound = Globals.VaultUidBoundHeight;
+        private readonly long _priorRowText = Globals.ContractTextBoundHeight;
         private readonly (long Height, long Prior, long At) _priorRuleTimes = (Globals.PathAuditRulesTimesHeight, Globals.PathAuditRulesPriorBlockTime, Globals.PathAuditRulesBlockTime);
-        private readonly (PrivateKey Key, string Pub, string Address) _owner = NewKey();
-        private readonly List<(PrivateKey Key, string Pub, string Address)> _validators = Enumerable.Range(0, 10).Select(_ => NewKey()).ToList();
+        private (PrivateKey Key, string Pub, string Address) _owner = NewKey();
+        private List<(PrivateKey Key, string Pub, string Address)> _validators = Enumerable.Range(0, 10).Select(_ => NewKey()).ToList();
         private readonly string _groupKey;
-        private readonly string _address;
+        private string _address;
 
         public PathAudit2_VaultIdentityTests()
         {
@@ -94,6 +101,7 @@ namespace VerifiedXCore.Tests
             Globals.BitcoinAttestationRecordHeight = _priorRecord;
             Globals.VaultBurnRuleHeight = _priorBurnRule;
             Globals.VaultUidBoundHeight = _priorUidBound;
+            Globals.ContractTextBoundHeight = _priorRowText;
             (Globals.PathAuditRulesTimesHeight, Globals.PathAuditRulesPriorBlockTime, Globals.PathAuditRulesBlockTime) = _priorRuleTimes;
             Globals.CustomPath = _priorCustomPath;
             try { Directory.Delete(_tempRoot, recursive: true); } catch { }
@@ -144,13 +152,13 @@ namespace VerifiedXCore.Tests
             return BodyOf(source.Insert(brace + 1, "\r\n   var later = dateProc(\"638000000000000000\")"));
         }
 
-        private Transaction Create(string uid, string body, TransactionType type = TransactionType.VBTC_V2_CONTRACT_CREATE)
+        private Transaction Create(string uid, string body, TransactionType type = TransactionType.VBTC_V2_CONTRACT_CREATE, string function = "Mint()", long? time = null)
         {
             var tx = new Transaction
             {
-                Timestamp = TimeUtil.GetTime(), FromAddress = _owner.Address, ToAddress = _owner.Address, Amount = 0.0M, Fee = 0, Nonce = 0,
+                Timestamp = time ?? TimeUtil.GetTime(), FromAddress = _owner.Address, ToAddress = _owner.Address, Amount = 0.0M, Fee = 0, Nonce = 0,
                 TransactionType = type,
-                Data = JsonConvert.SerializeObject(new[] { new { Function = "Mint()", ContractUID = uid, Data = body, MD5List = "NA" } }),
+                Data = JsonConvert.SerializeObject(new[] { new { Function = function, ContractUID = uid, Data = body, MD5List = "NA" } }),
             };
             tx.Fee = FeeCalcService.CalculateTXFee(tx);
             tx.Build();
@@ -158,9 +166,20 @@ namespace VerifiedXCore.Tests
             return tx;
         }
 
-        private static async Task<(bool Ok, string Why)> Verify(Transaction tx, long height)
+        private static async Task<(bool Ok, string Why)> Verify(Transaction tx, long height, long? blockTime = null)
         {
-            var (ok, why) = await TransactionValidatorService.VerifyTX(tx, false, true, false, null, false, height);
+            var (ok, why) = await TransactionValidatorService.VerifyTX(tx, false, true, false, null, false, height, blockTime);
+            return (ok, why);
+        }
+
+        /// <summary>A vault UID made at a given time.</summary>
+        private static string UidMadeAt(long time) => $"{Guid.NewGuid():N}:{time}";
+
+        /// <summary>Admission: judged for the block after the tip, by the node's clock.</summary>
+        private static async Task<(bool Ok, string Why)> Admit(Transaction tx, long nextHeight)
+        {
+            Globals.LastBlock = new Block { Height = nextHeight - 1 };
+            var (ok, why) = await TransactionValidatorService.VerifyTX(tx);
             return (ok, why);
         }
 
@@ -318,6 +337,301 @@ namespace VerifiedXCore.Tests
             var nft = Create(uid, With("var later = dateProc(\"638000000000000000\")"));
             nft.TransactionType = TransactionType.NFT_MINT;
             Assert.Null(LedgerIntegrityRules.VbtcV2DkgAttestation(nft, Rule));
+        }
+
+        /// <summary>The same vault code with a Token feature beside the vault's.</summary>
+        private static string WithATokenFeature(string body)
+        {
+            string Swap(string source, string line, string with)
+            {
+                Assert.Contains(line, source);
+                return source.Replace(line, with);
+            }
+            var source = Swap(SourceOf(body), $"let Features = \"{(int)FeatureName.TokenizationV2}\"", $"let Features = \"{(int)FeatureName.Token}:{(int)FeatureName.TokenizationV2}\"");
+            return BodyOf(Swap(source, "let AssetName =", string.Join("\r\n", "function GetTokenDetails() : any", "{", "   return getTokenDetails(\"Coin\", \"CN\", 2, 5, false, false, \"\", \"\")", "}", "let AssetName =")));
+        }
+
+        /// <summary>
+        /// A vault is created with Mint() and not deployed as a token, with every rule of a vault's creation in force: from
+        /// ContractTextBoundHeight whatever its code calls, whatever feature stands beside the vault's, and however short its
+        /// name. Below the height a body that reads the clock is judged as before; one that does not was refused already.
+        /// </summary>
+        [Theory]
+        [InlineData(false, false, "vBTC")]
+        [InlineData(true, false, "vBTC")]
+        [InlineData(true, true, "vBTC")]
+        [InlineData(true, false, "a name of more than the sixty-four characters a token deploy may declare")]
+        public async Task AVaultsBody_IsNotDeployedAsAToken_AndIsCreatedWithMint(bool readsTheClock, bool besideAToken, string name)
+        {
+            const string refusal = "A vBTC V2 vault is created with Mint(), not deployed as a token.";
+            const long height = Rule + 20;
+            Globals.BitcoinAttestationRecordHeight = Rule;
+            Globals.VaultBurnRuleHeight = Rule;
+            Globals.ContractTextBoundHeight = height;
+
+            (string Vault, string Deploy) Bodies(string uid)
+            {
+                var feature = VaultFeature(uid);
+                ((TokenizationV2Feature)feature.FeatureFeatures).AssetName = name;
+                var vault = Body(uid, feature);
+                var deploy = readsTheClock ? ReadingTheClock(vault) : vault;
+                return (vault, besideAToken ? WithATokenFeature(deploy) : deploy);
+            }
+
+            // In a block: judged at the block's height and by its clock.
+            var mined = UidMadeAt(BlockTime);
+            var (minedVault, minedDeploy) = Bodies(mined);
+            foreach (var at in new[] { height - 1, height })
+            {
+                var (created, whyNot) = await Verify(Create(mined, minedVault, time: BlockTime), at, BlockTime);
+                Assert.True(created, whyNot);
+            }
+            Assert.Equal(besideAToken ? new[] { FeatureName.Token, FeatureName.TokenizationV2 } : new[] { FeatureName.TokenizationV2 },
+                SmartContractMain.GenerateSmartContractInMemory(minedDeploy).Features!.Select(f => f.FeatureName));
+            var sent = FrostDkgAttestation.NewContractUid();
+            var (_, sentDeploy) = Bodies(sent);
+            foreach (var type in new[] { TransactionType.FTKN_MINT, TransactionType.TKNZ_MINT, TransactionType.NFT_MINT, TransactionType.SC_MINT })
+            {
+                var deploy = Create(mined, minedDeploy, type, "TokenDeploy()", BlockTime);
+                Assert.Equal((false, refusal), await Verify(deploy, height, BlockTime));
+                var (ok, why) = await Verify(deploy, height - 1, BlockTime);
+                Assert.Equal((readsTheClock, readsTheClock ? "" : refusal), (ok, ok ? "" : why));
+
+                deploy = Create(sent, sentDeploy, type, "TokenDeploy()");
+                Assert.Equal((false, refusal), await Admit(deploy, height));
+                (ok, _) = await Admit(deploy, height - 1);
+                Assert.Equal(readsTheClock, ok);
+            }
+        }
+
+        private static string Reproof(string proof, Action<FrostDkgAttestation.Proof> change)
+        {
+            var parsed = FrostDkgAttestation.ParseProof(proof)!;
+            change(parsed);
+            return FrostDkgAttestation.Encode(parsed);
+        }
+
+        /// <summary>A possession entry for each participant, of the lengths a ceremony writes (a public vault's are not checked further).</summary>
+        private static Dictionary<string, FrostDkgAttestation.Round1Proof> Possession(FrostDkgAttestation.Proof proof, int termLength = 66) =>
+            proof.Participants.ToDictionary(p => p, _ => new FrostDkgAttestation.Round1Proof { ConstantTerm = new string('0', termLength), PossessionSignature = new string('0', 128) });
+
+        private const string ProofRefusal = "A vBTC V2 vault's DKG proof is exactly the text its key ceremony writes.";
+        private const string ListRefusal = "A vBTC V2 vault's validator list names each participant of its key ceremony once.";
+        private const string LinkRefusal = "A vBTC V2 vault's linked contract is named by its id, at most 100 characters.";
+
+        public static IEnumerable<object?[]> VaultTexts()
+        {
+            static object?[] Case(string name, string? refusal, Action<TokenizationV2Feature> change) => new object?[] { name, refusal, change };
+            yield return Case("as its ceremony writes it", null, _ => { });
+            yield return Case("the validators in another order", null, f => f.ValidatorAddressesSnapshot.Reverse());
+            yield return Case("with every participant's possession proof", null, f => f.DKGProof = Reproof(f.DKGProof, p => p.Round1Proofs = Possession(p)));
+            yield return Case("linked to a contract with the longest id", null, f => f.LinkedContractUID = new string('a', 100));
+            yield return Case("linked to more than an id", LinkRefusal, f => f.LinkedContractUID = new string('a', 101));
+            yield return Case("a validator named twice", ListRefusal, f => f.ValidatorAddressesSnapshot.Add(f.ValidatorAddressesSnapshot[0]));
+            yield return Case("a space in the proof", ProofRefusal, f => f.DKGProof = f.DKGProof.Insert(8, " "));
+            yield return Case("a member no proof has", ProofRefusal, f => f.DKGProof = Convert.ToBase64String(Encoding.UTF8.GetBytes(
+                Encoding.UTF8.GetString(Convert.FromBase64String(f.DKGProof)).TrimEnd('}') + ",\"Note\":\"x\"}")));
+            yield return Case("the attestations in another order", ProofRefusal, f => f.DKGProof = Reproof(f.DKGProof, p => p.Attestations.Reverse()));
+            yield return Case("a signature in another spelling", ProofRefusal, f => f.DKGProof = Reproof(f.DKGProof, p => p.Attestations[0].Signature = p.Attestations[0].Signature.Replace(".", ".1")));
+            yield return Case("a possession proof one character longer", ProofRefusal, f => f.DKGProof = Reproof(f.DKGProof, p => p.Round1Proofs = Possession(p, termLength: 67)));
+            yield return Case("a participant without a possession proof", ProofRefusal, f => f.DKGProof = Reproof(f.DKGProof, p => (p.Round1Proofs = Possession(p)).Remove(p.Participants[0])));
+            yield return Case("a possession proof of another's", ProofRefusal, f => f.DKGProof = Reproof(f.DKGProof, p => (p.Round1Proofs = Possession(p))["x"] = p.Round1Proofs.Values.First()));
+        }
+
+        /// <summary>
+        /// From ContractTextBoundHeight a vault is created with the DKG proof and the validator list its key ceremony writes, and
+        /// a linked contract no longer than an id. Below the height each is taken as before.
+        /// </summary>
+        [Theory]
+        [MemberData(nameof(VaultTexts), DisableDiscoveryEnumeration = true)]
+        public async Task AVaultIsCreated_WithTheTextsItsCeremonyWrites(string name, string? refusal, Action<TokenizationV2Feature> change)
+        {
+            const long height = Rule + 20;
+            Globals.ContractTextBoundHeight = height;
+            Transaction Creation(string uid, long? time)
+            {
+                var feature = VaultFeature(uid);
+                change((TokenizationV2Feature)feature.FeatureFeatures);
+                return Create(uid, Body(uid, feature), time: time);
+            }
+
+            var mined = Creation(UidMadeAt(BlockTime), BlockTime);
+            var (ok, why) = await Verify(mined, height - 1, BlockTime);
+            Assert.True(ok, $"{name}, below the height: {why}");
+            (ok, why) = await Verify(mined, height, BlockTime);
+            Assert.Equal((refusal == null, refusal), (ok, ok ? null : why));
+
+            var sent = Creation(FrostDkgAttestation.NewContractUid(), null);
+            (ok, why) = await Admit(sent, height - 1);
+            Assert.True(ok, $"{name}, admitted below the height: {why}");
+            (ok, why) = await Admit(sent, height);
+            Assert.Equal((refusal == null, refusal), (ok, ok ? null : why));
+        }
+
+        /// <summary>An S3C vault's ceremony, whose proof carries what shows that its participants hold the key: created on both sides of the height.</summary>
+        [Fact]
+        public async Task AnS3CVault_IsCreated_WithTheTextsItsCeremonyWrites()
+        {
+            const long height = Rule + 20;
+            Globals.ContractTextBoundHeight = height;
+            var pool = Enumerable.Range(0, 3).Select(_ => (Key: NewKey(), Secret: new NBitcoin.Key().ToBytes())).ToList();
+            foreach (var (v, i) in pool.Select((p, i) => (p.Key, i)))
+            {
+                BlockchainData.GetBlocks().InsertSafe(new Block
+                {
+                    Height = 30 + i, Hash = $"s{i}-{Guid.NewGuid():N}",
+                    Transactions = new List<Transaction>
+                    {
+                        new Transaction
+                        {
+                            TransactionType = TransactionType.VBTC_V2_VALIDATOR_REGISTER, FromAddress = v.Address, ToAddress = v.Address, Hash = "s" + i,
+                            Data = JsonConvert.SerializeObject(new { ValidatorAddress = v.Address, IPAddress = "10.0.0.2", FrostPublicKey = v.Pub, IsS3C = true }),
+                        },
+                    },
+                });
+                StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = v.Address, Balance = 5_000M, Nonce = 0 });
+            }
+            var terms = pool.Select(p => { NBitcoin.Secp256k1.ECPrivKey.TryCreate(p.Secret, out var k); return k!.CreatePubKey(); }).ToList();
+            Assert.True(NBitcoin.Secp256k1.ECPubKey.TryCombine(NBitcoin.Secp256k1.Context.Instance, terms, out var sum));
+            var groupKey = Convert.ToHexString(sum!.ToBytes(true)[1..]).ToLowerInvariant();
+            var address = FrostDkgAttestation.DeriveTaprootAddress(groupKey, NBitcoin.Network.Main)!;
+            var uid = UidMadeAt(BlockTime);
+            var participants = pool.Select(p => p.Key.Address).ToList();
+            var threshold = FrostDkgAttestation.ThresholdFor(3, 51);
+            var keyPackageHash = FrostDkgAttestation.KeyPackageHash("pkp|" + uid);
+            var message = FrostDkgAttestation.Message(uid, groupKey, address, _owner.Address, threshold, participants, keyPackageHash: keyPackageHash);
+            var proof = FrostDkgAttestation.BuildProof(uid, groupKey, address, _owner.Address, threshold, participants,
+                pool.Select(p => new FrostDkgAttestation.Attestation { ValidatorAddress = p.Key.Address, Signature = SignatureService.CreateSignature(message, p.Key.Key, p.Key.Pub) }), keyPackageHash,
+                pool.ToDictionary(p => p.Key.Address, p => FrostDkgAttestation.SignPossession(
+                    JsonConvert.SerializeObject(new { coefficients = new[] { Convert.ToHexString(p.Secret).ToLowerInvariant() } }), uid, _owner.Address, groupKey)!));
+
+            foreach (var (text, refusal) in new[] { (proof, (string?)null), (proof.Insert(8, " "), ProofRefusal) })
+            {
+                var tx = Create(uid, VbtcTestContracts.VaultContractData(uid, _owner.Address, address, groupKey, isS3C: true, snapshot: participants, dkgProof: text), time: BlockTime);
+                var (ok, why) = await Verify(tx, height - 1, BlockTime);
+                Assert.True(ok, why);
+                (ok, why) = await Verify(tx, height, BlockTime);
+                Assert.Equal((refusal == null, refusal), (ok, ok ? null : why));
+            }
+        }
+
+        /// <summary>
+        /// The rule judges a creation and no vault that exists: one created before the height with texts of another form is read
+        /// as before, its proof stands, and its holders and the key they made are the same.
+        /// </summary>
+        [Fact]
+        public async Task AVaultCreatedBeforeTheHeight_IsReadAndSignedForAsBefore()
+        {
+            const long height = Rule + 20;
+            Globals.ContractTextBoundHeight = height;
+            var uid = FrostDkgAttestation.NewContractUid();
+            var feature = VaultFeature(uid, proofBlockHeight: 100); // a block its ten validators are active at
+            var made = (TokenizationV2Feature)feature.FeatureFeatures;
+            made.DKGProof = made.DKGProof.Insert(8, " ");
+            made.ValidatorAddressesSnapshot.Add(made.ValidatorAddressesSnapshot[0]);
+            made.LinkedContractUID = new string('a', 101);
+            var body = Body(uid, feature);
+            var (ok, why) = await Verify(Create(uid, body), height - 1);
+            Assert.True(ok, why);
+
+            foreach (var tip in new[] { height - 5, height + 5 })
+            {
+                Assert.True(IsVaultAtTip(uid, body, tip));
+                var vault = VBTCChainView.GetVault(uid)!;
+                Assert.Null(FrostDkgAttestation.Validate(vault.Feature, uid, _owner.Address, () => VBTCValidatorRegistry.GetActiveValidatorsAt(height - 2), requireKeyPackageHash: true));
+                Assert.True(Assert.Single(FrostKeyShareBinding.CarriersOf(_groupKey, new List<(string, string)> { (uid, _groupKey) })).Attested);
+                Assert.True(FrostDkgGuard.ContractHasAttestedDkgProof(uid));
+                Assert.Equal(FrostDkgAttestation.KeyPackageHash("pkp|" + uid), FrostMPCService.AttestedPackageHash(uid));
+                Assert.Equal(_validators.Select(v => v.Address).OrderBy(a => a, StringComparer.Ordinal), FrostDkgAttestation.Canonical(FrostMPCService.GetContractDkgParticipants(uid)));
+            }
+        }
+
+        /// <summary>The leader of a creation's ceremony asks what the chain will, before the deposit address is shown.</summary>
+        [Fact]
+        public void ACeremonysResult_IsHeldToTheSameTexts()
+        {
+            Globals.ContractTextBoundHeight = Rule + 20;
+            var uid = FrostDkgAttestation.NewContractUid();
+            var made = (TokenizationV2Feature)VaultFeature(uid).FeatureFeatures;
+            string? ResultError(string proof, long nextHeight)
+            {
+                Globals.LastBlock = new Block { Height = nextHeight - 1 };
+                return FrostDkgAttestation.CeremonyResultError(uid, _groupKey, _address, proof, made.ValidatorAddressesSnapshot, false, _owner.Address);
+            }
+            Assert.Null(ResultError(made.DKGProof, Rule + 20));
+            Assert.Null(ResultError(made.DKGProof.Insert(8, " "), Rule + 19));
+            Assert.Equal(ProofRefusal, ResultError(made.DKGProof.Insert(8, " "), Rule + 20));
+        }
+
+        /// <summary>
+        /// The wallet's creation routes refuse a linked contract that is no id before they save anything, at any height: the
+        /// request corrected and sent again is saved as it was corrected.
+        /// </summary>
+        [Fact]
+        public async Task TheCreationRoutes_RefuseALinkedContractThatIsNoId_BeforeTheySaveAnything()
+        {
+            Globals.ContractTextBoundHeight = long.MaxValue;
+            var uid = FrostDkgAttestation.NewContractUid();
+            var made = (TokenizationV2Feature)VaultFeature(uid).FeatureFeatures;
+            var ceremonies = (ConcurrentDictionary<string, MPCCeremonyState>)typeof(VBTCController).GetField("_ceremonies", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!;
+            ceremonies[uid] = new MPCCeremonyState
+            {
+                CeremonyId = uid, ContractUID = uid, Status = CeremonyStatus.Completed, OwnerAddress = _owner.Address, DepositAddress = _address, FrostGroupPublicKey = _groupKey,
+                DKGProof = made.DKGProof, ValidatorSnapshot = made.ValidatorAddressesSnapshot, ProofBlockHeight = 1, RequiredThreshold = 51, ProgressPercentage = 100, CompletedTimestamp = TimeUtil.GetTime(),
+            };
+            try
+            {
+                var api = new VBTCController();
+                VBTCContractRawPayload Raw(string linked) => new() { OwnerAddress = _owner.Address, Name = "vBTC", Description = "a vault", CeremonyId = uid, LinkedContractUID = linked };
+                var noId = new string('a', 101);
+                foreach (var route in new Func<Task<string>>[]
+                {
+                    () => api.CreateVBTCContract(new VBTCContractPayload { OwnerAddress = _owner.Address, Name = "vBTC", Description = "a vault", CeremonyId = uid, LinkedContractUID = noId }),
+                    () => api.CreateVBTCContractRaw(Raw(noId)),
+                    () => api.GetRawCreateContractTxData(Raw(noId)),
+                })
+                {
+                    var refused = JObject.Parse(await route());
+                    Assert.Equal((false, LinkRefusal), ((bool)refused["Success"]!, (string?)refused["Message"]));
+                    Assert.Null(SmartContractMain.SmartContractData.GetSmartContract(uid));
+                    Assert.Null(VBTCContractV2.GetContract(uid));
+                }
+
+                var id = new string('a', 100);
+                var built = JObject.Parse(await api.GetRawCreateContractTxData(Raw(id)));
+                Assert.True((bool)built["Success"]!, (string?)built["Message"]);
+                Assert.Equal(id, VBTCContractV2.GetContract(uid)!.LinkedContractUID);
+            }
+            finally { ceremonies.TryRemove(uid, out _); }
+        }
+
+        /// <summary>
+        /// A node keeps every vault's key and holders in memory; the texts that are only shown are left out, and the name and
+        /// description kept up to a length. The contract's code still gives them whole.
+        /// </summary>
+        [Fact]
+        public void WhatANodeKeepsOfAVault_LeavesOutTheTextsThatAreOnlyShown()
+        {
+            var uid = FrostDkgAttestation.NewContractUid();
+            var feature = VaultFeature(uid);
+            var made = (TokenizationV2Feature)feature.FeatureFeatures;
+            (made.AssetName, made.AssetTicker, made.ImageBase, made.LinkedContractUID) = ("An asset", "ASSET", "an image", "a-linked-contract");
+            var body = Body(uid, feature);
+            Assert.True(IsVaultAtTip(uid, body, Rule));
+
+            var vault = VBTCChainView.GetVault(uid)!;
+            Assert.Equal(("", "", "", "", null), (vault.Feature.AssetName, vault.Feature.AssetTicker, vault.Feature.ImageBase, vault.Feature.CeremonyId, vault.Feature.LinkedContractUID));
+            Assert.Equal((made.DKGProof, _groupKey, _address, 1L), (vault.Feature.DKGProof, vault.Feature.FrostGroupPublicKey, vault.Feature.DepositAddress, vault.Feature.ProofBlockHeight));
+            Assert.Equal(made.ValidatorAddressesSnapshot, vault.Feature.ValidatorAddressesSnapshot);
+            Assert.Equal("vBTC", vault.Name);
+            Assert.NotEmpty(vault.Description);
+            var read = (TokenizationV2Feature)SmartContractMain.GenerateSmartContractInMemory(body).Features!.Single().FeatureFeatures;
+            Assert.Equal(("An asset", "ASSET", "an image", uid, "a-linked-contract"), (read.AssetName, read.AssetTicker, read.ImageBase, read.CeremonyId, read.LinkedContractUID));
+
+            var longName = FrostDkgAttestation.NewContractUid();
+            Assert.True(IsVaultAtTip(longName, VbtcTestContracts.BuildContractData(longName, _owner.Address, new List<SmartContractFeatures> { VaultFeature(longName) },
+                name: new string('n', VBTCChainView.MaxDisplayChars + 1)), Rule));
+            Assert.Equal(new string('n', VBTCChainView.MaxDisplayChars), VBTCChainView.GetVault(longName)!.Name);
         }
 
         [Fact]

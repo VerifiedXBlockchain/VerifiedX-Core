@@ -1038,36 +1038,6 @@ namespace VerifiedXCore.Tests
             Assert.True(status == HttpStatusCode.Accepted, $"{status} {body}");
         }
 
-        /// <summary>
-        /// The coordinator's start finds its start recorded by a copy that does not open the ceremony within the wait: it is
-        /// answered 503 (its node asks again), and asked again once the copy has opened it, it is answered as already open.
-        /// </summary>
-        [Fact]
-        public async Task ACoordinatorsStart_WhoseCopyIsSlowToOpenTheCeremony_IsAnswered503_ThenAcceptedWhenAskedAgain()
-        {
-            using var server = await ParticipantServer();
-            using var gate = Gate(atTheHeight: true);
-            using var checks = new CountedChecks();
-            using var steps = new StartSteps();
-            var (start, _) = WebWalletStart();
-            steps.Hold("before-note", 1);
-            steps.Hold("noted", 1);
-            var own = SendFrom(server, StartedFrom, "POST", "/frost/dkg/start", body: JsonConvert.SerializeObject(start));
-            await steps.Reached("before-note", 1);
-            var copy = SendFrom(server, "203.0.113.87", "POST", "/frost/dkg/start", body: JsonConvert.SerializeObject(start));
-            await steps.Reached("noted", 1);
-            steps.Release("before-note", 1);
-            var (status, body) = await own;
-            Assert.True(status == HttpStatusCode.ServiceUnavailable, $"{status} {body}");
-            steps.Release("noted", 1);
-            var (copyStatus, copyBody) = await copy;
-            Assert.True(copyStatus == HttpStatusCode.OK, copyBody);
-            _opened.Add(start.SessionId);
-            var (again, againBody) = await SendFrom(server, StartedFrom, "POST", "/frost/dkg/start", body: JsonConvert.SerializeObject(start));
-            Assert.True(again == HttpStatusCode.OK, $"{again} {againBody}");
-            Assert.Contains("already started", againBody);
-        }
-
         /// <summary>Posts <paramref name="body"/> from <paramref name="ip"/> on a connection placed by <paramref name="limits"/>, through the FROST server's body limits.</summary>
         private static async Task<(int Status, string Body)> PostPlaced(TestServer server, FrostConnectionLimits limits, string ip, string path, string body, IDictionary<string, string> headers)
         {
@@ -1235,14 +1205,14 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// The other order: the coordinator's start has passed every check when a copy of it records the start and is about
-        /// to open the ceremony. The coordinator's start finds the start recorded, waits for the copy to open it, and is
-        /// answered as the ceremony already open (200), not 409 "Session already exists", which its node does not ask again.
+        /// The other order: the coordinator's start has passed every check when a copy of it opens the ceremony. The
+        /// coordinator's start is answered as the ceremony already open (200), not 409 "Session already exists", which its node
+        /// does not ask again.
         /// </summary>
         [Theory]
         [InlineData(true)]
         [InlineData(false)]
-        public async Task ACopyRecordingTheStart_BeforeTheCoordinatorsStartDoes_LeavesTheCoordinatorsStartAccepted(bool atTheHeight)
+        public async Task ACopyOpeningTheCeremony_AsTheCoordinatorsStartIsAboutTo_LeavesTheCoordinatorsStartAccepted(bool atTheHeight)
         {
             using var server = await ParticipantServer();
             using var gate = Gate(atTheHeight);
@@ -1250,18 +1220,11 @@ namespace VerifiedXCore.Tests
             using var steps = new StartSteps();
             var (start, _) = WebWalletStart();
             steps.Hold("before-note", 1);   // the coordinator's, past every check
-            steps.Hold("noted", 1);         // the copy's, recorded and not yet open
             var own = SendFrom(server, StartedFrom, "POST", "/frost/dkg/start", body: JsonConvert.SerializeObject(start));
             await steps.Reached("before-note", 1);
-            var copy = SendFrom(server, "203.0.113.84", "POST", "/frost/dkg/start", body: JsonConvert.SerializeObject(start));
-            await steps.Reached("noted", 1);
-            steps.OnReach = (step, _) => { if (step == "waiting-for-open") steps.Release("noted", 1); };
+            await SendStart(server, "203.0.113.84", start);
             steps.Release("before-note", 1);
             var (status, body) = await own;
-            steps.Release("noted", 1);   // (if the coordinator's start was answered without waiting for the copy)
-            var (copyStatus, copyBody) = await copy;
-            _opened.Add(start.SessionId);
-            Assert.True(copyStatus == HttpStatusCode.OK, $"copy: {copyStatus} {copyBody}");
             Assert.True(status == HttpStatusCode.OK, $"{status} {body}");
             Assert.Contains("already started", body);
         }

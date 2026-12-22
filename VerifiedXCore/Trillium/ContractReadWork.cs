@@ -30,6 +30,15 @@ namespace VerifiedXCore.Trillium
         /// <summary>The units summed in this scope.</summary>
         public long Units => Interlocked.Read(ref _units);
 
+        private long _spent;
+
+        /// <summary>
+        /// What the reads on this flow really spent, in the same units: each once, when its budget closes, one a limit stopped or
+        /// that no rule counts too, and none for an answer that was kept. This node's own measure (admission and the producer's
+        /// pass over the pool), never a block's: which answers are kept differs from node to node.
+        /// </summary>
+        public long Spent => Interlocked.Read(ref _spent);
+
         private ContractReadWork(ContractReadWork? outer, bool block)
         {
             _outer = outer;
@@ -74,6 +83,9 @@ namespace VerifiedXCore.Trillium
                 if (!work._disposed && work._answers != null) return work;
             return null;
         }
+
+        /// <summary>Whether a block's reads are being summed on this flow (<see cref="BeginBlock"/>).</summary>
+        internal static bool InBlock => BlockScope() != null;
 
         /// <summary>
         /// The first read in its block of the stored read <paramref name="key"/>: its <paramref name="units"/> count and its
@@ -132,24 +144,86 @@ namespace VerifiedXCore.Trillium
         /// </summary>
         public static long UnitsOf(long compileWork, long callWork, long steps) => Add(Add(compileWork, callWork / 16), steps);
 
+        /// <summary>
+        /// What the length of a body costs its read, as units, on top of its compile work: one for every eight characters and
+        /// one for every line-break character (the parser keeps a record of each line). Counted from the text alone. A million
+        /// line breaks take about a tenth of a second a read, a million spaces a hundredth.
+        /// </summary>
+        internal static long TextUnits(string text)
+        {
+            var units = text.Length / 8L;
+            foreach (var c in text)
+                if (c == '\n' || c == '\r') units++;
+            return units;
+        }
+
+        /// <summary>What the syntax errors of a body cost its read, as units: two for each, as each keeps a message.</summary>
+        internal static long SyntaxErrorUnits(int errors) => 2L * errors;
+
+        /// <summary>
+        /// What packed data that does not unpack costs its read, as units: one for every 128 bytes the most it can have
+        /// unpacked to before the fault was found (packed data grows at most 1,032 times, and no further than
+        /// <paramref name="most"/>), none for data that is not GZip, which is found at once. Taken from the packed length, so it
+        /// does not depend on where the unpacking library stopped.
+        /// </summary>
+        internal static long UnpackUnits(string packedBase64, long most)
+        {
+            byte[] packed;
+            try { packed = VerifiedXCore.Utilities.BoundedDecode.Base64(packedBase64, (int)Math.Min(int.MaxValue, most)); }
+            catch (FormatException) { return 0; }
+            return packed.Length > 2 && packed[0] == 0x1f && packed[1] == 0x8b ? Math.Min(most, packed.Length * 1_032L) / 128 : 0;
+        }
+
         /// <summary>Adds a transaction's units to every scope open on this flow.</summary>
         internal static void Note(long units)
         {
             for (var work = Live; work != null; work = work._outer)
-            {
-                if (work._disposed) continue;
-                long seen, next;
-                do { seen = Interlocked.Read(ref work._units); next = Add(seen, units); }
-                while (Interlocked.CompareExchange(ref work._units, next, seen) != seen);
-            }
+                if (!work._disposed) AddTo(ref work._units, units);
         }
 
-        private static long Add(long a, long b) => a > long.MaxValue - b ? long.MaxValue : a + b;
+        /// <summary>Adds what one read really spent to every scope open on this flow (<see cref="Spent"/>).</summary>
+        internal static void NoteSpent(long units)
+        {
+            if (units == 0) return;
+            for (var work = Live; work != null; work = work._outer)
+                if (!work._disposed) AddTo(ref work._spent, units);
+        }
+
+        private static void AddTo(ref long sum, long units)
+        {
+            long seen, next;
+            do { seen = Interlocked.Read(ref sum); next = Add(seen, units); }
+            while (Interlocked.CompareExchange(ref sum, next, seen) != seen);
+        }
+
+        internal static long Add(long a, long b) => a > long.MaxValue - b ? long.MaxValue : a + b;
 
         public void Dispose()
         {
             _disposed = true;
             Current.Value = _outer;
         }
+    }
+
+    /// <summary>
+    /// What one read of a contract body spent, as units: <paramref name="Run"/> is its compile work, calls and steps
+    /// (<see cref="ContractReadWork.UnitsOf"/>), <paramref name="Text"/> the length of the code and of the text its runs worked
+    /// through (<see cref="ContractReadWork.TextUnits"/>). Kept apart because the second counts only where the rule for it holds
+    /// (Globals.ContractTextReadCountHeight), and a read's units are kept with its answer across that height.
+    /// </summary>
+    internal readonly record struct ContractReadUnits(long Run, long Text)
+    {
+        /// <summary>
+        /// What a read's budget counted, with <paramref name="bodyText"/> units for the length of the code. The text the runs
+        /// worked through counts one unit for every 64 characters: joining and comparing text is what a run does fastest.
+        /// </summary>
+        public static ContractReadUnits Of(ContractReadBudget budget, long bodyText)
+        {
+            var spent = budget.Spent;
+            return new(ContractReadWork.UnitsOf(spent.CompileWork, spent.CallWork, spent.Steps), ContractReadWork.Add(bodyText, spent.TextWork / 64));
+        }
+
+        /// <summary>The units that count: both parts, or the runs alone where text does not count.</summary>
+        public long Counted(bool text) => text ? ContractReadWork.Add(Run, Text) : Run;
     }
 }

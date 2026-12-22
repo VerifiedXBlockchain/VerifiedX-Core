@@ -1,0 +1,459 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using Newtonsoft.Json;
+using VerifiedXCore.Data;
+using VerifiedXCore.Extensions;
+using VerifiedXCore.Models;
+using VerifiedXCore.Models.SmartContracts;
+using VerifiedXCore.Services;
+using VerifiedXCore.Trillium;
+using VerifiedXCore.Utilities;
+using Xunit;
+using VfxTx = VerifiedXCore.Models.Transaction;
+using SignatureService = VerifiedXCore.Services.SignatureService;
+
+namespace VerifiedXCore.Tests
+{
+    /// <summary>
+    /// How a producer shares a block's contract read allowance among the transactions in its pool: one that never fits is
+    /// refused at admission and leaves the pool, one that does not fit what is left waits alone, and those that pay a usual
+    /// fee for a usual contract go before heavy ones. Transactions enter through VerifyTX and the pool's own insert, and are
+    /// chosen as a producer chooses them (TransactionData.ProcessTxPool, then LedgerIntegrityRules.WithinContractReadBudget).
+    /// </summary>
+    public class ContractPoolReadsTests : MembershipChainTestBase
+    {
+        private readonly (long, long, long, long, long, long, long, long, long, long, long) _prior =
+            (Globals.ContractTextReadCountHeight, Globals.StoredReadOncePerBlockHeight, Globals.StoredBodyReadCountHeight, Globals.StoredReadBudgetHeight,
+             Globals.VbtcV1RetirementHeight, Globals.ContractBlockReadBudgetHeight, Globals.MaxBlockContractReadWork, Globals.ContractReadLimitsHeight,
+             Globals.ContractRunLimitsHeight, Globals.RewriteRuleTypesHeight, Globals.RoyaltyRewriteRulesHeight);
+
+        public ContractPoolReadsTests()
+        {
+            Globals.StoredReadOncePerBlockHeight = Globals.StoredBodyReadCountHeight = Globals.StoredReadBudgetHeight = Globals.ContractTextReadCountHeight = 1;
+            Globals.VbtcV1RetirementHeight = Globals.ContractBlockReadBudgetHeight = Globals.ContractReadLimitsHeight = 1;
+            Globals.ContractRunLimitsHeight = Globals.RewriteRuleTypesHeight = Globals.RoyaltyRewriteRulesHeight = 1;
+            LedgerIntegrityRules.ForgetStoredFeatureReads();
+            ContractAdmissionReads.Forget();
+        }
+
+        public override void Dispose()
+        {
+            SmartContractMain.DecompileForTests = null;
+            (Globals.ContractTextReadCountHeight, Globals.StoredReadOncePerBlockHeight, Globals.StoredBodyReadCountHeight, Globals.StoredReadBudgetHeight,
+             Globals.VbtcV1RetirementHeight, Globals.ContractBlockReadBudgetHeight, Globals.MaxBlockContractReadWork, Globals.ContractReadLimitsHeight,
+             Globals.ContractRunLimitsHeight, Globals.RewriteRuleTypesHeight, Globals.RoyaltyRewriteRulesHeight) = _prior;
+            LedgerIntegrityRules.ForgetStoredFeatureReads();
+            ContractAdmissionReads.Forget();
+            base.Dispose();
+        }
+
+        private static int _uids;
+        private static string NewUid() => $"b0{Interlocked.Increment(ref _uids):x30}:{TimeUtil.GetTime()}";
+
+        private static string Pack(string source)
+        {
+            using var packed = new System.IO.MemoryStream();
+            using (var gzip = new System.IO.Compression.GZipStream(packed, System.IO.Compression.CompressionLevel.SmallestSize))
+                gzip.Write(System.Text.Encoding.Unicode.GetBytes(source));
+            return Convert.ToBase64String(packed.ToArray());
+        }
+
+        private static string Plain(string uid, V minter, string description = "test fixture") => VbtcTestContracts.BuildContractData(uid, minter.Address, null, description: description);
+        private static string Padded(string body, int lineBreaks) => Pack(NEW29_ContractCodeTests.Source(body) + new string('\n', lineBreaks));
+
+        /// <summary><paramref name="tx"/> signed by <paramref name="by"/>, dated <paramref name="ago"/> seconds back.</summary>
+        private static VfxTx Signed(VfxTx tx, V by, int ago = 0)
+        {
+            tx.FromAddress = by.Address;
+            tx.Timestamp = TimeUtil.GetTime() - ago;
+            tx.Fee = 0.00000100M;
+            tx.Fee = FeeCalcService.CalculateTXFee(tx);
+            tx.Build();
+            tx.Signature = SignatureService.CreateSignature(tx.Hash, by.Key, by.Pub);
+            return tx;
+        }
+
+        private static VfxTx Mint(string uid, string body, V by, int ago = 0) => Signed(new VfxTx
+        {
+            ToAddress = by.Address, TransactionType = TransactionType.NFT_MINT,
+            Data = JsonConvert.SerializeObject(new[] { new { Function = "Mint()", ContractUID = uid, Data = body, MD5List = "NA" } }),
+        }, by, ago);
+
+        private static VfxTx Call(string function, TransactionType type, string uid, string? body, V by, string to, int ago = 0) => Signed(new VfxTx
+        {
+            ToAddress = to, TransactionType = type,
+            Data = body == null
+                ? JsonConvert.SerializeObject(new[] { new { Function = function, ContractUID = uid, ToAddress = to } })
+                : JsonConvert.SerializeObject(new[] { new { Function = function, ContractUID = uid, Data = body, MD5List = "NA", ToAddress = to } }),
+        }, by, ago);
+
+        private static string Stored(string uid, string body, V owner)
+        {
+            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei { SmartContractUID = uid, ContractData = body, MinterAddress = owner.Address, OwnerAddress = owner.Address });
+            return uid;
+        }
+
+        /// <summary>Offers a transaction as a peer does: judged alone, rated, put in the pool.</summary>
+        private static async Task Offer(VfxTx tx)
+        {
+            var (ok, why) = await TransactionValidatorService.VerifyTX(tx);
+            Assert.True(ok, $"{tx.TransactionType}: {why}");
+            tx.TransactionRating = await TransactionRatingService.GetTransactionRating(tx);
+            Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(tx, TransactionData.GetPool(), out why), why);
+        }
+
+        private static bool Pooled(VfxTx tx) => TransactionData.GetPool().FindOne(x => x.Hash == tx.Hash) != null;
+
+        /// <summary>The transactions a producer puts in the next block, as BlockchainData.CraftNewBlock chooses them.</summary>
+        private static async Task<List<VfxTx>> Chosen(int ahead = 0)
+        {
+            var (height, now) = (Tip + 1, TimeUtil.GetTime() + ahead);
+            List<VfxTx> passed;
+            using (ContractClock.ForBlock(now, height)) passed = await TransactionData.ProcessTxPool();
+            return LedgerIntegrityRules.WithinContractReadBudget(LedgerIntegrityRules.WithinTransactionCap(passed, 1, height), height, now);
+        }
+
+        /// <summary>The units a producer counts for one transaction: the bodies it carries, and those with the stored code it reads.</summary>
+        private static (long Carried, long Whole) Units(VfxTx tx)
+        {
+            using var clock = ContractClock.ForBlock(TimeUtil.GetTime(), Tip + 1);
+            using var block = ContractReadWork.BeginBlock();
+            using var carried = ContractReadWork.Begin();
+            LedgerIntegrityRules.ContractBodyAllowed(tx, Tip + 1, inBlock: true);
+            var alone = carried.Units;
+            return (alone, alone + LedgerIntegrityRules.StoredReadUnitsAsJudged(tx, Tip + 1));
+        }
+
+        private static List<string> Hashes(IEnumerable<VfxTx> txs) => txs.Select(t => t.Hash).OrderBy(h => h, StringComparer.Ordinal).ToList();
+
+        /// <summary>
+        /// A rewrite that fits a block by itself and not with the stored code it replaces is refused at admission; one pooled
+        /// before that code grew leaves the pool in the next pass, and what waits behind it is taken in that pass.
+        /// </summary>
+        [Fact]
+        public async Task ARewriteThatNeverFitsWithTheCodeItReplaces_IsRefused_AndDoesNotHoldTheRestBack()
+        {
+            await Start();
+            var owner = Casters[0];
+            string heavy = NewUid(), burned = NewUid(), moved = NewUid(), minted = NewUid();
+            Stored(heavy, Padded(Plain(heavy, owner), 400_000), owner);
+            Stored(burned, Plain(burned, Casters[1]), Casters[1]);
+            Stored(moved, Plain(moved, Casters[2]), Casters[2]);
+            var update = Call("Update()", TransactionType.NFT_TX, heavy, Padded(Plain(heavy, owner, "second"), 400_000), owner, owner.Address, ago: 600);
+            var (carried, whole) = Units(update);
+            Assert.True(whole > carried + 400_000, $"{whole} against {carried}");
+            Globals.MaxBlockContractReadWork = (carried + whole) / 2 / 9 * 10;                                       // it fits alone, not with the stored code
+
+            var (ok, why) = await TransactionValidatorService.VerifyTX(update);
+            Assert.False(ok);
+            Assert.StartsWith(LedgerIntegrityRules.CarriedReadOverBudget, why);
+
+            update.TransactionRating = TransactionRating.A;
+            TransactionData.GetPool().InsertSafe(update);
+            var others = new[]
+            {
+                Call("Burn()", TransactionType.NFT_BURN, burned, null, Casters[1], Casters[1].Address),
+                Call("Transfer()", TransactionType.NFT_TX, moved, Plain(moved, Casters[2]), Casters[2], Casters[3].Address),
+                Mint(minted, Plain(minted, Casters[3]), Casters[3]),
+            };
+            foreach (var tx in others) await Offer(tx);
+            var chosen = await Chosen();
+            Assert.Equal(Hashes(others), Hashes(chosen));
+            Assert.False(Pooled(update));
+        }
+
+        /// <summary>
+        /// Heavy mints with a small fee, dated before everything else, go behind the usual ones and take what these leave of the
+        /// block's allowance; those left out wait their turn, and take it.
+        /// </summary>
+        [Fact]
+        public async Task HeavyContractCode_WaitsBehindWhatOthersPayAUsualFeeFor_AndIsTakenInItsTurn()
+        {
+            await Start();
+            string burned = NewUid(), moved = NewUid(), minted = NewUid();
+            Stored(burned, Plain(burned, Casters[1]), Casters[1]);
+            Stored(moved, Plain(moved, Casters[2]), Casters[2]);
+            var heavy = new List<VfxTx>();
+            for (var i = 0; i < 4; i++) { var uid = NewUid(); heavy.Add(Mint(uid, Padded(Plain(uid, Casters[0], $"{i}"), 1_000_000), Casters[0], ago: 1_000 - i)); }
+            Assert.InRange(Units(heavy[0]).Whole, Globals.MaxBlockContractReadWork / 4, Globals.MaxBlockContractReadWork / 10 * 9); // two or three fit a block
+            foreach (var tx in heavy) await Offer(tx);
+            var usual = new List<VfxTx>
+            {
+                Call("Burn()", TransactionType.NFT_BURN, burned, null, Casters[1], Casters[1].Address),
+                Call("Transfer()", TransactionType.NFT_TX, moved, Plain(moved, Casters[2]), Casters[2], Casters[3].Address),
+                Mint(minted, Plain(minted, Casters[3]), Casters[3]),
+                Signed(new VfxTx { ToAddress = Casters[1].Address, Amount = 0.1M, TransactionType = TransactionType.TX }, Casters[4]),
+            };
+            foreach (var tx in usual) await Offer(tx);
+
+            var chosen = await Chosen();
+            Assert.Subset(Hashes(chosen).ToHashSet(), Hashes(usual).ToHashSet());
+            Assert.InRange(chosen.Count(t => heavy.Any(h => h.Hash == t.Hash)), 1, 3);
+            Assert.All(heavy, h => Assert.True(Pooled(h)));
+            var tip = Tip;
+            Assert.True(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null, chosen.ToArray())), false));
+            Assert.Equal(tip + 1, Tip);
+        }
+
+        /// <summary>One that does not fit what is left leaves out only itself and its sender's later ones; it is not read for the pass that leaves it out.</summary>
+        [Fact]
+        public async Task OneThatDoesNotFitWhatIsLeft_WaitsAlone_AndIsNotReadAgain()
+        {
+            await Start();
+            var bodies = new Dictionary<string, string>();
+            VfxTx MintOf(V by, int lineBreaks, int ago, string mark) { var uid = NewUid(); var body = Padded(Plain(uid, by, mark), lineBreaks); bodies[mark] = body; return Mint(uid, body, by, ago); }
+            var first = MintOf(Casters[0], 0, 900, "first");
+            var large = MintOf(Casters[1], 300_000, 800, "large");
+            var largeSendersNext = Signed(new VfxTx { ToAddress = Casters[2].Address, Amount = 0.1M, TransactionType = TransactionType.TX }, Casters[1], ago: 700);
+            var small = MintOf(Casters[2], 0, 600, "small");
+            var room = Units(first).Whole + Units(large).Whole - 1;
+            foreach (var tx in new[] { first, large, largeSendersNext, small }) await Offer(tx);
+            Globals.MaxBlockContractReadWork = room / 9 * 10;
+
+            var reads = new System.Collections.Concurrent.ConcurrentDictionary<string, int>();
+            SmartContractMain.DecompileForTests = body => reads.AddOrUpdate(body, 1, (_, n) => n + 1);
+            var chosen = await Chosen();
+            Assert.Equal(Hashes(new[] { first, small }), Hashes(chosen));
+            Assert.False(reads.ContainsKey(bodies["large"]));
+            Assert.True(Pooled(large) && Pooled(largeSendersNext));
+        }
+
+        /// <summary>
+        /// After a restart no units are known: what is read in one pass, taken or not, is held to about two allowances however
+        /// many heavy transactions wait, and each found not to fit is known by the next pass.
+        /// </summary>
+        [Fact]
+        public async Task WithNoUnitsKnown_OnePassReadsNoMoreThanItsBound()
+        {
+            await Start();
+            var heavy = new List<VfxTx>();
+            for (var i = 0; i < 10; i++) { var uid = NewUid(); var by = Casters[i % 5]; heavy.Add(Mint(uid, Padded(Plain(uid, by, $"{i}"), 100_000), by, ago: 500 - i)); }
+            foreach (var tx in heavy) await Offer(tx);
+            var each = Units(heavy[0]).Whole;
+            Globals.MaxBlockContractReadWork = (each + each / 2) / 9 * 10;                                          // room for one and a half
+            ContractAdmissionReads.Forget();
+
+            async Task<(int Taken, long Read)> Pass()
+            {
+                using var work = ContractReadWork.Begin();
+                using (ContractClock.ForBlock(TimeUtil.GetTime(), Tip + 1))
+                    return ((await TransactionData.ProcessTxPool()).Count, work.Units);
+            }
+            var first = await Pass();
+            Assert.Equal(1, first.Taken);
+            Assert.InRange(first.Read, each, 4 * each);
+            Assert.All(heavy, h => Assert.True(Pooled(h)));
+        }
+
+        /// <summary>A sender's payment that follows its mint is taken after the mint, and a transaction that reads no contract code keeps its place before both.</summary>
+        [Fact]
+        public async Task ASendersTransactions_KeepTheirOrder()
+        {
+            await Start();
+            var uid = NewUid();
+            var mint = Mint(uid, Plain(uid, Casters[0]), Casters[0], ago: 300);
+            var next = Signed(new VfxTx { ToAddress = Casters[2].Address, Amount = 0.1M, TransactionType = TransactionType.TX }, Casters[0], ago: 200);
+            var other = Signed(new VfxTx { ToAddress = Casters[2].Address, Amount = 0.1M, TransactionType = TransactionType.TX }, Casters[1], ago: 100);
+            foreach (var tx in new[] { mint, next, other }) await Offer(tx);
+            Assert.Equal(new[] { other.Hash, mint.Hash, next.Hash }, TransactionData.BestPaidReadsFirst(new List<VfxTx> { mint, next, other }, Tip + 1).Select(t => t.Hash));
+            Assert.Equal(new[] { mint.Hash, next.Hash, other.Hash }, TransactionData.BestPaidReadsFirst(new List<VfxTx> { mint, next, other }, 0).Select(t => t.Hash)); // below the read budget's height: as before
+            Assert.Equal(3, (await Chosen()).Count);
+        }
+
+        /// <summary><paramref name="tx"/> with another fee.</summary>
+        private static VfxTx Paying(decimal fee, VfxTx tx, V by)
+        {
+            tx.Fee = fee;
+            tx.Build();
+            tx.Signature = SignatureService.CreateSignature(tx.Hash, by.Key, by.Pub);
+            return tx;
+        }
+
+        /// <summary>
+        /// A body cheap to read until <paramref name="from"/> (unix seconds), whose feature list has then doubled
+        /// <paramref name="doublings"/> times: at eight a read of it is stopped by a limit.
+        /// </summary>
+        private static string Growing(string uid, V minter, long from, int doublings)
+        {
+            var royalty = new List<SmartContractFeatures>
+            {
+                new() { FeatureName = FeatureName.Royalty, FeatureFeatures = Newtonsoft.Json.Linq.JObject.FromObject(new RoyaltyFeature { RoyaltyType = RoyaltyType.Percent, RoyaltyAmount = 0.05M, RoyaltyPayToAddress = minter.Address }) }
+            };
+            var source = NEW29_ContractCodeTests.Source(VbtcTestContracts.BuildContractData(uid, minter.Address, royalty)).Replace("\r\n", "\n");
+            var at = source.IndexOf("let Features = ", StringComparison.Ordinal);
+            Assert.True(at >= 0);
+            var ticks = DateTimeOffset.FromUnixTimeSeconds(from).UtcDateTime.Ticks;
+            return Pack(source[..at] + "var Features = \"1\"\nif(dateProc(\"" + ticks + "\") == true)\n{\n"
+                + string.Concat(Enumerable.Repeat("Features = Features + \":\" + Features\n", doublings)) + "}\n" + source[(source.IndexOf('\n', at) + 1)..]);
+        }
+
+        private static System.Collections.Concurrent.ConcurrentDictionary<string, int> CountReads()
+        {
+            var reads = new System.Collections.Concurrent.ConcurrentDictionary<string, int>();
+            SmartContractMain.DecompileForTests = body => reads.AddOrUpdate(body, 1, (_, n) => n + 1);
+            return reads;
+        }
+
+        /// <summary>
+        /// Mints that offer the highest fees, accepted into the pool while their code was cheap to read and refused once it is
+        /// not, take none of the block's allowance and only a share of the pass: what others pay a usual fee for is taken in
+        /// that same block. One sender's are read once in a pass, and it comes after everybody else in the next.
+        /// </summary>
+        [Fact]
+        public async Task CodeRefusedOnlyWhenTheBlockIsMade_TakesNoneOfWhatOthersPayFor()
+        {
+            await Start();
+            const int later = 600;
+            var from = TimeUtil.GetTime() + later / 2;
+            var bodies = new List<string>();
+            var changing = new List<(VfxTx Tx, V By)>();
+            for (var i = 0; i < 12; i++)
+            {
+                var (uid, by) = (NewUid(), Casters[i % 3]);
+                bodies.Add(Growing(uid, by, from, doublings: 8));
+                changing.Add((Paying(0.01M, Mint(uid, bodies[^1], by, ago: 900 - i), by), by));
+            }
+            foreach (var (tx, _) in changing) await Offer(tx);
+            string moved = NewUid(), minted = NewUid();
+            Stored(moved, Plain(moved, Casters[3]), Casters[3]);
+            var usual = new List<VfxTx> { Mint(minted, Plain(minted, Casters[4]), Casters[4]), Call("Transfer()", TransactionType.NFT_TX, moved, Plain(moved, Casters[3]), Casters[3], Casters[4].Address) };
+            foreach (var tx in usual) await Offer(tx);
+
+            var reads = CountReads();
+            var chosen = await Chosen(later);
+            Assert.Equal(Hashes(usual), Hashes(chosen));
+            var read = bodies.Select((b, i) => (Sender: changing[i].By.Address, Read: reads.ContainsKey(b))).Where(x => x.Read).Select(x => x.Sender).ToList();
+            Assert.InRange(read.Count, 1, 3);
+            Assert.Equal(read.Distinct().Count(), read.Count);
+            Assert.All(read, sender => Assert.True(ContractAdmissionReads.UnitsOf(sender) >= ContractAdmissionReads.MostUnitsPerSender / 4));
+
+            var waiting = changing.Where(c => Pooled(c.Tx) && read.Contains(c.By.Address)).Select(c => c.Tx).First();
+            Assert.Equal(new[] { usual[0].Hash, waiting.Hash }, TransactionData.BestPaidReadsFirst(new List<VfxTx> { waiting, usual[0] }, Tip + 1).Select(t => t.Hash));
+
+            // One refused then is not judged again for a while, whoever offers it: it costs its sender no more than it did.
+            var (gone, by1) = changing.First(c => !Pooled(c.Tx));
+            var used = ContractAdmissionReads.UnitsOf(by1.Address);
+            Assert.Contains("send the transaction again later", (await Assert.ThrowsAsync<NodeStateFaultException>(() => TransactionValidatorService.VerifyTX(gone))).Message);
+            Assert.Equal(used, ContractAdmissionReads.UnitsOf(by1.Address));
+            Assert.True(used < ContractAdmissionReads.MostUnitsPerSender);
+        }
+
+        /// <summary>Mints of one UID, of which a block takes one: the others stay in the pool unread, and what they would have read is there for another's. Once it is mined they are refused unread.</summary>
+        [Fact]
+        public async Task MintsOfOneUid_AreReadForTheOneThatIsTaken()
+        {
+            await Start();
+            var uid = NewUid();
+            var bodies = Enumerable.Range(0, 4).Select(i => Padded(Plain(uid, Casters[i]), 700_000)).ToList();
+            var same = bodies.Select((b, i) => Paying(0.01M, Mint(uid, b, Casters[i], ago: 900 - i), Casters[i])).ToList();
+            foreach (var tx in same) await Offer(tx);
+            var own = NewUid();
+            var other = Mint(own, Padded(Plain(own, Casters[4]), 700_000), Casters[4]);
+            await Offer(other);
+            var each = Units(other).Whole;
+            Globals.MaxBlockContractReadWork = (2 * each + each / 2) / 9 * 10;                                       // room for two and a half
+
+            var reads = CountReads();
+            var chosen = await Chosen();
+            Assert.Equal(2, chosen.Count);
+            Assert.Contains(chosen, t => t.Hash == other.Hash);
+            Assert.Single(bodies, b => reads.ContainsKey(b));
+            Assert.All(same, t => Assert.True(Pooled(t)));
+
+            Assert.True(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null, chosen.ToArray())), false));
+            reads.Clear();
+            Assert.Empty(await Chosen());
+            Assert.DoesNotContain(bodies, b => reads.ContainsKey(b));
+            Assert.All(same, t => Assert.False(Pooled(t)));
+        }
+
+        /// <summary>One owner's transfers of a contract and an update of it, of which a block takes one: the others wait unread.</summary>
+        [Fact]
+        public async Task CallsOfOneContractThatNoBlockTakesTogether_AreReadForTheOneThatIsTaken()
+        {
+            await Start();
+            var (owner, uid) = (Casters[0], NewUid());
+            var (body, rewritten) = (Padded(Plain(uid, owner), 300_000), Padded(Plain(uid, owner, "rewritten"), 300_000));
+            Stored(uid, body, owner);
+            var calls = new List<VfxTx> { Paying(0.01M, Call("Update()", TransactionType.TKNZ_TX, uid, rewritten, owner, owner.Address, ago: 900), owner) };
+            for (var i = 1; i < 4; i++) calls.Add(Paying(0.01M, Call("Transfer()", TransactionType.TKNZ_TX, uid, body, owner, Casters[i].Address, ago: 900 - i), owner));
+            foreach (var tx in calls) await Offer(tx);
+            var reads = CountReads();
+            Assert.Equal(new[] { calls[0].Hash }, (await Chosen()).Select(t => t.Hash));
+            Assert.InRange(reads.GetValueOrDefault(body), 0, 1);                                                     // the stored code the update replaces
+            Assert.All(calls, t => Assert.True(Pooled(t)));
+        }
+
+        /// <summary>
+        /// A transaction that replaces its sender's pooled one, for a higher fee, names the same contract: it is not kept waiting
+        /// for that, and takes the other's place in the block. Another sender's then has the contract the replaced one named.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ATransactionThatReplacesAPooledOne_TakesItsPlaceInTheBlock(bool stored)
+        {
+            var prior = Globals.TXHeightRule4;
+            try
+            {
+                await Start();
+                Globals.TXHeightRule4 = Tip - 1; // nonces are enforced: a higher fee at the same nonce replaces
+                var (by, uid, free) = (Casters[0], NewUid(), NewUid());
+                var body = Plain(uid, by);
+                if (stored) Stored(uid, body, by);
+                var first = Paying(0.001M, stored ? Call("Transfer()", TransactionType.NFT_TX, uid, body, by, Casters[1].Address, ago: 900) : Mint(uid, body, by, ago: 900), by);
+                var second = Paying(0.002M, stored ? Call("Update()", TransactionType.NFT_TX, uid, Plain(uid, by, "second"), by, by.Address, ago: 100) : Mint(uid, Plain(uid, by, "second"), by, ago: 100), by);
+                var other = Mint(free, Plain(free, Casters[3]), Casters[3]);
+                foreach (var tx in new[] { first, second, other }) { tx.TransactionRating = TransactionRating.A; TransactionData.GetPool().InsertSafe(tx); }
+
+                var chosen = await Chosen();
+                Assert.Equal(Hashes(new[] { second, other }), Hashes(chosen));
+                Assert.False(Pooled(first));
+                var tip = Tip;
+                Assert.True(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null, chosen.ToArray())), false));
+                Assert.Equal(tip + 1, Tip);
+            }
+            finally { Globals.TXHeightRule4 = prior; }
+        }
+
+        /// <summary>A mint whose code came to cost more than twice what it did when it was accepted is not taken for its place then: it waits, and is taken in its place by what it costs now.</summary>
+        [Fact]
+        public async Task CodeThatCostsMoreThanItDid_IsTakenByWhatItCostsNow()
+        {
+            await Start();
+            const int later = 600;
+            string uid = NewUid(), other = NewUid();
+            var grows = Paying(0.00001M, Mint(uid, Growing(uid, Casters[0], TimeUtil.GetTime() + later / 2, doublings: 5), Casters[0], ago: 900), Casters[0]);
+            var usual = Mint(other, Plain(other, Casters[1]), Casters[1]);
+            foreach (var tx in new[] { grows, usual }) await Offer(tx);
+            var before = ContractAdmissionReads.BlockUnitsOf(grows.Hash)!.Value;
+            Assert.Equal(new[] { usual.Hash }, (await Chosen(later)).Select(t => t.Hash));
+            Assert.True(Pooled(grows));
+            Assert.True(ContractAdmissionReads.BlockUnitsOf(grows.Hash) > 2 * before);
+            Assert.Equal(new[] { usual.Hash, grows.Hash }, TransactionData.BestPaidReadsFirst(new List<VfxTx> { grows, usual }, Tip + 1).Select(t => t.Hash));
+            Assert.Equal(Hashes(new[] { usual, grows }), Hashes(await Chosen(later)));
+        }
+
+        /// <summary>A transaction whose reads were done and that the block's last checks then leave out is counted against its sender.</summary>
+        [Fact]
+        public async Task OneReadAndThenLeftOut_IsCountedAgainstItsSender()
+        {
+            await Start();
+            Globals.PathAuditRulesHeight = 1;                                                                        // a block takes one vault of a deposit address
+            var address = NewTaprootAddress();
+            var vaults = Casters.Take(2).Select(by => { var uid = NewUid(); return (By: by, Tx: Signed(new VfxTx
+            {
+                ToAddress = by.Address, TransactionType = TransactionType.VBTC_V2_CONTRACT_CREATE,
+                Data = JsonConvert.SerializeObject(new[] { new { Function = "Mint()", ContractUID = uid, Data = VbtcTestContracts.VaultContractData(uid, by.Address, address), MD5List = "NA" } }),
+            }, by)); }).ToList();
+            foreach (var (_, tx) in vaults) await Offer(tx);
+            var chosen = await Chosen();
+            Assert.Single(chosen);
+            foreach (var (by, tx) in vaults)
+                Assert.Equal(chosen[0].Hash != tx.Hash, ContractAdmissionReads.UnitsOf(by.Address) > 0);
+        }
+    }
+}
