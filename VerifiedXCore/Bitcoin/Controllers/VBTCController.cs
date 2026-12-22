@@ -543,7 +543,9 @@ namespace VerifiedXCore.Bitcoin.Controllers
 
         /// <summary>
         /// Initiate an MPC (FROST DKG) ceremony to generate a deposit address
-        /// This runs asynchronously in the background - use GetCeremonyStatus to check progress
+        /// This runs asynchronously in the background - use GetCeremonyStatus to check progress.
+        /// Free, but for one case: when so many validators have every ceremony place taken that the ceremony cannot do without
+        /// them, the owner's address pays the priority fee they ask for (1 VFX), once.
         /// </summary>
         /// <param name="ownerAddress">Address requesting the ceremony</param>
         /// <param name="forcePublic"></param>

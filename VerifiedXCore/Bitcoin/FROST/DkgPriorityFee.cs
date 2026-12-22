@@ -14,7 +14,8 @@ namespace VerifiedXCore.Bitcoin.FROST
     /// wallet's owner signs this fee beforehand, with its ceremony's other messages (VBTCController.PrepareMPCCeremonyRaw); the
     /// node coordinating the ceremony holds it, sends it only once validators refuse the start for want of it, waits for it to
     /// be mined, and runs the ceremony again. Unsent, it lapses once the owner's account sends anything else (its nonce is
-    /// used) or once it is older than <see cref="Globals.MaxTxAgeSeconds"/>.
+    /// used) or once it is older than <see cref="Globals.MaxTxAgeSeconds"/>. A wallet that leads the ceremony with its own
+    /// owner's key signs the fee itself, at the moment it is needed (<see cref="PayFromThisWalletAsync"/>).
     /// </summary>
     public static class DkgPriorityFee
     {
@@ -83,19 +84,54 @@ namespace VerifiedXCore.Bitcoin.FROST
         }
 
         /// <summary>
+        /// The priority fee of a ceremony this wallet leads for <paramref name="owner"/>, whose key it holds: signed and sent now, once
+        /// validators have asked for it and the ceremony cannot do without them (FrostMPCService.CoordinateDKGCeremony). True once it
+        /// is in a block. Not sent for a validator whose stake it would eat into.
+        /// </summary>
+        public static async Task<bool> PayFromThisWalletAsync(string owner)
+        {
+            try
+            {
+                var account = AccountData.GetSingleAccount(owner);
+                if (account == null) return false;
+                var left = (StateData.GetSpecificAccountStateTrei(owner)?.Balance ?? 0M) - Models.FrostSessionStorage.DkgPriorityFeePerPlace;
+                if (account.IsValidating && left - Models.FrostSessionStorage.MinDkgLeaderBalance < ValidatorService.ValidatorRequiredAmount())
+                {
+                    LogUtility.Log($"[FROST MPC] Priority fee not sent for {owner}: it validates, and what is left would be less than a validator holds.", "DkgPriorityFee.PayFromThisWalletAsync");
+                    return false;
+                }
+                var tx = Template(owner);
+                tx.Signature = SignatureService.AddressSignature(owner, tx.Hash);
+                return await SendAndWaitAsync(tx);
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"The priority fee of {owner} could not be paid: {ex.Message}", "DkgPriorityFee.PayFromThisWalletAsync");
+                return false;
+            }
+        }
+
+        /// <summary>
         /// Sends the priority fee as a raw transaction is sent (TXV1Controller.SendRawTransaction: verified, rated, checked
         /// against the sender's waiting transactions and the pool, admitted, broadcast), then waits up to
         /// <see cref="MinedWithinBlocks"/> blocks until it is in a block. True once it is. Not sent once it has lapsed: the
-        /// owner's account has used its nonce (sent something else) since it was signed.
+        /// owner's account has used its nonce (sent something else) since it was signed. Nor where what it leaves is less than a
+        /// ceremony's leader holds (<see cref="Models.FrostSessionStorage.MinDkgLeaderBalance"/>): it would be paid for nothing.
         /// </summary>
         public static async Task<bool> SendAndWaitAsync(Transaction tx)
         {
             try
             {
                 Normalize(tx);
-                if ((StateData.GetSpecificAccountStateTrei(tx.FromAddress)?.Nonce ?? 0) != tx.Nonce)
+                var payer = StateData.GetSpecificAccountStateTrei(tx.FromAddress);
+                if ((payer?.Nonce ?? 0) != tx.Nonce)
                 {
                     LogUtility.Log($"[FROST MPC] Priority fee {tx.Hash} not sent: it lapsed (the owner's account has used its nonce since it was signed).", "DkgPriorityFee.SendAndWaitAsync");
+                    return false;
+                }
+                if ((payer?.Balance ?? 0M) - tx.Fee < Models.FrostSessionStorage.MinDkgLeaderBalance)
+                {
+                    LogUtility.Log($"[FROST MPC] Priority fee {tx.Hash} not sent: {tx.FromAddress} would be left with less than the {Models.FrostSessionStorage.MinDkgLeaderBalance} VFX a key ceremony's leader holds.", "DkgPriorityFee.SendAndWaitAsync");
                     return false;
                 }
                 var (ok, why) = await TransactionValidatorService.VerifyTX(tx);
@@ -112,6 +148,12 @@ namespace VerifiedXCore.Bitcoin.FROST
                     return false;
                 }
                 var from = Globals.LastBlock?.Height ?? 0;
+                if (AccountData.GetSingleAccount(tx.FromAddress) != null)
+                {
+                    // Shown in the owner's wallet, and off its balance, as any transaction this wallet sends.
+                    await TransactionData.AddTxToWallet(tx, true);
+                    await AccountData.UpdateLocalBalance(tx.FromAddress, tx.Fee + tx.Amount);
+                }
                 await P2PClient.SendTXMempool(tx);
                 LogUtility.Log($"[FROST MPC] Priority fee {tx.Hash} sent for {tx.FromAddress}; waiting for it to be mined.", "DkgPriorityFee.SendAndWaitAsync");
                 return await WaitUntilMinedAsync(tx.Hash, from);

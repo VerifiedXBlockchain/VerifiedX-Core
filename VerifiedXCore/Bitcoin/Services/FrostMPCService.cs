@@ -375,6 +375,10 @@ namespace VerifiedXCore.Bitcoin.Services
         ///
         /// <paramref name="preSignedAuths"/> (web wallet flow) holds one pre-signed leader authorization per attempt; the
         /// number given bounds the attempts.
+        ///
+        /// <paramref name="payPriorityFee"/> pays the fee that full validators ask a creation for (<see cref="DkgPriorityFee"/>), once and
+        /// only when the ceremony cannot do without them: a web wallet's owner signed it beforehand; without it, a creation this wallet
+        /// leads with its owner's key pays it from that owner's account.
         /// </summary>
         public static async Task<FrostDkgRun> CoordinateDKGCeremony(
             string ceremonyId,
@@ -392,6 +396,8 @@ namespace VerifiedXCore.Bitcoin.Services
             var priorityFeeSent = false;
             if (!FrostLibraryGate.Ready) { run.Error = FrostLibraryGate.Unavailable; return run; }
             var leaderAddress = ownerAddress;
+            if (payPriorityFee == null && preSignedAuths is not { Count: > 0 } && rekeyOf == null)
+                payPriorityFee = () => DkgPriorityFee.PayFromThisWalletAsync(ownerAddress);
             var attempts = preSignedAuths is { Count: > 0 }
                 ? Math.Min(PreSignedAttemptsFor(preSignedAuths.All(a => a.Coordinator != null)), preSignedAuths.Count)
                 : MaxDkgAttempts;
