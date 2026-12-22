@@ -109,6 +109,10 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         // Round 1: Commitments (from all validators)
         public ConcurrentDictionary<string, string> Round1Commitments { get; set; } = new();
         
+        /// <summary>Once finished: the hashes the participants' commitments are named by in a report (<see cref="FrostSessionStorage.KeepOnlyTheResult"/>).</summary>
+        [Newtonsoft.Json.JsonIgnore]
+        public ConcurrentDictionary<string, string> CommitmentHashes { get; } = new(StringComparer.Ordinal);
+
         // Round 2: Received shares from other validators (keyed by sender address)
         public ConcurrentDictionary<string, string> ReceivedSharesJson { get; set; } = new();
         
@@ -134,6 +138,14 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
 
         /// <summary>Its coordinator gave it up (<c>POST /frost/dkg/abort/{sessionId}</c>): it holds no place and its secrets are gone.</summary>
         public bool IsAborted { get; set; }
+
+        /// <summary>Its key could not be made or kept here once every share was in (a key of another ceremony is held for its contract, say): it is not finishing.</summary>
+        [Newtonsoft.Json.JsonIgnore]
+        public bool CouldNotFinish { get; set; }
+
+        /// <summary>How many requests hold memory room taken for this ceremony (<see cref="FrostSessionStorage.MakeRoomForDkgState"/>): a body read or answered for it.</summary>
+        [Newtonsoft.Json.JsonIgnore]
+        internal volatile int RoomsTaken;
 
         /// <summary>
         /// What the participant list and the participants' keys were last counted for (<see cref="FrostSessionStorage.DkgHeldBytes"/>),
@@ -465,10 +477,12 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
 
         /// <summary>
         /// Whether a creation has received its shares here: marked so, or holding a share from every other participant (the
-        /// share handlers' own test) though not yet marked. Such a ceremony is never given up for a newcomer, nor chosen to be.
+        /// share handlers' own test) though not yet marked. Such a ceremony is never given up for a newcomer, nor chosen to be:
+        /// it finishes at once. One that could not finish is given up like any other.
         /// </summary>
         public static bool HoldsItsShares(DKGSession s)
         {
+            if (s.CouldNotFinish) return false;
             if (s.Stage >= DkgStage.SharesIn) return true;
             var others = (s.ParticipantAddresses?.Count ?? 0) - 1;
             return others > 0 && s.ReceivedSharesJson.Count >= others; // a session with no other participant holds nothing
@@ -686,9 +700,11 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         {
             var earlier = TakeOwnDkgSessions(kept.SmartContractUID, kept.LeaderAddress, kept.SessionId, kept.LeaderSigned);
             superseded = earlier.Count;
+            // Its place counts for all the ceremony will hold here (FullCeremonyBytes), so its room is made now or not at all.
+            bool HasMemory(DKGSession s) { lock (DkgMemoryGate) return DropForRoom(s, 0, nowSeconds); }
             var outcome = !KeepsItsPlaceAfterStart(kept) ? DkgKeep.LeaderSignedOneRuns
                 : !SettleLeaderPlaces(kept, nowSeconds) ? DkgKeep.LeaderPlacesFull
-                : !settle(kept) ? DkgKeep.RoomFull
+                : !settle(kept) || !HasMemory(kept) ? DkgKeep.RoomFull
                 : DkgKeep.Kept;
             if (outcome == DkgKeep.Kept) return outcome;
             AbortDkg(kept);
@@ -721,11 +737,12 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
 
         /// <summary>
         /// Whether a ceremony holds a place: not finished or given up, started within the window, and gone a step further
-        /// (or started) within the last <see cref="DKG_UNPROGRESSED_SECONDS"/>.
+        /// (or started) within the last <see cref="DKG_UNPROGRESSED_SECONDS"/>; and in any case while a body is read or answered
+        /// for it (<see cref="MakeRoomForDkgState"/>), whose memory it holds.
         /// </summary>
-        public static bool DkgIsUnderWay(DKGSession s, long nowSeconds) =>
-            !s.IsCompleted && !s.IsAborted && s.StartTimestamp >= nowSeconds - DKG_LEADER_CAP_WINDOW_SECONDS
-            && Math.Max(s.StartTimestamp, s.LastProgressTimestamp) >= nowSeconds - DKG_UNPROGRESSED_SECONDS;
+        public static bool DkgIsUnderWay(DKGSession s, long nowSeconds) => !s.IsAborted && (s.RoomsTaken > 0
+            || (!s.IsCompleted && s.StartTimestamp >= nowSeconds - DKG_LEADER_CAP_WINDOW_SECONDS
+                && Math.Max(s.StartTimestamp, s.LastProgressTimestamp) >= nowSeconds - DKG_UNPROGRESSED_SECONDS));
 
         /// <summary>
         /// Why a ceremony start is refused for want of room, age or novelty; null when it may go on. Counted over the
@@ -742,7 +759,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 return "This ceremony start is not recent. Sign a new one.";
             var rekey = !string.IsNullOrEmpty(rekeyOf);
             var underWay = sessions.Where(s => DkgIsUnderWay(s, nowSeconds) && string.IsNullOrEmpty(s.RekeyOf) != rekey).ToList();
-            if (countRoom && underWay.Count >= (rekey ? RekeyRoomSize() : MAX_DKG_SESSIONS))
+            if (countRoom && underWay.Count >= DkgPlaces(rekey))
                 return rekey ? RekeyRoomFullReason : DkgRoomFullReason;
             if (string.IsNullOrEmpty(leaderAddress)) return null;
             if (!replacesHeld && DkgStartWasSeen(sessionId))
@@ -877,9 +894,11 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// or null. Only a ceremony whose own leader does not hold its vault's turn gives its place up; of those, the one
         /// that has gone fewest steps, then the newest. The turns go round the eligible validators (BtcVaultKeyService), one
         /// at a time a vault, so the room needs at most one such place for each due vault, and keeping the room full takes
-        /// holding the turn. A start's other limits (its leader's two places) are judged before this.
+        /// holding the turn. When every one of them is led in turn, the leader that holds the most gives up one, to a start
+        /// whose leader (<paramref name="leaderAddress"/>) then still holds fewer. A start's other limits (its leader's two places)
+        /// are judged before this.
         /// </summary>
-        public static DKGSession? RekeyPlaceToTake(IEnumerable<DKGSession> sessions, long nowSeconds)
+        public static DKGSession? RekeyPlaceToTake(IEnumerable<DKGSession> sessions, long nowSeconds, string? leaderAddress = null)
         {
             // The eligible validators are read once, and each vault's turn holder once, however many places name it.
             var tip = Globals.LastBlock?.Height ?? 0;
@@ -892,10 +911,14 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                         : VerifiedXCore.Bitcoin.Attestation.BtcVaultKeyService.TurnHolder(vault, tip, eligible ??= VerifiedXCore.Bitcoin.Attestation.BtcVaultKeyService.Eligible(tip));
                 return holder;
             }
-            return sessions.Where(s => DkgIsUnderWay(s, nowSeconds) && !string.IsNullOrEmpty(s.RekeyOf)
-                    && !string.Equals(HolderOf(s.RekeyOf!), s.LeaderAddress, StringComparison.Ordinal))
-                .OrderBy(s => s.Stage).ThenByDescending(s => s.StartTimestamp).ThenBy(s => s.SessionId, StringComparer.Ordinal)
-                .FirstOrDefault();
+            static DKGSession? Least(IEnumerable<DKGSession> of) =>
+                of.OrderBy(s => s.Stage).ThenByDescending(s => s.StartTimestamp).ThenBy(s => s.SessionId, StringComparer.Ordinal).FirstOrDefault();
+            var places = sessions.Where(s => DkgIsUnderWay(s, nowSeconds) && !s.IsCompleted && !string.IsNullOrEmpty(s.RekeyOf)).ToList();
+            var outOfTurn = Least(places.Where(s => !string.Equals(HolderOf(s.RekeyOf!), s.LeaderAddress, StringComparison.Ordinal)));
+            if (outOfTurn != null || string.IsNullOrEmpty(leaderAddress)) return outOfTurn;
+            var most = places.GroupBy(s => s.LeaderAddress ?? "", StringComparer.Ordinal).OrderByDescending(g => g.Count()).ThenBy(g => g.Key, StringComparer.Ordinal).FirstOrDefault();
+            var mine = places.Count(s => string.Equals(s.LeaderAddress, leaderAddress, StringComparison.Ordinal));
+            return most != null && most.Count() > mine + 1 ? Least(most) : null;
         }
 
         private static readonly object DkgPlaceGate = new();
@@ -963,7 +986,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             {
                 var rekey = !string.IsNullOrEmpty(kept.RekeyOf);
                 if (DKGSessions.Values.Count(s => DkgIsUnderWay(s, nowSeconds) && string.IsNullOrEmpty(s.RekeyOf) != rekey)
-                    <= (rekey ? RekeyRoomSize() : MAX_DKG_SESSIONS)) return true;
+                    <= DkgPlaces(rekey)) return true;
                 // A start that found room, and took no other's place, finds the room over its places now: starts at once took
                 // the last ones. It gives its own back, so the room never ends over its size.
                 if (chosen == null)
@@ -977,7 +1000,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 // has by now leaves the next lowest, chosen again, to give its place.
                 bool GiveUp(DKGSession? v) => v != null && !ReferenceEquals(v, kept) && (rekey ? AbortDkg(v) : EvictDkg(v));
                 var victim = DkgIsUnderWay(chosen, nowSeconds) ? chosen
-                    : rekey ? RekeyPlaceToTake(others, nowSeconds) : DkgPlaceToTake(others, nowSeconds, kept.LeaderAddress);
+                    : rekey ? RekeyPlaceToTake(others, nowSeconds, kept.LeaderAddress) : DkgPlaceToTake(others, nowSeconds, kept.LeaderAddress);
                 if (GiveUp(victim)) { gaveUp = victim; return true; }
                 // A creation refused (its shares came after it was chosen): the next lowest is chosen, again and again, until
                 // one gives its place or none ranks below the kept start. Each refused one holds its shares, so is not chosen
@@ -1037,34 +1060,88 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         }
 
         /// <summary>
-        /// What all key ceremonies on this validator may hold in memory: commitment sets, shares, secrets and key packages.
-        /// A session is kept for an hour (<see cref="CleanupOldSessions"/>) and gives up its place after
-        /// <see cref="DKG_UNPROGRESSED_SECONDS"/> without progress, so places alone did not bound it: a sender that kept
-        /// opening ceremonies with funded keys kept every commitment set it sent for the hour. A mainnet ceremony holds
-        /// about 1 to 3 MB here. The bound follows the validator set (<see cref="HonestCeremonyBytes"/>) up to
-        /// <see cref="PlannedMaxValidators"/>: three networks' worth of ceremonies, and never less than 256 MB.
+        /// The least memory all creations here may hold, and all re-keys: each kind has a room of its own, so creations, which
+        /// anyone may lead, never take what a re-key needs. See <see cref="DkgRoomBytes"/>.
         /// </summary>
-        public static long MAX_DKG_HELD_BYTES => Math.Max(256L * 1024 * 1024, 3 * MAX_DKG_HELD_BYTES_PER_SOURCE);
-        /// <summary>
-        /// What the ceremonies started from one network (a /24 or /64) may hold: its <see cref="MAX_DKG_SESSIONS_PER_SOURCE"/>
-        /// places, each with an honest ceremony of today's validator set, and never less than 32 MB.
-        /// </summary>
-        public static long MAX_DKG_HELD_BYTES_PER_SOURCE =>
-            Math.Max(32L * 1024 * 1024, MAX_DKG_SESSIONS_PER_SOURCE * HonestCeremonyBytes(ActiveValidatorCount()));
+        public const long DkgRoomLeastBytes = 256L * 1024 * 1024;
 
-        /// <summary>The most validators the ceremony budgets are sized for. Past it, they stay at this size.</summary>
+        /// <summary>The part of a room no place is given for: what ceremonies that hold no place (finished ones and ones left without progress) keep there when every place is taken.</summary>
+        public const long DkgKeptBytes = 32L * 1024 * 1024;
+
+        /// <summary>The creations there is always room for, up to <see cref="PlannedMaxValidators"/>: three networks' worth.</summary>
+        public const int CreationPlacesAtLeast = 3 * MAX_DKG_SESSIONS_PER_SOURCE;
+
+        /// <summary>The re-keys there is always room for, up to <see cref="PlannedMaxValidators"/>: eight leaders' worth.</summary>
+        public const int RekeyPlacesAtLeast = 8 * MAX_REKEY_DKG_SESSIONS_PER_LEADER;
+
+        /// <summary>The most validators the rooms grow for. Past it they stay at this size, with fewer places.</summary>
         public const int PlannedMaxValidators = 350;
 
         /// <summary>
-        /// About what one honest ceremony of <paramref name="validators"/> participants holds here, as text: each
-        /// participant's commitment (a 33-byte coefficient in hex for each signer the key needs, at a two-thirds
-        /// threshold), and the shares made from them. 350 validators: about 12 MB.
+        /// The most one ceremony holds here at any time, from its start to its finish: what it keeps (each participant's
+        /// commitment, of a coefficient of 66 hex digits for each of <paramref name="signers"/>, as text, and the shares made and
+        /// received) and the largest body read for it. A ceremony under way counts for this much whatever it holds yet, so one
+        /// given a place is never refused the memory for its next step.
         /// </summary>
-        public static long HonestCeremonyBytes(int validators)
+        public static long FullCeremonyBytes(int participants, int signers)
         {
-            var v = Math.Clamp(validators, 1, PlannedMaxValidators);
-            var coefficients = (long)Math.Ceiling(v * 0.67);
-            return 2L * v * (coefficients * 66 + 512) + 2048L * v + DkgSessionBaseBytes + HonestSessionTextBytes + v * HonestParticipantBytes;
+            long n = Math.Clamp(participants, 1, MAX_PARTICIPANTS), t = Math.Clamp(signers, 1, n);
+            var largestBody = Math.Max(FrostRequestBodyLimits.SmallBodyBytes, Math.Max(FrostRequestBodyLimits.CommitmentSetBytes((int)n), FrostRequestBodyLimits.ShareBatchBytes((int)n)));
+            return 2 * n * (t * 70 + 512) + 2048 * n + DkgSessionBaseBytes + HonestSessionTextBytes + n * HonestParticipantBytes + largestBody;
+        }
+
+        private static long FullCeremonyBytes(DKGSession s)
+        {
+            var n = s.ParticipantAddresses?.Count ?? 0;
+            return FullCeremonyBytes(n, FrostDkgAttestation.CeremonyThreshold(n, s.RequiredThreshold, s.RekeyOf));
+        }
+
+        /// <summary>What a place counts for: the largest ceremony <paramref name="validators"/> may run, a creation's signed by all of them, a re-key's by the share every re-key uses.</summary>
+        private static long DkgPlaceBytes(bool rekey, int validators) =>
+            FullCeremonyBytes(validators, rekey ? Math.Max(FrostDkgAttestation.PairThreshold(validators), FrostDkgAttestation.RekeyThreshold(validators)) : validators);
+
+        /// <summary>
+        /// What all creations, or all re-keys, on this validator may hold in memory. A session is kept for an hour
+        /// (<see cref="CleanupOldSessions"/>) and gives up its place after <see cref="DKG_UNPROGRESSED_SECONDS"/> without progress, so
+        /// places alone did not bound it. The room follows the validator set up to <see cref="PlannedMaxValidators"/>.
+        /// </summary>
+        public static long DkgRoomBytes(bool rekey) => Math.Max(DkgRoomLeastBytes,
+            (rekey ? RekeyPlacesAtLeast : CreationPlacesAtLeast) * DkgPlaceBytes(rekey, Math.Min(CeremonyValidatorsNow(), PlannedMaxValidators)) + DkgKeptBytes);
+
+        /// <summary>
+        /// How many creations, or re-keys, may be under way here at once: <see cref="MAX_DKG_SESSIONS"/> or <see cref="RekeyRoomSize"/>, or as
+        /// many as their room holds in full (<see cref="DkgPlaceBytes"/>) when that is fewer. When they are taken, the ranking of
+        /// the places says who gives one up (<see cref="DkgPlaceToTake"/>, <see cref="RekeyPlaceToTake"/>); the memory never does.
+        /// </summary>
+        public static int DkgPlaces(bool rekey) =>
+            (int)Math.Clamp((DkgRoomBytes(rekey) - DkgKeptBytes) / DkgPlaceBytes(rekey, CeremonyValidatorsNow()), 1, rekey ? RekeyRoomSize() : MAX_DKG_SESSIONS);
+
+        /// <summary>Tests only: how many validators may take part in a key ceremony, in place of the registry.</summary>
+        internal static Func<int>? CeremonyValidatorsForTests;
+        private static readonly object CeremonyValidatorsGate = new();
+        private static (long Tip, int Count)? _ceremonyValidators;
+
+        /// <summary>How many validators may take part in a key ceremony now (<see cref="FrostDkgAttestation.EligibleAtTip"/>), read once per block.</summary>
+        private static int CeremonyValidatorsNow()
+        {
+            if (CeremonyValidatorsForTests != null) return CeremonyValidatorsForTests();
+            var tip = Globals.LastBlock?.Height ?? 0;
+            lock (CeremonyValidatorsGate)
+            {
+                if (_ceremonyValidators is { } known && known.Tip == tip) return known.Count;
+                try
+                {
+                    var count = Math.Max(1, FrostDkgAttestation.EligibleAtTip().Count);
+                    _ceremonyValidators = (tip, count);
+                    return count;
+                }
+                catch (Exception ex)
+                {
+                    // Not kept: the next start reads again, and meanwhile the last count read holds, or the most there is room for.
+                    ErrorLogUtility.LogError($"The validators of a key ceremony could not be counted: {ex.Message}", "FrostSessionStorage.CeremonyValidatorsNow");
+                    return _ceremonyValidators?.Count ?? PlannedMaxValidators;
+                }
+            }
         }
 
         /// <summary>
@@ -1097,42 +1174,37 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         private static readonly object DkgMemoryGate = new();
         /// <summary>Room taken for state a session is about to keep, until it keeps it (<see cref="MakeRoomForDkgState"/>).</summary>
         private static readonly Dictionary<DKGSession, long> DkgReserved = new(ReferenceEqualityComparer.Instance);
-        /// <summary>
-        /// Starts given room and not yet ended: counted with the sessions kept, so starts at once each see the others'
-        /// state before any of them is kept.
-        /// </summary>
-        private static readonly HashSet<DKGSession> DkgStarting = new(ReferenceEqualityComparer.Instance);
 
         /// <summary>Sessions holding taken room now: none once every request that took it has ended.</summary>
-        internal static int DkgReservedCount { get { lock (DkgMemoryGate) return DkgReserved.Count + DkgStarting.Count; } }
+        internal static int DkgReservedCount { get { lock (DkgMemoryGate) return DkgReserved.Count; } }
 
         /// <summary>Room taken by <see cref="MakeRoomForDkgState"/>, given back when the work it was taken for ends.</summary>
         public sealed class DkgRoom : IDisposable
         {
             private readonly DKGSession _session;
-            private long _bytes;
-            private bool _starting;
-            internal DkgRoom(DKGSession session, long bytes, bool starting) { _session = session; _bytes = bytes; _starting = starting; }
+            private readonly long _bytes;
+            private bool _givenBack;
+            internal DkgRoom(DKGSession session, long bytes) { _session = session; _bytes = bytes; }
 
             public void Dispose()
             {
                 lock (DkgMemoryGate)
                 {
-                    if (_starting) { DkgStarting.Remove(_session); _starting = false; }
-                    var bytes = _bytes;
-                    _bytes = 0;
-                    if (bytes == 0 || !DkgReserved.TryGetValue(_session, out var held)) return;
-                    if (held > bytes) DkgReserved[_session] = held - bytes;
+                    if (_givenBack) return;
+                    _givenBack = true;
+                    _session.RoomsTaken--;
+                    if (!DkgReserved.TryGetValue(_session, out var held)) return;
+                    if (held > _bytes) DkgReserved[_session] = held - _bytes;
                     else DkgReserved.Remove(_session);
                 }
             }
         }
 
         /// <summary>
-        /// What a session holds before anything is kept in it: itself and its seven tables, each made with a lock for
+        /// What a session holds before anything is kept in it: itself and its eight tables, each made with a lock for
         /// every processor.
         /// </summary>
-        public static long DkgSessionBaseBytes => 1024 + 7L * (512 + 40L * Environment.ProcessorCount);
+        public static long DkgSessionBaseBytes => 1024 + 8L * (512 + 40L * Environment.ProcessorCount);
 
         /// <summary>What a kept text holds beside its characters: the string itself and its place in a list or a table.</summary>
         public const int DkgTextOverheadBytes = 64;
@@ -1161,67 +1233,129 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             + DkgText(s.SessionId) + DkgText(s.SmartContractUID) + DkgText(s.LeaderAddress) + DkgText(s.SourceIp) + DkgText(s.RekeyOf)
             + DkgText(s.ContentSigner) + DkgText(s.StartRemoteIp) + DkgText(s.StartBodyHash)
             + DkgParticipantBytes(s) + DkgTexts(s.SealEphemerals)
-            + DkgTexts(s.Round1Commitments) + DkgTexts(s.ReceivedSharesJson) + s.Round3Verifications.Keys.Sum(DkgText)
+            + DkgTexts(s.Round1Commitments) + DkgTexts(s.CommitmentHashes) + DkgTexts(s.ReceivedSharesJson) + s.Round3Verifications.Keys.Sum(DkgText)
             + DkgText(s.GeneratedSharesJson) + DkgText(s.Round1SecretPackage) + DkgText(s.Round2Secret)
             + DkgText(s.FinalKeyPackage) + DkgText(s.FinalPubkeyPackage)
             + DkgText(s.GroupPublicKey) + DkgText(s.TaprootAddress) + DkgText(s.DKGProof);
 
-        /// <summary>
-        /// Whether a session may be dropped to make room: it holds no place (finished, given up, or without progress for
-        /// <see cref="DKG_UNPROGRESSED_SECONDS"/>), and a finished one only once its leader has had
-        /// <see cref="DKG_LEADER_CAP_WINDOW_SECONDS"/> to collect its result.
-        /// </summary>
-        public static bool DkgMayBeDropped(DKGSession s, long nowSeconds) =>
-            !DkgIsUnderWay(s, nowSeconds) && (!s.IsCompleted || s.StartTimestamp < nowSeconds - DKG_LEADER_CAP_WINDOW_SECONDS);
+        /// <summary>What a session holds, with the room taken for it. Called with <see cref="DkgMemoryGate"/> held.</summary>
+        private static long DkgTakenBytes(DKGSession s) => DkgHeldBytes(s) + (DkgReserved.TryGetValue(s, out var reserved) ? reserved : 0);
 
         /// <summary>
-        /// Room for <paramref name="session"/> to keep <paramref name="incomingBytes"/> more, within
-        /// <see cref="MAX_DKG_HELD_BYTES_PER_SOURCE"/> for its network and <see cref="MAX_DKG_HELD_BYTES"/> in all. Where
-        /// there is none, sessions that may be dropped (<see cref="DkgMayBeDropped"/>) are, oldest first: first its own
-        /// network's, then any. Null when there is room; otherwise why not, and the caller refuses what it was given.
-        /// The room is taken here, under the same lock that judged it, and held by <paramref name="room"/> until the
-        /// caller has kept what it was taken for: two requests at once cannot both be given the same room.
-        /// <paramref name="starting"/>: the session is a start not yet kept; while its room is held its own state is
-        /// counted for every other request. <paramref name="replaces"/>: the held session this start takes the place of
-        /// once it is kept (<see cref="SignedStartReplaces"/>); what it holds is not counted against the start, and it is
-        /// not dropped here: a start that is refused leaves it as it was.
+        /// Room for <paramref name="session"/> to hold <paramref name="incomingBytes"/> more. A ceremony under way has had it since its
+        /// start, up to its full size (<see cref="FullCeremonyBytes(int, int)"/>): nothing another ceremony holds refuses it. One left
+        /// without progress takes a place again first, if one is free. Null when there is room; otherwise why not, and the
+        /// caller refuses what it was given. The room is held by <paramref name="room"/> until the caller has kept what it was
+        /// taken for, and until then the ceremony holds its place (<see cref="DkgIsUnderWay"/>).
         /// </summary>
-        public static string? MakeRoomForDkgState(DKGSession session, long incomingBytes, long nowSeconds, out DkgRoom? room, bool starting = false, DKGSession? replaces = null)
+        public static string? MakeRoomForDkgState(DKGSession session, long incomingBytes, long nowSeconds, out DkgRoom? room)
         {
             room = null;
-            lock (DkgMemoryGate)
+            lock (DkgPlaceGate)
             {
-                bool SameSource(DKGSession s) => string.Equals(s.SourceIp, session.SourceIp, StringComparison.Ordinal);
-                long Reserved(DKGSession s) => DkgReserved.TryGetValue(s, out var r) ? r : 0;
-                var others = DKGSessions.Values.Concat(DkgStarting).Distinct(ReferenceEqualityComparer.Instance).Cast<DKGSession>()
-                    .Where(s => !ReferenceEquals(s, session) && !ReferenceEquals(s, replaces)).ToList();
-                var held = others.ToDictionary(s => s, s => DkgHeldBytes(s) + Reserved(s));
-                var mine = DkgHeldBytes(session) + Reserved(session);
-                long OfSource() => mine + held.Where(h => SameSource(h.Key)).Sum(h => h.Value);
-                long OfAll() => mine + held.Values.Sum();
-
-                bool DropOldest(Func<DKGSession, bool> among, Func<long> holding, long limit)
+                var again = !DkgIsUnderWay(session, nowSeconds);
+                if (again && PlaceAgainRefusal(session, nowSeconds) is { } noPlace) return noPlace;
+                lock (DkgMemoryGate)
                 {
-                    foreach (var s in others.Where(s => among(s) && held.ContainsKey(s) && Reserved(s) == 0 && !DkgStarting.Contains(s) && DkgMayBeDropped(s, nowSeconds)).OrderBy(s => s.StartTimestamp).ToList())
-                    {
-                        if (holding() + incomingBytes <= limit) break;
-                        AbortDkg(s);
-                        DKGSessions.TryRemove(s.SessionId, out _);
-                        held.Remove(s);
-                    }
-                    return holding() + incomingBytes <= limit;
+                    if ((again || DkgTakenBytes(session) + incomingBytes > FullCeremonyBytes(session)) && !DropForRoom(session, incomingBytes, nowSeconds))
+                        return "Busy: key ceremonies hold all the memory this validator gives them. Ask again later.";
+                    // Nothing is held for no bytes: an entry is only ever made for room that its release gives back.
+                    if (incomingBytes > 0) DkgReserved[session] = (DkgReserved.TryGetValue(session, out var reserved) ? reserved : 0) + incomingBytes;
+                    session.RoomsTaken++;
+                    room = new DkgRoom(session, Math.Max(0, incomingBytes));
+                    return null;
                 }
-
-                if (!DropOldest(SameSource, OfSource, MAX_DKG_HELD_BYTES_PER_SOURCE))
-                    return "Busy: the key ceremonies started from this network hold all the memory they may. Ask again later.";
-                if (!DropOldest(_ => true, OfAll, MAX_DKG_HELD_BYTES))
-                    return "Busy: key ceremonies hold all the memory this validator gives them. Ask again later.";
-                // Nothing is held for no bytes: an entry is only ever made for room that its release gives back.
-                if (incomingBytes > 0) DkgReserved[session] = Reserved(session) + incomingBytes;
-                if (starting) DkgStarting.Add(session);
-                room = new DkgRoom(session, Math.Max(0, incomingBytes), starting);
-                return null;
             }
+        }
+
+        /// <summary>Why a ceremony that lost its place (<see cref="DKG_UNPROGRESSED_SECONDS"/>) cannot take one again, or null: every limit a start has. Called with <see cref="DkgPlaceGate"/> held.</summary>
+        private static string? PlaceAgainRefusal(DKGSession session, long nowSeconds)
+        {
+            if (session.IsCompleted || session.IsAborted) return "This ceremony has ended here.";
+            var rekey = !string.IsNullOrEmpty(session.RekeyOf);
+            var others = DKGSessions.Values.Where(s => !ReferenceEquals(s, session) && string.IsNullOrEmpty(s.RekeyOf) != rekey && DkgIsUnderWay(s, nowSeconds)).ToList();
+            var free = others.Count < DkgPlaces(rekey)
+                && others.Count(s => string.Equals(s.LeaderAddress, session.LeaderAddress, StringComparison.Ordinal) && s.LeaderSigned == session.LeaderSigned)
+                    < (rekey ? MAX_REKEY_DKG_SESSIONS_PER_LEADER : MAX_DKG_SESSIONS_PER_LEADER)
+                && (rekey || string.IsNullOrEmpty(session.SourceIp) || others.Count(s => string.Equals(s.SourceIp, session.SourceIp, StringComparison.Ordinal)) < MAX_DKG_SESSIONS_PER_SOURCE);
+            return free ? null : $"Busy: this ceremony went no step further for {DKG_UNPROGRESSED_SECONDS} seconds, and its place was taken. Ask again later.";
+        }
+
+        /// <summary>
+        /// Whether <paramref name="session"/>, under way, and everything else of its kind fit their room (<see cref="DkgRoomBytes"/>), each
+        /// ceremony under way counted at its full size. Where they do not, ceremonies that hold no place are dropped until they do:
+        /// first those left without progress, oldest first, then finished ones, the oldest of the network (a re-key's: of the
+        /// leader) that keeps the most of them, so one network finishing many does not push out another's before its result is
+        /// collected. Called with <see cref="DkgPlaceGate"/> and <see cref="DkgMemoryGate"/> held.
+        /// </summary>
+        private static bool DropForRoom(DKGSession session, long incomingBytes, long nowSeconds)
+        {
+            var rekey = !string.IsNullOrEmpty(session.RekeyOf);
+            var others = DKGSessions.Values.Where(s => !ReferenceEquals(s, session) && string.IsNullOrEmpty(s.RekeyOf) != rekey).ToList();
+            var noPlace = others.Where(s => !DkgIsUnderWay(s, nowSeconds)).ToDictionary(s => s, DkgTakenBytes);
+            var limit = DkgRoomBytes(rekey);
+            var total = Math.Max(FullCeremonyBytes(session), DkgTakenBytes(session) + incomingBytes) + noPlace.Values.Sum()
+                + others.Where(s => !noPlace.ContainsKey(s)).Sum(s => Math.Max(FullCeremonyBytes(s), DkgTakenBytes(s)));
+            void Drop(DKGSession s)
+            {
+                AbortDkg(s);
+                DKGSessions.TryRemove(new KeyValuePair<string, DKGSession>(s.SessionId, s));
+                total -= noPlace[s];
+            }
+            foreach (var s in noPlace.Keys.Where(s => !s.IsCompleted).OrderBy(s => s.StartTimestamp).ToList())
+            {
+                if (total <= limit) return true;
+                Drop(s);
+            }
+            var finished = noPlace.Keys.Where(s => s.IsCompleted).GroupBy(s => (rekey ? s.LeaderAddress : s.SourceIp) ?? "", StringComparer.Ordinal)
+                .Select(g => new Queue<DKGSession>(g.OrderBy(s => s.StartTimestamp))).ToList();
+            while (total > limit && finished.Count > 0)
+            {
+                var most = finished.MaxBy(q => q.Count)!;
+                Drop(most.Dequeue());
+                if (most.Count == 0) finished.Remove(most);
+            }
+            return total <= limit;
+        }
+
+        /// <summary>
+        /// Drops what a finished ceremony no longer needs: the participants' commitments but this validator's own, kept as the
+        /// hashes a report names them by (<see cref="FrostDkgBlame.CommitmentHash"/>), the shares made and received, and the secrets its key
+        /// was made from. Its result, its attestation and what a report against it asks for are answered as before. A finished
+        /// ceremony kept several megabytes until a quarter of an hour after its start, and a few networks finishing their own
+        /// filled the room.
+        /// </summary>
+        public static void KeepOnlyTheResult(DKGSession s, string? ownAddress)
+        {
+            lock (s.StageGate)
+            {
+                foreach (var (member, commitment) in s.Round1Commitments) s.CommitmentHashes[member] = FrostDkgBlame.CommitmentHash(commitment);
+                foreach (var member in s.Round1Commitments.Keys.Where(m => !string.Equals(m, ownAddress, StringComparison.Ordinal)).ToList()) s.Round1Commitments.TryRemove(member, out _);
+                s.ReceivedSharesJson.Clear();
+                s.ReceivedShares.Clear();
+                s.GeneratedSharesJson = null;
+                s.Round2Secret = null;
+                s.FinalKeyPackage = null; // it is in the key store (FrostValidatorKeyStore), which is read to sign
+            }
+        }
+
+        /// <summary>The hash a report names a participant's commitment by, or null when this session has none of it: from the commitment, or once the ceremony is finished as it was kept.</summary>
+        public static string? CommitmentHashOf(DKGSession s, string member) =>
+            s.Round1Commitments.TryGetValue(member, out var commitment) && !string.IsNullOrEmpty(commitment) ? FrostDkgBlame.CommitmentHash(commitment)
+            : s.CommitmentHashes.TryGetValue(member, out var hash) ? hash : null;
+
+        /// <summary>
+        /// Counts a creation with <paramref name="network"/>, the one its key holder's signed post came from, while that network
+        /// has a place left: a start is signed for every participant, so a copy a participant sent on may have opened the
+        /// session, and it was then counted with the sender's network.
+        /// </summary>
+        public static void CountWithNetwork(DKGSession s, string? network, long nowSeconds)
+        {
+            if (string.IsNullOrEmpty(network) || !string.IsNullOrEmpty(s.RekeyOf) || string.Equals(s.SourceIp, network, StringComparison.Ordinal)) return;
+            lock (DkgPlaceGate)
+                if (DKGSessions.Values.Count(o => !ReferenceEquals(o, s) && string.IsNullOrEmpty(o.RekeyOf) && DkgIsUnderWay(o, nowSeconds)
+                        && string.Equals(o.SourceIp, network, StringComparison.Ordinal)) < MAX_DKG_SESSIONS_PER_SOURCE)
+                    s.SourceIp = network;
         }
 
         /// <summary>

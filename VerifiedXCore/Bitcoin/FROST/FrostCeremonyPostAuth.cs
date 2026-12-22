@@ -26,8 +26,8 @@ namespace VerifiedXCore.Bitcoin.FROST
     /// ceremony's need (<see cref="Round2BodiesPerSession"/> Round 2 bodies, <see cref="ShareBatchesPerSession"/> share
     /// batches), one at a time for the ceremony and <see cref="SignedBodiesPerLeaderAtOnce"/> over all of a leader's
     /// ceremonies.</item>
-    /// <item>The body is counted in the session's own memory room (FrostSessionStorage.MakeRoomForDkgState), within what the
-    /// ceremonies of its network and of the node may hold, and not in the room other callers' bodies share.</item>
+    /// <item>The body is counted in the memory the session has had since its start (FrostSessionStorage.MakeRoomForDkgState), and
+    /// not in the room other callers' bodies share: no other ceremony's body or data can leave it none.</item>
     /// <item>A ceremony whose start its owner signed alone (a web wallet's, below the height) names no key that could sign
     /// the headers: its bodies are read as any other caller's, as before.</item>
     /// <item>A signature that does not verify is counted with the sender's network (FrostSignatureChecks), never another's;
@@ -177,6 +177,8 @@ namespace VerifiedXCore.Bitcoin.FROST
             if (!FrostSessionStorage.DKGSessions.TryGetValue(post.SessionId, out var session) || session.IsAborted) return Unverified;
             // A start its owner signed alone (below the signed-start height) names no key to sign these: read as before.
             if (!session.LeaderSigned) return Unverified;
+            // Nothing more is taken for a finished ceremony, and no memory is counted for it: refused before any of it is read.
+            if (session.IsCompleted) return new Outcome(StatusCodes.Status409Conflict, Settled, null);
             // Round 2 made here: the route answers what it made, but the body's shape is still read before the route runs
             // (BoundedJsonBodies), so the body is held like any other.
             var state = States.GetOrCreateValue(session);
@@ -217,6 +219,8 @@ namespace VerifiedXCore.Bitcoin.FROST
             if (!FrostSignatureChecks.Checked(source, signer, Message(post.Step, post.SessionId, receiver, timestamp, nonce), signature,
                     out var reason, "The post's leader signature does not verify.", session))
                 return new Outcome(reason == FrostSignatureChecks.Busy ? StatusCodes.Status429TooManyRequests : StatusCodes.Status403Forbidden, reason, null);
+            // Signed for this validator alone, so it came from the key holder's own network, wherever the start came from.
+            FrostSessionStorage.CountWithNetwork(session, RemoteIp.Group(context.Connection.RemoteIpAddress), now);
 
             lock (state)
             {
@@ -235,8 +239,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                 state.Nonces.Add(nonce);
             }
 
-            // The body is counted in the session's own room, with what the ceremony will keep from it: within its network's
-            // and the node's bounds for key ceremonies, never in the room other callers' bodies share.
+            // The body is counted in the memory the ceremony has had since its start, with what it will keep from it, never in
+            // the room other callers' bodies share.
             if (FrostSessionStorage.MakeRoomForDkgState(session, bodyBytes, now, out var room) is { } full)
             {
                 lock (state)
@@ -250,6 +254,9 @@ namespace VerifiedXCore.Bitcoin.FROST
             }
             return new Outcome(0, null, new Admitted(state, leader, room));
         }
+
+        /// <summary>The answer to a post for a ceremony this validator has finished, or reported a share in.</summary>
+        internal const string Settled = "This validator's shares for this session are settled.";
 
         private const string Unsigned = "A large post for this ceremony is signed in its headers by the key that signs the ceremony's content.";
     }
