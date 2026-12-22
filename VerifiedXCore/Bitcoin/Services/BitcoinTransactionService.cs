@@ -524,6 +524,7 @@ namespace VerifiedXCore.Bitcoin.Services
             return rest.Count >= Math.Max(1, VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.MinSigners(key)) ? rest : validators;
         }
 
+        /// <param name="onSession">Told what each signing session came to, as it ends: a run that ends well, or that is given up, had sessions that did not.</param>
         public static async Task<(bool Success, string SignedTxHex, string TxHash, string ErrorMessage, FrostCeremonyOutcome? Ceremony)>
             SignTransactionWithFROST(
                 NBitcoin.Transaction unsignedTx,
@@ -533,7 +534,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 int threshold,
                 string? coordinatorAddress = null,
                 string? withdrawalRequestHash = null,
-                PreSignedLeaderAuth? preSignedAuth = null)
+                PreSignedLeaderAuth? preSignedAuth = null,
+                Action<FrostCeremonyOutcome>? onSession = null)
         {
             try
             {
@@ -703,6 +705,7 @@ namespace VerifiedXCore.Bitcoin.Services
                             inputAuth,
                             inputIndex: i,
                             txContext: txContext);
+                        onSession?.Invoke(ceremonyOutcome);
 
                         validators = WithoutSlowHolders(validators, ceremonyOutcome.SlowHolders, scUID);
                         // An attempt that fails at a later input names the holders that were slow for any input before it
@@ -1298,7 +1301,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 HashSet<string>? preferredOutpoints = null,
                 HashSet<string>? excludedOutpoints = null,
                 Action<NBitcoin.Transaction>? onBuilt = null,
-                Action<string, string>? onSigned = null)
+                Action<string, string>? onSigned = null,
+                Action<FrostCeremonyOutcome>? onSession = null)
         {
             try
             {
@@ -1360,7 +1364,8 @@ namespace VerifiedXCore.Bitcoin.Services
                     threshold,
                     coordinatorAddress,
                     withdrawalRequestHash,
-                    preSignedAuth);
+                    preSignedAuth,
+                    onSession);
 
                 if (!signingResult.Success)
                 {
