@@ -242,10 +242,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// From Globals.CoinsInValueOrderHeight: the fixed withdrawals, and the coins the stopped ones hold, one block may read to
         /// find those a try may take (<see cref="ReadTakeableFacts"/>), all vaults together. Counted apart from the rest: they are
         /// read once for all of a vault's tries, and one vault's many would otherwise leave nothing to fix its own withdrawals
-        /// with, block after block. The read that goes past it is finished and serves its vault's withdrawals; those of another
-        /// vault that its free coins cannot pay are held back (<see cref="HeldRowsSpent"/>).
+        /// with, block after block. A vault's read takes at most this many coins, and serves its withdrawals; once the block has
+        /// read as many, those of another vault that its free coins cannot pay are held back (<see cref="HeldRowsSpent"/>).
         /// </summary>
-        public const int HeldRowsBudget = 50_000;
+        public const int HeldRowsBudget = 10_000;
         /// <summary>Tests only: a smaller budget.</summary>
         internal static int? PinCoinReadBudgetForTests;
         /// <summary>Tests only: a smaller <see cref="HeldRowsBudget"/>.</summary>
@@ -360,7 +360,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     var turn = TurnOf($"{vfxHeight}|{vault.Key}");
                     // From Globals.HeldRowsTurnHeight a vault's own held withdrawals are turned by the height too, so no request
                     // (an unbuildable one at the highest fee rate, sent every block) is first in its vault in every block.
-                    IEnumerable<VaultWithdrawalRow> Drawn() => vault.OrderBy(w => TurnOf($"{vfxHeight}|{w.Ref}"), StringComparer.Ordinal).ThenBy(w => w.Ref, StringComparer.Ordinal);
+                    IEnumerable<VaultWithdrawalRow> Drawn() => InDrawnOrder(vault, vfxHeight);
                     var inVault = vfxHeight >= Globals.CoinsInValueOrderHeight ? vfxHeight % 2 == 0 ? ByTurns(InTurn(vault), Drawn()) : ByTurns(Drawn(), InTurn(vault))
                         : vfxHeight >= Globals.HeldRowsTurnHeight ? Drawn()
                         : InTurn(vault);
@@ -368,6 +368,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 })
                 .OrderBy(x => x.Round).ThenBy(x => x.Turn, StringComparer.Ordinal).ThenBy(x => x.Row.Ref, StringComparer.Ordinal)
                 .Select(x => x.Row);
+
+        /// <summary>Withdrawals in an order the block's height draws: the same on every node, and another at every block.</summary>
+        private static IEnumerable<VaultWithdrawalRow> InDrawnOrder(IEnumerable<VaultWithdrawalRow> rows, long vfxHeight) =>
+            rows.OrderBy(w => TurnOf($"{vfxHeight}|{w.Ref}"), StringComparer.Ordinal).ThenBy(w => w.Ref, StringComparer.Ordinal);
 
         /// <summary>The same rows in two orders, one from each by turns, each row once.</summary>
         private static IEnumerable<VaultWithdrawalRow> ByTurns(IEnumerable<VaultWithdrawalRow> first, IEnumerable<VaultWithdrawalRow> second) =>

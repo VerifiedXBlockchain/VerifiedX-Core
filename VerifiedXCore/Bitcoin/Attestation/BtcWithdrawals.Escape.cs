@@ -93,16 +93,21 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary><see cref="IsStuck"/> without its fee rate test: what a withdrawal paying more than this one needs besides.</summary>
         private static bool StuckAtAnyRate(VaultWithdrawalRow row, long vfxHeight, LiteDatabase? db)
         {
+            if (!PastItsMoving(row, vfxHeight)) return false;
+            // Every coin it spends is there and held (none orphaned by a Bitcoin reorganisation, which also leaves no raise
+            // to build): only then does "no raise" mean it can never be raised again.
+            return !row.IsBridgeExit
+                || (row.Pins.Last(p => !p.Dead).Inputs.All(o => BtcAttestStore.Coin(o, db)?.Status == VaultCoinStatus.Pinned) && NextExitRaise(row, db) == null);
+        }
+
+        /// <summary><see cref="StuckAtAnyRate"/> as far as the row alone tells: only an exit part's needs its coins read besides.</summary>
+        private static bool PastItsMoving(VaultWithdrawalRow row, long vfxHeight)
+        {
             // A sweep's fee is raised by rule, like an exit's; it gives its coins to nobody.
             if (row.IsSweep || row.State != VaultWithdrawalState.Pinned) return false;
             var newest = row.Pins.LastOrDefault(p => !p.Dead);
             if (newest == null) return false;
-            // Every coin it spends is there and held (none orphaned by a Bitcoin reorganisation, which also leaves no raise
-            // to build): only then does "no raise" mean it can never be raised again.
-            if (row.IsBridgeExit)
-                return vfxHeight >= Globals.ExitPartTakeoverHeight && vfxHeight >= newest.PinnedAtVfxHeight + BtcAttestRules.StuckPinBlocks
-                    && newest.Inputs.All(o => BtcAttestStore.Coin(o, db)?.Status == VaultCoinStatus.Pinned)
-                    && NextExitRaise(row, db) == null;
+            if (row.IsBridgeExit) return vfxHeight >= Globals.ExitPartTakeoverHeight && vfxHeight >= newest.PinnedAtVfxHeight + BtcAttestRules.StuckPinBlocks;
             return vfxHeight >= MovingSince(row) + BtcAttestRules.StuckPinBlocks;
         }
 
@@ -183,6 +188,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// was read again for every request. Each withdrawal row is read once in the read, as a stopped withdrawal listing coins
         /// and as the holder of each coin it holds, and whether it has stopped moving is worked out once: read again for every
         /// coin (as <see cref="HoldersOf"/> reads), a row of many coins and transactions was decoded once per coin.
+        /// From Globals.CoinsInValueOrderHeight one read takes stopped withdrawals in turn (<see cref="StoppedInTurn"/>) only until it
+        /// has <see cref="HeldRowsBudget"/> coins: read whole, a vault of many held up every block that had a withdrawal its free
+        /// coins could not pay. Each coin it has is judged by all of its holders, as in a whole read.
         /// </summary>
         private static List<TakeableFact> ReadTakeableFacts(string scUID, long vfxHeight, LiteDatabase? db)
         {
@@ -211,14 +219,19 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
             var lowestListing = new SortedDictionary<string, long>(StringComparer.Ordinal);
             var pinned = BtcAttestStore.WithdrawalsOf(scUID, VaultWithdrawalState.Pinned, db);
-            foreach (var row in pinned)
+            foreach (var row in pinned) rowOf.TryAdd(row.Ref, row);
+            var inPart = vfxHeight >= Globals.CoinsInValueOrderHeight;
+            var ofExits = 0; // an exit part's coins are read to tell whether it has stopped, too
+            foreach (var row in inPart ? StoppedInTurn(pinned, vfxHeight) : pinned)
             {
-                rowOf.TryAdd(row.Ref, row);
-                if (PaysOf(row) is not long pays || !Stopped(row)) continue;
+                if (inPart && lowestListing.Count + ofExits >= (HeldRowsBudgetForTests ?? HeldRowsBudget)) break;
+                if (PaysOf(row) is not long pays) continue;
+                if (row.IsBridgeExit) ofExits += row.Pins.Last(p => !p.Dead).Inputs.Count;
+                if (!Stopped(row)) continue;
                 foreach (var outpoint in row.Pins.Where(p => !p.Dead).SelectMany(p => p.Inputs))
                     lowestListing[outpoint] = lowestListing.TryGetValue(outpoint, out var low) ? Math.Min(low, pays) : pays;
             }
-            ChargeTakeableRead(scUID, vfxHeight, pinned.Count + lowestListing.Count);
+            ChargeTakeableRead(scUID, vfxHeight, pinned.Count + lowestListing.Count + ofExits);
             var coins = BtcAttestStore.CoinsAt(lowestListing.Keys, db); // read at once: one search of the store each was most of the cost
             foreach (var (outpoint, minListing) in lowestListing)
             {
@@ -240,6 +253,18 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 result.Add(new TakeableFact(coin, holders, minListing, maxHolderPays, keyScript));
             }
             return result;
+        }
+
+        /// <summary>
+        /// The withdrawals of <paramref name="pinned"/> past the time they are given to move, in the order a read takes them in: by
+        /// turns the one whose coins are worth the most each, and the next in an order the block's height draws. A withdrawal is
+        /// paid with the largest coins it may take, and none of the others is left out block after block.
+        /// </summary>
+        private static IEnumerable<VaultWithdrawalRow> StoppedInTurn(List<VaultWithdrawalRow> pinned, long vfxHeight)
+        {
+            static long SatsACoin(VaultPin pin) => pin.Inputs.Count == 0 ? 0 : (pin.DestinationSats + pin.ChangeSats + pin.FeeSats) / pin.Inputs.Count;
+            var stopped = pinned.Where(r => PastItsMoving(r, vfxHeight)).ToList();
+            return ByTurns(stopped.OrderByDescending(r => SatsACoin(r.Pins.Last(p => !p.Dead))).ThenBy(r => r.Ref, StringComparer.Ordinal), InDrawnOrder(stopped, vfxHeight));
         }
 
         private sealed record TakeableFact(VaultCoinRow Coin, List<VaultWithdrawalRow> Holders, long MinListingPays, long MaxHolderPays, string? KeyScriptHex);

@@ -415,7 +415,7 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// A vault whose stopped withdrawals hold more coins than a block reads for it: they are read all the same, once, and every
+        /// A vault whose stopped withdrawals hold more coins than a block reads for it: a share of them is read, once, and every
         /// request of the vault is tried in that block, so one its free coins can pay is fixed there behind thirty that nothing
         /// can. The next vault with stopped withdrawals has its turn in the next block, and says so meanwhile; what its free
         /// coins can pay does not wait for it.
@@ -451,7 +451,8 @@ namespace VerifiedXCore.Tests
                 var reads = BtcWithdrawals.PinnedSetReads;
                 await Apply(Tip + 1, block);
 
-                Assert.Equal(1, BtcWithdrawals.PinnedSetReads - reads);                                       // the first vault's, past the block's share on its own
+                Assert.Equal(1, BtcWithdrawals.PinnedSetReads - reads);                                       // the first vault's, the block's share on its own
+                Assert.InRange(BtcWithdrawals.HeldRowsUsedForTests, 500, 500 + 50 + 42);
                 Assert.All(paid, p => Assert.Equal(VaultWithdrawalState.Pinned, Row(p.Tx, p.Uid).State));
                 Assert.All(ofFirst, r => Assert.StartsWith("the vault's", Row(r, first).WaitingReason));
                 Assert.All(ofSecond, r => Assert.Equal(BtcWithdrawals.PinBudgetWaitingReason, Row(r, second).WaitingReason));
@@ -603,6 +604,70 @@ namespace VerifiedXCore.Tests
             finally
             {
                 (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, BtcWithdrawals.KeepTakeableAcrossFixesOffForTests) = prior;
+                BtcAttestRules.StuckPinBlocksOverride = null;
+            }
+        }
+
+        /// <summary>
+        /// A vault whose stopped withdrawals hold more coins than one read takes: from the height a read takes a share of them,
+        /// those with the most valuable coins first in every block and the others by turns, each in some block. A withdrawal that
+        /// pays more is fixed on the most valuable one in its own block. An exit part is counted for the read of its coins though its
+        /// fee can still be raised and it gives none. Before the height all of them were read each time.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task OneRead_TakesAShareOfAVaultsStoppedWithdrawals_AndLeavesNoneOutForGood_FromTheHeight(bool rule)
+        {
+            var prior = (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.ExitPartTakeoverHeight, BtcWithdrawals.HeldRowsBudgetForTests);
+            try
+            {
+                BtcAttestRules.StuckPinBlocksOverride = 5;
+                await Start();
+                Globals.VaultPinBudgetHeight = Globals.ExitPartTakeoverHeight = 0;
+                Globals.CoinsInValueOrderHeight = rule ? 0 : long.MaxValue;
+                BtcWithdrawals.HeldRowsBudgetForTests = 500;
+                var vault = await CreateVault(H1 + 1, keyHolders: Signers);
+                await Deposit(vault.Script, 50_000_000);
+                await Mine(Request(vault.Uid, 0.001M, feeRate: 100));                                        // holds the only large coin, at a rate none here outbids
+                const int stopped = 40;
+                StoppedWithdrawals(vault.Uid, stopped);
+                var valuable = BtcAttestStore.Withdrawal($"held-23|{vault.Uid}")!;                             // neither first nor last by reference
+                var (coin, was) = (BtcAttestStore.Coin(valuable.Pins[0].Inputs[7])!, BtcAttestStore.Coin(valuable.Pins[0].Inputs[7])!);
+                coin.ValueSats = 900_000;
+                BtcAttestStore.SaveCoin(coin, was);
+                valuable.Pins[0].DestinationSats += 900_000 - was.ValueSats;
+                BtcAttestStore.SaveWithdrawal(valuable);
+                var part = BtcAttestStore.Withdrawal($"held-5|{vault.Uid}")!;
+                part.IsBridgeExit = true;
+                BtcAttestStore.SaveWithdrawal(part);
+                while (Tip % BtcAttestRules.TakeRetryBlocks > 5) await Apply(Tip + 1);
+
+                HashSet<string> TakenFrom(long height) => BtcWithdrawals.TakeableCoins(vault.Uid, 20, height, null).SelectMany(t => t.Holders).Select(h => h.Ref).ToHashSet();
+                var counts = CountedAttestStore.Install();
+                var seen = new HashSet<string>();
+                for (var height = Tip + 1; height <= Tip + 40; height++)
+                {
+                    counts.Reset();
+                    var from = TakenFrom(height);
+                    Assert.Equal(from, TakenFrom(height));
+                    Assert.Contains(valuable.Ref, from);
+                    Assert.DoesNotContain(part.Ref, from);
+                    if (rule) Assert.InRange(from.Count, 9, 10);                                              // 500 coins, the exit part's among them when it is reached
+                    else Assert.Equal(stopped - 1, from.Count);
+                    if (rule) Assert.InRange(counts.Documents(BtcAttestStore.Coins), 1, 2 * (500 + 100));
+                    seen.UnionWith(from);
+                }
+                Assert.Equal(stopped - 1, seen.Count);
+
+                var takes = Request(vault.Uid, 0.002M, feeRate: 20);
+                await Apply(Tip + 1, takes);
+                Assert.Equal(coin.Outpoint, Row(takes, vault.Uid).Pins.Single().Inputs.First());
+                if (rule) Assert.Equal(stopped + 1 + 1 + 500, BtcWithdrawals.HeldRowsUsedForTests);                  // the large coin, and ten withdrawals of fifty
+            }
+            finally
+            {
+                (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.ExitPartTakeoverHeight, BtcWithdrawals.HeldRowsBudgetForTests) = prior;
                 BtcAttestRules.StuckPinBlocksOverride = null;
             }
         }
