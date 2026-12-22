@@ -1016,6 +1016,9 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 if (payload == null)
                     return JsonConvert.SerializeObject(new { Success = false, Message = "Payload cannot be null" });
 
+                if (LedgerIntegrityRules.LinkedContractRefusal(payload.LinkedContractUID) is { } linkRefusal)
+                    return JsonConvert.SerializeObject(new { Success = false, Message = linkRefusal });
+
                 // Check if CeremonyId is provided
                 if (string.IsNullOrEmpty(payload.CeremonyId))
                 {
@@ -1335,6 +1338,9 @@ namespace VerifiedXCore.Bitcoin.Controllers
             {
                 if (payload == null)
                     return JsonConvert.SerializeObject(new { Success = false, Message = "Payload cannot be null" });
+
+                if (LedgerIntegrityRules.LinkedContractRefusal(payload.LinkedContractUID) is { } linkRefusal)
+                    return JsonConvert.SerializeObject(new { Success = false, Message = linkRefusal });
 
                 // 1. Validate required fields
                 if (string.IsNullOrEmpty(payload.OwnerAddress))
@@ -4560,6 +4566,9 @@ namespace VerifiedXCore.Bitcoin.Controllers
             {
                 if (payload == null)
                     return JsonConvert.SerializeObject(new { Success = false, Message = "Payload cannot be null" });
+
+                if (LedgerIntegrityRules.LinkedContractRefusal(payload.LinkedContractUID) is { } linkRefusal)
+                    return JsonConvert.SerializeObject(new { Success = false, Message = linkRefusal });
 
                 if (string.IsNullOrEmpty(payload.OwnerAddress) || string.IsNullOrEmpty(payload.Name) || string.IsNullOrEmpty(payload.CeremonyId))
                     return JsonConvert.SerializeObject(new { Success = false, Message = "OwnerAddress, Name, and CeremonyId are required" });

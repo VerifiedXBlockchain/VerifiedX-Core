@@ -178,6 +178,7 @@ namespace VerifiedXCore
             Globals.ExitHolderControlHeight = Globals.IsTestNet ? Globals.ExitHolderControlTestnetHeight : Globals.ExitHolderControlHeight;
             Globals.ExpiredExitRefundHeight = Globals.IsTestNet ? Globals.ExpiredExitRefundTestnetHeight : Globals.ExpiredExitRefundHeight;
             Globals.TokenEntryBoundHeight = Globals.IsTestNet ? Globals.TokenEntryBoundTestnetHeight : Globals.TokenEntryBoundHeight;
+            Globals.ContractTextBoundHeight = Globals.IsTestNet ? Globals.ContractTextBoundTestnetHeight : Globals.ContractTextBoundHeight;
             Globals.ExitCancelBeforePinHeight = Globals.IsTestNet ? Globals.ExitCancelBeforePinTestnetHeight : Globals.ExitCancelBeforePinHeight;
             Globals.WithdrawalMinimumHeight = Globals.IsTestNet ? Globals.WithdrawalMinimumTestnetHeight : Globals.WithdrawalMinimumHeight;
             Globals.MoveClosedOnChangeOfHandsHeight = Globals.IsTestNet ? Globals.MoveClosedOnChangeOfHandsTestnetHeight : Globals.MoveClosedOnChangeOfHandsHeight;
@@ -310,6 +311,7 @@ namespace VerifiedXCore
             {
                 Globals.CsReportV3RulesHeight = Math.Min(Globals.CsReportV3RulesHeight, Globals.EvidenceRecordHeight);
                 Globals.TokenEntryBoundHeight = Math.Min(Globals.TokenEntryBoundHeight, Globals.EvidenceRecordHeight);
+                Globals.ContractTextBoundHeight = Math.Min(Globals.ContractTextBoundHeight, Globals.EvidenceRecordHeight);
                 // The other rules that bound a state row's size: an NFT's purchase keys by count and length, a sale's fields
                 // (its cancelled buyers among them), and a watched vault's ledger moved to one row per holder (the contract
                 // row held every holder). The NFT bounds also start with the report-v3 rules, so the next mainnet release
@@ -782,6 +784,7 @@ namespace VerifiedXCore
             Globals.PrivateTxEntryLimitsHeight = CustomTestNetReportV3RulesHeight;
             Globals.TransparentContractsNamedHeight = CustomTestNetReportV3RulesHeight;
             Globals.TypeDefinedFieldsHeight = CustomTestNetReportV3RulesHeight;
+            Globals.ContractTextBoundHeight = CustomTestNetReportV4RulesHeight;
             Globals.ContractTextReadCountHeight = CustomTestNetReportV4RulesHeight;
             // END v2 marigold
             Globals.BaseBridgeV6Height = CustomTestNetBaseBridgeV6Height;

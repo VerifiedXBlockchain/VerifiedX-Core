@@ -1217,6 +1217,15 @@ namespace VerifiedXCore.Services
         // ── NEW-26: a vBTC V2 deposit address is the validators' FROST key ──────────────────────────────────────
 
         /// <summary>
+        /// Why the contract a vault is linked to is not taken, or null: it is named by an id. A block is judged by it from
+        /// Globals.ContractTextBoundHeight; the wallet's creation routes ask it at any height, before they write anything.
+        /// </summary>
+        public static string? LinkedContractRefusal(string? linkedContractUID) =>
+            linkedContractUID?.Length > VerifiedXCore.Bitcoin.FROST.Models.FrostPeerKeyBackup.MaxIdChars
+                ? $"A vBTC V2 vault's linked contract is named by its id, at most {VerifiedXCore.Bitcoin.FROST.Models.FrostPeerKeyBackup.MaxIdChars} characters."
+                : null;
+
+        /// <summary>
         /// From Globals.VbtcV2DkgAttestationHeight, a contract creation whose body carries a TokenizationV2 feature must
         /// bind its DepositAddress to its FROST group key and carry validator attestations of the DKG
         /// (FrostDkgAttestation.Validate). The eligible validators are derived from committed blocks up to height - 1.
@@ -1285,6 +1294,12 @@ namespace VerifiedXCore.Services
                 pair: VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.PairActive(height), // from its height a public key signs at exactly 55%
                 judgedAt: height); // from SeatRolesHeight a public ceremony's participants are the seats
             if (ceremonyError != null) return ceremonyError;
+            // What every node keeps of a vault is as long as its key ceremony writes it, and the contract it is linked to is
+            // named by an id.
+            if (VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.CreationTextRefusal(feature!.DKGProof, feature.ValidatorAddressesSnapshot, height) is { } textRefusal)
+                return textRefusal;
+            if (height >= Globals.ContractTextBoundHeight && LinkedContractRefusal(feature.LinkedContractUID) is { } linkRefusal)
+                return linkRefusal;
             // A public vault's key never needs (nearly) all of its holders: at all of them any one could freeze its
             // Bitcoin for good, and the new key that would replace it must be swept by that same key. The creator chose
             // the threshold and could sell the vault's vBTC before anyone noticed (fourth review). The bound is a

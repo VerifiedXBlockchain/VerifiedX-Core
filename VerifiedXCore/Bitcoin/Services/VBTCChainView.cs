@@ -19,7 +19,9 @@ namespace VerifiedXCore.Bitcoin.Services
         public sealed class Vault
         {
             public SmartContractStateTrei State { get; init; } = null!;
+            /// <summary>The vault's key and holders. Its display texts are empty here (<see cref="ForMemory"/>): read them from the contract's code.</summary>
             public TokenizationV2Feature Feature { get; init; } = null!;
+            /// <summary>For display, at most <see cref="MaxDisplayChars"/> characters, as the description.</summary>
             public string Name { get; init; } = "";
             public string Description { get; init; } = "";
             public string SmartContractUID => State.SmartContractUID;
@@ -28,6 +30,21 @@ namespace VerifiedXCore.Bitcoin.Services
 
         // Decompiling runs the contract code, so the parsed feature is cached per contract, keyed on its code digest.
         private static readonly ConcurrentDictionary<string, (string Digest, TokenizationV2Feature? Feature, string Name, string Description)> _cache = new();
+
+        /// <summary>The most characters of a vault's name, and of its description, a node keeps in memory.</summary>
+        internal const int MaxDisplayChars = 4096;
+
+        /// <summary>
+        /// The feature without the texts no reader of this view uses (asset name and ticker, image, ceremony id, linked
+        /// contract): an entry is kept in memory for every vault on chain.
+        /// </summary>
+        private static TokenizationV2Feature? ForMemory(TokenizationV2Feature? feature)
+        {
+            if (feature == null) return null;
+            feature.AssetName = feature.AssetTicker = feature.ImageBase = feature.CeremonyId = "";
+            feature.LinkedContractUID = null;
+            return feature;
+        }
 
         /// <summary>
         /// Whether the vault on chain under a UID is the one this node's wallet made under it: same owner, and the group key
@@ -72,7 +89,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     return null; // not cached: asked again next time, or once a settled failure's hold lapses
                 }
                 VBTCService.DecompileSucceeded("view|" + state.SmartContractUID + "|" + digest);
-                entry = (digest, feature, name, description);
+                entry = (digest, ForMemory(feature), TokenAccount.Cut(name, MaxDisplayChars), TokenAccount.Cut(description, MaxDisplayChars));
                 _cache[state.SmartContractUID] = entry;
             }
 

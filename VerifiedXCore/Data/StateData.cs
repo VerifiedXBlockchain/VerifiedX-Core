@@ -265,6 +265,18 @@ namespace VerifiedXCore.Data
         internal static bool IsDocumentTooLarge(Exception? e) =>
             e is LiteDB.LiteException && e.Message.StartsWith("Document size exceed", StringComparison.Ordinal);
 
+        /// <summary>
+        /// Whether an exception on the wallet's own record of a vault leaves a block, or a reserve settlement, applied in part:
+        /// a fault of this node (<see cref="IsNodeLocalFault"/>), except a record refused for its size. A node has a record
+        /// only for a vault its wallet owns or holds vBTC of, and applies the same block in full without one.
+        /// </summary>
+        internal static bool IsWalletRecordFault(Exception? ex)
+        {
+            for (var e = ex; e != null; e = e.InnerException)
+                if (IsDocumentTooLarge(e)) return false;
+            return IsNodeLocalFault(ex);
+        }
+
         /// <summary>The message prefix of LiteDB's internal consistency check (ENSURE) in the bundled 5.0.15.</summary>
         internal const string LiteDbEnsurePrefix = "LiteDB ENSURE: ";
 
@@ -280,6 +292,8 @@ namespace VerifiedXCore.Data
         /// The collections the chain's state lives in, apart from the withdrawal store's (its own scope reports those): what
         /// a state rebuild wipes and replays (BlockRollbackUtility.WipeChainDerivedState), and nothing it keeps (wallet,
         /// keystore, local transactions, mempool, DST, beacons, peers, FROST keys, bridge mint tracking).
+        /// The wallet's own records of vaults (RSRV_VBTC_V2_CONTRACTS) are wiped with them but are not among them: their writes
+        /// are counted on their own (<see cref="IsWalletRecordFault"/>).
         /// </summary>
         public static string[] StateCollections()
         {
@@ -288,7 +302,7 @@ namespace VerifiedXCore.Data
                 DbContext.RSRV_ASTATE_TREI, DbContext.RSRV_WSTATE_TREI, DbContext.RSRV_SCSTATE_TREI, DbContext.RSRV_DECSHOPSTATE_TREI,
                 DbContext.RSRV_TOPIC_TREI, DbContext.RSRV_VOTE, DbContext.RSRV_TOKEN_VOTE, DbContext.RSRV_DNR, DbContext.RSRV_BITCOIN_ADNR,
                 DbContext.RSRV_RESERVE_TRANSACTIONS, DbContext.RSRV_RESERVE_TRANSACTIONS_CALLED_BACK,
-                DbContext.RSRV_VBTC_V2_CONTRACTS, DbContext.RSRV_VBTC_V2_VALIDATORS, DbContext.RSRV_TOKENIZED_WITHDRAWALS,
+                DbContext.RSRV_VBTC_V2_VALIDATORS, DbContext.RSRV_TOKENIZED_WITHDRAWALS,
                 // The shielded pool's chain state (the wallets' own notes are local).
                 PrivacyDbContext.PRIV_COMMITMENTS, PrivacyDbContext.PRIV_NULLIFIERS, PrivacyDbContext.PRIV_POOL_STATE, PrivacyDbContext.PRIV_MERKLE_NODES,
                 // Bridge lock and exit state and consumed burns.
@@ -385,6 +399,7 @@ namespace VerifiedXCore.Data
                 // peers' too: the block's apply is incomplete. Only faults of this node's storage count; a throw the
                 // transaction's data causes happens on every node alike and flags nothing.
                 using var stateWrites = new Extensions.DbExtensions.FailureScope(IsNodeLocalFault, StateCollections());
+                using var walletRecordWrites = new Extensions.DbExtensions.FailureScope(IsWalletRecordFault, DbContext.RSRV_VBTC_V2_CONTRACTS);
                 bool applied;
                 // A vault's figures, read once per vault for the block's apply while the store is not written (VaultFigureReads).
                 using var vaultFigures = Bitcoin.Attestation.VaultFigureReads.Open();
@@ -410,10 +425,11 @@ namespace VerifiedXCore.Data
                     ErrorLogUtility.LogError($"Block {block.Height}: {storeWrites.Count} write(s) to the withdrawal store failed; the block's apply is incomplete.", "StateData.UpdateTreis()");
                     return false;
                 }
-                if (stateWrites.Count > 0)
+                var lostWrites = stateWrites.Count + walletRecordWrites.Count;
+                if (lostWrites > 0)
                 {
-                    NoteApplyStepFailed(block.Height, new System.IO.IOException($"{stateWrites.Count} write(s) to the state failed on this node's storage while block {block.Height} was applied."));
-                    ErrorLogUtility.LogError($"Block {block.Height}: {stateWrites.Count} write(s) to the state failed on this node's storage; the block's apply is incomplete.", "StateData.UpdateTreis()");
+                    NoteApplyStepFailed(block.Height, new System.IO.IOException($"{lostWrites} write(s) to the state failed on this node's storage while block {block.Height} was applied."));
+                    ErrorLogUtility.LogError($"Block {block.Height}: {lostWrites} write(s) to the state failed on this node's storage; the block's apply is incomplete.", "StateData.UpdateTreis()");
                     return false;
                 }
                 if (applied) NoteStateAppliedThrough(block.Height); // only a block applied in full, and not on a state held for repair
@@ -1304,6 +1320,7 @@ namespace VerifiedXCore.Data
             // Settlement runs outside UpdateTreis: a write to the state that this node's storage swallowed is counted here,
             // as UpdateTreis counts the block's own.
             using var stateWrites = new Extensions.DbExtensions.FailureScope(IsNodeLocalFault, StateCollections());
+            using var walletRecordWrites = new Extensions.DbExtensions.FailureScope(IsWalletRecordFault, DbContext.RSRV_VBTC_V2_CONTRACTS);
             var settlementFaults = 0;
             foreach (var rtx in txList.OrderBy(x => x.ConfirmTimestamp).ThenBy(x => x.Height).ThenBy(x => x.Hash, StringComparer.Ordinal))
             {
@@ -1571,12 +1588,13 @@ namespace VerifiedXCore.Data
                     }
                 }
             }
-            if (stateWrites.Count > 0 || settlementFaults > 0)
+            var lostWrites = stateWrites.Count + walletRecordWrites.Count + settlementFaults;
+            if (lostWrites > 0)
             {
                 // Writes the settlement omitted are missing until a rebuild or a restore (a rebuild counts the false as a
                 // fault of this node's storage).
                 appliedCleanly = false;
-                StateTreiStatusService.SetIncompleteApply($"Reserve settlement at block {asOf?.Height ?? Globals.LastBlock?.Height}: {stateWrites.Count + settlementFaults} write(s) to the state failed on this node's storage.");
+                StateTreiStatusService.SetIncompleteApply($"Reserve settlement at block {asOf?.Height ?? Globals.LastBlock?.Height}: {lostWrites} write(s) to the state failed on this node's storage.");
             }
             return appliedCleanly;
         }

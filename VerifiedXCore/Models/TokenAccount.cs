@@ -14,7 +14,8 @@
         /// Globals.TokenEntryBoundHeight its name and ticker are cut to the lengths a token deploy may declare
         /// (LedgerIntegrityRules.MaxTokenNameLength, MaxTokenTickerLength): a token deployed before those limits may have a
         /// name of any length, and each holder's row carries a copy, so a few such tokens sent to one address made its row too
-        /// large to write on every node. The token's own contract keeps its full name.
+        /// large to write on every node. The token's own contract row is held to the same lengths from
+        /// Globals.ContractTextBoundHeight (SmartContracts.TokenDetails.BoundText).
         /// </summary>
         public static TokenAccount CreateTokenAccount(string scUID, string tokenName, string tokenTicker, decimal balance, int decimalPlaces, long height)
         {
@@ -32,7 +33,7 @@
         }
 
         /// <summary>The first <paramref name="length"/> UTF-16 code units of <paramref name="text"/>, one fewer where the cut would split a character in two.</summary>
-        private static string Cut(string text, int length)
+        internal static string Cut(string text, int length)
         {
             if (text == null || text.Length <= length) return text;
             if (length > 0 && char.IsHighSurrogate(text[length - 1]) && char.IsLowSurrogate(text[length]))
