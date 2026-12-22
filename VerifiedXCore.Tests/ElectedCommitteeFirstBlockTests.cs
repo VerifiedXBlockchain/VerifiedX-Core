@@ -26,9 +26,10 @@ namespace VerifiedXCore.Tests
     /// <summary>
     /// The first block under an elected committee is certified by that committee: each caster puts the election it holds
     /// on the block it certifies, where the block carries none. The record is outside the block's hash, and a producer's
-    /// draft carries none, so a block fetched for a round keeps a record only when it is the valid election for that block.
-    /// Here the membership chain runs, an election two thirds of the electorate signed takes effect at the next block, this
-    /// node is one of the five elected casters and the other four sign the copy they fetch as this node's own code has it.
+    /// draft carries none, so a block fetched from its producer is taken without any record it was served with: also a
+    /// ratified election of another rung than the one the casters hold.
+    /// Here an election two thirds of the electorate signed takes effect at the next block, this node is one of the five
+    /// elected casters and the other four sign the copy they fetch as this node's own code has it.
     /// </summary>
     [Collection("DbContextSequential")]
     public class ElectedCommitteeFirstBlockTests : BtcAttestTestBase
@@ -120,10 +121,11 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// The membership chain runs from block 90 under a committee that is leaving, and a ratified election takes effect at
-        /// the next block. <paramref name="namedCommittee"/>: attestations name the committee they are made under.
+        /// A committee is leaving and a ratified election takes effect at the next block. <paramref name="chain"/>: the
+        /// membership chain runs, from block 90. <paramref name="namedCommittee"/>: attestations name the committee they are
+        /// made under. <paramref name="heldRung"/>: the rung of the election the casters hold.
         /// </summary>
-        private async Task StartAtAnElection(bool namedCommittee)
+        private async Task StartAtAnElection(bool chain, bool namedCommittee, int heldRung = 0, bool held = true)
         {
             await Start();
             var tip = Globals.LastBlock;
@@ -151,25 +153,25 @@ namespace VerifiedXCore.Tests
             };
             _old.RecordHash = CasterMembershipStore.ComputeRecordHash(_old);
             Hold(_old);
-            BlockchainData.GetBlocks().InsertSafe(new VfxBlock { Height = 90, Hash = Sha("block-90"), Transactions = new List<VfxTx>() });
-            DbContext.DB!.GetCollection<MembershipChain.ChainRow>("rsrv_membership_chain").Upsert(
-                new MembershipChain.ChainRow { Id = 90, BlockHash = Sha("block-90"), IsRun = true, Records = new List<CasterMembershipRecord> { _old } });
-            Globals.MembershipChainHeight = 90;
-            Globals.MembershipAnchorRecordHash = _old.RecordHash;
+            if (chain)
+            {
+                BlockchainData.GetBlocks().InsertSafe(new VfxBlock { Height = 90, Hash = Sha("block-90"), Transactions = new List<VfxTx>() });
+                DbContext.DB!.GetCollection<MembershipChain.ChainRow>("rsrv_membership_chain").Upsert(
+                    new MembershipChain.ChainRow { Id = 90, BlockHash = Sha("block-90"), IsRun = true, Records = new List<CasterMembershipRecord> { _old } });
+                Globals.MembershipChainHeight = 90;
+                Globals.MembershipAnchorRecordHash = _old.RecordHash;
+            }
             MembershipChain.ResetForTests();
-            Assert.True(MembershipChain.ActiveAt(tip.Height + 1));
+            Assert.Equal(chain, MembershipChain.ActiveAt(tip.Height + 1));
 
-            var view = VreeElection.ViewAt(_old, tip.Height, tip.Hash, 400, CasterMembershipStore.GetBySeq, 400)!;
-            _elected = view.Build(0);
-            var payload = CasterMembershipStore.CanonicalPayload(_elected);
-            var electors = _candidates.Concat(Signers.Take(2)).Where(v => view.Epoch.Electors.ContainsKey(v.Address) && v.Address != _elected.Casters[0].Address)
-                .Take(view.Epoch.RatifyNeeded).ToList();
-            Assert.Equal(view.Epoch.RatifyNeeded, electors.Count);
-            _elected.Signatures = electors.Select(m => new RecordSignature { SignerAddress = m.Address, Signature = SignatureService.CreateSignature(payload, m.Key, m.Pub) }).ToList();
-            Hold(_elected);
-            Assert.Equal(_elected.RecordHash, CasterMembershipStore.GetForHeight(tip.Height + 1)!.RecordHash);
+            _elected = Ratified(heldRung, null);
+            _otherRung = Ratified(1 - heldRung, _elected.Casters[0].Address);
+            // Not held: nobody has the election, and the next block is an ordinary one under the committee in force.
+            if (held) Hold(_elected);
+            Assert.Equal((held ? _elected : _old).RecordHash, CasterMembershipStore.GetForHeight(tip.Height + 1)!.RecordHash);
 
-            var members = _elected.Casters.Select(c => _candidates.First(v => v.Address == c.Address)).ToList();
+            var members = held ? _elected.Casters.Select(c => _candidates.First(v => v.Address == c.Address)).ToList()
+                : _outgoing.OrderBy(o => o.Address, StringComparer.Ordinal).ToList();
             var self = members[0];
             _peers = members.Skip(1).ToList();
             AccountData.GetAccounts().InsertSafe(new Account { Address = self.Address, PublicKey = self.Pub, PrivateKey = self.Key.secret.ToString("x"), IsValidating = true });
@@ -184,6 +186,22 @@ namespace VerifiedXCore.Tests
             _producer = Signers.Take(2).OrderBy(s => ProofUtility.ComputeVrf(s.Pub, next, tip.Hash).VrfNumber).First();
             Globals.NetworkValidators[_producer.Address] = new NetworkValidator { Address = _producer.Address, IPAddress = ProducerIp, PublicKey = _producer.Pub, IsFullyTrusted = true, LastSeen = TimeUtil.GetTime(), CheckFailCount = 0 };
             ProofUtility.ClearProofGenerationCache();
+        }
+
+        private CasterMembershipRecord _otherRung = null!;
+
+        /// <summary>The election of one rung at the next block, signed by two thirds of its electorate (never by <paramref name="notBy"/>, this node, or the first seat of the rung itself).</summary>
+        private CasterMembershipRecord Ratified(int rung, string? notBy)
+        {
+            var tip = Globals.LastBlock;
+            var view = VreeElection.ViewAt(_old, tip.Height, tip.Hash, 400, CasterMembershipStore.GetBySeq, 400)!;
+            var r = view.Build(rung);
+            notBy ??= r.Casters[0].Address;
+            var payload = CasterMembershipStore.CanonicalPayload(r);
+            var electors = _candidates.Concat(Signers.Take(2)).Where(v => view.Epoch.Electors.ContainsKey(v.Address) && v.Address != notBy).Take(view.Epoch.RatifyNeeded).ToList();
+            Assert.Equal(view.Epoch.RatifyNeeded, electors.Count);
+            r.Signatures = electors.Select(m => new RecordSignature { SignerAddress = m.Address, Signature = SignatureService.CreateSignature(payload, m.Key, m.Pub) }).ToList();
+            return r;
         }
 
         private VfxBlock Draft()
@@ -222,7 +240,7 @@ namespace VerifiedXCore.Tests
         private CasterAttestation PeerSigns(int i, string servedJson)
         {
             var copy = JsonConvert.DeserializeObject<VfxBlock>(servedJson)!;
-            ProofUtility.KeepOnlyAValidRecord(copy);
+            copy.MembershipRecord = null; // as the fetch from its producer takes it
             VreeElection.AttachRecord(copy);
             if (!ConsensusMessageFormatter.NamesTheChainAt(copy.Height))
                 return new CasterAttestation { CasterAddress = _peers[i].Address, Signature = SignatureService.CreateSignature(
@@ -234,17 +252,40 @@ namespace VerifiedXCore.Tests
         }
 
         [Theory]
-        [InlineData(true, "none")]
-        [InlineData(true, "empty")]
-        [InlineData(true, "extends-nothing-held")]
-        [InlineData(true, "the-election")]
-        [InlineData(false, "none")]
-        [InlineData(false, "empty")]
-        [InlineData(false, "extends-nothing-held")]
-        [InlineData(false, "the-election")]
-        public async Task TheFirstBlockOfAnElectedCommittee_IsCertifiedUnderTheElection_WhateverRecordTheCopyServedCarries(bool namedCommittee, string record)
+        [InlineData(true, true, "none")]
+        [InlineData(true, true, "empty")]
+        [InlineData(true, true, "extends-nothing-held")]
+        [InlineData(true, true, "the-election")]
+        [InlineData(true, true, "another-rung")]
+        [InlineData(true, false, "none")]
+        [InlineData(true, false, "empty")]
+        [InlineData(true, false, "extends-nothing-held")]
+        [InlineData(true, false, "the-election")]
+        [InlineData(true, false, "another-rung")]
+        [InlineData(false, false, "none")]
+        [InlineData(false, false, "empty")]
+        [InlineData(false, false, "extends-nothing-held")]
+        [InlineData(false, false, "the-election")]
+        [InlineData(false, false, "another-rung")]
+        public async Task TheFirstBlockOfAnElectedCommittee_IsCertifiedUnderTheElectionTheCastersHold_WhateverRecordTheCopyServedCarries(bool chain, bool namedCommittee, string record)
         {
-            await StartAtAnElection(namedCommittee);
+            await StartAtAnElection(chain, namedCommittee);
+            await ServedWith(record);
+        }
+
+        /// <summary>The same where the casters hold the election's second rung and the copy served carries its first.</summary>
+        [Theory]
+        [InlineData(true, true)]
+        [InlineData(true, false)]
+        [InlineData(false, false)]
+        public async Task WhereTheCastersHoldAnotherRungThanTheCopyServedCarries_TheBlockIsCertifiedUnderTheirs(bool chain, bool namedCommittee)
+        {
+            await StartAtAnElection(chain, namedCommittee, heldRung: 1);
+            await ServedWith("another-rung");
+        }
+
+        private async Task ServedWith(string record)
+        {
             var height = Globals.LastBlock.Height + 1;
             var draft = Draft();
             draft.MembershipRecord = record switch
@@ -252,19 +293,147 @@ namespace VerifiedXCore.Tests
                 "none" => null,
                 "empty" => new CasterMembershipRecord(),
                 "extends-nothing-held" => ExtendsNothingHeld(height),
+                "another-rung" => _otherRung,
                 _ => _elected,
             };
+            if (record == "another-rung")
+            {
+                Assert.NotEqual(_elected.RecordHash, _otherRung.RecordHash);
+                Assert.Equal(VreeElection.CarriedVerdict.Valid, VreeElection.JudgeCarried(draft)); // a ratified election for this block, as the held one is
+            }
             var served = JsonConvert.SerializeObject(draft);
             Globals.HttpClientFactory = new Node(served, (peer, hash) => hash == draft.Hash && peer >= 0 && peer < _peers.Count ? JsonConvert.SerializeObject(new[] { PeerSigns(peer, served) }) : "[]");
 
             var (taken, fetched) = await ProofUtility.VerifyValAvailability(ProducerIp, _producer.Address, height);
             Assert.True(taken);
-            Assert.Equal(record == "the-election" ? _elected.RecordHash : null, fetched!.MembershipRecord?.RecordHash);
+            Assert.Null(fetched!.MembershipRecord);
             await BlockcasterNode.SettleAgreedRoundAsync(height, _producer.Address, _producer.Address, fetched, ProducerIp);
 
             Assert.True(Globals.LastBlock.Height == height, string.Join(" | ", BlockDiagnostics.RollbackSnapshot().OrderByDescending(r => r.TimeUtc).Take(3).Select(r => $"{r.Location} {r.Message}")));
             Assert.Equal(draft.Hash, Globals.LastBlock.Hash);
             Assert.Equal(_elected.RecordHash, Globals.LastBlock.MembershipRecord?.RecordHash);
+        }
+
+        // ── A certificate the copy served already carries ─────────────────────────────────────────────────────
+
+        /// <summary>
+        /// A certificate is outside the block's hash. A copy served with enough of the casters' attestations in one that names
+        /// another block is certified from those attestations for this block, as the commit requires it, and committed. No
+        /// caster answers a request for attestations here: the ones the copy carries are all there are.
+        /// </summary>
+        [Theory]
+        [InlineData(true, true, "another-height")]
+        [InlineData(true, false, "another-height")]
+        [InlineData(false, true, "another-height")]
+        [InlineData(false, false, "another-height")]
+        [InlineData(true, true, "another-producer")]
+        [InlineData(false, false, "another-parent")]
+        [InlineData(true, true, "this-block")]
+        [InlineData(true, false, "this-block")]
+        [InlineData(false, true, "this-block")]
+        [InlineData(false, false, "this-block")]
+        public async Task ACopyServedWithTheCastersAttestations_IsCommitted_WhateverBlockItsCertificateNames(bool firstBlockOfTheElection, bool namedCommittee, string names)
+        {
+            await StartAtAnElection(chain: true, namedCommittee, held: firstBlockOfTheElection);
+            var height = Globals.LastBlock.Height + 1;
+            var draft = Draft();
+            var asFetched = JsonConvert.SerializeObject(draft);
+            draft.ConsensusCertificate = new ConsensusCertificate
+            {
+                BlockHeight = names == "another-height" ? 7 : height, BlockHash = draft.Hash,
+                WinnerAddress = names == "another-producer" ? _peers[0].Address : draft.Validator,
+                PrevHash = names == "another-parent" ? Sha("another") : draft.PrevHash,
+                Attestations = Enumerable.Range(0, _peers.Count).Select(i => PeerSigns(i, asFetched)).ToList(),
+            };
+            Globals.HttpClientFactory = new Node(JsonConvert.SerializeObject(draft), (_, _) => "[]");
+
+            var (taken, fetched) = await ProofUtility.VerifyValAvailability(ProducerIp, _producer.Address, height);
+            Assert.True(taken);
+            await BlockcasterNode.SettleAgreedRoundAsync(height, _producer.Address, _producer.Address, fetched, ProducerIp);
+
+            Assert.True(Globals.LastBlock.Height == height, string.Join(" | ", BlockDiagnostics.RollbackSnapshot().OrderByDescending(r => r.TimeUtc).Take(3).Select(r => $"{r.Location} {r.Message}")));
+            Assert.Equal(draft.Hash, Globals.LastBlock.Hash);
+            Assert.Equal(height, Globals.LastBlock.ConsensusCertificate!.BlockHeight);
+            Assert.True(ConsensusCertificateVerifier.VerifyOrNotRequired(Globals.LastBlock));
+            Assert.Equal(firstBlockOfTheElection ? _elected.RecordHash : null, Globals.LastBlock.MembershipRecord?.RecordHash);
+        }
+
+        /// <summary>A block that arrives from the network with such a certificate is completed the same way before it is validated.</summary>
+        [Theory]
+        [InlineData(true, "another-height")]
+        [InlineData(false, "another-height")]
+        [InlineData(true, "this-block")]
+        public async Task ABlockReceivedWithTheCastersAttestations_IsCompletedForThisBlock(bool namedCommittee, string names)
+        {
+            await StartAtAnElection(chain: true, namedCommittee, held: false);
+            var height = Globals.LastBlock.Height + 1;
+            var block = Draft();
+            var asFetched = JsonConvert.SerializeObject(block);
+            block.ConsensusCertificate = new ConsensusCertificate
+            {
+                BlockHeight = names == "another-height" ? 7 : height, BlockHash = block.Hash, WinnerAddress = block.Validator, PrevHash = block.PrevHash,
+                Attestations = Enumerable.Range(0, _peers.Count).Select(i => PeerSigns(i, asFetched)).ToList(),
+            };
+            var before = block.ConsensusCertificate;
+            Globals.HttpClientFactory = new Node(asFetched, (_, _) => "[]");
+
+            await ConsensusCertificateHelper.TryCompleteCertificateAsync(block);
+
+            Assert.True(ConsensusCertificateVerifier.VerifyOrNotRequired(block));
+            Assert.Equal(names == "this-block", ReferenceEquals(before, block.ConsensusCertificate)); // a sound one is left as it is
+        }
+
+        // ── A copy got from another caster ─────────────────────────────────────────────────────────────────────
+
+        private sealed class CasterAnswers : HttpMessageHandler
+        {
+            private readonly string _body;
+            public CasterAnswers(string body) => _body = body;
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct) =>
+                Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(_body, Encoding.UTF8, "application/json") });
+        }
+
+        /// <summary>
+        /// A caster passes on the block it holds for the round. A copy keeps the election it carries only when its certificate
+        /// holds under that election, as on a block the casters committed; a copy not certified yet, or carrying another
+        /// rung, is taken without the record, and this caster certifies it under the election it holds.
+        /// </summary>
+        [Theory]
+        [InlineData(true, true, "the-election", true, true)]
+        [InlineData(true, false, "the-election", true, true)]
+        [InlineData(false, false, "the-election", true, true)]
+        [InlineData(true, true, "the-election", false, false)]
+        [InlineData(true, false, "the-election", false, false)]
+        [InlineData(false, false, "the-election", false, false)]
+        [InlineData(true, true, "another-rung", false, false)]
+        [InlineData(true, false, "another-rung", false, false)]
+        [InlineData(false, false, "another-rung", false, false)]
+        [InlineData(true, true, "another-rung", true, false)] // the certificate is the held election's committee's, not the carried rung's
+        [InlineData(true, false, "another-rung", true, false)]
+        [InlineData(false, false, "another-rung", true, false)]
+        public async Task ACopyFromACaster_KeepsTheElectionItCarries_OnlyWithACertificateThatHoldsUnderIt(bool chain, bool namedCommittee, string record, bool certified, bool kept)
+        {
+            await StartAtAnElection(chain, namedCommittee);
+            var height = Globals.LastBlock.Height + 1;
+            var copy = Draft();
+            var asFetched = JsonConvert.SerializeObject(copy);
+            copy.MembershipRecord = record == "another-rung" ? _otherRung : _elected;
+            if (certified)
+                copy.ConsensusCertificate = new ConsensusCertificate
+                {
+                    BlockHeight = copy.Height, BlockHash = copy.Hash, WinnerAddress = copy.Validator, PrevHash = copy.PrevHash,
+                    Attestations = Enumerable.Range(0, _peers.Count).Select(i => PeerSigns(i, asFetched)).ToList(),
+                };
+            Assert.Equal(kept, ConsensusCertificateVerifier.HasValidCertificate(copy));
+            NodeHttp.PeerHandlerForTests = new CasterAnswers(JsonConvert.SerializeObject(copy));
+            try
+            {
+                var fetched = await CasterBlockFetch.TryFetchBlockAsync(new Peers { PeerIP = "10.8.0.1", ValidatorAddress = _peers[0].Address }, height, _producer.Address);
+
+                Assert.Equal(copy.Hash, fetched?.Hash);
+                Assert.Equal(kept ? _elected.RecordHash : null, fetched!.MembershipRecord?.RecordHash);
+            }
+            finally { NodeHttp.PeerHandlerForTests = null; }
         }
 
         /// <summary>The producer's node as the fetch reaches it, the other casters' votes for the block it serves, and their attestations.</summary>

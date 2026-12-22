@@ -1150,16 +1150,21 @@ namespace VerifiedXCore.Utilities
         }
 
         /// <summary>
-        /// A fetched block keeps an election record only when that record is valid for it here. The record is outside the
-        /// block's hash and a producer's draft carries none: a caster puts the record it holds on the block it certifies
-        /// (VreeElection.AttachRecord), and only where the block has none. One that is not valid, or that this node cannot
-        /// judge, is taken off, so the block is certified and judged as its producer made it.
+        /// An election record is outside the block's hash, and a producer's draft carries none: a caster puts the election it
+        /// holds on the block it certifies (VreeElection.AttachRecord), and only where the block has none. A copy got from
+        /// another caster keeps the record it carries only when the record is valid for the block here and the block's
+        /// certificate holds under it, as on a block that caster committed. Any other is taken off, so the block is
+        /// certified and judged under the election this node holds.
         /// </summary>
-        internal static void KeepOnlyAValidRecord(Block block)
+        internal static void KeepOnlyACertifiedRecord(Block block)
         {
             if (block.MembershipRecord == null) return;
-            try { if (VreeElection.JudgeCarried(block) == VreeElection.CarriedVerdict.Valid) return; }
-            catch (Exception) { } // a record that cannot be read is not valid
+            try
+            {
+                if (VreeElection.JudgeCarried(block) == VreeElection.CarriedVerdict.Valid && ConsensusCertificateVerifier.HasValidCertificate(block))
+                    return;
+            }
+            catch (Exception) { } // a record or certificate that cannot be read does not hold
             block.MembershipRecord = null;
         }
 
@@ -1372,7 +1377,8 @@ namespace VerifiedXCore.Utilities
                                 CasterLogUtility.Log($"BlockFetch reason: {winningAddress} at {cleanIP} — VerifyBlock {nextBlock} served a block this caster does not certify: {notCertified}.", "BLOCKFETCH");
                                 return (false, null);
                             }
-                            KeepOnlyAValidRecord(block);
+                            // A producer's draft carries no election record: the casters put on the one they hold.
+                            block.MembershipRecord = null;
 
                             if (ct.IsCancellationRequested)
                                 return (false, null); // served after the budget: not recorded as served

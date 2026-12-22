@@ -123,12 +123,19 @@ namespace VerifiedXCore.Services
             return null;
         }
 
-        /// <summary>The block a caster answered with when it is taken (of the height asked for, and not refused as fetched), keeping an election record only when it is valid here; else null.</summary>
+        /// <summary>
+        /// The block a caster answered with when it is taken, else null: of the height asked for and not refused as fetched
+        /// (ProofUtility.FetchedBlockRefusal). It keeps an election record only with a certificate that holds under it
+        /// (ProofUtility.KeepOnlyACertifiedRecord). The block that starts the membership chain with a run this caster would
+        /// not certify is taken only when it is certified already, as one the casters committed is.
+        /// </summary>
         private static Block? Taken(Block block, long blockHeight)
         {
             if (block.Height != blockHeight || ProofUtility.FetchedBlockRefusal(block, out _) != null)
                 return null;
-            ProofUtility.KeepOnlyAValidRecord(block);
+            ProofUtility.KeepOnlyACertifiedRecord(block);
+            if (MembershipChain.ActivationSigningRefusal(block) != null && !ConsensusCertificateVerifier.HasValidCertificate(block))
+                return null;
             return block;
         }
 

@@ -193,13 +193,14 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// A copy from a caster keeps an election record only when the record is valid for the block here: the record is
-        /// outside the block's hash, so the copy is the same block with or without it, and it is taken without it.
+        /// A copy from a caster keeps an election record only when the record is valid for the block here and the block's
+        /// certificate holds under it: the record is outside the block's hash, so the copy is the same block with or without
+        /// it, and it is taken without it.
         /// </summary>
         [Theory]
         [InlineData(false)]
         [InlineData(true)]
-        public async Task ACopyWithARecordThatIsNotValidHere_IsTakenFromACasterWithoutIt(bool restarting)
+        public async Task ACopyWithARecordAndNoCertificateThatHoldsUnderIt_IsTakenFromACasterWithoutIt(bool restarting)
         {
             var copy = ServedBlockSigner.Sign(new Block { Height = Height, PrevHash = Globals.LastBlock.Hash, Hash = new string('c', 64), Transactions = new System.Collections.Generic.List<Transaction>() });
             copy.MembershipRecord = new CasterMembershipRecord();

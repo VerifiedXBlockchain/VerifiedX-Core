@@ -9,6 +9,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Newtonsoft.Json;
 using VerifiedXCore.Data;
+using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
 using VerifiedXCore.Nodes;
 using VerifiedXCore.Services;
@@ -356,13 +357,13 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A producer's draft carries no election record: the record is outside the block's hash, and the casters put on the
-        /// one they hold. A sound block served with a record nobody can judge or that is no record is taken without it and committed.
+        /// one they hold. A sound block served with one (here, one nobody can judge and two that are no record) is taken without it and committed.
         /// </summary>
         [Theory]
         [InlineData("extends-a-record-nobody-holds")]
         [InlineData("empty")]
         [InlineData("no-casters")]
-        public async Task ASoundBlockServedWithARecordThatIsNotValidHere_IsTakenWithoutIt_AndCommitted(string record)
+        public async Task ASoundBlockServedWithARecord_IsTakenWithoutIt_AndCommitted(string record)
         {
             await StartElection();
             Globals.VreeActivationHeight = 1;
@@ -373,7 +374,6 @@ namespace VerifiedXCore.Tests
             made.RecordHash = CasterMembershipStore.ComputeRecordHash(made);
             if (record == "no-casters") made.Casters = null!;
             block.MembershipRecord = record == "empty" ? new CasterMembershipRecord() : made;
-            Assert.Equal(record == "extends-a-record-nobody-holds" ? VreeElection.CarriedVerdict.CannotJudge : VreeElection.CarriedVerdict.Invalid, VreeElection.JudgeCarried(block));
             Globals.HttpClientFactory = new Producer(block);
 
             var (served, draft) = await ProofUtility.VerifyValAvailability(ProducerIp, _first.Address, height);
@@ -414,6 +414,15 @@ namespace VerifiedXCore.Tests
             var (served, draft) = await ProofUtility.VerifyValAvailability(ProducerIp, _first.Address, height);
 
             Assert.Equal(!holdsTheLaterRecord, served);
+            // A copy of it a caster passes on, not certified, is taken on the same terms.
+            AccountData.GetAccounts().InsertSafe(new Account { Address = _caster.Address, PublicKey = _caster.Pub, PrivateKey = _caster.Key.secret.ToString("x"), IsValidating = true });
+            NodeHttp.PeerHandlerForTests = new CasterAnswers(JsonConvert.SerializeObject(block));
+            try
+            {
+                var passedOn = await CasterBlockFetch.TryFetchBlockAsync(new Peers { PeerIP = "10.8.0.1", ValidatorAddress = "peer-caster-1" }, height, _first.Address);
+                Assert.Equal(!holdsTheLaterRecord, passedOn != null);
+            }
+            finally { NodeHttp.PeerHandlerForTests = null; }
             if (!holdsTheLaterRecord) return;
             Assert.False(BlockcasterNode.CountsAgainstCandidate(Globals.NetworkValidators[_first.Address], _first.Address, height));
             await BlockcasterNode.SettleAgreedRoundAsync(height, _first.Address, _first.Address, draft, ProducerIp);
@@ -675,6 +684,14 @@ namespace VerifiedXCore.Tests
             Assert.False(BlockValidatorService.WasRefusedForItsContents(block.Height, block.Hash));
             Assert.True(await BlockValidatorService.ValidateBlock(block, false));
             Assert.Equal(tip + 1, Globals.LastBlock.Height);
+        }
+
+        private sealed class CasterAnswers : HttpMessageHandler
+        {
+            private readonly string _body;
+            public CasterAnswers(string body) => _body = body;
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct) =>
+                Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(_body, System.Text.Encoding.UTF8, "application/json") });
         }
 
         /// <summary>The producer's node as the fetch reaches it, and the other casters' votes for the block it serves.</summary>
