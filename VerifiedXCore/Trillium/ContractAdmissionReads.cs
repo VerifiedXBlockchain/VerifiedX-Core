@@ -222,14 +222,14 @@ namespace VerifiedXCore.Trillium
         {
             var read = Math.Max(_work.Units, _work.Spent);
             if (!_entered || read <= _charged) return;
-            Charge(_tx.FromAddress, _tx.Hash, _state, _charged, read, InPool(_tx.Hash));
+            Charge(_tx.FromAddress, _tx.Hash, _state, _charged, read, WasTaken(_tx.Hash));
             _charged = read;
         }
 
-        /// <summary>Whether this node's pool holds the transaction: it was taken, so judging it again uses up nothing of its sender's.</summary>
-        private static bool InPool(string? hash)
+        /// <summary>Whether this node's pool holds the transaction, or a recent block does: it was taken, so judging it again uses up nothing of its sender's.</summary>
+        private static bool WasTaken(string? hash)
         {
-            try { return !string.IsNullOrEmpty(hash) && TransactionData.GetPool().Exists(x => x.Hash == hash); }
+            try { return !string.IsNullOrEmpty(hash) && (Globals.MemBlocks.ContainsKey(hash) || TransactionData.GetPool().Exists(x => x.Hash == hash)); }
             catch { return false; }
         }
 
@@ -292,9 +292,9 @@ namespace VerifiedXCore.Trillium
 
         /// <summary>
         /// One judgement of the transaction, against <paramref name="state"/>, has read <paramref name="now"/> units, <paramref name="before"/>
-        /// of them counted already. <paramref name="pooled"/>: it is in the pool, and uses up nothing.
+        /// of them counted already. <paramref name="taken"/>: it is in the pool or in a block, and uses up nothing.
         /// </summary>
-        private static void Charge(string sender, string hash, long state, long before, long now, bool pooled)
+        private static void Charge(string sender, string hash, long state, long before, long now, bool taken)
         {
             lock (Tally)
             {
@@ -304,7 +304,7 @@ namespace VerifiedXCore.Trillium
                 if (before == 0) tx.Times++;
                 reads.Read = ContractReadWork.Add(reads.Read, now - before);
                 tx.Read = Math.Max(tx.Read, now);
-                if (pooled || now <= tx.Charged) return;
+                if (taken || now <= tx.Charged) return;
                 reads.Units = ContractReadWork.Add(reads.Units, now - tx.Charged);
                 tx.Charged = now;
             }

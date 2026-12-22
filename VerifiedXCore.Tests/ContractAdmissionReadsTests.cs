@@ -447,7 +447,8 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// A copy a peer relays waits to be read while another reaches the pool; it is then refused, and the pooled one is taken out.
         /// Where its code refuses it, having accepted it before, what was read for it is used up and it is not judged again for a
-        /// while: it could be pooled and refused over and over. One refused because it was mined meanwhile uses up nothing, nor
+        /// while: it could be pooled and refused over and over. One refused because it was mined meanwhile uses up nothing,
+        /// whether its block has taken it out of the pool yet or not, nor
         /// does one whose code answers the same at any time, refused because its contract is another's now. The nonce it carries
         /// says nothing of it: its sender's is above it throughout.
         /// </summary>
@@ -458,6 +459,8 @@ namespace VerifiedXCore.Tests
         [InlineData(true, true, "its code")]
         [InlineData(false, false, "a block with it")]
         [InlineData(true, true, "a block with it")]
+        [InlineData(false, true, "a block with it, out of the pool")]
+        [InlineData(true, false, "a block with it, out of the pool")]
         [InlineData(false, true, "another's contract")]
         [InlineData(true, false, "another's contract")]
         public async Task ACopyRefusedOnceAnotherIsPooled_UsesUpWhatWasReadForIt_WhereItsCodeRefusedIt(bool validatorsRoute, bool othersPooled, string refusedBy)
@@ -473,7 +476,7 @@ namespace VerifiedXCore.Tests
             var account = StateData.GetSpecificAccountStateTrei(sender.Address);
             account.Nonce += 5;
             StateData.GetAccountStateTrei().UpdateSafe(account);
-            var (byItsCode, mined) = (refusedBy == "its code", refusedBy == "a block with it");
+            var (byItsCode, mined, outOfThePool) = (refusedBy == "its code", refusedBy.StartsWith("a block with it"), refusedBy.EndsWith("out of the pool"));
             var (uid, changes) = (NewUid(), TimeUtil.GetTime() + (byItsCode ? 4 : 600));
             var mint = Mint(uid, byItsCode || mined ? TooLongToRead(uid, sender, from: changes) : Padded(Plain(uid, sender), 100_000), sender);
             Assert.True(mint.Nonce < account.Nonce);
@@ -496,6 +499,7 @@ namespace VerifiedXCore.Tests
                     var minter = mined ? sender : other;
                     Stored(uid, Plain(uid, minter), minter);
                     CacheTip.StateApplied();
+                    if (outOfThePool) TransactionData.GetPool().DeleteManySafe(x => x.Hash == mint.Hash);
                 }
                 held.ForEach(h => h.Dispose());
                 answer = await copy;
