@@ -151,8 +151,9 @@ namespace VerifiedXCore.Services
                 && (token.IsPaused || token.AddressBlackList?.Contains(recovery.Key) == true);
             List<string> First(IEnumerable<string> ids) => ids.Where(Nameable).Distinct(StringComparer.Ordinal).Take(MaxNames).ToList();
             var comes = First(take ?? coming.Select(t => t.SmartContractUID));
-            var goes = First(leave ?? held.AsEnumerable().Reverse().Where(t => t.LockedBalance == 0M && !comes.Contains(t.SmartContractUID) && Stuck(t)).Select(t => t.SmartContractUID))
-                .Take(comes.Count).ToList();
+            // The owner's list whole: one that cannot leave (its balance is locked, or it has gone) is passed over for the next.
+            var goes = First(leave ?? held.AsEnumerable().Reverse().Where(t => t.LockedBalance == 0M && !comes.Contains(t.SmartContractUID) && Stuck(t))
+                .Select(t => t.SmartContractUID).Take(comes.Count));
             return comes.Count == 0 ? null : new RecoveryTokens(comes, goes);
         }
     }

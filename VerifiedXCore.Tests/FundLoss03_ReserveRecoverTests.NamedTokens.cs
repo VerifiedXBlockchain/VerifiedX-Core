@@ -322,14 +322,19 @@ namespace VerifiedXCore.Tests
             var stuck = new[] { 50 }.Concat(Enumerable.Range(60, 6)).ToArray();
             foreach (var i in stuck.Skip(1)) Contract(Dust(i), paused: true);
 
+            // The owner's first entry cannot leave: the ones named after it do.
+            var full = Row(info.RecoveryAddress);
+            full.TokenAccounts!.Single(t => t.SmartContractUID == Dust(6)).LockedBalance = 1M;
+            StateData.GetAccountStateTrei().UpdateSafe(full);
+
             var answer = JObject.Parse(await new VerifiedXCore.Controllers.RSV1Controller().RecoverReserveAccountTx(info.RestoreCode, info.Address, password,
-                ownersChoice ? "a1:1, a2:1" : null, ownersChoice ? $"{Dust(7)},{Dust(8)}" : null));
+                ownersChoice ? "a1:1, a2:1" : null, ownersChoice ? $"{Dust(6)},{Dust(7)},{Dust(8)}" : null));
             Assert.True((bool)answer["Success"]!, (string?)answer["Message"]);
             var tx = TransactionData.GetPool().FindOne(t => t.TransactionType == TransactionType.RESERVE);
             var named = JObject.Parse(tx.Data)["Tokens"]!;
             var (take, leave) = ownersChoice ? (new[] { "a1:1", "a2:1" }, new[] { 7, 8 }) : (tokens, stuck.Reverse().Take(6).ToArray());
             Assert.Equal(take, named["Take"]!.ToObject<string[]>());
-            Assert.Equal(leave.Select(Dust), named["Leave"]!.ToObject<string[]>());
+            Assert.Equal((ownersChoice ? leave.Prepend(6) : leave).Select(Dust), named["Leave"]!.ToObject<string[]>());
             await Apply(tx, height);
 
             var (to, from) = (Row(info.RecoveryAddress), Row(info.Address));
