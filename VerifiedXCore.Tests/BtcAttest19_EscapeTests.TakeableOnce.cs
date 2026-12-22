@@ -29,9 +29,9 @@ namespace VerifiedXCore.Tests
             }
             var before = BtcWithdrawals.PinnedSetReads;
             await Apply(height, requests);
-            // The highest rate is fixed on the stuck one's coin (a write); the other three, now facing a coin held by one
-            // still moving, share one read.
-            Assert.Equal(2, BtcWithdrawals.PinnedSetReads - before);
+            // The highest rate is fixed on the stuck one's coin; the other three, now facing a coin held by one still moving,
+            // use what was read, less that coin: one read in all.
+            Assert.Equal(1, BtcWithdrawals.PinnedSetReads - before);
 
             var taker = Row(requests[3], vault.Uid);
             Assert.Equal(VaultWithdrawalState.Pinned, taker.State);

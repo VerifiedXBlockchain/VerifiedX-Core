@@ -67,6 +67,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public static long SignedVSize(string? txHex, int inputs)
         {
+            Interlocked.Increment(ref _signedSizes);
             try
             {
                 if (string.IsNullOrEmpty(txHex)) return VSize(inputs);
@@ -77,6 +78,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
             catch { return VSize(inputs); }
         }
+
+        private static long _signedSizes;
+        /// <summary>Tests only: how many times a transaction's signed size was worked out.</summary>
+        internal static long SignedSizesForTests => Interlocked.Read(ref _signedSizes);
 
         /// <summary>
         /// Whether Bitcoin nodes take <paramref name="replacement"/> in place of <paramref name="replaced"/>, which spends
@@ -92,8 +97,30 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// The first of <paramref name="replaced"/> that <paramref name="replacement"/> does not outbid (<see cref="Outbids"/>),
         /// or null; always null below <see cref="Globals.ReplacementRealSizeHeight"/>, where named rates were compared.
         /// </summary>
-        public static VaultPin? NotOutbid(BtcCanonicalTx replacement, IEnumerable<VaultPin> replaced, long vfxHeight) =>
-            vfxHeight < Globals.ReplacementRealSizeHeight ? null : replaced.FirstOrDefault(p => !Outbids(replacement, p));
+        /// <remarks>
+        /// The same answer as <see cref="Outbids"/> pin by pin, with the replacement's own size worked out once and each held
+        /// pin's once for as long as its row is held in memory (<see cref="SignedVSizeOf"/>): every request a pass tries on the
+        /// same stopped withdrawals checked the same pins, each parsed again, for each request.
+        /// </remarks>
+        public static VaultPin? NotOutbid(BtcCanonicalTx replacement, IEnumerable<VaultPin> replaced, long vfxHeight)
+        {
+            if (vfxHeight < Globals.ReplacementRealSizeHeight) return null;
+            long? ownSize = null;
+            foreach (var pin in replaced)
+            {
+                ownSize ??= SignedVSize(replacement.TxHex, replacement.Inputs.Count);
+                if (!(replacement.FeeSats * SignedVSizeOf(pin) > pin.FeeSats * ownSize.Value)) return pin;
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// <see cref="SignedVSize"/> of a pinned transaction, worked out once per pin object. A pin's bytes and inputs are fixed
+        /// when it is made and never written again; a row read again from the store is new objects, and works it out again.
+        /// </summary>
+        private static long SignedVSizeOf(VaultPin pin) =>
+            SignedSizes.GetValue(pin, p => new System.Runtime.CompilerServices.StrongBox<long>(SignedVSize(p.TxHex, p.Inputs.Count))).Value;
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<VaultPin, System.Runtime.CompilerServices.StrongBox<long>> SignedSizes = new();
 
         /// <summary>
         /// The lowest rate, sat/vB, at which a transaction built like <paramref name="replacement"/> (its fee the rate times
@@ -182,10 +209,6 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     .ToList(), all.Count);
             });
 
-        /// <summary>Whether a coin is held under this key (script) of its vault.</summary>
-        internal static bool IsUnder(VaultCoinRow coin, VaultDepositScriptRow key, LiteDatabase? db) =>
-            string.Equals(BtcAttestStore.ScriptRowOfCoin(coin, db)?.ScriptHex, key.ScriptHex, StringComparison.Ordinal);
-
         /// <summary>The coin rule: the smallest single coin that covers the amount, otherwise the largest coins first.</summary>
         private static List<VaultCoinRow>? Choose(List<VaultCoinRow> coins, long amountSats, out string? reason)
         {
@@ -231,7 +254,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var meta = BtcAttestStore.GetMeta(db);
             if (meta == null) { reason = "the Bitcoin view has not started"; return null; }
 
-            var takeable = BtcWithdrawals.TakeableCoins(scUID, feeRate, vfxHeight, db).Where(t => IsUnder(t.Coin, vault, db)).ToList();
+            // Under the vault's current key only: each coin's key is looked up once per script when the coins are read, not
+            // again for every request.
+            var takeable = BtcWithdrawals.TakeableCoins(scUID, feeRate, vfxHeight, db, under: vault);
             if (takeable.Count == 0) { reason = "no coin of the vault is held by a withdrawal that has stopped moving and pays a lower fee rate"; return null; }
 
             var chosen = Choose(FreeCoins(vault, meta, db).Concat(takeable.Select(t => t.Coin)).ToList(), amountSats, out reason);
@@ -239,8 +264,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var tx = Assemble(vault, destinationScriptHex, amountSats, feeRate, chosen, out reason);
             if (tx == null) return null;
 
+            // The takeable coins it spends, each found by its outpoint once (not compared with every coin it spends).
+            var spends = new HashSet<string>(chosen.Select(c => c.Outpoint), StringComparer.Ordinal);
             var replaced = new SortedDictionary<string, long>(StringComparer.Ordinal);
-            foreach (var (coin, holders) in takeable.Where(t => chosen.Any(c => c.Outpoint == t.Coin.Outpoint)))
+            foreach (var (coin, holders) in takeable.Where(t => spends.Contains(t.Coin.Outpoint)))
                 foreach (var holder in holders)
                     replaced[holder.Ref] = holder.Pins.Last(p => !p.Dead).FeeSats;
             if (replaced.Count == 0) { reason = "the vault's free coins cover it"; return null; } // the caller builds from free coins first
@@ -250,8 +277,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 reason = $"its Bitcoin fee of {tx.FeeSats} sats could not replace the transaction(s) holding the coins ({needed} sats needed)";
                 return null;
             }
-            // And a higher rate than each of them by real sizes: otherwise Bitcoin keeps whichever of them it has.
-            if (NotOutbid(tx, takeable.Where(t => chosen.Any(c => c.Outpoint == t.Coin.Outpoint)).SelectMany(t => t.Holders).SelectMany(h => h.Pins.Where(p => !p.Dead)), vfxHeight) is { } holding)
+            // And a higher rate than each of them by real sizes: otherwise Bitcoin keeps whichever of them it has. Each holder's
+            // transactions once, at its first coin (a holder of many of the coins was checked again for each of them).
+            if (NotOutbid(tx, takeable.Where(t => spends.Contains(t.Coin.Outpoint)).SelectMany(t => t.Holders).DistinctBy(h => h.Ref, StringComparer.Ordinal)
+                    .SelectMany(h => h.Pins.Where(p => !p.Dead)), vfxHeight) is { } holding)
             {
                 reason = $"at {feeRate} sat/vB it pays less per byte on Bitcoin than transaction {holding.Txid}, which holds the coins";
                 return null;
@@ -305,8 +334,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // withdrawal paying more takes it on the current key: on a replaced key no withdrawal can, and the sweep is its
             // only way out. When the sweep confirms the part is void and fixed again on the vault's coins, as for any taker.
             var exitsToo = vfxHeight >= Globals.ReplacedKeyCoinsHeight;
-            var takeable = BtcWithdrawals.TakeableCoins(from.SmartContractUID, feeRate, vfxHeight, db)
-                .Where(t => IsUnder(t.Coin, from, db) && t.Holders.All(h => !h.IsSweep && (!h.IsBridgeExit || exitsToo))).ToList();
+            var takeable = BtcWithdrawals.TakeableCoins(from.SmartContractUID, feeRate, vfxHeight, db, under: from)
+                .Where(t => t.Holders.All(h => !h.IsSweep && (!h.IsBridgeExit || exitsToo))).ToList();
             BtcCanonicalTx? Try(List<VaultCoinRow> coins, out string? why)
             {
                 var chosen = coins.OrderByDescending(c => c.ValueSats).ThenBy(c => c.CreatedInHeight).ThenBy(c => c.Outpoint, StringComparer.Ordinal).Take(MaxInputs).ToList();

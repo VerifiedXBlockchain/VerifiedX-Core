@@ -128,11 +128,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>
         /// The vault's coins a new withdrawal paying <paramref name="feeRate"/> may be fixed on although they are
-        /// held: every withdrawal that holds the coin has stopped moving. With each coin, its holders.
+        /// held: every withdrawal that holds the coin has stopped moving. With each coin, its holders. With
+        /// <paramref name="under"/>, only the coins held under that key of the vault (<see cref="BtcAttestStore.ScriptRowOfCoin"/>).
         /// </summary>
-        internal static List<(VaultCoinRow Coin, List<VaultWithdrawalRow> Holders)> TakeableCoins(string scUID, long feeRate, long vfxHeight, LiteDatabase? db) =>
+        internal static List<(VaultCoinRow Coin, List<VaultWithdrawalRow> Holders)> TakeableCoins(string scUID, long feeRate, long vfxHeight, LiteDatabase? db,
+            VaultDepositScriptRow? under = null) =>
             TakeableCoinsRead(scUID, vfxHeight, db, () => ReadTakeableFacts(scUID, vfxHeight, db)) // once per vault in a retry pass, whatever the rates
                 .Where(c => c.MinListingPays < feeRate && c.MaxHolderPays < feeRate)
+                .Where(c => under == null || string.Equals(c.KeyScriptHex, under.ScriptHex, StringComparison.Ordinal))
                 .Select(c => (c.Coin, c.Holders)).ToList();
 
         /// <summary>Pinned-set reads of <see cref="ReadTakeableFacts"/> on this thread (tests).</summary>
@@ -144,16 +147,42 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// highest paid by its holders. Only coins all of whose holders have stopped moving are kept. A rate then takes a
         /// coin when both figures are below it: exactly the coins the stuck withdrawals paying less than it spend, whose
         /// holders all pay less than it. Read per rate, a vault's pinned withdrawals were read again for every rate a
-        /// block's requests asked at.
+        /// block's requests asked at. With each coin, the key it is held under (<see cref="BtcAttestStore.ScriptRowOfCoin"/>),
+        /// looked up once per script in the read: looked up by each withdrawal that may take the coins, the key of every coin
+        /// was read again for every request. Each withdrawal row is read once in the read, as a stopped withdrawal listing coins
+        /// and as the holder of each coin it holds, and whether it has stopped moving is worked out once: read again for every
+        /// coin (as <see cref="HoldersOf"/> reads), a row of many coins and transactions was decoded once per coin.
         /// </summary>
         private static List<TakeableFact> ReadTakeableFacts(string scUID, long vfxHeight, LiteDatabase? db)
         {
             PinnedSetReads++;
             var result = new List<TakeableFact>();
+            var keyOfScript = new Dictionary<string, string?>(StringComparer.Ordinal);
+            var rowOf = new Dictionary<string, VaultWithdrawalRow?>(StringComparer.Ordinal);
+            var stoppedOf = new Dictionary<string, bool>(StringComparer.Ordinal);
+            bool Stopped(VaultWithdrawalRow row)
+            {
+                if (!stoppedOf.TryGetValue(row.Ref, out var stopped)) stoppedOf[row.Ref] = stopped = StuckAtAnyRate(row, vfxHeight, db);
+                return stopped;
+            }
+            // HoldersOf, with each row read once: nothing is written while the list is read.
+            List<VaultWithdrawalRow> Holders(VaultCoinRow coin)
+            {
+                var found = new List<VaultWithdrawalRow>();
+                foreach (var reference in RefsOn(coin))
+                {
+                    if (string.IsNullOrEmpty(reference)) continue; // as BtcAttestStore.Withdrawal reads it: no row
+                    if (!rowOf.TryGetValue(reference, out var row)) rowOf[reference] = row = BtcAttestStore.Withdrawal(reference, db);
+                    if (row != null && row.State == VaultWithdrawalState.Pinned && row.Pins.Any(p => !p.Dead && p.Inputs.Contains(coin.Outpoint)))
+                        found.Add(row);
+                }
+                return found;
+            }
             var lowestListing = new SortedDictionary<string, long>(StringComparer.Ordinal);
             foreach (var row in BtcAttestStore.WithdrawalsOf(scUID, VaultWithdrawalState.Pinned, db))
             {
-                if (PaysOf(row) is not long pays || !StuckAtAnyRate(row, vfxHeight, db)) continue;
+                rowOf.TryAdd(row.Ref, row);
+                if (PaysOf(row) is not long pays || !Stopped(row)) continue;
                 foreach (var outpoint in row.Pins.Where(p => !p.Dead).SelectMany(p => p.Inputs))
                     lowestListing[outpoint] = lowestListing.TryGetValue(outpoint, out var low) ? Math.Min(low, pays) : pays;
             }
@@ -161,21 +190,25 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 var coin = BtcAttestStore.Coin(outpoint, db);
                 if (coin == null || coin.Status != VaultCoinStatus.Pinned || coin.SmartContractUID != scUID || coin.ValueSats <= 0) continue;
-                var holders = HoldersOf(coin, db);
+                var holders = Holders(coin);
                 if (holders.Count == 0) continue;
                 long maxHolderPays = 0;
                 var stuck = true;
                 foreach (var holder in holders)
                 {
-                    if (PaysOf(holder) is not long pays || !StuckAtAnyRate(holder, vfxHeight, db)) { stuck = false; break; } // somebody who holds it is still moving
+                    if (PaysOf(holder) is not long pays || !Stopped(holder)) { stuck = false; break; } // somebody who holds it is still moving
                     maxHolderPays = Math.Max(maxHolderPays, pays);
                 }
-                if (stuck) result.Add(new TakeableFact(coin, holders, minListing, maxHolderPays));
+                if (!stuck) continue;
+                var script = coin.ScriptHex ?? "\0" + coin.SmartContractUID;   // a coin with no script is its vault's first key's
+                if (!keyOfScript.TryGetValue(script, out var keyScript))
+                    keyOfScript[script] = keyScript = BtcAttestStore.ScriptRowOfCoin(coin, db)?.ScriptHex;
+                result.Add(new TakeableFact(coin, holders, minListing, maxHolderPays, keyScript));
             }
             return result;
         }
 
-        private sealed record TakeableFact(VaultCoinRow Coin, List<VaultWithdrawalRow> Holders, long MinListingPays, long MaxHolderPays);
+        private sealed record TakeableFact(VaultCoinRow Coin, List<VaultWithdrawalRow> Holders, long MinListingPays, long MaxHolderPays, string? KeyScriptHex);
 
         /// <summary>
         /// The last block a waiting withdrawal is kept at, past its ordinary window, because the coins it waits for are

@@ -15,7 +15,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// tried, drops it all first (<see cref="EndRowReads"/>), as those write state the store does not count (the vault's
         /// ledger, its figures). A row that waits on writes only why it waits, which nothing kept reads. And an entry is read
         /// again whenever the store has been written meanwhile (<see cref="BtcAttestStore.WritesVersion"/>). The same rows
-        /// are fixed on the same coins in the same order as before.
+        /// are fixed on the same coins in the same order as before. One exception: the coins a withdrawal paying more may
+        /// take are kept across a plain fix, less the coins the fix spends (<see cref="PinInPass"/>).
         /// Only the thread running the pass reads what is kept; anything else reads the store as before.
         /// </summary>
         private sealed class VaultReads
@@ -31,6 +32,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public List<VaultPaymentRow>? Payments;
             public long TakeableHeight;
             public List<TakeableFact>? Takeable;
+            /// <summary>The takeable coins were kept across a fix (<see cref="PinInPass"/>), not read since it.</summary>
+            public bool TakeableKeptAcrossFix;
         }
 
         [ThreadStatic] private static Dictionary<string, VaultReads>? _retryReads;
@@ -248,8 +251,94 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 reads.Takeable = read();
                 reads.TakeableHeight = vfxHeight;
+                reads.TakeableKeptAcrossFix = false;
             }
+            else if (CheckKeptTakeableForTests) CheckKeptTakeable(reads, read);
             return reads.Takeable;
+        }
+
+        /// <summary>
+        /// A withdrawal fixed on its transaction in a pass (<see cref="Pin"/>). What the pass kept is dropped first, as for every
+        /// fix (<see cref="EndRowReads"/>), except the coins a withdrawal paying more may take (<see cref="TakeableCoins"/>),
+        /// of every vault the pass has read them for. Of what those lists are read from, a fix writes only the coins its
+        /// transaction spends, all of its own vault, and its own row (besides them it writes that vault's totals and figures,
+        /// which the lists do not read). Those coins then have a holder still moving; the row holds no coin of another vault,
+        /// and a vault's list reads only that vault's pinned rows, coins, their holders and the keys of its coins, which the fix
+        /// does not write. So each list as read before the fix, less those coins, is what reading it again would give, and it
+        /// is kept for the pass's next rows. Before, each fix made the next row of each vault read every pinned withdrawal of
+        /// it, every coin a stopped one spends and each coin's holders again.
+        /// Not kept, and read again as before, unless all of this holds: the lists were read at this height with nothing
+        /// written since; every write since they were read is this fix's own (<see cref="BtcAttestStore.WritesOnThisThread"/>)
+        /// and none of the fix's writes failed quietly; the fixed row holds nothing but its new transaction and has not stopped
+        /// moving (with <see cref="BtcAttestRules.StuckPinBlocks"/> above 0, never at the block it is fixed in). A fix that
+        /// throws, a settlement, an exit, a re-key or any other write drops them with the rest. They live only in memory,
+        /// within the pass (<see cref="RetryReadsOnce"/>): nothing of them is stored, so a restart, a rebuild, a snapshot
+        /// restore or a replay reads the store as before. The same rows are fixed on the same coins in the same order.
+        /// </summary>
+        private static void PinInPass(VaultWithdrawalRow row, BtcCanonicalTx tx, long vfxHeight, LiteDatabase? db)
+        {
+            var version = BtcAttestStore.WritesVersion;
+            var ownWrites = BtcAttestStore.WritesOnThisThread;
+            var kept = KeepTakeableAcrossFixesOffForTests || BtcAttestRules.StuckPinBlocks <= 0 || _retryReads == null || !_rowReadsOpen
+                       || !ReferenceEquals(_retryReadsDb, db)
+                ? new List<(string Vault, List<TakeableFact> Takeable)>()
+                : _retryReads.Where(e => e.Value.Version == version && e.Value.Takeable != null && e.Value.TakeableHeight == vfxHeight)
+                    .Select(e => (Vault: e.Key, Takeable: e.Value.Takeable!)).ToList();
+            EndRowReads();
+            if (kept.Count == 0)
+            {
+                Pin(row, tx, vfxHeight, db);
+                return;
+            }
+            using var quietFailures = new VerifiedXCore.Extensions.DbExtensions.FailureScope(
+                BtcAttestStore.AllCollections.Concat(VerifiedXCore.Bitcoin.Services.VBTCWithdrawalStoreRebuildService.StoreCollections).ToArray());
+            var vaultsOfSpent = new HashSet<string>(StringComparer.Ordinal);   // the vaults of the coins the fix spends, as stored on them
+            Pin(row, tx, vfxHeight, db, vaultsOfSpent);
+            // The version the entries are kept under is the one checked here: a write by anyone after the check moves the store
+            // past it, and the next row reads again.
+            var afterFix = version + (BtcAttestStore.WritesOnThisThread - ownWrites);
+            if (quietFailures.Count > 0 || BtcAttestStore.WritesVersion != afterFix) return;
+            if (row.IsBridgeExit || row.IsSweep || row.State != VaultWithdrawalState.Pinned
+                || row.Pins.Take(row.Pins.Count - 1).Any(p => !p.Dead) || StuckAtAnyRate(row, vfxHeight, db)) return;
+            var spent = new HashSet<string>(tx.Inputs, StringComparer.Ordinal);
+            foreach (var (vault, takeable) in kept)
+                _retryReads![vault] = new VaultReads
+                {
+                    Version = afterFix, TakeableHeight = vfxHeight, TakeableKeptAcrossFix = true,
+                    // A vault's list holds only coins that name it as their vault (ReadTakeableFacts): the list of a vault none of
+                    // the spent coins name is kept as it is, without looking through it. The others are copied only when the fix
+                    // spent one of their coins.
+                    Takeable = vaultsOfSpent.Contains(vault) && takeable.Any(f => spent.Contains(f.Coin.Outpoint))
+                        ? takeable.Where(f => !spent.Contains(f.Coin.Outpoint)).ToList()
+                        : takeable,
+                };
+            TakeableKeptAcrossFixes++;
+        }
+
+        /// <summary>How many times a pass kept the takeable coins across a fix (tests).</summary>
+        internal static long TakeableKeptAcrossFixes;
+        /// <summary>Tests only: the takeable coins are read again after every fix, as before they were kept across one.</summary>
+        internal static bool KeepTakeableAcrossFixesOffForTests;
+        /// <summary>
+        /// Tests only: every time a pass uses its kept takeable coins instead of reading them, they are read again and compared,
+        /// field for field. Never on a node, where it would bring back the reads keeping them saves.
+        /// </summary>
+        internal static bool CheckKeptTakeableForTests;
+        internal static int KeptTakeableChecksForTests;
+        internal static int KeptAcrossFixChecksForTests;
+        internal static readonly List<string> KeptTakeableMismatchesForTests = new();
+
+        private static void CheckKeptTakeable(VaultReads reads, Func<List<TakeableFact>> read)
+        {
+            var pinnedSetReads = PinnedSetReads;
+            var fresh = read();
+            PinnedSetReads = pinnedSetReads; // the check's own read is not the pass's
+            static string Text(List<TakeableFact> facts) => Newtonsoft.Json.JsonConvert.SerializeObject(
+                facts.Select(f => new { f.Coin, f.Holders, f.MinListingPays, f.MaxHolderPays, f.KeyScriptHex }));
+            KeptTakeableChecksForTests++;
+            if (reads.TakeableKeptAcrossFix) KeptAcrossFixChecksForTests++;
+            var (kept, now) = (Text(reads.Takeable!), Text(fresh));
+            if (kept != now) KeptTakeableMismatchesForTests.Add($"kept across a fix: {reads.TakeableKeptAcrossFix}\nkept: {kept}\nread: {now}");
         }
 
         /// <summary>
