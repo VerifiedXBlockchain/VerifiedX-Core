@@ -75,6 +75,9 @@ namespace VerifiedXCore.Trillium
             return null;
         }
 
+        /// <summary>Whether a block's reads are being summed on this flow (<see cref="BeginBlock"/>).</summary>
+        internal static bool InBlock => BlockScope() != null;
+
         /// <summary>
         /// The first read in its block of the stored read <paramref name="key"/>: its <paramref name="units"/> count and its
         /// <paramref name="answer"/> is kept, so a later read of the same body in the block takes the answer and runs and counts

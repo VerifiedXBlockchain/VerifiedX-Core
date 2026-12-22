@@ -392,6 +392,7 @@ namespace VerifiedXCore.Data
                 }
                 if (TransactionPool.InsertSafe(transaction) == null)
                     return false;
+                VerifiedXCore.Trillium.ContractAdmissionReads.NotePooled(transaction);
                 VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.DropCopiesReplacedBy(transaction);
                 return true;
             }

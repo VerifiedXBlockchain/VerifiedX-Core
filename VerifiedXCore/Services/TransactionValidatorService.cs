@@ -379,9 +379,14 @@ namespace VerifiedXCore.Services
                 var largestTxSize = Math.Max(LedgerIntegrityRules.DefaultMaxTxSizeBytes, Globals.MaxVbtcVaultTxSizeBytes);
                 if (!VerifyTXSize(measured, largestTxSize))
                     return (false, $"This transactions is too large. Max size allowed is {largestTxSize / 1024} kb.");
-                var earlyMaxTxSize = LedgerIntegrityRules.MaxTxSizeBytes(txRequest, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1));
-                if (!VerifyTXSize(measured, earlyMaxTxSize))
-                    return (false, $"This transactions is too large. Max size allowed is {earlyMaxTxSize / 1024} kb.");
+                // Choosing its own cap can also read the code of the contract its data names: at admission that waits for the
+                // check further down, once the sender's signature has been checked.
+                if (!atAdmission)
+                {
+                    var earlyMaxTxSize = LedgerIntegrityRules.MaxTxSizeBytes(txRequest, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1));
+                    if (!VerifyTXSize(measured, earlyMaxTxSize))
+                        return (false, $"This transactions is too large. Max size allowed is {earlyMaxTxSize / 1024} kb.");
+                }
             }
 
             // Data with a JSON comment reads as no call to the rules below and as a call to the code that runs it, so it is
@@ -830,10 +835,16 @@ namespace VerifiedXCore.Services
                 return (txResult, TX_ALREADY_SENT_REASON);
             }
 
+            // From here rules read the contract code the transaction carries or names, up to the function dispatch. At
+            // admission they do so in their turn, and within what this node reads for one sender's refused transactions. The
+            // sender has signed it: the hash and signature of every transaction that gets here were checked above.
+            var admission = blockHeight == null && !blockVerify && !blockDownloads;
+            using var admissionReads = VerifiedXCore.Trillium.ContractAdmissionReads.For(txRequest, admission, dataReaderHeight);
+            if (admissionReads != null) await admissionReads.EnterAsync();
+
             // vBTC V2 vault transactions may be larger from VbtcVaultTxSizeHeight (see LedgerIntegrityRules.MaxTxSizeBytes);
             // block validation passes the block's height, admission the height the tx would mine into.
             var maxTxSize = LedgerIntegrityRules.MaxTxSizeBytes(txRequest, blockHeight ?? (Globals.LastBlock.Height + 1));
-            var admission = blockHeight == null && !blockVerify && !blockDownloads;
             if (!VerifyTXSize(admission ? AsCarriedInABlock(txRequest) : txRequest, maxTxSize))
             {
                 return (txResult, $"This transactions is too large. Max size allowed is {maxTxSize / 1024} kb.");
@@ -962,6 +973,7 @@ namespace VerifiedXCore.Services
                 if (v1CreationError != null)
                     return (txResult, v1CreationError);
             }
+            admissionReads?.Leave(); // the dispatch below can wait on the network
 
             if (txRequest.TransactionType != TransactionType.TX)
             {
@@ -2328,7 +2340,9 @@ namespace VerifiedXCore.Services
 
                                     // The stored body is read once the sale is shown to be this sender's to complete: read first, any
                                     // funded account naming any contract ran its read before being refused, at no cost to it.
+                                    if (admissionReads != null) await admissionReads.EnterAsync();
                                     var scMain = LedgerIntegrityRules.ReadSoldContract(scStateTreiRec.ContractData);
+                                    admissionReads?.Leave();
                                     if (scMain == null)
                                         return (txResult, "Failed to decompile smart contract.");
 

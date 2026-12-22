@@ -1,0 +1,320 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
+using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
+using VerifiedXCore.Data;
+using VerifiedXCore.Models;
+using VerifiedXCore.Models.SmartContracts;
+using VerifiedXCore.Services;
+using VerifiedXCore.Trillium;
+using VerifiedXCore.Utilities;
+using Xunit;
+using VfxTx = VerifiedXCore.Models.Transaction;
+using SignatureService = VerifiedXCore.Services.SignatureService;
+
+namespace VerifiedXCore.Tests
+{
+    /// <summary>
+    /// The contract code a node reads for a transaction offered to it alone: a call the dispatch refuses for its sender reads
+    /// none, a body whose read fails is not read again for each call that names it, and what is read for transactions that
+    /// do not reach the pool is held to an allowance for each sender and to a few reads at a time. Driven through
+    /// TransactionValidatorService.VerifyTX as the peer and API routes call it, then the pool's own insert.
+    /// </summary>
+    public class ContractAdmissionReadsTests : MembershipChainTestBase
+    {
+        private readonly (long, long, long, long, long, long, long, long, long, long, long) _prior =
+            (Globals.ContractTextReadCountHeight, Globals.StoredReadOncePerBlockHeight, Globals.StoredBodyReadCountHeight, Globals.StoredReadBudgetHeight,
+             Globals.VbtcV1RetirementHeight, Globals.ContractBlockReadBudgetHeight, Globals.MaxBlockContractReadWork, Globals.ContractReadLimitsHeight,
+             Globals.ContractRunLimitsHeight, Globals.RewriteRuleTypesHeight, Globals.RoyaltyRewriteRulesHeight);
+        private readonly (int, long, long) _limits = (ContractAdmissionReads.PlaceWaitMs, ContractAdmissionReads.MostUnitsPerSender, Globals.VbtcVaultTxSizeHeight);
+
+        public ContractAdmissionReadsTests()
+        {
+            Globals.StoredReadOncePerBlockHeight = Globals.StoredBodyReadCountHeight = Globals.StoredReadBudgetHeight = 1;
+            Globals.VbtcV1RetirementHeight = Globals.ContractBlockReadBudgetHeight = Globals.ContractReadLimitsHeight = 1;
+            Globals.ContractRunLimitsHeight = Globals.RewriteRuleTypesHeight = Globals.RoyaltyRewriteRulesHeight = 1;
+            LedgerIntegrityRules.ForgetStoredFeatureReads();
+            ContractAdmissionReads.Forget();
+        }
+
+        public override void Dispose()
+        {
+            SmartContractMain.DecompileForTests = null;
+            (ContractAdmissionReads.PlaceWaitMs, ContractAdmissionReads.MostUnitsPerSender, Globals.VbtcVaultTxSizeHeight) = _limits;
+            (Globals.ContractTextReadCountHeight, Globals.StoredReadOncePerBlockHeight, Globals.StoredBodyReadCountHeight, Globals.StoredReadBudgetHeight,
+             Globals.VbtcV1RetirementHeight, Globals.ContractBlockReadBudgetHeight, Globals.MaxBlockContractReadWork, Globals.ContractReadLimitsHeight,
+             Globals.ContractRunLimitsHeight, Globals.RewriteRuleTypesHeight, Globals.RoyaltyRewriteRulesHeight) = _prior;
+            LedgerIntegrityRules.ForgetStoredFeatureReads();
+            ContractAdmissionReads.Forget();
+            base.Dispose();
+        }
+
+        private static int _uids;
+        private static string NewUid() => $"ad{Interlocked.Increment(ref _uids):x30}:{TimeUtil.GetTime()}";
+
+        private static string Pack(string source)
+        {
+            using var packed = new System.IO.MemoryStream();
+            using (var gzip = new System.IO.Compression.GZipStream(packed, System.IO.Compression.CompressionLevel.SmallestSize))
+                gzip.Write(System.Text.Encoding.Unicode.GetBytes(source));
+            return Convert.ToBase64String(packed.ToArray());
+        }
+
+        private static string Plain(string uid, V minter, string description = "test fixture") => VbtcTestContracts.BuildContractData(uid, minter.Address, null, description: description);
+        private static string Padded(string body, int lineBreaks) => Pack(NEW29_ContractCodeTests.Source(body) + new string('\n', lineBreaks));
+
+        /// <summary>A body that parses and runs, and whose feature list is not a number, so every read of it fails at its end.</summary>
+        private static string FailingBody(string uid, V owner, int lineBreaks = 100_000)
+        {
+            var source = NEW29_ContractCodeTests.Source(Plain(uid, owner));
+            var failing = Regex.Replace(source, @"(function GetNFTFeatures\(\) : string\s*\{\s*return )Features", "$1\"none\"");
+            Assert.NotEqual(source, failing);
+            return Pack(failing + new string('\n', lineBreaks));
+        }
+
+        private static string ClockBody(string uid, V owner, int lineBreaks) =>
+            Padded(NEW29_ContractCodeTests.WithCode(Plain(uid, owner), "var passed = dateProc(\"5\")"), lineBreaks);
+
+        private static string WithRoyalty(string uid, V owner, string description) => VbtcTestContracts.BuildContractData(uid, owner.Address, new List<SmartContractFeatures>
+        {
+            new() { FeatureName = FeatureName.Royalty, FeatureFeatures = JObject.FromObject(new RoyaltyFeature { RoyaltyType = RoyaltyType.Percent, RoyaltyAmount = 0.05M, RoyaltyPayToAddress = owner.Address }) }
+        }, description: description);
+
+        private static VfxTx Signed(VfxTx tx, V by)
+        {
+            tx.FromAddress = by.Address;
+            tx.Timestamp = TimeUtil.GetTime();
+            tx.Fee = 0.00000100M;
+            tx.Fee = FeeCalcService.CalculateTXFee(tx);
+            tx.Build();
+            tx.Signature = SignatureService.CreateSignature(tx.Hash, by.Key, by.Pub);
+            return tx;
+        }
+
+        private static VfxTx Mint(string uid, string body, V by) => Signed(new VfxTx
+        {
+            ToAddress = by.Address, TransactionType = TransactionType.NFT_MINT,
+            Data = JsonConvert.SerializeObject(new[] { new { Function = "Mint()", ContractUID = uid, Data = body, MD5List = "NA" } }),
+        }, by);
+
+        private static VfxTx Call(string function, TransactionType type, string uid, string? body, V by, string to, string mark = "") => Signed(new VfxTx
+        {
+            ToAddress = to, TransactionType = type,
+            Data = body == null
+                ? JsonConvert.SerializeObject(new[] { new { Function = function, ContractUID = uid, ToAddress = to, Mark = mark } })
+                : JsonConvert.SerializeObject(new[] { new { Function = function, ContractUID = uid, Data = body, MD5List = "NA", ToAddress = to, Mark = mark } }),
+        }, by);
+
+        private static string Stored(string uid, string body, V owner, bool token = false)
+        {
+            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei { SmartContractUID = uid, ContractData = body, MinterAddress = owner.Address, OwnerAddress = owner.Address, IsToken = token ? true : null });
+            return uid;
+        }
+
+        /// <summary>How often each body is read (run) until disposed.</summary>
+        private static System.Collections.Concurrent.ConcurrentDictionary<string, int> CountReads(int eachTakesMs = 0)
+        {
+            var reads = new System.Collections.Concurrent.ConcurrentDictionary<string, int>();
+            SmartContractMain.DecompileForTests = body => { reads.AddOrUpdate(body, 1, (_, n) => n + 1); if (eachTakesMs > 0) Thread.Sleep(eachTakesMs); };
+            return reads;
+        }
+
+        /// <summary>A Burn() the dispatch refuses for its sender reads no code: not the stranger's, a reserve account's, nor one of a locked contract.</summary>
+        [Fact]
+        public async Task ABurnItsSenderMayNotMake_IsRefusedInTheSameWords_BeforeAnyCodeIsRead()
+        {
+            await Start();
+            V owner = Casters[0], stranger = Casters[1];
+            var uid = NewUid();
+            var body = FailingBody(uid, owner);
+            Stored(uid, body, owner);
+            var reads = CountReads();
+            for (var i = 0; i < 5; i++)
+            {
+                var burn = Call("Burn()", TransactionType.NFT_BURN, uid, null, stranger, stranger.Address, $"{i}");
+                Assert.Equal((false, "You are attempting to burn a Smart contract you don't own."), await TransactionValidatorService.VerifyTX(burn));
+                Assert.Equal((false, "You are attempting to burn a Smart contract you don't own."),
+                    await TransactionValidatorService.VerifyTX(burn, blockVerify: true, blockHeight: Tip + 1, blockTimestamp: TimeUtil.GetTime()));
+            }
+            var locked = SmartContractStateTrei.GetSmartContractState(uid)!;
+            locked.IsLocked = true;
+            SmartContractStateTrei.UpdateSmartContract(locked);
+            Assert.Equal((false, "You are attempting to burn a Smart contract that is locked."),
+                await TransactionValidatorService.VerifyTX(Call("Burn()", TransactionType.NFT_BURN, uid, null, owner, owner.Address)));
+            Assert.Empty(reads);
+            Assert.Equal(0, ContractAdmissionReads.UnitsOf(stranger.Address));
+
+            locked.IsLocked = false;
+            SmartContractStateTrei.UpdateSmartContract(locked);
+            Assert.True((await TransactionValidatorService.VerifyTX(Call("Burn()", TransactionType.NFT_BURN, uid, null, owner, owner.Address))).Item1);
+        }
+
+        /// <summary>A stored body whose read fails is read twice and then not again for a while, by every rule and for every call that names it; a block reads it for itself.</summary>
+        [Fact]
+        public async Task AStoredBodyWhoseReadFails_IsNotReadAgainForEachRefusedCall()
+        {
+            await Start();
+            var owner = Casters[0];
+            string token = NewUid(), plain = NewUid(), broken = NewUid();
+            var (tokenBody, plainBody) = (FailingBody(token, owner), FailingBody(plain, owner));
+            var brokenBody = Pack("let broken = = (\n" + new string('\n', 100_000));
+            Stored(token, tokenBody, owner, token: true);
+            Stored(plain, plainBody, owner);
+            Stored(broken, brokenBody, owner);
+            var height = Tip + 1;
+            var now = TimeUtil.GetTime();
+            var burn = Call("Burn()", TransactionType.NFT_BURN, plain, null, owner, owner.Address);
+            async Task<long> CountedInABlock()
+            {
+                using var block = ContractReadWork.BeginBlock();
+                Assert.True((await TransactionValidatorService.VerifyTX(burn, blockVerify: true, blockHeight: height, blockTimestamp: now)).Item1);
+                return block.Units;
+            }
+            var before = await CountedInABlock();
+
+            var reads = CountReads();
+            for (var i = 0; i < 12; i++)
+            {
+                var (ok, why) = await TransactionValidatorService.VerifyTX(Call("Burn()", TransactionType.NFT_BURN, token, null, owner, owner.Address, $"{i}"));
+                Assert.False(ok);
+                Assert.Contains("Token Smart contract", why);
+                foreach (var uid in new[] { plain, broken })
+                {
+                    (ok, why) = await TransactionValidatorService.VerifyTX(Call("Update()", TransactionType.NFT_TX, uid, WithRoyalty(uid, owner, $"{i}"), owner, owner.Address));
+                    Assert.False(ok);
+                    Assert.Contains("Royalty feature cannot be changed", why);
+                }
+            }
+            Assert.InRange(reads[tokenBody], 1, 2);
+            Assert.InRange(reads[plainBody], 1, 2);
+            Assert.InRange(reads.GetValueOrDefault(brokenBody), 0, 2);
+
+            reads.Clear();
+            Assert.Equal(before, await CountedInABlock());                                                          // the same sum, from its own reads
+            Assert.True(reads[plainBody] > 0);
+        }
+
+        /// <summary>A transfer nobody signed does not have the contract it names read to choose its size cap.</summary>
+        [Fact]
+        public async Task ATransferNobodySigned_ReadsNoCode()
+        {
+            await Start();
+            Globals.VbtcVaultTxSizeHeight = 1;
+            V owner = Casters[0];
+            var uid = NewUid();
+            var body = FailingBody(uid, owner);
+            Stored(uid, body, owner);
+            var reads = CountReads();
+            var transfer = Call("Transfer()", TransactionType.TKNZ_TX, uid, body, owner, Casters[1].Address);
+            transfer.Signature = Call("Transfer()", TransactionType.TKNZ_TX, uid, body, Casters[1], Casters[1].Address, "other").Signature;
+            var (ok, why) = await TransactionValidatorService.VerifyTX(transfer);
+            Assert.False(ok);
+            Assert.Contains("ignature", why);
+            Assert.Empty(reads);
+        }
+
+        /// <summary>
+        /// Code that reads the clock is read again as the clock moves: going round many such contracts, one sender's refused
+        /// calls are judged until they have used up its allowance, and then not judged. Others' are, and so are blocks.
+        /// </summary>
+        [Fact]
+        public async Task OneSendersRefusedCalls_StopBeingReadOnceItsAllowanceIsUsedUp()
+        {
+            await Start();
+            V owner = Casters[0], other = Casters[1];
+            var contracts = Enumerable.Range(0, 40).Select(_ => { var uid = NewUid(); return Stored(uid, ClockBody(uid, owner, 1_000_000), owner); }).ToList();
+            var reads = CountReads();
+            var (refused, notJudged) = (0, 0);
+            for (var round = 0; round < 2; round++)
+                foreach (var uid in contracts)
+                {
+                    try
+                    {
+                        var (ok, why) = await TransactionValidatorService.VerifyTX(Call("Update()", TransactionType.NFT_TX, uid, WithRoyalty(uid, owner, $"{round}"), owner, owner.Address));
+                        Assert.False(ok);
+                        Assert.Contains("Royalty feature cannot be changed", why);
+                        refused++;
+                    }
+                    catch (NodeStateFaultException ex) { Assert.Contains("send the transaction again later", ex.Message); notJudged++; }
+                }
+            Assert.InRange(refused, 5, 30);
+            Assert.Equal(80, refused + notJudged);
+            Assert.True(ContractAdmissionReads.UnitsOf(owner.Address) >= ContractAdmissionReads.MostUnitsPerSender);
+            var before = reads.Values.Sum();
+            await Assert.ThrowsAsync<NodeStateFaultException>(() => TransactionValidatorService.VerifyTX(Call("Burn()", TransactionType.NFT_BURN, contracts[0], null, owner, owner.Address)));
+            Assert.Equal(before, reads.Values.Sum());
+
+            var minted = NewUid();
+            Assert.True((await TransactionValidatorService.VerifyTX(Mint(minted, Plain(minted, other), other))).Item1);
+            var burn = Call("Burn()", TransactionType.NFT_BURN, contracts[0], null, owner, owner.Address);
+            Assert.True((await TransactionValidatorService.VerifyTX(burn, blockVerify: true, blockHeight: Tip + 1, blockTimestamp: TimeUtil.GetTime())).Item1);
+            var payment = Signed(new VfxTx { ToAddress = other.Address, Amount = 0.1M, TransactionType = TransactionType.TX }, owner);
+            Assert.True((await TransactionValidatorService.VerifyTX(payment)).Item1);                               // it reads no contract code
+        }
+
+        /// <summary>A sender whose transactions reach the pool uses up none of its allowance, by either way in.</summary>
+        [Fact]
+        public async Task ATransactionThatReachesThePool_UsesUpNoAllowance()
+        {
+            await Start();
+            var sender = Casters[0];
+            ContractAdmissionReads.MostUnitsPerSender = 300_000;
+            for (var i = 0; i < 6; i++)
+            {
+                var uid = NewUid();
+                var mint = Mint(uid, Plain(uid, sender), sender);
+                var (ok, why) = await TransactionValidatorService.VerifyTX(mint);
+                Assert.True(ok, why);
+                Assert.True(ContractAdmissionReads.UnitsOf(sender.Address) > 0);
+                mint.TransactionRating = await TransactionRatingService.GetTransactionRating(mint);
+                if (i % 2 == 0) Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(mint, TransactionData.GetPool(), out why), why);
+                else Assert.True(await TransactionData.AddToPool(mint));
+                Assert.Equal(0, ContractAdmissionReads.UnitsOf(sender.Address));
+                Assert.True((await TransactionValidatorService.VerifyTX(mint)).Item1);                              // a second delivery of it
+                Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(mint, TransactionData.GetPool(), out _));
+                Assert.Equal(0, ContractAdmissionReads.UnitsOf(sender.Address));
+            }
+        }
+
+        /// <summary>Transactions offered at once are read a few at a time; one that gets no place in time is not judged, and a block is judged all the same.</summary>
+        [Fact]
+        public async Task TransactionsOfferedTogether_AreReadAFewAtATime()
+        {
+            await Start();
+            var mints = Enumerable.Range(0, 12).Select(i => { var uid = NewUid(); var by = Casters[i % Casters.Count]; return Mint(uid, Plain(uid, by), by); }).ToList();
+            var (together, most) = (0, 0);
+            var gate = new object();
+            SmartContractMain.DecompileForTests = _ =>
+            {
+                lock (gate) most = Math.Max(most, ++together);
+                Thread.Sleep(10);
+                lock (gate) together--;
+            };
+            var verdicts = await Task.WhenAll(mints.Select(m => Task.Run(() => TransactionValidatorService.VerifyTX(m))));
+            Assert.All(verdicts, v => Assert.True(v.Item1, v.Item2));
+            Assert.InRange(most, 1, 2 * ContractAdmissionReads.Places); // the dispatch reads a mint's own body once more, outside its place
+
+            ContractAdmissionReads.PlaceWaitMs = 20;
+            var held = new List<ContractAdmissionReads>();
+            try
+            {
+                for (var i = 0; i < ContractAdmissionReads.Places; i++)
+                {
+                    held.Add(ContractAdmissionReads.For(mints[0], admission: true, Tip + 1)!);
+                    await held[^1].EnterAsync();
+                }
+                var busy = await Assert.ThrowsAsync<NodeStateFaultException>(() => TransactionValidatorService.VerifyTX(mints[1]));
+                Assert.Contains("send the transaction again shortly", busy.Message);
+                Assert.True((await TransactionValidatorService.VerifyTX(mints[1], blockVerify: true, blockHeight: Tip + 1, blockTimestamp: TimeUtil.GetTime())).Item1);
+                using (ContractReadWork.BeginBlock()) // the producer's pass over the pool
+                    Assert.True((await TransactionValidatorService.VerifyTX(mints[1])).Item1);
+            }
+            finally { held.ForEach(h => h.Dispose()); }
+            Assert.True((await TransactionValidatorService.VerifyTX(mints[1])).Item1);
+        }
+    }
+}

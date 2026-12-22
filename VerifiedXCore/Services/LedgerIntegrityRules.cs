@@ -720,7 +720,8 @@ namespace VerifiedXCore.Services
         /// The refusal VerifyTX's function dispatch gives a rewriting call (<see cref="ContractRewritingFunctions"/>) from
         /// an address that may not make it: Update() and Transfer() from anyone but the stored contract's owner, and the
         /// Evolve functions from anyone but its minter or to anyone but its owner; and any of them on a locked contract, or
-        /// Update() and Transfer() on one with a next owner assigned. The rules that read a contract body run
+        /// Update() and Transfer() on one with a next owner assigned. A Burn() too, which the vault and legacy vBTC rules read
+        /// the body for: from anyone but the owner, from a reserve account, or of a locked contract. The rules that read a contract body run
         /// before that dispatch, so this runs ahead of them and a call the dispatch refuses never has a body read for it.
         /// The call is read exactly as the dispatch reads it and the same stored record is checked, so the dispatch refuses
         /// every call this refuses: only which refusal comes first changes. Reads the contract's header, never its body.
@@ -757,7 +758,8 @@ namespace VerifiedXCore.Services
                 }
             }
             catch { }
-            if (function == null || !ContractRewritingFunctions.Contains(function)) return null;
+            if (function == null || (function != "Burn()" && !ContractRewritingFunctions.Contains(function))) return null;
+            if (function == "Burn()" && tx.FromAddress.StartsWith("xRBX")) return "A reserve account may not burn a smart contract.";
             var stored = SmartContractStateTrei.GetSmartContractHeader(uid!);
             if (stored == null) return null; // the dispatch refuses a missing contract itself
             // In the dispatch's order for each function; the locked and next-owner checks are the dispatch's too.
@@ -769,6 +771,8 @@ namespace VerifiedXCore.Services
                 "Transfer()" when tx.FromAddress != stored.OwnerAddress => "You are attempting to transfer a Smart contract you don't own.",
                 "Transfer()" when stored.IsLocked => "You are attempting to transfer a Smart contract that is locked.",
                 "Transfer()" when stored.NextOwner != null => "You are attempting to transfer a Smart contract that has a new owner assigned to it.",
+                "Burn()" when stored.IsLocked => "You are attempting to burn a Smart contract that is locked.",
+                "Burn()" when tx.FromAddress != stored.OwnerAddress => "You are attempting to burn a Smart contract you don't own.",
                 "Evolve()" when stored.IsLocked => "You are attempting to evolve a Smart contract that is locked.",
                 "Evolve()" when tx.FromAddress != stored.MinterAddress || tx.ToAddress != stored.OwnerAddress => "You are attempting to evolve a Smart contract you don't own.",
                 "Devolve()" when stored.IsLocked => "You are attempting to devolve a Smart contract that is locked.",
@@ -1314,9 +1318,10 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// What a body's text says by itself, with nothing run: why its code is not timeless (null when it is), the same with
         /// the type conversions taken as pure too, and the same with the clock (dateProc) also allowed; and the units its
-        /// length costs each read (<see cref="VerifiedXCore.Trillium.ContractReadWork.TextUnits"/>).
+        /// length costs each read (<see cref="VerifiedXCore.Trillium.ContractReadWork.TextUnits"/>). NeverRuns: it is no code,
+        /// or code that does not parse, so every read of it fails.
         /// </summary>
-        private sealed record BodyFacts(string? NotTimeless, string? NotTimelessWithConversions, string? NotClockOnly, long TextUnits);
+        private sealed record BodyFacts(string? NotTimeless, string? NotTimelessWithConversions, string? NotClockOnly, long TextUnits, bool NeverRuns = false);
 
         /// <summary>
         /// The facts of each body, by its digest. Decided from the text alone, so the same for the same text on every node at
@@ -1346,6 +1351,18 @@ namespace VerifiedXCore.Services
         /// <summary>As <see cref="FeaturesAreTimeless"/>, with the clock (dateProc) as the one outside call allowed.</summary>
         private static bool FeaturesAreClockOnly(string body, string? digest = null) => FactsOf(body, digest).NotClockOnly == null;
 
+        /// <summary>
+        /// What the answer of reading <paramref name="body"/> outside a block depends on besides the code: nothing for code that
+        /// never runs, the chain height <paramref name="tip"/> for timeless code, that and this node's clock (to the second) for
+        /// code whose one outside call is the clock. Null when it may depend on more.
+        /// </summary>
+        internal static string? ReadDependsOn(string body, string digest, long tip)
+        {
+            if (string.IsNullOrEmpty(body)) return null;
+            var facts = FactsOf(body, digest);
+            return facts.NeverRuns ? "" : facts.NotTimelessWithConversions == null ? $"{tip}" : facts.NotClockOnly == null ? $"{tip}|{TimeUtil.GetTime()}" : null;
+        }
+
         private static BodyFacts FactsOf(string body, string? digest = null)
         {
             digest ??= BodyDigest(body);
@@ -1359,7 +1376,8 @@ namespace VerifiedXCore.Services
         {
             TimelessParses++;
             long? textUnits = null;
-            BodyFacts All(string why) => new(why, why, why, textUnits ?? VerifiedXCore.Trillium.ContractReadWork.UnpackUnits(body, SmartContractUtility.MaxDecompressedContractBytes));
+            BodyFacts All(string why, bool neverRuns = true) =>
+                new(why, why, why, textUnits ?? VerifiedXCore.Trillium.ContractReadWork.UnpackUnits(body, SmartContractUtility.MaxDecompressedContractBytes), neverRuns);
             try
             {
                 var text = System.Text.Encoding.Unicode.GetString(SmartContractUtility.Decompress(Convert.FromBase64String(body)));
@@ -1375,7 +1393,7 @@ namespace VerifiedXCore.Services
                 while (pending.Count > 0)
                 {
                     var node = pending.Pop();
-                    if (node is global::Trillium.Syntax.DoWhileStatementSyntax) return All("it has a do-while loop");
+                    if (node is global::Trillium.Syntax.DoWhileStatementSyntax) return All("it has a do-while loop", neverRuns: false);
                     if (node is global::Trillium.Syntax.FunctionDeclarationSyntax function) declared.Add(function.Identifier.Text);
                     if (node is global::Trillium.Syntax.CallExpressionSyntax call) calls.Add(call.Identifier.Text);
                     foreach (var child in node.GetChildren())
