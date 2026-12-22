@@ -332,6 +332,13 @@ namespace VerifiedXCore.Tests
 
             var waiting = changing.Where(c => Pooled(c.Tx) && read.Contains(c.By.Address)).Select(c => c.Tx).First();
             Assert.Equal(new[] { usual[0].Hash, waiting.Hash }, TransactionData.BestPaidReadsFirst(new List<VfxTx> { waiting, usual[0] }, Tip + 1).Select(t => t.Hash));
+
+            // One refused then is not judged again for a while, whoever offers it: it costs its sender no more than it did.
+            var (gone, by1) = changing.First(c => !Pooled(c.Tx));
+            var used = ContractAdmissionReads.UnitsOf(by1.Address);
+            Assert.Contains("send the transaction again later", (await Assert.ThrowsAsync<NodeStateFaultException>(() => TransactionValidatorService.VerifyTX(gone))).Message);
+            Assert.Equal(used, ContractAdmissionReads.UnitsOf(by1.Address));
+            Assert.True(used < ContractAdmissionReads.MostUnitsPerSender);
         }
 
         /// <summary>Mints of one UID, of which a block takes one: the others stay in the pool unread, and what they would have read is there for another's. Once it is mined they are refused unread.</summary>
