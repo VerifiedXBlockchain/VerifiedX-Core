@@ -364,6 +364,47 @@ namespace VerifiedXCore.Tests
             Assert.True((await TransactionValidatorService.VerifyTX(mint)).Item1);
         }
 
+        /// <summary>
+        /// A transfer sent before the block that gives its sender the contract is here comes from many peers at once and is
+        /// refused; sent again once the block is here, it is read again and good. One that stays refused is read for at a few
+        /// heights only, and what was read for it is counted once for all of them.
+        /// </summary>
+        [Fact]
+        public async Task ATransactionRefusedBeforeABlock_IsJudgedAgainAfterIt()
+        {
+            await Start();
+            V sender = Casters[0], other = Casters[1];
+            var tip = Globals.LastBlock;
+            try
+            {
+                var uid = NewUid();
+                var transfer = Call("Transfer()", TransactionType.NFT_TX, uid, Plain(uid, sender), sender, other.Address);
+                for (var i = 0; i < ContractAdmissionReads.MostTimesRead; i++) Assert.False((await TransactionValidatorService.VerifyTX(transfer)).Item1);
+                await Assert.ThrowsAsync<NodeStateFaultException>(() => TransactionValidatorService.VerifyTX(transfer));
+                Stored(uid, Plain(uid, sender), sender);
+                await Assert.ThrowsAsync<NodeStateFaultException>(() => TransactionValidatorService.VerifyTX(transfer)); // the same height
+                Globals.LastBlock = new Block { Height = tip.Height + 1, Hash = tip.Hash, Timestamp = tip.Timestamp };
+                Assert.Equal((true, "Transaction has been verified."), await TransactionValidatorService.VerifyTX(transfer));
+
+                var contract = NewUid();
+                Stored(contract, ClockBody(contract, sender, 1_000_000), sender);
+                var refused = Call("Update()", TransactionType.NFT_TX, contract, WithRoyalty(contract, sender, "stays"), sender, sender.Address);
+                var before = ContractAdmissionReads.UnitsOf(sender.Address);
+                var (judged, once) = (0, 0L);
+                for (var block = 2; block < 2 * ContractAdmissionReads.MostHeightsRead; block++)
+                {
+                    Globals.LastBlock = new Block { Height = tip.Height + block, Hash = tip.Hash, Timestamp = tip.Timestamp };
+                    try { Assert.False((await TransactionValidatorService.VerifyTX(refused)).Item1); judged++; }
+                    catch (NodeStateFaultException ex) { Assert.Contains("send the transaction again later", ex.Message); }
+                    if (once == 0) once = ContractAdmissionReads.UnitsOf(sender.Address) - before;
+                }
+                Assert.Equal(ContractAdmissionReads.MostHeightsRead, judged);
+                Assert.True(once > 1_000_000);
+                Assert.InRange(ContractAdmissionReads.UnitsOf(sender.Address) - before, once, once + once / 4);
+            }
+            finally { Globals.LastBlock = tip; }
+        }
+
         /// <summary>Transactions offered at once are read a few at a time; one that gets no place in time is not judged, and a block is judged all the same.</summary>
         [Fact]
         public async Task TransactionsOfferedTogether_AreReadAFewAtATime()

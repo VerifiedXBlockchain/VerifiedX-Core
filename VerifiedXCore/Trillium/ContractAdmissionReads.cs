@@ -15,8 +15,9 @@ namespace VerifiedXCore.Trillium
     /// refused pays no fee, and its reads can take seconds and hundreds of megabytes, so they are held to a share of the
     /// node (<see cref="Places"/> at a time, a quarter of its processors) and to an allowance for each sender
     /// (<see cref="MostUnitsPerSender"/>), which only transactions that did not reach the pool use up, each of them once: anyone
-    /// can offer a sender's transaction again, so its repeats use up nothing of the sender's, and after
-    /// <see cref="MostTimesRead"/> times it is not read for a while. The places go round the
+    /// can offer a sender's transaction again, so its repeats use up nothing of the sender's, and it is read at most
+    /// <see cref="MostTimesRead"/> times at one height, at most <see cref="MostHeightsRead"/> heights in a while: what was refused
+    /// before a block may be good after it. The places go round the
     /// senders: the next goes to one that reads nothing now, then to the one read for least lately (<see cref="Next"/>), so
     /// one sender's many transactions do not keep another's waiting. One that has no place
     /// or no allowance is not judged now (NodeStateFaultException): that is not a refusal, and no peer is held to it.
@@ -39,8 +40,14 @@ namespace VerifiedXCore.Trillium
         /// <summary>How long, in seconds, a sender's allowance is counted for.</summary>
         internal const long SenderWindowSeconds = 600;
 
-        /// <summary>How often one transaction that does not reach the pool is read for in a window.</summary>
+        /// <summary>How often one transaction that does not reach the pool is read for at one height of this node's chain: its copies come from every peer at once.</summary>
         internal const int MostTimesRead = 3;
+
+        /// <summary>
+        /// At how many heights one transaction that does not reach the pool is read for in a window: one sent before the block it
+        /// builds on is here is refused then and good a block later, and peers send it again.
+        /// </summary>
+        internal const int MostHeightsRead = 6;
 
         /// <summary>The most transactions waiting for a place; past that the one that would be read last is not judged now. (Tests lower it.)</summary>
         internal static int MostWaiting = 512;
@@ -60,8 +67,22 @@ namespace VerifiedXCore.Trillium
         /// <summary>A sender's reads since <see cref="Since"/>: <see cref="Units"/> of its allowance used up, <see cref="Read"/> for all its transactions, pooled ones too.</summary>
         private sealed class SenderReads { public long Units; public long Read; public long Since; }
 
-        /// <summary>How often one transaction was read for, and what its sender's allowance (of the window begun at <see cref="Since"/>) is short by for it: the most read for it at one time.</summary>
-        private sealed class TransactionReads { public string Sender = ""; public long Charged; public long Since; public int Times; }
+        /// <summary>
+        /// How often one transaction was read for at <see cref="Height"/>, at how many heights, and what its sender's allowance (of the
+        /// window begun at <see cref="Since"/>) is short by for it: the most read for it at one time.
+        /// </summary>
+        private sealed class TransactionReads
+        {
+            public string Sender = "";
+            public long Charged;
+            public long Since;
+            public long Height = -1;
+            public int Times;
+            public int Heights;
+
+            /// <summary>Whether it was read for as often as it is, for one judged at <paramref name="height"/>.</summary>
+            public bool AsOftenAsItIs(long height) => Heights > MostHeightsRead || (height > Height ? Heights == MostHeightsRead : Times >= MostTimesRead);
+        }
 
         private static readonly object Tally = new();
         private static readonly TwoGenerationCache<string, SenderReads> Senders = new(16_384, StringComparer.Ordinal);
@@ -84,6 +105,7 @@ namespace VerifiedXCore.Trillium
         private readonly Transaction _tx;
         private readonly ContractReadWork _work;
         private long _charged;
+        private long _height;
         private bool _entered;
         private bool _holdsPlace;
 
@@ -118,8 +140,8 @@ namespace VerifiedXCore.Trillium
             {
                 if (!_entered && UnitsOf(_tx.FromAddress) >= MostUnitsPerSender)
                     throw new NodeStateFaultException($"This node has read as much contract code for transactions of {_tx.FromAddress} that were not taken as it does in {SenderWindowSeconds / 60} minutes: send the transaction again later.");
-                if (!_entered && TimesRead(_tx.Hash) >= MostTimesRead)
-                    throw new NodeStateFaultException($"This node has read contract code for transaction {_tx.Hash} as often as it does in {SenderWindowSeconds / 60} minutes and it was not taken: send the transaction again later.");
+                if (!_entered && ReadAsOftenAsItIs(_tx.Hash, _height = Globals.LastBlock?.Height ?? 0))
+                    throw new NodeStateFaultException($"This node has read contract code for transaction {_tx.Hash} as often as it does for now: send the transaction again later.");
             }
             WithinAllowance();
             if (!await PlaceAsync(_tx.FromAddress))
@@ -197,7 +219,7 @@ namespace VerifiedXCore.Trillium
         {
             var read = Math.Max(_work.Units, _work.Spent);
             if (!_entered || read <= _charged) return;
-            Charge(_tx.FromAddress, _tx.Hash, _charged, read);
+            Charge(_tx.FromAddress, _tx.Hash, _height, _charged, read);
             _charged = read;
         }
 
@@ -215,11 +237,11 @@ namespace VerifiedXCore.Trillium
                 return Senders.TryGet(sender, out var reads) && TimeUtil.GetTime() - reads.Since < SenderWindowSeconds ? reads.Units : 0;
         }
 
-        /// <summary>How often the transaction <paramref name="hash"/> has been read for now, since it last reached the pool.</summary>
-        private static int TimesRead(string hash)
+        /// <summary>Whether the transaction <paramref name="hash"/>, judged at <paramref name="height"/>, has been read for as often as it is since it last reached the pool.</summary>
+        private static bool ReadAsOftenAsItIs(string hash, long height)
         {
             lock (Tally)
-                return Transactions.TryGet(hash, out var tx) && TimeUtil.GetTime() - tx.Since < SenderWindowSeconds ? tx.Times : 0;
+                return Transactions.TryGet(hash, out var tx) && TimeUtil.GetTime() - tx.Since < SenderWindowSeconds && tx.AsOftenAsItIs(height);
         }
 
         /// <summary>
@@ -235,7 +257,7 @@ namespace VerifiedXCore.Trillium
                 var reads = ReadsOf(sender);
                 reads.Units = ContractReadWork.Add(reads.Units, units);
                 reads.Read = ContractReadWork.Add(reads.Read, units);
-                if (!string.IsNullOrEmpty(changed)) ReadsOfOne(sender, changed, reads).Times = MostTimesRead;
+                if (!string.IsNullOrEmpty(changed)) ReadsOfOne(sender, changed, reads).Heights = MostHeightsRead + 1;
             }
         }
 
@@ -254,13 +276,17 @@ namespace VerifiedXCore.Trillium
             return tx;
         }
 
-        /// <summary>One judgement of the transaction has read <paramref name="now"/> units, <paramref name="before"/> of them counted already.</summary>
-        private static void Charge(string sender, string hash, long before, long now)
+        /// <summary>
+        /// One judgement of the transaction, at <paramref name="height"/>, has read <paramref name="now"/> units, <paramref name="before"/>
+        /// of them counted already.
+        /// </summary>
+        private static void Charge(string sender, string hash, long height, long before, long now)
         {
             lock (Tally)
             {
                 var reads = ReadsOf(sender);
                 var tx = ReadsOfOne(sender, hash, reads);
+                if (before == 0 && height > tx.Height) (tx.Height, tx.Times, tx.Heights) = (height, 0, tx.Heights + 1);
                 if (before == 0) tx.Times++;
                 reads.Read = ContractReadWork.Add(reads.Read, now - before);
                 if (now <= tx.Charged) return;
@@ -279,7 +305,7 @@ namespace VerifiedXCore.Trillium
                 if (Senders.TryGet(read.Sender, out var reads) && reads.Since == read.Since)
                     reads.Units = Math.Max(0, reads.Units - read.Charged);
                 read.Charged = 0;
-                read.Times = 0;
+                (read.Height, read.Times, read.Heights) = (-1, 0, 0);
             }
         }
 
