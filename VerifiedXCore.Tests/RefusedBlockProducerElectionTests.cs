@@ -39,6 +39,8 @@ namespace VerifiedXCore.Tests
         private readonly bool _priorSynced = Globals.IsChainSynced, _priorCaster = Globals.IsBlockCaster;
         private readonly string _priorAddress = Globals.ValidatorAddress, _priorChainRef = BlockchainData.ChainRef;
         private readonly long _priorCert = Globals.CertEnforceHeight, _priorSpecial = Globals.SpecialBlockHeight;
+        private readonly long _priorChain = Globals.MembershipChainHeight, _priorVree = Globals.VreeActivationHeight;
+        private readonly string _priorAnchor = Globals.MembershipAnchorRecordHash;
         private readonly ConcurrentBag<Peers> _priorCasters = Globals.BlockCasters;
         private readonly ConcurrentDictionary<string, NetworkValidator> _priorValidators = Globals.NetworkValidators;
         private readonly IHttpClientFactory _priorFactory = Globals.HttpClientFactory;
@@ -73,6 +75,11 @@ namespace VerifiedXCore.Tests
             Globals.NetworkValidators = _priorValidators;
             Globals.BlockCasters = _priorCasters;
             Globals.SpecialBlockHeight = _priorSpecial;
+            Globals.MembershipChainHeight = _priorChain;
+            Globals.MembershipAnchorRecordHash = _priorAnchor;
+            Globals.VreeActivationHeight = _priorVree;
+            MembershipChain.ResetForTests();
+            VreeElection.ClearCachesForTests();
             Globals.CertEnforceHeight = _priorCert;
             Globals.ValidatorAddress = _priorAddress;
             Globals.IsBlockCaster = _priorCaster;
@@ -106,7 +113,7 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>The producer's next block; <paramref name="kind"/> names its one fault. It is its own hash and carries its merkle root's transactions.</summary>
-        private VfxBlock Block(V by, string kind)
+        private VfxBlock Block(V by, string kind, Action<VfxBlock>? shape = null)
         {
             var height = Globals.LastBlock.Height + 1;
             var prev = kind == "another-predecessor" ? new string('a', 64) : kind == "no-predecessor" ? "0" : Globals.LastBlock.Hash;
@@ -133,6 +140,7 @@ namespace VerifiedXCore.Tests
                 NumOfTx = txs.Count + (kind == "another-count" ? 1 : 0),
                 ValidatorAnswer = ProofUtility.ComputeVrf(by.Pub, height, prev).ProofHash,
             };
+            shape?.Invoke(block);
             block.MerkleRoot = block.MerkleRootOf();
             block.Hash = block.GetBlockHash();
             block.ValidatorSignature = kind == "no-signature" ? null! : kind == "anothers-signature"
@@ -222,7 +230,7 @@ namespace VerifiedXCore.Tests
             Assert.Null(draft);
             Assert.False(ProofUtility.WasServedByItsProducer(block));
             // Only a refusal for this node's own tip or clock is left out of what is counted against the producer's reachability.
-            Assert.Equal(kind is "stamped-ahead" or "another-predecessor", ProofUtility.NotTakenForThisNodesTipOrClock(_first.Address, height));
+            Assert.Equal(kind is "stamped-ahead" or "another-predecessor", ProofUtility.NotTakenOnThisNodesAccount(_first.Address, height));
             Assert.Equal(kind is not ("stamped-ahead" or "another-predecessor"), BlockcasterNode.CountsAgainstCandidate(Globals.NetworkValidators[_first.Address], _first.Address, height));
             // Agreed on by the casters all the same, it has served this caster no block.
             await BlockcasterNode.SettleAgreedRoundAsync(height, _first.Address, _first.Address, draft, ProducerIp);
@@ -257,6 +265,162 @@ namespace VerifiedXCore.Tests
 
             Assert.False(BlockValidatorService.WasRefusedForItsContents(block.Height, block.Hash));
             Assert.Null(ProofUtility.ProducerIneligibility(_first.Address, block.Height));
+        }
+
+        // ── What a copy carries outside its hash ───────────────────────────────────────────────────────────────
+
+        private static CasterMembershipRecord Record(long seq, long effective, string prev, string change, params V[] members)
+        {
+            var r = new CasterMembershipRecord
+            {
+                RecordSeq = seq, EffectiveFromHeight = effective, PrevRecordHash = prev, ChangeType = change,
+                Casters = members.Select((m, i) => new CasterInfo { Address = m.Address, PeerIP = $"10.8.0.{i + 1}", PublicKey = m.Pub }).OrderBy(c => c.Address, StringComparer.Ordinal).ToList(),
+            };
+            r.RecordHash = CasterMembershipStore.ComputeRecordHash(r);
+            return r;
+        }
+
+        private static void Hold(CasterMembershipRecord r)
+        {
+            DbContext.DB_Config!.GetCollection<CasterMembershipRecord>("rsrv_caster_membership").Upsert(r.RecordSeq, r);
+            CasterMembershipStore.InvalidateCache();
+        }
+
+        /// <summary>
+        /// Below the membership chain height a run of records is no part of a block: its hash does not cover one. A block
+        /// refused for what it carries leaves its producer out whether the copy served has one or not.
+        /// </summary>
+        [Theory]
+        [InlineData("contract-call-names-nothing", "empty")]
+        [InlineData("contract-call-names-nothing", "a-record")]
+        [InlineData("amounts-past-a-decimal", "empty")]
+        [InlineData("unsigned-transfer", "empty")]
+        [InlineData("unsigned-transfer", "a-record")]
+        public async Task ABlockRefusedForWhatItCarries_ServedWithARunBelowTheChainsHeight_LeavesItsProducerOut(string kind, string run)
+        {
+            await StartElection();
+            var tip = Globals.LastBlock.Height;
+            var height = tip + 1;
+            Assert.True(height < Globals.MembershipChainHeight);
+            var block = Block(_first, kind);
+            var hash = block.Hash;
+            block.MembershipRun = run == "empty" ? new List<CasterMembershipRecord>() : new List<CasterMembershipRecord> { Record(3, 1, "prev", "Promotion", _caster) };
+            Assert.Equal(hash, block.GetBlockHash());
+            Globals.HttpClientFactory = new Producer(block);
+
+            var (served, draft) = await ProofUtility.VerifyValAvailability(ProducerIp, _first.Address, height);
+            Assert.True(served && draft!.MembershipRun != null, "the copy is taken as it was served");
+            await BlockcasterNode.SettleAgreedRoundAsync(height, _first.Address, _first.Address, draft, ProducerIp);
+
+            Assert.Equal(tip, Globals.LastBlock.Height);
+            Assert.True(ProofUtility.ProducedARefusedBlockAt(_first.Address, height));
+            Assert.Equal(_second.Address, await Elected());
+        }
+
+        /// <summary>A sound block served with such a run is the same block: it is taken and committed.</summary>
+        [Fact]
+        public async Task ASoundBlock_ServedWithARunBelowTheChainsHeight_IsCommitted()
+        {
+            await StartElection();
+            var height = Globals.LastBlock.Height + 1;
+            var block = Block(_first, "sound");
+            block.MembershipRun = new List<CasterMembershipRecord>();
+            Globals.HttpClientFactory = new Producer(block);
+
+            var (served, draft) = await ProofUtility.VerifyValAvailability(ProducerIp, _first.Address, height);
+            Assert.True(served);
+            await BlockcasterNode.SettleAgreedRoundAsync(height, _first.Address, _first.Address, draft, ProducerIp);
+
+            Assert.Equal(height, Globals.LastBlock.Height);
+        }
+
+        /// <summary>
+        /// From the membership chain height the run is under the block's hash, so two copies that differ in it are two blocks:
+        /// a copy passed on with another run is not the copy its producer served.
+        /// </summary>
+        [Fact]
+        public async Task FromTheChainsHeight_ACopyWithAnotherRun_IsNotTheCopyItsProducerServed()
+        {
+            await StartElection();
+            var height = Globals.LastBlock.Height + 1;
+            var block = Block(_first, "sound");
+            ProofUtility.NoteServedByProducer(block);
+            block.MembershipRun = new List<CasterMembershipRecord> { Record(3, 1, "prev", "Promotion", _caster) };
+
+            Assert.True(ProofUtility.WasServedByItsProducer(block)); // below the height: the same copy with the run as without
+            Globals.MembershipChainHeight = height;
+            Assert.False(ProofUtility.WasServedByItsProducer(block)); // from it: another copy than the one served without the run
+            ProofUtility.NoteServedByProducer(block);
+            Assert.True(ProofUtility.WasServedByItsProducer(block));
+        }
+
+        /// <summary>
+        /// A producer's draft carries no election record: the record is outside the block's hash, and the casters put on the
+        /// one they hold. A sound block served with a record nobody can judge or that is no record is taken without it and committed.
+        /// </summary>
+        [Theory]
+        [InlineData("extends-a-record-nobody-holds")]
+        [InlineData("empty")]
+        [InlineData("no-casters")]
+        public async Task ASoundBlockServedWithARecordThatIsNotValidHere_IsTakenWithoutIt_AndCommitted(string record)
+        {
+            await StartElection();
+            Globals.VreeActivationHeight = 1;
+            var height = Globals.LastBlock.Height + 1;
+            var block = Block(_first, "sound");
+            var made = Record(1_000_000, height, new string('a', 64), VreeElection.EmergencyElectionChangeType, _first);
+            made.EpochHash = Globals.LastBlock.Hash;
+            made.RecordHash = CasterMembershipStore.ComputeRecordHash(made);
+            if (record == "no-casters") made.Casters = null!;
+            block.MembershipRecord = record == "empty" ? new CasterMembershipRecord() : made;
+            Assert.Equal(record == "extends-a-record-nobody-holds" ? VreeElection.CarriedVerdict.CannotJudge : VreeElection.CarriedVerdict.Invalid, VreeElection.JudgeCarried(block));
+            Globals.HttpClientFactory = new Producer(block);
+
+            var (served, draft) = await ProofUtility.VerifyValAvailability(ProducerIp, _first.Address, height);
+            Assert.True(served);
+            Assert.Null(draft!.MembershipRecord);
+            await BlockcasterNode.SettleAgreedRoundAsync(height, _first.Address, _first.Address, draft, ProducerIp);
+
+            Assert.True(height == Globals.LastBlock.Height, string.Join(", ", BlockDiagnostics.RollbackSnapshot().TakeLast(3).Select(r => $"{r.Location} {r.Message}")));
+        }
+
+        /// <summary>
+        /// The block that starts the membership chain carries the records in force. A caster that holds an election or reset
+        /// the block's run leaves out does not certify it, so it does not take it at the fetch and elects the next producer.
+        /// The producer may simply not hold that record: nothing is kept or counted against it. A caster that does not hold
+        /// the later record takes the block.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task TheBlockThatStartsTheMembershipChain_WithoutARecordThisCasterHolds_IsNotTakenAtTheFetch(bool holdsTheLaterRecord)
+        {
+            await StartElection();
+            var tip = Globals.LastBlock.Height;
+            var height = tip + 1;
+            var anchor = Record(3, 50, "prev", "Promotion", _caster, _first, _second);
+            var reset = Record(4, 60, anchor.RecordHash, CasterMembershipStore.BootstrapResetChangeType, _caster, _first, _second);
+            Hold(anchor);
+            if (holdsTheLaterRecord) Hold(reset);
+            Globals.MembershipChainHeight = height;
+            Globals.MembershipAnchorRecordHash = anchor.RecordHash;
+            MembershipChain.ResetForTests();
+            ProofUtility.ClearProofGenerationCache();
+            var block = Block(_first, "sound", b => b.MembershipRun = new List<CasterMembershipRecord> { anchor });
+            Assert.Equal(holdsTheLaterRecord, MembershipChain.ActivationSigningRefusal(block) != null);
+            Globals.HttpClientFactory = new Producer(block);
+
+            Assert.Equal(_first.Address, await Elected());
+            var (served, draft) = await ProofUtility.VerifyValAvailability(ProducerIp, _first.Address, height);
+
+            Assert.Equal(!holdsTheLaterRecord, served);
+            if (!holdsTheLaterRecord) return;
+            Assert.False(BlockcasterNode.CountsAgainstCandidate(Globals.NetworkValidators[_first.Address], _first.Address, height));
+            await BlockcasterNode.SettleAgreedRoundAsync(height, _first.Address, _first.Address, draft, ProducerIp);
+            Assert.Equal(tip, Globals.LastBlock.Height);
+            Assert.Equal(_second.Address, await Elected());
+            Assert.False(BlockValidatorService.WasRefusedForItsContents(height, block.Hash));
+            Assert.Null(ProofUtility.ProducerIneligibility(_first.Address, height));
         }
 
         // ── A block that is not the elected producer's own for the height ──────────────────────────────────────
@@ -379,7 +543,7 @@ namespace VerifiedXCore.Tests
 
             var (served, draft) = await ProofUtility.VerifyValAvailability(ProducerIp, _first.Address, height);
             Assert.True(served);
-            Assert.False(ProofUtility.NotTakenForThisNodesTipOrClock(_first.Address, height));
+            Assert.False(ProofUtility.NotTakenOnThisNodesAccount(_first.Address, height));
             Assert.True(ProofUtility.WasServedByItsProducer(draft));
             await BlockcasterNode.SettleAgreedRoundAsync(height, _first.Address, _first.Address, draft, ProducerIp);
 

@@ -927,7 +927,7 @@ namespace VerifiedXCore.Utilities
             // changes (a fail count, the proof cache, a cached height, a served block) is changed after it.
             using var budget = budgetMs > 0 ? new CancellationTokenSource(budgetMs) : null;
             var ct = budget?.Token ?? CancellationToken.None;
-            _notTakenForThisNodesTipOrClock = null; // what an earlier check found says nothing about this one
+            _notTakenOnThisNodesAccount = null; // what an earlier check found says nothing about this one
             var result = await VerifyWinnerAvailabilityAtProducer(winningProof, nextBlock, ct);
             if (!result.Item1 && ct.IsCancellationRequested)
                 CasterLogUtility.Log($"VERIFY: candidate {winningProof.Address} did not serve a block for {nextBlock} within {budgetMs}ms — candidate skipped.", "VERIFY");
@@ -1149,15 +1149,30 @@ namespace VerifiedXCore.Utilities
             return null;
         }
 
-        /// <summary>The producer whose block the last fetch did not take for this node's tip or clock, and the height asked for.</summary>
-        private static (string Producer, long Height)? _notTakenForThisNodesTipOrClock;
+        /// <summary>
+        /// A fetched block keeps an election record only when that record is valid for it here. The record is outside the
+        /// block's hash and a producer's draft carries none: a caster puts the record it holds on the block it certifies
+        /// (VreeElection.AttachRecord), and only where the block has none. One that is not valid, or that this node cannot
+        /// judge, is taken off, so the block is certified and judged as its producer made it.
+        /// </summary>
+        internal static void KeepOnlyAValidRecord(Block block)
+        {
+            if (block.MembershipRecord == null) return;
+            try { if (VreeElection.JudgeCarried(block) == VreeElection.CarriedVerdict.Valid) return; }
+            catch (Exception) { } // a record that cannot be read is not valid
+            block.MembershipRecord = null;
+        }
+
+        /// <summary>The producer whose block the last fetch did not take for this node's tip, clock or records, and the height asked for.</summary>
+        private static (string Producer, long Height)? _notTakenOnThisNodesAccount;
 
         /// <summary>
         /// Whether the block <paramref name="producer"/> last served for <paramref name="height"/> was not taken because of
-        /// this node's tip or clock. Such a fetch is no failure of the producer's: it is not counted against its reachability.
+        /// this node's tip, its clock or the membership records it holds. Such a fetch is no failure of the producer's: it is
+        /// not counted against its reachability.
         /// </summary>
-        internal static bool NotTakenForThisNodesTipOrClock(string? producer, long height) =>
-            _notTakenForThisNodesTipOrClock is { } last && last.Producer == producer && last.Height == height;
+        internal static bool NotTakenOnThisNodesAccount(string? producer, long height) =>
+            _notTakenOnThisNodesAccount is { } last && last.Producer == producer && last.Height == height;
 
         /// <summary>
         /// The copy of each recent block its producer served this node itself (fetched from the producer, or crafted here):
@@ -1186,8 +1201,9 @@ namespace VerifiedXCore.Utilities
             }));
             // Each carried membership record whole, its body too: the block hash covers a record's sequence, hash and
             // signatures only, and the contents check judges its body, so a copy with another body under the same hash is
-            // another copy.
-            text.Append(JsonConvert.SerializeObject(block.MembershipRun));
+            // another copy. Below the membership chain height a run is no part of the block (its hash does not cover one
+            // and validation takes it off), so a copy is the same copy with or without one.
+            text.Append(JsonConvert.SerializeObject(block.Height >= Globals.MembershipChainHeight ? block.MembershipRun : null));
             foreach (var t in block.Transactions ?? new List<Transaction>())
                 text.Append(JsonConvert.SerializeObject(new object?[]
                 {
@@ -1237,7 +1253,7 @@ namespace VerifiedXCore.Utilities
 
                     if (ct.IsCancellationRequested)
                         return (false, null);
-                    _notTakenForThisNodesTipOrClock = null; // set again below only by the block this fetch is served
+                    _notTakenOnThisNodesAccount = null; // set again below only by the block this fetch is served
                     var cleanIP = ip.Replace("::ffff:", "");
 
                     // FIX C: Version gate for block-crafting validators too.
@@ -1340,12 +1356,23 @@ namespace VerifiedXCore.Utilities
                             }
                             // Nor has one that serves a block this node refuses before it reads a transaction (FetchedBlockRefusal).
                             var notTaken = FetchedBlockRefusal(block, out var thisNodes);
-                            _notTakenForThisNodesTipOrClock = thisNodes ? (winningAddress, nextBlock) : null;
+                            _notTakenOnThisNodesAccount = thisNodes ? (winningAddress, nextBlock) : null;
                             if (notTaken != null)
                             {
                                 CasterLogUtility.Log($"BlockFetch reason: {winningAddress} at {cleanIP} — VerifyBlock {nextBlock} served a block that {notTaken}.", "BLOCKFETCH");
                                 return (false, null);
                             }
+
+                            // Nor is the block that starts the membership chain taken with a run this caster does not certify
+                            // (MembershipChain.ActivationSigningRefusal): that goes by the records this node holds, and its
+                            // producer may hold others, so nothing is kept or counted against it.
+                            if (MembershipChain.ActivationSigningRefusal(block) is { } notCertified)
+                            {
+                                _notTakenOnThisNodesAccount = (winningAddress, nextBlock);
+                                CasterLogUtility.Log($"BlockFetch reason: {winningAddress} at {cleanIP} — VerifyBlock {nextBlock} served a block this caster does not certify: {notCertified}.", "BLOCKFETCH");
+                                return (false, null);
+                            }
+                            KeepOnlyAValidRecord(block);
 
                             if (ct.IsCancellationRequested)
                                 return (false, null); // served after the budget: not recorded as served

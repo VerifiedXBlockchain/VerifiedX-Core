@@ -192,6 +192,25 @@ namespace VerifiedXCore.Tests
             Assert.Equal(Height, (await Fetch(restarting))?.Height);
         }
 
+        /// <summary>
+        /// A copy from a caster keeps an election record only when the record is valid for the block here: the record is
+        /// outside the block's hash, so the copy is the same block with or without it, and it is taken without it.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ACopyWithARecordThatIsNotValidHere_IsTakenFromACasterWithoutIt(bool restarting)
+        {
+            var copy = ServedBlockSigner.Sign(new Block { Height = Height, PrevHash = Globals.LastBlock.Hash, Hash = new string('c', 64), Transactions = new System.Collections.Generic.List<Transaction>() });
+            copy.MembershipRecord = new CasterMembershipRecord();
+            Serving(Newtonsoft.Json.JsonConvert.SerializeObject(copy));
+
+            var block = await Fetch(restarting);
+
+            Assert.Equal(Height, block?.Height);
+            Assert.Null(block!.MembershipRecord);
+        }
+
         /// <summary>A block of the round's height by its winner, as a caster serves it, with <paramref name="entries"/> entries of <c>{}</c> in a list.</summary>
         private static string Padded(string list, int entries) =>
             "{\"Height\":" + Height + ",\"Validator\":\"xWinner\",\"Hash\":\"" + new string('c', 64) + "\",\"" + list + "\":["

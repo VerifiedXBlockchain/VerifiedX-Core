@@ -112,7 +112,7 @@ namespace VerifiedXCore.Services
                     // the winner itself, ProofUtility.FetchedBlockRefusal); another caster may hold a sound one.
                     // Nor is a block of another height than the one asked for.
                     if (block != null)
-                        return block.Height == blockHeight && ProofUtility.FetchedBlockRefusal(block, out _) == null ? block : null;
+                        return Taken(block, blockHeight);
                 }
                 catch
                 {
@@ -121,6 +121,15 @@ namespace VerifiedXCore.Services
             }
 
             return null;
+        }
+
+        /// <summary>The block a caster answered with when it is taken (of the height asked for, and not refused as fetched), keeping an election record only when it is valid here; else null.</summary>
+        private static Block? Taken(Block block, long blockHeight)
+        {
+            if (block.Height != blockHeight || ProofUtility.FetchedBlockRefusal(block, out _) != null)
+                return null;
+            ProofUtility.KeepOnlyAValidRecord(block);
+            return block;
         }
 
         private static async Task<Block?> GetBlockLegacyAsync(string baseUri, long blockHeight, CancellationToken cancel)
@@ -132,7 +141,7 @@ namespace VerifiedXCore.Services
                     return null;
                 var block = JsonConvert.DeserializeObject<Block>(responseBody, JsonSecurityHelper.PeerObjectSettings);
                 BlockStaging.TrimCertificate(block);
-                return block != null && block.Height == blockHeight && ProofUtility.FetchedBlockRefusal(block, out _) == null ? block : null;
+                return block != null ? Taken(block, blockHeight) : null;
             }
             catch
             {

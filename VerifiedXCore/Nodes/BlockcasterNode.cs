@@ -4548,11 +4548,11 @@ namespace VerifiedXCore.Nodes
 
         /// <summary>
         /// Whether a candidate's failed check at <paramref name="height"/> is counted against it. One that failed only
-        /// because the block it served is not on this node's tip, or is stamped ahead of this node's clock, is not: the
-        /// candidate answered, and the tip or the clock may be this node's.
+        /// because the block it served is not on this node's tip, is stamped ahead of this node's clock, or starts the
+        /// membership chain without a record this node holds, is not: the candidate answered, and the difference may be this node's.
         /// </summary>
         internal static bool CountsAgainstCandidate(NetworkValidator? candidate, string? address, long height) =>
-            candidate != null && !ProofUtility.NotTakenForThisNodesTipOrClock(address, height);
+            candidate != null && !ProofUtility.NotTakenOnThisNodesAccount(address, height);
 
         /// <summary>The agreed winners this caster got no block from at one height: that height, and their addresses.</summary>
         private static (long Height, HashSet<string> Winners) _undeliveredWinners = (-1, new HashSet<string>(StringComparer.Ordinal));
