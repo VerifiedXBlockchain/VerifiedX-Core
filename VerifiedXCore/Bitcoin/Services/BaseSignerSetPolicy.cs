@@ -105,10 +105,6 @@ namespace VerifiedXCore.Bitcoin.Services
             var set = VerifiedXCore.Services.ValidatorSeats.SetInForceAt(changePoint + 1);
             if (set == null) return null;
             var members = new HashSet<string>(set.Members, StringComparer.Ordinal);
-            // From SeatReturnsUnpacedHeight less those that came back while the list keeps the seats of an outage that came when
-            // they were not in P (ValidatorSeatRow.OffBaseListFromHeight): they are on it once it keeps none.
-            if (changePoint >= Globals.SeatReturnsUnpacedHeight)
-                members.ExceptWith(VerifiedXCore.Services.ValidatorSeats.AllRows().Where(r => r.OffBaseListFromHeight != null).Select(r => r.Address));
             // From BaseListReferenceRuleHeight a seat that has left is off the target at its exit point (an S3C leaver too):
             // its hold covers the time its removal takes on the contract, not a place on the list. Kept on the target, the
             // departed addresses counted in the contract's thresholds, so a coalition under a third of P held its veto.

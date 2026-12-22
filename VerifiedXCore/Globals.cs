@@ -1826,8 +1826,7 @@ namespace VerifiedXCore
         /// new stake into P. Before it a returning seat took a new seat's place in the pace, so four seats that fell silent and
         /// came back in turn kept every new seat out. New seats enter in the order they queued, not in the order their bonds
         /// aged, and a seat whose exit time has run out queues behind those already waiting. The places in P count the seats
-        /// that may come back. The Base list keeps only the seats an outage suspended from outside P, and while it does it takes
-        /// no seat that was not in P as the outage came. Unset (long.MaxValue) on mainnet and testnet.
+        /// that may come back. Unset (long.MaxValue) on mainnet and testnet.
         /// </summary>
         public static long SeatReturnsUnpacedHeight = long.MaxValue;
         public const long SeatReturnsUnpacedTestnetHeight = long.MaxValue;
