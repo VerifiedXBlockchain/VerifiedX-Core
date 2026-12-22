@@ -30,7 +30,7 @@ namespace VerifiedXCore.Tests
             (Globals.ContractTextReadCountHeight, Globals.StoredReadOncePerBlockHeight, Globals.StoredBodyReadCountHeight, Globals.StoredReadBudgetHeight,
              Globals.VbtcV1RetirementHeight, Globals.ContractBlockReadBudgetHeight, Globals.MaxBlockContractReadWork, Globals.ContractReadLimitsHeight,
              Globals.ContractRunLimitsHeight, Globals.RewriteRuleTypesHeight, Globals.RoyaltyRewriteRulesHeight);
-        private readonly (int, long, long) _limits = (ContractAdmissionReads.PlaceWaitMs, ContractAdmissionReads.MostUnitsPerSender, Globals.VbtcVaultTxSizeHeight);
+        private readonly (int, long, long, int) _limits = (ContractAdmissionReads.PlaceWaitMs, ContractAdmissionReads.MostUnitsPerSender, Globals.VbtcVaultTxSizeHeight, ContractAdmissionReads.MostWaiting);
 
         public ContractAdmissionReadsTests()
         {
@@ -44,7 +44,7 @@ namespace VerifiedXCore.Tests
         public override void Dispose()
         {
             SmartContractMain.DecompileForTests = null;
-            (ContractAdmissionReads.PlaceWaitMs, ContractAdmissionReads.MostUnitsPerSender, Globals.VbtcVaultTxSizeHeight) = _limits;
+            (ContractAdmissionReads.PlaceWaitMs, ContractAdmissionReads.MostUnitsPerSender, Globals.VbtcVaultTxSizeHeight, ContractAdmissionReads.MostWaiting) = _limits;
             (Globals.ContractTextReadCountHeight, Globals.StoredReadOncePerBlockHeight, Globals.StoredBodyReadCountHeight, Globals.StoredReadBudgetHeight,
              Globals.VbtcV1RetirementHeight, Globals.ContractBlockReadBudgetHeight, Globals.MaxBlockContractReadWork, Globals.ContractReadLimitsHeight,
              Globals.ContractRunLimitsHeight, Globals.RewriteRuleTypesHeight, Globals.RoyaltyRewriteRulesHeight) = _prior;
@@ -344,7 +344,7 @@ namespace VerifiedXCore.Tests
             };
             var verdicts = await Task.WhenAll(mints.Select(m => Task.Run(() => TransactionValidatorService.VerifyTX(m))));
             Assert.All(verdicts, v => Assert.True(v.Item1, v.Item2));
-            Assert.InRange(most, 1, 2 * ContractAdmissionReads.Places); // the dispatch reads a mint's own body once more, outside its place
+            Assert.InRange(most, 1, ContractAdmissionReads.Places);
 
             ContractAdmissionReads.PlaceWaitMs = 20;
             var held = new List<ContractAdmissionReads>();
@@ -352,7 +352,7 @@ namespace VerifiedXCore.Tests
             {
                 for (var i = 0; i < ContractAdmissionReads.Places; i++)
                 {
-                    held.Add(ContractAdmissionReads.For(mints[0], admission: true, Tip + 1)!);
+                    held.Add(ContractAdmissionReads.For(mints[0], admission: true, Tip + 1, out _)!);
                     await held[^1].EnterAsync();
                 }
                 var busy = await Assert.ThrowsAsync<NodeStateFaultException>(() => TransactionValidatorService.VerifyTX(mints[1]));
@@ -363,6 +363,133 @@ namespace VerifiedXCore.Tests
             }
             finally { held.ForEach(h => h.Dispose()); }
             Assert.True((await TransactionValidatorService.VerifyTX(mints[1])).Item1);
+        }
+
+        /// <summary>A body whose feature list is so long that a read of it is stopped by a limit.</summary>
+        private static string TooLongToRead(string uid, V owner)
+        {
+            var source = NEW29_ContractCodeTests.Source(WithRoyalty(uid, owner, "grown")).Replace("\r\n", "\n");
+            var at = source.IndexOf("let Features = ", StringComparison.Ordinal);
+            Assert.True(at >= 0);
+            return Pack(source[..at] + "var Features = \"1\"\n" + string.Concat(Enumerable.Repeat("Features = Features + \":\" + Features\n", 8)) + source[(source.IndexOf('\n', at) + 1)..]);
+        }
+
+        /// <summary>
+        /// Reading whether a contract is a vault takes a place too, wherever it is first asked: with every place taken, nothing
+        /// is read for a lock that names one; and locks offered together have their contracts read a few at a time.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)] // older vaults are frozen: the first rule on the transaction asks whether the contract is one
+        public async Task WhetherAContractIsAVault_IsReadInAPlaceToo(bool frozen)
+        {
+            await Start();
+            if (frozen) Globals.BitcoinAttestationHeight = 1;
+            V owner = Casters[0], stranger = Casters[1];
+            var locks = Enumerable.Range(0, 12).Select(i => { var uid = NewUid(); Stored(uid, Plain(uid, owner), owner); return Lock(uid, stranger, $"p{frozen}{i}"); }).ToList();
+            var (together, most, reads) = (0, 0, 0);
+            var gate = new object();
+            SmartContractMain.DecompileForTests = _ =>
+            {
+                lock (gate) { reads++; most = Math.Max(most, ++together); }
+                Thread.Sleep(20);
+                lock (gate) together--;
+            };
+            var held = await EveryPlaceTaken();
+            ContractAdmissionReads.PlaceWaitMs = 20;
+            try
+            {
+                await Assert.ThrowsAsync<NodeStateFaultException>(() => TransactionValidatorService.VerifyTX(locks[0]));
+                Assert.Equal(0, reads);
+            }
+            finally { held.ForEach(h => h.Dispose()); }
+
+            ContractAdmissionReads.PlaceWaitMs = 20_000;
+            var verdicts = await Task.WhenAll(locks.Select(l => Task.Run(() => TransactionValidatorService.VerifyTX(l))));
+            Assert.All(verdicts, v => Assert.Contains("is not a vBTC V2 contract", v.Item2));
+            Assert.InRange(reads, 12, 24);
+            Assert.InRange(most, 1, ContractAdmissionReads.Places);
+        }
+
+        private static async Task<List<ContractAdmissionReads>> EveryPlaceTaken()
+        {
+            var held = new List<ContractAdmissionReads>();
+            for (var i = 0; i < ContractAdmissionReads.Places; i++)
+            {
+                var (by, uid) = (NewKey(), NewUid());
+                held.Add(ContractAdmissionReads.For(Mint(uid, Plain(uid, by), by), admission: true, Tip + 1, out _)!);
+                await held[^1].EnterAsync();
+            }
+            return held;
+        }
+
+        /// <summary>A read that a limit stops, and one that only tells whether a contract is a vault, are counted for their sender as they were done.</summary>
+        [Fact]
+        public async Task AReadThatWasStopped_AndOneNoRuleCounts_UseUpTheSendersAllowance()
+        {
+            await Start();
+            V owner = Casters[0], stranger = Casters[1];
+            string big = NewUid(), nft = NewUid();
+            Stored(big, TooLongToRead(big, owner), owner);
+            Stored(nft, Padded(Plain(nft, owner), 400_000), owner);
+            var (ok, why) = await TransactionValidatorService.VerifyTX(Call("Burn()", TransactionType.NFT_BURN, big, null, owner, owner.Address));
+            Assert.False(ok);
+            Assert.Contains("costs more to read than a contract may", why);
+            Assert.True(ContractAdmissionReads.UnitsOf(owner.Address) > 1_000_000, $"{ContractAdmissionReads.UnitsOf(owner.Address)}");
+
+            var reads = CountReads();
+            Assert.Contains("is not a vBTC V2 contract", (await TransactionValidatorService.VerifyTX(Lock(nft, stranger, "counted"))).Item2);
+            Assert.Equal(2, reads.Values.Sum());
+            Assert.True(ContractAdmissionReads.UnitsOf(stranger.Address) > 2 * 400_000, $"{ContractAdmissionReads.UnitsOf(stranger.Address)}");
+        }
+
+        /// <summary>
+        /// The next place goes to the sender least is read for: one offered after many of another sender's is read after the first
+        /// of them, not the last. With the line full, the one that would be read last gives way at once, not the newcomer.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ManyTransactionsOfOneSender_DoNotKeepAnothersWaiting(bool lineFull)
+        {
+            await Start();
+            V many = Casters[0], other = Casters[1];
+            VfxTx MintBy(V by) { var uid = NewUid(); return Mint(uid, Plain(uid, by), by); }
+            var (theirs, last) = (Enumerable.Range(0, 8).Select(_ => MintBy(many)).ToList(), MintBy(other));
+            Assert.True((await TransactionValidatorService.VerifyTX(MintBy(many))).Item1); // some was read for it lately
+            var order = new List<string>();
+            var held = await EveryPlaceTaken();
+            ContractAdmissionReads.PlaceWaitMs = 60_000;
+            var judged = new Dictionary<string, Task<(bool, string)>>();
+            async Task Offer(VfxTx tx, int waiting)
+            {
+                judged[tx.Hash] = Task.Run(async () =>
+                {
+                    var verdict = await TransactionValidatorService.VerifyTX(tx);
+                    lock (order) order.Add(tx.Hash);
+                    return verdict;
+                });
+                for (var i = 0; i < 500 && ContractAdmissionReads.WaitingForTests != waiting; i++) await Task.Delay(10);
+                Assert.Equal(waiting, ContractAdmissionReads.WaitingForTests);
+            }
+            try
+            {
+                for (var i = 0; i < theirs.Count; i++) await Offer(theirs[i], i + 1);
+                if (lineFull)
+                {
+                    ContractAdmissionReads.MostWaiting = theirs.Count;
+                    await Offer(last, theirs.Count);
+                    var gaveWay = await Assert.ThrowsAsync<NodeStateFaultException>(() => judged[theirs[^1].Hash]);
+                    Assert.Contains("send the transaction again shortly", gaveWay.Message);
+                    judged.Remove(theirs[^1].Hash);
+                }
+                else await Offer(last, theirs.Count + 1);
+                held[0].Dispose(); // one place, for the rest of the test
+                var verdicts = await Task.WhenAll(judged.Values);
+                Assert.All(verdicts, v => Assert.True(v.Item1, v.Item2));
+                Assert.InRange(order.IndexOf(last.Hash), 0, 1);
+            }
+            finally { held.ForEach(h => h.Dispose()); }
         }
     }
 }

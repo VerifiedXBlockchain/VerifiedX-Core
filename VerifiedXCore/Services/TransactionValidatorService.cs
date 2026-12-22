@@ -519,6 +519,14 @@ namespace VerifiedXCore.Services
                     return (txResult, contractsNamedRefusal);
             }
 
+            // From here rules may read the contract code the transaction carries or names. At admission they do so in their turn,
+            // and within what this node reads for one sender's refused transactions: in the place taken further down, once every
+            // check that reads none has passed, or here already where a rule may first have to read whether a contract the
+            // transaction names is a vault. The sender has signed it: its hash and signature were checked just above.
+            var admission = blockHeight == null && !blockVerify && !blockDownloads;
+            using var admissionReads = VerifiedXCore.Trillium.ContractAdmissionReads.For(txRequest, admission, dataReaderHeight, out var vaultChecks);
+            if (vaultChecks) await admissionReads!.EnterAsync();
+
             // NEW-10: contract UIDs are exact (creation format; references equal the stored record's UID).
             var contractUidError = LedgerIntegrityRules.ContractUids(txRequest, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1));
             if (contractUidError != null)
@@ -835,11 +843,7 @@ namespace VerifiedXCore.Services
                 return (txResult, TX_ALREADY_SENT_REASON);
             }
 
-            // From here rules read the contract code the transaction carries or names, up to the function dispatch. At
-            // admission they do so in their turn, and within what this node reads for one sender's refused transactions. The
-            // sender has signed it: the hash and signature of every transaction that gets here were checked above.
-            var admission = blockHeight == null && !blockVerify && !blockDownloads;
-            using var admissionReads = VerifiedXCore.Trillium.ContractAdmissionReads.For(txRequest, admission, dataReaderHeight);
+            // From here to the function dispatch the rules read the contract code the transaction carries or names.
             if (admissionReads != null) await admissionReads.EnterAsync();
 
             // vBTC V2 vault transactions may be larger from VbtcVaultTxSizeHeight (see LedgerIntegrityRules.MaxTxSizeBytes);
@@ -973,7 +977,15 @@ namespace VerifiedXCore.Services
                 if (v1CreationError != null)
                     return (txResult, v1CreationError);
             }
-            admissionReads?.Leave(); // the dispatch below can wait on the network
+            // The dispatch below reads a creation's, a sold contract's or a V1 contract's code in the same place. The others can
+            // wait on the network there, and have only to know whether the contracts they name are vaults: asked here, and kept.
+            if (admissionReads != null && !LedgerIntegrityRules.DispatchReadsContractCode(txRequest, dataReaderHeight))
+            {
+                if (LedgerIntegrityRules.DispatchAsksWhetherVaults(txRequest, dataReaderHeight))
+                    foreach (var named in LedgerIntegrityRules.VaultChecksToRead(txRequest))
+                        Bitcoin.Services.VBTCService.IsVbtcV2ContractHeader(named);
+                admissionReads.Leave();
+            }
 
             if (txRequest.TransactionType != TransactionType.TX)
             {
@@ -2340,9 +2352,7 @@ namespace VerifiedXCore.Services
 
                                     // The stored body is read once the sale is shown to be this sender's to complete: read first, any
                                     // funded account naming any contract ran its read before being refused, at no cost to it.
-                                    if (admissionReads != null) await admissionReads.EnterAsync();
                                     var scMain = LedgerIntegrityRules.ReadSoldContract(scStateTreiRec.ContractData);
-                                    admissionReads?.Leave();
                                     if (scMain == null)
                                         return (txResult, "Failed to decompile smart contract.");
 

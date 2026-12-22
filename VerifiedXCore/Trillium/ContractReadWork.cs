@@ -30,6 +30,15 @@ namespace VerifiedXCore.Trillium
         /// <summary>The units summed in this scope.</summary>
         public long Units => Interlocked.Read(ref _units);
 
+        private long _spent;
+
+        /// <summary>
+        /// What the reads on this flow really spent, in the same units: each once, when its budget closes, one a limit stopped or
+        /// that no rule counts too, and none for an answer that was kept. This node's own measure (admission and the producer's
+        /// pass over the pool), never a block's: which answers are kept differs from node to node.
+        /// </summary>
+        public long Spent => Interlocked.Read(ref _spent);
+
         private ContractReadWork(ContractReadWork? outer, bool block)
         {
             _outer = outer;
@@ -169,12 +178,22 @@ namespace VerifiedXCore.Trillium
         internal static void Note(long units)
         {
             for (var work = Live; work != null; work = work._outer)
-            {
-                if (work._disposed) continue;
-                long seen, next;
-                do { seen = Interlocked.Read(ref work._units); next = Add(seen, units); }
-                while (Interlocked.CompareExchange(ref work._units, next, seen) != seen);
-            }
+                if (!work._disposed) AddTo(ref work._units, units);
+        }
+
+        /// <summary>Adds what one read really spent to every scope open on this flow (<see cref="Spent"/>).</summary>
+        internal static void NoteSpent(long units)
+        {
+            if (units == 0) return;
+            for (var work = Live; work != null; work = work._outer)
+                if (!work._disposed) AddTo(ref work._spent, units);
+        }
+
+        private static void AddTo(ref long sum, long units)
+        {
+            long seen, next;
+            do { seen = Interlocked.Read(ref sum); next = Add(seen, units); }
+            while (Interlocked.CompareExchange(ref sum, next, seen) != seen);
         }
 
         internal static long Add(long a, long b) => a > long.MaxValue - b ? long.MaxValue : a + b;

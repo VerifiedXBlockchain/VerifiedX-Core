@@ -1686,7 +1686,9 @@ namespace VerifiedXCore.Services
 
             public void Dispose()
             {
-                if (_budget != null) VerifiedXCore.Trillium.ContractReadWork.Note(Units);
+                if (_budget == null) return;
+                VerifiedXCore.Trillium.ContractReadWork.Note(Units);
+                _budget.BodyText = _text;
             }
         }
 
@@ -2743,6 +2745,31 @@ namespace VerifiedXCore.Services
             }
             catch { return true; }
         }
+
+        /// <summary>
+        /// Whether judging <paramref name="tx"/> runs contract code in the dispatch by its function too, not only in the rules
+        /// before it: a creation's body, a sold contract's, and that of a V1 vBTC contract whose coins move. None of these waits
+        /// on the network there.
+        /// </summary>
+        internal static bool DispatchReadsContractCode(Transaction tx, long height)
+        {
+            if (tx?.Data == null) return false;
+            if (tx.TransactionType == TransactionType.NFT_SALE || CreatedContractUid(tx, height) != null) return true;
+            return SmartContractDeployBinding.ReadPayload(tx.Data, height).Function is "TransferCoin()" or "TransferCoinMulti()";
+        }
+
+        /// <summary>Whether the dispatch asks of the contracts <paramref name="tx"/> names whether they are vBTC V2 vaults.</summary>
+        internal static bool DispatchAsksWhetherVaults(Transaction tx, long height) =>
+            tx.TransactionType.ToString().StartsWith("VBTC_V2_", StringComparison.Ordinal)
+            || (tx.Data != null && SmartContractDeployBinding.ReadPayload(tx.Data, height).Function == "TransferVBTCV2()");
+
+        /// <summary>The contracts <paramref name="tx"/> names whose code this node has yet to read to tell whether they are vBTC V2 vaults.</summary>
+        internal static List<SmartContractHeader> VaultChecksToRead(Transaction tx) =>
+            tx?.Data == null || VerifiedXCore.Privacy.PrivateTransactionTypes.IsPrivateTransaction(tx.TransactionType)
+                || VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType)
+                ? new List<SmartContractHeader>()
+                : ReferencedContractUids(tx).Select(SmartContractStateTrei.GetSmartContractHeader)
+                    .Where(header => header != null && !string.IsNullOrEmpty(header.ContractData) && !VBTCService.VaultAnswerKept(header)).ToList()!;
 
         /// <summary>
         /// From <see cref="Globals.StoredReadOncePerBlockHeight"/>, for the producer's pass over its pool: whether judging

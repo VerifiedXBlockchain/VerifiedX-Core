@@ -654,6 +654,7 @@ namespace VerifiedXCore.Models.SmartContracts
             // what admission takes a block can include.
             if (budget != null)
             {
+                budget.BodyText = VerifiedXCore.Trillium.ContractReadWork.TextUnits(textFromByte);
                 var tree = VerifiedXCore.Services.LedgerIntegrityRules.ParseContractBody(textFromByte);
                 budget.CallWorkPerRun = VerifiedXCore.Services.LedgerIntegrityRules.ContractCallWork(tree.Root).Work;
                 if (!VerifiedXCore.Services.ContractClock.IsSet && VerifiedXCore.Trillium.ContractReadScope.Height is long height)

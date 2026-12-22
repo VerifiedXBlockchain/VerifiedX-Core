@@ -364,6 +364,11 @@ namespace VerifiedXCore.Bitcoin.Services
             return isV2;
         }
 
+        /// <summary>Whether <see cref="IsVbtcV2Contract"/> has an answer for the contract that it can give on this flow without running its code.</summary>
+        internal static bool VaultAnswerKept(SmartContractHeader header) =>
+            _vbtcV2ContractCache.TryGetValue(header.SmartContractUID, out var kept) && kept.Plain == RuleHeight >= Globals.PathAuditRulesHeight
+            && kept.DataDigest == Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(header.ContractData))) && (kept.Budgeted || !VerifiedXCore.Trillium.ContractReadScope.IsOpen) && (kept.RunLimited || !ReadIsRunLimited);
+
         /// <summary>What a vault's code says of the vault, from the read that found it to be one.</summary>
         private sealed record VaultFacts(bool Budgeted, bool RunLimited, bool IsS3C, string? DepositAddress, string[]? Holders);
 
