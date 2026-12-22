@@ -357,6 +357,9 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// </summary>
         public const int MAX_DKG_SESSIONS = 200;
 
+        /// <summary>The refusal of a start whose session id was used by an earlier one.</summary>
+        public const string DkgStartUsedReason = "This ceremony start was used before. Start again under a new session id.";
+
         /// <summary>The refusal when every creation's place is taken and the start's leader holds no more than the leader it would displace.</summary>
         public const string DkgRoomFullReason = "Maximum concurrent DKG sessions reached. Try again later.";
 
@@ -597,9 +600,9 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             ReplaceWithSignedStart(kept, signedHash, settle, TimeUtil.GetTime(), out _);
 
         /// <summary>
-        /// <see cref="ReplaceWithSignedStart(DKGSession, string, Func{DKGSession, bool})"/>, with the start's leader's and
-        /// network's places counted again (<see cref="SettleLeaderPlaces"/>) before <paramref name="settle"/> settles its room
-        /// place. The swap, both settlements and the putting back of the held session on a refusal are one step under the lock
+        /// <see cref="ReplaceWithSignedStart(DKGSession, string, Func{DKGSession, bool})"/>, with everything a start kept fresh is
+        /// settled by (<see cref="KeepDkgStart"/>): its leader's and network's places counted again before <paramref name="settle"/> settles
+        /// its room place. The swap, the settlements and the putting back of the held session on a refusal are one step under the lock
         /// every place settles under: no other start settles against the place the held session gives up meanwhile, and the
         /// held session is never put back beside a start that took its place. <paramref name="overLeaderPlaces"/> is true when
         /// the start was refused for its leader's or its network's places.
@@ -617,13 +620,11 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 lock (DkgPlaceGate)
                 {
                     if (!DKGSessions.TryUpdate(kept.SessionId, kept, held)) return null;
-                    KeepsItsPlaceAfterStart(kept); // a signed session always stays
-                    overLeaderPlaces = !SettleLeaderPlaces(kept, nowSeconds);
-                    if (overLeaderPlaces || !settle(kept))
+                    var outcome = SettleKept(kept, settle, nowSeconds, out _);
+                    if (outcome != DkgKeep.Kept)
                     {
-                        // The start gives its place back (whatever settled it did), and the held session keeps the place it had.
-                        AbortDkg(kept);
-                        DKGSessions.TryRemove(new KeyValuePair<string, DKGSession>(kept.SessionId, kept));
+                        // The start gave its place back, and the held session keeps the place it had.
+                        overLeaderPlaces = outcome == DkgKeep.LeaderPlacesFull;
                         if (!DKGSessions.TryAdd(held.SessionId, held)) AbortDkg(held);
                         return false;
                     }
@@ -632,6 +633,75 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 }
             }
             finally { held.Gate.Release(); }
+        }
+
+        /// <summary>What became of a start that passed every check of its own (<see cref="KeepDkgStart"/>).</summary>
+        public enum DkgKeep
+        {
+            /// <summary>Its session is kept, holds its places, and its id is recorded as used.</summary>
+            Kept,
+            /// <summary>A session is held under its id: a copy of it, or another start, got here first.</summary>
+            HeldAlready,
+            /// <summary>Its id was used by a start whose session is gone.</summary>
+            UsedBefore,
+            /// <summary>Its leader has as many starts recorded as one may (<see cref="MaxSeenDkgStartsPerLeader"/>).</summary>
+            LeaderRecordFull,
+            /// <summary>Its leader runs a ceremony for the same UID that it signed in full, and this start was not.</summary>
+            LeaderSignedOneRuns,
+            /// <summary>Its leader or its network holds as many places as its cap.</summary>
+            LeaderPlacesFull,
+            /// <summary>No place of its room was left to take.</summary>
+            RoomFull,
+        }
+
+        /// <summary>
+        /// Keeps a start's session, in one step under the lock every place settles under: the id is free, the leader's record has room,
+        /// the leader's earlier sessions for the UID are replaced, the leader's and the network's places are counted with it
+        /// (<see cref="SettleLeaderPlaces"/>) and its room place is settled (<paramref name="settle"/>). Only a start kept is recorded
+        /// as used. One refused leaves everything as it was: a copy of the leader's start, sent on by a participant from a
+        /// network whose places were taken, had its id recorded and was then refused, and the leader's own start was refused as
+        /// used for an hour. Nobody sees a session here before it is settled (<see cref="HeldDkg"/>).
+        /// </summary>
+        public static DkgKeep KeepDkgStart(DKGSession kept, Func<DKGSession, bool> settle, long nowSeconds, out int superseded)
+        {
+            superseded = 0;
+            lock (DkgPlaceGate)
+            {
+                if (DKGSessions.ContainsKey(kept.SessionId)) return DkgKeep.HeldAlready;
+                if (DkgStartWasSeen(kept.SessionId)) return DkgKeep.UsedBefore;
+                if (DkgStartRecordRefusal(kept.LeaderAddress, nowSeconds) != null) return DkgKeep.LeaderRecordFull;
+                if (!DKGSessions.TryAdd(kept.SessionId, kept)) return DkgKeep.HeldAlready;
+                var outcome = SettleKept(kept, settle, nowSeconds, out superseded);
+                if (outcome == DkgKeep.Kept) NoteDkgStart(kept.SessionId, nowSeconds, kept.LeaderAddress);
+                return outcome;
+            }
+        }
+
+        /// <summary>
+        /// Settles a session just put under its id, called with the lock every place settles under held: its leader's earlier sessions for
+        /// the UID give way to it, and its places are counted. When one of them refuses it, it is taken out again and its leader's
+        /// earlier sessions are put back.
+        /// </summary>
+        private static DkgKeep SettleKept(DKGSession kept, Func<DKGSession, bool> settle, long nowSeconds, out int superseded)
+        {
+            var earlier = TakeOwnDkgSessions(kept.SmartContractUID, kept.LeaderAddress, kept.SessionId, kept.LeaderSigned);
+            superseded = earlier.Count;
+            var outcome = !KeepsItsPlaceAfterStart(kept) ? DkgKeep.LeaderSignedOneRuns
+                : !SettleLeaderPlaces(kept, nowSeconds) ? DkgKeep.LeaderPlacesFull
+                : !settle(kept) ? DkgKeep.RoomFull
+                : DkgKeep.Kept;
+            if (outcome == DkgKeep.Kept) return outcome;
+            AbortDkg(kept);
+            DKGSessions.TryRemove(new KeyValuePair<string, DKGSession>(kept.SessionId, kept));
+            foreach (var session in earlier) DKGSessions.TryAdd(session.SessionId, session);
+            superseded = 0;
+            return outcome;
+        }
+
+        /// <summary>The settled session held under an id, or null: one still being settled (<see cref="KeepDkgStart"/>) is waited for, and may yet be refused.</summary>
+        public static DKGSession? HeldDkg(string sessionId)
+        {
+            lock (DkgPlaceGate) return DKGSessions.TryGetValue(sessionId, out var held) ? held : null;
         }
 
         /// <summary>Tests only.</summary>
@@ -676,7 +746,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 return rekey ? RekeyRoomFullReason : DkgRoomFullReason;
             if (string.IsNullOrEmpty(leaderAddress)) return null;
             if (!replacesHeld && DkgStartWasSeen(sessionId))
-                return "This ceremony start was used before. Start again under a new session id.";
+                return DkgStartUsedReason;
             if (!replacesHeld && DkgStartRecordRefusal(leaderAddress, nowSeconds) is { } recordFull)
                 return recordFull;
             var perLeader = rekey ? MAX_REKEY_DKG_SESSIONS_PER_LEADER : MAX_DKG_SESSIONS_PER_LEADER;
@@ -1587,18 +1657,19 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// "{sessionId}.{leader}.{timestamp}", which a signing start's signature also covers, so a holder could carry one to
         /// a participant under the UID of the vault the leader was creating and delete the leader's signed ceremony.
         /// </summary>
-        public static int SupersedeOwnDkgSessions(string? smartContractUID, string? leaderAddress, string? exceptSessionId, bool bySignedStart)
+        public static int SupersedeOwnDkgSessions(string? smartContractUID, string? leaderAddress, string? exceptSessionId, bool bySignedStart) =>
+            TakeOwnDkgSessions(smartContractUID, leaderAddress, exceptSessionId, bySignedStart).Count;
+
+        /// <summary><see cref="SupersedeOwnDkgSessions"/>, giving the sessions it took out.</summary>
+        private static List<DKGSession> TakeOwnDkgSessions(string? smartContractUID, string? leaderAddress, string? exceptSessionId, bool bySignedStart)
         {
-            if (string.IsNullOrEmpty(smartContractUID) || string.IsNullOrEmpty(leaderAddress)) return 0;
-            var stale = DKGSessions.Where(kv => !kv.Value.IsCompleted
-                                                && (bySignedStart || !kv.Value.LeaderSigned)
-                                                && string.Equals(kv.Value.SmartContractUID, smartContractUID, StringComparison.Ordinal)
-                                                && string.Equals(kv.Value.LeaderAddress, leaderAddress, StringComparison.Ordinal)
-                                                && !string.Equals(kv.Key, exceptSessionId, StringComparison.Ordinal))
-                                   .Select(kv => kv.Key).ToList();
-            var removed = 0;
-            foreach (var key in stale) if (DKGSessions.TryRemove(key, out _)) removed++;
-            return removed;
+            if (string.IsNullOrEmpty(smartContractUID) || string.IsNullOrEmpty(leaderAddress)) return new List<DKGSession>();
+            return DKGSessions.Where(kv => !kv.Value.IsCompleted
+                                           && (bySignedStart || !kv.Value.LeaderSigned)
+                                           && string.Equals(kv.Value.SmartContractUID, smartContractUID, StringComparison.Ordinal)
+                                           && string.Equals(kv.Value.LeaderAddress, leaderAddress, StringComparison.Ordinal)
+                                           && !string.Equals(kv.Key, exceptSessionId, StringComparison.Ordinal))
+                .ToList().Where(DKGSessions.TryRemove).Select(kv => kv.Value).ToList();
         }
 
         /// <summary>
