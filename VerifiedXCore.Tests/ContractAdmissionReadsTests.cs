@@ -447,16 +447,20 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// A copy a peer relays waits to be read while another reaches the pool; it is then refused, and the pooled one is taken out.
         /// Where its code refuses it, having accepted it before, what was read for it is used up and it is not judged again for a
-        /// while: it could be pooled and refused over and over. One refused because it was mined meanwhile uses up nothing.
+        /// while: it could be pooled and refused over and over. One refused because it was mined meanwhile uses up nothing, nor
+        /// does one whose code answers the same at any time, refused because its contract is another's now. The nonce it carries
+        /// says nothing of it: its sender's is above it throughout.
         /// </summary>
         [Theory]
-        [InlineData(false, false, false)]
-        [InlineData(false, true, false)]
-        [InlineData(true, false, false)]
-        [InlineData(true, true, false)]
-        [InlineData(false, false, true)]
-        [InlineData(true, true, true)]
-        public async Task ACopyRefusedOnceAnotherIsPooled_UsesUpWhatWasReadForIt_WhereItsCodeRefusedIt(bool validatorsRoute, bool othersPooled, bool mined)
+        [InlineData(false, false, "its code")]
+        [InlineData(false, true, "its code")]
+        [InlineData(true, false, "its code")]
+        [InlineData(true, true, "its code")]
+        [InlineData(false, false, "a block with it")]
+        [InlineData(true, true, "a block with it")]
+        [InlineData(false, true, "another's contract")]
+        [InlineData(true, false, "another's contract")]
+        public async Task ACopyRefusedOnceAnotherIsPooled_UsesUpWhatWasReadForIt_WhereItsCodeRefusedIt(bool validatorsRoute, bool othersPooled, string refusedBy)
         {
             await Start();
             V sender = Casters[0], other = Casters[1];
@@ -466,8 +470,13 @@ namespace VerifiedXCore.Tests
                 Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(tx, TransactionData.GetPool(), out var why), why);
             }
             if (othersPooled) { var id = NewUid(); await Pool(Mint(id, Plain(id, other), other)); }
-            var (uid, changes) = (NewUid(), TimeUtil.GetTime() + (mined ? 600 : 4));
-            var mint = Mint(uid, TooLongToRead(uid, sender, from: changes), sender);
+            var account = StateData.GetSpecificAccountStateTrei(sender.Address);
+            account.Nonce += 5;
+            StateData.GetAccountStateTrei().UpdateSafe(account);
+            var (byItsCode, mined) = (refusedBy == "its code", refusedBy == "a block with it");
+            var (uid, changes) = (NewUid(), TimeUtil.GetTime() + (byItsCode ? 4 : 600));
+            var mint = Mint(uid, byItsCode || mined ? TooLongToRead(uid, sender, from: changes) : Padded(Plain(uid, sender), 100_000), sender);
+            Assert.True(mint.Nonce < account.Nonce);
             Assert.Equal((true, "Transaction has been verified."), await TransactionValidatorService.VerifyTX(mint));
 
             var held = await EveryPlaceTaken();
@@ -480,25 +489,24 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(1, ContractAdmissionReads.WaitingForTests);
                 await Pool(mint);
                 Assert.Equal(0, ContractAdmissionReads.UnitsOf(sender.Address));
-                if (mined)
+                if (byItsCode) while (TimeUtil.GetTime() <= changes) await Task.Delay(50);
+                else
                 {
-                    Stored(uid, Plain(uid, sender), sender);
-                    var account = StateData.GetSpecificAccountStateTrei(sender.Address);
-                    account.Nonce++;
-                    StateData.GetAccountStateTrei().UpdateSafe(account);
+                    if (mined) TxHashGuard.Add(new Block { Height = Tip + 1, Timestamp = TimeUtil.GetTime(), Transactions = new List<VfxTx> { mint } }, Globals.LastBlock); // as a block's commit does
+                    var minter = mined ? sender : other;
+                    Stored(uid, Plain(uid, minter), minter);
                     CacheTip.StateApplied();
                 }
-                else while (TimeUtil.GetTime() <= changes) await Task.Delay(50);
                 held.ForEach(h => h.Dispose());
                 answer = await copy;
             }
-            finally { held.ForEach(h => h.Dispose()); }
+            finally { held.ForEach(h => h.Dispose()); Globals.MemBlocks.TryRemove(mint.Hash, out _); TxHashGuard.ForgetAbove(Tip); }
 
             Assert.Equal("TFVP", answer);
             Assert.False(TransactionData.GetPool().Exists(x => x.Hash == mint.Hash));
             var used = ContractAdmissionReads.UnitsOf(sender.Address);
             CacheTip.StateApplied();
-            if (mined)
+            if (!byItsCode)
             {
                 Assert.Equal(0, used);
                 Assert.False((await TransactionValidatorService.VerifyTX(mint)).Item1);

@@ -328,11 +328,11 @@ namespace VerifiedXCore.Trillium
         /// A copy of <paramref name="tx"/>, judged while another of its copies reached the pool, was refused, and it was taken out of the pool
         /// again. Where its code can answer otherwise later, what was read for it is used up and it is not judged again for
         /// admission in this window, as after a producer's pass (<see cref="ChargeRefused"/>): it could be pooled and refused over and over.
-        /// One whose nonce is used now, by itself or another of its sender's in a block, cannot be, and uses up nothing.
+        /// One in a block already (<see cref="Globals.MemBlocks"/>) cannot be, and uses up nothing.
         /// </summary>
         public static void NoteRefusedFromPool(Transaction tx)
         {
-            if (string.IsNullOrEmpty(tx.Hash) || StateData.GetSpecificAccountStateTrei(tx.FromAddress)?.Nonce > tx.Nonce) return;
+            if (string.IsNullOrEmpty(tx.Hash) || Globals.MemBlocks.ContainsKey(tx.Hash)) return;
             lock (Tally)
             {
                 if (!CodeCanChange(tx.Hash) || !Transactions.TryGet(tx.Hash, out var read) || !Senders.TryGet(read.Sender, out var reads) || reads.Since != read.Since) return;
