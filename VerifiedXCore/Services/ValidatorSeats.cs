@@ -550,6 +550,11 @@ namespace VerifiedXCore.Services
             // only new seats do.
             var repaired = height >= Globals.TrustModelRepairHeight;
             var returnsUnpaced = height >= Globals.SeatReturnsUnpacedHeight;
+            // From SeatReturnsUnpacedHeight a return whose exit time has run is a new seat (below) before any place is given:
+            // still counted in the reference while the seats ahead of it are judged, it kept a full P's free place from them
+            // and then took it itself.
+            foreach (var row in admit && returnsUnpaced ? rows.Where(r => r.State == SeatState.Queued && r.Returning && ExitClockRanOut(r, height)).ToList() : new List<ValidatorSeatRow>())
+                JoinsAsNew(row);
             foreach (var row in admit ? InQueueOrder(rows, height).ToList() : new List<ValidatorSeatRow>())
             {
                 // From the liveness height a returning seat's exit is counted from its first suspension, whatever it sent since:
@@ -558,12 +563,7 @@ namespace VerifiedXCore.Services
                 // at the pace; going quiet in the queue then leaves it queued, not suspended back in. Its clock is kept (only a
                 // whole exit time served as a seat clears it): suspended again once it has entered, it is out at the next change
                 // point, so seats taking turns through the queue do not each buy another exit time in the reference.
-                if (row.Returning && ExitClockRanOut(row, height))
-                {
-                    row.Returning = false;
-                    row.SuspendedForFinality = false;
-                    Save(row, db);
-                }
+                if (row.Returning && ExitClockRanOut(row, height)) JoinsAsNew(row);
                 if (!HasSignOfLife(row.LastSignOfLifeHeight, height, admitWindow))
                 {
                     if (row.Returning)
@@ -598,6 +598,13 @@ namespace VerifiedXCore.Services
                 Save(row, db);
                 seated++;
                 if (!outsideThePace) joins--;
+            }
+
+            void JoinsAsNew(ValidatorSeatRow row)
+            {
+                row.Returning = false;
+                row.SuspendedForFinality = false;
+                Save(row, db);
             }
 
             // A seat that has served a whole exit time since it entered earns a fresh clock: only service clears it, so seats

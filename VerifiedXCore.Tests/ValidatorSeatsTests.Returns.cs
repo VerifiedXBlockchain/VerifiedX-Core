@@ -144,6 +144,33 @@ namespace VerifiedXCore.Tests
         });
 
         /// <summary>
+        /// P is full with one of its seats suspended, and a new seat waits. The suspended one shows life only as its exit time
+        /// runs out: it is a new seat then, behind the one that was waiting, which takes the place it leaves.
+        /// </summary>
+        [Fact]
+        public Task InAFullP_ASeatBackAfterItsExitTime_TakesNoPlaceFromTheOneWaiting() => WithReturns(true, async () =>
+        {
+            ValidatorSeats.MaxSeats = 8;
+            await EightSeats();
+            Globals.SeatSuspendedExitBlocks = 500;
+            var away = _old[7];
+            var others = _old.Take(7).Append(_late[0]).ToList();
+            await Apply(850, Heartbeats(others));
+            await Apply(900);                                         // suspended; the new seat queues
+            await Apply(1_050, Heartbeats(others));
+            await Apply(1_100);
+            await Apply(1_250, Heartbeats(others));
+            await Apply(1_300);
+            Assert.Equal(SeatState.Queued, StateOf(_late[0]));
+            await Apply(1_350, Heartbeats(others.Append(away)));
+            await Apply(1_400);                                       // back in the block its exit time has run at
+            Assert.Equal(SeatState.Seat, StateOf(_late[0]));
+            Assert.Equal(SeatState.Queued, StateOf(away));
+            Assert.False(ValidatorSeats.Row(away.Address)!.Returning);
+            Assert.Equal(8, Members(1_400).Count);
+        });
+
+        /// <summary>
         /// Two seats fall silent and a new one enters in the meantime; then both come back. Below the height one of them waits
         /// outside P and is on the Base list all the same: the list holds a seat more than P. From the height the list is P at every
         /// change point. A seat an outage suspended stays on the list either way, and a returning seat a full P has no place for only below it.
