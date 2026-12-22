@@ -1838,6 +1838,13 @@ namespace VerifiedXCore
         public static long SeatReturnsUnpacedHeight = long.MaxValue;
         public const long SeatReturnsUnpacedTestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this height a reserve's Recover() may name the tokens to bring first and the entries of a full recovery address
+        /// that go onto the reserve's row to make room for them, signed by the recovery key (Services.RecoveryTokens).
+        /// Unset (long.MaxValue) on mainnet and testnet.
+        /// </summary>
+        public static long RecoveryTokensNamedHeight = long.MaxValue;
+        public const long RecoveryTokensNamedTestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this height a seat's attestation-outage record (Bitcoin.Attestation.BtcReportOutage) speaks only for the
         /// suspension it was written at. It goes when its seat leaves that suspension (out, or a request to leave served), as
         /// it already did on a return. A seat counts as suspended for the outage only while it is still suspended at that
