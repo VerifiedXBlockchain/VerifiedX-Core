@@ -208,8 +208,37 @@ namespace VerifiedXCore.Services
             }
             await StartupService.UpdateSCOwnership().ConfigureAwait(false);
             await AccountData.RestoreSmartContractsForAddress(address, onlyMissing: true).ConfigureAwait(false);
+            foreach (var uid in contracts.Keys)
+                await KeepVaultRecordAsync(address, uid).ConfigureAwait(false);
             foreach (var uid in missing)
                 await FetchAssetsAsync(address, uid).ConfigureAwait(false);
+        }
+
+        /// <summary>
+        /// The wallet's own record of a vault, beside its copy of the contract, where an address here has a claim on it that the
+        /// restore does not see: a reserve account sent the vault, or some of what it holds, and that is not final yet. In the
+        /// name of the state's owner, as when the transfer is applied; nothing makes it later.
+        /// </summary>
+        private static async Task KeepVaultRecordAsync(string address, string uid)
+        {
+            try
+            {
+                if (VBTCContractV2.GetContract(uid) != null || VBTCContractV2.HasLocalClaim(uid) != true) return;
+                if (SmartContractStateTrei.GetSmartContractHeader(uid) is not { } state) return;
+                var held = SmartContractMain.SmartContractData.GetSmartContract(uid);
+                var contract = held ?? AccountData.ReadForRestore(state.ContractData);
+                if (contract?.Features?.Exists(f => f.FeatureName == FeatureName.TokenizationV2) == true)
+                {
+                    if (held == null) SmartContractMain.SmartContractData.SaveSmartContract(contract, null);
+                    await VBTCContractV2.SaveSmartContract(contract, null, state.OwnerAddress).ConfigureAwait(false);
+                }
+                else if (state.NextOwner == address && contract?.Features?.Exists(f => f.FeatureName == FeatureName.Tokenization) == true)
+                    await TokenizedBitcoin.SaveSmartContract(contract, null, address).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"The vault record of {uid} could not be brought in line with the state: {ex.Message}", "WalletContractWork.KeepVaultRecordAsync()");
+            }
         }
 
         /// <summary>The files of a contract this wallet has just been given, asked for as when its transfer is applied.</summary>

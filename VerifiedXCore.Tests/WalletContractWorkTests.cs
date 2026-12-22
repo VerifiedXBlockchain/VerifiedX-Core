@@ -314,6 +314,59 @@ namespace VerifiedXCore.Tests
             Assert.Equal(("a-beacon", JsonConvert.SerializeObject(new[] { "one.png", "two.png" })), (files.Locator, files.MediaListJson));
         }
 
+        /// <summary>
+        /// Vaults a reserve account sends here, whole or in part, in a block whose wallet work found no place: the wallet has the
+        /// vault's own record as well as the contract, though neither is this address's until the transfer is final. So also
+        /// where the wallet had the contract already.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task VaultsAReserveAccountSendsHere_HaveTheirVaultRecord_WhenTheirWorkFoundNoPlace(bool contractHeld)
+        {
+            await StartWithAnAddressHere();
+            (V reserve, string address) = (NewKey(), "");
+            while (!(address = VerifiedXCore.Models.ReserveAccount.GetHumanAddress(reserve.Pub)).StartsWith("xRBX", StringComparison.Ordinal)) reserve = NewKey();
+            StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = address, Balance = 100M, Nonce = 0, RecoveryAccount = _elsewhere.Address });
+            string part = NewUid(), whole = NewUid();
+            foreach (var uid in new[] { part, whole })
+            {
+                var body = VbtcTestContracts.VaultContractData(uid, Casters[0].Address, "bcrt1p" + uid[..32]);
+                SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei { SmartContractUID = uid, ContractData = body, MinterAddress = Casters[0].Address, OwnerAddress = address, Nonce = 0, Locators = "NA", MD5List = "NA" });
+                if (contractHeld) InTheWallet(uid, body);
+            }
+            VfxTx Send(TransactionType type, object data, long nonce)
+            {
+                var tx = new VfxTx
+                {
+                    Timestamp = TimeUtil.GetTime(), FromAddress = address, ToAddress = _here.Address, Nonce = nonce, TransactionType = type,
+                    Data = JsonConvert.SerializeObject(data), UnlockTime = TimeUtil.GetTime() + 25 * 3600,
+                };
+                tx.Fee = FeeCalcService.CalculateTXFee(tx);
+                tx.Build();
+                tx.Signature = SignatureService.CreateSignature(tx.Hash, reserve.Key, reserve.Pub);
+                return tx;
+            }
+
+            using var hold = new SemaphoreSlim(0);
+            using (WalletContractWork.BeginBlock()) await WalletContractWork.RunAsync("x", () => hold.WaitAsync(TimeSpan.FromSeconds(60)));
+            WalletContractWork.MostWaiting = 0; // that one runs, and nothing may wait behind it
+            await Apply(
+                Send(TransactionType.VBTC_V2_TRANSFER, new { Function = "TransferVBTCV2()", ContractUID = part, FromAddress = address, ToAddress = _here.Address, Amount = 0.4M }, 0),
+                Send(TransactionType.TKNZ_TX, new[] { new { Function = "Transfer()", ContractUID = whole, ToAddress = _here.Address, Data = SmartContractStateTrei.GetSmartContractState(whole)!.ContractData, Locators = "NA", MD5List = "NA" } }, 1));
+            Assert.All(new[] { part, whole }, uid => Assert.Equal(address, SmartContractStateTrei.GetSmartContractState(uid)!.OwnerAddress)); // not final yet
+            Assert.All(new[] { part, whole }, uid => Assert.Null(VerifiedXCore.Bitcoin.Models.VBTCContractV2.GetContract(uid)));
+            WalletContractWork.MostWaiting = _priorMost;
+            hold.Release();
+            for (var i = 0; i < 300 && WalletContractWork.RunningForTests; i++) await Task.Delay(50);
+
+            foreach (var uid in new[] { part, whole })
+            {
+                Assert.NotNull(SmartContractMain.SmartContractData.GetSmartContract(uid));
+                Assert.Equal("bcrt1p" + uid[..32], VerifiedXCore.Bitcoin.Models.VBTCContractV2.GetContract(uid)?.DepositAddress);
+            }
+        }
+
         /// <summary>The stores are closed and opened again while a contract is being taken into the wallet: it is there afterwards, also where the work failed on it.</summary>
         [Theory]
         [InlineData(false)]

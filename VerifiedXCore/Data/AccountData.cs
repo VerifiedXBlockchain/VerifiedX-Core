@@ -278,7 +278,7 @@ namespace VerifiedXCore.Data
 			return SmartContractMain.GenerateSmartContractInMemory(contractData);
 		}
 
-		/// <remarks><paramref name="onlyMissing"/>: passes over a contract this wallet already holds a copy of, without reading it.</remarks>
+		/// <remarks><paramref name="onlyMissing"/>: a contract this wallet already holds a copy of is not read again; what is kept beside that copy (a vault's own record) is saved from it where it is missing.</remarks>
 		public static async Task RestoreSmartContractsForAddress(string address, bool onlyMissing = false)
 		{
 			var scStateTrei = SmartContractStateTrei.GetSCST();
@@ -290,9 +290,8 @@ namespace VerifiedXCore.Data
 				{
 					try
 					{
-						if (onlyMissing && SmartContractMain.SmartContractData.GetSmartContract(sc.SmartContractUID) != null)
-							continue;
-						var scMain = ReadForRestore(sc.ContractData);
+						var held = onlyMissing ? SmartContractMain.SmartContractData.GetSmartContract(sc.SmartContractUID) : null;
+						var scMain = held ?? ReadForRestore(sc.ContractData);
 
 						// vBTC contracts are always MinterManaged, but a minter who transferred
 						// ownership away has no remaining role — only restore for the state-trei owner.
@@ -309,7 +308,7 @@ namespace VerifiedXCore.Data
 							}
 						}
 
-						SmartContractMain.SmartContractData.SaveSmartContract(scMain, null);
+						if (held == null) SmartContractMain.SmartContractData.SaveSmartContract(scMain, null);
 
 						if (scMain.Features != null)
 						{
@@ -362,12 +361,10 @@ namespace VerifiedXCore.Data
 						if (balance <= 0)
 							continue;
 
-						if (onlyMissing && SmartContractMain.SmartContractData.GetSmartContract(sc.SmartContractUID) != null)
-							continue;
+						var held = onlyMissing ? SmartContractMain.SmartContractData.GetSmartContract(sc.SmartContractUID) : null;
+						var scMain = held ?? ReadForRestore(sc.ContractData);
 
-						var scMain = ReadForRestore(sc.ContractData);
-
-						SmartContractMain.SmartContractData.SaveSmartContract(scMain, null);
+						if (held == null) SmartContractMain.SmartContractData.SaveSmartContract(scMain, null);
 
 						if (scMain.Features != null)
 						{
