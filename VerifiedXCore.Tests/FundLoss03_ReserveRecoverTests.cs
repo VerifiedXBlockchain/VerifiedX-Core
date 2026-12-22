@@ -21,7 +21,7 @@ namespace VerifiedXCore.Tests
     /// recovery check skipped (the hole, kept for replay); at the height a real recovery still passes.
     /// </summary>
     [Collection("DbContextSequential")]
-    public class FundLoss03_ReserveRecoverTests : IDisposable
+    public partial class FundLoss03_ReserveRecoverTests : IDisposable
     {
         private const long Gate = 1000;
         private const string Required = "Recover() requires RecoveryAddress, RecoverySigScript and SignatureTime.";
@@ -72,11 +72,11 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>A Recover() signed by the vault key; the recovery leg is whatever the caller supplies.</summary>
-        private Transaction Recover(object data)
+        private Transaction Recover(object data, decimal fee = 0.00000100M)
         {
             var tx = new Transaction
             {
-                FromAddress = _reserve, ToAddress = "Reserve_Base", Amount = 0M, Fee = 0.00000100M, Nonce = 0,
+                FromAddress = _reserve, ToAddress = "Reserve_Base", Amount = 0M, Fee = fee, Nonce = 0,
                 Timestamp = TimeUtil.GetTime(), TransactionType = TransactionType.RESERVE,
                 Data = JsonConvert.SerializeObject(data),
             };
@@ -189,7 +189,7 @@ namespace VerifiedXCore.Tests
                 // Recover()'s apply (the production call site): the fault is reported for the block.
                 StateData.BlockStartFailedAtHeight = -1;
                 var recover = typeof(StateData).GetMethod("RecoverReserveAccountTx", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
-                await (Task)recover.Invoke(null, new object?[] { _recoveryAddress, _reserve, "root", false, 778L, TimeUtil.GetTime() })!;
+                await (Task)recover.Invoke(null, new object?[] { _recoveryAddress, _reserve, "root", false, 778L, TimeUtil.GetTime(), null })!;
                 Assert.Equal(778L, StateData.BlockStartFailedAtHeight);
 
                 // The settlement as rows fall due (the production call site): not applied cleanly, the row still Pending.
