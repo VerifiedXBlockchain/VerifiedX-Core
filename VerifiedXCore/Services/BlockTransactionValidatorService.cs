@@ -260,6 +260,7 @@ namespace VerifiedXCore.Services
                         tx.TransactionType == TransactionType.FTKN_TX ||
                         tx.TransactionType == TransactionType.TKNZ_TX ||
                         tx.TransactionType == TransactionType.SC_TX)
+                        await WalletContractWork.RunAsync(tx.ToAddress, async () =>
                     {
                         SCLogUtility.Log($"SC TX Detected (TX): {tx.Hash}", "BlockTransactionValidatorService.ProcessIncomingTransactions()");
                         string function = "";
@@ -373,9 +374,10 @@ namespace VerifiedXCore.Services
                                             // the finalize sync flips it at unlock and callback leaves it correct.
                                             // Without this, a called-back transfer left the recipient's record
                                             // claiming ownership (and with it the whole BTC deposit balance).
-                                            var vbtcLocalOwner = tx.FromAddress.StartsWith("xRBX")
-                                                ? (SmartContractStateTrei.GetSmartContractState(scUID)?.OwnerAddress ?? tx.FromAddress)
-                                                : tx.ToAddress;
+                                            // The state's owner for any other transfer too: this runs behind the block, and a
+                                            // later one may have moved the contract on.
+                                            var vbtcLocalOwner = SmartContractStateTrei.GetSmartContractState(scUID)?.OwnerAddress
+                                                ?? (tx.FromAddress.StartsWith("xRBX") ? tx.FromAddress : tx.ToAddress);
                                             await VBTCContractV2.SaveSmartContract(sc, null, vbtcLocalOwner);
                                             // vBTC V2 default-asset mode: associate the local default logo; no beacon download needed.
                                             if (Globals.VBTCDefaultAssetOnly)
@@ -606,7 +608,7 @@ namespace VerifiedXCore.Services
                                     break;
                             }
                         }
-                    }
+                    });
                 }
 
                 if(tx.TransactionType == TransactionType.TKNZ_WD_ARB)
@@ -665,11 +667,12 @@ namespace VerifiedXCore.Services
                             // VBTCContractV2 table), then prune any contract this wallet no
                             // longer holds a claim on (startup-pass conditions, applied live).
                             foreach (var input in multiInputs)
+                                await WalletContractWork.RunAsync(tx.ToAddress, async () =>
                             {
                                 try
                                 {
                                     var scStateMulti = SmartContractStateTrei.GetSmartContractState(input.SCUID);
-                                    var scMainRecMulti = SmartContractMain.GenerateSmartContractInMemory(scStateMulti.ContractData);
+                                    var scMainRecMulti = AccountData.ReadForRestore(scStateMulti.ContractData);
                                     if (scMainRecMulti?.Features?.Exists(x => x.FeatureName == FeatureName.TokenizationV2) == true)
                                     {
                                         SmartContractMain.SmartContractData.SaveSmartContract(scMainRecMulti, null);
@@ -685,7 +688,7 @@ namespace VerifiedXCore.Services
                                 }
 
                                 try { VBTCContractV2.PruneLocalRecordsIfNoClaim(input.SCUID); } catch { }
-                            }
+                            });
 
                             SCLogUtility.Log($"VBTC_V2_TRANSFER (multi) validated successfully. From: {tx.FromAddress}, To: {tx.ToAddress}, Inputs: {multiInputs.Count}",
                                 "BlockTransactionValidatorService.ProcessIncomingTransactions()");
@@ -747,33 +750,36 @@ namespace VerifiedXCore.Services
                         // Ensure local contract records exist so the recipient's wallet can see this
                         // contract (balances live in state trei, but the wallet endpoints enumerate
                         // the local VBTCContractV2 table). Mirrors AccountData.RestoreAccount.
-                        try
+                        await WalletContractWork.RunAsync(tx.ToAddress, async () =>
                         {
-                            var recordExistedBefore = VBTCContractV2.GetContract(scUID) != null;
-                            var scMainRec = SmartContractMain.GenerateSmartContractInMemory(scStateTrei.ContractData);
-                            var hasV2Feature = scMainRec?.Features?.Exists(x => x.FeatureName == FeatureName.TokenizationV2) == true;
-                            var logoAssociated = false;
-                            if (hasV2Feature)
+                            try
                             {
-                                SmartContractMain.SmartContractData.SaveSmartContract(scMainRec, null);
-                                await VBTCContractV2.SaveSmartContractTransfer(scMainRec, tx.ToAddress);
-                                if (Globals.VBTCDefaultAssetOnly)
-                                    logoAssociated = await NFTAssetFileUtility.AssociateDefaultVBTCLogo(scUID);
+                                var recordExistedBefore = VBTCContractV2.GetContract(scUID) != null;
+                                var scMainRec = AccountData.ReadForRestore(scStateTrei.ContractData);
+                                var hasV2Feature = scMainRec?.Features?.Exists(x => x.FeatureName == FeatureName.TokenizationV2) == true;
+                                var logoAssociated = false;
+                                if (hasV2Feature)
+                                {
+                                    SmartContractMain.SmartContractData.SaveSmartContract(scMainRec, null);
+                                    await VBTCContractV2.SaveSmartContractTransfer(scMainRec, tx.ToAddress);
+                                    if (Globals.VBTCDefaultAssetOnly)
+                                        logoAssociated = await NFTAssetFileUtility.AssociateDefaultVBTCLogo(scUID);
+                                }
+                                var recordExistsAfter = VBTCContractV2.GetContract(scUID) != null;
+                                SCLogUtility.Log($"VBTC-TRACE [3-LocalRecord]: SCUID: {scUID}. Decompiled: {scMainRec != null}, HasV2Feature: {hasV2Feature}, RecordExistedBefore: {recordExistedBefore}, RecordExistsAfter: {recordExistsAfter}, LogoAssociated: {logoAssociated}",
+                                    "BlockTransactionValidatorService.ProcessIncomingTransactions()");
                             }
-                            var recordExistsAfter = VBTCContractV2.GetContract(scUID) != null;
-                            SCLogUtility.Log($"VBTC-TRACE [3-LocalRecord]: SCUID: {scUID}. Decompiled: {scMainRec != null}, HasV2Feature: {hasV2Feature}, RecordExistedBefore: {recordExistedBefore}, RecordExistsAfter: {recordExistsAfter}, LogoAssociated: {logoAssociated}",
-                                "BlockTransactionValidatorService.ProcessIncomingTransactions()");
-                        }
-                        catch (Exception recEx)
-                        {
-                            ErrorLogUtility.LogError($"VBTC-TRACE [3-LocalRecord]: FAILED to save local vBTC V2 contract records on receive. SCUID: {scUID}. Error: {recEx.Message}",
-                                "BlockTransactionValidatorService.ProcessIncomingTransactions()");
-                        }
+                            catch (Exception recEx)
+                            {
+                                ErrorLogUtility.LogError($"VBTC-TRACE [3-LocalRecord]: FAILED to save local vBTC V2 contract records on receive. SCUID: {scUID}. Error: {recEx.Message}",
+                                    "BlockTransactionValidatorService.ProcessIncomingTransactions()");
+                            }
 
-                        // If no local address retains a claim on this contract (e.g. a same-wallet
-                        // sender fully spent out), drop the local records live instead of waiting
-                        // for the startup prune pass.
-                        try { VBTCContractV2.PruneLocalRecordsIfNoClaim(scUID); } catch { }
+                            // If no local address retains a claim on this contract (e.g. a same-wallet
+                            // sender fully spent out), drop the local records live instead of waiting
+                            // for the startup prune pass.
+                            try { VBTCContractV2.PruneLocalRecordsIfNoClaim(scUID); } catch { }
+                        });
 
                         SCLogUtility.Log($"VBTC_V2_TRANSFER validated successfully. From: {fromAddress}, To: {toAddress}, Amount: {amount.Value}, SCUID: {scUID}",
                             "BlockTransactionValidatorService.ProcessIncomingTransactions()");
@@ -1382,6 +1388,7 @@ namespace VerifiedXCore.Services
                     tx.TransactionType == TransactionType.FTKN_MINT ||
                     tx.TransactionType == TransactionType.FTKN_BURN ||
                     tx.TransactionType == TransactionType.TKNZ_TX)
+                    await WalletContractWork.RunAsync(tx.FromAddress, async () =>
                 {
                     string scUID = "";
                     string function = "";
@@ -1543,8 +1550,9 @@ namespace VerifiedXCore.Services
                             }
                         }
                     }
-                }
+                });
                 if (tx.TransactionType == TransactionType.NFT_BURN)
+                    await WalletContractWork.RunAsync(tx.FromAddress, async () =>
                 {
                     var scDataArray = JsonConvert.DeserializeObject<JArray>(tx.Data);
                     var scData = scDataArray[0];
@@ -1562,7 +1570,7 @@ namespace VerifiedXCore.Services
                         }
                     }
 
-                }
+                });
 
                 if(tx.TransactionType == TransactionType.NFT_SALE)
                 {
@@ -1584,6 +1592,7 @@ namespace VerifiedXCore.Services
 
                                 var scUID = (string?)jobj["ContractUID"];
                                 if(scUID != null)
+                                    await WalletContractWork.RunAsync(account.Address, async () =>
                                 {
                                     var scStateTrei = SmartContractStateTrei.GetSmartContractState(scUID);
                                     if(scStateTrei != null)
@@ -1641,7 +1650,7 @@ namespace VerifiedXCore.Services
                                         }
                                     }
                                     
-                                }
+                                });
                             }
                         }
 
@@ -1864,6 +1873,7 @@ namespace VerifiedXCore.Services
                         tx.TransactionType == TransactionType.FTKN_TX ||
                         tx.TransactionType == TransactionType.TKNZ_TX ||
                         tx.TransactionType == TransactionType.SC_TX)
+                        await WalletContractWork.RunAsync(tx.ToAddress, async () =>
                     {
                         SCLogUtility.Log($"NFT TX Detected (TX): {tx.Hash}", "BlockTransactionValidatorService.ProcessIncomingReserveTransactions()");
                         string function = "";
@@ -1981,9 +1991,10 @@ namespace VerifiedXCore.Services
                                             // the finalize sync flips it at unlock and callback leaves it correct.
                                             // Without this, a called-back transfer left the recipient's record
                                             // claiming ownership (and with it the whole BTC deposit balance).
-                                            var vbtcLocalOwner = tx.FromAddress.StartsWith("xRBX")
-                                                ? (SmartContractStateTrei.GetSmartContractState(scUID)?.OwnerAddress ?? tx.FromAddress)
-                                                : tx.ToAddress;
+                                            // The state's owner for any other transfer too: this runs behind the block, and a
+                                            // later one may have moved the contract on.
+                                            var vbtcLocalOwner = SmartContractStateTrei.GetSmartContractState(scUID)?.OwnerAddress
+                                                ?? (tx.FromAddress.StartsWith("xRBX") ? tx.FromAddress : tx.ToAddress);
                                             await VBTCContractV2.SaveSmartContract(sc, null, vbtcLocalOwner);
                                             // vBTC V2 default-asset mode: associate the local default logo; no beacon download needed.
                                             if (Globals.VBTCDefaultAssetOnly)
@@ -2127,7 +2138,7 @@ namespace VerifiedXCore.Services
                                     break;
                             }
                         }
-                    }
+                    });
                 }
 
                 // vBTC V2 balance transfer received by a reserve account (deposit direction).
@@ -2163,11 +2174,12 @@ namespace VerifiedXCore.Services
                             txdataMulti.InsertSafe(tx);
 
                             foreach (var input in multiInputs)
+                                await WalletContractWork.RunAsync(tx.ToAddress, async () =>
                             {
                                 try
                                 {
                                     var scStateMulti = SmartContractStateTrei.GetSmartContractState(input.SCUID);
-                                    var scMainRecMulti = SmartContractMain.GenerateSmartContractInMemory(scStateMulti.ContractData);
+                                    var scMainRecMulti = AccountData.ReadForRestore(scStateMulti.ContractData);
                                     if (scMainRecMulti?.Features?.Exists(x => x.FeatureName == FeatureName.TokenizationV2) == true)
                                     {
                                         SmartContractMain.SmartContractData.SaveSmartContract(scMainRecMulti, null);
@@ -2181,7 +2193,7 @@ namespace VerifiedXCore.Services
                                     ErrorLogUtility.LogError($"Failed to save local vBTC V2 contract records on reserve multi receive. SCUID: {input.SCUID}. Error: {recEx.Message}",
                                         "BlockTransactionValidatorService.ProcessIncomingReserveTransactions()");
                                 }
-                            }
+                            });
                             return;
                         }
 
@@ -2216,14 +2228,17 @@ namespace VerifiedXCore.Services
                                 txdata.InsertSafe(tx);
 
                                 // Ensure local contract records exist so the reserve wallet can see this contract.
-                                var scMainRec = SmartContractMain.GenerateSmartContractInMemory(scStateTrei.ContractData);
-                                if (scMainRec?.Features?.Exists(x => x.FeatureName == FeatureName.TokenizationV2) == true)
+                                await WalletContractWork.RunAsync(tx.ToAddress, async () =>
                                 {
-                                    SmartContractMain.SmartContractData.SaveSmartContract(scMainRec, null);
-                                    await VBTCContractV2.SaveSmartContractTransfer(scMainRec, tx.ToAddress);
-                                    if (Globals.VBTCDefaultAssetOnly)
-                                        await NFTAssetFileUtility.AssociateDefaultVBTCLogo(scUID);
-                                }
+                                    var scMainRec = AccountData.ReadForRestore(scStateTrei.ContractData);
+                                    if (scMainRec?.Features?.Exists(x => x.FeatureName == FeatureName.TokenizationV2) == true)
+                                    {
+                                        SmartContractMain.SmartContractData.SaveSmartContract(scMainRec, null);
+                                        await VBTCContractV2.SaveSmartContractTransfer(scMainRec, tx.ToAddress);
+                                        if (Globals.VBTCDefaultAssetOnly)
+                                            await NFTAssetFileUtility.AssociateDefaultVBTCLogo(scUID);
+                                    }
+                                });
                             }
                         }
                     }
@@ -2289,6 +2304,7 @@ namespace VerifiedXCore.Services
                     tx.TransactionType == TransactionType.FTKN_TX ||
                     tx.TransactionType == TransactionType.TKNZ_TX ||
                     tx.TransactionType == TransactionType.SC_TX)
+                    await WalletContractWork.RunAsync(tx.FromAddress, async () =>
                 {
                     var scDataArray = JsonConvert.DeserializeObject<JArray>(tx.Data);
                     var scData = scDataArray[0];
@@ -2345,7 +2361,7 @@ namespace VerifiedXCore.Services
                             }
                         }
                     }
-                }
+                });
 
                 if (tx.TransactionType == TransactionType.RESERVE)
                 {
@@ -2362,6 +2378,7 @@ namespace VerifiedXCore.Services
                                 ReserveAccount.SaveReserveAccount(account);
                             }
                             if (function == "CallBack()")
+                                await WalletContractWork.RunAsync(tx.FromAddress, async () =>
                             {
                                 var callBackHash = (string?)jobj["Hash"];
                                 if (callBackHash != null)
@@ -2406,7 +2423,7 @@ namespace VerifiedXCore.Services
                                                     // full vBTC footprint, not just the base SC.
                                                     try
                                                     {
-                                                        var scMainRec = SmartContractMain.GenerateSmartContractInMemory(data);
+                                                        var scMainRec = AccountData.ReadForRestore(data);
                                                         if (scMainRec?.Features?.Exists(x => x.FeatureName == FeatureName.TokenizationV2) == true &&
                                                             VBTCContractV2.GetContract(scUID) == null)
                                                         {
@@ -2438,7 +2455,7 @@ namespace VerifiedXCore.Services
                                         SCLogUtility.Log("Original TX was null.", "BlockTransactionValidatorService.ProcessOutgoingReserveTransaction()");
                                     }
                                 }
-                            }
+                            });
                             if (function == "Recover()")
                             {
                                 var rAccount = ReserveAccount.GetReserveAccountSingle(tx.FromAddress);
@@ -2448,7 +2465,10 @@ namespace VerifiedXCore.Services
                                     rAccount.LockedBalance = 0.0M;
                                     ReserveAccount.SaveReserveAccount(rAccount);
                                 }
-
+                            }
+                            if (function == "Recover()")
+                                await WalletContractWork.RunAsync(tx.FromAddress, async () =>
+                            {
                                 // Local cleanup: the recovery sweep re-owned this address's contracts
                                 // and vBTC balances in the state trei. Remove the seized wallet's local
                                 // footprint so it stops rendering assets it no longer controls.
@@ -2472,7 +2492,7 @@ namespace VerifiedXCore.Services
                                 {
                                     ErrorLogUtility.LogError($"Failed local cleanup after Recover() for {tx.FromAddress}. Error: {recEx.Message}", "BlockTransactionValidatorService.ProcessOutgoingReserveTransaction()");
                                 }
-                            }
+                            });
 
                         }
                     }

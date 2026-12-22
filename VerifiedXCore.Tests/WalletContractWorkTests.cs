@@ -1,0 +1,252 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using Newtonsoft.Json;
+using VerifiedXCore.Data;
+using VerifiedXCore.Extensions;
+using VerifiedXCore.Models;
+using VerifiedXCore.Models.SmartContracts;
+using VerifiedXCore.Services;
+using VerifiedXCore.Utilities;
+using Xunit;
+using VfxTx = VerifiedXCore.Models.Transaction;
+using SignatureService = VerifiedXCore.Services.SignatureService;
+
+namespace VerifiedXCore.Tests
+{
+    /// <summary>
+    /// A contract a block hands to an address of this node is read and saved behind the block (WalletContractWork): the
+    /// block's apply waits for it a moment and goes on, so code that takes long to read does not hold up the chain on this
+    /// node, and the wallet still ends up with the contracts it can read, in the order the blocks gave them. Driven through
+    /// BlockValidatorService.ValidateBlock.
+    /// </summary>
+    [Collection("DbContextSequential")]
+    public class WalletContractWorkTests : MembershipChainTestBase
+    {
+        private readonly bool _priorIgnoreNfts = Globals.IgnoreIncomingNFTs;
+        private readonly int _priorTimeout = Globals.NFTTimeout;
+        private readonly V _here = NewKey();
+        private readonly V _elsewhere = NewKey();
+
+        public WalletContractWorkTests()
+        {
+            Globals.IgnoreIncomingNFTs = false; // the config default
+            Globals.NFTTimeout = 15;            // the config default
+        }
+
+        public override void Dispose()
+        {
+            SmartContractMain.SmartContractData.CreateForTests = null;
+            Drained().GetAwaiter().GetResult();
+            Globals.IgnoreIncomingNFTs = _priorIgnoreNfts;
+            Globals.NFTTimeout = _priorTimeout;
+            base.Dispose();
+        }
+
+        /// <summary>Everything the blocks left for the wallet so far is done.</summary>
+        private static Task Drained() => WalletContractWork.RunAsync("", () => Task.CompletedTask);
+
+        private async Task StartWithAnAddressHere()
+        {
+            await Start();
+            foreach (var v in new[] { _here, _elsewhere })
+                StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = v.Address, Balance = 10M, Nonce = 0 });
+            AccountData.GetAccounts().InsertSafe(new Account { Address = _here.Address, PublicKey = _here.Pub, PrivateKey = _here.Key.secret.ToString("x") });
+        }
+
+        private static int _uids;
+        private static string NewUid() => $"{Interlocked.Increment(ref _uids):x32}:{TimeUtil.GetTime()}";
+
+        /// <summary>
+        /// Code whose feature list doubles itself ten times once a date has passed: short when it was minted, and more than a
+        /// thousand entries, each read by a run of its own, now.
+        /// </summary>
+        private static string Grown(string uid, V minter)
+        {
+            var royalty = new SmartContractFeatures
+            {
+                FeatureName = FeatureName.Royalty,
+                FeatureFeatures = Newtonsoft.Json.Linq.JObject.FromObject(new RoyaltyFeature { RoyaltyType = RoyaltyType.Percent, RoyaltyAmount = 0.05M, RoyaltyPayToAddress = minter.Address }),
+            };
+            var source = NEW29_ContractCodeTests.Source(VbtcTestContracts.BuildContractData(uid, minter.Address, new List<SmartContractFeatures> { royalty }, name: "Grown")).Replace("\r\n", "\n");
+            var at = source.IndexOf("let Features = ", StringComparison.Ordinal);
+            Assert.True(at >= 0);
+            var end = source.IndexOf('\n', at);
+            var yesterday = DateTime.UtcNow.AddDays(-1).Ticks;
+            return NEW29_ContractCodeTests.Body(source.Substring(0, at)
+                + "var Features = \"1\"\nif(dateProc(\"" + yesterday + "\") == true)\n{\n"
+                + string.Concat(Enumerable.Repeat("Features = Features + \":\" + Features\n", 10)) + "}\n"
+                + source.Substring(end + 1));
+        }
+
+        private static string Plain(string uid, V minter) => VbtcTestContracts.BuildContractData(uid, minter.Address, null);
+
+        /// <summary>A token contract of <paramref name="owner"/> on the chain.</summary>
+        private static string Token(string uid, string body, V owner)
+        {
+            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
+            {
+                SmartContractUID = uid, ContractData = body, MinterAddress = owner.Address, OwnerAddress = owner.Address, IsToken = true,
+                TokenDetails = new TokenDetails { ContractOwner = owner.Address, TokenName = "Token", TokenTicker = "TKN", StartingSupply = 0M, CurrentSupply = 0M, DecimalPlaces = 0 },
+            });
+            return uid;
+        }
+
+        private static VfxTx Signed(VfxTx tx, V by, long nonce)
+        {
+            tx.FromAddress = by.Address;
+            tx.Nonce = nonce;
+            tx.Timestamp = TimeUtil.GetTime();
+            tx.Fee = 0.00000100M;
+            tx.Fee = FeeCalcService.CalculateTXFee(tx);
+            tx.Build();
+            tx.Signature = SignatureService.CreateSignature(tx.Hash, by.Key, by.Pub);
+            return tx;
+        }
+
+        private static VfxTx HandOver(string uid, V from, V to, long nonce = 0) => Signed(new VfxTx
+        {
+            ToAddress = to.Address, TransactionType = TransactionType.FTKN_TX,
+            Data = JsonConvert.SerializeObject(new { Function = "TokenContractOwnerChange()", ContractUID = uid, FromAddress = from.Address, ToAddress = to.Address }),
+        }, from, nonce);
+
+        private static VfxTx Transfer(string uid, string body, V from, V to, long nonce = 0) => Signed(new VfxTx
+        {
+            ToAddress = to.Address, TransactionType = TransactionType.NFT_TX,
+            Data = JsonConvert.SerializeObject(new[] { new { Function = "Transfer()", ContractUID = uid, ToAddress = to.Address, Data = body, Locators = "NA", MD5List = "NA" } }),
+        }, from, nonce);
+
+        private async Task<TimeSpan> Apply(params VfxTx[] txs)
+        {
+            var block = Relayed(NextBlock(null, null, txs));
+            var clock = Stopwatch.StartNew();
+            var since = DateTime.UtcNow;
+            Assert.True(await BlockValidatorService.ValidateBlock(block, false), string.Join(", ", StepsSince(since)));
+            return clock.Elapsed;
+        }
+
+        // ── Code that takes long to read ────────────────────────────────────────────────────────────────────────
+
+        /// <summary>The apply waited up to NFTTimeout (15 s) for each of the four, about a minute for this block.</summary>
+        [Fact]
+        public async Task TokensWhoseCodeHasGrown_HandedToAnAddressHere_DoNotHoldUpTheChain()
+        {
+            await StartWithAnAddressHere();
+            var grown = Enumerable.Range(0, 4).Select(i => { var uid = NewUid(); return Token(uid, Grown(uid, Casters[i]), Casters[i]); }).ToList();
+            var ordinaryUid = NewUid();
+            var ordinary = Token(ordinaryUid, Plain(ordinaryUid, Casters[4]), Casters[4]);
+
+            var took = await Apply(grown.Select((uid, i) => HandOver(uid, Casters[i], _here)).Append(HandOver(ordinary, Casters[4], _here)).ToArray());
+            var next = await Apply();
+
+            Assert.True(took < TimeSpan.FromSeconds(10), $"the block took {took.TotalSeconds:0.0} s");
+            Assert.True(next < TimeSpan.FromSeconds(10), $"the next block took {next.TotalSeconds:0.0} s");
+            foreach (var uid in grown.Append(ordinary))
+                Assert.Equal(_here.Address, SmartContractStateTrei.GetSmartContractState(uid)!.TokenDetails!.ContractOwner); // on the chain, as every node has it
+
+            await Drained();
+            Assert.NotNull(SmartContractMain.SmartContractData.GetSmartContract(ordinary)); // the one behind them reached the wallet
+        }
+
+        /// <summary>However long the reads take, and however many there are, one block waits for them no longer than its allowance.</summary>
+        [Fact]
+        public async Task ABlockWaitsForItsContracts_NoLongerThanItsAllowance_AndTheWalletStillGetsThem()
+        {
+            await StartWithAnAddressHere();
+            var uids = Enumerable.Range(0, 5).Select(i => { var uid = NewUid(); return Token(uid, Plain(uid, Casters[i]), Casters[i]); }).ToList();
+            using var hold = new ManualResetEventSlim(false);
+            SmartContractMain.SmartContractData.CreateForTests = _ => hold.Wait(TimeSpan.FromSeconds(60));
+            try
+            {
+                var took = await Apply(uids.Select((uid, i) => HandOver(uid, Casters[i], _here)).ToArray());
+                Assert.True(took < TimeSpan.FromSeconds(10), $"the block took {took.TotalSeconds:0.0} s");
+                Assert.All(uids, uid => Assert.Null(SmartContractMain.SmartContractData.GetSmartContract(uid)));
+            }
+            finally { hold.Set(); }
+
+            await Drained();
+            Assert.All(uids, uid => Assert.NotNull(SmartContractMain.SmartContractData.GetSmartContract(uid)));
+        }
+
+        /// <summary>An ordinary contract is in the wallet when its block is applied, as before.</summary>
+        [Fact]
+        public async Task AnOrdinaryContract_IsInTheWalletWhenItsBlockIsApplied()
+        {
+            await StartWithAnAddressHere();
+            string first = NewUid(), second = NewUid();
+            Token(first, Plain(first, Casters[0]), Casters[0]);
+            Token(second, Plain(second, Casters[1]), Casters[1]);
+            await Apply(HandOver(first, Casters[0], _here)); // compiles the reader in this process
+            await Drained();
+
+            await Apply(HandOver(second, Casters[1], _here));
+
+            Assert.NotNull(SmartContractMain.SmartContractData.GetSmartContract(second));
+        }
+
+        // ── Order ───────────────────────────────────────────────────────────────────────────────────────────────
+
+        /// <summary>A contract received and sent on while it was still being read: the wallet does not keep a copy of it.</summary>
+        [Fact]
+        public async Task AContractSentOnBeforeItWasRead_IsNotKept()
+        {
+            await StartWithAnAddressHere();
+            var uid = NewUid();
+            var body = Plain(uid, Casters[0]);
+            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei { SmartContractUID = uid, ContractData = body, MinterAddress = Casters[0].Address, OwnerAddress = Casters[0].Address });
+            using var hold = new ManualResetEventSlim(false);
+            var reads = 0;
+            SmartContractMain.SmartContractData.CreateForTests = _ => { Interlocked.Increment(ref reads); hold.Wait(TimeSpan.FromSeconds(60)); };
+            try
+            {
+                await Apply(Transfer(uid, body, Casters[0], _here));
+                await Apply(Transfer(uid, body, _here, _elsewhere));
+                Assert.Equal(_elsewhere.Address, SmartContractStateTrei.GetSmartContractState(uid)!.OwnerAddress);
+            }
+            finally { hold.Set(); }
+
+            await Drained();
+            Assert.Equal(1, reads);
+            Assert.Null(SmartContractMain.SmartContractData.GetSmartContract(uid));
+        }
+
+        // ── Bounds ──────────────────────────────────────────────────────────────────────────────────────────────
+
+        /// <summary>Past the most that may wait, a contract is left out and taken from the state once the rest is done.</summary>
+        [Fact]
+        public async Task PastTheMostThatMayWait_AnAddressIsBroughtInLineWithTheStateAfterwards()
+        {
+            await StartWithAnAddressHere();
+            var uid = NewUid();
+            using var hold = new SemaphoreSlim(0);
+            var ran = 0;
+            using (WalletContractWork.BeginBlock())
+            {
+                await WalletContractWork.RunAsync(_here.Address, () => hold.WaitAsync(TimeSpan.FromSeconds(60)));
+                for (var i = 0; i < WalletContractWork.MostWaiting; i++)
+                    await WalletContractWork.RunAsync(_here.Address, () => { Interlocked.Increment(ref ran); return Task.CompletedTask; });
+                await WalletContractWork.RunAsync(_here.Address, () => { Interlocked.Add(ref ran, 1_000_000); return Task.CompletedTask; });
+            }
+            // What the piece left out was for: a contract the state says is this address's.
+            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei { SmartContractUID = uid, ContractData = Plain(uid, Casters[0]), MinterAddress = Casters[0].Address, OwnerAddress = _here.Address });
+            hold.Release();
+
+            for (var i = 0; i < 300 && SmartContractMain.SmartContractData.GetSmartContract(uid) == null; i++) await Task.Delay(100);
+            Assert.NotNull(SmartContractMain.SmartContractData.GetSmartContract(uid));
+            Assert.Equal(WalletContractWork.MostWaiting, ran); // the others all ran, the one left out did not
+        }
+
+        /// <summary>A fault in one contract's work is logged and the next one's runs.</summary>
+        [Fact]
+        public async Task AFaultInOne_LeavesTheOthersRunning()
+        {
+            var ran = false;
+            await WalletContractWork.RunAsync("x", () => throw new InvalidOperationException("test"));
+            await WalletContractWork.RunAsync("x", () => { ran = true; return Task.CompletedTask; });
+            Assert.True(ran);
+        }
+    }
+}

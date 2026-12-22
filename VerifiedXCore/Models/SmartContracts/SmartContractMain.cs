@@ -240,6 +240,11 @@ namespace VerifiedXCore.Models.SmartContracts
                     if (textFromByte != null && textFromByte.TrimStart().StartsWith("#", StringComparison.Ordinal))
                         throw new InvalidOperationException("A contract body cannot be a console command.");
 
+                    // Within one read's budget, as every other read of a stored body: a body can grow with the date, and past
+                    // the budget it is not saved (its owner in the state is unchanged).
+                    using var budget = VerifiedXCore.Trillium.ContractReadBudget.Begin();
+                    budget.CallWorkPerRun = VerifiedXCore.Services.LedgerIntegrityRules.ContractCallWork(VerifiedXCore.Services.LedgerIntegrityRules.ParseContractBody(textFromByte!).Root).Work;
+
                     var repl = new TrilliumRepl();
                     repl.Run("#reset");
                     repl.Run(VerifiedXCore.Services.ContractClock.Prepare(textFromByte)); // in a block: the block's time, not this node's clock
@@ -534,6 +539,10 @@ namespace VerifiedXCore.Models.SmartContracts
 
                     var result = await SmartContractWriterService.WriteSmartContractFromTX(smartContractMain);
                     SaveSmartContract(result.Item2, result.Item1);
+                }
+                catch (Exception ex) when (ex is VerifiedXCore.Trillium.ContractReadLimitException or global::Trillium.CodeAnalysis.EvaluationLimitException)
+                {
+                    SCLogUtility.Log($"A contract was not saved, reading it takes too much: {ex.Message}", "SmartContractMain.CreateSmartContractAsync()");
                 }
                 catch (Exception ex)
                 {
