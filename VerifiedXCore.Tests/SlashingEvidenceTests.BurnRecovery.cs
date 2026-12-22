@@ -148,8 +148,54 @@ namespace VerifiedXCore.Tests
             Assert.True(await Take(carrying));
             var account = StateData.GetSpecificAccountStateTrei(culprit.Address)!;
             Assert.Equal(2_500M, account.Balance);
-            Assert.Equal(carrying.StateRoot, account.StateRoot);
+            Assert.Equal(carrying.GetStateRoot(), account.StateRoot);
             Assert.False(OnlyRow().DebitPending);
+        }
+
+        /// <summary>
+        /// A burn's debit and a correction's credit completed after a stop set the block's own state root on the account, read
+        /// from the stored block's hashed fields, whatever text the stored copy holds in that field.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AWriteCompletedAfterAStop_SetsTheBlocksOwnStateRoot(bool correction)
+        {
+            await StartTheChain(3);
+            await Advance(3);
+            var culprit = _members[^1];
+            string? key = null;
+            if (correction) (key, _) = await BurnAtTip(culprit, 5_000M, Signers[0]);
+            else
+            {
+                SetBalance(culprit, 7_500M);
+                Globals.SlashBurnHeight = Tip;
+            }
+            var at = Tip + 1;
+            var stored = Next();
+            stored.StateRoot = new string('a', 65_536);
+            BlockchainData.GetBlocks().Insert(stored);
+            if (correction)
+            {
+                Pin(new SlashCorrection(culprit.Address, key!, at, 5_000M));
+                SlashingEvidence.StopAfterCorrectionWriteForTests = () => throw Stopped;
+                try { Assert.Throws<InvalidOperationException>(() => SlashingEvidence.ApplyCorrections(at, stored.GetStateRoot())); }
+                finally { SlashingEvidence.StopAfterCorrectionWriteForTests = null; }
+            }
+            else
+            {
+                SlashingEvidence.StopAfterRowForTests = () => throw Stopped;
+                try { SlashingEvidence.OnTransactionApplied(Offence(Signers[0], culprit, Tip), at, stateRoot: stored.GetStateRoot()); }
+                finally { SlashingEvidence.StopAfterRowForTests = null; }
+            }
+            Assert.True(SlashingEvidence.AnyDebitPending());
+
+            SlashingEvidence.CompletePendingBurns();
+
+            Assert.False(SlashingEvidence.AnyDebitPending());
+            var account = StateData.GetSpecificAccountStateTrei(culprit.Address)!;
+            Assert.Equal(correction ? 5_000M : 2_500M, account.Balance);
+            Assert.Equal(stored.GetStateRoot(), account.StateRoot);
         }
 
         /// <summary>

@@ -456,6 +456,7 @@ namespace VerifiedXCore.Data
             lock (_ownerChangesThisBlock) _ownerChangesThisBlock.Clear();
             StateWriteContext.SetHeight(block.Height); //stamp LastModifiedHeight on state writes for snapshot diffing
             LedgerIntegrityRules.NormalizeTransactionHeights(block); // NEW-13: every apply path uses the block's height
+            block.SetOwnStateRoot(); // every apply path writes the block's own, whatever the copy received or stored carries
             using var contractClock = ContractClock.ForBlock(block.Timestamp, block.Height); // contract code is read as of this block
             // First, before anything this block changes: the state through the block before, when it was a finality checkpoint,
             // is committed. Every later block-start step (burns, the pools' reset, expiries, bonds, seats) is this block's.

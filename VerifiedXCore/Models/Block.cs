@@ -221,6 +221,13 @@ namespace VerifiedXCore.Models
 				return "";
 			}
 		}
+		/// <summary>
+		/// Sets <see cref="StateRoot"/> to the value of the block's own fields (<see cref="GetStateRoot"/>, as Build sets it),
+		/// whatever the copy it was read from carries: the block's hash does not cover the field. Called before a block is
+		/// stored and before its state is applied, so the block store and the rows a block writes hold only that value.
+		/// </summary>
+		public void SetOwnStateRoot() => StateRoot = GetStateRoot();
+
 		/// <summary>NEW-25: the merkle root of this block's transactions (as Build computes it).</summary>
 		public string MerkleRootOf() => GetMerkleRoot();
 

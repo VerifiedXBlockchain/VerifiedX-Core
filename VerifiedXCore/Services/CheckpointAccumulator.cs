@@ -119,6 +119,20 @@ namespace VerifiedXCore.Services
         private static BsonValue KeyOf(BsonDocument doc, string tag) =>
             CheckpointCommitment.NaturalKeyOf(tag) is { } natural ? doc[natural] : doc["_id"];
 
+        /// <summary>
+        /// Every row of a collection, less the path fields its element leaves out (<see cref="CheckpointCommitment.PathFieldsOf"/>)
+        /// as each is read: the build that holds all of them at once holds none of that text, however long a row keeps it.
+        /// </summary>
+        private static IEnumerable<BsonDocument> HashedRows(ILiteCollection<BsonDocument> coll, string tag)
+        {
+            var omit = CheckpointCommitment.PathFieldsOf(tag);
+            return omit == null ? coll.FindAll() : coll.FindAll().Select(doc =>
+            {
+                foreach (var field in omit) doc.Remove(field);
+                return doc;
+            });
+        }
+
         // ── From scratch ───────────────────────────────────────────────────────────────────────
 
         /// <summary>
@@ -139,10 +153,10 @@ namespace VerifiedXCore.Services
                 var coll = db.GetCollection(collName);
                 IEnumerable<(BsonValue Key, List<BsonDocument> Rows)> groups;
                 if (CheckpointCommitment.NaturalKeyOf(tag) is { } natural)
-                    groups = coll.FindAll().GroupBy(d => CheckpointCommitment.Canonical(d[natural]), StringComparer.Ordinal)
+                    groups = HashedRows(coll, tag).GroupBy(d => CheckpointCommitment.Canonical(d[natural]), StringComparer.Ordinal)
                         .Select(g => { var rows = g.ToList(); return (rows[0][natural], rows); });
                 else
-                    groups = coll.FindAll().Select(d => (d["_id"], new List<BsonDocument> { d }));
+                    groups = HashedRows(coll, tag).Select(d => (d["_id"], new List<BsonDocument> { d }));
                 foreach (var (key, rows) in groups)
                 {
                     var element = ElementOf(tag, key, rows, defaults);
@@ -244,9 +258,8 @@ namespace VerifiedXCore.Services
                 var coll = sdb.GetCollection(collName);
                 var defaults = CheckpointCommitment.DefaultFields(tag, sdb);
                 var seen = new HashSet<string>(StringComparer.Ordinal);
-                foreach (var doc in coll.Find(Query.GT("LastModifiedHeight", through)).ToList())
+                foreach (var key in coll.Find(Query.GT("LastModifiedHeight", through)).Select(doc => KeyOf(doc, tag)).ToList()) // the keys, not the rows
                 {
-                    var key = KeyOf(doc, tag);
                     if (seen.Add(CheckpointCommitment.Canonical(key))) Refresh(tag, coll, key, defaults, healing: false);
                 }
             }
