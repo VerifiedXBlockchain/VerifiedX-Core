@@ -366,8 +366,9 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A transfer sent before the block that gives its sender the contract is here comes from many peers at once and is
-        /// refused; sent again once the block is here, it is read again and good. One that stays refused is read for at a few
-        /// heights only, and what was read for it is counted once for all of them.
+        /// refused; sent again once the block's state is applied, it is read again and good, whatever the tip's height is then: the
+        /// block is the tip before its state is applied, and a reorganisation takes the height back. One that stays refused is read
+        /// for against a few states only, and what was read for it is counted once for all of them.
         /// </summary>
         [Fact]
         public async Task ATransactionRefusedBeforeABlock_IsJudgedAgainAfterIt()
@@ -375,15 +376,17 @@ namespace VerifiedXCore.Tests
             await Start();
             V sender = Casters[0], other = Casters[1];
             var tip = Globals.LastBlock;
+            void TipAt(long height) => Globals.LastBlock = new Block { Height = height, Hash = tip.Hash, Timestamp = tip.Timestamp };
             try
             {
                 var uid = NewUid();
                 var transfer = Call("Transfer()", TransactionType.NFT_TX, uid, Plain(uid, sender), sender, other.Address);
                 for (var i = 0; i < ContractAdmissionReads.MostTimesRead; i++) Assert.False((await TransactionValidatorService.VerifyTX(transfer)).Item1);
                 await Assert.ThrowsAsync<NodeStateFaultException>(() => TransactionValidatorService.VerifyTX(transfer));
+                TipAt(tip.Height + 1); // the block is the tip, and its state is not applied yet
+                await Assert.ThrowsAsync<NodeStateFaultException>(() => TransactionValidatorService.VerifyTX(transfer));
                 Stored(uid, Plain(uid, sender), sender);
-                await Assert.ThrowsAsync<NodeStateFaultException>(() => TransactionValidatorService.VerifyTX(transfer)); // the same height
-                Globals.LastBlock = new Block { Height = tip.Height + 1, Hash = tip.Hash, Timestamp = tip.Timestamp };
+                CacheTip.StateApplied();
                 Assert.Equal((true, "Transaction has been verified."), await TransactionValidatorService.VerifyTX(transfer));
 
                 var contract = NewUid();
@@ -391,14 +394,15 @@ namespace VerifiedXCore.Tests
                 var refused = Call("Update()", TransactionType.NFT_TX, contract, WithRoyalty(contract, sender, "stays"), sender, sender.Address);
                 var before = ContractAdmissionReads.UnitsOf(sender.Address);
                 var (judged, once) = (0, 0L);
-                for (var block = 2; block < 2 * ContractAdmissionReads.MostHeightsRead; block++)
+                for (var block = 1; block < 2 * ContractAdmissionReads.MostStatesRead; block++)
                 {
-                    Globals.LastBlock = new Block { Height = tip.Height + block, Hash = tip.Hash, Timestamp = tip.Timestamp };
+                    TipAt(tip.Height + 1 - block % 2); // two forks of the chain in turn
+                    CacheTip.StateApplied();
                     try { Assert.False((await TransactionValidatorService.VerifyTX(refused)).Item1); judged++; }
                     catch (NodeStateFaultException ex) { Assert.Contains("send the transaction again later", ex.Message); }
                     if (once == 0) once = ContractAdmissionReads.UnitsOf(sender.Address) - before;
                 }
-                Assert.Equal(ContractAdmissionReads.MostHeightsRead, judged);
+                Assert.Equal(ContractAdmissionReads.MostStatesRead, judged);
                 Assert.True(once > 1_000_000);
                 Assert.InRange(ContractAdmissionReads.UnitsOf(sender.Address) - before, once, once + once / 4);
             }
