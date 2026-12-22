@@ -182,7 +182,7 @@ namespace VerifiedXCore.Services
             {
                 try
                 {
-                    var state = SmartContractStateTrei.GetSmartContractState(uid);
+                    var state = SmartContractStateTrei.GetSmartContractHeader(uid);
                     var held = SmartContractMain.SmartContractData.GetSmartContract(uid);
                     if (state == null)
                     {
@@ -215,11 +215,11 @@ namespace VerifiedXCore.Services
         /// <summary>The files of a contract this wallet has just been given, asked for as when its transfer is applied.</summary>
         private static async Task FetchAssetsAsync(string address, string uid)
         {
-            if (SmartContractMain.SmartContractData.GetSmartContract(uid) is not { } received || SmartContractStateTrei.GetSmartContractState(uid) is not { } state) return;
+            if (SmartContractMain.SmartContractData.GetSmartContract(uid) is not { } received) return;
             if (Globals.VBTCDefaultAssetOnly && received.Features?.Exists(f => f.FeatureName == FeatureName.TokenizationV2) == true)
                 await NFTAssetFileUtility.AssociateDefaultVBTCLogo(uid).ConfigureAwait(false);
-            else if (!string.IsNullOrEmpty(state.Locators) && state.Locators != "NA")
-                AssetQueue.CreateAssetQueueItem(uid, address, state.Locators, state.MD5List, await MD5Utility.GetAssetList(state.MD5List).ConfigureAwait(false), AssetQueue.TransferType.Download, true);
+            else if (SmartContractStateTrei.GetAssetSources(uid) is ({ Length: > 0 } locators and not "NA", { } checksums))
+                AssetQueue.CreateAssetQueueItem(uid, address, locators, checksums, await MD5Utility.GetAssetList(checksums).ConfigureAwait(false), AssetQueue.TransferType.Download, true);
         }
     }
 }

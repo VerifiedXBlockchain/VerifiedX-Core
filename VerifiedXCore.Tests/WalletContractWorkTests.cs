@@ -261,13 +261,13 @@ namespace VerifiedXCore.Tests
         private static void InTheWallet(string uid, string body) =>
             SmartContractMain.SmartContractData.SaveSmartContract(SmartContractMain.GenerateSmartContractInMemory(body), null);
 
-        private static void OnTheChain(string uid, string body, V minter, V owner) =>
-            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei { SmartContractUID = uid, ContractData = body, MinterAddress = minter.Address, OwnerAddress = owner.Address, Nonce = 0 });
+        private static void OnTheChain(string uid, string body, V minter, V owner, string files = "NA") =>
+            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei { SmartContractUID = uid, ContractData = body, MinterAddress = minter.Address, OwnerAddress = owner.Address, Nonce = 0, Locators = "NA", MD5List = files });
 
-        private static VfxTx On(string function, TransactionType type, string uid, string? body, V from, V to, long nonce = 0) => Signed(new VfxTx
+        private static VfxTx On(string function, TransactionType type, string uid, string? body, V from, V to, long nonce = 0, string locators = "NA") => Signed(new VfxTx
         {
             ToAddress = to.Address, TransactionType = type,
-            Data = JsonConvert.SerializeObject(new[] { new { Function = function, ContractUID = uid, Data = body, ToAddress = to.Address, FromAddress = from.Address, NewEvoState = 2, Locators = "NA", MD5List = "NA" } }),
+            Data = JsonConvert.SerializeObject(new[] { new { Function = function, ContractUID = uid, Data = body, ToAddress = to.Address, FromAddress = from.Address, NewEvoState = 2, Locators = locators, MD5List = "NA" } }),
         }, from, nonce);
 
         /// <summary>
@@ -283,7 +283,7 @@ namespace VerifiedXCore.Tests
             Assert.NotEqual(one, two);
             foreach (var (uid, body, minter, owner) in new[] { (burned, Plain(burned, _here), _here, _here), (evolved, one, Casters[0], _here), (sent, Plain(sent, _here), _here, _here), (received, Plain(received, Casters[1]), Casters[1], Casters[1]) })
             {
-                OnTheChain(uid, body, minter, owner);
+                OnTheChain(uid, body, minter, owner, uid == received ? "one.png::11<>two.png::22" : "NA");
                 if (owner == _here) InTheWallet(uid, body);
             }
             string StateHeld() => JsonConvert.SerializeObject(SmartContractMain.SmartContractData.GetSmartContract(evolved)!.Features);
@@ -296,7 +296,7 @@ namespace VerifiedXCore.Tests
                 On("Burn()", TransactionType.NFT_BURN, burned, null, _here, _here),
                 On("Transfer()", TransactionType.NFT_TX, sent, Plain(sent, _here), _here, _elsewhere, 1),
                 On("Evolve()", TransactionType.NFT_TX, evolved, two, Casters[0], _here),
-                On("Transfer()", TransactionType.NFT_TX, received, Plain(received, Casters[1]), Casters[1], _here));
+                On("Transfer()", TransactionType.NFT_TX, received, Plain(received, Casters[1]), Casters[1], _here, locators: "a-beacon"));
             Assert.Null(SmartContractStateTrei.GetSmartContractState(burned));
             Assert.Equal(two, SmartContractStateTrei.GetSmartContractState(evolved)!.ContractData);
             Assert.NotNull(SmartContractMain.SmartContractData.GetSmartContract(burned)); // its work found no place
@@ -309,6 +309,9 @@ namespace VerifiedXCore.Tests
             Assert.NotNull(SmartContractMain.SmartContractData.GetSmartContract(received));
             Assert.NotEqual(before, StateHeld());
             Assert.Equal(JsonConvert.SerializeObject(AccountData.ReadForRestore(two).Features), StateHeld());
+            // The files of the one received are asked for, from where the chain says they are.
+            var files = Assert.Single(AssetQueue.GetAssetQueue()!.Query().Where(x => x.SmartContractUID == received).ToList());
+            Assert.Equal(("a-beacon", JsonConvert.SerializeObject(new[] { "one.png", "two.png" })), (files.Locator, files.MediaListJson));
         }
 
         /// <summary>The stores are closed and opened again while a contract is being taken into the wallet: it is there afterwards, also where the work failed on it.</summary>
