@@ -150,6 +150,7 @@ namespace VerifiedXCore.Tests
             var proof = FrostDkgAttestation.ParseProof(result!.DKGProof)!;
             Assert.Equal(_holders.Count, proof.Round1Proofs!.Count);
             Assert.Null(FrostDkgAttestation.KeyPossessionRefusal(proof, FrostDkgAttestation.Canonical(_holders.Select(h => h.Address)), _groupKey, Uid, _owner));
+            Assert.Null(FrostDkgAttestation.CreationTextRefusal(result.DKGProof, result.ParticipantAddresses, long.MaxValue)); // and its texts are the ones a creation carries
         }
 
         [Fact]
@@ -245,6 +246,7 @@ namespace VerifiedXCore.Tests
             var (result, failed) = await Collect(requirePossession: false);
             Assert.Empty(failed);
             Assert.Null(FrostDkgAttestation.ParseProof(result!.DKGProof)!.Round1Proofs);
+            Assert.Null(FrostDkgAttestation.CreationTextRefusal(result.DKGProof, result.ParticipantAddresses, long.MaxValue));
 
             _answers[silent]["Possession"] = JObject.FromObject(FrostDkgAttestation.SignPossession(_secrets[silent], "another-vault", _owner, _groupKey)!);
             (result, failed) = await Collect(requirePossession: false);
@@ -255,6 +257,7 @@ namespace VerifiedXCore.Tests
             (result, failed) = await Collect(requirePossession: false);
             Assert.Empty(failed);
             Assert.Equal(_holders.Count, FrostDkgAttestation.ParseProof(result!.DKGProof)!.Round1Proofs!.Count);
+            Assert.Null(FrostDkgAttestation.CreationTextRefusal(result.DKGProof, result.ParticipantAddresses, long.MaxValue));
         }
 
         [Fact]

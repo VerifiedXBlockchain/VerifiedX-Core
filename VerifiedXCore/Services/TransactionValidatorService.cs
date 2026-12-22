@@ -1099,6 +1099,12 @@ namespace VerifiedXCore.Services
                                             if (deployBindingError != null)
                                                 return (txResult, deployBindingError);
 
+                                            // A vault is made with Mint(), whatever its code calls: a deploy writes a token's name and
+                                            // ticker into the contract's row, held to the lengths below.
+                                            if ((blockHeight ?? (Globals.LastBlock?.Height ?? 0) + 1) >= Globals.ContractTextBoundHeight
+                                                && deployed?.Features?.Any(f => f != null && f.FeatureName == FeatureName.TokenizationV2) == true)
+                                                return (txResult, "A vBTC V2 vault is created with Mint(), not deployed as a token.");
+
                                             // From the path-audit height: the name and ticker are copied into every holder's account
                                             // document, and the deployer is credited a token account it must have room for (round 33).
                                             if ((blockHeight ?? (Globals.LastBlock?.Height ?? 0) + 1) >= Globals.PathAuditRulesHeight)

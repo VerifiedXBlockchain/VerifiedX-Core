@@ -427,6 +427,25 @@ namespace VerifiedXCore.Bitcoin.FROST
                 || proof.Attestations.Any(a => !string.Equals(VerifiedXCore.Services.SignatureSpelling.NodeForm(a.Signature), a.Signature, StringComparison.Ordinal))
                 ? "the re-key's key ceremony proof is not in its canonical form" : null;
 
+        /// <summary>
+        /// Why the proof or the validator list of a vault created at <paramref name="height"/> is not as its ceremony writes
+        /// it, or null: from Globals.ContractTextBoundHeight the proof is its one text (each signature in its one spelling, a
+        /// possession proof from every participant or none), and the list names each participant once, in any order. Every
+        /// node keeps both for as long as the vault stands. Asked after <see cref="Validate"/>, which has checked what they
+        /// say; a vault created before the height is never asked.
+        /// </summary>
+        public static string? CreationTextRefusal(string? dkgProof, List<string>? validators, long height)
+        {
+            if (height < Globals.ContractTextBoundHeight) return null;
+            var proof = ParseProof(dkgProof);
+            if (proof == null || RekeyProofSpellingRefusal(proof, dkgProof, carriesPossession: proof.Round1Proofs != null) != null
+                || !proof.Attestations.All(a => a.Signature?.Split('.', 2) is { Length: 2 } halves && VerifiedXCore.Services.SignatureSpelling.IsCanonical(halves[0], halves[1]))
+                || (proof.Round1Proofs is { } possession && (possession.Count != proof.Participants.Count
+                    || !proof.Participants.All(p => possession.TryGetValue(p, out var held) && held is { ConstantTerm.Length: 66, PossessionSignature.Length: 128 }))))
+                return "A vBTC V2 vault's DKG proof is exactly the text its key ceremony writes.";
+            return validators?.Count == proof.Participants.Count ? null : "A vBTC V2 vault's validator list names each participant of its key ceremony once.";
+        }
+
         /// <summary>The attestations in the order of their participants (any other after them, as given).</summary>
         private static List<Attestation> InParticipantOrder(IEnumerable<Attestation> attestations, List<string> participants)
         {
@@ -610,7 +629,8 @@ namespace VerifiedXCore.Bitcoin.FROST
             return Validate(feature, contractUid, owner, EligibleAtTip, rekeyOf,
                 requireKeyPackageHash: rekeyOf != null || (Globals.LastBlock?.Height ?? -1) + 1 >= Globals.PathAuditRulesHeight,
                 requireKeyPossession: PossessionRequired(isS3C, rekeyOf, (Globals.LastBlock?.Height ?? -1) + 1),
-                pair: PairActive((Globals.LastBlock?.Height ?? -1) + 1), judgedAt: (Globals.LastBlock?.Height ?? -1) + 1, rekeySteppedDown: rekeySteppedDown);
+                pair: PairActive((Globals.LastBlock?.Height ?? -1) + 1), judgedAt: (Globals.LastBlock?.Height ?? -1) + 1, rekeySteppedDown: rekeySteppedDown)
+                ?? (rekeyOf == null ? CreationTextRefusal(dkgProof, participants, (Globals.LastBlock?.Height ?? -1) + 1) : null);
         }
 
         /// <summary>
