@@ -415,6 +415,39 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A recovery that moves a token contract writes its state row: from ContractTextBoundHeight with the name and ticker
+        /// cut to the lengths a deploy may declare, one block below it as they are.
+        /// </summary>
+        [Theory]
+        [InlineData(0, LedgerIntegrityRules.MaxTokenNameLength + 6, LedgerIntegrityRules.MaxTokenTickerLength + 4)]
+        [InlineData(1, LedgerIntegrityRules.MaxTokenNameLength, LedgerIntegrityRules.MaxTokenTickerLength)]
+        public async Task ARecoveryOfATokenContract_HoldsTheNameAndTickerInItsRow_FromTheHeight(int blocksInForce, int name, int ticker)
+        {
+            var prior = (Globals.ValidatorBondHeight, Globals.ContractTextBoundHeight);
+            Globals.ValidatorBondHeight = long.MaxValue;                                // no bonds in this state: the block is applied in full
+            var height = Math.Max(Globals.PathAuditRulesHeight, Gate) + 10;
+            Globals.ContractTextBoundHeight = height + 1 - blocksInForce;
+            try
+            {
+                const string uid = "7c1d0c2a9b8e4c7d8e1f2a3b4c5d6e7f:1790200003";
+                Globals.LastBlock = new Block { Height = height - 5 };
+                SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
+                {
+                    SmartContractUID = uid, ContractData = VbtcTestContracts.PlainNftContractData, MinterAddress = _reserve, OwnerAddress = _reserve, IsToken = true,
+                    TokenDetails = new VerifiedXCore.Models.SmartContracts.TokenDetails { TokenName = new string('n', LedgerIntegrityRules.MaxTokenNameLength + 6), TokenTicker = new string('t', LedgerIntegrityRules.MaxTokenTickerLength + 4), ContractOwner = _reserve },
+                });
+                var sigTime = TimeUtil.GetTime();
+                var recover = Recover(new { Function = "Recover()", RecoveryAddress = _recoveryAddress, RecoverySigScript = RecoverySig(sigTime, _recoveryAddress), SignatureTime = sigTime });
+                recover.Height = height;
+                Assert.True(await StateData.UpdateTreis(new Block { Height = height, StateRoot = "root", Transactions = new List<Transaction> { recover } }));
+                var row = SmartContractStateTrei.GetSmartContractState(uid)!;
+                Assert.Equal((_recoveryAddress, _recoveryAddress), (row.OwnerAddress, row.TokenDetails!.ContractOwner));
+                Assert.Equal((name, ticker), (row.TokenDetails.TokenName.Length, row.TokenDetails.TokenTicker.Length));
+            }
+            finally { (Globals.ValidatorBondHeight, Globals.ContractTextBoundHeight) = prior; }
+        }
+
+        /// <summary>
         /// From CsReportV3RulesHeight the reserve is debited before the recovery address is credited: a write that fails in
         /// between leaves the balance taken off the reserve and credited nowhere, a fault of this node's store that it flags,
         /// never the same VFX on both rows.

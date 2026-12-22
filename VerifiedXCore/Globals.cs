@@ -1745,6 +1745,19 @@ namespace VerifiedXCore
         public static long TokenEntryBoundHeight = long.MaxValue;
         public const long TokenEntryBoundTestnetHeight = 420_700L;
         /// <summary>
+        /// From this height the texts a contract's code gives are held to a length where nodes keep them.
+        /// A contract's state row carries a token name and ticker no longer than a token deploy may declare: a body with the
+        /// TokenizationV2 feature is not deployed with TokenDeploy(), whatever its code calls (a vault is made with Mint()),
+        /// and what a transaction changes in a contract's row is written with a longer name or ticker cut
+        /// (Models.SmartContracts.TokenDetails.BoundText), in a row from before the height too. The move of ledgers out of
+        /// contract rows (VaultLedgerStore.MoveAll) writes a row's name and ticker as they are.
+        /// A vault is created with the DKG proof and the validator list its key ceremony writes
+        /// (FrostDkgAttestation.CreationTextRefusal), and its linked contract is no longer than an id.
+        /// On mainnet never after EvidenceRecordHeight (GlobalsNetworkHeights). Unset (long.MaxValue) on mainnet and testnet.
+        /// </summary>
+        public static long ContractTextBoundHeight = long.MaxValue;
+        public const long ContractTextBoundTestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this height a holder's cancellation of a bridge exit is taken only while no part of the exit has been fixed on
         /// Bitcoin coins (pinned). Before it a cancellation was taken until one block before a pinned transaction could be
         /// signed, so at signing time the absence of a cancellation was two blocks deep while the pin was SettleBlocks
