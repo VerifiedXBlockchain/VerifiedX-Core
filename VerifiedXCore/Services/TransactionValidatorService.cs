@@ -843,6 +843,17 @@ namespace VerifiedXCore.Services
                 return (txResult, TX_ALREADY_SENT_REASON);
             }
 
+            // Outside a block, what the state and the clock alone refuse further down is refused before any code is read, in the
+            // same words: a producer's pool holds transactions that were valid when they came.
+            if (blockHeight == null)
+            {
+                if (LedgerIntegrityRules.CreationRefusedByState(txRequest, dataReaderHeight) is { } creationRefusedByState)
+                    return (txResult, creationRefusedByState);
+                if (txRequest.FromAddress.StartsWith("xRBX") && txRequest.TransactionType != TransactionType.RESERVE && txRequest.UnlockTime != null
+                    && ReserveUnlockTimeRefusal(txRequest, blockTime) is { } unlocksTooSoon)
+                    return (txResult, unlocksTooSoon);
+            }
+
             // From here to the function dispatch the rules read the contract code the transaction carries or names.
             if (admissionReads != null) await admissionReads.EnterAsync();
 
@@ -1055,7 +1066,7 @@ namespace VerifiedXCore.Services
                                         {
                                             var scStateTreiRec = SmartContractStateTrei.GetSmartContractState(scUID);
                                             if (scStateTreiRec != null)
-                                                return (txResult, "This smart contract has already been minted.");
+                                                return (txResult, LedgerIntegrityRules.ContractAlreadyMinted);
                                             
                                             if(txRequest.FromAddress.StartsWith("xRBX"))
                                                 return (txResult, "A reserve account may not mint a smart contract.");
@@ -1074,7 +1085,7 @@ namespace VerifiedXCore.Services
                                         {
                                             var scStateTreiRec = SmartContractStateTrei.GetSmartContractState(scUID);
                                             if (scStateTreiRec != null)
-                                                return (txResult, "This smart contract has already been deployed.");
+                                                return (txResult, LedgerIntegrityRules.ContractAlreadyDeployed);
                                             
                                             if (txRequest.FromAddress.StartsWith("xRBX"))
                                                 return (txResult, "A reserve account may not deploy a token smart contract.");
@@ -3419,7 +3430,7 @@ namespace VerifiedXCore.Services
                         // Duplicate check: ensure this SC hasn't already been minted
                         var scStateTreiRec = SmartContractStateTrei.GetSmartContractState(scUID);
                         if (scStateTreiRec != null)
-                            return (txResult, "This vBTC V2 smart contract has already been minted.");
+                            return (txResult, LedgerIntegrityRules.VaultAlreadyMinted);
 
                         // VX-02: same body binding as the generic Mint() path — this type is applied by
                         // the same StateData mint dispatcher.
@@ -5044,22 +5055,8 @@ namespace VerifiedXCore.Services
                 if (balanceTooLow)
                     return (txResult, "This transaction will make the balance too low. Must maintain a balance above 0.5 VFX with a Reserve Account.");
 
-                if(txRequest.UnlockTime == null)
-                    return (txResult, "There must be an unlock time for this transaction");
-
-                if (blockTime != null)
-                {
-                    // 24 hours less the three the rule has always allowed, from the block's timestamp.
-                    if (txRequest.UnlockTime.Value < LedgerIntegrityRules.NowForAgeRules(blockTime) + 21 * 3600)
-                        return (txResult, "Unlock time does not meet 24 hour requirement.");
-                }
-                else if (Globals.BlocksDownloadSlim.CurrentCount != 0 && Globals.BlocksDownloadV2Slim.CurrentCount != 0)
-                {
-                    var validUnlockTime = TimeUtil.GetReserveTime(-3);
-
-                    if (txRequest.UnlockTime.Value < validUnlockTime)
-                        return (txResult, "Unlock time does not meet 24 hour requirement.");
-                }
+                if (ReserveUnlockTimeRefusal(txRequest, blockTime) is { } unlockTimeRefusal)
+                    return (txResult, unlockTimeRefusal);
             }
 
             //Signature Check - Final Check to return true.
@@ -5074,13 +5071,24 @@ namespace VerifiedXCore.Services
                 await admissionReads.EnterAsync();
                 if (LedgerIntegrityRules.BlockReadRefusal(txRequest, carriedReadUnits, dataReaderHeight, out var blockUnits) is { } neverFits)
                     return (txResult, neverFits);
-                VerifiedXCore.Trillium.ContractAdmissionReads.NoteBlockUnits(txRequest.Hash, blockUnits);
+                VerifiedXCore.Trillium.ContractAdmissionReads.NoteBlockUnits(txRequest.Hash, blockUnits, LedgerIntegrityRules.ReadsCodeThatCanChange(txRequest, dataReaderHeight));
             }
             txResult = true;
             
             //Return verification result.
             return (txResult, "Transaction has been verified.");
 
+        }
+
+        /// <summary>Why a reserve account's transaction does not unlock late enough, by its block's time or this node's clock; null when it does.</summary>
+        private static string? ReserveUnlockTimeRefusal(Transaction tx, long? blockTime)
+        {
+            if (tx.UnlockTime == null) return "There must be an unlock time for this transaction";
+            const string tooSoon = "Unlock time does not meet 24 hour requirement.";
+            // 24 hours less the three the rule has always allowed, from the block's timestamp.
+            if (blockTime != null) return tx.UnlockTime.Value < LedgerIntegrityRules.NowForAgeRules(blockTime) + 21 * 3600 ? tooSoon : null;
+            if (Globals.BlocksDownloadSlim.CurrentCount == 0 || Globals.BlocksDownloadV2Slim.CurrentCount == 0) return null;
+            return tx.UnlockTime.Value < TimeUtil.GetReserveTime(-3) ? tooSoon : null;
         }
 
         internal const string NegativeFeeReason = "A transaction's fee cannot be negative.";

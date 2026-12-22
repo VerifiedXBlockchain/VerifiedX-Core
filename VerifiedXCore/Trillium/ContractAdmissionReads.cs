@@ -62,13 +62,19 @@ namespace VerifiedXCore.Trillium
         private static readonly TwoGenerationCache<string, SenderReads> Senders = new(16_384, StringComparer.Ordinal);
         private static readonly TwoGenerationCache<string, TransactionReads> Transactions = new(16_384, StringComparer.Ordinal);
 
-        /// <summary>The units a block's producer counts for a transaction this node accepted (LedgerIntegrityRules.BlockReadRefusal), by its hash.</summary>
-        private static readonly TwoGenerationCache<string, long> BlockUnits = new(16_384, StringComparer.Ordinal);
+        /// <summary>
+        /// The units a block's producer counts for a transaction this node accepted (LedgerIntegrityRules.BlockReadRefusal), and
+        /// whether the code read for it can answer otherwise later (LedgerIntegrityRules.ReadsCodeThatCanChange), by its hash.
+        /// </summary>
+        private static readonly TwoGenerationCache<string, (long Units, bool CanChange)> BlockUnits = new(16_384, StringComparer.Ordinal);
 
-        internal static void NoteBlockUnits(string hash, long units) => BlockUnits.Set(hash, units);
+        internal static void NoteBlockUnits(string hash, long units, bool codeCanChange) => BlockUnits.Set(hash, (units, codeCanChange));
 
         /// <summary>The units a block's producer counts for the transaction <paramref name="hash"/>; null when this node has not counted them (it restarted).</summary>
-        internal static long? BlockUnitsOf(string? hash) => hash != null && BlockUnits.TryGet(hash, out var units) ? units : null;
+        internal static long? BlockUnitsOf(string? hash) => hash != null && BlockUnits.TryGet(hash, out var known) ? known.Units : null;
+
+        /// <summary>Whether the code read for the transaction <paramref name="hash"/> can answer otherwise later than it did; taken as so when this node has not read it.</summary>
+        internal static bool CodeCanChange(string? hash) => hash == null || !BlockUnits.TryGet(hash, out var known) || known.CanChange;
 
         private readonly Transaction _tx;
         private readonly ContractReadWork _work;
@@ -202,15 +208,24 @@ namespace VerifiedXCore.Trillium
                 return Senders.TryGet(sender, out var reads) && TimeUtil.GetTime() - reads.Since < SenderWindowSeconds ? reads.Units : 0;
         }
 
+        /// <summary>What a producer's pass over its pool read for a transaction of <paramref name="sender"/> that was then not taken (PoolContractReads): used up, and not given back when it is pooled again.</summary>
+        internal static void ChargeRefused(string sender, long units) { lock (Tally) Add(sender, units); }
+
+        private static SenderReads Add(string sender, long units)
+        {
+            var now = TimeUtil.GetTime();
+            if (!Senders.TryGet(sender, out var reads) || now - reads.Since >= SenderWindowSeconds)
+                Senders.Set(sender, reads = new SenderReads { Since = now });
+            reads.Units = ContractReadWork.Add(reads.Units, units);
+            reads.Read = ContractReadWork.Add(reads.Read, units);
+            return reads;
+        }
+
         private static void Charge(string sender, string hash, long units)
         {
             lock (Tally)
             {
-                var now = TimeUtil.GetTime();
-                if (!Senders.TryGet(sender, out var reads) || now - reads.Since >= SenderWindowSeconds)
-                    Senders.Set(sender, reads = new SenderReads { Since = now });
-                reads.Units = ContractReadWork.Add(reads.Units, units);
-                reads.Read = ContractReadWork.Add(reads.Read, units);
+                var reads = Add(sender, units);
                 if (!Transactions.TryGet(hash, out var tx) || tx.Since != reads.Since || tx.Sender != sender)
                     Transactions.Set(hash, tx = new TransactionReads { Sender = sender, Since = reads.Since });
                 tx.Charged = ContractReadWork.Add(tx.Charged, units);

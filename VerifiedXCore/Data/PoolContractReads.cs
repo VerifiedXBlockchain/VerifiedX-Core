@@ -1,0 +1,195 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using VerifiedXCore.Models;
+using VerifiedXCore.Privacy;
+using VerifiedXCore.Services;
+using VerifiedXCore.Trillium;
+
+namespace VerifiedXCore.Data
+{
+    /// <summary>
+    /// The contract code one pass of a producer over its pool reads (<see cref="TransactionData.ProcessTxPool"/>), from
+    /// Globals.ContractBlockReadBudgetHeight. The block's allowance (nine tenths of the cap, as
+    /// <see cref="LedgerIntegrityRules.WithinContractReadBudget"/> takes it) is spent only by transactions taken into the
+    /// block: one that is refused, or does not fit what is left, uses none of it, so the next that pays for its read is read.
+    ///
+    /// Reading for a transaction that is then not taken still takes this node's time, so little of it is done. Left in the pool
+    /// for a later block without being read: one known not to fit what is left, one that the block's own rules would not take
+    /// beside those taken already, one of a sender that has had one refused in this pass or used up its allowance
+    /// (<see cref="ContractAdmissionReads"/>), and the later ones of a sender with one left. A refused read is counted against
+    /// its sender. Code that can answer otherwise later (it reads the clock or the height) may have been accepted into the pool
+    /// and be refused now at no fault of the rules before it, so what is read for such transactions and refused has a share of
+    /// its own: it never takes the time of those whose code always answers alike.
+    ///
+    /// This node's own choice: what a block may hold does not change.
+    /// </summary>
+    internal sealed class PoolContractReads : IDisposable
+    {
+        private readonly List<Transaction> _taken;
+        private readonly long _height;
+        private readonly long _room;
+        private readonly ContractReadWork _block;
+
+        private long _used;
+        private long _spent;
+        private long _spentOnChanged;
+
+        private readonly HashSet<string> _left = new(StringComparer.Ordinal);
+        private readonly HashSet<string> _refused = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, (string Sender, long Units, long Spent)> _read = new(StringComparer.Ordinal);
+
+        private readonly HashSet<string> _created = new(StringComparer.OrdinalIgnoreCase);
+        private readonly LedgerIntegrityRules.NftStepState _steps = new();
+        private readonly HashSet<string> _calls = new(StringComparer.Ordinal);
+        private readonly HashSet<string> _moves = new(StringComparer.Ordinal);
+
+        /// <summary>Opened for the pass that takes transactions into <paramref name="taken"/>, for the block at <paramref name="height"/>.</summary>
+        public PoolContractReads(List<Transaction> taken, long height)
+        {
+            _taken = taken;
+            _height = height;
+            _room = height >= Globals.ContractBlockReadBudgetHeight ? Globals.MaxBlockContractReadWork / 10 * 9 : long.MaxValue;
+            // As the block sums it: a stored body's read counts once (Globals.StoredReadOncePerBlockHeight).
+            _block = ContractReadWork.BeginBlock();
+        }
+
+        private bool Active => _room != long.MaxValue;
+
+        /// <summary>The share of the pass that reads refused by code that can change may take, in the units of what they really spent.</summary>
+        private long ChangedShare => _room / 2;
+
+        /// <summary>Whether <paramref name="tx"/> stays in the pool for a later block, unread.</summary>
+        public bool Leaves(Transaction tx)
+        {
+            if (!Active) return false;
+            var sender = tx.FromAddress ?? "";
+            if (_left.Contains(sender)) return true;
+            if (!LedgerIntegrityRules.MayReadContractCode(tx, _height)) return false;
+            if (!Conflicts(tx))
+            {
+                if (LedgerIntegrityRules.ReadsOnlyCountedBodies(tx, _height)) return false;
+                if (_used < _room && _spent < 2 * _room && !(ContractAdmissionReads.BlockUnitsOf(tx.Hash) > _room - _used)
+                    && !_refused.Contains(sender) && ContractAdmissionReads.UnitsOf(sender) < ContractAdmissionReads.MostUnitsPerSender
+                    && (_spentOnChanged < ChangedShare || !ContractAdmissionReads.CodeCanChange(tx.Hash)))
+                    return false;
+            }
+            _left.Add(sender);
+            return true;
+        }
+
+        /// <summary>Whether the block's rules would not take <paramref name="tx"/> beside those taken: read from its data, no code run.</summary>
+        private bool Conflicts(Transaction tx)
+        {
+            if (LedgerIntegrityRules.CreatedContractUid(tx, _height) is { } created && _created.Contains(created)) return true;
+            if (LedgerIntegrityRules.RegisterNftStepInBlock(tx, _steps, _height, register: false) != null) return true;
+            var (key, moves, call) = TransactionData.ContractSiblingKey(tx);
+            return key != null && ((moves && _calls.Contains(key)) || (call && _moves.Contains(key)));
+        }
+
+        private void Register(Transaction tx)
+        {
+            var conflicts = LedgerIntegrityRules.CreatedContractUid(tx, _height) is { } created && !_created.Add(created);
+            conflicts |= LedgerIntegrityRules.RegisterNftStepInBlock(tx, _steps, _height) != null;
+            var (key, moves, call) = TransactionData.ContractSiblingKey(tx);
+            if (key != null)
+            {
+                conflicts |= (moves && _calls.Contains(key)) || (call && _moves.Contains(key));
+                if (call) _calls.Add(key);
+                if (moves) _moves.Add(key);
+            }
+            // The closing passes will leave it out, and its sender's later ones with it: none of those is read.
+            if (conflicts && PrivateTransactionTypes.CutSender(tx) is { } sender) _left.Add(sender);
+        }
+
+        /// <summary>The reads of <paramref name="tx"/>, judged next; settled when disposed, by whether it was then taken.</summary>
+        public Reading Begin(Transaction tx) => new(this, tx);
+
+        /// <summary><paramref name="tx"/>, taken before, was replaced: its reads no longer take from the block's allowance.</summary>
+        public void Replaced(Transaction tx)
+        {
+            if (_read.Remove(tx.Hash, out var read)) _used -= read.Units;
+        }
+
+        /// <summary>The pass ends with <paramref name="chosen"/>: one that was taken and read and is left out again used this node's time for nothing.</summary>
+        public void Settle(List<Transaction> chosen)
+        {
+            var kept = chosen.Select(t => t.Hash).ToHashSet(StringComparer.Ordinal);
+            foreach (var (hash, read) in _read)
+                if (!kept.Contains(hash)) ContractAdmissionReads.ChargeRefused(read.Sender, read.Spent);
+        }
+
+        public void Dispose() => _block.Dispose();
+
+        internal sealed class Reading : IDisposable
+        {
+            private readonly PoolContractReads _pass;
+            private readonly Transaction _tx;
+            private readonly ContractReadWork _work;
+            private readonly bool _canChange;
+            private bool _refused;
+            private bool _grown;
+
+            /// <summary>Whether judging it may read contract code that the pass counts.</summary>
+            public bool ReadsCode { get; }
+
+            internal Reading(PoolContractReads pass, Transaction tx)
+            {
+                (_pass, _tx) = (pass, tx);
+                ReadsCode = pass.Active && LedgerIntegrityRules.MayReadContractCode(tx, pass._height);
+                _canChange = ReadsCode && ContractAdmissionReads.CodeCanChange(tx.Hash);
+                _work = ContractReadWork.Begin();
+            }
+
+            /// <summary>
+            /// After the verdict: false when the transaction waits in the pool for a later block, with its sender's later ones,
+            /// because its reads do not fit what is left, or because they are more than twice what it was given its place in the
+            /// pass for: its next place is by what they are now. One whose reads fit no block (the stored code it reads has grown since
+            /// it was admitted) is refused, as admission refuses it, and leaves the pool.
+            /// </summary>
+            public bool Fits(ref (bool, string) verdict)
+            {
+                if (!_pass.Active) return true;
+                var units = _work.Units;
+                if (verdict.Item1 && LedgerIntegrityRules.CarriedReadOverAdmissionRoom(units, _pass._height) is { } neverFits)
+                    verdict = (false, neverFits);
+                _refused = !verdict.Item1 && !WaitsForAnAnswer(verdict.Item2 ?? "");
+                if (!verdict.Item1 || units == 0) return true;
+                // Known from here on, also to a node that had not counted it: it is not read again where it does not fit.
+                _grown = ContractAdmissionReads.BlockUnitsOf(_tx.Hash) is { } before && units / 2 > before;
+                ContractAdmissionReads.NoteBlockUnits(_tx.Hash, units, LedgerIntegrityRules.ReadsCodeThatCanChange(_tx, _pass._height));
+                if (!_grown && units <= _pass._room - _pass._used) return true;
+                _pass._left.Add(_tx.FromAddress ?? "");
+                return false;
+            }
+
+            public void Dispose()
+            {
+                var (units, spent) = (_work.Units, _work.Spent);
+                _work.Dispose();
+                var taken = _pass._taken.Count > 0 && ReferenceEquals(_pass._taken[^1], _tx);
+                if (!taken) _work.GiveBackBodies();     // not in the block: its reads are not counted there
+                if (!_pass.Active) return;
+                if (taken)
+                {
+                    _pass._used += units;
+                    if (units > 0 || spent > 0) _pass._read[_tx.Hash] = (_tx.FromAddress ?? "", units, spent);
+                    _pass.Register(_tx);
+                }
+                if ((_refused || _grown) && _canChange) _pass._spentOnChanged = ContractReadWork.Add(_pass._spentOnChanged, spent);
+                else _pass._spent = ContractReadWork.Add(_pass._spent, spent);
+                if (_grown) ContractAdmissionReads.ChargeRefused(_tx.FromAddress ?? "", spent);
+                if (!_refused || spent == 0) return;
+                _pass._refused.Add(_tx.FromAddress ?? "");
+                // Refused by code that can change, it was accepted into the pool at no cost: a few of those use the allowance up.
+                ContractAdmissionReads.ChargeRefused(_tx.FromAddress ?? "", _canChange ? Math.Max(spent, ContractAdmissionReads.MostUnitsPerSender / 4) : spent);
+            }
+        }
+
+        /// <summary>Whether a verdict is no refusal but an answer still awaited, for which the transaction stays in the pool.</summary>
+        internal static bool WaitsForAnAnswer(string reason) =>
+            VerifiedXCore.Bitcoin.Services.VbtcOwnerDeposit.IsUnverifiable(reason)
+            || VerifiedXCore.Bitcoin.Services.BridgeLockCeiling.IsCeilingRefusal(reason)
+            || VerifiedXCore.Bitcoin.Services.BaseBridgeService.IsNotYet(reason);
+    }
+}

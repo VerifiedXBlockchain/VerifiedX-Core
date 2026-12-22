@@ -858,6 +858,26 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
+        /// Why the state refuses a creation whatever its body says: its UID is a watched vault's, another address's, a burned
+        /// contract's or an existing one's, each in the words of the rule that says so further on. No code is run: outside a
+        /// block it is asked before the body is read, so a creation overtaken by another of the same UID costs no read. Null for
+        /// none, and for any other transaction.
+        /// </summary>
+        public static string? CreationRefusedByState(Transaction tx, long height)
+        {
+            if (CreatedContractUid(tx, height) is not { } uid) return null;
+            if ((CreatedUidWasNeverWatched(tx, height) ?? CreatedUidIsNotAnothersVault(tx, height) ?? CreatedUidWasNeverBurned(tx, height)) is { } taken) return taken;
+            var vault = tx.TransactionType == TransactionType.VBTC_V2_CONTRACT_CREATE;
+            if ((!vault && !VerifiedContractCallTypes.Contains(tx.TransactionType)) || SmartContractStateTrei.GetSmartContractHeader(uid) == null) return null;
+            return vault ? VaultAlreadyMinted
+                : TransactionUtility.GetSCTXFunctionAndUID(tx).Item4 == "TokenDeploy()" ? ContractAlreadyDeployed : ContractAlreadyMinted;
+        }
+
+        public const string ContractAlreadyMinted = "This smart contract has already been minted.";
+        public const string ContractAlreadyDeployed = "This smart contract has already been deployed.";
+        public const string VaultAlreadyMinted = "This vBTC V2 smart contract has already been minted.";
+
+        /// <summary>
         /// A vault is created once. What is kept outside a vault's state record (its withdrawals, its bridge locks) is
         /// kept under its UID and outlives the record, so a second creation under the same UID would inherit all of it
         /// with an empty ledger. From Globals.VaultBurnRuleHeight a vault's creation is refused when its UID has mined
@@ -1319,9 +1339,10 @@ namespace VerifiedXCore.Services
         /// What a body's text says by itself, with nothing run: why its code is not timeless (null when it is), the same with
         /// the type conversions taken as pure too, and the same with the clock (dateProc) also allowed; and the units its
         /// length costs each read (<see cref="VerifiedXCore.Trillium.ContractReadWork.TextUnits"/>). NeverRuns: it is no code,
-        /// or code that does not parse, so every read of it fails.
+        /// or code that does not parse, so every read of it fails. TakesHeight: it declares the function its readers hand the chain's
+        /// height to (an evolving contract's).
         /// </summary>
-        private sealed record BodyFacts(string? NotTimeless, string? NotTimelessWithConversions, string? NotClockOnly, long TextUnits, bool NeverRuns = false);
+        private sealed record BodyFacts(string? NotTimeless, string? NotTimelessWithConversions, string? NotClockOnly, long TextUnits, bool NeverRuns = false, bool TakesHeight = false);
 
         /// <summary>
         /// The facts of each body, by its digest. Decided from the text alone, so the same for the same text on every node at
@@ -1361,6 +1382,33 @@ namespace VerifiedXCore.Services
             if (string.IsNullOrEmpty(body)) return null;
             var facts = FactsOf(body, digest);
             return facts.NeverRuns ? "" : facts.NotTimelessWithConversions == null ? $"{tip}" : facts.NotClockOnly == null ? $"{tip}|{TimeUtil.GetTime()}" : null;
+        }
+
+        /// <summary>
+        /// Whether a read of <paramref name="body"/> can answer otherwise later than it does now, or cost more: its code reads the
+        /// clock or anything else outside it, or is handed the chain's height.
+        /// </summary>
+        private static bool CodeCanChange(string body) => FactsOf(body) is { NeverRuns: false } facts && (facts.NotTimelessWithConversions != null || facts.TakesHeight);
+
+        /// <summary>
+        /// Whether judging <paramref name="tx"/> at <paramref name="height"/> runs code whose answer can change
+        /// (<see cref="CodeCanChange"/>): a body it carries, or the stored one of the contract it names where its call has that run
+        /// (a sale, a rewrite, an evolution, and the V1 check, which runs timeless code only). Then a producer may refuse what it
+        /// accepted before, at no fault of the rules that need no code (PoolContractReads). Nothing is run to tell.
+        /// </summary>
+        internal static bool ReadsCodeThatCanChange(Transaction tx, long height)
+        {
+            if (tx?.Data == null) return false;
+            try
+            {
+                if (CarriedContractBodies(tx.Data).Any(CodeCanChange)) return true;
+                var payload = SmartContractDeployBinding.ReadPayload(tx.Data, height);
+                if (string.IsNullOrEmpty(payload.ContractUID)
+                    || SmartContractStateTrei.GetSmartContractHeader(payload.ContractUID) is not { ContractData: { Length: > 0 } stored } || !CodeCanChange(stored)) return false;
+                return tx.TransactionType == TransactionType.NFT_SALE || ContractCodeIsTimeless(stored)
+                    || (payload.Function != null && (ContractRewritingFunctions.Contains(payload.Function) || EvolutionFunctions.Contains(payload.Function)));
+            }
+            catch { return true; }
         }
 
         private static BodyFacts FactsOf(string body, string? digest = null)
@@ -1406,7 +1454,7 @@ namespace VerifiedXCore.Services
                     Outside(calls.FirstOrDefault()),
                     Outside(calls.FirstOrDefault(name => !TypeConversions.Contains(name))),
                     Outside(calls.FirstOrDefault(name => !TypeConversions.Contains(name) && name != "dateProc")),
-                    textUnits.Value);
+                    textUnits.Value, TakesHeight: declared.Contains("DynamicEvolve"));
             }
             catch { return All("it cannot be read"); }
         }
@@ -2916,25 +2964,27 @@ namespace VerifiedXCore.Services
         /// the owner before the block, so an owner's Transfer() to B and its own M_Sale_Start to an accomplice both passed
         /// in one block: B then owned an NFT locked into the sale A set up, at A's price. Honest blocks never pair them: a
         /// transfer or burn needs the contract unlocked, and a sale's completion or cancel needs it locked.
+        /// With <paramref name="register"/> false it is only asked: <paramref name="state"/> stays as it is.
         /// </summary>
-        public static string? RegisterNftStepInBlock(Transaction tx, NftStepState state, long height)
+        public static string? RegisterNftStepInBlock(Transaction tx, NftStepState state, long height, bool register = true)
         {
+            bool First(HashSet<string> taken, string key) => register ? taken.Add(key) : !taken.Contains(key);
             // From CsReportV3RulesHeight one registration or heartbeat per sender in a block: each is judged against the
             // blocks before it (TransactionValidatorService.ValidatorTxRateRefusal), so a block could carry any number from
             // one address, each rewriting the epoch's signer-set row.
             if (height >= Globals.CsReportV3RulesHeight
                 && (tx.TransactionType == TransactionType.VBTC_V2_VALIDATOR_REGISTER || tx.TransactionType == TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT))
-                return state.ValidatorSenders.Add(tx.FromAddress ?? "") ? null : $"{ValidatorTxTwiceInBlock}: {tx.FromAddress}";
+                return First(state.ValidatorSenders, tx.FromAddress ?? "") ? null : $"{ValidatorTxTwiceInBlock}: {tx.FromAddress}";
             // From VoteTopicRulesHeight one TokenVoteTopicCast() per (holder, topic) in a block: each was judged against
             // the votes stored before the block, and the apply counts every one, so two raised the tally by two while one
             // vote row was kept.
             if (height >= Globals.VoteTopicRulesHeight && TokenVoteKey(tx, height) is { } voteKey)
-                return state.TokenVotes.Add(voteKey) ? null : $"{TokenVotedTwiceInBlock}: {voteKey.Replace('\u001d', '/')}";
+                return First(state.TokenVotes, voteKey) ? null : $"{TokenVotedTwiceInBlock}: {voteKey.Replace('\u001d', '/')}";
             // From TokenMintRulesHeight one TokenMint() per contract in a block: each is judged against the supply and
             // balance before the block, so a second could overflow at apply after the first (balance written, supply not).
             if (height >= Globals.TokenMintRulesHeight && ContractFunctionTypes.Contains(tx.TransactionType)
                 && DispatchedCall(tx.Data, height) is { Function: "TokenMint()", ContractUID: { Length: > 0 } mintedUid })
-                return state.TokenMints.Add(mintedUid) ? null : $"{TokenMintedTwiceInBlock}: {mintedUid}";
+                return First(state.TokenMints, mintedUid) ? null : $"{TokenMintedTwiceInBlock}: {mintedUid}";
             var moveOrSale = height >= Globals.PathAuditRulesHeight;
             var oneMove = height >= Globals.OneMovePerContractHeight;
             if (!moveOrSale && !oneMove) return null;
@@ -2953,7 +3003,7 @@ namespace VerifiedXCore.Services
             // before the block, so an owner's second Transfer() (or a Burn()) undid a confirmed one. The type-pair check
             // in ValidateBlock missed pairs such as FTKN_TX beside FTKN_BURN.
             if (!isSale && oneMove && state.Moves.Contains(uid)) return $"{NftMovedTwiceInBlock}: {uid}";
-            (isSale ? state.Sales : state.Moves).Add(uid);
+            if (register) (isSale ? state.Sales : state.Moves).Add(uid);
             return null;
         }
 
