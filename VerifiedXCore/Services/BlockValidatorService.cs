@@ -891,6 +891,7 @@ namespace VerifiedXCore.Services
             ConsensusCertificateVerifier.KeepReadFields(block);
 
             long? committedHeight = null; // set once the block is written: from then on a failure leaves the state behind it
+            var judgingContents = false; // while only what the block's hash covers is judged: its fields and its transactions
             Action? undoCarriedRecord = null; // set once the block's record replaces siblings, cleared once the block is taken
 
             try
@@ -1414,6 +1415,7 @@ namespace VerifiedXCore.Services
                 if (block.Height < Globals.MembershipChainHeight)
                     block.MembershipRun = null;
 
+                judgingContents = true;
                 var newBlock = new Block
                 {
                     Height = block.Height,
@@ -1457,7 +1459,11 @@ namespace VerifiedXCore.Services
                     {
                         var specialBlockValidation = BlockchainData.ValidateSpecialBlock(block);
                         if (!specialBlockValidation)
+                        {
+                            NoteRefusedForItsContents(block);
+                            DbContext.Rollback("BlockValidatorService.ValidateBlock()-specialBlock");
                             return result;
+                        }
                     }
 
                     var blockCoinBaseResult = BlockchainData.ValidateBlock(block); //this checks the coinbase tx
@@ -1687,7 +1693,13 @@ namespace VerifiedXCore.Services
                                             stateTreiAcct = StateData.GetSpecificAccountStateTrei(blkTransaction.FromAddress);
                                             var scInfo = TransactionUtility.GetSCTXFunctionAndUID(blkTransaction);
                                             if (!scInfo.Item1)
+                                            {
+                                                // A contract transaction whose data names no contract and function: a pure
+                                                // reading of the transaction's own data, the same on every node.
+                                                NoteRefusedForItsContents(block);
+                                                DbContext.Rollback("BlockValidatorService.ValidateBlock()-contractCall", $"Bad TX: {blkTransaction.Hash} | Reason: its data names no contract and function");
                                                 return false;
+                                            }
 
                                             string scUID = scInfo.Item3;
                                             string function = scInfo.Item4;
@@ -1960,6 +1972,7 @@ namespace VerifiedXCore.Services
                         }
 
                         result = true;
+                        judgingContents = false; // from here the block is written: a failure is this node's
 
                         // Block accepted — reset TX failure counter since state trie is working
                         _txFailCount = 0;
@@ -2362,6 +2375,14 @@ namespace VerifiedXCore.Services
                 // it. Flagged first, so it is not snapshotted or trusted as synced whatever the rollback below does.
                 if (committedHeight != null)
                     StateTreiStatusService.SetFailed($"An error after block {committedHeight} was committed: {ex.Message}");
+                // A throw while the block's contents were judged (its transactions' amounts adding up past what a decimal
+                // holds, a transaction that cannot be read) that is no fault of this node is thrown on every node alike:
+                // the block is refused for its contents, as it is when a rule refuses it.
+                // A block the note itself cannot read is refused all the same, without one.
+                if (judgingContents && committedHeight == null && StateData.IsTransactionDataFault(ex))
+                {
+                    try { NoteRefusedForItsContents(block); } catch (Exception) { }
+                }
                 DbContext.Rollback("BlockValidatorService.ValidateBlock()-14");
                 Console.WriteLine($"Error: {ex.ToString()}");
                 if (committedHeight != null)

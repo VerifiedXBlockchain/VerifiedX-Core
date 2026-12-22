@@ -108,8 +108,11 @@ namespace VerifiedXCore.Services
                     var block = JsonConvert.DeserializeObject<Block>(responseBody, JsonSecurityHelper.PeerObjectSettings);
                     // Served on to other casters from the round before it is staged: only the fields its height reads.
                     BlockStaging.TrimCertificate(block);
+                    // A copy this node would refuse before it reads a transaction is not taken from this caster (as from
+                    // the winner itself, ProofUtility.FetchedBlockRefusal); another caster may hold a sound one.
+                    // Nor is a block of another height than the one asked for.
                     if (block != null)
-                        return block;
+                        return block.Height == blockHeight && ProofUtility.FetchedBlockRefusal(block, out _) == null ? block : null;
                 }
                 catch
                 {
@@ -129,7 +132,7 @@ namespace VerifiedXCore.Services
                     return null;
                 var block = JsonConvert.DeserializeObject<Block>(responseBody, JsonSecurityHelper.PeerObjectSettings);
                 BlockStaging.TrimCertificate(block);
-                return block;
+                return block != null && block.Height == blockHeight && ProofUtility.FetchedBlockRefusal(block, out _) == null ? block : null;
             }
             catch
             {

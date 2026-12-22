@@ -927,6 +927,7 @@ namespace VerifiedXCore.Utilities
             // changes (a fail count, the proof cache, a cached height, a served block) is changed after it.
             using var budget = budgetMs > 0 ? new CancellationTokenSource(budgetMs) : null;
             var ct = budget?.Token ?? CancellationToken.None;
+            _notTakenForThisNodesTipOrClock = null; // what an earlier check found says nothing about this one
             var result = await VerifyWinnerAvailabilityAtProducer(winningProof, nextBlock, ct);
             if (!result.Item1 && ct.IsCancellationRequested)
                 CasterLogUtility.Log($"VERIFY: candidate {winningProof.Address} did not serve a block for {nextBlock} within {budgetMs}ms — candidate skipped.", "VERIFY");
@@ -1119,6 +1120,46 @@ namespace VerifiedXCore.Utilities
         }
 
         /// <summary>
+        /// Why a block fetched for a round is not taken, or null. Each of these this node's validation refuses whatever the
+        /// block's transactions say, and validation keeps none of them against the producer. A block that fails one counts
+        /// as not served to this node, so the round elects the next producer:
+        /// the number of transactions it states is the number it carries (the count is under the hash its producer signs);
+        /// its producer's signature over its hash holds (the signature is outside the hash, so a copy passed on can lose it
+        /// and stay the same block: that is seen on the copy fetched, and blames nobody);
+        /// it names a block before it (no block's hash is "0");
+        /// it follows this node's tip, and it is not stamped ahead of this node's clock. These two depend on this node
+        /// (<paramref name="dependsOnThisNode"/>), so they say nothing about the producer.
+        /// </summary>
+        internal static string? FetchedBlockRefusal(Block block, out bool dependsOnThisNode)
+        {
+            dependsOnThisNode = false;
+            if (block.Transactions == null || block.NumOfTx != block.Transactions.Count)
+                return "states another number of transactions than it carries";
+            if (!SignatureService.VerifySignature(block.Validator, block.Hash, block.ValidatorSignature))
+                return "is not signed by its producer";
+            if (block.PrevHash == "0")
+                return "names no block before it";
+            dependsOnThisNode = true;
+            var tip = Globals.LastBlock;
+            if (tip != null && tip.Height + 1 == block.Height && block.PrevHash != tip.Hash)
+                return "does not follow this node's tip";
+            if (BlockValidatorService.IsAheadOfClock(block.Timestamp, TimeUtil.GetTime()))
+                return "is stamped ahead of this node's clock";
+            dependsOnThisNode = false;
+            return null;
+        }
+
+        /// <summary>The producer whose block the last fetch did not take for this node's tip or clock, and the height asked for.</summary>
+        private static (string Producer, long Height)? _notTakenForThisNodesTipOrClock;
+
+        /// <summary>
+        /// Whether the block <paramref name="producer"/> last served for <paramref name="height"/> was not taken because of
+        /// this node's tip or clock. Such a fetch is no failure of the producer's: it is not counted against its reachability.
+        /// </summary>
+        internal static bool NotTakenForThisNodesTipOrClock(string? producer, long height) =>
+            _notTakenForThisNodesTipOrClock is { } last && last.Producer == producer && last.Height == height;
+
+        /// <summary>
         /// The copy of each recent block its producer served this node itself (fetched from the producer, or crafted here):
         /// hash → (height, fingerprint of the copy). Only a refusal of that exact copy is the producer's fault; a copy that came
         /// through anyone else may have been changed where the producer's signature does not reach.
@@ -1196,6 +1237,7 @@ namespace VerifiedXCore.Utilities
 
                     if (ct.IsCancellationRequested)
                         return (false, null);
+                    _notTakenForThisNodesTipOrClock = null; // set again below only by the block this fetch is served
                     var cleanIP = ip.Replace("::ffff:", "");
 
                     // FIX C: Version gate for block-crafting validators too.
@@ -1287,6 +1329,21 @@ namespace VerifiedXCore.Utilities
                             if (!IsWholeCopy(block, out var notWhole))
                             {
                                 CasterLogUtility.Log($"BlockFetch reason: {winningAddress} at {cleanIP} — VerifyBlock {nextBlock} served a block that {notWhole}.", "BLOCKFETCH");
+                                return (false, null);
+                            }
+                            // Nor has one that serves another producer's block, or a block of another height: a round's block is
+                            // its elected producer's own for the height, and what is kept about a block is kept for the producer it names.
+                            if (block.Validator != winningAddress || block.Height != nextBlock)
+                            {
+                                CasterLogUtility.Log($"BlockFetch reason: {winningAddress} at {cleanIP} — VerifyBlock {nextBlock} served a block of height {block.Height} by {block.Validator}.", "BLOCKFETCH");
+                                return (false, null);
+                            }
+                            // Nor has one that serves a block this node refuses before it reads a transaction (FetchedBlockRefusal).
+                            var notTaken = FetchedBlockRefusal(block, out var thisNodes);
+                            _notTakenForThisNodesTipOrClock = thisNodes ? (winningAddress, nextBlock) : null;
+                            if (notTaken != null)
+                            {
+                                CasterLogUtility.Log($"BlockFetch reason: {winningAddress} at {cleanIP} — VerifyBlock {nextBlock} served a block that {notTaken}.", "BLOCKFETCH");
                                 return (false, null);
                             }
 
