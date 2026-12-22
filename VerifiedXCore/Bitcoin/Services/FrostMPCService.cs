@@ -378,8 +378,8 @@ namespace VerifiedXCore.Bitcoin.Services
         ///
         /// <paramref name="payPriorityFee"/> pays the fee that full validators ask a creation for (<see cref="DkgPriorityFee"/>), once and
         /// only when the ceremony cannot do without them: a web wallet's owner signed it beforehand; without it, a creation this wallet
-        /// leads with its owner's key pays it from that owner's account. Not once <paramref name="stillWanted"/> says the ceremony no
-        /// longer is (cancelled).
+        /// leads with its owner's key pays it from that owner's account. Once <paramref name="stillWanted"/> says the ceremony no longer
+        /// is (cancelled), no fee is paid and no further attempt is made.
         /// </summary>
         public static async Task<FrostDkgRun> CoordinateDKGCeremony(
             string ceremonyId,
@@ -443,6 +443,12 @@ namespace VerifiedXCore.Bitcoin.Services
 
             for (int attempt = 1; attempt <= attempts; attempt++)
             {
+                // Cancelled: it runs no more. Run on, it held at each validator the place the owner's next ceremony, and its fee, are for.
+                if (stillWanted?.Invoke() == false)
+                {
+                    run.Error = "The ceremony was cancelled.";
+                    break;
+                }
                 participants = participants.Where(v => !run.Excluded.ContainsKey(v.ValidatorAddress)).ToList();
                 var running = sendWholeSet ? participants : participants.Where(v => !budgetLeftOut.ContainsKey(v.ValidatorAddress)).ToList();
                 var shortfall = ShortfallOf(running.Count);

@@ -95,6 +95,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             {
                 var account = AccountData.GetSingleAccount(owner);
                 if (account == null) return false;
+                if (await EarlierFeeAsync(owner, sinceHeight) is { } earlier) return earlier;     // paid already: nothing more is spent
                 var left = (StateData.GetSpecificAccountStateTrei(owner)?.Balance ?? 0M) - Models.FrostSessionStorage.DkgPriorityFeePerPlace;
                 if (account.IsValidating && left - Models.FrostSessionStorage.MinDkgLeaderBalance < ValidatorService.ValidatorRequiredAmount())
                 {
@@ -126,16 +127,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             try
             {
                 Normalize(tx);
-                var tip = Globals.LastBlock?.Height ?? 0;
-                var owner = tx.FromAddress;
-                var waiting = TransactionData.GetPool().Find(t => t.FromAddress == owner && t.ToAddress == owner).FirstOrDefault(t => Refusal(t, owner) == null);
-                if (waiting != null)
-                {
-                    LogUtility.Log($"[FROST MPC] Priority fee {waiting.Hash} of {owner} still waits to be mined: no other is sent.", "DkgPriorityFee.SendAndWaitAsync");
-                    return await WaitUntilMinedAsync(waiting.Hash, tip);
-                }
-                for (var h = sinceHeight is long since ? since + 1 : long.MaxValue; h <= (Globals.LastBlock?.Height ?? 0); h++)
-                    if (BlockchainData.GetBlockByHeight(h)?.Transactions?.Any(t => t.FromAddress == owner && Refusal(t, owner) == null) == true) return true;
+                if (await EarlierFeeAsync(tx.FromAddress, sinceHeight) is { } earlier) return earlier;
                 var payer = StateData.GetSpecificAccountStateTrei(tx.FromAddress);
                 if ((payer?.Nonce ?? 0) != tx.Nonce)
                 {
@@ -181,11 +173,32 @@ namespace VerifiedXCore.Bitcoin.FROST
         }
 
         /// <summary>
+        /// An earlier priority fee of <paramref name="owner"/> that takes the place of another: one waiting in the pool is waited for,
+        /// and one mined above <paramref name="sinceHeight"/> has been paid. Whether it is in a block; null when there is none.
+        /// </summary>
+        private static async Task<bool?> EarlierFeeAsync(string owner, long? sinceHeight)
+        {
+            var tip = Globals.LastBlock?.Height ?? 0;
+            var waiting = TransactionData.GetPool().Find(t => t.FromAddress == owner && t.ToAddress == owner).FirstOrDefault(t => Refusal(t, owner) == null);
+            if (waiting != null)
+            {
+                LogUtility.Log($"[FROST MPC] Priority fee {waiting.Hash} of {owner} still waits to be mined: no other is sent.", "DkgPriorityFee.EarlierFeeAsync");
+                // The blocks since the ceremony began are looked at too, the tip at the least: a block's transactions leave the pool
+                // some time after it became the tip.
+                return await WaitUntilMinedAsync(waiting.Hash, tip, Math.Min(sinceHeight ?? tip, tip - 1));
+            }
+            for (var h = sinceHeight is long since ? since + 1 : long.MaxValue; h <= (Globals.LastBlock?.Height ?? 0); h++)
+                if (BlockchainData.GetBlockByHeight(h)?.Transactions?.Any(t => t.FromAddress == owner && Refusal(t, owner) == null) == true) return true;
+            return null;
+        }
+
+        /// <summary>
         /// True once the transaction <paramref name="hash"/> is in a block above <paramref name="fromHeight"/>, within
         /// <see cref="MinedWithinBlocks"/> blocks (and as many minutes: a stalled chain is not waited on for good). The sent
-        /// transaction itself, not the owner's fees as a whole: fees it paid before counted already.
+        /// transaction itself, not the owner's fees as a whole: fees it paid before counted already. One sent earlier is looked for
+        /// above <paramref name="lookAbove"/> as well.
         /// </summary>
-        internal static async Task<bool> WaitUntilMinedAsync(string hash, long fromHeight)
+        internal static async Task<bool> WaitUntilMinedAsync(string hash, long fromHeight, long? lookAbove = null)
         {
             var until = fromHeight + MinedWithinBlocks;
             var deadline = DateTime.UtcNow.AddMinutes(MinedWithinBlocks);
@@ -194,7 +207,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             bool InWindow()
             {
                 var top = Math.Min(Globals.LastBlock?.Height ?? 0, until);
-                for (var h = fromHeight + 1; h <= top; h++)
+                for (var h = (lookAbove ?? fromHeight) + 1; h <= top; h++)
                     if (BlockchainData.GetBlockByHeight(h)?.Transactions?.Any(t => string.Equals(t.Hash, hash, StringComparison.Ordinal)) == true)
                         return true;
                 return false;

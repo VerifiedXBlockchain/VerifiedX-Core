@@ -93,7 +93,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
         /// </summary>
         public static bool RemoveCeremony(string ceremonyId) => _ceremonies.TryRemove(ceremonyId, out _);
 
-        /// <summary>Whether a ceremony is still held here: a cancelled one is not, though its run goes on, and pays no fee.</summary>
+        /// <summary>Whether a ceremony is still held here: a cancelled one is not, and its run pays no fee and ends with the attempt under way.</summary>
         internal static bool StillHeld(string ceremonyId, MPCCeremonyState ceremony) =>
             _ceremonies.TryGetValue(ceremonyId, out var held) && ReferenceEquals(held, ceremony);
 

@@ -297,26 +297,33 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// The fee is paid once where the ceremony was begun again: an earlier one still waiting to be mined is waited for, and one mined
-        /// since the ceremony began is the fee it was asked for. A ceremony its owner cancelled pays none, though its run goes on.
+        /// since the ceremony began is the fee it was asked for. A block's transactions leave the pool some time after it became the tip:
+        /// a fee found there then is in that block. A ceremony its owner cancelled pays none, and makes no further attempt.
         /// </summary>
         [Theory]
         [InlineData("an earlier fee waits")]
         [InlineData("an earlier fee is mined meanwhile")]
+        [InlineData("an earlier fee is in the tip and still in the pool")]
         [InlineData("cancelled")]
+        [InlineData("cancelled while its fee waits")]
         public async Task ACreationAWalletLeads_PaysNoSecondFee_AndNoneOnceCancelled(string how)
         {
             FrostSessionStorage.DkgPriorityFeePerPlace = 1M;
             var (priorPoll, priorTip) = (DkgPriorityFee.PollMilliseconds, Globals.LastBlock);
             DkgPriorityFee.PollMilliseconds = 10;
             var key = NewKey();
-            Holds(key.Address, 10M);
-            AccountData.GetAccounts().InsertSafe(new Account { Address = key.Address, PublicKey = key.Pub, PrivateKey = key.Key.secret.ToString("x"), Balance = 10M });
-            var cancelled = how == "cancelled";
+            // The one whose fee was mined validates, and holds what a validator must and no more: another fee could not be paid.
+            var validating = how == "an earlier fee is mined meanwhile";
+            var held = validating ? ValidatorService.ValidatorRequiredAmount() : 10M;
+            Holds(key.Address, held);
+            AccountData.GetAccounts().InsertSafe(new Account { Address = key.Address, PublicKey = key.Pub, PrivateKey = key.Key.secret.ToString("x"), Balance = held, IsValidating = validating });
+            var cancelled = how.StartsWith("cancelled");
+            var inThePool = how is "an earlier fee waits" or "an earlier fee is in the tip and still in the pool" or "cancelled while its fee waits";
             var earlier = DkgPriorityFee.Template(key.Address);
             earlier.Timestamp -= 60;
             earlier.Build();
             earlier.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(earlier.Hash, key.Key, key.Pub);
-            if (how == "an earlier fee waits") TransactionData.GetPool().InsertSafe(earlier);
+            if (inThePool) TransactionData.GetPool().InsertSafe(earlier);
             List<Transaction> Waiting() => TransactionData.GetPool().Find(t => t.FromAddress == key.Address).ToList();
             void Mine(List<Transaction> transactions)
             {
@@ -340,8 +347,8 @@ namespace VerifiedXCore.Tests
                     attempt.Result = new FrostDKGResult { TaprootAddress = "tb1q" + uid, ParticipantAddresses = participants.Select(p => p.ValidatorAddress).ToList() };
                     return attempt;
                 }
-                if (how == "an earlier fee is mined meanwhile") Mine(new List<Transaction> { earlier });
-                if (cancelled) await new VerifiedXCore.Bitcoin.Controllers.VBTCController().CancelCeremony(state.CeremonyId, key.Address);
+                if (how is "an earlier fee is mined meanwhile" or "an earlier fee is in the tip and still in the pool") Mine(new List<Transaction> { earlier });
+                if (how == "cancelled") await new VerifiedXCore.Bitcoin.Controllers.VBTCController().CancelCeremony(state.CeremonyId, key.Address);
                 foreach (var p in participants.Take(6)) attempt.Failed[p.ValidatorAddress] = FrostMPCService.PriorityFeeNeededFailure;
                 attempt.Error = "places full";
                 return attempt;
@@ -352,12 +359,15 @@ namespace VerifiedXCore.Tests
                     participantShortfall: n => n >= 15 ? null : $"Only {n} validator(s) are reachable",
                     stillWanted: () => VerifiedXCore.Bitcoin.Controllers.VBTCController.StillHeld(state.CeremonyId, state));
                 for (var i = 0; i < 100 && !ceremony.IsCompleted; i++) await Task.Delay(10);
-                Mine(Waiting());                                                                              // whatever waits by now is mined
+                if (how == "cancelled while its fee waits") await new VerifiedXCore.Bitcoin.Controllers.VBTCController().CancelCeremony(state.CeremonyId, key.Address);
+                if (how != "an earlier fee is in the tip and still in the pool") Mine(Waiting());             // whatever waits by now is mined
+                for (var i = 0; i < DkgPriorityFee.MinedWithinBlocks; i++) Mine(new List<Transaction>());      // and nothing is waited for past that
                 var run = await ceremony;
+                Assert.Equal(cancelled ? 1 : 2, attempts);
 
                 Assert.Equal(cancelled ? 0 : 20, run.Result?.ParticipantAddresses.Count ?? 0);
-                Assert.Equal(how == "an earlier fee waits" ? new[] { earlier.Hash } : Array.Empty<string>(), Waiting().Select(t => t.Hash));
-                Assert.Equal(10M, AccountData.GetSingleAccount(key.Address)!.Balance);                        // nothing sent from here
+                Assert.Equal(inThePool ? new[] { earlier.Hash } : Array.Empty<string>(), Waiting().Select(t => t.Hash));
+                Assert.Equal(held, AccountData.GetSingleAccount(key.Address)!.Balance);                       // nothing sent from here
             }
             finally
             {
