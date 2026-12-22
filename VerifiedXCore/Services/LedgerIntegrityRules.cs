@@ -2779,6 +2779,24 @@ namespace VerifiedXCore.Services
                 : null;
 
         /// <summary>
+        /// At admission: why <paramref name="tx"/>, whose carried bodies counted <paramref name="carried"/> units, would never be
+        /// taken into a block with the stored code its judgment reads (<see cref="CarriedReadOverAdmissionRoom"/>), or null.
+        /// Compared with its carried bodies alone, a rewrite that fits by itself and not with the body it replaces was admitted,
+        /// and was verified again for every block until it aged out. <paramref name="units"/> is what a producer counts for it
+        /// (<see cref="WithinContractReadBudget"/>).
+        /// </summary>
+        internal static string? BlockReadRefusal(Transaction tx, long carried, long height, out long units)
+        {
+            units = carried;
+            if (height >= Globals.ContractBlockReadBudgetHeight && height >= Globals.StoredBodyReadCountHeight)
+            {
+                using var asInABlock = VerifiedXCore.Trillium.ContractReadWork.BeginBlock(); // each stored body once
+                units = VerifiedXCore.Trillium.ContractReadWork.Add(carried, StoredReadUnitsAsJudged(tx, height));
+            }
+            return CarriedReadOverAdmissionRoom(units, height);
+        }
+
+        /// <summary>
         /// From <see cref="Globals.ContractBlockReadBudgetHeight"/>: why carried-body read work of <paramref name="units"/>
         /// (one transaction's, or a block's so far) is more than a block at <paramref name="height"/> may hold; null when it is not.
         /// </summary>

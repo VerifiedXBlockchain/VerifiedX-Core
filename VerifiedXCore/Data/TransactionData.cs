@@ -786,6 +786,30 @@ namespace VerifiedXCore.Data
             return result;
         }
 
+        /// <summary>
+        /// The pool's transactions in the order a producer verifies them for a block's contract read allowance: those that read
+        /// no contract code first, in the order given; then those that do, by what each pays for the work a block reads for it
+        /// (its fee for the units admission counted), the best paid first. In the order of their timestamps, which their
+        /// senders choose, a few with heavy code and a small fee took the allowance of every block. One whose units this node
+        /// has not counted (it restarted) comes last. A sender's later transactions stay behind its earlier ones, and the
+        /// priority lane keeps its place. Producer-local: no block's validity changes.
+        /// </summary>
+        internal static List<Transaction> BestPaidReadsFirst(List<Transaction> txs, long height)
+        {
+            if (height < Globals.ContractBlockReadBudgetHeight) return txs;
+            var senders = new Dictionary<string, double>(StringComparer.Ordinal);
+            return txs.Select(tx =>
+            {
+                var price = 0d;
+                if (!MempoolSizeUtility.InPriorityLane(tx) && LedgerIntegrityRules.MayReadContractCode(tx, height))
+                    price = VerifiedXCore.Trillium.ContractAdmissionReads.BlockUnitsOf(tx.Hash) is { } units ? units / (double)Math.Max(tx.Fee, 0.000001M) : double.MaxValue;
+                var sender = tx.FromAddress ?? "";
+                price = Math.Max(price, senders.GetValueOrDefault(sender));
+                senders[sender] = price;
+                return (tx, price);
+            }).OrderBy(x => x.price).Select(x => x.tx).ToList();
+        }
+
         /// <summary>Transactions a pool pass left for a later block because the block's contract read allowance was spent (tests).</summary>
         internal static long LeftForReadsForTests => Interlocked.Read(ref _leftForReadsForTests);
         private static long _leftForReadsForTests;
@@ -834,6 +858,7 @@ namespace VerifiedXCore.Data
             // Earliest registration per name first, over the whole pool: the size cut below keeps the pool's first 1 MB in
             // Timestamp order, so a backdated registration could fit while the earlier one for its name was cut.
             var sizedMempoolList = RegistrationsInArrivalOrder(MempoolSizeUtility.SizeMempoolDown(EarliestRegistrationPerName(memPoolTxList)));
+            sizedMempoolList = BestPaidReadsFirst(sizedMempoolList, (Globals.LastBlock?.Height ?? 0) + 1);
 
             var approvedMemPoolList = new List<Transaction>();
             // Bridge conflicts within the batch we are about to propose: the block-level guard
@@ -875,9 +900,11 @@ namespace VerifiedXCore.Data
             // LedgerIntegrityRules.WithinContractReadBudget takes it), spent as the pool is verified: once it is used up, a
             // transaction that may read contract code (LedgerIntegrityRules.MayReadContractCode) is left in the pool for a later block without being verified, and so is
             // every later one of a sender with one left. Applied only after the whole pool was verified, a pool of heavy
-            // contract bodies cost every producer the reading of all of them, on every block.
+            // contract bodies cost every producer the reading of all of them, on every block. One that does not fit what is
+            // left waits alone: those behind it that fit are taken. It is known not to fit by the units admission counted,
+            // without being read; and all the reading of one pass, for transactions taken or not, is held to two allowances.
             var readRoom = (Globals.LastBlock?.Height ?? 0) + 1 >= Globals.ContractBlockReadBudgetHeight ? Globals.MaxBlockContractReadWork / 10 * 9 : long.MaxValue;
-            long readUsed = 0;
+            long readUsed = 0, readVerified = 0;
             var readLeftSenders = new HashSet<string>(StringComparer.Ordinal);
             var readHeight = (Globals.LastBlock?.Height ?? 0) + 1;
             // As the block sums it: a stored body's read counts once (Globals.StoredReadOncePerBlockHeight).
@@ -894,7 +921,8 @@ namespace VerifiedXCore.Data
 
                         if (!txExist && !queuedTxExist && readRoom != long.MaxValue
                             && (readLeftSenders.Contains(tx.FromAddress ?? "")
-                                || (readUsed >= readRoom && LedgerIntegrityRules.MayReadContractCode(tx, readHeight) && !LedgerIntegrityRules.ReadsOnlyCountedBodies(tx, readHeight))))
+                                || ((readUsed >= readRoom || readVerified >= 2 * readRoom || VerifiedXCore.Trillium.ContractAdmissionReads.BlockUnitsOf(tx.Hash) > readRoom - readUsed)
+                                    && LedgerIntegrityRules.MayReadContractCode(tx, readHeight) && !LedgerIntegrityRules.ReadsOnlyCountedBodies(tx, readHeight))))
                         {
                             readLeftSenders.Add(tx.FromAddress ?? "");
                             Interlocked.Increment(ref _leftForReadsForTests);
@@ -1381,7 +1409,15 @@ namespace VerifiedXCore.Data
                                         txVerify = await TransactionValidatorService.VerifyTX(tx);
                                         txReadUnits = readWork.Units;
                                     }
-                                    finally { readWork.Dispose(); }
+                                    finally
+                                    {
+                                        readVerified = VerifiedXCore.Trillium.ContractReadWork.Add(readVerified, readWork.Units);
+                                        readWork.Dispose();
+                                    }
+                                    // One that fits no block (the stored code it reads has grown since it was admitted) is refused,
+                                    // as admission refuses it, and leaves the pool.
+                                    if (txVerify.Item1 && readRoom != long.MaxValue && LedgerIntegrityRules.CarriedReadOverAdmissionRoom(txReadUnits, readHeight) is { } neverFits)
+                                        txVerify = (false, neverFits);
                                     if (!txVerify.Item1) readWork.GiveBackBodies();     // not in the block: its reads are not counted there
                                     // Its contract reads take from the block's allowance; one that does not fit what is left
                                     // waits in the pool for a later block, with the sender's later ones.
@@ -1390,9 +1426,7 @@ namespace VerifiedXCore.Data
                                         if (txReadUnits > readRoom - readUsed)
                                         {
                                             readWork.GiveBackBodies();
-                                            // And the allowance counts as spent: verifying each later one only to find it does not
-                                            // fit either would read the whole pool again.
-                                            readUsed = readRoom;
+                                            VerifiedXCore.Trillium.ContractAdmissionReads.NoteBlockUnits(tx.Hash, txReadUnits); // not read again where it does not fit
                                             readLeftSenders.Add(tx.FromAddress ?? "");
                                             Interlocked.Increment(ref _leftForReadsForTests);
                                             continue;

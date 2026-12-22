@@ -575,10 +575,9 @@ namespace VerifiedXCore.Models.SmartContracts
                 throw VerifiedXCore.Trillium.ContractReadScope.Note(refused.Why);
             // A read that fails with anything else (a feature list that is not a number) fails again alike as long as what the
             // code can see is the same: failed twice, it is kept as long, and fails again with the same units and without
-            // reading. Not in a block, nor in the producer's passes, which read each body for themselves.
+            // reading. Never in a block either.
             var tip = VerifiedXCore.Services.ContractClock.HeightNow();
-            var failedKey = digest == null || VerifiedXCore.Services.ContractClock.BlockHeight != null || VerifiedXCore.Trillium.ContractReadWork.InBlock ? null
-                : VerifiedXCore.Services.LedgerIntegrityRules.ReadDependsOn(scText, digest, tip) is { } seen ? $"{refusedKey}|{seen}" : null;
+            var failedKey = digest != null && VerifiedXCore.Services.LedgerIntegrityRules.ReadDependsOn(scText, digest, tip) is { } seen ? $"{refusedKey}|{seen}" : null;
             if (failedKey != null && FailedReads.TryGet(failedKey, out var failed) && failed.Times >= 2 && failed.Until > VerifiedXCore.Utilities.TimeUtil.GetTime())
             {
                 readUnits = failed.Units;

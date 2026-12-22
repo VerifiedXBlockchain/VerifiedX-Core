@@ -44,6 +44,14 @@ namespace VerifiedXCore.Trillium
         private static readonly TwoGenerationCache<string, SenderReads> Senders = new(16_384, StringComparer.Ordinal);
         private static readonly TwoGenerationCache<string, TransactionReads> Transactions = new(16_384, StringComparer.Ordinal);
 
+        /// <summary>The units a block's producer counts for a transaction this node accepted (LedgerIntegrityRules.BlockReadRefusal), by its hash.</summary>
+        private static readonly TwoGenerationCache<string, long> BlockUnits = new(16_384, StringComparer.Ordinal);
+
+        internal static void NoteBlockUnits(string hash, long units) => BlockUnits.Set(hash, units);
+
+        /// <summary>The units a block's producer counts for the transaction <paramref name="hash"/>; null when this node has not counted them (it restarted).</summary>
+        internal static long? BlockUnitsOf(string? hash) => hash != null && BlockUnits.TryGet(hash, out var units) ? units : null;
+
         private readonly Transaction _tx;
         private readonly ContractReadWork _work;
         private bool _entered;
@@ -126,10 +134,11 @@ namespace VerifiedXCore.Trillium
             }
         }
 
-        /// <summary>Tests only: forgets every sender's allowance.</summary>
+        /// <summary>Tests only: forgets every sender's allowance and every transaction's units, as a restart does.</summary>
         internal static void Forget()
         {
             lock (Tally) { Senders.Clear(); Transactions.Clear(); }
+            BlockUnits.Clear();
         }
     }
 }

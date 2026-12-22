@@ -5055,6 +5055,16 @@ namespace VerifiedXCore.Services
             var signatureError = senderChecks.SignatureError(txRequest);
             if (signatureError != null)
                 return (txResult, signatureError);
+
+            // At admission it must fit a block with the stored code its judgment reads, too. Last, so that code is summed only
+            // for a transaction accepted otherwise; what the rules above read of it is kept.
+            if (admissionReads != null)
+            {
+                await admissionReads.EnterAsync();
+                if (LedgerIntegrityRules.BlockReadRefusal(txRequest, carriedReadUnits, dataReaderHeight, out var blockUnits) is { } neverFits)
+                    return (txResult, neverFits);
+                VerifiedXCore.Trillium.ContractAdmissionReads.NoteBlockUnits(txRequest.Hash, blockUnits);
+            }
             txResult = true;
             
             //Return verification result.
