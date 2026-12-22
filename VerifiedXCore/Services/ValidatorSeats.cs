@@ -72,6 +72,12 @@ namespace VerifiedXCore.Services
         /// served a whole exit time as a seat. Null when no clock runs (and below the height, so rows stay as they were).
         /// </summary>
         public long? ExitClockFromHeight { get; set; }
+        /// <summary>
+        /// From Globals.SeatReturnsUnpacedHeight: the change point it came back into P at while the Base list kept the seats of an
+        /// outage that came when it was not in P. A seat of P like any other, it is off that list until the list keeps no seat
+        /// from outside P. Null otherwise (and below the height, so rows stay as they were).
+        /// </summary>
+        public long? OffBaseListFromHeight { get; set; }
         public long LastModifiedHeight { get; set; }
     }
 
@@ -265,10 +271,11 @@ namespace VerifiedXCore.Services
         /// Never an S3C seat. From Globals.OutageRowsBoundHeight an attestation outage keeps it only for the suspension it is in.
         /// From Globals.SeatReturnsUnpacedHeight only one an outage suspended: a returning seat is in P at the change point it
         /// comes back at, and one that waits (P is full) is off the list as it is out of P. Kept while it waited, one suspended
-        /// for its own silence gave its party more seats on the list than it had in P.
+        /// for its own silence gave its party more seats on the list than it had in P. Nor one that was off the list already
+        /// (<see cref="ValidatorSeatRow.OffBaseListFromHeight"/>).
         /// </summary>
         internal static bool KeptOnBaseListOutsideP(ValidatorSeatRow r, long height, LiteDatabase? db = null) =>
-            !r.IsS3C
+            !r.IsS3C && r.OffBaseListFromHeight == null
             && ((r.State == SeatState.Suspended && (r.SuspendedForFinality || OutageSuspended(r, height, db)))
                 || (r.State == SeatState.Queued && r.Returning && height < Globals.SeatReturnsUnpacedHeight));
 
@@ -420,6 +427,8 @@ namespace VerifiedXCore.Services
             var n = rows.Count(r => r.State == SeatState.Seat);
             // Those in the reference count (a seat, a suspended seat, or one queued on its return) ejected here.
             var ejected = 0;
+            // The seats the Base list kept through an outage that come back here.
+            var keptUntilHere = new HashSet<string>(StringComparer.Ordinal);
 
             foreach (var row in rows)
             {
@@ -471,6 +480,7 @@ namespace VerifiedXCore.Services
                         else if (row.State == SeatState.Suspended && row.LeaveRequestedAtHeight == 0 && row.LastSignOfLifeHeight >= row.SuspendedAtHeight
                                  && !VerifiedXCore.Bitcoin.Attestation.BtcReportOutage.HeldBack(row.Address, row.SuspendedAtHeight, height, db))
                         {
+                            if (KeptOnBaseListOutsideP(row, height, db)) keptUntilHere.Add(row.Address);
                             // One suspended for an attestation outage needs a report signature on chain too, not a heartbeat alone.
                             VerifiedXCore.Bitcoin.Attestation.BtcReportOutage.Forget(row.Address, db);
                             // A sign of life since the suspension: back as a join, in its place in the queue. One mined in the
@@ -555,6 +565,17 @@ namespace VerifiedXCore.Services
             // and then took it itself.
             foreach (var row in admit && returnsUnpaced ? rows.Where(r => r.State == SeatState.Queued && r.Returning && ExitClockRanOut(r, height)).ToList() : new List<ValidatorSeatRow>())
                 JoinsAsNew(row);
+            // From SeatReturnsUnpacedHeight the Base list, while it keeps the seats of an outage, takes nobody who was not in P as
+            // the outage came: a party whose seats it keeps would have one more on it with each that comes back meanwhile, a third
+            // of the list with less than a third of P. Such a seat is in P all the same, and on the list again with the first one
+            // that keeps nobody. Null when none is kept.
+            HashSet<string>? inPAsTheOutagesCame = null;
+            foreach (var outageAt in returnsUnpaced ? rows.Where(r => KeptOnBaseListOutsideP(r, height, db)).Select(r => r.SuspendedAtHeight).Distinct().ToList() : new List<long>())
+            {
+                if (SetInForceAt(outageAt, db)?.Members is not { } asItCame) continue;
+                if (inPAsTheOutagesCame == null) inPAsTheOutagesCame = new HashSet<string>(asItCame, StringComparer.Ordinal);
+                else inPAsTheOutagesCame.IntersectWith(asItCame);
+            }
             foreach (var row in admit ? InQueueOrder(rows, height).ToList() : new List<ValidatorSeatRow>())
             {
                 // From the liveness height a returning seat's exit is counted from its first suspension, whatever it sent since:
@@ -592,6 +613,8 @@ namespace VerifiedXCore.Services
                 // clock: it is in the reference while it sits in P, and raising it as a new seat let seats taking turns through
                 // the queue hold the reference above P for good.
                 if (!row.Returning && !(height >= Globals.ClockedReturnReferenceHeight && row.ExitClockFromHeight != null)) newSeats++;
+                if (row.Returning && inPAsTheOutagesCame?.Contains(row.Address) == false && !keptUntilHere.Contains(row.Address))
+                    row.OffBaseListFromHeight ??= height;
                 row.State = SeatState.Seat;
                 row.EnteredAtHeight = height;
                 row.Returning = false;
@@ -599,6 +622,12 @@ namespace VerifiedXCore.Services
                 seated++;
                 if (!outsideThePace) joins--;
             }
+            if (returnsUnpaced && !rows.Any(r => KeptOnBaseListOutsideP(r, height, db)))
+                foreach (var row in rows.Where(r => r.OffBaseListFromHeight != null))
+                {
+                    row.OffBaseListFromHeight = null;
+                    Save(row, db);
+                }
 
             void JoinsAsNew(ValidatorSeatRow row)
             {
