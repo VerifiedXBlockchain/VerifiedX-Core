@@ -1249,7 +1249,9 @@ namespace VerifiedXCore.Models
         #endregion
 
         #region Create Reserve Recover TX
-        public static async Task<(Transaction?, string)> CreateReserveRecoverTx(ReserveAccount account, string password, string recoveryPhrase)
+        /// <param name="take">The reserve's tokens to bring first, and <paramref name="leave"/>, the recovery address's that may give way to them, when it is full; null for the wallet's choice (RecoveryTokens.Plan).</param>
+        public static async Task<(Transaction?, string)> CreateReserveRecoverTx(ReserveAccount account, string password, string recoveryPhrase,
+            IReadOnlyCollection<string>? take = null, IReadOnlyCollection<string>? leave = null)
         {
             var txData = "";
             var timestamp = TimeUtil.GetTime();
@@ -1276,7 +1278,9 @@ namespace VerifiedXCore.Models
                 return (null, $"Recovery account does not match the restores recovery account.");
 
             var currentTime = TimeUtil.GetTime();
-            var message = $"{currentTime}{recoveryAccount.Address}";
+            // When the recovery address is full of tokens it cannot send on, the ones that give way to the reserve's.
+            var named = RecoveryTokens.Plan(stateRec, StateData.GetSpecificAccountStateTrei(recoveryAccount.Address), (Globals.LastBlock?.Height ?? 0) + 1, take, leave);
+            var message = RecoveryTokens.SignedMessage(currentTime, recoveryAccount.Address, account.Address, named);
             var sigScript = SignatureService.CreateSignature(message, recoveryAccount.GetPrivKey, recoveryAccount.PublicKey);
             var verify = SignatureService.VerifySignature(recoveryAccount.Address, message, sigScript);
 
@@ -1289,7 +1293,9 @@ namespace VerifiedXCore.Models
             BigInteger b1 = BigInteger.Parse(key, NumberStyles.AllowHexSpecifier);//converts hex private key into big int.
             PrivateKey privateKey = new PrivateKey("secp256k1", b1);
 
-            txData = JsonConvert.SerializeObject(new { Function = "Recover()", RecoveryAddress = recoveryAccount.Address, RecoverySigScript = sigScript, SignatureTime = currentTime });
+            txData = named == null
+                ? JsonConvert.SerializeObject(new { Function = "Recover()", RecoveryAddress = recoveryAccount.Address, RecoverySigScript = sigScript, SignatureTime = currentTime })
+                : JsonConvert.SerializeObject(new { Function = "Recover()", RecoveryAddress = recoveryAccount.Address, RecoverySigScript = sigScript, SignatureTime = currentTime, Tokens = new { named.Take, named.Leave } });
 
             var tx = new Transaction
             {

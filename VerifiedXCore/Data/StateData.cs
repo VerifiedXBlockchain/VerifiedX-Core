@@ -1207,7 +1207,8 @@ namespace VerifiedXCore.Data
                                                 recoveryAddress = recordedRecovery;
                                             }
                                             await RecoverReserveAccountTx(recoveryAddress, tx.FromAddress, block.StateRoot,
-                                                HistoricalTransactionExceptions.KeepsReversedTransferPending(tx, block.Height), block.Height, block.Timestamp); // historical, see there
+                                                HistoricalTransactionExceptions.KeepsReversedTransferPending(tx, block.Height), block.Height, block.Timestamp, // historical, see there
+                                                RecoveryTokens.Read(jobj, block.Height).Named);
                                             break;
                                         default:
                                             break;
@@ -1909,21 +1910,25 @@ namespace VerifiedXCore.Data
         /// ones in UID order while it holds fewer than LedgerIntegrityRules.MaxTokenAccounts, its entries that hold nothing
         /// making room once it is full: the rest stay on the reserve, balances kept, for a later Recover() once the address
         /// has sent tokens on (refusing the recovery would let anyone who fills the address with dust tokens
-        /// hold the VFX back). A reserve that names itself moves nothing.
+        /// hold the VFX back). Before that, the tokens the Recover() names take the place of entries of a full recovery address it
+        /// names, which go onto the reserve's row (<see cref="RecoveryTokens"/>) once both debits stand, in a third write. A reserve
+        /// that names itself moves nothing.
         /// </summary>
         /// <summary>Runs between a recovery's debit of the reserve and its credit of the recovery address, in tests.</summary>
         internal static Action? BeforeRecoveryCreditForTests;
 
         private static async Task MoveReserveBalancesDebitFirst(AccountStateTrei rsrv, AccountStateTrei? recovery, string recoveryAddress, string stateRoot,
-            long height, LiteDB.ILiteCollection<AccountStateTrei> stDb)
+            long height, LiteDB.ILiteCollection<AccountStateTrei> stDb, RecoveryTokens? named = null)
         {
             if (string.Equals(rsrv.Key, recoveryAddress, StringComparison.Ordinal)) return;
             var credit = rsrv.Balance;
             List<TokenAccount>? tokens = recovery?.TokenAccounts;
+            var left = new List<TokenAccount>();
             if (height >= Globals.PathAuditRulesHeight && rsrv.TokenAccounts?.Count > 0)
             {
                 tokens ??= new List<TokenAccount>();
-                var moving = rsrv.TokenAccounts.Where(t => t != null && t.Balance > 0M)
+                if (named != null) left = named.Exchange(rsrv, tokens, height);
+                var moving = rsrv.TokenAccounts.Where(t => t != null && t.Balance > 0M && !left.Any(l => l.SmartContractUID == t.SmartContractUID))
                     .OrderBy(t => tokens.Any(h => h.SmartContractUID == t.SmartContractUID) ? 0 : 1)
                     .ThenBy(t => t.SmartContractUID, StringComparer.Ordinal).ToList();
                 foreach (var token in moving)
@@ -1961,6 +1966,9 @@ namespace VerifiedXCore.Data
                 if (tokens != null) row.TokenAccounts = tokens;
                 await Written(stDb.InsertSafeAsync(row), "acctStateTreiTo");
             }
+            if (left.Count == 0) return;
+            RecoveryTokens.PutOnReserve(rsrv, left, height);
+            await Written(stDb.UpdateSafeAsync(rsrv), "rsrvAccount");
         }
 
         /// <summary>
@@ -1993,7 +2001,7 @@ namespace VerifiedXCore.Data
             return true;
         }
 
-        private static async Task RecoverReserveAccountTx(string? _recoveryAddress, string _fromAddress, string stateRoot, bool keepTransfersPending = false, long height = 0, long blockTimestamp = 0)
+        private static async Task RecoverReserveAccountTx(string? _recoveryAddress, string _fromAddress, string stateRoot, bool keepTransfersPending = false, long height = 0, long blockTimestamp = 0, RecoveryTokens? named = null)
         {
             try
             {
@@ -2208,7 +2216,7 @@ namespace VerifiedXCore.Data
                 var _stateTreiRecovery = GetSpecificAccountStateTrei(_recoveryAddress);
 
                 if (height >= Globals.CsReportV3RulesHeight)
-                    await MoveReserveBalancesDebitFirst(rsrvAccount, _stateTreiRecovery, _recoveryAddress!, stateRoot, height, stDb);
+                    await MoveReserveBalancesDebitFirst(rsrvAccount, _stateTreiRecovery, _recoveryAddress!, stateRoot, height, stDb, named);
                 else
                 {
 

@@ -3366,7 +3366,11 @@ namespace VerifiedXCore.Services
                                             if(stateRec.RecoveryAccount != recoveryAddress)
                                                 return (txResult, $"Reserve account state record does not match the tx record.");
 
-                                            string message = $"{sigTime}{recoveryAddress}";
+                                            // The recovery key signs the tokens the recovery names too (from RecoveryTokensNamedHeight).
+                                            var (named, tokensRefusal) = RecoveryTokens.Read(jobj, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1));
+                                            if (tokensRefusal != null)
+                                                return (txResult, tokensRefusal);
+                                            string message = RecoveryTokens.SignedMessage(sigTime, recoveryAddress, txRequest.FromAddress, named);
 
                                             var sigVerify = SignatureService.VerifySignature(recoveryAddress, message, recoverySigScript);
 

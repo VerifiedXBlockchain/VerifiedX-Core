@@ -488,9 +488,11 @@ namespace VerifiedXCore.Controllers
         /// <param name="recoveryPhrase"></param>
         /// <param name="address"></param>
         /// <param name="password"></param>
+        /// <param name="take">Optional: contract ids of the reserve's tokens to bring first when the recovery address is full, separated by commas</param>
+        /// <param name="leave">Optional: contract ids of the recovery address's tokens that may go onto the reserve in their place, separated by commas</param>
         /// <returns></returns>
         [HttpGet("RecoverReserveAccountTx/{recoveryPhrase}/{address}/{**password}")]
-        public async Task<string> RecoverReserveAccountTx(string recoveryPhrase, string address, string password)
+        public async Task<string> RecoverReserveAccountTx(string recoveryPhrase, string address, string password, [FromQuery] string? take = null, [FromQuery] string? leave = null)
         {
             var output = "";
             try
@@ -500,7 +502,8 @@ namespace VerifiedXCore.Controllers
                 if (account == null)
                     return JsonConvert.SerializeObject(new { Success = false, Message = $"Account cannot be null." });
 
-                var result = await ReserveAccount.CreateReserveRecoverTx(account, password, recoveryPhrase);
+                var result = await ReserveAccount.CreateReserveRecoverTx(account, password, recoveryPhrase, Ids(take), Ids(leave));
+                static string[]? Ids(string? list) => string.IsNullOrWhiteSpace(list) ? null : list.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 
                 if (result.Item1 == null)
                     return JsonConvert.SerializeObject(new { Success = false, Message = $"{result.Item2}" });
