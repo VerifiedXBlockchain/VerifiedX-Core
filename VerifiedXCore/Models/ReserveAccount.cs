@@ -1276,7 +1276,9 @@ namespace VerifiedXCore.Models
                 return (null, $"Recovery account does not match the restores recovery account.");
 
             var currentTime = TimeUtil.GetTime();
-            var message = $"{currentTime}{recoveryAccount.Address}";
+            // When the recovery address is full of tokens it cannot send on, the ones that give way to the reserve's.
+            var named = RecoveryTokens.Plan(stateRec, StateData.GetSpecificAccountStateTrei(recoveryAccount.Address), (Globals.LastBlock?.Height ?? 0) + 1);
+            var message = RecoveryTokens.SignedMessage(currentTime, recoveryAccount.Address, named);
             var sigScript = SignatureService.CreateSignature(message, recoveryAccount.GetPrivKey, recoveryAccount.PublicKey);
             var verify = SignatureService.VerifySignature(recoveryAccount.Address, message, sigScript);
 
@@ -1289,7 +1291,9 @@ namespace VerifiedXCore.Models
             BigInteger b1 = BigInteger.Parse(key, NumberStyles.AllowHexSpecifier);//converts hex private key into big int.
             PrivateKey privateKey = new PrivateKey("secp256k1", b1);
 
-            txData = JsonConvert.SerializeObject(new { Function = "Recover()", RecoveryAddress = recoveryAccount.Address, RecoverySigScript = sigScript, SignatureTime = currentTime });
+            txData = named == null
+                ? JsonConvert.SerializeObject(new { Function = "Recover()", RecoveryAddress = recoveryAccount.Address, RecoverySigScript = sigScript, SignatureTime = currentTime })
+                : JsonConvert.SerializeObject(new { Function = "Recover()", RecoveryAddress = recoveryAccount.Address, RecoverySigScript = sigScript, SignatureTime = currentTime, Tokens = new { named.Take, named.Leave } });
 
             var tx = new Transaction
             {

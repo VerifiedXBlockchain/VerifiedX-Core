@@ -144,6 +144,12 @@ namespace VerifiedXCore.Services
                             && !string.IsNullOrWhiteSpace(payload.VbtcContractUid) && payload.VbtcTransparentAmount is > 0)
                             debits.Add((new DebitKey(LedgerKind.VbtcV2, payload.VbtcContractUid, tx.FromAddress), payload.VbtcTransparentAmount.Value));
                         return debits;
+
+                    case TransactionType.RESERVE:
+                        // A Recover() may take token entries off its recovery address, not its sender (RecoveryTokens).
+                        foreach (var (uid, holder, amount) in RecoveryTokens.Leaving(tx, judged))
+                            debits.Add((new DebitKey(LedgerKind.Token, uid, holder), amount));
+                        return debits;
                 }
 
                 if (!IsFunctionDispatchType(tx.TransactionType))
