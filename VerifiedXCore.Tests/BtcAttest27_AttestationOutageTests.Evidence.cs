@@ -202,6 +202,96 @@ namespace VerifiedXCore.Tests
                 Assert.Contains(Honest.First().Address, BtcReportOutage.At(Tip + Globals.AttestationOutageBlocks)!.TookPart);
             });
 
+        /// <summary>Runs <paramref name="body"/> with the evidence rule, and with a marked record counting on from H1 or not at all.</summary>
+        private static async Task WithMarkedCountingOn(bool rule, Func<Task> body)
+        {
+            var prior = Globals.MarkedReportCountsOnHeight;
+            Globals.MarkedReportCountsOnHeight = rule ? H1 : long.MaxValue;
+            try { await WithEvidenceRule(H1, body); }
+            finally { Globals.MarkedReportCountsOnHeight = prior; }
+        }
+
+        /// <summary>
+        /// The honest seats sign a report; a vault paid in the same Bitcoin block is registered before that report is recorded, and
+        /// the block before the change point another report shows the payment. Their report was true when they signed it: it
+        /// counts at that change point, their corrected one is taken at once, and one that files none is out at the change point after.
+        /// Without the rule every one of them is suspended.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task AVaultRegisteredBetweenTheSignaturesAndTheRecord_SuspendsNobody_WhoFilesTheCorrectedReport(bool rule) =>
+            await WithMarkedCountingOn(rule, async () =>
+            {
+                await Start();
+                var vault = await CreateVault(H1 + 1);
+                var laterAddress = NewTaprootAddress();
+                var at = _btc.Mine(Pay(vault.Script, 50_000), Pay(ScriptOf(laterAddress), 60_000));
+                _btc.MineEmpty(BtcAttestRules.Depth);
+                var report = ReportOf(at);
+                Assert.Single(report.Events);
+                var signed = Stalled(report, Honest);
+                await CreateVault(Tip + 1, laterAddress);
+                await Mine(signed);
+
+                await AdvanceTo(First - 2);
+                Assert.False(Record(report.Hash())!.Incomplete);
+                var shows = ReportOf(at);
+                Assert.Equal(2, shows.Events.Count);
+                await Mine(Stalled(shows, Withholders));
+                Assert.True(Record(report.Hash())!.Incomplete);
+                Assert.Equal(rule ? First - 1 : null, Record(report.Hash())!.IncompleteAt);
+
+                await AdvanceTo(First);
+                foreach (var h in Honest) Assert.Equal(rule ? SeatState.Seat : SeatState.Suspended, StateOf(h));
+                if (!rule) return;
+
+                await Mine(Stalled(ReportOf(at), Honest.Skip(1)));
+                var endsAt = First - 1 + BtcReportOutage.MarkedCountsOnBlocks;
+                Assert.Contains(Honest.First().Address, BtcReportOutage.At(endsAt - 1)!.TookPart);
+                Assert.DoesNotContain(Honest.First().Address, BtcReportOutage.At(endsAt)!.TookPart);
+                await AdvanceTo(Second);
+                foreach (var h in Honest.Skip(1)) Assert.Equal(SeatState.Seat, StateOf(h));
+                Assert.Equal(SeatState.Suspended, StateOf(Honest.First()));
+            });
+
+        /// <summary>
+        /// A suspended seat adds its signature to a recorded report, which another one marks incomplete the block before the change
+        /// point, for a vault registered as above: its signature still earns its return there. Without the rule it stays out.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ASuspendedSeatsSignature_OnARecordMarkedJustBeforeTheChangePoint_StillEarnsItsReturn(bool rule) =>
+            await WithMarkedCountingOn(rule, async () =>
+            {
+                await Start();
+                var vault = await CreateVault(H1 + 1);
+                var laterAddress = NewTaprootAddress();
+                var at = _btc.Mine(Pay(vault.Script, 50_000), Pay(ScriptOf(laterAddress), 60_000));
+                _btc.MineEmpty(BtcAttestRules.Depth);
+                var report = ReportOf(at);
+                var (signed, again) = (Stalled(report, Honest.Take(3)), ReportOf(at));
+                await CreateVault(Tip + 1, laterAddress);
+                await Mine(signed);
+                var last = Honest.Last();                                             // takes part by its heartbeat: no record is signed by it yet
+                await Apply(Tip + 1, Heartbeat(last, report.SignerEpoch, report.Hash()));
+
+                await AdvanceTo(First);
+                var back = Withholders.First();
+                Assert.Equal(SeatState.Suspended, StateOf(back));
+                Assert.Equal(SeatState.Seat, StateOf(last));
+                await Mine(Stalled(again, new[] { back }));
+                Assert.Contains(back.Address, Record(report.Hash())!.Signers);
+
+                await AdvanceTo(Second - 3);
+                await Apply(Tip + 1, Heartbeat(back, report.SignerEpoch, report.Hash()));  // a sign of life
+                await Mine(Stalled(ReportOf(at), new[] { last }));
+                Assert.True(Record(report.Hash())!.Incomplete);
+                await AdvanceTo(Second);
+                Assert.Equal(rule ? SeatState.Seat : SeatState.Suspended, StateOf(back));
+            });
+
         /// <summary>
         /// An endorsement counts only under the record's own epoch, where it is a signature the report could carry: one filed
         /// under a later epoch's set earns its seat nothing, though the old rule credited it.

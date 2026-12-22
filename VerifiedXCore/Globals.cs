@@ -1821,6 +1821,13 @@ namespace VerifiedXCore
         public static long ContractTextReadCountHeight = long.MaxValue;
         public const long ContractTextReadCountTestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this height a stalled Bitcoin report that a later one shows leaving out a vault event still counts for its signers
+        /// for BtcReportOutage.MarkedCountsOnBlocks from the block that shows it, so that they can file the corrected one before the
+        /// next change point of the seats judges them. Unset (long.MaxValue) on mainnet and testnet.
+        /// </summary>
+        public static long MarkedReportCountsOnHeight = long.MaxValue;
+        public const long MarkedReportCountsOnTestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this height a seat's attestation-outage record (Bitcoin.Attestation.BtcReportOutage) speaks only for the
         /// suspension it was written at. It goes when its seat leaves that suspension (out, or a request to leave served), as
         /// it already did on a return. A seat counts as suspended for the outage only while it is still suspended at that
