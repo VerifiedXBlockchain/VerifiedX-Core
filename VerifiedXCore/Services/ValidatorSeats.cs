@@ -101,13 +101,15 @@ namespace VerifiedXCore.Services
     /// <item><b>The first P</b> is the bonds funded since <see cref="Globals.SeatAnchorHeight"/> or earlier, unexited, aged at
     /// the start, public, with a registration or heartbeat in the <see cref="Globals.SeatSignOfLifeBlocks"/> blocks before
     /// it. The anchor is a block already mined when the rule was published, so nobody can bond for it once it is known.</item>
-    /// <item><b>Every later seat enters through the join queue,</b> in the order its stake became aged, then by address. At
+    /// <item><b>Every later seat enters through the join queue,</b> in the order its stake became aged, then by address (from
+    /// <see cref="Globals.SeatReturnsUnpacedHeight"/> in the order they queued, <see cref="InQueueOrder"/>). At
     /// most <see cref="JoinsAt"/> enter at one change point: about 10% of N in <see cref="Globals.SeatJoinWindowBlocks"/>
     /// blocks, and at least one.</item>
     /// <item><b>A heartbeat does not decide who is in P.</b> A seat stays a seat whether or not its last heartbeat was mined.
     /// What a heartbeat gives is a sign of life, which the queue asks for.</item>
     /// <item><b>Suspension.</b> A seat with no sign of life for <see cref="Globals.SeatSuspendBlocks"/> is suspended at the next
-    /// change point: out of P, nothing burned. A sign of life brings it back as a join, through the queue. A suspended seat
+    /// change point: out of P, nothing burned. A sign of life brings it back as a join, through the queue; from
+    /// <see cref="Globals.SeatReturnsUnpacedHeight"/> at once, beside the joins the pace lets in. A suspended seat
     /// silent for <see cref="Globals.SeatSuspendedExitBlocks"/> more is treated as an exit.</item>
     /// <item><b>The ceremony stop.</b> Each set keeps a reference count that a suspension does not lower
     /// (<see cref="SeatSetRow.Reference"/>). While P is below 90% of it, key ceremonies stop
@@ -261,11 +263,14 @@ namespace VerifiedXCore.Services
         /// A seat outside P that the Base list keeps (BaseSignerSetPolicy.TargetV6, from Globals.BaseListReferenceRuleHeight):
         /// one an outage suspended (finality, or the attestation outage), or one on its way back into P (queued, returning).
         /// Never an S3C seat. From Globals.OutageRowsBoundHeight an attestation outage keeps it only for the suspension it is in.
+        /// From Globals.SeatReturnsUnpacedHeight only one an outage suspended: a returning seat is in P at the change point it
+        /// comes back at, and one that waits (P is full) is off the list as it is out of P. Kept while it waited, one suspended
+        /// for its own silence gave its party more seats on the list than it had in P.
         /// </summary>
         internal static bool KeptOnBaseListOutsideP(ValidatorSeatRow r, long height, LiteDatabase? db = null) =>
             !r.IsS3C
             && ((r.State == SeatState.Suspended && (r.SuspendedForFinality || OutageSuspended(r, height, db)))
-                || (r.State == SeatState.Queued && r.Returning));
+                || (r.State == SeatState.Queued && r.Returning && height < Globals.SeatReturnsUnpacedHeight));
 
         private static bool OutageSuspended(ValidatorSeatRow r, long height, LiteDatabase? db) =>
             VerifiedXCore.Bitcoin.Attestation.BtcReportOutage.RowsBound(height)
@@ -533,20 +538,19 @@ namespace VerifiedXCore.Services
             // Every queued row is looked at, also once the pace is used up: a stale returning seat further back is suspended
             // again now, not left queued (and in the reference) until it reaches the head.
             var admitWindow = Math.Max(1, Globals.SeatSuspendBlocks - Globals.SeatChangePointBlocks);
-            // ...and never past MaxSeats: a full P takes a join only as a seat leaves.
+            // ...and never past MaxSeats: a full P takes a join only as a seat leaves. From SeatReturnsUnpacedHeight a new seat
+            // also leaves the suspended and returning seats their places: they come back without waiting for one.
             var joins = Math.Min(JoinsAt(n), Math.Max(0, MaxSeats - rows.Count(r => r.State == SeatState.Seat)));
             var seated = rows.Count(r => r.State == SeatState.Seat);
             var newSeats = 0;
             // From Globals.TrustModelRepairHeight a seat suspended for a finality outage comes back without the pace: it is still
             // in the reference count, so its return lets no new stake into P, and a finality outage suspends every seat that
             // could not vote at once (all of P when nobody could), which the pace would take a change point per seat to undo.
-            // A seat suspended for its own silence, and every new seat, still take their turn.
+            // A seat suspended for its own silence, and every new seat, still take their turn; from SeatReturnsUnpacedHeight
+            // only new seats do.
             var repaired = height >= Globals.TrustModelRepairHeight;
-            // From KeptSeatsHoldJoinsHeight the seats on their way back go first: a new seat held for a kept one (below) is
-            // then judged after every kept seat that comes back at this change point, not passed over for it.
-            var returnsFirst = height >= Globals.KeptSeatsHoldJoinsHeight;
-            foreach (var row in rows.Where(r => admit && r.State == SeatState.Queued)
-                         .OrderBy(r => returnsFirst && !r.Returning).ThenBy(r => r.AgedAtHeight).ThenBy(r => r.Address, StringComparer.Ordinal).ToList())
+            var returnsUnpaced = height >= Globals.SeatReturnsUnpacedHeight;
+            foreach (var row in admit ? InQueueOrder(rows, height).ToList() : new List<ValidatorSeatRow>())
             {
                 // From the liveness height a returning seat's exit is counted from its first suspension, whatever it sent since:
                 // a heartbeat now and then restarted the count, so seats coming back and going quiet again kept the reference
@@ -582,8 +586,8 @@ namespace VerifiedXCore.Services
                 // the contract's veto. A seat on its way back still enters, and with it the hold ends.
                 if (!row.Returning && height >= Globals.KeptSeatsHoldJoinsHeight
                     && rows.Any(r => r.State != SeatState.Seat && KeptOnBaseListOutsideP(r, height, db))) continue;
-                var outsideThePace = repaired && row.Returning && row.SuspendedForFinality;
-                if (outsideThePace ? seated >= MaxSeats : joins == 0 || seated >= MaxSeats) continue;
+                var outsideThePace = row.Returning && (returnsUnpaced || (repaired && row.SuspendedForFinality));
+                if (outsideThePace ? seated >= MaxSeats : joins == 0 || (returnsUnpaced ? rows.Count(InReference) : seated) >= MaxSeats) continue;
                 // A returning seat is counted already. From ClockedReturnReferenceHeight so is one coming back on its running exit
                 // clock: it is in the reference while it sits in P, and raising it as a new seat let seats taking turns through
                 // the queue hold the reference above P for good.
@@ -614,6 +618,24 @@ namespace VerifiedXCore.Services
             var counted = rows.Count(InReference);
             var reference = Math.Max(counted, (SetInForceAt(height, db)?.Reference ?? 0) - LeavesAt(n) + newSeats - ejected);
             Sets(db).Upsert(new SeatSetRow { ChangePointHeight = height, Members = members, Reference = reference, LastModifiedHeight = StateWriteContext.StampHeight });
+        }
+
+        /// <summary>
+        /// The queue in the order the change point at <paramref name="height"/> serves it. From Globals.SeatReturnsUnpacedHeight:
+        /// the returning seats, which take no place in the pace, then the new ones in the order they queued (then by age and
+        /// address). A seat whose exit time ran out while it was away is a new one. In the order they queued, nobody who
+        /// queues later, with an older bond or by falling silent and coming back, goes ahead of a seat that is waiting.
+        /// </summary>
+        public static IEnumerable<ValidatorSeatRow> InQueueOrder(IEnumerable<ValidatorSeatRow> rows, long height)
+        {
+            var queued = rows.Where(r => r.State == SeatState.Queued);
+            if (height >= Globals.SeatReturnsUnpacedHeight)
+                return queued.OrderBy(r => !r.Returning || ExitClockRanOut(r, height)).ThenBy(r => r.QueuedAtHeight)
+                    .ThenBy(r => r.AgedAtHeight).ThenBy(r => r.Address, StringComparer.Ordinal);
+            // From KeptSeatsHoldJoinsHeight the seats on their way back go first: a new seat held for a kept one is
+            // then judged after every kept seat that comes back at this change point, not passed over for it.
+            var returnsFirst = height >= Globals.KeptSeatsHoldJoinsHeight;
+            return queued.OrderBy(r => returnsFirst && !r.Returning).ThenBy(r => r.AgedAtHeight).ThenBy(r => r.Address, StringComparer.Ordinal);
         }
 
         /// <summary>

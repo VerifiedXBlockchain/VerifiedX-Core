@@ -1808,6 +1808,16 @@ namespace VerifiedXCore
         public static long ContractTextReadCountHeight = long.MaxValue;
         public const long ContractTextReadCountTestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this height a seat that comes back from a suspension, of whatever kind, is a seat again at the next change
+        /// point, outside the pace new seats enter at (ValidatorSeats): the reference counts it all along, so its return lets no
+        /// new stake into P. Before it a returning seat took a new seat's place in the pace, so four seats that fell silent and
+        /// came back in turn kept every new seat out. New seats enter in the order they queued, not in the order their bonds
+        /// aged, and a seat whose exit time has run out queues behind those already waiting. The places in P count the seats
+        /// that may come back. Unset (long.MaxValue) on mainnet and testnet.
+        /// </summary>
+        public static long SeatReturnsUnpacedHeight = long.MaxValue;
+        public const long SeatReturnsUnpacedTestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this height a seat's attestation-outage record (Bitcoin.Attestation.BtcReportOutage) speaks only for the
         /// suspension it was written at. It goes when its seat leaves that suspension (out, or a request to leave served), as
         /// it already did on a return. A seat counts as suspended for the outage only while it is still suspended at that
