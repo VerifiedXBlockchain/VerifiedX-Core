@@ -184,6 +184,7 @@ namespace VerifiedXCore
             Globals.HeldRowsTurnHeight = Globals.IsTestNet ? Globals.HeldRowsTurnTestnetHeight : Globals.HeldRowsTurnHeight;
             Globals.OwnerChangeTypesHeight = Globals.IsTestNet ? Globals.OwnerChangeTypesTestnetHeight : Globals.OwnerChangeTypesHeight;
             Globals.StoredReadOncePerBlockHeight = Globals.IsTestNet ? Globals.StoredReadOncePerBlockTestnetHeight : Globals.StoredReadOncePerBlockHeight;
+            Globals.ContractTextReadCountHeight = Globals.IsTestNet ? Globals.ContractTextReadCountTestnetHeight : Globals.ContractTextReadCountHeight;
             Globals.OutageRowsBoundHeight = Globals.IsTestNet ? Globals.OutageRowsBoundTestnetHeight : Globals.OutageRowsBoundHeight;
             Globals.CommitmentAccumulatorHeight = Globals.IsTestNet ? Globals.CommitmentAccumulatorTestnetHeight : Globals.CommitmentAccumulatorHeight;
             Globals.BaseListReferenceRuleHeight = Globals.IsTestNet ? Globals.BaseListReferenceRuleTestnetHeight : Globals.BaseListReferenceRuleHeight;
@@ -541,6 +542,12 @@ namespace VerifiedXCore
         /// </summary>
         public const long CustomTestNetReportV3FollowUpRulesHeight = 200_500;
         /// <summary>
+        /// The rules answering the fourth report of the outside review (Version 4): one height on Marigold for all of them.
+        /// Provisional: set from Marigold's tip on the day the build carrying them rolls out. A seat change point
+        /// (107,500 + 205 x 600).
+        /// </summary>
+        public const long CustomTestNetReportV4RulesHeight = 230_500;
+        /// <summary>
         /// Marigold's height for the limits on reading a transaction's contract bodies (Globals.ContractReadLimitsHeight).
         /// Added with Marigold's tip about 111,500 on 11 December 2026, so a later block again: 120,000 leaves about a day
         /// (7,200 blocks a day) to upgrade every Marigold node first. Move it if the devnet is near it before the rollout.
@@ -775,6 +782,7 @@ namespace VerifiedXCore
             Globals.PrivateTxEntryLimitsHeight = CustomTestNetReportV3RulesHeight;
             Globals.TransparentContractsNamedHeight = CustomTestNetReportV3RulesHeight;
             Globals.TypeDefinedFieldsHeight = CustomTestNetReportV3RulesHeight;
+            Globals.ContractTextReadCountHeight = CustomTestNetReportV4RulesHeight;
             // END v2 marigold
             Globals.BaseBridgeV6Height = CustomTestNetBaseBridgeV6Height;
             Globals.SeatAgeBlocks = CustomTestNetSeatAgeBlocks;

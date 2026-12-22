@@ -553,14 +553,14 @@ namespace VerifiedXCore.Models.SmartContracts
         public static SmartContractMain GenerateSmartContractInMemory(string scText) => GenerateSmartContractInMemory(scText, out _);
 
         /// <summary>
-        /// As <see cref="GenerateSmartContractInMemory(string)"/>, giving the read work its budget counted
-        /// (<see cref="VerifiedXCore.Trillium.ContractReadWork.UnitsOf"/>): 0 when it ran without one (no read budget open).
+        /// As <see cref="GenerateSmartContractInMemory(string)"/>, giving the read work its budget counted and the length of the
+        /// code (<see cref="VerifiedXCore.Trillium.ContractReadUnits"/>): none when it ran without one (no read budget open).
         /// <paramref name="readUnits"/> is set to the work spent also when the read fails with anything but a limit's stop,
         /// before that is thrown on: a body can run a long while and then fail, and that work counts as a finished read's.
         /// </summary>
-        internal static SmartContractMain GenerateSmartContractInMemory(string scText, out long readUnits)
+        internal static SmartContractMain GenerateSmartContractInMemory(string scText, out VerifiedXCore.Trillium.ContractReadUnits readUnits)
         {
-            readUnits = 0;
+            readUnits = default;
             using var budget = VerifiedXCore.Trillium.ContractReadScope.BudgetForRead();
             if (budget == null)
                 return ReadInMemory(scText, null);
@@ -576,21 +576,19 @@ namespace VerifiedXCore.Models.SmartContracts
             try
             {
                 var read = ReadInMemory(scText, budget);
-                var spent = budget.Spent;
-                readUnits = VerifiedXCore.Trillium.ContractReadWork.UnitsOf(spent.CompileWork, spent.CallWork, spent.Steps);
+                readUnits = VerifiedXCore.Trillium.ContractReadUnits.Of(budget, VerifiedXCore.Services.LedgerIntegrityRules.BodyTextUnits(scText));
                 return read;
             }
             catch (VerifiedXCore.Trillium.ContractReadLimitException ex) { throw Refused(refusedKey, ex.Message); }
             catch (global::Trillium.CodeAnalysis.EvaluationLimitException ex) { throw Refused(refusedKey, ex.Message); }
             catch
             {
-                var spent = budget.Spent;
-                readUnits = VerifiedXCore.Trillium.ContractReadWork.UnitsOf(spent.CompileWork, spent.CallWork, spent.Steps);
+                readUnits = VerifiedXCore.Trillium.ContractReadUnits.Of(budget, VerifiedXCore.Services.LedgerIntegrityRules.BodyTextUnits(scText));
                 throw;
             }
         }
 
-        /// <summary>How long, in seconds, admission keeps a body's read that a limit stopped (<see cref="GenerateSmartContractInMemory(string, out long)"/>).</summary>
+        /// <summary>How long, in seconds, admission keeps a body's read that a limit stopped (<see cref="GenerateSmartContractInMemory(string, out VerifiedXCore.Trillium.ContractReadUnits)"/>).</summary>
         internal const long RefusedReadSeconds = 30;
 
         /// <summary>Bodies whose read a limit stopped at admission, by digest and height: until when, and why.</summary>

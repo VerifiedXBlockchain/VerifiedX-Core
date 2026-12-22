@@ -368,7 +368,7 @@ namespace VerifiedXCore.Bitcoin.Services
         // Budgeted, RunLimited: as for the V2 cache.
         // Units: what the read spent, counted again when the answer is taken from here (LedgerIntegrityRules.CountStoredRead,
         // from Globals.StoredBodyReadCountHeight), so a node that kept the answer sums a block as one that reads it.
-        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (string DataDigest, long? ReadAt, bool Budgeted, bool RunLimited, bool IsV1, long Units)> _vbtcV1ContractCache = new();
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (string DataDigest, long? ReadAt, bool Budgeted, bool RunLimited, bool IsV1, VerifiedXCore.Trillium.ContractReadUnits Units)> _vbtcV1ContractCache = new();
 
         /// <summary>
         /// NEW-28: a legacy V1 vBTC (arbiter tokenization) contract - the code stored in the state trei declares the
@@ -384,7 +384,10 @@ namespace VerifiedXCore.Bitcoin.Services
             // The same reading as a vault's from Globals.PathAuditRulesHeight: code that is not timeless is never a V1
             // contract, and is not run to ask. (Not cached under the rule: the cache has no place for which rule answered.)
             if (RuleHeight >= Globals.PathAuditRulesHeight && !VerifiedXCore.Services.LedgerIntegrityRules.ContractCodeIsTimeless(scState.ContractData, digest))
+            {
+                VerifiedXCore.Services.LedgerIntegrityRules.CountParsedOnly(scState.ContractData, digest);
                 return false;
+            }
             var budgeted = VerifiedXCore.Trillium.ContractReadScope.IsOpen; // as for V2
             var runLimited = ReadIsRunLimited;
             var failureKey = FailureKey("v1", scState.SmartContractUID, digest);
@@ -409,7 +412,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 return false; // a settled failure, until its hold lapses
             var mark = VerifiedXCore.Services.ContractClock.HeightMark;
             bool isV1;
-            long units = 0;
+            VerifiedXCore.Trillium.ContractReadUnits units = default;
             // The stored body this reads counts toward the block's read work (from Globals.StoredBodyReadCountHeight), as the
             // rewrite rules' and a sale completion's reads do: each read had a budget, but nothing bounded a block of them.
             try { isV1 = DeclaresVbtcV1(SmartContractMain.GenerateSmartContractInMemory(scState.ContractData, out units)); }
