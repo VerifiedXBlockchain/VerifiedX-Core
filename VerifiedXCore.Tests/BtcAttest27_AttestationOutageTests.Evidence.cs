@@ -505,5 +505,69 @@ namespace VerifiedXCore.Tests
                     VerifiedXCore.Data.TransactionData.GetPool().DeleteAllSafe();
                 }
             });
+
+        /// <summary>
+        /// A signer slashed since it signed counts for nothing in a report. Its signature beside those of the four honest seats, one
+        /// short of the quorum of five, does not keep the nodes from filing the stalled report: it goes out after the ten
+        /// minutes, with the four signatures that count.
+        /// </summary>
+        [Fact]
+        public async Task ASlashedSignersSignature_DoesNotHoldTheStalledReportBack() =>
+            await WithMarkedCountingOn(true, async () =>
+            {
+                var priorBurn = Globals.SlashBurnHeight;
+                var waits = (System.Collections.Concurrent.ConcurrentDictionary<string, DateTime>)typeof(BtcReportService)
+                    .GetField("ShortSince", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.GetValue(null)!;
+                async Task<List<VerifiedXCore.Models.Transaction>> FiledByTheHonestNodes()
+                {
+                    var prior = Globals.ValidatorAddress;
+                    try
+                    {
+                        for (var round = 0; round < 2; round++)
+                            foreach (var h in Honest)
+                            {
+                                Globals.ValidatorAddress = h.Address;
+                                await BtcReportService.StepAsync(new View(_btc), (_, _, _, _) => Task.CompletedTask, System.Threading.CancellationToken.None);
+                            }
+                    }
+                    finally { Globals.ValidatorAddress = prior; }
+                    return VerifiedXCore.Data.TransactionData.GetPool().FindAll().ToList();
+                }
+                try
+                {
+                    BtcReportSignatures.Clear();
+                    BtcReportSignatureBudget.Clear();
+                    BtcReportService.SubmitWaitOverride = TimeSpan.Zero;
+                    waits.Clear();
+                    foreach (var v in _seats)
+                        VerifiedXCore.Data.AccountData.GetAccounts().InsertSafe(new VerifiedXCore.Models.Account { Address = v.Address, PublicKey = v.Pub, PrivateKey = "0" + v.Key.secret.ToString("x") });
+                    await Start();
+                    var vault = await CreateVault(H1 + 1);
+                    var report = ReportOf(Deposited(vault.Script));
+                    Assert.Empty(await FiledByTheHonestNodes());                      // ten minutes first
+
+                    var slashed = Withholders.First();
+                    var (taken, why) = BtcReportSignatures.Accept(report.Hash(), report.SignerEpoch, slashed.Address, Sign(slashed, report).Signature, Tip);
+                    Assert.True(taken, why);
+                    Globals.SlashBurnHeight = H1;
+                    ValidatorBond.MarkSlashed(slashed.Address, Tip, null);
+                    Assert.Single(ValidatorBond.SlashedAmong(_seats.Select(s => s.Address), Tip + 1));
+                    foreach (var k in waits.Keys.ToList()) waits[k] -= TimeSpan.FromMinutes(11);
+
+                    var filed = await FiledByTheHonestNodes();
+                    Assert.NotEmpty(filed);
+                    Assert.All(filed, t => Assert.Equal(VerifiedXCore.Models.TransactionType.VBTC_V2_BTC_STALLED_REPORT, t.TransactionType));
+                    await Mine(filed.OrderByDescending(t => t.Data!.Length).First());   // each node files what it holds; here they share one pool
+                    Assert.Equal(Addresses(Honest), Record(report.Hash())!.Signers.OrderBy(a => a, StringComparer.Ordinal));
+                }
+                finally
+                {
+                    Globals.SlashBurnHeight = priorBurn;
+                    BtcReportService.SubmitWaitOverride = null;
+                    BtcReportSignatures.Clear();
+                    waits.Clear();
+                    VerifiedXCore.Data.TransactionData.GetPool().DeleteAllSafe();
+                }
+            });
     }
 }

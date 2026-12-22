@@ -710,9 +710,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var missing = set == null ? new List<string>() : set.Addresses.Except(held.Select(h => h.ValidatorAddress), StringComparer.Ordinal).ToList();
                 status.Offered.Add(new { planned.Kind, ReportHash = hash, report.BlockHeight, report.Part, report.Scope, Headers = report.Headers.Count, Events = report.Events.Count, Signatures = held.Count, Required = required, SignedByThisNode = mine != null, NotSignedBy = missing });
 
-                if (set != null && held.Count < required && mine != null)
+                // Those that count, as in the block that would carry the report (Assemble): not a member slashed since it signed. With
+                // its signature among them the count reached the quorum, and neither the report nor a stalled one was sent.
+                var slashed = VerifiedXCore.Services.ValidatorBond.SlashedAmong(held.Select(h => h.ValidatorAddress), tip + 1);
+                var counting = held.Count - slashed.Count;
+                if (set != null && counting < required && mine != null)
                     await MineAsStalledWhenLong(report, hash, held, status, ct);
-                if (set == null || held.Count < required) continue;
+                if (set == null || counting < required) continue;
                 var tx = Assemble(report, hash);
                 if (tx == null) continue;
                 if (!ReadyToSubmit(hash)) continue;
