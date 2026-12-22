@@ -503,9 +503,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static readonly ConcurrentDictionary<string, DateTime> Submitted = new(StringComparer.Ordinal);
         private static readonly ConcurrentDictionary<string, DateTime> LastAsked = new(StringComparer.Ordinal);
         /// <summary>
-        /// When this node first held its own signature over a report still short of its quorum, by what the report covers
-        /// (BtcReportOutage.CoverageKey): each new Bitcoin header gives the planned report another hash, so a wait kept by hash
-        /// would start again with every Bitcoin block and never end.
+        /// When this node first held its own signature over a report still short of its quorum, by the attested state the report
+        /// extends (BtcReportOutage.BaseKey): each new Bitcoin header gives the planned report another hash, and each vault
+        /// registered with a payment in an earlier Bitcoin block another block to cover, so a wait kept by either could be made to
+        /// start again and never end. Before the evidence rule by what it covers (CoverageKey): there the first record of a
+        /// covering refuses every later one, so it is not sent before the signatures have had their time.
         /// </summary>
         private static readonly ConcurrentDictionary<string, DateTime> ShortSince = new(StringComparer.Ordinal);
 
@@ -708,9 +710,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var missing = set == null ? new List<string>() : set.Addresses.Except(held.Select(h => h.ValidatorAddress), StringComparer.Ordinal).ToList();
                 status.Offered.Add(new { planned.Kind, ReportHash = hash, report.BlockHeight, report.Part, report.Scope, Headers = report.Headers.Count, Events = report.Events.Count, Signatures = held.Count, Required = required, SignedByThisNode = mine != null, NotSignedBy = missing });
 
-                if (set != null && held.Count < required && mine != null)
+                // Those that count, as in the block that would carry the report (Assemble): not a member slashed since it signed. With
+                // its signature among them the count reached the quorum, and neither the report nor a stalled one was sent.
+                var slashed = VerifiedXCore.Services.ValidatorBond.SlashedAmong(held.Select(h => h.ValidatorAddress), tip + 1);
+                var counting = held.Count - slashed.Count;
+                if (set != null && counting < required && mine != null)
                     await MineAsStalledWhenLong(report, hash, held, status, ct);
-                if (set == null || held.Count < required) continue;
+                if (set == null || counting < required) continue;
                 var tx = Assemble(report, hash);
                 if (tx == null) continue;
                 if (!ReadyToSubmit(hash)) continue;
@@ -730,8 +736,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>
-        /// A report this node signed has stayed short of its quorum for <see cref="StalledAfter"/>: from BtcReportOutage's height
-        /// it is mined as a stalled report with every signature held, once, unless one is recorded for it already. A forward
+        /// The attested state has had a report this node signed short of its quorum for <see cref="StalledAfter"/>: from BtcReportOutage's
+        /// height the one planned now is mined as a stalled report with every signature held, once, unless one is recorded for it already. A forward
         /// report only.
         /// </summary>
         private static async Task MineAsStalledWhenLong(BtcReport report, string reportHash, List<BtcReportSignature> held, BtcReportStatus status, CancellationToken ct)
@@ -740,7 +746,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (!BtcReportOutage.Active(next) || report.Scope != BtcReport.ScopeAll || report.ReplaceAbove != 0 || report.Rewind != null) return;
             var meta = BtcAttestStore.GetMeta();
             if (meta == null) return;
-            var since = ShortSince.GetOrAdd(BtcReportOutage.CoverageKey(meta, report), _ => DateTime.UtcNow);
+            var since = ShortSince.GetOrAdd(BtcReportOutage.EvidenceRule(next) ? BtcReportOutage.BaseKey(meta) : BtcReportOutage.CoverageKey(meta, report), _ => DateTime.UtcNow);
             if (DateTime.UtcNow - since < StalledAfter || BtcAttestTxValidator.ReportInMempool(reportHash)) return;
             var set = BtcAttestStore.SignerSet(report.SignerEpoch);
             if (set == null) return;

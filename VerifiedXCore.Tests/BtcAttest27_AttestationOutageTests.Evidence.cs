@@ -202,6 +202,96 @@ namespace VerifiedXCore.Tests
                 Assert.Contains(Honest.First().Address, BtcReportOutage.At(Tip + Globals.AttestationOutageBlocks)!.TookPart);
             });
 
+        /// <summary>Runs <paramref name="body"/> with the evidence rule, and with a marked record counting on from H1 or not at all.</summary>
+        private static async Task WithMarkedCountingOn(bool rule, Func<Task> body)
+        {
+            var prior = Globals.MarkedReportCountsOnHeight;
+            Globals.MarkedReportCountsOnHeight = rule ? H1 : long.MaxValue;
+            try { await WithEvidenceRule(H1, body); }
+            finally { Globals.MarkedReportCountsOnHeight = prior; }
+        }
+
+        /// <summary>
+        /// The honest seats sign a report; a vault paid in the same Bitcoin block is registered before that report is recorded, and
+        /// the block before the change point another report shows the payment. Their report was true when they signed it: it
+        /// counts at that change point, their corrected one is taken at once, and one that files none is out at the change point after.
+        /// Without the rule every one of them is suspended.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task AVaultRegisteredBetweenTheSignaturesAndTheRecord_SuspendsNobody_WhoFilesTheCorrectedReport(bool rule) =>
+            await WithMarkedCountingOn(rule, async () =>
+            {
+                await Start();
+                var vault = await CreateVault(H1 + 1);
+                var laterAddress = NewTaprootAddress();
+                var at = _btc.Mine(Pay(vault.Script, 50_000), Pay(ScriptOf(laterAddress), 60_000));
+                _btc.MineEmpty(BtcAttestRules.Depth);
+                var report = ReportOf(at);
+                Assert.Single(report.Events);
+                var signed = Stalled(report, Honest);
+                await CreateVault(Tip + 1, laterAddress);
+                await Mine(signed);
+
+                await AdvanceTo(First - 2);
+                Assert.False(Record(report.Hash())!.Incomplete);
+                var shows = ReportOf(at);
+                Assert.Equal(2, shows.Events.Count);
+                await Mine(Stalled(shows, Withholders));
+                Assert.True(Record(report.Hash())!.Incomplete);
+                Assert.Equal(rule ? First - 1 : null, Record(report.Hash())!.IncompleteAt);
+
+                await AdvanceTo(First);
+                foreach (var h in Honest) Assert.Equal(rule ? SeatState.Seat : SeatState.Suspended, StateOf(h));
+                if (!rule) return;
+
+                await Mine(Stalled(ReportOf(at), Honest.Skip(1)));
+                var endsAt = First - 1 + BtcReportOutage.MarkedCountsOnBlocks;
+                Assert.Contains(Honest.First().Address, BtcReportOutage.At(endsAt - 1)!.TookPart);
+                Assert.DoesNotContain(Honest.First().Address, BtcReportOutage.At(endsAt)!.TookPart);
+                await AdvanceTo(Second);
+                foreach (var h in Honest.Skip(1)) Assert.Equal(SeatState.Seat, StateOf(h));
+                Assert.Equal(SeatState.Suspended, StateOf(Honest.First()));
+            });
+
+        /// <summary>
+        /// A suspended seat adds its signature to a recorded report, which another one marks incomplete the block before the change
+        /// point, for a vault registered as above: its signature still earns its return there. Without the rule it stays out.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ASuspendedSeatsSignature_OnARecordMarkedJustBeforeTheChangePoint_StillEarnsItsReturn(bool rule) =>
+            await WithMarkedCountingOn(rule, async () =>
+            {
+                await Start();
+                var vault = await CreateVault(H1 + 1);
+                var laterAddress = NewTaprootAddress();
+                var at = _btc.Mine(Pay(vault.Script, 50_000), Pay(ScriptOf(laterAddress), 60_000));
+                _btc.MineEmpty(BtcAttestRules.Depth);
+                var report = ReportOf(at);
+                var (signed, again) = (Stalled(report, Honest.Take(3)), ReportOf(at));
+                await CreateVault(Tip + 1, laterAddress);
+                await Mine(signed);
+                var last = Honest.Last();                                             // takes part by its heartbeat: no record is signed by it yet
+                await Apply(Tip + 1, Heartbeat(last, report.SignerEpoch, report.Hash()));
+
+                await AdvanceTo(First);
+                var back = Withholders.First();
+                Assert.Equal(SeatState.Suspended, StateOf(back));
+                Assert.Equal(SeatState.Seat, StateOf(last));
+                await Mine(Stalled(again, new[] { back }));
+                Assert.Contains(back.Address, Record(report.Hash())!.Signers);
+
+                await AdvanceTo(Second - 3);
+                await Apply(Tip + 1, Heartbeat(back, report.SignerEpoch, report.Hash()));  // a sign of life
+                await Mine(Stalled(ReportOf(at), new[] { last }));
+                Assert.True(Record(report.Hash())!.Incomplete);
+                await AdvanceTo(Second);
+                Assert.Equal(rule ? SeatState.Seat : SeatState.Suspended, StateOf(back));
+            });
+
         /// <summary>
         /// An endorsement counts only under the record's own epoch, where it is a signature the report could carry: one filed
         /// under a later epoch's set earns its seat nothing, though the old rule credited it.
@@ -323,6 +413,161 @@ namespace VerifiedXCore.Tests
                 await Mine(Stalled(again, new[] { back }));                          // the same report, its signature added
                 Assert.Contains(back.Address, Record(report.Hash())!.Signers);
                 Assert.False(BtcReportOutage.HeldBack(back.Address, First, Tip));
+            });
+
+        /// <summary>
+        /// A node waits ten minutes once on an attested state, not once for each report it plans there: a group has seven
+        /// addresses paid in the Bitcoin blocks before the one reported, and after its record marks the honest one it registers a
+        /// vault for one of them every eight and a half minutes, each earlier than the last, so each plan names another block.
+        /// The honest nodes' own service still files the corrected report in time, and every honest seat stays.
+        /// </summary>
+        [Fact]
+        public async Task VaultsPaidInEverEarlierBlocks_DoNotStartTheWaitForTheCorrectedReportAnew() =>
+            await WithMarkedCountingOn(true, async () =>
+            {
+                var priorOutage = Globals.AttestationOutageBlocks;
+                Globals.AttestationOutageBlocks = 1_200;
+                var waits = (System.Collections.Concurrent.ConcurrentDictionary<string, DateTime>)typeof(BtcReportService)
+                    .GetField("ShortSince", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.GetValue(null)!;
+                void Pass(TimeSpan time) { foreach (var k in waits.Keys.ToList()) waits[k] -= time; }
+                List<VerifiedXCore.Models.Transaction> Filed() => VerifiedXCore.Data.TransactionData.GetPool().Find(t => t.TransactionType == VerifiedXCore.Models.TransactionType.VBTC_V2_BTC_STALLED_REPORT).ToList();
+                async Task HonestNodesStep()
+                {
+                    var prior = Globals.ValidatorAddress;
+                    try
+                    {
+                        for (var round = 0; round < 2; round++)                       // the first round's signatures reach the others
+                            foreach (var h in Honest)
+                            {
+                                Globals.ValidatorAddress = h.Address;
+                                await BtcReportService.StepAsync(new View(_btc), (_, _, _, _) => Task.CompletedTask, System.Threading.CancellationToken.None);
+                            }
+                    }
+                    finally { Globals.ValidatorAddress = prior; }
+                }
+                async Task HonestNodesStepAndMine()
+                {
+                    await HonestNodesStep();
+                    if (Filed() is { Count: > 0 } filed) await Mine(filed.OrderByDescending(t => t.Data!.Length).First());
+                    VerifiedXCore.Data.TransactionData.GetPool().DeleteAllSafe();
+                }
+                try
+                {
+                    BtcReportSignatures.Clear();
+                    BtcReportSignatureBudget.Clear();
+                    BtcReportService.SubmitWaitOverride = TimeSpan.Zero;
+                    waits.Clear();
+                    foreach (var v in _seats)
+                        VerifiedXCore.Data.AccountData.GetAccounts().InsertSafe(new VerifiedXCore.Models.Account { Address = v.Address, PublicKey = v.Pub, PrivateKey = "0" + v.Key.secret.ToString("x") });
+
+                    await Start();
+                    var vault = await CreateVault(H1 + 1);
+                    var earlier = Enumerable.Range(0, 7).Select(_ => NewTaprootAddress()).ToList();
+                    foreach (var address in earlier) _btc.Mine(Pay(ScriptOf(address), 60_000));
+                    var sameBlock = NewTaprootAddress();
+                    var at = _btc.Mine(Pay(vault.Script, 50_000), Pay(ScriptOf(sameBlock), 60_000));
+                    _btc.MineEmpty(BtcAttestRules.Depth);
+                    await HonestNodesStep();
+                    Assert.Empty(Filed());                                            // ten minutes first
+                    var report = ReportOf(at);
+                    var signed = Stalled(report, Honest);
+                    await CreateVault(Tip + 1, sameBlock);
+                    await Mine(signed);
+                    _btc.MineEmpty(1);
+
+                    var mark = Second - 301;                                         // a block too early for the marked record to count at the change point
+                    await AdvanceTo(First);
+                    await AdvanceTo(mark - 2);
+                    waits.Clear();                                                    // the longest wait: the nodes' first step on this state
+                    await HonestNodesStep();
+                    Assert.Empty(Filed());
+                    await CreateVault(mark - 1, earlier[^1]);
+                    await HonestNodesStep();
+                    await Mine(Stalled(ReportOf(at), Withholders));
+                    Assert.Equal(mark, Record(report.Hash())!.IncompleteAt);
+                    for (var k = earlier.Count - 2; k >= 0 && Tip + 44 < Second; k--)
+                    {
+                        await HonestNodesStepAndMine();
+                        await AdvanceTo(Tip + 42);
+                        Pass(TimeSpan.FromSeconds(43 * 12));
+                        await HonestNodesStepAndMine();
+                        await CreateVault(Tip + 1, earlier[k]);
+                    }
+                    await AdvanceTo(Second);
+                    foreach (var h in Honest) Assert.Equal(SeatState.Seat, StateOf(h));
+                }
+                finally
+                {
+                    Globals.AttestationOutageBlocks = priorOutage;
+                    BtcReportService.SubmitWaitOverride = null;
+                    BtcReportSignatures.Clear();
+                    waits.Clear();
+                    VerifiedXCore.Data.TransactionData.GetPool().DeleteAllSafe();
+                }
+            });
+
+        /// <summary>
+        /// A signer slashed since it signed counts for nothing in a report. Its signature beside those of the four honest seats, one
+        /// short of the quorum of five, does not keep the nodes from filing the stalled report: it goes out after the ten
+        /// minutes, with the four signatures that count.
+        /// </summary>
+        [Fact]
+        public async Task ASlashedSignersSignature_DoesNotHoldTheStalledReportBack() =>
+            await WithMarkedCountingOn(true, async () =>
+            {
+                var priorBurn = Globals.SlashBurnHeight;
+                var waits = (System.Collections.Concurrent.ConcurrentDictionary<string, DateTime>)typeof(BtcReportService)
+                    .GetField("ShortSince", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.GetValue(null)!;
+                async Task<List<VerifiedXCore.Models.Transaction>> FiledByTheHonestNodes()
+                {
+                    var prior = Globals.ValidatorAddress;
+                    try
+                    {
+                        for (var round = 0; round < 2; round++)
+                            foreach (var h in Honest)
+                            {
+                                Globals.ValidatorAddress = h.Address;
+                                await BtcReportService.StepAsync(new View(_btc), (_, _, _, _) => Task.CompletedTask, System.Threading.CancellationToken.None);
+                            }
+                    }
+                    finally { Globals.ValidatorAddress = prior; }
+                    return VerifiedXCore.Data.TransactionData.GetPool().FindAll().ToList();
+                }
+                try
+                {
+                    BtcReportSignatures.Clear();
+                    BtcReportSignatureBudget.Clear();
+                    BtcReportService.SubmitWaitOverride = TimeSpan.Zero;
+                    waits.Clear();
+                    foreach (var v in _seats)
+                        VerifiedXCore.Data.AccountData.GetAccounts().InsertSafe(new VerifiedXCore.Models.Account { Address = v.Address, PublicKey = v.Pub, PrivateKey = "0" + v.Key.secret.ToString("x") });
+                    await Start();
+                    var vault = await CreateVault(H1 + 1);
+                    var report = ReportOf(Deposited(vault.Script));
+                    Assert.Empty(await FiledByTheHonestNodes());                      // ten minutes first
+
+                    var slashed = Withholders.First();
+                    var (taken, why) = BtcReportSignatures.Accept(report.Hash(), report.SignerEpoch, slashed.Address, Sign(slashed, report).Signature, Tip);
+                    Assert.True(taken, why);
+                    Globals.SlashBurnHeight = H1;
+                    ValidatorBond.MarkSlashed(slashed.Address, Tip, null);
+                    Assert.Single(ValidatorBond.SlashedAmong(_seats.Select(s => s.Address), Tip + 1));
+                    foreach (var k in waits.Keys.ToList()) waits[k] -= TimeSpan.FromMinutes(11);
+
+                    var filed = await FiledByTheHonestNodes();
+                    Assert.NotEmpty(filed);
+                    Assert.All(filed, t => Assert.Equal(VerifiedXCore.Models.TransactionType.VBTC_V2_BTC_STALLED_REPORT, t.TransactionType));
+                    await Mine(filed.OrderByDescending(t => t.Data!.Length).First());   // each node files what it holds; here they share one pool
+                    Assert.Equal(Addresses(Honest), Record(report.Hash())!.Signers.OrderBy(a => a, StringComparer.Ordinal));
+                }
+                finally
+                {
+                    Globals.SlashBurnHeight = priorBurn;
+                    BtcReportService.SubmitWaitOverride = null;
+                    BtcReportSignatures.Clear();
+                    waits.Clear();
+                    VerifiedXCore.Data.TransactionData.GetPool().DeleteAllSafe();
+                }
             });
     }
 }

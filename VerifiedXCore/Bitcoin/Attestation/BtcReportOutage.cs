@@ -71,6 +71,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public List<string> BranchHashes { get; set; } = new();
             /// <summary>Another record on the same state shows a vault event in a block of this one's branch that this one says held none.</summary>
             public bool Incomplete { get; set; }
+            /// <summary>From Globals.MarkedReportCountsOnHeight: the block that marked it incomplete (<see cref="Counts"/>). Null otherwise, so rows below the height stay as they were.</summary>
+            public long? IncompleteAt { get; set; }
             /// <summary>The transaction that recorded it.</summary>
             public string TxHash { get; set; } = "";
             public long LastModifiedHeight { get; set; }
@@ -128,6 +130,29 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// so a few signers who recorded first (an incomplete report, a respelled one) left the honest seats no way to take part.
         /// </summary>
         public static bool EvidenceRule(long vfxHeight) => Active(vfxHeight) && vfxHeight >= Globals.StalledReportEvidenceHeight;
+
+        /// <summary>
+        /// How long a record that another one marks incomplete goes on counting for its signers, about an hour. Their nodes file the
+        /// corrected report from the block that marks it: the marked one's credit is no longer in its way (<see cref="Fresh"/>), and
+        /// it waits at most the ten minutes any stalled report does (BtcReportService.StalledAfter).
+        /// </summary>
+        public const long MarkedCountsOnBlocks = 300;
+
+        /// <summary>
+        /// Whether a record counts for its signers at <paramref name="height"/>: a complete one, and from
+        /// <see cref="Globals.MarkedReportCountsOnHeight"/> one marked incomplete less than <see cref="MarkedCountsOnBlocks"/> ago. A record
+        /// is judged against the vaults registered before the block that recorded it, and was signed before that block: a vault
+        /// registered in between, with a payment in a Bitcoin block the report covers, makes a report that was true when it was
+        /// signed incomplete, and shown so a block before the change point it had its signers suspended.
+        /// </summary>
+        private static bool Counts(StalledReportRow r, long height) =>
+            !r.Incomplete || (r.IncompleteAt is long at && height - at < MarkedCountsOnBlocks);
+
+        private static void Mark(StalledReportRow r, long vfxHeight)
+        {
+            r.Incomplete = true;
+            if (vfxHeight >= Globals.MarkedReportCountsOnHeight) r.IncompleteAt = vfxHeight;
+        }
 
         /// <summary>From <see cref="Globals.OutageRowsBoundHeight"/>: a seat's record speaks only for the suspension it was written at.</summary>
         public static bool RowsBound(long vfxHeight) => vfxHeight >= Globals.OutageRowsBoundHeight;
@@ -349,7 +374,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (Omits(row, other)) row.Incomplete = true;
                 if (!other.Incomplete && Omits(other, row))
                 {
-                    other.Incomplete = true;
+                    Mark(other, vfxHeight);
                     other.LastModifiedHeight = StateWriteContext.StampHeight;
                     col.Update(other);
                 }
@@ -469,7 +494,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var since = all.Min(r => r.AtVfxHeight);
             if (height - since < Globals.AttestationOutageBlocks) return null;
             var tookPart = new HashSet<string>(StringComparer.Ordinal);
-            var complete = all.Where(r => !r.Incomplete).ToList();
+            var complete = all.Where(r => Counts(r, height)).ToList();
             var hashes = complete.Select(r => r.Id).ToHashSet(StringComparer.Ordinal);
             foreach (var r in complete) tookPart.UnionWith(r.Signers);
             if (EvidenceRule(height))
@@ -541,13 +566,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             var row = SuspendedRows(db).FindById(address);
             if (row == null || row.SuspendedAtHeight != suspendedAt || row.Earned) return false;
-            if (Rows(db).Find(r => r.AtVfxHeight >= suspendedAt && !r.Incomplete).Any(r => r.Signers.Contains(address, StringComparer.Ordinal))) return false;
+            var counted = Rows(db).FindAll().Where(r => Counts(r, height)).ToList();
+            if (counted.Any(r => r.AtVfxHeight >= suspendedAt && r.Signers.Contains(address, StringComparer.Ordinal))) return false;
             // A signature added to a record made before the suspension, at or after it.
-            if (Rows(db).Find(r => !r.Incomplete && r.AddedAt != null).ToList().Any(r => r.AddedAt!.TryGetValue(address, out var at) && at >= suspendedAt)) return false;
+            if (counted.Where(r => r.AddedAt != null).Any(r => r.AddedAt!.TryGetValue(address, out var at) && at >= suspendedAt)) return false;
             if (EvidenceRule(height))
             {
                 // An endorsement under the report's own epoch: a complete recorded one's, or the epoch whose set records it mined.
-                if (Rows(db).Find(r => !r.Incomplete).ToList().Any(r => EndorsersUnder(r.Epoch, r.Id, suspendedAt, db).Contains(address, StringComparer.Ordinal))) return false;
+                if (counted.Any(r => EndorsersUnder(r.Epoch, r.Id, suspendedAt, db).Contains(address, StringComparer.Ordinal))) return false;
                 for (var epoch = Math.Max(0, BtcAttestRules.EpochOf(suspendedAt) - 1); epoch <= BtcAttestRules.EpochOf(height); epoch++)
                 {
                     var set = BtcAttestStore.SignerSet(epoch, db);
