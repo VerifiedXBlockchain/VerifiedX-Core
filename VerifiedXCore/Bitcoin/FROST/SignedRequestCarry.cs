@@ -158,74 +158,85 @@ namespace VerifiedXCore.Bitcoin.FROST
             if (c == null || c.Count() == 0 || !AtNetworkHeight()) return put;
             foreach (var row in c.FindAll().ToList())
             {
-                Transaction? tx = null;
-                try { tx = JsonConvert.DeserializeObject<Transaction>(row.TxJson); } catch { }
-                if (tx == null || string.IsNullOrEmpty(tx.Hash))
+                try { await ResubmitAsync(c, row, put); }
+                catch (Exception ex)
                 {
-                    c.Delete(row.Id);
-                    ErrorLogUtility.LogError($"Held withdrawal request {row.TxHash} could not be read back; it is dropped.", "SignedRequestCarry.ResubmitDueAsync()");
-                    continue;
+                    // No verdict on this one now (a fault of this node, or it is reading as much contract code as it does at once):
+                    // it is held for the next pass, and those after it have this one.
+                    LogUtility.Log($"Held transaction {row.TxHash} could not be judged this pass: {ex.Message}", "SignedRequestCarry.ResubmitDueAsync()");
                 }
-                if (tx.TransactionType == TransactionType.VBTC_V2_VAULT_REKEY)
-                {
-                    if (await ResubmitRekeyAsync(c, row, tx) is { } sent) put.Add(sent);
-                    continue;
-                }
-                // Held until it stands on every vault it withdraws from: mined again, or each vault's part booked.
-                var vaults = VerifiedXCore.Bitcoin.Services.VBTCService.GetVbtcV2WithdrawalOutflows(tx).Select(o => o.ScUid).Distinct(StringComparer.Ordinal).ToList();
-                var standing = vaults.Select(v => VBTCWithdrawalRequest.GetByTransactionHash(tx.Hash, v)).ToList();
-                if (standing.Count > 0 && standing.All(r => r != null && r.RequestBlockHeight > 0))
-                {
-                    c.Delete(row.Id);
-                    LogUtility.Log($"Withdrawal request {tx.Hash} stands on this chain again at block {standing.Max(r => r!.RequestBlockHeight)}; no longer held.", "SignedRequestCarry.ResubmitDueAsync()");
-                    continue;
-                }
-                var pool = TransactionData.GetPool();
-                var heldTooLong = TimeUtil.GetTime() - row.HeldAt > GiveUpSeconds;
-                if (!heldTooLong && pool.FindOne(x => x.Hash == tx.Hash) != null) continue;
+            }
+            return put;
+        }
 
-                var (ok, why) = heldTooLong ? (false, $"held for more than {GiveUpSeconds / 3600} hours without being mined") : await TransactionValidatorService.VerifyTX(tx);
-                if (ok)
-                {
-                    // Rated as the pool rates what it takes, or this node would never propose it.
-                    tx.TransactionRating = await TransactionRatingService.GetTransactionRating(tx);
-                    if (!MempoolEvictionUtility.TryAdmitAndInsert(tx, pool, out var reason)) { why = reason; ok = false; }
-                }
-                // Not mined again (it is too old, say): where the chain keeps the payment this validator signed for a vault's
-                // part, the payment is booked against its requester instead, while the requester still holds what it asked for.
-                // The request stays held until every part stands, so a part whose payment is reported later is booked then.
-                if (!ok && await BookAsync(tx) is { Count: > 0 } booked)
-                {
-                    put.AddRange(booked.Select(b => b.Hash));
-                    row.Attempts++;
-                    row.LastRefusal = why ?? string.Empty;
-                    c.Update(row);
-                    LogUtility.Log($"Withdrawal request {tx.Hash} (removed with block {row.RemovedAtHeight}) could not be mined again ({why}); its payment is booked against its requester in {string.Join(", ", booked.Select(b => b.Hash))}.", "SignedRequestCarry.ResubmitDueAsync()");
-                    continue;
-                }
-                if (ok)
-                {
-                    try { await Broadcast(tx); } catch (Exception ex) { LogUtility.Log($"Sending held withdrawal request {tx.Hash} on failed: {ex.Message}", "SignedRequestCarry.ResubmitDueAsync()"); }
-                    put.Add(tx.Hash);
-                    LogUtility.Log($"Withdrawal request {tx.Hash} (removed with block {row.RemovedAtHeight}) is back in the mempool.", "SignedRequestCarry.ResubmitDueAsync()");
-                    continue;
-                }
-                if (heldTooLong || await TransactionData.IsTxTimestampStale(tx))
-                {
-                    c.Delete(row.Id);
-                    var paid = string.Join(", ", FrostSignedWithdrawalEvidence.AllFor(tx.Hash).Select(e => $"{e.ScUID}: Bitcoin {e.BtcTxId}"));
-                    var line = $"Withdrawal request {tx.Hash} (removed with block {row.RemovedAtHeight}) could not be put back on this chain ({why}). " +
-                               $"This validator signed its payment ({paid}), which may be paid while the request's escrow is not debited on this chain. Operator attention required.";
-                    ErrorLogUtility.LogError(line, "SignedRequestCarry.ResubmitDueAsync()");
-                    ConsoleWriterService.Output(line);
-                    continue;
-                }
+        private static async Task ResubmitAsync(ILiteCollection<Carried> c, Carried row, List<string> put)
+        {
+            Transaction? tx = null;
+            try { tx = JsonConvert.DeserializeObject<Transaction>(row.TxJson); } catch { }
+            if (tx == null || string.IsNullOrEmpty(tx.Hash))
+            {
+                c.Delete(row.Id);
+                ErrorLogUtility.LogError($"Held withdrawal request {row.TxHash} could not be read back; it is dropped.", "SignedRequestCarry.ResubmitDueAsync()");
+                return;
+            }
+            if (tx.TransactionType == TransactionType.VBTC_V2_VAULT_REKEY)
+            {
+                if (await ResubmitRekeyAsync(c, row, tx) is { } sent) put.Add(sent);
+                return;
+            }
+            // Held until it stands on every vault it withdraws from: mined again, or each vault's part booked.
+            var vaults = VerifiedXCore.Bitcoin.Services.VBTCService.GetVbtcV2WithdrawalOutflows(tx).Select(o => o.ScUid).Distinct(StringComparer.Ordinal).ToList();
+            var standing = vaults.Select(v => VBTCWithdrawalRequest.GetByTransactionHash(tx.Hash, v)).ToList();
+            if (standing.Count > 0 && standing.All(r => r != null && r.RequestBlockHeight > 0))
+            {
+                c.Delete(row.Id);
+                LogUtility.Log($"Withdrawal request {tx.Hash} stands on this chain again at block {standing.Max(r => r!.RequestBlockHeight)}; no longer held.", "SignedRequestCarry.ResubmitDueAsync()");
+                return;
+            }
+            var pool = TransactionData.GetPool();
+            var heldTooLong = TimeUtil.GetTime() - row.HeldAt > GiveUpSeconds;
+            if (!heldTooLong && pool.FindOne(x => x.Hash == tx.Hash) != null) return;
+
+            var (ok, why) = heldTooLong ? (false, $"held for more than {GiveUpSeconds / 3600} hours without being mined") : await TransactionValidatorService.VerifyTX(tx);
+            if (ok)
+            {
+                // Rated as the pool rates what it takes, or this node would never propose it.
+                tx.TransactionRating = await TransactionRatingService.GetTransactionRating(tx);
+                if (!MempoolEvictionUtility.TryAdmitAndInsert(tx, pool, out var reason)) { why = reason; ok = false; }
+            }
+            // Not mined again (it is too old, say): where the chain keeps the payment this validator signed for a vault's
+            // part, the payment is booked against its requester instead, while the requester still holds what it asked for.
+            // The request stays held until every part stands, so a part whose payment is reported later is booked then.
+            if (!ok && await BookAsync(tx) is { Count: > 0 } booked)
+            {
+                put.AddRange(booked.Select(b => b.Hash));
                 row.Attempts++;
                 row.LastRefusal = why ?? string.Empty;
                 c.Update(row);
-                LogUtility.Log($"Withdrawal request {tx.Hash} not put back yet ({why}); attempt {row.Attempts}.", "SignedRequestCarry.ResubmitDueAsync()");
+                LogUtility.Log($"Withdrawal request {tx.Hash} (removed with block {row.RemovedAtHeight}) could not be mined again ({why}); its payment is booked against its requester in {string.Join(", ", booked.Select(b => b.Hash))}.", "SignedRequestCarry.ResubmitDueAsync()");
+                return;
             }
-            return put;
+            if (ok)
+            {
+                try { await Broadcast(tx); } catch (Exception ex) { LogUtility.Log($"Sending held withdrawal request {tx.Hash} on failed: {ex.Message}", "SignedRequestCarry.ResubmitDueAsync()"); }
+                put.Add(tx.Hash);
+                LogUtility.Log($"Withdrawal request {tx.Hash} (removed with block {row.RemovedAtHeight}) is back in the mempool.", "SignedRequestCarry.ResubmitDueAsync()");
+                return;
+            }
+            if (heldTooLong || await TransactionData.IsTxTimestampStale(tx))
+            {
+                c.Delete(row.Id);
+                var paid = string.Join(", ", FrostSignedWithdrawalEvidence.AllFor(tx.Hash).Select(e => $"{e.ScUID}: Bitcoin {e.BtcTxId}"));
+                var line = $"Withdrawal request {tx.Hash} (removed with block {row.RemovedAtHeight}) could not be put back on this chain ({why}). " +
+                           $"This validator signed its payment ({paid}), which may be paid while the request's escrow is not debited on this chain. Operator attention required.";
+                ErrorLogUtility.LogError(line, "SignedRequestCarry.ResubmitDueAsync()");
+                ConsoleWriterService.Output(line);
+                return;
+            }
+            row.Attempts++;
+            row.LastRefusal = why ?? string.Empty;
+            c.Update(row);
+            LogUtility.Log($"Withdrawal request {tx.Hash} not put back yet ({why}); attempt {row.Attempts}.", "SignedRequestCarry.ResubmitDueAsync()");
         }
 
         /// <summary>

@@ -379,9 +379,14 @@ namespace VerifiedXCore.Services
                 var largestTxSize = Math.Max(LedgerIntegrityRules.DefaultMaxTxSizeBytes, Globals.MaxVbtcVaultTxSizeBytes);
                 if (!VerifyTXSize(measured, largestTxSize))
                     return (false, $"This transactions is too large. Max size allowed is {largestTxSize / 1024} kb.");
-                var earlyMaxTxSize = LedgerIntegrityRules.MaxTxSizeBytes(txRequest, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1));
-                if (!VerifyTXSize(measured, earlyMaxTxSize))
-                    return (false, $"This transactions is too large. Max size allowed is {earlyMaxTxSize / 1024} kb.");
+                // Choosing its own cap can also read the code of the contract its data names: at admission that waits for the
+                // check further down, once the sender's signature has been checked.
+                if (!atAdmission)
+                {
+                    var earlyMaxTxSize = LedgerIntegrityRules.MaxTxSizeBytes(txRequest, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1));
+                    if (!VerifyTXSize(measured, earlyMaxTxSize))
+                        return (false, $"This transactions is too large. Max size allowed is {earlyMaxTxSize / 1024} kb.");
+                }
             }
 
             // Data with a JSON comment reads as no call to the rules below and as a call to the code that runs it, so it is
@@ -513,6 +518,14 @@ namespace VerifiedXCore.Services
                     && ContractsNamedRefusal(txRequest, dataReaderHeight) is { } contractsNamedRefusal)
                     return (txResult, contractsNamedRefusal);
             }
+
+            // From here rules may read the contract code the transaction carries or names. At admission they do so in their turn,
+            // and within what this node reads for one sender's refused transactions: in the place taken further down, once every
+            // check that reads none has passed, or here already where a rule may first have to read whether a contract the
+            // transaction names is a vault. The sender has signed it: its hash and signature were checked just above.
+            var admission = blockHeight == null && !blockVerify && !blockDownloads;
+            using var admissionReads = VerifiedXCore.Trillium.ContractAdmissionReads.For(txRequest, admission, dataReaderHeight, out var vaultChecks);
+            if (vaultChecks) await admissionReads!.EnterAsync();
 
             // NEW-10: contract UIDs are exact (creation format; references equal the stored record's UID).
             var contractUidError = LedgerIntegrityRules.ContractUids(txRequest, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1));
@@ -830,10 +843,23 @@ namespace VerifiedXCore.Services
                 return (txResult, TX_ALREADY_SENT_REASON);
             }
 
+            // Outside a block, what the state and the clock alone refuse further down is refused before any code is read, in the
+            // same words: a producer's pool holds transactions that were valid when they came.
+            if (blockHeight == null)
+            {
+                if (LedgerIntegrityRules.CreationRefusedByState(txRequest, dataReaderHeight) is { } creationRefusedByState)
+                    return (txResult, creationRefusedByState);
+                if (txRequest.FromAddress.StartsWith("xRBX") && txRequest.TransactionType != TransactionType.RESERVE && txRequest.UnlockTime != null
+                    && ReserveUnlockTimeRefusal(txRequest, blockTime) is { } unlocksTooSoon)
+                    return (txResult, unlocksTooSoon);
+            }
+
+            // From here to the function dispatch the rules read the contract code the transaction carries or names.
+            if (admissionReads != null) await admissionReads.EnterAsync();
+
             // vBTC V2 vault transactions may be larger from VbtcVaultTxSizeHeight (see LedgerIntegrityRules.MaxTxSizeBytes);
             // block validation passes the block's height, admission the height the tx would mine into.
             var maxTxSize = LedgerIntegrityRules.MaxTxSizeBytes(txRequest, blockHeight ?? (Globals.LastBlock.Height + 1));
-            var admission = blockHeight == null && !blockVerify && !blockDownloads;
             if (!VerifyTXSize(admission ? AsCarriedInABlock(txRequest) : txRequest, maxTxSize))
             {
                 return (txResult, $"This transactions is too large. Max size allowed is {maxTxSize / 1024} kb.");
@@ -962,6 +988,15 @@ namespace VerifiedXCore.Services
                 if (v1CreationError != null)
                     return (txResult, v1CreationError);
             }
+            // The dispatch below reads a creation's, a sold contract's or a V1 contract's code in the same place. The others can
+            // wait on the network there, and have only to know whether the contracts they name are vaults: asked here, and kept.
+            if (admissionReads != null && !LedgerIntegrityRules.DispatchReadsContractCode(txRequest, dataReaderHeight))
+            {
+                if (LedgerIntegrityRules.DispatchAsksWhetherVaults(txRequest, dataReaderHeight))
+                    foreach (var named in LedgerIntegrityRules.VaultChecksToRead(txRequest))
+                        Bitcoin.Services.VBTCService.IsVbtcV2ContractHeader(named);
+                admissionReads.Leave();
+            }
 
             if (txRequest.TransactionType != TransactionType.TX)
             {
@@ -1031,7 +1066,7 @@ namespace VerifiedXCore.Services
                                         {
                                             var scStateTreiRec = SmartContractStateTrei.GetSmartContractState(scUID);
                                             if (scStateTreiRec != null)
-                                                return (txResult, "This smart contract has already been minted.");
+                                                return (txResult, LedgerIntegrityRules.ContractAlreadyMinted);
                                             
                                             if(txRequest.FromAddress.StartsWith("xRBX"))
                                                 return (txResult, "A reserve account may not mint a smart contract.");
@@ -1050,7 +1085,7 @@ namespace VerifiedXCore.Services
                                         {
                                             var scStateTreiRec = SmartContractStateTrei.GetSmartContractState(scUID);
                                             if (scStateTreiRec != null)
-                                                return (txResult, "This smart contract has already been deployed.");
+                                                return (txResult, LedgerIntegrityRules.ContractAlreadyDeployed);
                                             
                                             if (txRequest.FromAddress.StartsWith("xRBX"))
                                                 return (txResult, "A reserve account may not deploy a token smart contract.");
@@ -3395,7 +3430,7 @@ namespace VerifiedXCore.Services
                         // Duplicate check: ensure this SC hasn't already been minted
                         var scStateTreiRec = SmartContractStateTrei.GetSmartContractState(scUID);
                         if (scStateTreiRec != null)
-                            return (txResult, "This vBTC V2 smart contract has already been minted.");
+                            return (txResult, LedgerIntegrityRules.VaultAlreadyMinted);
 
                         // VX-02: same body binding as the generic Mint() path — this type is applied by
                         // the same StateData mint dispatcher.
@@ -4409,6 +4444,13 @@ namespace VerifiedXCore.Services
                     // The vault's state, read once for every check below: the document holds the vault's whole ledger.
                     var lockScState = SmartContractStateTrei.GetSmartContractState(scUID);
 
+                    // VX-01: the tokenization ledger may only be operated on a vBTC V2 contract. Asked first: this answer is
+                    // kept, and another contract's code is not run to be told whether it is an S3C one.
+                    if (lockScState == null)
+                        return (txResult, $"vBTC V2 contract not found in state trei: {scUID}");
+                    if (!Bitcoin.Services.VBTCService.IsVbtcV2Contract(lockScState))
+                        return (txResult, $"Contract {scUID} is not a vBTC V2 contract.");
+
                     // S3C §6.3: consensus-enforced bridge block — reject bridge-lock for an S3C
                     // contract (IsS3C read from state trei) so a malicious owner can't bypass the
                     // client gate and recreate the third-party stuck-funds danger (§6.2).
@@ -4432,12 +4474,6 @@ namespace VerifiedXCore.Services
                     var lockAmountError = Bitcoin.Services.VBTCService.GetVbtcAmountError(amount, "bridge lock");
                     if (lockAmountError != null)
                         return (txResult, lockAmountError);
-
-                    // VX-01: the tokenization ledger may only be operated on a vBTC V2 contract.
-                    if (lockScState == null)
-                        return (txResult, $"vBTC V2 contract not found in state trei: {scUID}");
-                    if (!Bitcoin.Services.VBTCService.IsVbtcV2Contract(lockScState))
-                        return (txResult, $"Contract {scUID} is not a vBTC V2 contract.");
 
                     if (!amountSats.HasValue)
                         return (txResult, "AmountSats is required for bridge lock.");
@@ -5019,33 +5055,40 @@ namespace VerifiedXCore.Services
                 if (balanceTooLow)
                     return (txResult, "This transaction will make the balance too low. Must maintain a balance above 0.5 VFX with a Reserve Account.");
 
-                if(txRequest.UnlockTime == null)
-                    return (txResult, "There must be an unlock time for this transaction");
-
-                if (blockTime != null)
-                {
-                    // 24 hours less the three the rule has always allowed, from the block's timestamp.
-                    if (txRequest.UnlockTime.Value < LedgerIntegrityRules.NowForAgeRules(blockTime) + 21 * 3600)
-                        return (txResult, "Unlock time does not meet 24 hour requirement.");
-                }
-                else if (Globals.BlocksDownloadSlim.CurrentCount != 0 && Globals.BlocksDownloadV2Slim.CurrentCount != 0)
-                {
-                    var validUnlockTime = TimeUtil.GetReserveTime(-3);
-
-                    if (txRequest.UnlockTime.Value < validUnlockTime)
-                        return (txResult, "Unlock time does not meet 24 hour requirement.");
-                }
+                if (ReserveUnlockTimeRefusal(txRequest, blockTime) is { } unlockTimeRefusal)
+                    return (txResult, unlockTimeRefusal);
             }
 
             //Signature Check - Final Check to return true.
             var signatureError = senderChecks.SignatureError(txRequest);
             if (signatureError != null)
                 return (txResult, signatureError);
+
+            // At admission it must fit a block with the stored code its judgment reads, too. Last, so that code is summed only
+            // for a transaction accepted otherwise; what the rules above read of it is kept.
+            if (admissionReads != null)
+            {
+                await admissionReads.EnterAsync();
+                if (LedgerIntegrityRules.BlockReadRefusal(txRequest, carriedReadUnits, dataReaderHeight, out var blockUnits) is { } neverFits)
+                    return (txResult, neverFits);
+                VerifiedXCore.Trillium.ContractAdmissionReads.NoteBlockUnits(txRequest.Hash, blockUnits, LedgerIntegrityRules.ReadsCodeThatCanChange(txRequest, dataReaderHeight));
+            }
             txResult = true;
             
             //Return verification result.
             return (txResult, "Transaction has been verified.");
 
+        }
+
+        /// <summary>Why a reserve account's transaction does not unlock late enough, by its block's time or this node's clock; null when it does.</summary>
+        private static string? ReserveUnlockTimeRefusal(Transaction tx, long? blockTime)
+        {
+            if (tx.UnlockTime == null) return "There must be an unlock time for this transaction";
+            const string tooSoon = "Unlock time does not meet 24 hour requirement.";
+            // 24 hours less the three the rule has always allowed, from the block's timestamp.
+            if (blockTime != null) return tx.UnlockTime.Value < LedgerIntegrityRules.NowForAgeRules(blockTime) + 21 * 3600 ? tooSoon : null;
+            if (Globals.BlocksDownloadSlim.CurrentCount == 0 || Globals.BlocksDownloadV2Slim.CurrentCount == 0) return null;
+            return tx.UnlockTime.Value < TimeUtil.GetReserveTime(-3) ? tooSoon : null;
         }
 
         internal const string NegativeFeeReason = "A transaction's fee cannot be negative.";

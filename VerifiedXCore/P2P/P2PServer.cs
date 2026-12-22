@@ -554,7 +554,7 @@ namespace VerifiedXCore.P2P
                                     try
                                     {
                                         ErrorLogUtility.LogError($"TX Failed From Remote Node: {txResult.Item2}", "P2PServer.SendTxToMempool()-3");
-                                        TransactionData.RemoveRefusedFromPool(mempool, txReceived); // only the row identical to this copy
+                                        TransactionData.RemoveRefusedFromPool(mempool, txReceived, txResult.Item2); // only the row identical to this copy
                                     }
                                     catch (Exception ex)
                                     {
@@ -689,7 +689,7 @@ namespace VerifiedXCore.P2P
                                 try
                                 {
                                     ErrorLogUtility.LogError($"TX Failed From Remote Node: {txResult.Item2}", "P2PServer.SendTxToMempool()-4");
-                                    TransactionData.RemoveRefusedFromPool(mempool, txReceived); // only the row identical to this copy
+                                    TransactionData.RemoveRefusedFromPool(mempool, txReceived, txResult.Item2); // only the row identical to this copy
                                 }
                                 catch { }
 

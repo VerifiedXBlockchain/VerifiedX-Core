@@ -125,6 +125,16 @@ namespace VerifiedXCore.Models
             return row?.PurchaseKeys?.Count ?? 0;
         }
 
+        /// <summary>Where the contract's files are and their checksums (nulls when there is no contract), read without its ledger.</summary>
+        public static (string? Locators, string? MD5List) GetAssetSources(string smartContractUID)
+        {
+            var scs = GetSCST();
+            if (scs == null || smartContractUID == null) return default;
+            var row = scs.Query().Where(x => x.SmartContractUID == smartContractUID).OrderBy(x => x.Id)
+                .Select(x => new { x.Locators, x.MD5List }).FirstOrDefault();
+            return (row?.Locators, row?.MD5List);
+        }
+
         public static IEnumerable<SmartContractStateTrei>? GetSmartContractsOwnedByAddress(string address)
         {
             var scs = GetSCST();

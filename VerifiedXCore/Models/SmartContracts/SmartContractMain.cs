@@ -240,6 +240,11 @@ namespace VerifiedXCore.Models.SmartContracts
                     if (textFromByte != null && textFromByte.TrimStart().StartsWith("#", StringComparison.Ordinal))
                         throw new InvalidOperationException("A contract body cannot be a console command.");
 
+                    // Within one read's budget, as every other read of a stored body: a body can grow with the date, and past
+                    // the budget it is not saved (its owner in the state is unchanged).
+                    using var budget = VerifiedXCore.Trillium.ContractReadBudget.Begin();
+                    budget.CallWorkPerRun = VerifiedXCore.Services.LedgerIntegrityRules.ContractCallWork(VerifiedXCore.Services.LedgerIntegrityRules.ParseContractBody(textFromByte!).Root).Work;
+
                     var repl = new TrilliumRepl();
                     repl.Run("#reset");
                     repl.Run(VerifiedXCore.Services.ContractClock.Prepare(textFromByte)); // in a block: the block's time, not this node's clock
@@ -535,6 +540,10 @@ namespace VerifiedXCore.Models.SmartContracts
                     var result = await SmartContractWriterService.WriteSmartContractFromTX(smartContractMain);
                     SaveSmartContract(result.Item2, result.Item1);
                 }
+                catch (Exception ex) when (ex is VerifiedXCore.Trillium.ContractReadLimitException or global::Trillium.CodeAnalysis.EvaluationLimitException)
+                {
+                    SCLogUtility.Log($"A contract was not saved, reading it takes too much: {ex.Message}", "SmartContractMain.CreateSmartContractAsync()");
+                }
                 catch (Exception ex)
                 {
 
@@ -553,14 +562,14 @@ namespace VerifiedXCore.Models.SmartContracts
         public static SmartContractMain GenerateSmartContractInMemory(string scText) => GenerateSmartContractInMemory(scText, out _);
 
         /// <summary>
-        /// As <see cref="GenerateSmartContractInMemory(string)"/>, giving the read work its budget counted
-        /// (<see cref="VerifiedXCore.Trillium.ContractReadWork.UnitsOf"/>): 0 when it ran without one (no read budget open).
+        /// As <see cref="GenerateSmartContractInMemory(string)"/>, giving the read work its budget counted and the length of the
+        /// code (<see cref="VerifiedXCore.Trillium.ContractReadUnits"/>): none when it ran without one (no read budget open).
         /// <paramref name="readUnits"/> is set to the work spent also when the read fails with anything but a limit's stop,
         /// before that is thrown on: a body can run a long while and then fail, and that work counts as a finished read's.
         /// </summary>
-        internal static SmartContractMain GenerateSmartContractInMemory(string scText, out long readUnits)
+        internal static SmartContractMain GenerateSmartContractInMemory(string scText, out VerifiedXCore.Trillium.ContractReadUnits readUnits)
         {
-            readUnits = 0;
+            readUnits = default;
             using var budget = VerifiedXCore.Trillium.ContractReadScope.BudgetForRead();
             if (budget == null)
                 return ReadInMemory(scText, null);
@@ -569,28 +578,45 @@ namespace VerifiedXCore.Models.SmartContracts
             // body: the same stop refuses the transaction again without reading, where each refused call against an
             // over-budget stored body (an owner's empty Update(), say) read it in full, once for each rule that reads it.
             // Never in a block, which reads under its own clock every time.
-            var refusedKey = VerifiedXCore.Services.ContractClock.IsSet ? null
-                : $"{Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(scText)))}|{VerifiedXCore.Trillium.ContractReadScope.Height}";
+            var digest = VerifiedXCore.Services.ContractClock.IsSet ? null : VerifiedXCore.Services.LedgerIntegrityRules.BodyDigest(scText);
+            var refusedKey = digest == null ? null : $"{digest}|{VerifiedXCore.Trillium.ContractReadScope.Height}";
             if (refusedKey != null && RefusedReads.TryGet(refusedKey, out var refused) && refused.Until > VerifiedXCore.Utilities.TimeUtil.GetTime())
                 throw VerifiedXCore.Trillium.ContractReadScope.Note(refused.Why);
+            // A read that fails with anything else (a feature list that is not a number) fails again alike as long as what the
+            // code can see is the same: failed twice, it is kept as long, and fails again with the same units and without
+            // reading. Never in a block either.
+            var tip = VerifiedXCore.Services.ContractClock.HeightNow();
+            var failedKey = digest != null && VerifiedXCore.Services.LedgerIntegrityRules.ReadDependsOn(scText, digest, tip) is { } seen ? $"{refusedKey}|{seen}" : null;
+            if (failedKey != null && FailedReads.TryGet(failedKey, out var failed) && failed.Times >= 2 && failed.Until > VerifiedXCore.Utilities.TimeUtil.GetTime())
+            {
+                readUnits = failed.Units;
+                if (failed.HeightHanded) VerifiedXCore.Services.ContractClock.TipHeight(); // as the read would have been handed it
+                throw new InvalidOperationException(failed.Why);
+            }
+            var heightMark = VerifiedXCore.Services.ContractClock.HeightMark;
             try
             {
                 var read = ReadInMemory(scText, budget);
-                var spent = budget.Spent;
-                readUnits = VerifiedXCore.Trillium.ContractReadWork.UnitsOf(spent.CompileWork, spent.CallWork, spent.Steps);
+                readUnits = VerifiedXCore.Trillium.ContractReadUnits.Of(budget, VerifiedXCore.Services.LedgerIntegrityRules.BodyTextUnits(scText));
                 return read;
             }
             catch (VerifiedXCore.Trillium.ContractReadLimitException ex) { throw Refused(refusedKey, ex.Message); }
             catch (global::Trillium.CodeAnalysis.EvaluationLimitException ex) { throw Refused(refusedKey, ex.Message); }
-            catch
+            catch (Exception ex)
             {
-                var spent = budget.Spent;
-                readUnits = VerifiedXCore.Trillium.ContractReadWork.UnitsOf(spent.CompileWork, spent.CallWork, spent.Steps);
+                readUnits = VerifiedXCore.Trillium.ContractReadUnits.Of(budget, VerifiedXCore.Services.LedgerIntegrityRules.BodyTextUnits(scText));
+                var handed = VerifiedXCore.Services.ContractClock.HeightHandedSince(heightMark);
+                if (failedKey != null && (handed == null || handed == tip) && !StateData.IsNodeLocalFault(ex)) // never a fault of this node
+                {
+                    var now = VerifiedXCore.Utilities.TimeUtil.GetTime();
+                    var times = FailedReads.TryGet(failedKey, out var before) && before.Until > now ? before.Times + 1 : 1;
+                    FailedReads.Set(failedKey, (now + RefusedReadSeconds, times, ex.Message.Length > 200 ? ex.Message[..200] : ex.Message, readUnits, handed != null));
+                }
                 throw;
             }
         }
 
-        /// <summary>How long, in seconds, admission keeps a body's read that a limit stopped (<see cref="GenerateSmartContractInMemory(string, out long)"/>).</summary>
+        /// <summary>How long, in seconds, admission keeps a body's read that a limit stopped (<see cref="GenerateSmartContractInMemory(string, out VerifiedXCore.Trillium.ContractReadUnits)"/>).</summary>
         internal const long RefusedReadSeconds = 30;
 
         /// <summary>Bodies whose read a limit stopped at admission, by digest and height: until when, and why.</summary>
@@ -602,8 +628,15 @@ namespace VerifiedXCore.Models.SmartContracts
             return VerifiedXCore.Trillium.ContractReadScope.Note(why);
         }
 
-        /// <summary>Tests only: forgets every kept stop.</summary>
-        internal static void ForgetRefusedReads() => RefusedReads.Clear();
+        /// <summary>
+        /// Bodies whose read failed at admission other than by a limit, by digest, height and what the code can see
+        /// (LedgerIntegrityRules.ReadDependsOn): until when, how often in a row, why, the units it spent, and whether the code
+        /// was handed the chain height. Taken from the second failure on: one alone may have been this node's.
+        /// </summary>
+        private static readonly VerifiedXCore.Utilities.TwoGenerationCache<string, (long Until, int Times, string Why, VerifiedXCore.Trillium.ContractReadUnits Units, bool HeightHanded)> FailedReads = new(4_096, StringComparer.Ordinal);
+
+        /// <summary>Tests only: forgets every kept stop and failure.</summary>
+        internal static void ForgetRefusedReads() { RefusedReads.Clear(); FailedReads.Clear(); }
 
         private static SmartContractMain ReadInMemory(string scText, VerifiedXCore.Trillium.ContractReadBudget? budget)
         {
@@ -621,6 +654,7 @@ namespace VerifiedXCore.Models.SmartContracts
             // what admission takes a block can include.
             if (budget != null)
             {
+                budget.BodyText = VerifiedXCore.Trillium.ContractReadWork.TextUnits(textFromByte);
                 var tree = VerifiedXCore.Services.LedgerIntegrityRules.ParseContractBody(textFromByte);
                 budget.CallWorkPerRun = VerifiedXCore.Services.LedgerIntegrityRules.ContractCallWork(tree.Root).Work;
                 if (!VerifiedXCore.Services.ContractClock.IsSet && VerifiedXCore.Trillium.ContractReadScope.Height is long height)
