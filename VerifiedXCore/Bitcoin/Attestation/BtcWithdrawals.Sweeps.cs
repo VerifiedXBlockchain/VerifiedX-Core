@@ -238,6 +238,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
             bool Moves(VaultDepositScriptRow? key) =>
                 key != null && key.StrandedSinceVfxHeight <= 0 && (key.RetiredAtVfxHeight > 0 || (currentDue && key.ScriptHex == current.ScriptHex));
+            // Each coin's key looked up once per script in the read, not once per coin: a vault's coins share a few keys, and a
+            // vault of many pinned or free coins looked every one of them up again each time its figure was read.
+            var keyOfScript = new Dictionary<string, VaultDepositScriptRow?>(StringComparer.Ordinal);
+            VaultDepositScriptRow? KeyOf(VaultCoinRow? coin)
+            {
+                if (coin == null) return null;
+                var script = coin.ScriptHex ?? "\0" + coin.SmartContractUID;   // a coin with no script is its vault's first key's
+                if (!keyOfScript.TryGetValue(script, out var key))
+                    keyOfScript[script] = key = BtcAttestStore.ScriptRowOfCoin(coin, db);
+                return key;
+            }
             var payments = new List<(VaultWithdrawalRow Row, VaultPin Live)>();
             foreach (var pinned in BtcAttestStore.WithdrawalsOf(scUID, VaultWithdrawalState.Pinned, db))
             {
@@ -265,7 +276,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     foreach (var input in live.Inputs)
                     {
                         var held = BtcAttestStore.Coin(input, db);
-                        var heldKey = held == null ? null : BtcAttestStore.ScriptRowOfCoin(held, db);
+                        var heldKey = KeyOf(held);
                         if (held == null || fixedFor.Contains(input) || !Moves(heldKey)) continue;
                         if (pinned.IsBridgeExit) exitHeld.Add(heldKey!.ScriptHex);
                         if (paymentCoins.Add(input) && BtcCanonicalWithdrawal.WorthItsInput(held.ValueSats, SweepFeeRate)) Add(heldKey!.ScriptHex, held.ValueSats);
@@ -273,7 +284,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     continue;
                 }
                 // A payment fixed on coins of a key that is moving returns its change to that key, and a sweep moves it on.
-                var key = live.Inputs.Count == 0 ? null : BtcAttestStore.ScriptRowOfCoin(BtcAttestStore.Coin(live.Inputs[0], db), db);
+                var key = live.Inputs.Count == 0 ? null : KeyOf(BtcAttestStore.Coin(live.Inputs[0], db));
                 if (atCeiling && pinned.IsBridgeExit && Moves(key)) exitHeld.Add(key!.ScriptHex);
                 if (Moves(key) && BtcCanonicalWithdrawal.WorthItsInput(live.ChangeSats, SweepFeeRate))
                     Add(key!.ScriptHex, live.ChangeSats);
@@ -281,7 +292,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             foreach (var coin in BtcAttestStore.FreeCoinsOf(scUID, db))
             {
                 if (fixedFor.Contains(coin.Outpoint) || !BtcCanonicalWithdrawal.WorthItsInput(coin.ValueSats, SweepFeeRate)) continue;
-                var key = BtcAttestStore.ScriptRowOfCoin(coin, db);
+                var key = KeyOf(coin);
                 if (Moves(key))
                     Add(key!.ScriptHex, coin.ValueSats);
             }
@@ -551,11 +562,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var heldCoins = BtcAttestStore.WithdrawalsOf(scUID, VaultWithdrawalState.Pinned, db).Where(r => !r.IsSweep)
                 .SelectMany(r => r.Pins.Where(p => !p.Dead).SelectMany(p => p.Inputs)).Distinct(StringComparer.Ordinal)
                 .Select(i => BtcAttestStore.Coin(i, db)).Where(c => c is { Status: VaultCoinStatus.Pinned }).Select(c => c!).ToList();
+            var keyOf = new Dictionary<string, string?>(StringComparer.Ordinal); // each coin's key, once per script
             foreach (var old in keys.Take(keys.Count - 1))
             {
                 // A replaced key with no free coin and no coin a withdrawal holds has nothing a sweep could take: the
                 // same answer as building one, without reading the market (most re-keyed vaults, most of the time).
-                if (!freeCoins.Concat(heldCoins).Any(c => BtcCanonicalWithdrawal.IsUnder(c, old, db))) continue;
+                if (!freeCoins.Concat(heldCoins).Any(c => string.Equals(KeyScriptOf(c, keyOf, db), old.ScriptHex, StringComparison.Ordinal))) continue;
                 var marketRate = market ??= SweepRateAt(vfxHeight, db);
                 // A withdrawal on the replaced key that has gone unconfirmed past the stopped window gives its coins up
                 // at double its own rate, even when that rate is above the market's: otherwise one that never confirms
@@ -593,6 +605,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         internal static long StalledOnKeyRate(string scUID, VaultDepositScriptRow old, long vfxHeight, LiteDatabase? db)
         {
             long best = 0;
+            var keyOf = new Dictionary<string, string?>(StringComparer.Ordinal); // each coin's key, once per script
             foreach (var row in BtcAttestStore.WithdrawalsOf(scUID, VaultWithdrawalState.Pinned, db))
             {
                 if (row.IsSweep) continue;
@@ -604,7 +617,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     // figure, as every sweep's does; the coin otherwise paid nobody.
                     if (vfxHeight < Globals.ReplacedKeyCoinsHeight || !IsStuck(row, long.MaxValue, vfxHeight, db)) continue;
                     var live = row.Pins.LastOrDefault(p => !p.Dead);
-                    if (live == null || !live.Inputs.Any(i => BtcAttestStore.ScriptRowOfCoin(BtcAttestStore.Coin(i, db), db)?.ScriptHex == old.ScriptHex)) continue;
+                    if (live == null || !live.Inputs.Any(i => KeyScriptOf(BtcAttestStore.Coin(i, db), keyOf, db) == old.ScriptHex)) continue;
                     var pays = live.FeeRate > 0 ? live.FeeRate : row.FeeRate;
                     var outbid = Math.Min(2 * pays, BtcCanonicalWithdrawal.MaxFeeRate);
                     if (outbid > pays) best = Math.Max(best, outbid);
@@ -612,11 +625,24 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 }
                 var newest = row.Pins.LastOrDefault(p => !p.Dead);
                 if (newest == null || vfxHeight < MovingSince(row) + BtcAttestRules.StuckPinBlocks) continue;
-                if (!newest.Inputs.Any(i => BtcAttestStore.ScriptRowOfCoin(BtcAttestStore.Coin(i, db), db)?.ScriptHex == old.ScriptHex)) continue;
+                if (!newest.Inputs.Any(i => KeyScriptOf(BtcAttestStore.Coin(i, db), keyOf, db) == old.ScriptHex)) continue;
                 var doubled = 2 * (newest.FeeRate > 0 ? newest.FeeRate : row.FeeRate);
                 if (doubled <= SweepMaxFeeRate) best = Math.Max(best, doubled);
             }
             return best;
+        }
+
+        /// <summary>
+        /// The script of the key a coin is held under (<see cref="BtcAttestStore.ScriptRowOfCoin"/>), looked up once per script in
+        /// <paramref name="known"/>: a vault's coins share a few keys, and nothing written while one plan runs changes a key.
+        /// </summary>
+        private static string? KeyScriptOf(VaultCoinRow? coin, Dictionary<string, string?> known, LiteDatabase? db)
+        {
+            if (coin == null) return null;
+            var script = coin.ScriptHex ?? "\0" + coin.SmartContractUID;   // a coin with no script is its vault's first key's
+            if (!known.TryGetValue(script, out var key))
+                known[script] = key = BtcAttestStore.ScriptRowOfCoin(coin, db)?.ScriptHex;
+            return key;
         }
 
         /// <summary>Every <see cref="BtcAttestRules.TakeRetryBlocks"/> blocks: the sweeps of every vault with a replaced key.</summary>

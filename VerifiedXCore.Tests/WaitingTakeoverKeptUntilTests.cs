@@ -20,7 +20,7 @@ namespace VerifiedXCore.Tests
     /// here as <see cref="KeptUntilKeyFirst"/>: for every waiting row and height, and at every block start over a run of blocks.
     /// </summary>
     [Collection("DbContextSequential")]
-    public class WaitingTakeoverKeptUntilTests : IDisposable
+    public partial class WaitingTakeoverKeptUntilTests : IDisposable
     {
         private const long Base = 20_000;
         private const int StuckBlocks = 200;

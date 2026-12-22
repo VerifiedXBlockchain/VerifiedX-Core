@@ -663,11 +663,19 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static long HeldCoinsVersion => Interlocked.Read(ref _heldCoinsVersion);
         private static long _heldCoinsVersion;
 
+        /// <summary>
+        /// How many times this thread has moved <see cref="WritesVersion"/>: a reader that keeps something across writes of its
+        /// own tells them from any other writer's (BtcWithdrawals' retry passes, across a fix). Node-local; never stored.
+        /// </summary>
+        internal static long WritesOnThisThread => _writesOnThisThread;
+        [ThreadStatic] private static long _writesOnThisThread;
+
         internal static void NoteWritten() => NoteWritten(keepsHeldCoins: false);
 
         private static void NoteWritten(bool keepsHeldCoins)
         {
             if (!keepsHeldCoins) Interlocked.Increment(ref _heldCoinsVersion);
+            _writesOnThisThread++;
             Interlocked.Increment(ref _writesVersion);
         }
 

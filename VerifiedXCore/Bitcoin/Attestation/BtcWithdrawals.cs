@@ -621,8 +621,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 SCLogUtility.Log($"vBTC withdrawal {row.RequestHash} on {row.SmartContractUID} is fixed on coins held by {string.Join(", ", takenFrom)}, unconfirmed for {BtcAttestRules.StuckPinBlocks} blocks or more: Bitcoin transaction {tx.Txid} at {row.FeeRate} sat/vB. Whichever confirms is paid; the other is refunded.",
                     "BtcWithdrawals.TryPin()");
             }
-            EndRowReads();
-            Pin(row, tx, vfxHeight, db);
+            PinInPass(row, tx, vfxHeight, db); // drops what the pass kept, all but the coins a takeover may take (less these)
             return true;
         }
 
@@ -652,11 +651,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>Records a transaction as the one that pays this row, and holds its coins for it.</summary>
-        private static void Pin(VaultWithdrawalRow row, BtcCanonicalTx tx, long vfxHeight, LiteDatabase? db)
+        /// <remarks><paramref name="vaultsOfCoins"/>, when given, is told the vault of each coin it holds (PinInPass).</remarks>
+        private static void Pin(VaultWithdrawalRow row, BtcCanonicalTx tx, long vfxHeight, LiteDatabase? db, HashSet<string>? vaultsOfCoins = null)
         {
             foreach (var outpoint in tx.Inputs)
             {
                 var coin = BtcAttestStore.Coin(outpoint, db)!;
+                vaultsOfCoins?.Add(coin.SmartContractUID);
                 var pinned = Copy(coin);
                 if (coin.Status == VaultCoinStatus.Pinned && coin.PinnedToRef != null && coin.PinnedToRef != row.Ref)
                 {
