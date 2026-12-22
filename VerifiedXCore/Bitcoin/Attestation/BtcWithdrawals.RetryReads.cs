@@ -221,19 +221,26 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <remarks>
         /// From Globals.CoinsInValueOrderHeight a try reads only the coins it needs (BtcCanonicalWithdrawal.FreeCoinsFor), and the
         /// budget counts what is left of its cost, in coins read: <see cref="PinTryCharge"/> for each withdrawal or exit part tried,
-        /// the coins it looks at, <see cref="PinSearchCharge"/> for each search for one that covers it, <see cref="PinFixCharge"/>
-        /// for each one fixed and <see cref="PinCoinWriteCharge"/> for each coin a fix holds: over two hundred fixes on one coin
-        /// each, or forty on fifty coins, or twelve thousand tries nothing can pay. A first try no longer spends it whatever its
+        /// <see cref="PinVaultCharge"/> for its vault's figures, once until the next fix, the coins it looks at,
+        /// <see cref="PinSearchCharge"/> for each search for one that covers it, <see cref="PinFixCharge"/> for each one fixed and
+        /// <see cref="PinCoinWriteCharge"/> for each coin a fix holds: over two hundred fixes on one coin each, or forty on fifty
+        /// coins, or twelve thousand tries of one vault that nothing can pay. A first try no longer spends it whatever its
         /// vault holds. Exits are held back too, and tried again as withdrawals are (<see cref="TryPinExit"/>). The coins of
         /// stopped withdrawals are counted apart (<see cref="HeldRowsBudget"/>).
         /// </remarks>
         public const int PinCoinReadBudget = 50_000;
         /// <summary>From Globals.CoinsInValueOrderHeight: what trying one withdrawal or exit part counts, whatever it reads.</summary>
         public const int PinTryCharge = 4;
+        /// <summary>
+        /// From Globals.CoinsInValueOrderHeight: what reading a vault's figures and keys for its tries counts, once for each vault a pass
+        /// tries and again after each fix (which drops what is kept of every vault): the tries of many vaults between two fixes read
+        /// each vault's again.
+        /// </summary>
+        public const int PinVaultCharge = 25;
         /// <summary>From Globals.CoinsInValueOrderHeight: what each search for the one coin that covers an amount counts besides the coins it looks at.</summary>
         public const int PinSearchCharge = 6;
-        /// <summary>From Globals.CoinsInValueOrderHeight: what fixing one counts besides its coins (its rows are written, and its vault's figures are read again for the next).</summary>
-        public const int PinFixCharge = 150;
+        /// <summary>From Globals.CoinsInValueOrderHeight: what fixing one counts besides its coins (its rows are written).</summary>
+        public const int PinFixCharge = 125;
         /// <summary>From Globals.CoinsInValueOrderHeight: what each coin a fix holds counts (its row and its vault's totals are written).</summary>
         public const int PinCoinWriteCharge = 20;
         /// <summary>From Globals.CoinsInValueOrderHeight: how many coins it may take from others a try looks through for one unit (they are in memory, not read).</summary>
@@ -289,6 +296,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             if (_pinBudget == null || _retryReads == null || vfxHeight < Globals.CoinsInValueOrderHeight) return;
             _pinBudget.Used += units;
+        }
+
+        /// <summary>Counts the read of a vault's figures for a try (<see cref="PinVaultCharge"/>): once until the next fix, whether or not this node read them again.</summary>
+        private static void ChargeVaultRead(string scUID, long vfxHeight)
+        {
+            if (_pinBudget == null || _retryReads == null) return;
+            // With the vaults whose free coins are counted, and dropped with them; no contract's id begins so.
+            if ((_chargedVaults ??= new HashSet<string>(StringComparer.Ordinal)).Add("figures|" + scUID)) ChargePinWork(vfxHeight, PinVaultCharge);
         }
 
         /// <summary>

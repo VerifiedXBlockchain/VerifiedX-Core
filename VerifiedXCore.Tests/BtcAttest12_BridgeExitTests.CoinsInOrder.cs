@@ -63,7 +63,7 @@ namespace VerifiedXCore.Tests
                 if (rule)
                 {
                     Assert.True(read < 200, $"{read} coins read for {burns.Length} waiting exits");
-                    Assert.Equal(burns.Length * BtcWithdrawals.PinTryCharge + BtcCanonicalWithdrawal.MaxInputs, BtcWithdrawals.PinBudgetUsedForTests);
+                    Assert.Equal(burns.Length * BtcWithdrawals.PinTryCharge + BtcWithdrawals.PinVaultCharge + BtcCanonicalWithdrawal.MaxInputs, BtcWithdrawals.PinBudgetUsedForTests);
                 }
                 else Assert.True(read >= burns.Length * coins, $"{read} coins read for {burns.Length} waiting exits");
             }
@@ -90,7 +90,7 @@ namespace VerifiedXCore.Tests
                 int Fixed() => burns.Count(b => Part(b, vault).State == VaultWithdrawalState.Pinned);
 
                 while (IsLook(Tip + 1) || IsLook(Tip + 2) || IsLook(Tip + 3)) await Apply(Tip + 1);
-                BtcWithdrawals.PinCoinReadBudgetForTests = 2 * BtcWithdrawals.PinTryCharge;                      // two tries at most
+                BtcWithdrawals.PinCoinReadBudgetForTests = 2 * BtcWithdrawals.PinTryCharge + BtcWithdrawals.PinVaultCharge; // two tries at most
                 var burn = NewBurn();
                 var newExit = Exit(burn, BtcDest, (otherLock, other.Uid, 0.0003M));
                 var (ok, why) = await Verify(newExit, Tip + 1);
@@ -143,7 +143,7 @@ namespace VerifiedXCore.Tests
                 // Tried once in the pass, both parts counted: neither vault holds a coin to read.
                 while (!IsLook(Tip + 1)) await Apply(Tip + 1);
                 await Apply(Tip + 1);
-                Assert.Equal(2 * BtcWithdrawals.PinTryCharge, BtcWithdrawals.PinBudgetUsedForTests);
+                Assert.Equal(2 * (BtcWithdrawals.PinTryCharge + BtcWithdrawals.PinVaultCharge), BtcWithdrawals.PinBudgetUsedForTests);
 
                 await Deposit(a.Script, 60_000);                                                                 // one vault can pay its part: none is fixed
                 Assert.Equal(VaultWithdrawalState.Waiting, Part(burn, a.Uid).State);

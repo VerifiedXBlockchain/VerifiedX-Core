@@ -189,7 +189,7 @@ namespace VerifiedXCore.Tests
                 if (rule)
                 {
                     Assert.True(inTheirBlock < 300 && inTheRetry < 300, $"{inTheirBlock} coins read in the requests' block, {inTheRetry} in the retry");
-                    Assert.Equal(40 * BtcWithdrawals.PinTryCharge + BtcCanonicalWithdrawal.MaxInputs, charged);
+                    Assert.Equal(40 * BtcWithdrawals.PinTryCharge + BtcWithdrawals.PinVaultCharge + BtcCanonicalWithdrawal.MaxInputs, charged);
                 }
                 else Assert.True(inTheirBlock >= coinCount && inTheRetry >= coinCount, $"{inTheirBlock} and {inTheRetry} coins read");
             }
@@ -255,8 +255,8 @@ namespace VerifiedXCore.Tests
                 await Deposit(vault.Script, 5_000_000);
                 await Mine(Request(vault.Uid, 0.001M, feeRate: 100));
                 SeedCoins(vault.Uid, BtcAttestStore.ScriptRowForVault(vault.Uid)!.ScriptHex, 200, _ => 10_000);
-                // Each fix: the try, the fifty largest coins read again after the fix before it, the one that covers it, the fix, and its coin held.
-                const int each = BtcWithdrawals.PinTryCharge + BtcCanonicalWithdrawal.MaxInputs + 1 + BtcWithdrawals.PinSearchCharge + BtcWithdrawals.PinFixCharge + BtcWithdrawals.PinCoinWriteCharge;
+                // Each fix: the try, the vault's figures and its fifty largest coins read again after the fix before it, the one that covers it, the fix, and its coin held.
+                const int each = BtcWithdrawals.PinTryCharge + BtcWithdrawals.PinVaultCharge + BtcCanonicalWithdrawal.MaxInputs + 1 + BtcWithdrawals.PinSearchCharge + BtcWithdrawals.PinFixCharge + BtcWithdrawals.PinCoinWriteCharge;
                 BtcWithdrawals.PinCoinReadBudgetForTests = 3 * each;
                 var requests = Enumerable.Range(0, 8).Select(_ => Request(vault.Uid, 0.0001M, feeRate: 10)).ToArray();
                 await Apply(Tip + 1, requests);
@@ -341,7 +341,7 @@ namespace VerifiedXCore.Tests
                 {
                     while ((Tip + 1) % BtcAttestRules.TakeRetryBlocks == 0) await Apply(Tip + 1);
                     var request = await Mine(Request(uid, 0.0002M, feeRate: 10));
-                    Assert.Equal(BtcWithdrawals.PinTryCharge + BtcWithdrawals.PinSearchCharge + counted, BtcWithdrawals.PinBudgetUsedForTests);
+                    Assert.Equal(BtcWithdrawals.PinTryCharge + BtcWithdrawals.PinVaultCharge + BtcWithdrawals.PinSearchCharge + counted, BtcWithdrawals.PinBudgetUsedForTests);
                     return request;
                 }
                 long Pays(VfxTx request, string uid) => BtcAttestStore.Coin(Row(request, uid).Pins.Single().Inputs.Single())!.ValueSats;
@@ -390,7 +390,7 @@ namespace VerifiedXCore.Tests
                 await Apply(Tip + 1, requests);
                 Assert.InRange(counts.Documents(BtcAttestStore.Coins), 50 * stopped, 50 * stopped + 200);
                 Assert.All(requests, r => Assert.StartsWith("the vault's", Row(r, vault.Uid).WaitingReason));            // each was tried
-                Assert.Equal(60 * BtcWithdrawals.PinTryCharge, BtcWithdrawals.PinBudgetUsedForTests);
+                Assert.Equal(60 * BtcWithdrawals.PinTryCharge + BtcWithdrawals.PinVaultCharge, BtcWithdrawals.PinBudgetUsedForTests);
                 const int rows = stopped + 1 + 50 * stopped + 1;                                                          // the fixed withdrawals and the coins they hold
                 Assert.Equal(rows, BtcWithdrawals.HeldRowsUsedForTests);
                 counts.Reset();
@@ -503,11 +503,11 @@ namespace VerifiedXCore.Tests
                 await Apply(Tip + 1);
                 var tried = Assert.Single(Reasons());
                 Assert.StartsWith("the vault's", tried.Key);
-                Assert.Equal(queue * BtcWithdrawals.PinTryCharge + BtcCanonicalWithdrawal.MaxInputs, BtcWithdrawals.PinBudgetUsedForTests);
+                Assert.Equal(queue * BtcWithdrawals.PinTryCharge + BtcWithdrawals.PinVaultCharge + BtcCanonicalWithdrawal.MaxInputs, BtcWithdrawals.PinBudgetUsedForTests);
 
                 await ToTheRetry();
                 const int aBlocks = 1_000;                                                                    // tries a block's budget allows now
-                BtcWithdrawals.PinCoinReadBudgetForTests = aBlocks * BtcWithdrawals.PinTryCharge + BtcCanonicalWithdrawal.MaxInputs;
+                BtcWithdrawals.PinCoinReadBudgetForTests = aBlocks * BtcWithdrawals.PinTryCharge + BtcWithdrawals.PinVaultCharge + BtcCanonicalWithdrawal.MaxInputs;
                 var counts = CountedAttestStore.Install();
                 await Apply(Tip + 1);
                 Assert.True(counts.Queries(BtcAttestStore.Withdrawals) < 100, $"{counts.Queries(BtcAttestStore.Withdrawals)} searches of the withdrawals");
@@ -598,7 +598,7 @@ namespace VerifiedXCore.Tests
                 Assert.All(unpaid, r => Assert.Equal(VaultWithdrawalState.Waiting, Row(r, vault.Uid).State));
                 Assert.All(paid, r => Assert.Equal(VaultWithdrawalState.Pinned, Row(r, vault.Uid).State));
                 Assert.Equal(7 * BtcWithdrawals.PinTryCharge + 3 * (BtcWithdrawals.PinFixCharge + BtcWithdrawals.PinCoinWriteCharge)
-                             + 3 + 2 + 1, BtcWithdrawals.PinBudgetUsedForTests);                              // the free coins, read again after each fix
+                             + 4 * BtcWithdrawals.PinVaultCharge + 3 + 2 + 1, BtcWithdrawals.PinBudgetUsedForTests); // the figures and the free coins, read again after each fix
                 Assert.Equal(stopped + 1 + 50 * stopped + 1, BtcWithdrawals.HeldRowsUsedForTests);
             }
             finally
@@ -606,6 +606,40 @@ namespace VerifiedXCore.Tests
                 (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, BtcWithdrawals.KeepTakeableAcrossFixesOffForTests) = prior;
                 BtcAttestRules.StuckPinBlocksOverride = null;
             }
+        }
+
+        /// <summary>
+        /// Requests of two vaults tried by turns, those of one fixed: a fix drops what is kept of both, and the figures of each are
+        /// counted again at its next try. Those of a vault with no try between two fixes are not.
+        /// </summary>
+        [Fact]
+        public async Task FromTheHeight_TheFiguresOfEveryVaultTried_AreCountedAgainAfterAFix()
+        {
+            var prior = (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight);
+            try
+            {
+                await Start();
+                Globals.VaultPinBudgetHeight = Globals.CoinsInValueOrderHeight = 0;
+                async Task<string> Vault(int freeCoins)
+                {
+                    var made = await CreateVault(Tip + 1, keyHolders: Signers);
+                    await Deposit(made.Script, 5_000_000);
+                    await Mine(Request(made.Uid, 0.001M, feeRate: 100));                                     // holds the only large coin
+                    if (freeCoins > 0) SeedCoins(made.Uid, BtcAttestStore.ScriptRowForVault(made.Uid)!.ScriptHex, freeCoins, _ => 100_000);
+                    return made.Uid;
+                }
+                var (pays, waits) = (await Vault(3), await Vault(0));
+                while ((Tip + 1) % BtcAttestRules.TakeRetryBlocks == 0) await Apply(Tip + 1);
+                var block = new[] { (waits, 60), (pays, 50), (waits, 40), (waits, 35), (pays, 30), (pays, 25), (waits, 20) }
+                    .Select(r => (Uid: r.Item1, Tx: Request(r.Item1, 0.0005M, feeRate: r.Item2))).ToArray();
+                await Apply(Tip + 1, block.Select(r => r.Tx).ToArray());
+
+                Assert.All(block, r => Assert.Equal(r.Uid == pays ? VaultWithdrawalState.Pinned : VaultWithdrawalState.Waiting, Row(r.Tx, r.Uid).State));
+                const int figures = 6;                                                                        // waits, pays; waits, pays; pays; waits
+                Assert.Equal(7 * BtcWithdrawals.PinTryCharge + figures * BtcWithdrawals.PinVaultCharge + 3 * (BtcWithdrawals.PinFixCharge + BtcWithdrawals.PinCoinWriteCharge)
+                             + 3 + 2 + 1, BtcWithdrawals.PinBudgetUsedForTests);
+            }
+            finally { (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight) = prior; }
         }
 
         /// <summary>
