@@ -655,7 +655,10 @@ namespace VerifiedXCore.Data
                     removed++;
             }
             if (removed > 0)
+            {
                 ReleasePrivateMempoolNullifiersForTx(received.Hash);
+                VerifiedXCore.Trillium.ContractAdmissionReads.NoteRefusedFromPool(received);
+            }
             return removed;
         }
 

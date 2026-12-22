@@ -427,6 +427,38 @@ namespace VerifiedXCore.Tests
             Assert.Equal(0, ContractAdmissionReads.UnitsOf(sender.Address));
         }
 
+        /// <summary>
+        /// One that was in the pool, judged again, refused and taken out as the relay routes do it, uses up what was read for it. Where
+        /// its code reads the clock it is not judged again for a while, whatever blocks come: it could be pooled and refused over and over.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ATransactionRefusedWhileInThePool_UsesUpItsReading(bool readsTheClock)
+        {
+            await Start();
+            var sender = Casters[0];
+            var uid = NewUid();
+            var source = NEW29_ContractCodeTests.Source(Plain(uid, sender)) + new string('\n', 100_000);
+            if (readsTheClock) source = source.Replace("let Features = ", $"var passed = dateProc(\"{DateTime.UtcNow.Ticks}\")\nlet Features = ");
+            var mint = Mint(uid, Pack(source), sender);
+            Assert.Equal((true, "Transaction has been verified."), await TransactionValidatorService.VerifyTX(mint));
+            mint.TransactionRating = await TransactionRatingService.GetTransactionRating(mint);
+            Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(mint, TransactionData.GetPool(), out var why), why);
+            Assert.Equal(0, ContractAdmissionReads.UnitsOf(sender.Address));
+
+            Stored(uid, Plain(uid, Casters[1]), Casters[1]); // another mint of the contract was mined
+            CacheTip.StateApplied();
+            Assert.False((await TransactionValidatorService.VerifyTX(mint)).Item1);
+            Assert.Equal(1, TransactionData.RemoveRefusedFromPool(TransactionData.GetPool(), mint));
+            var used = ContractAdmissionReads.UnitsOf(sender.Address);
+            Assert.True(used > 100_000, $"{used}");
+
+            CacheTip.StateApplied();
+            if (readsTheClock) Assert.Contains("send the transaction again later", (await Assert.ThrowsAsync<NodeStateFaultException>(() => TransactionValidatorService.VerifyTX(mint))).Message);
+            else Assert.False((await TransactionValidatorService.VerifyTX(mint)).Item1);
+        }
+
         /// <summary>Transactions offered at once are read a few at a time; one that gets no place in time is not judged, and a block is judged all the same.</summary>
         [Fact]
         public async Task TransactionsOfferedTogether_AreReadAFewAtATime()

@@ -69,12 +69,14 @@ namespace VerifiedXCore.Trillium
 
         /// <summary>
         /// How often one transaction was read for against the state <see cref="State"/>, against how many states, and what its sender's
-        /// allowance (of the window begun at <see cref="Since"/>) is short by for it: the most read for it at one time.
+        /// allowance (of the window begun at <see cref="Since"/>) is short by for it: the most read for it at one time (<see cref="Read"/>),
+        /// or nothing while it is in the pool.
         /// </summary>
         private sealed class TransactionReads
         {
             public string Sender = "";
             public long Charged;
+            public long Read;
             public long Since;
             public long State = -1;
             public int Times;
@@ -300,6 +302,7 @@ namespace VerifiedXCore.Trillium
                 if (before == 0 && state > tx.State) (tx.State, tx.Times, tx.States) = (state, 0, tx.States + 1);
                 if (before == 0) tx.Times++;
                 reads.Read = ContractReadWork.Add(reads.Read, now - before);
+                tx.Read = Math.Max(tx.Read, now);
                 if (pooled || now <= tx.Charged) return;
                 reads.Units = ContractReadWork.Add(reads.Units, now - tx.Charged);
                 tx.Charged = now;
@@ -318,6 +321,18 @@ namespace VerifiedXCore.Trillium
                 read.Charged = 0;
                 (read.State, read.Times, read.States) = (-1, 0, 0);
             }
+        }
+
+        /// <summary>
+        /// <paramref name="tx"/>, judged again for admission, was refused and taken out of the pool: what was read for it while it was there
+        /// is used up then, as in a producer's pass (<see cref="ChargeRefused"/>).
+        /// </summary>
+        public static void NoteRefusedFromPool(Transaction tx)
+        {
+            if (string.IsNullOrEmpty(tx.Hash)) return;
+            lock (Tally)
+                if (Transactions.TryGet(tx.Hash, out var read) && read.Read > read.Charged)
+                    ChargeRefused(read.Sender, read.Read - read.Charged, CodeCanChange(tx.Hash) ? tx.Hash : null);
         }
 
         /// <summary>Tests only: forgets every sender's allowance and every transaction's units, as a restart does.</summary>
