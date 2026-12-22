@@ -33,7 +33,8 @@ namespace VerifiedXCore.Trillium
 
         /// <summary>
         /// The read work (ContractReadWork units) one sender's transactions that did not reach the pool may take in
-        /// <see cref="SenderWindowSeconds"/>: two blocks' worth, about five seconds of reading. (Tests lower it.)
+        /// <see cref="SenderWindowSeconds"/>: two blocks' worth, about five seconds of reading. Each is counted once and may be read
+        /// <see cref="MostTimesRead"/> times <see cref="MostStatesRead"/>, so a sender's copies take at most about a minute of one place in that time. (Tests lower it.)
         /// </summary>
         internal static long MostUnitsPerSender = 24_000_000;
 
@@ -47,7 +48,7 @@ namespace VerifiedXCore.Trillium
         /// Against how many states one transaction that does not reach the pool is read for in a window: one sent before the block it
         /// builds on is here is refused then and good a block later, and peers send it again.
         /// </summary>
-        internal const int MostStatesRead = 6;
+        internal const int MostStatesRead = 4;
 
         /// <summary>The most transactions waiting for a place; past that the one that would be read last is not judged now. (Tests lower it.)</summary>
         internal static int MostWaiting = 512;
