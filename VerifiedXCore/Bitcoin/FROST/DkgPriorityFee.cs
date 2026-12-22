@@ -86,9 +86,10 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// <summary>
         /// The priority fee of a ceremony this wallet leads for <paramref name="owner"/>, whose key it holds: signed and sent now, once
         /// validators have asked for it and the ceremony cannot do without them (FrostMPCService.CoordinateDKGCeremony). True once it
-        /// is in a block. Not sent for a validator whose stake it would eat into.
+        /// is in a block. Not sent for a validator whose stake it would eat into. <paramref name="sinceHeight"/>: as for
+        /// <see cref="SendAndWaitAsync"/>.
         /// </summary>
-        public static async Task<bool> PayFromThisWalletAsync(string owner)
+        public static async Task<bool> PayFromThisWalletAsync(string owner, long? sinceHeight = null)
         {
             try
             {
@@ -102,7 +103,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                 }
                 var tx = Template(owner);
                 tx.Signature = SignatureService.AddressSignature(owner, tx.Hash);
-                return await SendAndWaitAsync(tx);
+                return await SendAndWaitAsync(tx, sinceHeight);
             }
             catch (Exception ex)
             {
@@ -117,12 +118,24 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// <see cref="MinedWithinBlocks"/> blocks until it is in a block. True once it is. Not sent once it has lapsed: the
         /// owner's account has used its nonce (sent something else) since it was signed. Nor where what it leaves is less than a
         /// ceremony's leader holds (<see cref="Models.FrostSessionStorage.MinDkgLeaderBalance"/>): it would be paid for nothing.
+        /// Nor beside an earlier one of the same owner: one still waiting to be mined is waited for in its place, and one mined
+        /// since the ceremony began (above <paramref name="sinceHeight"/>, its start's height) is the fee it was asked for.
         /// </summary>
-        public static async Task<bool> SendAndWaitAsync(Transaction tx)
+        public static async Task<bool> SendAndWaitAsync(Transaction tx, long? sinceHeight = null)
         {
             try
             {
                 Normalize(tx);
+                var tip = Globals.LastBlock?.Height ?? 0;
+                var owner = tx.FromAddress;
+                var waiting = TransactionData.GetPool().Find(t => t.FromAddress == owner && t.ToAddress == owner).FirstOrDefault(t => Refusal(t, owner) == null);
+                if (waiting != null)
+                {
+                    LogUtility.Log($"[FROST MPC] Priority fee {waiting.Hash} of {owner} still waits to be mined: no other is sent.", "DkgPriorityFee.SendAndWaitAsync");
+                    return await WaitUntilMinedAsync(waiting.Hash, tip);
+                }
+                for (var h = sinceHeight is long since ? since + 1 : long.MaxValue; h <= (Globals.LastBlock?.Height ?? 0); h++)
+                    if (BlockchainData.GetBlockByHeight(h)?.Transactions?.Any(t => t.FromAddress == owner && Refusal(t, owner) == null) == true) return true;
                 var payer = StateData.GetSpecificAccountStateTrei(tx.FromAddress);
                 if ((payer?.Nonce ?? 0) != tx.Nonce)
                 {
@@ -150,7 +163,9 @@ namespace VerifiedXCore.Bitcoin.FROST
                 var from = Globals.LastBlock?.Height ?? 0;
                 if (AccountData.GetSingleAccount(tx.FromAddress) != null)
                 {
-                    // Shown in the owner's wallet, and off its balance, as any transaction this wallet sends.
+                    // Shown in the owner's wallet, and off its balance, as any transaction this wallet sends: pending until it
+                    // is mined, or given up and its amount back once it is too old to be (TransactionData.UpdateWalletTXTask).
+                    tx.TransactionStatus = TransactionStatus.Pending;
                     await TransactionData.AddTxToWallet(tx, true);
                     await AccountData.UpdateLocalBalance(tx.FromAddress, tx.Fee + tx.Amount);
                 }

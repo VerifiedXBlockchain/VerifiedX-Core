@@ -378,7 +378,8 @@ namespace VerifiedXCore.Bitcoin.Services
         ///
         /// <paramref name="payPriorityFee"/> pays the fee that full validators ask a creation for (<see cref="DkgPriorityFee"/>), once and
         /// only when the ceremony cannot do without them: a web wallet's owner signed it beforehand; without it, a creation this wallet
-        /// leads with its owner's key pays it from that owner's account.
+        /// leads with its owner's key pays it from that owner's account. Not once <paramref name="stillWanted"/> says the ceremony no
+        /// longer is (cancelled).
         /// </summary>
         public static async Task<FrostDkgRun> CoordinateDKGCeremony(
             string ceremonyId,
@@ -390,14 +391,18 @@ namespace VerifiedXCore.Bitcoin.Services
             Func<int, string?>? participantShortfall = null,
             string? rekeyOf = null,
             Func<string>? newContractUid = null,
-            Func<Task<bool>>? payPriorityFee = null)
+            Func<Task<bool>>? payPriorityFee = null,
+            Func<bool>? stillWanted = null)
         {
             var run = new FrostDkgRun();
             var priorityFeeSent = false;
             if (!FrostLibraryGate.Ready) { run.Error = FrostLibraryGate.Unavailable; return run; }
             var leaderAddress = ownerAddress;
             if (payPriorityFee == null && preSignedAuths is not { Count: > 0 } && rekeyOf == null)
-                payPriorityFee = () => DkgPriorityFee.PayFromThisWalletAsync(ownerAddress);
+            {
+                var begunAt = Globals.LastBlock?.Height ?? 0;
+                payPriorityFee = () => DkgPriorityFee.PayFromThisWalletAsync(ownerAddress, begunAt);
+            }
             var attempts = preSignedAuths is { Count: > 0 }
                 ? Math.Min(PreSignedAttemptsFor(preSignedAuths.All(a => a.Coordinator != null)), preSignedAuths.Count)
                 : MaxDkgAttempts;
@@ -494,7 +499,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 bool Breaches(int count) => ShortfallOf(count) != null;
                 var leftWithout = running.Count(p => !outcome.Failed.ContainsKey(p.ValidatorAddress)) + (participants.Count - running.Count);
                 if (askedForFee.Count > 0 && payPriorityFee != null && !priorityFeeSent && attempt < attempts
-                    && Breaches(leftWithout) && !Breaches(leftWithout + askedForFee.Count))
+                    && Breaches(leftWithout) && !Breaches(leftWithout + askedForFee.Count) && stillWanted?.Invoke() != false)
                 {
                     priorityFeeSent = true;
                     feePaid = await payPriorityFee();

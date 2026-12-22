@@ -283,7 +283,8 @@ namespace VerifiedXCore.Tests
                 var fee = Sent()[0];
                 Assert.Null(DkgPriorityFee.Refusal(fee, key.Address));
                 Assert.Equal(1M, fee.Fee);
-                Assert.Equal(-1M, TransactionData.GetAll().FindOne(t => t.Hash == fee.Hash)?.Fee);
+                var shown = TransactionData.GetAll().FindOne(t => t.Hash == fee.Hash);
+                Assert.Equal((-1M, TransactionStatus.Pending), (shown?.Fee, shown?.TransactionStatus));      // so it is followed until mined, or given up
                 Assert.Equal(held - 1M, AccountData.GetSingleAccount(key.Address)!.Balance);
             }
             finally
@@ -291,6 +292,79 @@ namespace VerifiedXCore.Tests
                 FrostMPCService.AttemptRunnerForTests = null;
                 (DkgPriorityFee.PollMilliseconds, Globals.LastBlock) = (priorPoll, priorTip);
                 BlockchainData.GetBlocks().DeleteManySafe(b => b.Hash == "b-fee-of-" + key.Address);
+            }
+        }
+
+        /// <summary>
+        /// The fee is paid once where the ceremony was begun again: an earlier one still waiting to be mined is waited for, and one mined
+        /// since the ceremony began is the fee it was asked for. A ceremony its owner cancelled pays none, though its run goes on.
+        /// </summary>
+        [Theory]
+        [InlineData("an earlier fee waits")]
+        [InlineData("an earlier fee is mined meanwhile")]
+        [InlineData("cancelled")]
+        public async Task ACreationAWalletLeads_PaysNoSecondFee_AndNoneOnceCancelled(string how)
+        {
+            FrostSessionStorage.DkgPriorityFeePerPlace = 1M;
+            var (priorPoll, priorTip) = (DkgPriorityFee.PollMilliseconds, Globals.LastBlock);
+            DkgPriorityFee.PollMilliseconds = 10;
+            var key = NewKey();
+            Holds(key.Address, 10M);
+            AccountData.GetAccounts().InsertSafe(new Account { Address = key.Address, PublicKey = key.Pub, PrivateKey = key.Key.secret.ToString("x"), Balance = 10M });
+            var cancelled = how == "cancelled";
+            var earlier = DkgPriorityFee.Template(key.Address);
+            earlier.Timestamp -= 60;
+            earlier.Build();
+            earlier.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(earlier.Hash, key.Key, key.Pub);
+            if (how == "an earlier fee waits") TransactionData.GetPool().InsertSafe(earlier);
+            List<Transaction> Waiting() => TransactionData.GetPool().Find(t => t.FromAddress == key.Address).ToList();
+            void Mine(List<Transaction> transactions)
+            {
+                var next = new Block { Height = Globals.LastBlock.Height + 1, Hash = $"b-{Globals.LastBlock.Height + 1}-{key.Address}", PrevHash = Globals.LastBlock.Hash, Transactions = transactions };
+                BlockchainData.GetBlocks().InsertSafe(next);
+                Globals.LastBlock = next;
+            }
+
+            var ceremonies = (System.Collections.Concurrent.ConcurrentDictionary<string, MPCCeremonyState>)typeof(VerifiedXCore.Bitcoin.Controllers.VBTCController)
+                .GetField("_ceremonies", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.GetValue(null)!;
+            var state = new MPCCeremonyState { CeremonyId = "c-" + key.Address, OwnerAddress = key.Address, Status = CeremonyStatus.Round1InProgress, InitiatedTimestamp = TimeUtil.GetTime() };
+            ceremonies[state.CeremonyId] = state;
+
+            var validators = Enumerable.Range(0, 20).Select(i => new VBTCValidator { ValidatorAddress = $"xV{i:D2}", IPAddress = "127.0.0.1" }).ToList();
+            var attempts = 0;
+            FrostMPCService.AttemptRunnerForTests = async (uid, session, participants, auth, wholeSet) =>
+            {
+                var attempt = new FrostMPCService.DkgAttempt();
+                if (++attempts > 1)
+                {
+                    attempt.Result = new FrostDKGResult { TaprootAddress = "tb1q" + uid, ParticipantAddresses = participants.Select(p => p.ValidatorAddress).ToList() };
+                    return attempt;
+                }
+                if (how == "an earlier fee is mined meanwhile") Mine(new List<Transaction> { earlier });
+                if (cancelled) await new VerifiedXCore.Bitcoin.Controllers.VBTCController().CancelCeremony(state.CeremonyId, key.Address);
+                foreach (var p in participants.Take(6)) attempt.Failed[p.ValidatorAddress] = FrostMPCService.PriorityFeeNeededFailure;
+                attempt.Error = "places full";
+                return attempt;
+            };
+            try
+            {
+                var ceremony = FrostMPCService.CoordinateDKGCeremony(state.CeremonyId, key.Address, validators, 51,
+                    participantShortfall: n => n >= 15 ? null : $"Only {n} validator(s) are reachable",
+                    stillWanted: () => VerifiedXCore.Bitcoin.Controllers.VBTCController.StillHeld(state.CeremonyId, state));
+                for (var i = 0; i < 100 && !ceremony.IsCompleted; i++) await Task.Delay(10);
+                Mine(Waiting());                                                                              // whatever waits by now is mined
+                var run = await ceremony;
+
+                Assert.Equal(cancelled ? 0 : 20, run.Result?.ParticipantAddresses.Count ?? 0);
+                Assert.Equal(how == "an earlier fee waits" ? new[] { earlier.Hash } : Array.Empty<string>(), Waiting().Select(t => t.Hash));
+                Assert.Equal(10M, AccountData.GetSingleAccount(key.Address)!.Balance);                        // nothing sent from here
+            }
+            finally
+            {
+                FrostMPCService.AttemptRunnerForTests = null;
+                ceremonies.TryRemove(state.CeremonyId, out _);
+                (DkgPriorityFee.PollMilliseconds, Globals.LastBlock) = (priorPoll, priorTip);
+                BlockchainData.GetBlocks().DeleteManySafe(b => b.Hash.EndsWith("-" + key.Address));
             }
         }
 

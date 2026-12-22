@@ -93,6 +93,10 @@ namespace VerifiedXCore.Bitcoin.Controllers
         /// </summary>
         public static bool RemoveCeremony(string ceremonyId) => _ceremonies.TryRemove(ceremonyId, out _);
 
+        /// <summary>Whether a ceremony is still held here: a cancelled one is not, though its run goes on, and pays no fee.</summary>
+        internal static bool StillHeld(string ceremonyId, MPCCeremonyState ceremony) =>
+            _ceremonies.TryGetValue(ceremonyId, out var held) && ReferenceEquals(held, ceremony);
+
         /// <summary>
         /// Static method to initiate a ceremony — called by both the local VBTCController endpoint
         /// and the public FrostStartup endpoint. Returns a JSON string result.
@@ -296,7 +300,8 @@ namespace VerifiedXCore.Bitcoin.Controllers
                         else if (round == 3 && ceremony.Status != CeremonyStatus.Round3InProgress)
                             ceremony.Status = CeremonyStatus.Round3InProgress;
                     },
-                    participantShortfall: n => FrostDkgAttestation.PreCeremonyShortfall(n, ceremony.IsS3C, allValidators.Count)
+                    participantShortfall: n => FrostDkgAttestation.PreCeremonyShortfall(n, ceremony.IsS3C, allValidators.Count),
+                    stillWanted: () => StillHeld(ceremonyId, ceremony)
                 );
                 ceremony.ExcludedValidators = dkgRun.Excluded.Count > 0 ? dkgRun.Excluded : null;
 
@@ -790,6 +795,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
         /// S3C §12: one-click auto-bridge — S3C vBTC → public companion → Base. Returns immediately
         /// with the gas address + ETH balance so the user funds gas during the BTC-withdrawal window.
         /// In-memory/best-effort: must run on the node that owns (or will create) the companion.
+        /// Creating the companion may cost the requester a vault creation's priority fee (InitiateMPCCeremony).
         /// </summary>
         [HttpPost("StartS3CAutoBridge")]
         [ProducesResponseType(typeof(object), StatusCodes.Status200OK)]
@@ -958,7 +964,8 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     else if (round == 3 && ceremony.Status != CeremonyStatus.Round3InProgress)
                         ceremony.Status = CeremonyStatus.Round3InProgress;
                 },
-                participantShortfall: n => FrostDkgAttestation.PreCeremonyShortfall(n, ceremony.IsS3C, allValidators.Count)
+                participantShortfall: n => FrostDkgAttestation.PreCeremonyShortfall(n, ceremony.IsS3C, allValidators.Count),
+                stillWanted: () => StillHeld(ceremonyId, ceremony)
             );
             ceremony.ExcludedValidators = dkgRun.Excluded.Count > 0 ? dkgRun.Excluded : null;
 
@@ -4475,6 +4482,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                         ceremony.Status = CeremonyStatus.Round1InProgress;
 
                         // One attempt per signed session; failing participants are dropped between attempts.
+                        var begunAt = Globals.LastBlock?.Height ?? 0;
                         var dkgRun = await Services.FrostMPCService.CoordinateDKGCeremony(
                             payload.CeremonyId,
                             payload.OwnerAddress,
@@ -4491,7 +4499,8 @@ namespace VerifiedXCore.Bitcoin.Controllers
                             new[] { preSignedAuth }.Concat(retryAuths).ToList(),
                             n => FrostDkgAttestation.PreCeremonyShortfall(n, ceremony.IsS3C, allValidators.Count),
                             payPriorityFee: payload.PriorityFeeTransaction == null ? null
-                                : () => VerifiedXCore.Bitcoin.FROST.DkgPriorityFee.SendAndWaitAsync(payload.PriorityFeeTransaction));
+                                : () => VerifiedXCore.Bitcoin.FROST.DkgPriorityFee.SendAndWaitAsync(payload.PriorityFeeTransaction, begunAt),
+                            stillWanted: () => StillHeld(payload.CeremonyId, ceremony));
                         ceremony.ExcludedValidators = dkgRun.Excluded.Count > 0 ? dkgRun.Excluded : null;
 
                         var dkgResult = dkgRun.Result;
