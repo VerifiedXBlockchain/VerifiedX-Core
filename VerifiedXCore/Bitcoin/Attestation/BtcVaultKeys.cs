@@ -115,14 +115,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static string? GroupKey(VaultDepositScriptRow key) =>
             !string.IsNullOrEmpty(key.GroupKeyHex) ? key.GroupKeyHex : VBTCChainView.GetVault(key.SmartContractUID)?.Feature.FrostGroupPublicKey;
 
-        /// <summary>The one key the given coins are all held under; null when they are not (or there are none).</summary>
-        public static VaultDepositScriptRow? KeyOfCoins(IEnumerable<string> outpoints, LiteDatabase? db = null)
+        /// <summary>
+        /// The one key the given coins are all held under; null when they are not (or there are none). With <paramref name="under"/>
+        /// (a key's script), null too when that is another key: found at the first coin, without reading the rest.
+        /// </summary>
+        public static VaultDepositScriptRow? KeyOfCoins(IEnumerable<string> outpoints, LiteDatabase? db = null, string? under = null)
         {
             VaultDepositScriptRow? key = null;
             foreach (var outpoint in outpoints)
             {
                 var row = BtcAttestStore.ScriptRowOfCoin(BtcAttestStore.Coin(outpoint, db), db);
-                if (row == null) return null;
+                if (row == null || (under != null && !string.Equals(under, row.ScriptHex, StringComparison.Ordinal))) return null;
                 if (key == null) key = row;
                 else if (!string.Equals(key.ScriptHex, row.ScriptHex, StringComparison.Ordinal)) return null;
             }

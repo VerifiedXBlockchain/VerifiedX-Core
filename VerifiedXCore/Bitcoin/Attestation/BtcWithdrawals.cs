@@ -516,10 +516,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             try
             {
                 var exits = new HashSet<string>(StringComparer.Ordinal);
-                var pinnedByVault = new Dictionary<string, List<VaultWithdrawalRow>>(StringComparer.Ordinal);
-                // The key of each of those pinned rows' coins, worked out once for all the waiting rows of their vault: closing a
-                // waiting row below changes coins' holders and status, never the script a coin pays nor a vault's keys.
-                var keysOfPins = new Dictionary<VaultPin, string?>();
+                // Worked out once for all the waiting rows of a vault: closing one below changes coins' holders and status, never
+                // a fixed row, the script a coin pays nor a vault's keys.
+                var waitedForByVault = new Dictionary<string, long>(StringComparer.Ordinal);
                 foreach (var row in BtcAttestStore.WaitingWithdrawalsRequestedBefore(vfxHeight - VBTCWithdrawalRequest.EXPIRY_BLOCKS, db)
                              .OrderBy(w => w.RequestVfxHeight).ThenBy(w => w.Ref, StringComparer.Ordinal))
                 {
@@ -527,9 +526,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     {
                         // Kept past its window while it is waiting for a withdrawal that pays less to stop moving,
                         // so that it can take that one's coins without having to be requested again.
-                        if (!pinnedByVault.TryGetValue(row.SmartContractUID, out var pinned))
-                            pinnedByVault[row.SmartContractUID] = pinned = BtcAttestStore.WithdrawalsOf(row.SmartContractUID, VaultWithdrawalState.Pinned, db);
-                        if (vfxHeight <= KeptForTakeoverUntil(row, pinned, vfxHeight, keysOfPins)) continue;
+                        if (!waitedForByVault.TryGetValue(row.SmartContractUID, out var waitedFor))
+                            waitedForByVault[row.SmartContractUID] = waitedFor =
+                                LowestRateWaitedFor(row.SmartContractUID, BtcAttestStore.WithdrawalsOf(row.SmartContractUID, VaultWithdrawalState.Pinned, db), vfxHeight);
+                        if (waitedFor < row.FeeRate && CanWaitForTakeover(row, vfxHeight)) continue;
                         Close(row, VaultWithdrawalState.Expired, vfxHeight, db, $"it could not be pinned within {VBTCWithdrawalRequest.EXPIRY_BLOCKS} blocks ({row.WaitingReason})");
                     }
                     else if (exits.Add($"{row.RequestHash}@{row.RequestVfxHeight}"))
