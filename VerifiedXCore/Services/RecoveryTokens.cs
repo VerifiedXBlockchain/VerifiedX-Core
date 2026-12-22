@@ -15,7 +15,8 @@ namespace VerifiedXCore.Services
     /// and a reserve moves its tokens no other way than Recover(): it left them all where they were.
     /// <para>An entry leaves only for a token that has no room, one for one, so neither row grows by it, however full it is
     /// already: a block of transfers can take a row past its limit, and a rule that asked for room would then never move
-    /// anything again. What leaves stays the owner's: a later Recover() can bring it back.</para>
+    /// anything again. What leaves stays the owner's: a later Recover() can bring it back. With nothing named to leave, the
+    /// tokens named only come first, as far as there is room: the rest come in the order of their ids, which their makers choose.</para>
     /// <para>In the Data: <c>"Tokens": { "Take": [ids], "Leave": [ids] }</c>. The recovery key signs it with the time, the
     /// reserve and the address (<see cref="SignedMessage"/>): whoever holds only the reserve's key cannot add to a recovery or change it,
     /// and it holds for no other reserve that names the same recovery address.</para>
@@ -39,15 +40,15 @@ namespace VerifiedXCore.Services
         public static (RecoveryTokens? Named, string? Refusal) Read(JObject data, long height)
         {
             if (!Active(height) || data[Field] is not { } field || field.Type == JTokenType.Null) return (null, null);
-            var (take, leave) = (Ids(field, nameof(Take)), Ids(field, nameof(Leave)));
+            var (take, leave) = (Ids(field, nameof(Take), least: 1), Ids(field, nameof(Leave), least: 0));
             return take == null || leave == null || take.Intersect(leave, StringComparer.Ordinal).Any()
-                ? (null, $"Recover() names its tokens as two lists of 1 to {MaxNames} contract ids, Take and Leave, each id once.")
+                ? (null, $"Recover() names its tokens as two lists of contract ids, each id once: Take, of 1 to {MaxNames}, and Leave, of up to {MaxNames}.")
                 : (new RecoveryTokens(take, leave), null);
         }
 
-        private static List<string>? Ids(JToken field, string list)
+        private static List<string>? Ids(JToken field, string list, int least)
         {
-            if (field is not JObject named || named[list] is not JArray { Count: > 0 and <= MaxNames } values || values.Any(v => v.Type != JTokenType.String)) return null;
+            if (field is not JObject named || named[list] is not JArray { Count: <= MaxNames } values || values.Count < least || values.Any(v => v.Type != JTokenType.String)) return null;
             var ids = values.Select(v => (string)v!).ToList();
             return ids.All(Nameable) && ids.Distinct(StringComparer.Ordinal).Count() == ids.Count ? ids : null;
         }
@@ -132,11 +133,11 @@ namespace VerifiedXCore.Services
             TokenAccount.CreateTokenAccount(of.SmartContractUID, of.TokenName, of.TokenTicker, of.Balance, of.DecimalPlaces, height);
 
         /// <summary>
-        /// What the wallet names for a Recover() of <paramref name="reserve"/> at <paramref name="height"/>, or null when everything fits or
-        /// nothing can leave. To come: <paramref name="take"/> when the owner gives it, else the reserve's tokens in the order of its
+        /// What the wallet names for a Recover() of <paramref name="reserve"/> at <paramref name="height"/>, or null when everything
+        /// fits. To come: <paramref name="take"/> when the owner gives it, else the reserve's tokens in the order of its
         /// row, the oldest first: what someone else sends it, or what left the recovery address, stands behind them, whatever id or state its maker
         /// gives it, so every token comes within a few recoveries. To leave: <paramref name="leave"/> when given, else the entries
-        /// the address's owner cannot send on (the token is paused, or bars the address), the newest first.
+        /// the address's owner cannot send on (the token is paused, or bars the address), the newest first; none where there are none.
         /// </summary>
         public static RecoveryTokens? Plan(AccountStateTrei reserve, AccountStateTrei? recovery, long height, IReadOnlyCollection<string>? take = null, IReadOnlyCollection<string>? leave = null)
         {
@@ -152,7 +153,7 @@ namespace VerifiedXCore.Services
             var comes = First(take ?? coming.Select(t => t.SmartContractUID));
             var goes = First(leave ?? held.AsEnumerable().Reverse().Where(t => t.LockedBalance == 0M && !comes.Contains(t.SmartContractUID) && Stuck(t)).Select(t => t.SmartContractUID))
                 .Take(comes.Count).ToList();
-            return comes.Count == 0 || goes.Count == 0 ? null : new RecoveryTokens(comes, goes);
+            return comes.Count == 0 ? null : new RecoveryTokens(comes, goes);
         }
     }
 }

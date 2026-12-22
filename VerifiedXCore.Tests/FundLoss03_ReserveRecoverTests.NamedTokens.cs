@@ -258,7 +258,7 @@ namespace VerifiedXCore.Tests
             Assert.Contains("signature did not verify", await Refused(RecoverNaming(null, signed, sigTime)));        // the lists taken out
             foreach (var shape in new object[]
             {
-                "a1:1", new { Take = new[] { "a1:1" } }, new { Take = new string[0], Leave = new[] { Dust(1) } }, new { Take = new[] { "a1:1", "a1:1" }, Leave = new[] { Dust(1) } },
+                "a1:1", new { Take = new[] { "a1:1" } }, new { Take = new string[0], Leave = new[] { Dust(1) } }, new { Take = Enumerable.Range(0, RecoveryTokens.MaxNames + 1).Select(i => $"a{i}:1").ToArray(), Leave = new string[0] }, new { Take = new[] { "a1:1", "a1:1" }, Leave = new[] { Dust(1) } },
                 new { Take = new[] { "a1:1" }, Leave = new[] { "a1:1" } }, new { Take = new[] { "a1:1" }, Leave = new object[] { 1 } }, new { Take = new[] { "é:1" }, Leave = new[] { Dust(1) } },
                 new { Take = new[] { "a1:1" }, Leave = Enumerable.Range(0, RecoveryTokens.MaxNames + 1).Select(Dust).ToArray() },
             })
@@ -301,8 +301,8 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// The wallet names them itself: of a full recovery address's entries, those of paused tokens and of tokens that bar the address,
         /// the newest first; of the reserve's tokens, the oldest first. Its transaction passes and brings every token, more of them
-        /// than a transaction may name contracts. With room for them, or nothing that cannot be sent on, it names nothing. The owner
-        /// can name them instead.
+        /// than a transaction may name contracts. With nothing that cannot be sent on it names none to leave, and with room for all of
+        /// the reserve's it names nothing. The owner can name them instead.
         /// </summary>
         [Theory]
         [InlineData(false)]
@@ -314,7 +314,7 @@ namespace VerifiedXCore.Tests
             StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = info.Address, Balance = 50M, Nonce = 0, RecoveryAccount = info.RecoveryAddress });
             var tokens = new[] { "a6:1", "a5:1", "a4:1", "a3:1", "a2:1", "a1:1" };
             Fill(info.Address, info.RecoveryAddress, tokens);
-            Assert.Null(RecoveryTokens.Plan(Row(info.Address), Row(info.RecoveryAddress), height));     // it can send each on
+            Assert.Empty(RecoveryTokens.Plan(Row(info.Address), Row(info.RecoveryAddress), height)!.Leave);     // it can send each on
             Contract("a1:1", paused: true);
             Contract("a2:1", paused: false);
             Contract(Dust(40), paused: false);
@@ -338,6 +338,31 @@ namespace VerifiedXCore.Tests
 
             to.TokenAccounts!.RemoveRange(500, 10);
             Assert.Null(RecoveryTokens.Plan(from, to, height + 1));                                    // room for all
+        });
+
+        /// <summary>
+        /// A recovery address with a few places free, its owner able to send each of its tokens on: what comes into them is what the
+        /// owner names, or the reserve's oldest tokens, not those with the lowest ids.
+        /// </summary>
+        [Theory]
+        [InlineData(null, "a1:1", "00001:1", "00002:1", "00003:1", "00004:1")]
+        [InlineData("a1:1", "00001:1", "00002:1", "00003:1", "00004:1", "a1:1")]
+        public async Task WithAFewPlacesFree_TheWalletsRecover_BringsTheTokensNamed_NotTheLowestIds(string? take, params string[] tokens) => await AtTheHeight(true, async height =>
+        {
+            const string password = "a password for this";
+            var info = ReserveAccount.CreateNewReserveAccount(password);
+            StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = info.Address, Balance = 50M, Nonce = 0, RecoveryAccount = info.RecoveryAddress });
+            Fill(LedgerIntegrityRules.MaxTokenAccounts - 2, info.Address, info.RecoveryAddress, tokens);
+
+            var answer = JObject.Parse(await new VerifiedXCore.Controllers.RSV1Controller().RecoverReserveAccountTx(info.RestoreCode, info.Address, password, take));
+            Assert.True((bool)answer["Success"]!, (string?)answer["Message"]);
+            var tx = TransactionData.GetPool().FindOne(t => t.TransactionType == TransactionType.RESERVE);
+            Assert.Empty((JArray)JObject.Parse(tx.Data)["Tokens"]!["Leave"]!);
+            await Apply(tx, height);
+
+            var (to, from) = (Row(info.RecoveryAddress), Row(info.Address));
+            Assert.Equal((5M, 0M), (Of(to, "a1:1"), Of(from, "a1:1")));
+            Assert.Equal((LedgerIntegrityRules.MaxTokenAccounts, tokens.Length - 2), (to.TokenAccounts!.Count, from.TokenAccounts!.Count(t => t.Balance > 0M)));
         });
 
         /// <summary>
