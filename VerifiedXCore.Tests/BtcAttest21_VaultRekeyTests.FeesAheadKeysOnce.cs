@@ -67,7 +67,8 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// On a vault whose key was replaced, or is due to be, a fix reads none of the vault's fixed withdrawals and none of the coins
         /// they hold again: a block of ten fixes on a vault with forty of them, of ten coins each, reads as few rows as on a vault
-        /// with one key. Before, each fix read them all for the sweep fees ahead.
+        /// with one key. Before, each fix read them all for the sweep fees ahead. Where those fees are read, and where its sweeps are
+        /// planned, the coins are read together, not by one search of the store each.
         /// </summary>
         [Theory]
         [InlineData(false)]
@@ -125,6 +126,12 @@ namespace VerifiedXCore.Tests
                 var (coins, rows) = (counts.Documents(BtcAttestStore.Coins), counts.Documents(BtcAttestStore.Withdrawals));
                 Assert.True(coins < 3 * held * coinsEach, $"{coins} coins read for {fixes} fixes");           // not once a fix
                 Assert.True(rows < 6 * held, $"{rows} withdrawals read for {fixes} fixes");
+
+                counts.Reset();
+                Assert.True(BtcWithdrawals.SweepFeesAhead(vault.Uid, null, Tip + 1) > 0);
+                BtcWithdrawals.PlanSweeps(vault.Uid, Tip + 1);
+                Assert.True(counts.Documents(BtcAttestStore.Coins) > held * coinsEach, "the coins of its fixed withdrawals are read");
+                Assert.True(counts.Queries(BtcAttestStore.Coins) < held / 2, $"{counts.Queries(BtcAttestStore.Coins)} searches of the coins");
             }
             finally
             {
