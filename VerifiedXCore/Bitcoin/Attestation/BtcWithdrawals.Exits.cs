@@ -330,7 +330,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // the block has spent.
             if (vfxHeight >= Globals.CoinsInValueOrderHeight && _retryReads != null && PinBudgetSpent(vfxHeight, db))
             {
-                foreach (var part in parts.Where(p => p.State == VaultWithdrawalState.Waiting)) NoteWaiting(part, PinBudgetWaitingReason, db);
+                foreach (var part in parts.Where(p => p.State == VaultWithdrawalState.Waiting)) NoteWaiting(part, PinBudgetWaitingReason, vfxHeight, db);
                 return false;
             }
 
@@ -390,14 +390,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 var any = false;
                 foreach (var (row, tx, reason) in built)
-                    if (tx == null) NoteWaiting(row, reason, db);
+                    if (tx == null) NoteWaiting(row, reason, vfxHeight, db);
                     else { Pin(row, tx, vfxHeight, db); any = true; }
                 return any;
             }
             if (built.Any(b => b.Tx == null))
             {
                 foreach (var (row, tx, reason) in built)
-                    NoteWaiting(row, tx == null ? reason : "the exit's other vaults cannot pay their parts yet", db);
+                    NoteWaiting(row, tx == null ? reason : "the exit's other vaults cannot pay their parts yet", vfxHeight, db);
                 return false;
             }
             foreach (var (row, tx, _) in built)

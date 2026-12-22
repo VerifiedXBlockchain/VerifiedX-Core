@@ -168,6 +168,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             reason = null;
             if (amountSats <= 0 || feeRate <= 0) { reason = "the amount and the fee rate must be positive"; return null; }
+            if (vfxHeight >= Globals.CoinsInValueOrderHeight && !BearsItsFee(amountSats, feeRate, 1, out _, out reason)) return null;
             var vault = BtcAttestStore.ScriptRowForVault(scUID, db);
             if (vault == null) { reason = "the vault is not watched"; return null; }
             var meta = BtcAttestStore.GetMeta(db);
@@ -229,7 +230,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var largest = LargestFreeCoins(vault, meta, db);
             // Every usable coin, or every one that covers the amount, is among them.
             if (!largest.StoppedEarly && (largest.Coins.Count < MaxInputs || largest.Coins[^1].ValueSats < amountSats)) return largest.Coins;
-            var covering = BtcWithdrawals.CoveringCoinRead(vault.SmartContractUID, () => InValueOrder(vault, meta, largestFirst: false, amountSats, 1, db));
+            var covering = BtcWithdrawals.CoveringCoinRead(vault.SmartContractUID, vault.ScriptHex, amountSats, vfxHeight, db, () => InValueOrder(vault, meta, largestFirst: false, amountSats, 1, db));
             return covering.Coins.Count > 0 ? covering.Coins : largest.Coins;
         }
 
@@ -288,6 +289,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             reason = null;
             takenFrom = new List<string>();
             if (amountSats <= 0 || feeRate <= 0) { reason = "the amount and the fee rate must be positive"; return null; }
+            if (vfxHeight >= Globals.CoinsInValueOrderHeight && !BearsItsFee(amountSats, feeRate, 1, out _, out reason)) return null;
             var vault = BtcAttestStore.ScriptRowForVault(scUID, db);
             if (vault == null) { reason = "the vault is not watched"; return null; }
             var meta = BtcAttestStore.GetMeta(db);
@@ -470,18 +472,24 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return Serialize(chosen, new[] { (vault.ScriptHex, inputSats - feeSats) }, inputSats, 0, inputSats - feeSats, feeSats, out reason);
         }
 
+        /// <summary>
+        /// Whether an amount pays the Bitcoin fee of a transaction of <paramref name="inputs"/> coins at this rate and leaves an
+        /// output. One that does not for one coin does not for any: from Globals.CoinsInValueOrderHeight no coin is looked for.
+        /// </summary>
+        private static bool BearsItsFee(long amountSats, long feeRate, int inputs, out long feeSats, out string? reason)
+        {
+            (feeSats, reason) = (0, null);
+            try { feeSats = checked(VSize(inputs) * feeRate); }
+            catch (OverflowException) { reason = "the fee rate is out of range"; return false; }
+            if (feeSats <= amountSats - DustSats) return true;
+            reason = $"a fee of {feeSats} sats ({inputs} input(s) at {feeRate} sat/vB) leaves less than {DustSats} sats to pay out of {amountSats}";
+            return false;
+        }
+
         private static BtcCanonicalTx? Assemble(VaultDepositScriptRow vault, string destinationScriptHex, long amountSats, long feeRate, List<VaultCoinRow> chosen, out string? reason)
         {
-            reason = null;
             var inputSats = chosen.Sum(c => c.ValueSats);
-            long feeSats;
-            try { feeSats = checked(VSize(chosen.Count) * feeRate); }
-            catch (OverflowException) { reason = "the fee rate is out of range"; return null; }
-            if (feeSats > amountSats - DustSats)
-            {
-                reason = $"a fee of {feeSats} sats ({chosen.Count} input(s) at {feeRate} sat/vB) leaves less than {DustSats} sats to pay out of {amountSats}";
-                return null;
-            }
+            if (!BearsItsFee(amountSats, feeRate, chosen.Count, out var feeSats, out reason)) return null;
 
             var destinationSats = amountSats - feeSats;
             var changeSats = inputSats - amountSats;

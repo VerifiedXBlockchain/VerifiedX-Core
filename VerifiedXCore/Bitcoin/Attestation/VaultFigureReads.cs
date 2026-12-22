@@ -47,6 +47,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return new Closer();
         }
 
+        /// <summary>Whether this flow's scope is one transaction's admission alone, which other threads may write beside.</summary>
+        internal static bool InAdmission => _scope.Value?.Admission == true;
+
         /// <summary>Figures read (not taken from the memo) in this flow's scope (tests).</summary>
         internal static long ReadsInScope => _scope.Value?.Reads ?? 0;
         /// <summary>Figures read (not taken from a memo) in any scope, on every flow (tests: an admission's scope is its own).</summary>

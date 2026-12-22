@@ -933,6 +933,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public static void SaveWithdrawal(VaultWithdrawalRow row, LiteDatabase? db, bool reasonOnly)
         {
+            if (!reasonOnly) BtcWithdrawals.DropNote(row.Ref);
             // No figure of a vault's held coins reads a withdrawal row (HeldCoinsVersion).
             if (!(reasonOnly && row.State == VaultWithdrawalState.Waiting)) NoteWritten(keepsHeldCoins: true);
             row.LastModifiedHeight = StateWriteContext.StampHeight;
@@ -941,6 +942,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
             col.Upsert(row);
             VaultClaims.OnWithdrawalSaved(before, row);
             if (!(reasonOnly && row.State == VaultWithdrawalState.Waiting)) NoteWritten(keepsHeldCoins: true); // and after, as for a coin
+        }
+
+        /// <summary>
+        /// Saves waiting rows with nothing changed but why they wait and the share they would be fixed with, all in one write: the
+        /// same rows, stamped with the same height, as <see cref="SaveWithdrawal(VaultWithdrawalRow, LiteDatabase?, bool)"/> of
+        /// each with reasonOnly. Neither what a waiting row claims (VaultClaims) nor <see cref="WritesVersion"/> moves for it.
+        /// </summary>
+        internal static void SaveWaitingReasons(IReadOnlyCollection<VaultWithdrawalRow> rows, LiteDatabase? db)
+        {
+            foreach (var row in rows) row.LastModifiedHeight = StateWriteContext.StampHeight;
+            (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals).Update(rows);
         }
 
         /// <summary>

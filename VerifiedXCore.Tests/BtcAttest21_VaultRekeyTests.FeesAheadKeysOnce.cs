@@ -9,9 +9,9 @@ namespace VerifiedXCore.Tests
     {
         /// <summary>
         /// On a re-keyed vault, from the heights at which its sweep fees are kept back from the owner and booked by the coins of
-        /// payments on a moving key, the owner's figure reads the sweep fees ahead again after every fix. Each read looks up the
-        /// key of each coin it reads once per script, not once per coin: a block of fixes on a vault of many pinned withdrawals
-        /// looks up a few keys a fix, not every pinned coin's again. The figure and the fixes are as before.
+        /// payments on a moving key, the vault's figures are read again after every fix. The owner's figure among them needs no sweep
+        /// fee (what it takes off is added back), and the free coins' read looks up each key once per script: a block of fixes on a
+        /// vault of many pinned withdrawals looks up one key a fix, not every pinned coin's again. The fixes are as before.
         /// </summary>
         [Fact]
         public async Task OnAReKeyedVault_TheSweepFeesAheadLookUpEachKeyOncePerRead_AfterEveryFix()
@@ -52,11 +52,79 @@ namespace VerifiedXCore.Tests
 
                 Assert.All(block, r => Assert.Single(Assert.Single(Row(r, vault.Uid).Pins).Inputs));
                 Assert.Equal(pinnedBefore + fixes, BtcAttestStore.WithdrawalsOf(vault.Uid, VaultWithdrawalState.Pinned).Count);
-                // The owner's figure was read once a fix (each fix moved the store). Each read looked up the new key once among the
-                // sweep fees' coins, and the free coins' read after each fix once more: two a fix. Before, the sweep fees looked up
-                // every pinned coin's key and every free coin's again, each time.
+                // The owner's figure was read once a fix (each fix moved the store), and looked up no key. The free coins' read after
+                // each fix looked up the new key once. Before, the sweep fees looked up every pinned coin's key and every free coin's
+                // again, each time.
                 Assert.Equal(fixes, ownerFigures);
-                Assert.Equal(2 * ownerFigures, keyLookups);
+                Assert.Equal(ownerFigures, keyLookups);
+            }
+            finally
+            {
+                (Globals.VaultFeesBookedHeight, Globals.VaultAccountingV3Height, Globals.SweepAndStepAgreeHeight, Globals.VaultShortfallSharedFromStartHeight) = prior;
+            }
+        }
+
+        /// <summary>
+        /// On a vault whose key was replaced, or is due to be, a fix reads none of the vault's fixed withdrawals and none of the coins
+        /// they hold again: a block of ten fixes on a vault with forty of them, of ten coins each, reads as few rows as on a vault
+        /// with one key. Before, each fix read them all for the sweep fees ahead.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task OnAVaultWhoseKeyIsReplacedOrDueToBe_AFixReadsNoneOfItsFixedWithdrawalsAgain(bool replaced)
+        {
+            var prior = (Globals.VaultFeesBookedHeight, Globals.VaultAccountingV3Height, Globals.SweepAndStepAgreeHeight, Globals.VaultShortfallSharedFromStartHeight);
+            try
+            {
+                (Globals.VaultFeesBookedHeight, Globals.VaultAccountingV3Height, Globals.SweepAndStepAgreeHeight, Globals.VaultShortfallSharedFromStartHeight) = (1, 1, 1, 1);
+                const int held = 40, coinsEach = 10, fixes = 10;
+                await Start();
+                var vault = await CreateVault(H1 + 1, keyHolders: Signers);
+                await Deposit(vault.Script, 100_000_000);
+                await Mine(Request(vault.Uid, 0.001M, feeRate: 100));                                        // holds the only large coin
+                var first = BtcAttestStore.ScriptRowForVault(vault.Uid)!;
+                var script = first.ScriptHex;
+                if (replaced)
+                {
+                    var current = BtcAttestStore.ScriptRowForVault(vault.Uid)!;
+                    script = ScriptOf(NewTaprootAddress()).ToHex();
+                    (current.ScriptHex, current.Generation, current.KeyUID) = (script, first.Generation + 1, vault.Uid + "-g1");
+                    BtcAttestStore.SaveScript(current);
+                    first.RetiredAtVfxHeight = 1;
+                }
+                else first.RekeyDueSinceVfxHeight = Tip;
+                BtcAttestStore.SaveScript(first);
+                for (var h = 0; h < held; h++)
+                {
+                    var row = new VaultWithdrawalRow
+                    {
+                        Ref = $"held-{h}|{vault.Uid}", RequestHash = $"held-{h}", SmartContractUID = vault.Uid, AmountSats = 20_000, FeeRate = 50, RequestVfxHeight = 1,
+                        State = VaultWithdrawalState.Pinned, DestinationScriptHex = ScriptOf(BtcDest).ToHex(), Requester = Minter.Address,
+                    };
+                    var inputs = new System.Collections.Generic.List<string>();
+                    BtcAttest19_EscapeTests.SeedCoins(vault.Uid, script, coinsEach, _ => 10_000, (c, _) =>
+                    {
+                        (c.Status, c.FreeOf, c.PinnedToRef) = (VaultCoinStatus.Pinned, null, row.Ref);
+                        inputs.Add(c.Outpoint);
+                    }, $"held{h}");
+                    row.Pins.Add(new VaultPin { Txid = $"{h:x64}", Inputs = inputs, FeeRate = 50, FeeSats = 200, DestinationSats = 10_000, PinnedAtVfxHeight = Tip });
+                    BtcAttestStore.SaveWithdrawal(row);
+                }
+                BtcAttest19_EscapeTests.SeedCoins(vault.Uid, script, fixes, _ => 15_000, tag: "free");
+                while ((Tip + 1) % BtcAttestRules.TakeRetryBlocks == 0) await Apply(Tip + 1);
+                Assert.True(BtcWithdrawals.SweepFeesAhead(vault.Uid, null, Tip + 1) > 0);
+
+                var block = Enumerable.Range(0, fixes).Select(_ => Request(vault.Uid, 0.0001M, feeRate: 10)).ToArray();
+                foreach (var tx in block) Assert.True((await Verify(tx, Tip + 1)).Ok);
+                var figures = BtcWithdrawals.OwnerFigureReads;
+                var counts = CountedAttestStore.Install();
+                await Apply(Tip + 1, block);
+                Assert.All(block, r => Assert.Equal(VaultWithdrawalState.Pinned, Row(r, vault.Uid).State));
+                Assert.Equal(fixes, BtcWithdrawals.OwnerFigureReads - figures);
+                var (coins, rows) = (counts.Documents(BtcAttestStore.Coins), counts.Documents(BtcAttestStore.Withdrawals));
+                Assert.True(coins < 3 * held * coinsEach, $"{coins} coins read for {fixes} fixes");           // not once a fix
+                Assert.True(rows < 6 * held, $"{rows} withdrawals read for {fixes} fixes");
             }
             finally
             {

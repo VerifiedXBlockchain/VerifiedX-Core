@@ -593,12 +593,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // it expires and its requester is refunded.
             if (BtcVaultKeys.CannotSignRefusal(row.SmartContractUID, db) is { } cannotSign)
             {
-                NoteWaiting(row, cannotSign, db);
+                NoteWaiting(row, cannotSign, vfxHeight, db);
                 return false;
             }
             if (OwnVaultDestination(row, vfxHeight, db) is { } ownVault)
             {
-                NoteWaiting(row, ownVault, db);
+                NoteWaiting(row, ownVault, vfxHeight, db);
                 return false;
             }
             // The block's tries have read their share of vault coins (from Globals.VaultPinBudgetHeight): fixed on coins later.
@@ -606,7 +606,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // never left waiting, where its requester could cancel it and be refunded as well.
             if (PinBudgetSpent(vfxHeight, db))
             {
-                NoteWaiting(row, PinBudgetWaitingReason, db);
+                NoteWaiting(row, PinBudgetWaitingReason, vfxHeight, db);
                 return false;
             }
             ChargePinWork(vfxHeight, PinTryCharge);
@@ -614,11 +614,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var tx = BtcCanonicalWithdrawal.Build(row.SmartContractUID, row.DestinationScriptHex, PayableSats(row), row.FeeRate, vfxHeight, out var reason, db);
             if (tx == null)
             {
-                // The free coins cannot pay it. Coins held by withdrawals that have stopped moving may (plan 5.5).
+                // The free coins cannot pay it. Coins held by withdrawals that have stopped moving may (plan 5.5), looked through
+                // later once the block has read its share of them.
+                if (HeldRowsSpent(row.SmartContractUID, vfxHeight, db))
+                {
+                    NoteWaiting(row, PinBudgetWaitingReason, vfxHeight, db);
+                    return false;
+                }
                 tx = BtcCanonicalWithdrawal.BuildTaking(row.SmartContractUID, row.DestinationScriptHex, PayableSats(row), row.FeeRate, vfxHeight, out var takenFrom, out _, db);
                 if (tx == null)
                 {
-                    NoteWaiting(row, reason, db);
+                    NoteWaiting(row, reason, vfxHeight, db);
                     return false;
                 }
                 SCLogUtility.Log($"vBTC withdrawal {row.RequestHash} on {row.SmartContractUID} is fixed on coins held by {string.Join(", ", takenFrom)}, unconfirmed for {BtcAttestRules.StuckPinBlocks} blocks or more: Bitcoin transaction {tx.Txid} at {row.FeeRate} sat/vB. Whichever confirms is paid; the other is refunded.",
@@ -646,10 +652,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>What a withdrawal's or exit part's Bitcoin transaction pays out of the vault: its amount less its share of the vault's shortfall.</summary>
         internal static long PayableSats(VaultWithdrawalRow row) => row.AmountSats - Math.Max(0, row.ShortfallShareSats);
 
-        private static void NoteWaiting(VaultWithdrawalRow row, string? reason, LiteDatabase? db)
+        private static void NoteWaiting(VaultWithdrawalRow row, string? reason, long vfxHeight, LiteDatabase? db)
         {
             if (row.WaitingReason == reason) return;
             row.WaitingReason = reason;
+            if (KeepNote(row, vfxHeight, db)) return;
             BtcAttestStore.SaveWithdrawal(row, db, reasonOnly: true);
         }
 
