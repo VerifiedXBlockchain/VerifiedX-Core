@@ -2078,7 +2078,8 @@ namespace VerifiedXCore.Services
         /// From <see cref="Globals.ContractTextReadCountHeight"/> a vault the chain watches is not read to tell whether it is a
         /// V1 contract. It never is one: its creation was accepted with the TokenizationV2 feature and no other
         /// (<see cref="VbtcV2DkgAttestation"/>), and a vault's code never changes (<see cref="VaultCodeUnchanged"/>). So a
-        /// transfer, lock or withdrawal of it takes none of the block's read work, and none is left out of a block for that.
+        /// transfer, lock or withdrawal of it takes none of the block's counted read work, and none is left out of a block for
+        /// that. (Whether it is a V2 vault, and an S3C one, is asked without counting, and kept: VBTCService.IsVbtcV2Contract.)
         /// </summary>
         private static bool WatchedVaultNeedsNoV1Read(string uid, long height) =>
             height >= Globals.ContractTextReadCountHeight && VerifiedXCore.Bitcoin.Attestation.BtcAttestBalance.IsAttestedVault(uid);

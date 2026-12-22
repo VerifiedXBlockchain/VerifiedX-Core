@@ -198,6 +198,54 @@ namespace VerifiedXCore.Tests
             Assert.True(reads[plainBody] > 0);
         }
 
+        private static VfxTx Lock(string uid, V by, string mark) => Signed(new VfxTx
+        {
+            ToAddress = by.Address, TransactionType = TransactionType.VBTC_V2_BRIDGE_LOCK,
+            Data = JsonConvert.SerializeObject(new { Function = "VBTCBridgeLock()", ContractUID = uid, LockId = $"lock-{mark}", Amount = 0.0003M, AmountSats = 30_000, EvmDestination = "0x" + new string('4', 40) }),
+        }, by);
+
+        /// <summary>
+        /// Whether a contract is a vault, and what its code says of the vault (an S3C one, its deposit address, its key's
+        /// holders), is read once: one bridge lock after another naming it, offered or in a block, does not run its code again.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ABridgeLock_DoesNotHaveTheContractItNamesReadAgain(bool inBlock)
+        {
+            await Start();
+            V owner = Casters[0], stranger = Casters[1];
+            string nft = NewUid(), vault = NewUid();
+            var holders = new[] { "xHolderA", "xHolderB", "xHolderC" };
+            var nftBody = Padded(Plain(nft, owner), 100_000);
+            var vaultBody = VbtcTestContracts.VaultContractData(vault, owner.Address, "bcrt1psomewhere", isS3C: true, snapshot: holders);
+            Stored(nft, nftBody, owner);
+            Stored(vault, vaultBody, owner);
+            var reads = CountReads();
+            for (var i = 0; i < 6; i++)
+                foreach (var (uid, refusal) in new[] { (nft, "is not a vBTC V2 contract"), (vault, "not available for S3C contracts") })
+                {
+                    var tx = Lock(uid, stranger, $"{inBlock}{i}");
+                    var (ok, why) = inBlock
+                        ? await TransactionValidatorService.VerifyTX(tx, blockVerify: true, blockHeight: Tip + 1, blockTimestamp: TimeUtil.GetTime())
+                        : await TransactionValidatorService.VerifyTX(tx);
+                    Assert.False(ok);
+                    Assert.Contains(refusal, why);
+                }
+            Assert.InRange(reads[nftBody], 1, 2);   // whether it is a V1 contract, and whether a V2 one
+            Assert.InRange(reads[vaultBody], 1, 2);
+
+            reads.Clear();
+            var state = SmartContractStateTrei.GetSmartContractState(vault)!;
+            Assert.True(VerifiedXCore.Bitcoin.Services.VBTCService.ResolveContractIsS3C(vault, state));
+            Assert.Equal("bcrt1psomewhere", VerifiedXCore.Bitcoin.Services.VBTCService.ResolveDepositAddress(state, null));
+            var voters = VerifiedXCore.Bitcoin.Services.VBTCService.ResolveContractSnapshot(vault);
+            Assert.Equal(holders, voters);
+            voters.Clear(); // the caller's own list
+            Assert.Equal(holders, VerifiedXCore.Bitcoin.Services.VBTCService.ResolveContractSnapshot(vault));
+            Assert.Empty(reads);
+        }
+
         /// <summary>A transfer nobody signed does not have the contract it names read to choose its size cap.</summary>
         [Fact]
         public async Task ATransferNobodySigned_ReadsNoCode()

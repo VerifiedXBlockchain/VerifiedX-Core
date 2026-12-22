@@ -4423,6 +4423,13 @@ namespace VerifiedXCore.Services
                     // The vault's state, read once for every check below: the document holds the vault's whole ledger.
                     var lockScState = SmartContractStateTrei.GetSmartContractState(scUID);
 
+                    // VX-01: the tokenization ledger may only be operated on a vBTC V2 contract. Asked first: this answer is
+                    // kept, and another contract's code is not run to be told whether it is an S3C one.
+                    if (lockScState == null)
+                        return (txResult, $"vBTC V2 contract not found in state trei: {scUID}");
+                    if (!Bitcoin.Services.VBTCService.IsVbtcV2Contract(lockScState))
+                        return (txResult, $"Contract {scUID} is not a vBTC V2 contract.");
+
                     // S3C §6.3: consensus-enforced bridge block — reject bridge-lock for an S3C
                     // contract (IsS3C read from state trei) so a malicious owner can't bypass the
                     // client gate and recreate the third-party stuck-funds danger (§6.2).
@@ -4446,12 +4453,6 @@ namespace VerifiedXCore.Services
                     var lockAmountError = Bitcoin.Services.VBTCService.GetVbtcAmountError(amount, "bridge lock");
                     if (lockAmountError != null)
                         return (txResult, lockAmountError);
-
-                    // VX-01: the tokenization ledger may only be operated on a vBTC V2 contract.
-                    if (lockScState == null)
-                        return (txResult, $"vBTC V2 contract not found in state trei: {scUID}");
-                    if (!Bitcoin.Services.VBTCService.IsVbtcV2Contract(lockScState))
-                        return (txResult, $"Contract {scUID} is not a vBTC V2 contract.");
 
                     if (!amountSats.HasValue)
                         return (txResult, "AmountSats is required for bridge lock.");
