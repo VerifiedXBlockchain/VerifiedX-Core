@@ -428,13 +428,15 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// One that was in the pool, judged again, refused and taken out as the relay routes do it, uses up what was read for it. Where
-        /// its code reads the clock it is not judged again for a while, whatever blocks come: it could be pooled and refused over and over.
+        /// One in the pool, judged again, refused and taken out as the relay routes do it. Where its code reads the clock, what was read
+        /// for it is used up, and it is not judged again for a while, whatever blocks come: it could be pooled and refused over and
+        /// over. Any other uses up nothing then, and neither does one taken out because it is in a block.
         /// </summary>
         [Theory]
-        [InlineData(true)]
-        [InlineData(false)]
-        public async Task ATransactionRefusedWhileInThePool_UsesUpItsReading(bool readsTheClock)
+        [InlineData(true, true)]
+        [InlineData(false, true)]
+        [InlineData(true, false)]
+        public async Task ATransactionTakenOutOfThePool_UsesUpItsReading_WhereItCouldBeRefusedOverAndOver(bool readsTheClock, bool refused)
         {
             await Start();
             var sender = Casters[0];
@@ -449,14 +451,18 @@ namespace VerifiedXCore.Tests
 
             Stored(uid, Plain(uid, Casters[1]), Casters[1]); // another mint of the contract was mined
             CacheTip.StateApplied();
-            Assert.False((await TransactionValidatorService.VerifyTX(mint)).Item1);
-            Assert.Equal(1, TransactionData.RemoveRefusedFromPool(TransactionData.GetPool(), mint));
+            var (ok, verdict) = await TransactionValidatorService.VerifyTX(mint);
+            Assert.False(ok);
+            Assert.Equal(1, TransactionData.RemoveRefusedFromPool(TransactionData.GetPool(), mint, refused ? verdict : null));
+            var barred = readsTheClock && refused;
             var used = ContractAdmissionReads.UnitsOf(sender.Address);
-            Assert.True(used > 100_000, $"{used}");
+            if (barred) Assert.True(used > 100_000, $"{used}");
+            else Assert.Equal(0, used);
 
             CacheTip.StateApplied();
-            if (readsTheClock) Assert.Contains("send the transaction again later", (await Assert.ThrowsAsync<NodeStateFaultException>(() => TransactionValidatorService.VerifyTX(mint))).Message);
+            if (barred) Assert.Contains("send the transaction again later", (await Assert.ThrowsAsync<NodeStateFaultException>(() => TransactionValidatorService.VerifyTX(mint))).Message);
             else Assert.False((await TransactionValidatorService.VerifyTX(mint)).Item1);
+            Assert.Equal(used, ContractAdmissionReads.UnitsOf(sender.Address)); // counted once; refused again before its code is read
         }
 
         /// <summary>Transactions offered at once are read a few at a time; one that gets no place in time is not judged, and a block is judged all the same.</summary>

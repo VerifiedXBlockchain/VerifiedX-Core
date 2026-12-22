@@ -645,8 +645,9 @@ namespace VerifiedXCore.Data
         /// Removes from the mempool the transaction a received copy was refused as, and releases its nullifier claims. Only
         /// a row identical to that copy (same hash, signature and hashed fields) is removed: a different transaction that
         /// carries the same hash and signature is not the one refused, and its refusal says nothing about the pooled row.
+        /// <paramref name="verdict"/>: why it was refused, where its judgement refused it (it is not in a block, nor rated out).
         /// </summary>
-        public static int RemoveRefusedFromPool(LiteDB.ILiteCollection<Transaction> mempool, Transaction received)
+        public static int RemoveRefusedFromPool(LiteDB.ILiteCollection<Transaction> mempool, Transaction received, string? verdict = null)
         {
             var removed = 0;
             foreach (var row in mempool.Find(x => x.Hash == received.Hash && x.Signature == received.Signature).ToList())
@@ -657,7 +658,7 @@ namespace VerifiedXCore.Data
             if (removed > 0)
             {
                 ReleasePrivateMempoolNullifiersForTx(received.Hash);
-                VerifiedXCore.Trillium.ContractAdmissionReads.NoteRefusedFromPool(received);
+                if (verdict != null && !PoolContractReads.WaitsForAnAnswer(verdict)) VerifiedXCore.Trillium.ContractAdmissionReads.NoteRefusedFromPool(received);
             }
             return removed;
         }

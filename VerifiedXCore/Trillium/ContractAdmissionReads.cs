@@ -34,7 +34,7 @@ namespace VerifiedXCore.Trillium
         /// <summary>
         /// The read work (ContractReadWork units) one sender's transactions that did not reach the pool may take in
         /// <see cref="SenderWindowSeconds"/>: two blocks' worth, about five seconds of reading. Each is counted once and may be read
-        /// <see cref="MostTimesRead"/> times <see cref="MostStatesRead"/>, so a sender's copies take at most about a minute of one place in that time. (Tests lower it.)
+        /// <see cref="MostTimesRead"/> times <see cref="MostStatesRead"/>, and copies judged together count once each has ended, so a sender's copies take at most about two minutes of one place in those ten. (Tests lower it.)
         /// </summary>
         internal static long MostUnitsPerSender = 24_000_000;
 
@@ -325,15 +325,19 @@ namespace VerifiedXCore.Trillium
         }
 
         /// <summary>
-        /// <paramref name="tx"/>, judged again for admission, was refused and taken out of the pool: what was read for it while it was there
-        /// is used up then, as in a producer's pass (<see cref="ChargeRefused"/>).
+        /// A copy of <paramref name="tx"/>, judged while another of its copies reached the pool, was refused, and it was taken out of the pool
+        /// again. Where its code can answer otherwise later, what was read for it is used up and it is not judged again for
+        /// admission in this window, as after a producer's pass (<see cref="ChargeRefused"/>): it could be pooled and refused over and over.
         /// </summary>
         public static void NoteRefusedFromPool(Transaction tx)
         {
             if (string.IsNullOrEmpty(tx.Hash)) return;
             lock (Tally)
-                if (Transactions.TryGet(tx.Hash, out var read) && read.Read > read.Charged)
-                    ChargeRefused(read.Sender, read.Read - read.Charged, CodeCanChange(tx.Hash) ? tx.Hash : null);
+            {
+                if (!CodeCanChange(tx.Hash) || !Transactions.TryGet(tx.Hash, out var read) || !Senders.TryGet(read.Sender, out var reads) || reads.Since != read.Since) return;
+                reads.Units = ContractReadWork.Add(reads.Units, Math.Max(0, read.Read - read.Charged));
+                (read.Charged, read.States) = (Math.Max(read.Charged, read.Read), MostStatesRead + 1);
+            }
         }
 
         /// <summary>Tests only: forgets every sender's allowance and every transaction's units, as a restart does.</summary>
