@@ -230,7 +230,12 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// </summary>
         public static string AccusationMessage(string sessionId, string? startBodyHash, string accuser, string accused,
             string? accuserCommitment, string? accusedCommitment) =>
-            $"DKG-ACCUSE|{sessionId}|{startBodyHash}|{accuser}|{accused}|{CommitmentHash(accuserCommitment)}|{CommitmentHash(accusedCommitment)}";
+            AccusationMessageOf(sessionId, startBodyHash, accuser, accused, CommitmentHash(accuserCommitment), CommitmentHash(accusedCommitment));
+
+        /// <summary><see cref="AccusationMessage"/>, from the hashes of the two commitments (<see cref="CommitmentHash"/>).</summary>
+        public static string AccusationMessageOf(string sessionId, string? startBodyHash, string accuser, string accused,
+            string? accuserCommitmentHash, string? accusedCommitmentHash) =>
+            $"DKG-ACCUSE|{sessionId}|{startBodyHash}|{accuser}|{accused}|{accuserCommitmentHash}|{accusedCommitmentHash}";
 
         /// <summary>
         /// The hash of a Round 1 commitment, as a report names it. Round 1 is made afresh for every session a validator

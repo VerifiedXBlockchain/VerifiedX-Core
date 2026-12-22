@@ -826,7 +826,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                             // refused below for having been seen: a copy sent at the same moment may have opened it meanwhile.
                             async Task<bool> AnsweredAsAlreadyOpen()
                             {
-                                if (!FrostSessionStorage.DKGSessions.TryGetValue(request.SessionId, out var alreadyOpen) || alreadyOpen.StartBodyHash != startBodyHash
+                                if (FrostSessionStorage.HeldDkg(request.SessionId) is not { } alreadyOpen || alreadyOpen.StartBodyHash != startBodyHash
                                     || alreadyOpen.IsAborted)
                                     return false;
                                 // A copy without the leader's full signature may have opened it: the signed one makes it the
@@ -950,11 +950,11 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 dkgLeaderRefusal = FrostSessionStorage.DkgStartRefusal(DkgSessionsBesideHeld(), dkgNow, request.SessionId, request.Timestamp, request.LeaderAddress, dkgSource, request.RekeyOf, leaderSignedStart, countRoom: false, replacesHeld: replacesHeld)
                                     ?? ((dkgPlaceTaken = FrostSessionStorage.DkgPlaceToTake(DkgSessionsBesideHeld(), dkgNow, request.LeaderAddress)) == null ? FrostSessionStorage.DkgFullRoomRefusal(DkgSessionsBesideHeld(), dkgNow, request.LeaderAddress) : null);
                             // Every re-key's place taken: a start by the leader holding its vault's turn takes the place of a
-                            // ceremony whose leader does not hold its own vault's turn, if there is one.
+                            // ceremony whose leader does not hold its own vault's turn, or else one of a leader that holds more of them.
                             else if (dkgLeaderRefusal == FrostSessionStorage.RekeyRoomFullReason && leaderSignedStart
                                 && VerifiedXCore.Bitcoin.Attestation.BtcVaultKeyService.HoldsTurn(request.RekeyOf, request.LeaderAddress, Globals.LastBlock?.Height ?? 0))
                                 dkgLeaderRefusal = FrostSessionStorage.DkgStartRefusal(DkgSessionsBesideHeld(), dkgNow, request.SessionId, request.Timestamp, request.LeaderAddress, dkgSource, request.RekeyOf, leaderSignedStart, countRoom: false, replacesHeld: replacesHeld)
-                                    ?? ((dkgPlaceTaken = FrostSessionStorage.RekeyPlaceToTake(DkgSessionsBesideHeld(), dkgNow)) == null ? FrostSessionStorage.RekeyRoomFullReason : null);
+                                    ?? ((dkgPlaceTaken = FrostSessionStorage.RekeyPlaceToTake(DkgSessionsBesideHeld(), dkgNow, request.LeaderAddress)) == null ? FrostSessionStorage.RekeyRoomFullReason : null);
                             if (dkgLeaderRefusal != null)
                             {
                                 // A copy of this very start, sent at the same moment, may have been opened since the check above.
@@ -1078,111 +1078,38 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 }));
                                 return;
                             }
-                            var superseded = FrostSessionStorage.SupersedeOwnDkgSessions(request.SmartContractUID, request.LeaderAddress, request.SessionId, leaderSignedStart);
+                            // Kept in one step with everything that can still refuse it (starts at once each passed the checks
+                            // above): its leader's record and places, its network's places, its room's, and the memory a place
+                            // counts for. The same leader
+                            // restarting supersedes its own stale sessions. A start refused here leaves nothing behind, so the
+                            // leader's own copy of it is taken when another copy of it was not.
+                            if (StartStepForTests is { } beforeNote) await beforeNote("before-note", request.SessionId);
+                            bool Settles(DKGSession kept) => SettleDkgPlace(dkgPlaceTaken, kept, request.LeaderAddress);
+                            var outcome = FrostSessionStorage.KeepDkgStart(session, Settles, dkgNow, out var superseded);
+                            // A copy with other content, unsigned and under this leader, that got here first: the signed start,
+                            // every check passed, takes its place.
+                            if (outcome == FrostSessionStorage.DkgKeep.HeldAlready && leaderSignedStart
+                                && FrostSessionStorage.ReplaceWithSignedStart(session, startBodyHash, Settles, dkgNow, out var overLeaderPlaces) is { } replaced)
+                                outcome = replaced ? FrostSessionStorage.DkgKeep.Kept : overLeaderPlaces ? FrostSessionStorage.DkgKeep.LeaderPlacesFull : FrostSessionStorage.DkgKeep.RoomFull;
+                            if (outcome != FrostSessionStorage.DkgKeep.Kept)
+                            {
+                                // The same start, a copy of which got here a moment earlier: answered as accepted.
+                                if (outcome is FrostSessionStorage.DkgKeep.HeldAlready or FrostSessionStorage.DkgKeep.LeaderRecordFull && await AnsweredAsAlreadyOpen()) return;
+                                var (status, reason) = outcome switch
+                                {
+                                    FrostSessionStorage.DkgKeep.UsedBefore => (StatusCodes.Status429TooManyRequests, FrostSessionStorage.DkgStartUsedReason),
+                                    FrostSessionStorage.DkgKeep.LeaderRecordFull => (StatusCodes.Status429TooManyRequests, FrostSessionStorage.DkgStartsOfLeaderFullReason),
+                                    FrostSessionStorage.DkgKeep.LeaderPlacesFull => (StatusCodes.Status429TooManyRequests, LeaderPlacesFullReason),
+                                    FrostSessionStorage.DkgKeep.RoomFull => (StatusCodes.Status429TooManyRequests, string.IsNullOrEmpty(request.RekeyOf) ? FrostSessionStorage.DkgRoomFullReason : FrostSessionStorage.RekeyRoomFullReason),
+                                    FrostSessionStorage.DkgKeep.LeaderSignedOneRuns => (StatusCodes.Status409Conflict, "This leader runs a ceremony for this UID that it signed in full; a start for it without that signature is not the leader's."),
+                                    _ => (StatusCodes.Status409Conflict, "Session already exists"),
+                                };
+                                context.Response.StatusCode = status;
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = reason }));
+                                return;
+                            }
                             if (superseded > 0)
                                 LogUtility.Log($"[FROST] DKG start for {request.SmartContractUID}: leader {request.LeaderAddress} restarted; superseded {superseded} stale session(s).", "FrostStartup.DKGStart.Started");
-
-                            // What this start keeps (its secret package and own commitment) is counted with every other
-                            // ceremony's state before the session is kept: starts are ceremonies' state too, and a start
-                            // under way here is counted for any other start until this request ends. A held session this
-                            // start replaces is neither counted nor dropped to make that room.
-                            if (FrostSessionStorage.MakeRoomForDkgState(session, 0, dkgNow, out var startTaken, starting: true, replaces: heldToReplace) is { } startRoom)
-                            {
-                                context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
-                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = startRoom }));
-                                return;
-                            }
-                            using var startReserved = startTaken; // the session's own state is counted once it is kept
-
-                            // The leader's room in the start record is judged again as the start is recorded: the check above
-                            // and this one can see the same room for starts arriving together.
-                            if (StartStepForTests is { } beforeNote) await beforeNote("before-note", request.SessionId);
-                            var startNoted = FrostSessionStorage.NoteDkgStart(request.SessionId, dkgNow, request.LeaderAddress, out var startRecordRefusal);
-                            if (startNoted && StartStepForTests is { } noted) await noted("noted", request.SessionId);
-                            if (startRecordRefusal != null)
-                            {
-                                if (await AnsweredAsAlreadyOpen()) return;
-                                context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
-                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = startRecordRefusal }));
-                                return;
-                            }
-                            if (!startNoted || !FrostSessionStorage.DKGSessions.TryAdd(request.SessionId, session))
-                            {
-                                // A copy with other content, unsigned and under this leader, that got here first: the signed start,
-                                // every check passed, takes its place.
-                                // Its leader's and its network's places are counted again with it, as for a start kept fresh below,
-                                // in one step with the swap and the room's settlement.
-                                var overLeaderPlaces = false;
-                                var replaced = leaderSignedStart
-                                    ? FrostSessionStorage.ReplaceWithSignedStart(session, startBodyHash, kept => SettleDkgPlace(dkgPlaceTaken, kept, request.LeaderAddress), dkgNow, out overLeaderPlaces)
-                                    : null;
-                                if (replaced != null)
-                                {
-                                    if (replaced == false)
-                                    {
-                                        context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
-                                        await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = overLeaderPlaces ? LeaderPlacesFullReason
-                                            : string.IsNullOrEmpty(request.RekeyOf) ? FrostSessionStorage.DkgRoomFullReason : FrostSessionStorage.RekeyRoomFullReason }));
-                                        return;
-                                    }
-
-                                    context.Response.StatusCode = StatusCodes.Status200OK;
-                                    await context.Response.WriteAsync(JsonConvert.SerializeObject(new
-                                    {
-                                        Success = true, Message = "DKG ceremony started with FROST Round 1 commitment generated", SessionId = request.SessionId,
-                                        SmartContractUID = request.SmartContractUID, ParticipantCount = request.ParticipantAddresses.Count, Threshold = request.RequiredThreshold, CommitmentGenerated = true
-                                    }, Formatting.Indented));
-                                    return;
-                                }
-                                // The same start, a copy of which got here a moment earlier: answered as accepted.
-                                if (await AnsweredAsAlreadyOpen()) return;
-                                // A copy of it noted a moment ago and not yet opened (it opens it in the next step): waited for a
-                                // moment and answered as accepted; asked again if it is still not open.
-                                if (!startNoted && FrostSessionStorage.DkgStartWasSeen(request.SessionId)
-                                    && !FrostSessionStorage.DKGSessions.ContainsKey(request.SessionId))
-                                {
-                                    if (StartStepForTests is { } waiting) await waiting("waiting-for-open", request.SessionId);
-                                    for (var wait = 0; wait < 20 && !FrostSessionStorage.DKGSessions.ContainsKey(request.SessionId); wait++) await Task.Delay(50);
-                                    if (await AnsweredAsAlreadyOpen()) return;
-                                    context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
-                                    await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "This start is being opened from a copy of it; ask again." }));
-                                    return;
-                                }
-                                context.Response.StatusCode = StatusCodes.Status409Conflict;
-                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new
-                                {
-                                    Success = false,
-                                    Message = "Session already exists"
-                                }));
-                                return;
-                            }
-
-                            // A start for this UID that got past the checks above while this one ran: the second kept sees the first.
-                            if (!FrostSessionStorage.KeepsItsPlaceAfterStart(session))
-                            {
-                                context.Response.StatusCode = StatusCodes.Status409Conflict;
-                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new
-                                {
-                                    Success = false,
-                                    Message = "This leader runs a ceremony for this UID that it signed in full; a start for it without that signature is not the leader's."
-                                }));
-                                return;
-                            }
-
-                            // Its leader's and its network's places, counted again now that it holds one (starts at once).
-                            if (!FrostSessionStorage.SettleLeaderPlaces(session, dkgNow))
-                            {
-                                context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
-                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = LeaderPlacesFullReason }));
-                                return;
-                            }
-
-                            if (!SettleDkgPlace(dkgPlaceTaken, session, request.LeaderAddress))
-                            {
-                                context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
-                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = string.IsNullOrEmpty(request.RekeyOf) ? FrostSessionStorage.DkgRoomFullReason : FrostSessionStorage.RekeyRoomFullReason }));
-                                return;
-                            }
 
                             LogUtility.Log($"[FROST] DKG ceremony started with real FROST crypto. Session: {request.SessionId}, " +
                                 $"ParticipantId: {myParticipantId}/{maxSigners}, MinSigners: {minSigners}", "FrostStartup.DKGStart.Started");
@@ -1476,9 +1403,16 @@ namespace VerifiedXCore.Bitcoin.FROST
                             return;
                         }
 
+                        if (session.IsCompleted)
+                        {
+                            context.Response.StatusCode = StatusCodes.Status409Conflict;
+                            await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = FrostCeremonyPostAuth.Settled }));
+                            return;
+                        }
+
                         // Round 2 is made once. Its shares are answered again to a coordinator that asks again; nothing
                         // posted a second time is stored or counts as the ceremony going on.
-                        if (!string.IsNullOrEmpty(session.Round2Secret) && !string.IsNullOrEmpty(session.GeneratedSharesJson))
+                        if (session.GeneratedSharesJson is { Length: > 0 } madeBefore && !string.IsNullOrEmpty(session.Round2Secret))
                         {
                             context.Response.StatusCode = StatusCodes.Status200OK;
                             await context.Response.WriteAsync(JsonConvert.SerializeObject(new
@@ -1487,7 +1421,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 Message = "Round 2 shares were generated before",
                                 SessionId = sessionId,
                                 SharesGenerated = true,
-                                GeneratedShares = session.GeneratedSharesJson
+                                GeneratedShares = madeBefore
                             }, Formatting.Indented));
                             return;
                         }
@@ -1527,7 +1461,14 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "Busy with this session; ask again." }));
                                 return;
                             }
-                            if (!string.IsNullOrEmpty(session.Round2Secret) && !string.IsNullOrEmpty(session.GeneratedSharesJson))
+                            if (session.IsCompleted)
+                            {
+                                round2Hold.Dispose();
+                                context.Response.StatusCode = StatusCodes.Status409Conflict;
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = FrostCeremonyPostAuth.Settled }));
+                                return;
+                            }
+                            if (session.GeneratedSharesJson is { Length: > 0 } madeMeanwhile && !string.IsNullOrEmpty(session.Round2Secret))
                             {
                                 round2Hold.Dispose(); // not held while a requester reads slowly (round 14)
                                 context.Response.StatusCode = StatusCodes.Status200OK;
@@ -1537,7 +1478,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                                     Message = "Round 2 shares were generated before",
                                     SessionId = sessionId,
                                     SharesGenerated = true,
-                                    GeneratedShares = session.GeneratedSharesJson
+                                    GeneratedShares = madeMeanwhile
                                 }, Formatting.Indented));
                                 return;
                             }
@@ -2372,13 +2313,14 @@ namespace VerifiedXCore.Bitcoin.FROST
                             await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "No such share" }));
                             return;
                         }
-                        session.Round1Commitments.TryGetValue(accuser, out var accuserCommitment);
-                        session.Round1Commitments.TryGetValue(myAddress, out var myCommitment);
+                        // By their hashes, which is all a finished ceremony keeps of the commitments.
+                        var accuserCommitment = FrostSessionStorage.CommitmentHashOf(session, accuser);
+                        var myCommitment = FrostSessionStorage.CommitmentHashOf(session, myAddress);
                         // The report's signature is checked within the sender's counts (FrostSignatureChecks): the accuser's key is public.
                         var revealRefusal = "Not a signed report of this share's recipient";
                         if (string.IsNullOrEmpty(accuserCommitment) || string.IsNullOrEmpty(myCommitment)
                             || !FrostSignatureChecks.Checked(FrostSignatureChecks.OfHeldSession(context, session.StartRemoteIp, session), accuser,
-                                FrostDkgBlame.AccusationMessage(sessionId, session.StartBodyHash, accuser, myAddress, accuserCommitment, myCommitment), signature, out revealRefusal, revealRefusal, session))
+                                FrostDkgBlame.AccusationMessageOf(sessionId, session.StartBodyHash, accuser, myAddress, accuserCommitment, myCommitment), signature, out revealRefusal, revealRefusal, session))
                         {
                             context.Response.StatusCode = revealRefusal == FrostSignatureChecks.Busy ? StatusCodes.Status429TooManyRequests : StatusCodes.Status403Forbidden;
                             await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = revealRefusal }));
@@ -4570,19 +4512,19 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// </summary>
         internal static (int Status, string Answer) ShareBatchAnswer(DKGSession session, string sessionId, string body, FrostSignatureChecks.Source? checks = null)
         {
+            // A finished session takes no more shares, and one that reported takes none either: reports (which
+            // a dealer answers with a share's sealing key) come only from a session that will never attest a
+            // key (fourth review, round 10). Judged first: a finished session's Round 2 secret is gone.
+            if (session.IsCompleted || session.Reported)
+            {
+                return (StatusCodes.Status409Conflict, JsonConvert.SerializeObject(new { Success = false, Message = FrostCeremonyPostAuth.Settled }));
+            }
             // Shares are taken only once this validator has made its Round 2 (it then holds every dealer's
             // commitment, and each share is checked against its dealer's before it is kept): one sent earlier
             // was kept unchecked and the real one dropped (fourth review, round 4).
             if (string.IsNullOrEmpty(session.Round2Secret))
             {
                 return (StatusCodes.Status409Conflict, JsonConvert.SerializeObject(new { Success = false, Message = "Shares are taken after this validator's Round 2." }));
-            }
-            // A finished session takes no more shares, and one that reported takes none either: reports (which
-            // a dealer answers with a share's sealing key) come only from a session that will never attest a
-            // key (fourth review, round 10).
-            if (session.IsCompleted || session.Reported)
-            {
-                return (StatusCodes.Status409Conflict, JsonConvert.SerializeObject(new { Success = false, Message = "This validator's shares for this session are settled." }));
             }
             var json = Newtonsoft.Json.Linq.JObject.Parse(body);
 
@@ -4862,8 +4804,8 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// </summary>
         /// <summary>The refusal of a start whose leader or network holds as many places as its cap, counted once it is kept.</summary>
         /// <summary>
-        /// Tests only: awaited at steps of a key ceremony start ("past-open-check", "before-note", "noted", "waiting-for-open"), with its
-        /// session id, so two starts of one ceremony can be run in a chosen order.
+        /// Tests only: awaited at steps of a key ceremony start ("past-open-check", "before-note"), with its session id, so two
+        /// starts of one ceremony can be run in a chosen order.
         /// </summary>
         internal static Func<string, string, Task>? StartStepForTests;
 
@@ -4948,6 +4890,7 @@ namespace VerifiedXCore.Bitcoin.FROST
 
                 if (finalizeError != FrostNative.SUCCESS || string.IsNullOrEmpty(groupPubkey))
                 {
+                    session.CouldNotFinish = true;
                     ErrorLogUtility.LogError($"FROST DKG Round 3 finalize failed. Error: {finalizeError}", "FrostStartup.TryFinalizeDKG");
                     return false;
                 }
@@ -4989,7 +4932,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                     }
                 }
 
-                if (!session.IsCompleted) return false;
+                if (session.CouldNotFinish = !session.IsCompleted) return false;
+                FrostSessionStorage.KeepOnlyTheResult(session, myAddr);
                 LogUtility.Log($"[FROST] DKG auto-finalized with real crypto! Address: {session.TaprootAddress}", "FrostStartup.TryFinalizeDKG");
                 return true;
             }

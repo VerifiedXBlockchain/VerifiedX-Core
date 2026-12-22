@@ -375,6 +375,11 @@ namespace VerifiedXCore.Bitcoin.Services
         ///
         /// <paramref name="preSignedAuths"/> (web wallet flow) holds one pre-signed leader authorization per attempt; the
         /// number given bounds the attempts.
+        ///
+        /// <paramref name="payPriorityFee"/> pays the fee that full validators ask a creation for (<see cref="DkgPriorityFee"/>), once and
+        /// only when the ceremony cannot do without them: a web wallet's owner signed it beforehand; without it, a creation this wallet
+        /// leads with its owner's key pays it from that owner's account. Once <paramref name="stillWanted"/> says the ceremony no longer
+        /// is (cancelled), no fee is paid and no further attempt is made.
         /// </summary>
         public static async Task<FrostDkgRun> CoordinateDKGCeremony(
             string ceremonyId,
@@ -386,12 +391,18 @@ namespace VerifiedXCore.Bitcoin.Services
             Func<int, string?>? participantShortfall = null,
             string? rekeyOf = null,
             Func<string>? newContractUid = null,
-            Func<Task<bool>>? payPriorityFee = null)
+            Func<Task<bool>>? payPriorityFee = null,
+            Func<bool>? stillWanted = null)
         {
             var run = new FrostDkgRun();
             var priorityFeeSent = false;
             if (!FrostLibraryGate.Ready) { run.Error = FrostLibraryGate.Unavailable; return run; }
             var leaderAddress = ownerAddress;
+            if (payPriorityFee == null && preSignedAuths is not { Count: > 0 } && rekeyOf == null)
+            {
+                var begunAt = Globals.LastBlock?.Height ?? 0;
+                payPriorityFee = () => DkgPriorityFee.PayFromThisWalletAsync(ownerAddress, begunAt);
+            }
             var attempts = preSignedAuths is { Count: > 0 }
                 ? Math.Min(PreSignedAttemptsFor(preSignedAuths.All(a => a.Coordinator != null)), preSignedAuths.Count)
                 : MaxDkgAttempts;
@@ -432,6 +443,12 @@ namespace VerifiedXCore.Bitcoin.Services
 
             for (int attempt = 1; attempt <= attempts; attempt++)
             {
+                // Cancelled: it runs no more. Run on, it held at each validator the place the owner's next ceremony, and its fee, are for.
+                if (stillWanted?.Invoke() == false)
+                {
+                    run.Error = "The ceremony was cancelled.";
+                    break;
+                }
                 participants = participants.Where(v => !run.Excluded.ContainsKey(v.ValidatorAddress)).ToList();
                 var running = sendWholeSet ? participants : participants.Where(v => !budgetLeftOut.ContainsKey(v.ValidatorAddress)).ToList();
                 var shortfall = ShortfallOf(running.Count);
@@ -488,7 +505,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 bool Breaches(int count) => ShortfallOf(count) != null;
                 var leftWithout = running.Count(p => !outcome.Failed.ContainsKey(p.ValidatorAddress)) + (participants.Count - running.Count);
                 if (askedForFee.Count > 0 && payPriorityFee != null && !priorityFeeSent && attempt < attempts
-                    && Breaches(leftWithout) && !Breaches(leftWithout + askedForFee.Count))
+                    && Breaches(leftWithout) && !Breaches(leftWithout + askedForFee.Count) && stillWanted?.Invoke() != false)
                 {
                     priorityFeeSent = true;
                     feePaid = await payPriorityFee();
