@@ -380,6 +380,38 @@ namespace VerifiedXCore.Tests
             Assert.All(calls, t => Assert.True(Pooled(t)));
         }
 
+        /// <summary>
+        /// A transaction that replaces its sender's pooled one, for a higher fee, names the same contract: it is not kept waiting
+        /// for that, and takes the other's place in the block. Another sender's then has the contract the replaced one named.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ATransactionThatReplacesAPooledOne_TakesItsPlaceInTheBlock(bool stored)
+        {
+            var prior = Globals.TXHeightRule4;
+            try
+            {
+                await Start();
+                Globals.TXHeightRule4 = Tip - 1; // nonces are enforced: a higher fee at the same nonce replaces
+                var (by, uid, free) = (Casters[0], NewUid(), NewUid());
+                var body = Plain(uid, by);
+                if (stored) Stored(uid, body, by);
+                var first = Paying(0.001M, stored ? Call("Transfer()", TransactionType.NFT_TX, uid, body, by, Casters[1].Address, ago: 900) : Mint(uid, body, by, ago: 900), by);
+                var second = Paying(0.002M, stored ? Call("Update()", TransactionType.NFT_TX, uid, Plain(uid, by, "second"), by, by.Address, ago: 100) : Mint(uid, Plain(uid, by, "second"), by, ago: 100), by);
+                var other = Mint(free, Plain(free, Casters[3]), Casters[3]);
+                foreach (var tx in new[] { first, second, other }) { tx.TransactionRating = TransactionRating.A; TransactionData.GetPool().InsertSafe(tx); }
+
+                var chosen = await Chosen();
+                Assert.Equal(Hashes(new[] { second, other }), Hashes(chosen));
+                Assert.False(Pooled(first));
+                var tip = Tip;
+                Assert.True(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null, chosen.ToArray())), false));
+                Assert.Equal(tip + 1, Tip);
+            }
+            finally { Globals.TXHeightRule4 = prior; }
+        }
+
         /// <summary>A mint whose code came to cost more than twice what it did when it was accepted is not taken for its place then: it waits, and is taken in its place by what it costs now.</summary>
         [Fact]
         public async Task CodeThatCostsMoreThanItDid_IsTakenByWhatItCostsNow()

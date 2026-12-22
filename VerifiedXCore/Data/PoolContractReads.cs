@@ -78,8 +78,20 @@ namespace VerifiedXCore.Data
             return true;
         }
 
-        /// <summary>Whether the block's rules would not take <paramref name="tx"/> beside those taken: read from its data, no code run.</summary>
+        /// <summary>
+        /// Whether the block's rules would not take <paramref name="tx"/> beside those taken: read from its data, no code run. One
+        /// that replaces a taken one (the same sender's, at its nonce, for a higher fee) takes its place: it is judged beside the others.
+        /// </summary>
         private bool Conflicts(Transaction tx)
+        {
+            var replaced = WalletService.ReplaceByFeeIsActive() ? _taken.Find(t => t.Nonce == tx.Nonce && t.FromAddress == tx.FromAddress && t.Fee < tx.Fee) : null;
+            if (replaced == null) return ConflictsWithTaken(tx);
+            Free(replaced);
+            try { return ConflictsWithTaken(tx); }
+            finally { Register(replaced); }
+        }
+
+        private bool ConflictsWithTaken(Transaction tx)
         {
             if (LedgerIntegrityRules.CreatedContractUid(tx, _height) is { } created && _created.Contains(created)) return true;
             if (LedgerIntegrityRules.RegisterNftStepInBlock(tx, _steps, _height, register: false) != null) return true;
@@ -102,13 +114,31 @@ namespace VerifiedXCore.Data
             if (conflicts && PrivateTransactionTypes.CutSender(tx) is { } sender) _left.Add(sender);
         }
 
+        /// <summary>What <paramref name="tx"/> had to itself in the block is free again. (What a taken one shares with it is freed too: the closing passes still judge that one.)</summary>
+        private void Free(Transaction tx)
+        {
+            if (LedgerIntegrityRules.CreatedContractUid(tx, _height) is { } created) _created.Remove(created);
+            var steps = new LedgerIntegrityRules.NftStepState();
+            LedgerIntegrityRules.RegisterNftStepInBlock(tx, steps, _height);
+            _steps.Moves.ExceptWith(steps.Moves);
+            _steps.Sales.ExceptWith(steps.Sales);
+            _steps.TokenVotes.ExceptWith(steps.TokenVotes);
+            _steps.TokenMints.ExceptWith(steps.TokenMints);
+            _steps.ValidatorSenders.ExceptWith(steps.ValidatorSenders);
+            var (key, moves, call) = TransactionData.ContractSiblingKey(tx);
+            if (key != null && call) _calls.Remove(key);
+            if (key != null && moves) _moves.Remove(key);
+        }
+
         /// <summary>The reads of <paramref name="tx"/>, judged next; settled when disposed, by whether it was then taken.</summary>
         public Reading Begin(Transaction tx) => new(this, tx);
 
-        /// <summary><paramref name="tx"/>, taken before, was replaced: its reads no longer take from the block's allowance.</summary>
+        /// <summary><paramref name="tx"/>, taken before, was replaced: its reads no longer take from the block's allowance, and nothing conflicts with it.</summary>
         public void Replaced(Transaction tx)
         {
+            if (!Active) return;
             if (_read.Remove(tx.Hash, out var read)) _used -= read.Units;
+            Free(tx);
         }
 
         /// <summary>The pass ends with <paramref name="chosen"/>: one that was taken and read and is left out again used this node's time for nothing.</summary>
