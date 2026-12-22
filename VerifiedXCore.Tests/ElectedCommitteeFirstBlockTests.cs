@@ -204,7 +204,7 @@ namespace VerifiedXCore.Tests
             return r;
         }
 
-        private VfxBlock Draft()
+        private VfxBlock Draft(Action<VfxBlock>? shape = null)
         {
             var height = Globals.LastBlock.Height + 1;
             var reward = new VfxTx { FromAddress = "Coinbase_BlkRwd", ToAddress = _producer.Address, TransactionType = TransactionType.TX, Timestamp = TimeUtil.GetTime(), Amount = 0.0M };
@@ -214,6 +214,7 @@ namespace VerifiedXCore.Tests
                 Height = height, Version = BlockVersionUtility.GetBlockVersion(height), PrevHash = Globals.LastBlock.Hash, Validator = _producer.Address, ChainRefId = "test-chain",
                 Transactions = new List<VfxTx> { reward }, Timestamp = TimeUtil.GetTime(), NumOfTx = 1, ValidatorAnswer = ProofUtility.ComputeVrf(_producer.Pub, height, Globals.LastBlock.Hash).ProofHash,
             };
+            shape?.Invoke(block);
             block.MerkleRoot = block.MerkleRootOf();
             block.Hash = block.GetBlockHash();
             block.ValidatorSignature = SignatureService.CreateSignature(block.Hash, _producer.Key, _producer.Pub);
@@ -381,6 +382,50 @@ namespace VerifiedXCore.Tests
 
             Assert.True(ConsensusCertificateVerifier.VerifyOrNotRequired(block));
             Assert.Equal(names == "this-block", ReferenceEquals(before, block.ConsensusCertificate)); // a sound one is left as it is
+        }
+
+        // ── A block no caster signs ────────────────────────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// From the height attestations name their chain, a caster signs only a block whose time its hash binds, which asks for
+        /// a hash on every transaction. A block whose reward transaction states none is its own hash and passes validation,
+        /// and no caster signs it: it is not taken at the fetch, from its producer or from a caster. Below that height the
+        /// casters sign it, and it is taken and committed.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ABlockWithATransactionThatStatesNoHash_IsTakenOnlyWhereACasterSignsIt(bool namedCommittee)
+        {
+            await StartAtAnElection(chain: true, namedCommittee, held: false);
+            var height = Globals.LastBlock.Height + 1;
+            var draft = Draft(b => b.Transactions[0].Hash = "");
+            Assert.Equal(draft.Hash, draft.GetBlockHash());
+            Assert.True(await BlockValidatorService.ValidateBlock(JsonConvert.DeserializeObject<VfxBlock>(JsonConvert.SerializeObject(draft))!, false, validateOnly: true));
+            var served = JsonConvert.SerializeObject(draft);
+            Globals.HttpClientFactory = new Node(served, (peer, hash) => !namedCommittee && hash == draft.Hash && peer >= 0 && peer < _peers.Count ? JsonConvert.SerializeObject(new[] { PeerSigns(peer, served) }) : "[]");
+
+            var (taken, fetched) = await ProofUtility.VerifyValAvailability(ProducerIp, _producer.Address, height);
+            NodeHttp.PeerHandlerForTests = new CasterAnswers(served);
+            VfxBlock? fromACaster;
+            try { fromACaster = await CasterBlockFetch.TryFetchBlockAsync(new Peers { PeerIP = "10.8.0.1", ValidatorAddress = _peers[0].Address }, height, _producer.Address); }
+            finally { NodeHttp.PeerHandlerForTests = null; }
+
+            Assert.Equal(!namedCommittee, taken);
+            Assert.Equal(!namedCommittee, fromACaster != null);
+            if (namedCommittee)
+            {
+                Assert.Null(AttestationGuard.SignFor(draft, out _)); // as every caster's guard answers
+                Assert.True(BlockcasterNode.CountsAgainstCandidate(Globals.NetworkValidators[_producer.Address], _producer.Address, height));
+                await BlockcasterNode.SettleAgreedRoundAsync(height, _producer.Address, _producer.Address, fetched, ProducerIp);
+                Assert.Equal(height - 1, Globals.LastBlock.Height);
+                // Passed over at the height on this caster, as a winner that served no block is.
+                var candidates = new List<Proof> { new Proof { Address = _producer.Address }, new Proof { Address = "the-next-producer" } };
+                Assert.Equal(new[] { "the-next-producer" }, BlockcasterNode.WithoutUndeliveredWinners(candidates, height).Select(p => p.Address));
+                return;
+            }
+            await BlockcasterNode.SettleAgreedRoundAsync(height, _producer.Address, _producer.Address, fetched, ProducerIp);
+            Assert.True(Globals.LastBlock.Height == height, string.Join(" | ", BlockDiagnostics.RollbackSnapshot().OrderByDescending(r => r.TimeUtc).Take(3).Select(r => $"{r.Location} {r.Message}")));
         }
 
         // ── A copy of the round's block that reaches this caster another way ─────────────────────────────────

@@ -1126,6 +1126,7 @@ namespace VerifiedXCore.Utilities
         /// the number of transactions it states is the number it carries (the count is under the hash its producer signs);
         /// its producer's signature over its hash holds (the signature is outside the hash, so a copy passed on can lose it
         /// and stay the same block: that is seen on the copy fetched, and blames nobody);
+        /// from the height attestations name their chain, it is one the signing guard signs for what it carries;
         /// it names a block before it (no block's hash is "0");
         /// it follows this node's tip, and it is not stamped ahead of this node's clock. These two depend on this node
         /// (<paramref name="dependsOnThisNode"/>), so they say nothing about the producer.
@@ -1137,6 +1138,10 @@ namespace VerifiedXCore.Utilities
                 return "states another number of transactions than it carries";
             if (!SignatureService.VerifySignature(block.Validator, block.Hash, block.ValidatorSignature))
                 return "is not signed by its producer";
+            // From the height attestations name their chain, a caster signs only a block whose time its hash binds
+            // (AttestationGuard.TimeIsBound, the signing guard's own check): no caster would sign any other, whatever it carries.
+            if (ConsensusMessageFormatter.NamesTheChainAt(block.Height) && !AttestationGuard.TimeIsBound(block))
+                return "is not one a caster signs: its time is not bound by its hash";
             if (block.PrevHash == "0")
                 return "names no block before it";
             dependsOnThisNode = true;
