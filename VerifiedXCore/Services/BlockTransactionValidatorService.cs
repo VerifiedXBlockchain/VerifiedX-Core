@@ -260,7 +260,7 @@ namespace VerifiedXCore.Services
                         tx.TransactionType == TransactionType.FTKN_TX ||
                         tx.TransactionType == TransactionType.TKNZ_TX ||
                         tx.TransactionType == TransactionType.SC_TX)
-                        await WalletContractWork.RunAsync(tx.ToAddress, async () =>
+                        await WalletContractWork.RunAsync(tx, tx.ToAddress, async () =>
                     {
                         SCLogUtility.Log($"SC TX Detected (TX): {tx.Hash}", "BlockTransactionValidatorService.ProcessIncomingTransactions()");
                         string function = "";
@@ -667,7 +667,7 @@ namespace VerifiedXCore.Services
                             // VBTCContractV2 table), then prune any contract this wallet no
                             // longer holds a claim on (startup-pass conditions, applied live).
                             foreach (var input in multiInputs)
-                                await WalletContractWork.RunAsync(tx.ToAddress, async () =>
+                                await WalletContractWork.RunAsync(tx, tx.ToAddress, async () =>
                             {
                                 try
                                 {
@@ -750,7 +750,7 @@ namespace VerifiedXCore.Services
                         // Ensure local contract records exist so the recipient's wallet can see this
                         // contract (balances live in state trei, but the wallet endpoints enumerate
                         // the local VBTCContractV2 table). Mirrors AccountData.RestoreAccount.
-                        await WalletContractWork.RunAsync(tx.ToAddress, async () =>
+                        await WalletContractWork.RunAsync(tx, tx.ToAddress, async () =>
                         {
                             try
                             {
@@ -1388,7 +1388,7 @@ namespace VerifiedXCore.Services
                     tx.TransactionType == TransactionType.FTKN_MINT ||
                     tx.TransactionType == TransactionType.FTKN_BURN ||
                     tx.TransactionType == TransactionType.TKNZ_TX)
-                    await WalletContractWork.RunAsync(tx.FromAddress, async () =>
+                    await WalletContractWork.RunAsync(tx, tx.FromAddress, async () =>
                 {
                     string scUID = "";
                     string function = "";
@@ -1552,7 +1552,7 @@ namespace VerifiedXCore.Services
                     }
                 });
                 if (tx.TransactionType == TransactionType.NFT_BURN)
-                    await WalletContractWork.RunAsync(tx.FromAddress, async () =>
+                    await WalletContractWork.RunAsync(tx, tx.FromAddress, async () =>
                 {
                     var scDataArray = JsonConvert.DeserializeObject<JArray>(tx.Data);
                     var scData = scDataArray[0];
@@ -1592,7 +1592,7 @@ namespace VerifiedXCore.Services
 
                                 var scUID = (string?)jobj["ContractUID"];
                                 if(scUID != null)
-                                    await WalletContractWork.RunAsync(account.Address, async () =>
+                                    await WalletContractWork.RunAsync(tx, account.Address, async () =>
                                 {
                                     var scStateTrei = SmartContractStateTrei.GetSmartContractState(scUID);
                                     if(scStateTrei != null)
@@ -1873,7 +1873,7 @@ namespace VerifiedXCore.Services
                         tx.TransactionType == TransactionType.FTKN_TX ||
                         tx.TransactionType == TransactionType.TKNZ_TX ||
                         tx.TransactionType == TransactionType.SC_TX)
-                        await WalletContractWork.RunAsync(tx.ToAddress, async () =>
+                        await WalletContractWork.RunAsync(tx, tx.ToAddress, async () =>
                     {
                         SCLogUtility.Log($"NFT TX Detected (TX): {tx.Hash}", "BlockTransactionValidatorService.ProcessIncomingReserveTransactions()");
                         string function = "";
@@ -2174,7 +2174,7 @@ namespace VerifiedXCore.Services
                             txdataMulti.InsertSafe(tx);
 
                             foreach (var input in multiInputs)
-                                await WalletContractWork.RunAsync(tx.ToAddress, async () =>
+                                await WalletContractWork.RunAsync(tx, tx.ToAddress, async () =>
                             {
                                 try
                                 {
@@ -2228,7 +2228,7 @@ namespace VerifiedXCore.Services
                                 txdata.InsertSafe(tx);
 
                                 // Ensure local contract records exist so the reserve wallet can see this contract.
-                                await WalletContractWork.RunAsync(tx.ToAddress, async () =>
+                                await WalletContractWork.RunAsync(tx, tx.ToAddress, async () =>
                                 {
                                     var scMainRec = AccountData.ReadForRestore(scStateTrei.ContractData);
                                     if (scMainRec?.Features?.Exists(x => x.FeatureName == FeatureName.TokenizationV2) == true)
@@ -2304,7 +2304,7 @@ namespace VerifiedXCore.Services
                     tx.TransactionType == TransactionType.FTKN_TX ||
                     tx.TransactionType == TransactionType.TKNZ_TX ||
                     tx.TransactionType == TransactionType.SC_TX)
-                    await WalletContractWork.RunAsync(tx.FromAddress, async () =>
+                    await WalletContractWork.RunAsync(tx, tx.FromAddress, async () =>
                 {
                     var scDataArray = JsonConvert.DeserializeObject<JArray>(tx.Data);
                     var scData = scDataArray[0];
@@ -2378,7 +2378,7 @@ namespace VerifiedXCore.Services
                                 ReserveAccount.SaveReserveAccount(account);
                             }
                             if (function == "CallBack()")
-                                await WalletContractWork.RunAsync(tx.FromAddress, async () =>
+                                await WalletContractWork.RunAsync(tx, tx.FromAddress, async () =>
                             {
                                 var callBackHash = (string?)jobj["Hash"];
                                 if (callBackHash != null)
@@ -2467,7 +2467,7 @@ namespace VerifiedXCore.Services
                                 }
                             }
                             if (function == "Recover()")
-                                await WalletContractWork.RunAsync(tx.FromAddress, async () =>
+                                await WalletContractWork.RunAsync(tx, tx.FromAddress, async () =>
                             {
                                 // Local cleanup: the recovery sweep re-owned this address's contracts
                                 // and vBTC balances in the state trei. Remove the seized wallet's local

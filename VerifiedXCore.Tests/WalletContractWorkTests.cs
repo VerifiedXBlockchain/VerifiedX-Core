@@ -28,6 +28,7 @@ namespace VerifiedXCore.Tests
     {
         private readonly bool _priorIgnoreNfts = Globals.IgnoreIncomingNFTs;
         private readonly int _priorTimeout = Globals.NFTTimeout;
+        private readonly int _priorMost = WalletContractWork.MostWaiting;
         private readonly V _here = NewKey();
         private readonly V _elsewhere = NewKey();
 
@@ -40,6 +41,7 @@ namespace VerifiedXCore.Tests
         public override void Dispose()
         {
             SmartContractMain.SmartContractData.CreateForTests = null;
+            WalletContractWork.MostWaiting = _priorMost;
             Drained().GetAwaiter().GetResult();
             Globals.IgnoreIncomingNFTs = _priorIgnoreNfts;
             Globals.NFTTimeout = _priorTimeout;
@@ -237,6 +239,100 @@ namespace VerifiedXCore.Tests
             for (var i = 0; i < 300 && SmartContractMain.SmartContractData.GetSmartContract(uid) == null; i++) await Task.Delay(100);
             Assert.NotNull(SmartContractMain.SmartContractData.GetSmartContract(uid));
             Assert.Equal(WalletContractWork.MostWaiting, ran); // the others all ran, the one left out did not
+        }
+
+        private static string Evolving(string uid, V minter, int state)
+        {
+            var body = VbtcTestContracts.BuildContractData(uid, minter.Address, new List<SmartContractFeatures>
+            {
+                new()
+                {
+                    FeatureName = FeatureName.Evolving,
+                    FeatureFeatures = Newtonsoft.Json.Linq.JArray.FromObject(new[]
+                    {
+                        new EvolvingFeature { EvolutionState = 1, Name = "one", Description = "first" },
+                        new EvolvingFeature { EvolutionState = 2, Name = "two", Description = "second" },
+                    }),
+                },
+            });
+            return state == 0 ? body : NEW29_ContractCodeTests.Body(NEW29_ContractCodeTests.Source(body).Replace("{*0}", "{*" + state + "}"));
+        }
+
+        private static void InTheWallet(string uid, string body) =>
+            SmartContractMain.SmartContractData.SaveSmartContract(SmartContractMain.GenerateSmartContractInMemory(body), null);
+
+        private static void OnTheChain(string uid, string body, V minter, V owner) =>
+            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei { SmartContractUID = uid, ContractData = body, MinterAddress = minter.Address, OwnerAddress = owner.Address, Nonce = 0 });
+
+        private static VfxTx On(string function, TransactionType type, string uid, string? body, V from, V to, long nonce = 0) => Signed(new VfxTx
+        {
+            ToAddress = to.Address, TransactionType = type,
+            Data = JsonConvert.SerializeObject(new[] { new { Function = function, ContractUID = uid, Data = body, ToAddress = to.Address, FromAddress = from.Address, NewEvoState = 2, Locators = "NA", MD5List = "NA" } }),
+        }, from, nonce);
+
+        /// <summary>
+        /// Blocks whose wallet work found no place: a contract burned here is gone from the wallet, one that evolved has the
+        /// state the chain has it in, one sent on is gone and one received is there, once the work before them is done.
+        /// </summary>
+        [Fact]
+        public async Task WorkThatFoundNoPlace_StillEndsAsTheChainHasIt()
+        {
+            await StartWithAnAddressHere();
+            string burned = NewUid(), evolved = NewUid(), sent = NewUid(), received = NewUid();
+            var (one, two) = (Evolving(evolved, Casters[0], 0), Evolving(evolved, Casters[0], 2));
+            Assert.NotEqual(one, two);
+            foreach (var (uid, body, minter, owner) in new[] { (burned, Plain(burned, _here), _here, _here), (evolved, one, Casters[0], _here), (sent, Plain(sent, _here), _here, _here), (received, Plain(received, Casters[1]), Casters[1], Casters[1]) })
+            {
+                OnTheChain(uid, body, minter, owner);
+                if (owner == _here) InTheWallet(uid, body);
+            }
+            string StateHeld() => JsonConvert.SerializeObject(SmartContractMain.SmartContractData.GetSmartContract(evolved)!.Features);
+            var before = StateHeld();
+
+            using var hold = new SemaphoreSlim(0);
+            using (WalletContractWork.BeginBlock()) await WalletContractWork.RunAsync("x", () => hold.WaitAsync(TimeSpan.FromSeconds(60)));
+            WalletContractWork.MostWaiting = 0; // that one runs, and nothing may wait behind it
+            await Apply(
+                On("Burn()", TransactionType.NFT_BURN, burned, null, _here, _here),
+                On("Transfer()", TransactionType.NFT_TX, sent, Plain(sent, _here), _here, _elsewhere, 1),
+                On("Evolve()", TransactionType.NFT_TX, evolved, two, Casters[0], _here),
+                On("Transfer()", TransactionType.NFT_TX, received, Plain(received, Casters[1]), Casters[1], _here));
+            Assert.Null(SmartContractStateTrei.GetSmartContractState(burned));
+            Assert.Equal(two, SmartContractStateTrei.GetSmartContractState(evolved)!.ContractData);
+            Assert.NotNull(SmartContractMain.SmartContractData.GetSmartContract(burned)); // its work found no place
+            WalletContractWork.MostWaiting = _priorMost;
+            hold.Release();
+            for (var i = 0; i < 300 && WalletContractWork.RunningForTests; i++) await Task.Delay(50);
+
+            Assert.Null(SmartContractMain.SmartContractData.GetSmartContract(burned));
+            Assert.Null(SmartContractMain.SmartContractData.GetSmartContract(sent));
+            Assert.NotNull(SmartContractMain.SmartContractData.GetSmartContract(received));
+            Assert.NotEqual(before, StateHeld());
+            Assert.Equal(JsonConvert.SerializeObject(AccountData.ReadForRestore(two).Features), StateHeld());
+        }
+
+        /// <summary>The stores are closed and opened again while a contract is being taken into the wallet: it is there afterwards, also where the work failed on it.</summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AContractTheStoresWereClosedOver_IsStillTakenIntoTheWallet(bool fails)
+        {
+            await StartWithAnAddressHere();
+            var uid = NewUid();
+            var body = Plain(uid, Casters[0]);
+            OnTheChain(uid, body, Casters[0], _here);
+            var tx = On("Transfer()", TransactionType.NFT_TX, uid, body, Casters[0], _here);
+            Task? closing = null;
+            await WalletContractWork.RunAsync(tx, _here.Address, async () =>
+            {
+                closing = Task.Run(() => { using (DbBackgroundWork.BeginClose()) { } });
+                for (var i = 0; i < 250 && !DbBackgroundWork.CloseRequested; i++) await Task.Delay(20);
+                if (fails) throw new ObjectDisposedException("a store");
+                SmartContractMain.SmartContractData.CreateSmartContract(body); // refused while the stores are being closed
+            });
+            await closing!;
+            for (var i = 0; i < 300 && WalletContractWork.RunningForTests; i++) await Task.Delay(50);
+            Assert.NotNull(SmartContractMain.SmartContractData.GetSmartContract(uid));
         }
 
         /// <summary>A fault in one contract's work is logged and the next one's runs.</summary>

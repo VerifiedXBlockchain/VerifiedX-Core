@@ -4,7 +4,10 @@ using System.Diagnostics;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using VerifiedXCore.Bitcoin.Models;
 using VerifiedXCore.Data;
+using VerifiedXCore.Models;
+using VerifiedXCore.Models.SmartContracts;
 using VerifiedXCore.Utilities;
 
 namespace VerifiedXCore.Services
@@ -16,23 +19,35 @@ namespace VerifiedXCore.Services
     /// order the blocks gave them, and a block's apply waits for its own pieces no longer than <see cref="BlockWaitMs"/> in
     /// all. An ordinary contract is read well within that, so the wallet has it when the block is applied, as before.
     ///
-    /// At most <see cref="MostWaiting"/> pieces wait. Past that a piece is left out and its address noted, and once the others
-    /// are done the address's local contracts are brought in line with the state.
+    /// At most <see cref="MostWaiting"/> pieces wait. Past that a piece is left out, its address and the contracts its
+    /// transaction names are noted, and once the others are done those are brought in line with the state: a burned contract
+    /// goes, an evolved one gets its state, one received is read and saved. So is what a piece that failed was about, or one
+    /// the stores' close came over, when they take no part of its work.
     /// </summary>
     internal static class WalletContractWork
     {
         /// <summary>The longest one block's apply waits for its pieces, all together.</summary>
         internal const int BlockWaitMs = 1_000;
 
-        /// <summary>The most pieces waiting; each may hold a transaction with a contract's code.</summary>
-        internal const int MostWaiting = 1_000;
+        /// <summary>The most pieces waiting; each may hold a transaction with a contract's code. (Tests lower it.)</summary>
+        internal static int MostWaiting = 1_000;
 
-        private sealed record Piece(Func<Task> Work, TaskCompletionSource Done);
+        /// <summary>
+        /// Work for the wallet address <paramref name="Address"/>: one transaction's, where <paramref name="Tx"/> is set; the
+        /// address's as a whole; or, where <paramref name="Contracts"/> is set, bringing those in line with the state.
+        /// </summary>
+        private sealed record Piece(string Address, Transaction? Tx, Dictionary<string, bool>? Contracts, Func<Task> Work, TaskCompletionSource Done);
 
         private static readonly object Gate = new();
         private static readonly Queue<Piece> Waiting = new();
-        private static readonly HashSet<string> LeftOut = new(StringComparer.Ordinal);
+
+        /// <summary>The addresses pieces were left out for, each with the contracts their transactions name: true for one a transaction burned.</summary>
+        private static readonly Dictionary<string, Dictionary<string, bool>> LeftOut = new(StringComparer.Ordinal);
         private static bool _running;
+
+        /// <summary>Whether any piece, or anything left out, is still to be done (tests).</summary>
+        internal static bool RunningForTests { get { lock (Gate) return _running; } }
+
         private static int _unfinished;
 
         /// <summary>What is left of the wait of the block being applied on this flow; null outside a block's apply.</summary>
@@ -57,15 +72,18 @@ namespace VerifiedXCore.Services
         /// block's pass (<see cref="BeginBlock"/>) returns when it is done, when the block has waited as long as it may, or at
         /// once where earlier pieces are still not done; outside one, when it is done. A fault in it is logged.
         /// </summary>
-        public static async Task RunAsync(string address, Func<Task> work)
+        public static Task RunAsync(string address, Func<Task> work) => RunAsync(null, address, work);
+
+        /// <summary>As <see cref="RunAsync(string, Func{Task})"/>, for what the transaction <paramref name="tx"/> did to the contracts it names.</summary>
+        public static async Task RunAsync(Transaction? tx, string address, Func<Task> work)
         {
-            var piece = new Piece(work, new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+            var piece = new Piece(address, tx, null, work, new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
             bool next;
             lock (Gate)
             {
                 if (Waiting.Count >= MostWaiting)
                 {
-                    LeftOut.Add(address);
+                    LeaveOut(piece);
                     return;
                 }
                 next = _unfinished == 0;
@@ -90,6 +108,17 @@ namespace VerifiedXCore.Services
             pass.LeftMs -= waited.ElapsedMilliseconds;
         }
 
+        /// <summary>Notes what <paramref name="piece"/> was about, to be brought in line with the state. Under <see cref="Gate"/>.</summary>
+        private static void LeaveOut(Piece piece)
+        {
+            if (string.IsNullOrEmpty(piece.Address)) return;
+            if (!LeftOut.TryGetValue(piece.Address, out var contracts)) LeftOut[piece.Address] = contracts = new Dictionary<string, bool>(StringComparer.Ordinal);
+            void Name(string uid, bool burned) => contracts[uid] = burned || contracts.GetValueOrDefault(uid);
+            foreach (var (uid, burned) in piece.Contracts ?? new Dictionary<string, bool>()) Name(uid, burned);
+            if (piece.Tx?.Data == null) return;
+            foreach (var uid in LedgerIntegrityRules.ReferencedContractUids(piece.Tx)) Name(uid, piece.Tx.TransactionType == TransactionType.NFT_BURN);
+        }
+
         /// <summary>Without the caller's flow: a piece is read within its own limits and by this node's clock, not the block's.</summary>
         private static void Start()
         {
@@ -111,35 +140,86 @@ namespace VerifiedXCore.Services
                             _running = false;
                             return;
                         }
-                        var address = LeftOut.First();
+                        var (address, contracts) = LeftOut.First();
                         LeftOut.Remove(address);
-                        piece = new Piece(() => BringInLineAsync(address), new TaskCompletionSource());
+                        piece = new Piece(address, null, contracts, () => BringInLineAsync(address, contracts), new TaskCompletionSource());
                         _unfinished++;
                     }
                 }
+                // A piece that a close of the stores came over may have had a step of its own refused.
+                var again = false;
                 try
                 {
                     // Not while the stores are being closed: the piece waits until they are open again.
-                    while (!await DbBackgroundWork.RunAsync(piece.Work).ConfigureAwait(false))
+                    while (!await DbBackgroundWork.RunAsync(async () => { try { await piece.Work().ConfigureAwait(false); } finally { again = DbBackgroundWork.CloseRequested; } }).ConfigureAwait(false))
                         await Task.Delay(250).ConfigureAwait(false);
                 }
                 catch (Exception ex)
                 {
+                    again |= piece.Contracts == null; // one that brings contracts in line and fails is not tried for ever
                     ErrorLogUtility.LogError($"A block's contract could not be applied to the wallet: {ex}", "WalletContractWork.RunWaitingAsync()");
                 }
                 finally
                 {
-                    lock (Gate) _unfinished--;
+                    lock (Gate)
+                    {
+                        if (again) LeaveOut(piece);
+                        _unfinished--;
+                    }
                     piece.Done.TrySetResult();
                 }
             }
         }
 
-        /// <summary>The local contracts of <paramref name="address"/> as the state has them: those sent on go, those missing are read and saved.</summary>
-        private static async Task BringInLineAsync(string address)
+        /// <summary>
+        /// The local contracts of <paramref name="address"/> as the state has them: those sent on or burned go, those missing are
+        /// read and saved, and of <paramref name="contracts"/> those that evolve get the state the chain has them in.
+        /// </summary>
+        private static async Task BringInLineAsync(string address, Dictionary<string, bool> contracts)
         {
+            var missing = new List<string>();
+            foreach (var (uid, burned) in contracts)
+            {
+                try
+                {
+                    var state = SmartContractStateTrei.GetSmartContractState(uid);
+                    var held = SmartContractMain.SmartContractData.GetSmartContract(uid);
+                    if (state == null)
+                    {
+                        if (burned) SmartContractMain.SmartContractData.DeleteSmartContract(uid);
+                    }
+                    else if (held == null)
+                    {
+                        missing.Add(uid);
+                        // Sent here by a reserve account and not final yet: the state's owner is still the sender.
+                        if (state.NextOwner == address)
+                            SmartContractMain.SmartContractData.SaveSmartContract(AccountData.ReadForRestore(state.ContractData), null);
+                    }
+                    else if (held.Features?.Exists(f => f.FeatureName == FeatureName.Evolving) == true)
+                    {
+                        held.Features = AccountData.ReadForRestore(state.ContractData).Features;
+                        SmartContractMain.SmartContractData.UpdateSmartContract(held);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    ErrorLogUtility.LogError($"Contract {uid} could not be brought in line with the state: {ex.Message}", "WalletContractWork.BringInLineAsync()");
+                }
+            }
             await StartupService.UpdateSCOwnership().ConfigureAwait(false);
             await AccountData.RestoreSmartContractsForAddress(address, onlyMissing: true).ConfigureAwait(false);
+            foreach (var uid in missing)
+                await FetchAssetsAsync(address, uid).ConfigureAwait(false);
+        }
+
+        /// <summary>The files of a contract this wallet has just been given, asked for as when its transfer is applied.</summary>
+        private static async Task FetchAssetsAsync(string address, string uid)
+        {
+            if (SmartContractMain.SmartContractData.GetSmartContract(uid) is not { } received || SmartContractStateTrei.GetSmartContractState(uid) is not { } state) return;
+            if (Globals.VBTCDefaultAssetOnly && received.Features?.Exists(f => f.FeatureName == FeatureName.TokenizationV2) == true)
+                await NFTAssetFileUtility.AssociateDefaultVBTCLogo(uid).ConfigureAwait(false);
+            else if (!string.IsNullOrEmpty(state.Locators) && state.Locators != "NA")
+                AssetQueue.CreateAssetQueueItem(uid, address, state.Locators, state.MD5List, await MD5Utility.GetAssetList(state.MD5List).ConfigureAwait(false), AssetQueue.TransferType.Download, true);
         }
     }
 }
