@@ -274,6 +274,30 @@ namespace VerifiedXCore.Tests
             Assert.Contains("already mined", again.Why);
         }
 
+        /// <summary>One held request that cannot be judged now (this node's fault, not a refusal) stays held, and those held after it are put back in the same pass.</summary>
+        [Fact]
+        public async Task AHeldRequestThatCannotBeJudgedNow_DoesNotKeepTheOthersFromBeingPutBack()
+        {
+            var vault = await CreateVault(H1 - 50, keyHolders: Signers);
+            await Start();
+            using var electrum = new FakeElectrum(("a", true, 1M));
+            string other = Guid.NewGuid().ToString("N") + ":1755000009", body = VbtcTestContracts.VaultContractData(Guid.NewGuid().ToString("N") + ":1755000009", Minter.Address, "bcrt1pother");
+            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei { SmartContractUID = other, ContractData = body, MinterAddress = Minter.Address, OwnerAddress = Minter.Address });
+            var (unjudged, next) = (RequestOf(Minter, other, 0.0002M), RequestOf(Minter, vault.Uid, 0.0003M));
+            foreach (var (tx, uid, mark) in new[] { (unjudged, other, "c"), (next, vault.Uid, "d") })
+                Assert.True(FrostSignedWithdrawalEvidence.Record(uid, tx.Hash, mark.PadLeft(64, mark[0]), new[] { $"{mark}{mark}:0" }));
+            Assert.Equal(2, SignedRequestCarry.Hold(new[] { new Block { Height = Tip + 20, Transactions = new List<VfxTx> { unjudged, next } } }));
+
+            VerifiedXCore.Models.SmartContracts.SmartContractMain.DecompileForTests = read => { if (read == body) throw new NodeStateFaultException("no verdict now"); };
+            try
+            {
+                Assert.Equal(new[] { next.Hash }, await SignedRequestCarry.ResubmitDueAsync());
+                Assert.Equal(new[] { next.Hash }, _sent);
+                Assert.Contains(SignedRequestCarry.Held(), h => h.TxHash == unjudged.Hash);
+            }
+            finally { VerifiedXCore.Models.SmartContracts.SmartContractMain.DecompileForTests = null; }
+        }
+
         /// <summary>
         /// The validator's side, from the height: a signed-for request past the age limit is no longer let go. It is kept
         /// in this node's mempool, proposed only when this node holds a share of its vault's key, mined in such a block,

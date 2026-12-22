@@ -2152,6 +2152,8 @@ namespace VerifiedXCore.Services
 
                         var mempool = TransactionData.GetPool();
 
+                        // The wallet reads the contracts it received behind the block, which waits for that only so long.
+                        using var walletContracts = WalletContractWork.BeginBlock();
                         if (block.Transactions.Count() > 0)
                         {
                             foreach (var localFromTransaction in block.Transactions)
@@ -2289,7 +2291,7 @@ namespace VerifiedXCore.Services
                                                     (AccountData.GetSingleAccount(recoveredTo) != null ||
                                                      ReserveAccount.GetReserveAccountSingle(recoveredTo) != null))
                                                 {
-                                                    await AccountData.RestoreSmartContractsForAddress(recoveredTo);
+                                                    await WalletContractWork.RunAsync(recoveredTo, () => AccountData.RestoreSmartContractsForAddress(recoveredTo));
                                                 }
                                             }
                                         }

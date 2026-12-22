@@ -720,7 +720,8 @@ namespace VerifiedXCore.Services
         /// The refusal VerifyTX's function dispatch gives a rewriting call (<see cref="ContractRewritingFunctions"/>) from
         /// an address that may not make it: Update() and Transfer() from anyone but the stored contract's owner, and the
         /// Evolve functions from anyone but its minter or to anyone but its owner; and any of them on a locked contract, or
-        /// Update() and Transfer() on one with a next owner assigned. The rules that read a contract body run
+        /// Update() and Transfer() on one with a next owner assigned. A Burn() too, which the vault and legacy vBTC rules read
+        /// the body for: from anyone but the owner, from a reserve account, or of a locked contract. The rules that read a contract body run
         /// before that dispatch, so this runs ahead of them and a call the dispatch refuses never has a body read for it.
         /// The call is read exactly as the dispatch reads it and the same stored record is checked, so the dispatch refuses
         /// every call this refuses: only which refusal comes first changes. Reads the contract's header, never its body.
@@ -757,7 +758,8 @@ namespace VerifiedXCore.Services
                 }
             }
             catch { }
-            if (function == null || !ContractRewritingFunctions.Contains(function)) return null;
+            if (function == null || (function != "Burn()" && !ContractRewritingFunctions.Contains(function))) return null;
+            if (function == "Burn()" && tx.FromAddress.StartsWith("xRBX")) return "A reserve account may not burn a smart contract.";
             var stored = SmartContractStateTrei.GetSmartContractHeader(uid!);
             if (stored == null) return null; // the dispatch refuses a missing contract itself
             // In the dispatch's order for each function; the locked and next-owner checks are the dispatch's too.
@@ -769,6 +771,8 @@ namespace VerifiedXCore.Services
                 "Transfer()" when tx.FromAddress != stored.OwnerAddress => "You are attempting to transfer a Smart contract you don't own.",
                 "Transfer()" when stored.IsLocked => "You are attempting to transfer a Smart contract that is locked.",
                 "Transfer()" when stored.NextOwner != null => "You are attempting to transfer a Smart contract that has a new owner assigned to it.",
+                "Burn()" when stored.IsLocked => "You are attempting to burn a Smart contract that is locked.",
+                "Burn()" when tx.FromAddress != stored.OwnerAddress => "You are attempting to burn a Smart contract you don't own.",
                 "Evolve()" when stored.IsLocked => "You are attempting to evolve a Smart contract that is locked.",
                 "Evolve()" when tx.FromAddress != stored.MinterAddress || tx.ToAddress != stored.OwnerAddress => "You are attempting to evolve a Smart contract you don't own.",
                 "Devolve()" when stored.IsLocked => "You are attempting to devolve a Smart contract that is locked.",
@@ -852,6 +856,26 @@ namespace VerifiedXCore.Services
                 ? "This UID is a vault key's; no contract is created under it."
                 : null;
         }
+
+        /// <summary>
+        /// Why the state refuses a creation whatever its body says: its UID is a watched vault's, another address's, a burned
+        /// contract's or an existing one's, each in the words of the rule that says so further on. No code is run: outside a
+        /// block it is asked before the body is read, so a creation overtaken by another of the same UID costs no read. Null for
+        /// none, and for any other transaction.
+        /// </summary>
+        public static string? CreationRefusedByState(Transaction tx, long height)
+        {
+            if (CreatedContractUid(tx, height) is not { } uid) return null;
+            if ((CreatedUidWasNeverWatched(tx, height) ?? CreatedUidIsNotAnothersVault(tx, height) ?? CreatedUidWasNeverBurned(tx, height)) is { } taken) return taken;
+            var vault = tx.TransactionType == TransactionType.VBTC_V2_CONTRACT_CREATE;
+            if ((!vault && !VerifiedContractCallTypes.Contains(tx.TransactionType)) || SmartContractStateTrei.GetSmartContractHeader(uid) == null) return null;
+            return vault ? VaultAlreadyMinted
+                : TransactionUtility.GetSCTXFunctionAndUID(tx).Item4 == "TokenDeploy()" ? ContractAlreadyDeployed : ContractAlreadyMinted;
+        }
+
+        public const string ContractAlreadyMinted = "This smart contract has already been minted.";
+        public const string ContractAlreadyDeployed = "This smart contract has already been deployed.";
+        public const string VaultAlreadyMinted = "This vBTC V2 smart contract has already been minted.";
 
         /// <summary>
         /// A vault is created once. What is kept outside a vault's state record (its withdrawals, its bridge locks) is
@@ -1018,14 +1042,14 @@ namespace VerifiedXCore.Services
         /// (VerifiedXCore.Trillium.ContractReadScope open). RunLimited: each run within ContractRunLimits.Contract (all but
         /// a block below Globals.ContractRunLimitsHeight).
         /// </summary>
-        private static readonly VerifiedXCore.Utilities.TwoGenerationCache<string, (long? ReadAt, bool Budgeted, bool RunLimited, (decimal Amount, string PayTo)? Royalty, bool Evolving, long Units)> _storedFeatureReads = new(16_384, StringComparer.Ordinal);
+        private static readonly VerifiedXCore.Utilities.TwoGenerationCache<string, (long? ReadAt, bool Budgeted, bool RunLimited, (decimal Amount, string PayTo)? Royalty, bool Evolving, VerifiedXCore.Trillium.ContractReadUnits Units)> _storedFeatureReads = new(16_384, StringComparer.Ordinal);
 
-        /// <summary>Tests only: forgets every stored body's features and every kept timeless verdict.</summary>
+        /// <summary>Tests only: forgets every stored body's features and everything kept of a body's text.</summary>
         internal static void ForgetStoredFeatureReads()
         {
             _storedFeatureReads.Clear();
             SmartContractMain.ForgetRefusedReads();
-            _timelessVerdicts.Clear();
+            _bodyFacts.Clear();
         }
 
         /// <summary>
@@ -1075,7 +1099,7 @@ namespace VerifiedXCore.Services
             var mark = ContractClock.HeightMark;
             var heightBefore = ContractClock.HeightNow();
             SmartContractMain? decompiled;
-            long units = 0;
+            VerifiedXCore.Trillium.ContractReadUnits units = default;
             try { decompiled = SmartContractMain.GenerateSmartContractInMemory(body, out units); }
             catch
             {
@@ -1317,21 +1341,33 @@ namespace VerifiedXCore.Services
         public static bool ContractCodeIsTimeless(string? body) => NotTimelessBecause(body) == null;
 
         /// <summary><see cref="ContractCodeIsTimeless(string?)"/> for a body whose digest (<see cref="BodyDigest"/>) the caller has.</summary>
-        public static bool ContractCodeIsTimeless(string? body, string digest) => NotTimelessBecause(body, conversionsArePure: false, clockAllowed: false, digest) == null;
+        public static bool ContractCodeIsTimeless(string? body, string digest) => !string.IsNullOrEmpty(body) && FactsOf(body, digest).NotTimeless == null;
 
         /// <summary>Why a body's code is not timeless; null when it is.</summary>
-        public static string? NotTimelessBecause(string? body) => NotTimelessBecause(body, conversionsArePure: false);
+        public static string? NotTimelessBecause(string? body) => string.IsNullOrEmpty(body) ? "it is empty" : FactsOf(body).NotTimeless;
 
         /// <summary>The SHA-256 of a body's text, in upper-case hex: the key the timeless verdicts and the stored features are kept by.</summary>
         public static string BodyDigest(string body) =>
             Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(body)));
 
         /// <summary>
-        /// The verdicts of <see cref="NotTimelessBecause(string?, bool, bool, string?)"/>, by body digest and mode. Decided from
-        /// the text alone, so the same for the same text on every node at every time; each caller (a vault check, a legacy
-        /// vBTC check, a rewrite's royalty) parsed the body again, also for a stranger's refused call.
+        /// What a body's text says by itself, with nothing run: why its code is not timeless (null when it is), the same with
+        /// the type conversions taken as pure too, and the same with the clock (dateProc) also allowed; and the units its
+        /// length costs each read (<see cref="VerifiedXCore.Trillium.ContractReadWork.TextUnits"/>). NeverRuns: it is no code,
+        /// or code that does not parse, so every read of it fails. TakesHeight: it declares the function its readers hand the chain's
+        /// height to (an evolving contract's).
         /// </summary>
-        private static readonly VerifiedXCore.Utilities.TwoGenerationCache<string, string?> _timelessVerdicts = new(16_384, StringComparer.Ordinal);
+        private sealed record BodyFacts(string? NotTimeless, string? NotTimelessWithConversions, string? NotClockOnly, long TextUnits, bool NeverRuns = false, bool TakesHeight = false);
+
+        /// <summary>
+        /// The facts of each body, by its digest. Decided from the text alone, so the same for the same text on every node at
+        /// every time; each caller (a vault check, a legacy vBTC check, a rewrite's royalty) parsed the body again, also for a
+        /// stranger's refused call.
+        /// </summary>
+        private static readonly VerifiedXCore.Utilities.TwoGenerationCache<string, BodyFacts> _bodyFacts = new(16_384, StringComparer.Ordinal);
+
+        /// <summary>The units a body's length costs each read of it (<see cref="VerifiedXCore.Trillium.ContractReadUnits"/>); 0 for none.</summary>
+        internal static long BodyTextUnits(string? body, string? digest = null) => string.IsNullOrEmpty(body) ? 0 : FactsOf(body, digest).TextUnits;
         /// <summary>Bodies parsed for a timeless verdict on this thread (tests).</summary>
         [ThreadStatic] internal static long TimelessParses;
 
@@ -1346,30 +1382,73 @@ namespace VerifiedXCore.Services
         /// Whether reading a body gives the same features whenever and wherever it runs, for <see cref="StoredFeatures"/>:
         /// as <see cref="ContractCodeIsTimeless"/>, with the type conversions taken as pure too. Changes no verdict.
         /// </summary>
-        private static bool FeaturesAreTimeless(string body, string? digest = null) => NotTimelessBecause(body, conversionsArePure: true, clockAllowed: false, digest) == null;
+        private static bool FeaturesAreTimeless(string body, string? digest = null) => FactsOf(body, digest).NotTimelessWithConversions == null;
 
         /// <summary>As <see cref="FeaturesAreTimeless"/>, with the clock (dateProc) as the one outside call allowed.</summary>
-        private static bool FeaturesAreClockOnly(string body, string? digest = null) => NotTimelessBecause(body, conversionsArePure: true, clockAllowed: true, digest) == null;
+        private static bool FeaturesAreClockOnly(string body, string? digest = null) => FactsOf(body, digest).NotClockOnly == null;
 
-        private static string? NotTimelessBecause(string? body, bool conversionsArePure, bool clockAllowed = false, string? digest = null)
+        /// <summary>
+        /// What the answer of reading <paramref name="body"/> outside a block depends on besides the code: nothing for code that
+        /// never runs, the chain height <paramref name="tip"/> for timeless code, that and this node's clock (to the second) for
+        /// code whose one outside call is the clock. Null when it may depend on more.
+        /// </summary>
+        internal static string? ReadDependsOn(string body, string digest, long tip)
         {
-            if (string.IsNullOrEmpty(body)) return "it is empty";
-            var key = $"{digest ?? BodyDigest(body)}|{(conversionsArePure ? 1 : 0)}{(clockAllowed ? 1 : 0)}";
-            if (_timelessVerdicts.TryGet(key, out var kept)) return kept;
-            var verdict = ParseNotTimelessBecause(body, conversionsArePure, clockAllowed);
-            _timelessVerdicts.Set(key, verdict);
-            return verdict;
+            if (string.IsNullOrEmpty(body)) return null;
+            var facts = FactsOf(body, digest);
+            return facts.NeverRuns ? "" : facts.NotTimelessWithConversions == null ? $"{tip}" : facts.NotClockOnly == null ? $"{tip}|{TimeUtil.GetTime()}" : null;
         }
 
-        private static string? ParseNotTimelessBecause(string body, bool conversionsArePure, bool clockAllowed)
+        /// <summary>
+        /// Whether a read of <paramref name="body"/> can answer otherwise later than it does now, or cost more: its code reads the
+        /// clock or anything else outside it, or is handed the chain's height.
+        /// </summary>
+        private static bool CodeCanChange(string body) => FactsOf(body) is { NeverRuns: false } facts && (facts.NotTimelessWithConversions != null || facts.TakesHeight);
+
+        /// <summary>
+        /// Whether judging <paramref name="tx"/> at <paramref name="height"/> runs code whose answer can change
+        /// (<see cref="CodeCanChange"/>): a body it carries, or the stored one of the contract it names where its call has that run
+        /// (a sale, a rewrite, an evolution, and the V1 check, which runs timeless code only). Then a producer may refuse what it
+        /// accepted before, at no fault of the rules that need no code (PoolContractReads). Nothing is run to tell.
+        /// </summary>
+        internal static bool ReadsCodeThatCanChange(Transaction tx, long height)
+        {
+            if (tx?.Data == null) return false;
+            try
+            {
+                if (CarriedContractBodies(tx.Data).Any(CodeCanChange)) return true;
+                var payload = SmartContractDeployBinding.ReadPayload(tx.Data, height);
+                if (string.IsNullOrEmpty(payload.ContractUID)
+                    || SmartContractStateTrei.GetSmartContractHeader(payload.ContractUID) is not { ContractData: { Length: > 0 } stored } || !CodeCanChange(stored)) return false;
+                return tx.TransactionType == TransactionType.NFT_SALE || ContractCodeIsTimeless(stored)
+                    || (payload.Function != null && (ContractRewritingFunctions.Contains(payload.Function) || EvolutionFunctions.Contains(payload.Function)));
+            }
+            catch { return true; }
+        }
+
+        private static BodyFacts FactsOf(string body, string? digest = null)
+        {
+            digest ??= BodyDigest(body);
+            if (_bodyFacts.TryGet(digest, out var kept)) return kept;
+            var facts = ParseFacts(body);
+            _bodyFacts.Set(digest, facts);
+            return facts;
+        }
+
+        private static BodyFacts ParseFacts(string body)
         {
             TimelessParses++;
+            long? textUnits = null;
+            BodyFacts All(string why, bool neverRuns = true) =>
+                new(why, why, why, textUnits ?? VerifiedXCore.Trillium.ContractReadWork.UnpackUnits(body, SmartContractUtility.MaxDecompressedContractBytes), neverRuns);
             try
             {
                 var text = System.Text.Encoding.Unicode.GetString(SmartContractUtility.Decompress(Convert.FromBase64String(body)));
-                if (text.TrimStart().StartsWith("#", StringComparison.Ordinal)) return "it is a console command, not code";
+                textUnits = VerifiedXCore.Trillium.ContractReadWork.TextUnits(text);
+                if (text.TrimStart().StartsWith("#", StringComparison.Ordinal)) return All("it is a console command, not code");
                 var tree = global::Trillium.Syntax.SyntaxTree.Parse(text, preventLoopsAndRecursion: true); // as the node parses it
-                if (tree.Diagnostics.Length > 0) return "it does not parse";
+                textUnits += VerifiedXCore.Trillium.ContractReadWork.SyntaxErrorUnits(tree.Diagnostics.Length);
+                if (tree.Diagnostics.Length > 0) return All("it does not parse");
                 var declared = new HashSet<string>(StringComparer.Ordinal);
                 var calls = new List<string>();
                 var pending = new Stack<global::Trillium.Syntax.SyntaxNode>();
@@ -1377,17 +1456,22 @@ namespace VerifiedXCore.Services
                 while (pending.Count > 0)
                 {
                     var node = pending.Pop();
-                    if (node is global::Trillium.Syntax.DoWhileStatementSyntax) return "it has a do-while loop";
+                    if (node is global::Trillium.Syntax.DoWhileStatementSyntax) return All("it has a do-while loop", neverRuns: false);
                     if (node is global::Trillium.Syntax.FunctionDeclarationSyntax function) declared.Add(function.Identifier.Text);
                     if (node is global::Trillium.Syntax.CallExpressionSyntax call) calls.Add(call.Identifier.Text);
                     foreach (var child in node.GetChildren())
                         pending.Push(child);
                 }
-                var outside = calls.FirstOrDefault(name => !declared.Contains(name) && !PureBuiltins.Contains(name)
-                    && !(conversionsArePure && TypeConversions.Contains(name)) && !(clockAllowed && name == "dateProc"));
-                return outside == null ? null : $"it calls {outside}()";
+                calls.RemoveAll(name => declared.Contains(name) || PureBuiltins.Contains(name));
+                // The name is the body's own text, and is kept with the verdict: no more of it than a name needs.
+                static string? Outside(string? name) => name == null ? null : $"it calls {(name.Length > 64 ? name[..64] + "..." : name)}()";
+                return new BodyFacts(
+                    Outside(calls.FirstOrDefault()),
+                    Outside(calls.FirstOrDefault(name => !TypeConversions.Contains(name))),
+                    Outside(calls.FirstOrDefault(name => !TypeConversions.Contains(name) && name != "dateProc")),
+                    textUnits.Value, TakesHeight: declared.Contains("DynamicEvolve"));
             }
-            catch { return "it cannot be read"; }
+            catch { return All("it cannot be read"); }
         }
 
         /// <summary>
@@ -1504,7 +1588,12 @@ namespace VerifiedXCore.Services
             using var budget = readLimits ? VerifiedXCore.Trillium.ContractReadBudget.Begin() : null;
             // What the budget counted, added to the block's carried-body read work as the judgment ends, however it ends
             // (disposed before the budget is). Read nowhere else: only these reads are counted (ContractReadWork).
-            using var counted = new CountsReadWork(budget);
+            // With it the length of every body, broken ones too: always at admission, in a block from
+            // ContractTextReadCountHeight.
+            using var counted = new CountsReadWork(budget, countsText: !inBlock || height >= Globals.ContractTextReadCountHeight);
+            // The bodies read so far cost more than VerifyTX lets one transaction's cost: refused as it would refuse them,
+            // before the next is read. A transaction holds many bodies, and each is up to a megabyte of text.
+            string? OverRoom() => inBlock ? CarriedReadOverBlockBudget(counted.Units, height) : CarriedReadOverAdmissionRoom(counted.Units, height);
             // Every spelling of the key the code that runs the body reads: always at admission, in a block from
             // ContractBodyKeySpellingHeight. Below it a block's bodies are found as they always were.
             var everySpelling = !inBlock || height >= Globals.ContractBodyKeySpellingHeight;
@@ -1515,10 +1604,21 @@ namespace VerifiedXCore.Services
                 // The fee is on the packed body: under the limits it is unpacked no further than the most characters it
                 // may have (two bytes each), so a small transaction cannot make every node unpack and read megabytes.
                 try { unpacked = limits ? SmartContractUtility.DecompressAtMost(Convert.FromBase64String(body), 2 * MaxContractBodyChars) : SmartContractUtility.Decompress(Convert.FromBase64String(body)); }
-                catch { continue; } // not a contract body: nothing ever runs it
+                catch // not a contract body: nothing ever runs it, but every reader unpacks it as far as this did
+                {
+                    counted.AddText(VerifiedXCore.Trillium.ContractReadWork.UnpackUnits(body, 2 * MaxContractBodyChars));
+                    if (OverRoom() is { } unpackedOverRoom) return unpackedOverRoom;
+                    continue;
+                }
                 if (unpacked == null)
+                {
+                    counted.AddText(VerifiedXCore.Trillium.ContractReadWork.UnpackUnits(body, 2 * MaxContractBodyChars));
                     return $"Contract code is too large: more than {MaxContractBodyChars} characters.";
+                }
                 text = System.Text.Encoding.Unicode.GetString(unpacked);
+                // Its length counts before anything reads through it.
+                counted.AddText(VerifiedXCore.Trillium.ContractReadWork.TextUnits(text));
+                if (OverRoom() is { } textOverRoom) return textOverRoom;
                 // A parser fault is a refusal, as in NotTimelessBecause: thrown, it left VerifyTX as an exception (which
                 // already made a block carrying it invalid, so validity is unchanged).
                 try
@@ -1530,18 +1630,26 @@ namespace VerifiedXCore.Services
                         return $"Contract code is too large: {text.Length} characters, at most {MaxContractBodyChars}.";
                     var tokens = limits ? global::Trillium.Syntax.SyntaxTree.ParseTokens(text).Length : 0;
                     if (tokens > MaxContractBodyTokens)
+                    {
+                        counted.AddText(tokens); // refused, and counted against its sender (admission)
                         return $"Contract code is too large: {tokens} tokens, at most {MaxContractBodyTokens}.";
+                    }
                     var tree = ParseContractBody(text); // as the node parses it
+                    counted.AddText(VerifiedXCore.Trillium.ContractReadWork.SyntaxErrorUnits(tree.Diagnostics.Length));
                     // Trillium stops reading code nested past its depth limit; such a body is refused rather than skipped
                     // as a parse error, so no later reader of it is the first to meet it.
                     if (limits && tree.Diagnostics.Any(d => d.Message == global::Trillium.Syntax.SyntaxTree.NestingTooDeepMessage))
                         return "Contract code is nested too deeply.";
                     // Every reader compiles the body, one with a syntax error too (it is compiled before the error stops
                     // it running): such a body's depth and compile work are bounded before it is passed over.
+                    // Not run here, it left nothing in the budget: the one compile each reader does is counted with its length.
                     if (tree.Diagnostics.Length > 0)
                     {
-                        if (readLimits && CompileRefusal(tree.Root) is { } brokenRefusal)
+                        long brokenCompileWork = 0;
+                        if (readLimits && CompileRefusal(tree.Root, out brokenCompileWork) is { } brokenRefusal)
                             return brokenRefusal;
+                        counted.AddText(brokenCompileWork);
+                        if (OverRoom() is { } brokenOverRoom) return brokenOverRoom;
                         continue;
                     }
                     // Without loops or recursion, a chain of calls is what deepens the evaluator's stack and a fan of them
@@ -1594,6 +1702,7 @@ namespace VerifiedXCore.Services
                         return $"Contract code costs more to run than a contract may: {stopped}";
                     if (iconRule && TokenIconFormat.ContractRefusal(read) is { } badIcon)
                         return badIcon;
+                    if (OverRoom() is { } readOverRoom) return readOverRoom;
                 }
                 catch (Exception ex)
                 {
@@ -1612,17 +1721,37 @@ namespace VerifiedXCore.Services
         /// </summary>
         public const int CarriedBodyReads = 4;
 
-        /// <summary>Adds what a carried-body read's budget counted, for each of its reads (<see cref="CarriedBodyReads"/>), to the open ContractReadWork scopes when disposed.</summary>
-        private readonly struct CountsReadWork : IDisposable
+        /// <summary>
+        /// Adds what the carried bodies cost to read, for each of their reads (<see cref="CarriedBodyReads"/>), to the open
+        /// ContractReadWork scopes when disposed: what the budget counted and, where text counts, the length of every body
+        /// (<see cref="AddText"/>) and the text the runs worked through.
+        /// </summary>
+        private sealed class CountsReadWork : IDisposable
         {
             private readonly VerifiedXCore.Trillium.ContractReadBudget? _budget;
-            public CountsReadWork(VerifiedXCore.Trillium.ContractReadBudget? budget) => _budget = budget;
+            private readonly bool _countsText;
+            private long _text;
+
+            public CountsReadWork(VerifiedXCore.Trillium.ContractReadBudget? budget, bool countsText) { _budget = budget; _countsText = countsText; }
+
+            public void AddText(long units) => _text = VerifiedXCore.Trillium.ContractReadWork.Add(_text, units);
+
+            /// <summary>The units counted so far, for each of the reads; 0 where the read limits do not hold.</summary>
+            public long Units
+            {
+                get
+                {
+                    if (_budget == null) return 0;
+                    var once = VerifiedXCore.Trillium.ContractReadUnits.Of(_budget, _text).Counted(_countsText);
+                    return once > long.MaxValue / CarriedBodyReads ? long.MaxValue : once * CarriedBodyReads;
+                }
+            }
+
             public void Dispose()
             {
                 if (_budget == null) return;
-                var spent = _budget.Spent;
-                var once = VerifiedXCore.Trillium.ContractReadWork.UnitsOf(spent.CompileWork, spent.CallWork, spent.Steps);
-                VerifiedXCore.Trillium.ContractReadWork.Note(once > long.MaxValue / CarriedBodyReads ? long.MaxValue : once * CarriedBodyReads);
+                VerifiedXCore.Trillium.ContractReadWork.Note(Units);
+                _budget.BodyText = _text;
             }
         }
 
@@ -1641,9 +1770,11 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>Why compiling the body costs more than <see cref="ContractBodyAllowed"/> allows; null when it does not.</summary>
-        private static string? CompileRefusal(global::Trillium.Syntax.SyntaxNode root)
+        private static string? CompileRefusal(global::Trillium.Syntax.SyntaxNode root) => CompileRefusal(root, out _);
+
+        private static string? CompileRefusal(global::Trillium.Syntax.SyntaxNode root, out long compileWork)
         {
-            var (syntaxDepth, compileWork) = ContractCompileCost(root);
+            (var syntaxDepth, compileWork) = ContractCompileCost(root);
             if (syntaxDepth > MaxContractSyntaxDepth)
                 return "Contract code is nested too deeply.";
             if (compileWork > MaxContractCompileWork)
@@ -2002,10 +2133,21 @@ namespace VerifiedXCore.Services
             var payload = SmartContractDeployBinding.ReadPayload(tx.Data, height);
             if (payload.Function != null && VbtcV1OnlyFunctions.Contains(payload.Function))
                 return VbtcV1RetiredMessage;
-            if (!string.IsNullOrEmpty(payload.ContractUID) && VBTCService.IsVbtcV1ContractHeader(SmartContractStateTrei.GetSmartContractHeader(payload.ContractUID)))
+            if (!string.IsNullOrEmpty(payload.ContractUID) && !WatchedVaultNeedsNoV1Read(payload.ContractUID, height)
+                && VBTCService.IsVbtcV1ContractHeader(SmartContractStateTrei.GetSmartContractHeader(payload.ContractUID)))
                 return VbtcV1RetiredMessage;
             return null;
         }
+
+        /// <summary>
+        /// From <see cref="Globals.ContractTextReadCountHeight"/> a vault the chain watches is not read to tell whether it is a
+        /// V1 contract. It never is one: its creation was accepted with the TokenizationV2 feature and no other
+        /// (<see cref="VbtcV2DkgAttestation"/>), and a vault's code never changes (<see cref="VaultCodeUnchanged"/>). So a
+        /// transfer, lock or withdrawal of it takes none of the block's counted read work, and none is left out of a block for
+        /// that. (Whether it is a V2 vault, and an S3C one, is asked without counting, and kept: VBTCService.IsVbtcV2Contract.)
+        /// </summary>
+        private static bool WatchedVaultNeedsNoV1Read(string uid, long height) =>
+            height >= Globals.ContractTextReadCountHeight && VerifiedXCore.Bitcoin.Attestation.BtcAttestBalance.IsAttestedVault(uid);
 
         /// <summary>
         /// From Globals.VbtcV1RetirementHeight a Mint() whose body declares the V1 Tokenization feature is refused. Decompiles
@@ -2569,13 +2711,27 @@ namespace VerifiedXCore.Services
         /// <see cref="Globals.StoredReadOncePerBlockHeight"/> the body with digest <paramref name="bodyDigest"/> counts once in a
         /// block when its answer is kept (<paramref name="onceKey"/>, with <paramref name="answer"/>; ContractReadWork.NoteFirstRead):
         /// a later read there takes the answer and runs nothing. A read whose answer is not kept (a sale's) counts every time.
+        /// The body's length counts with its runs from <see cref="Globals.ContractTextReadCountHeight"/>, and always outside a
+        /// block (admission).
         /// </summary>
-        internal static void CountStoredRead(long units, string? onceKey = null, object? answer = null)
+        internal static void CountStoredRead(VerifiedXCore.Trillium.ContractReadUnits read, string? onceKey = null, object? answer = null)
         {
-            if (units <= 0 || VerifiedXCore.Trillium.ContractReadScope.Height is not long height || height < Globals.StoredBodyReadCountHeight) return;
+            if (VerifiedXCore.Trillium.ContractReadScope.Height is not long height || height < Globals.StoredBodyReadCountHeight) return;
+            var units = read.Counted(text: ContractClock.BlockHeight == null || height >= Globals.ContractTextReadCountHeight);
+            if (units <= 0) return;
             if (onceKey != null && height >= Globals.StoredReadOncePerBlockHeight) VerifiedXCore.Trillium.ContractReadWork.NoteFirstRead(onceKey, units, answer);
             else VerifiedXCore.Trillium.ContractReadWork.Note(units);
         }
+
+        /// <summary>
+        /// Counts a stored body the V1 check only parsed (its code is not timeless, so it is not run to ask), by its length, once
+        /// in a block (<see cref="CountStoredRead"/>).
+        /// </summary>
+        internal static void CountParsedOnly(string body, string bodyDigest) =>
+            CountStoredRead(new VerifiedXCore.Trillium.ContractReadUnits(0, BodyTextUnits(body, bodyDigest)), ParsedKey(bodyDigest), false);
+
+        /// <summary>The key a block keeps a parsed-only body under (<see cref="CountParsedOnly"/>).</summary>
+        private static string ParsedKey(string bodyDigest) => "text|" + bodyDigest;
 
         /// <summary>Whether a stored read judged now is read once in its block (<see cref="Globals.StoredReadOncePerBlockHeight"/>).</summary>
         internal static bool StoredReadOnce() =>
@@ -2609,6 +2765,7 @@ namespace VerifiedXCore.Services
             {
                 using var work = VerifiedXCore.Trillium.ContractReadWork.Begin();
                 using var reads = VerifiedXCore.Trillium.ContractReadScope.Begin(height);
+                using var asInItsBlock = ContractClock.BlockHeight == null ? ContractClock.ForBlock(null, height) : null; // counted as a block's, not as admission's
                 RoyaltyUnchangedByRewrite(tx, height);
                 EvolutionNeedsAnEvolvingContract(tx, height);
                 VbtcV1Frozen(tx, height);                                       // reads a named contract's stored code to tell a V1 one
@@ -2644,12 +2801,38 @@ namespace VerifiedXCore.Services
                 if (tx.TransactionType == TransactionType.NFT_SALE) return true;
                 var payload = SmartContractDeployBinding.ReadPayload(tx.Data, height);
                 // From StoredBodyReadCountHeight one naming a stored contract may read its code to tell a V1 contract (VbtcV1Frozen).
-                if (height >= Globals.StoredBodyReadCountHeight && height >= Globals.VbtcV1RetirementHeight && !string.IsNullOrEmpty(payload.ContractUID)) return true;
+                if (height >= Globals.StoredBodyReadCountHeight && height >= Globals.VbtcV1RetirementHeight && !string.IsNullOrEmpty(payload.ContractUID)
+                    && !WatchedVaultNeedsNoV1Read(payload.ContractUID, height)) return true;
                 var function = payload.Function;
                 return function != null && (ContractRewritingFunctions.Contains(function) || EvolutionFunctions.Contains(function));
             }
             catch { return true; }
         }
+
+        /// <summary>
+        /// Whether judging <paramref name="tx"/> runs contract code in the dispatch by its function too, not only in the rules
+        /// before it: a creation's body, a sold contract's, and that of a V1 vBTC contract whose coins move. None of these waits
+        /// on the network there.
+        /// </summary>
+        internal static bool DispatchReadsContractCode(Transaction tx, long height)
+        {
+            if (tx?.Data == null) return false;
+            if (tx.TransactionType == TransactionType.NFT_SALE || CreatedContractUid(tx, height) != null) return true;
+            return SmartContractDeployBinding.ReadPayload(tx.Data, height).Function is "TransferCoin()" or "TransferCoinMulti()";
+        }
+
+        /// <summary>Whether the dispatch asks of the contracts <paramref name="tx"/> names whether they are vBTC V2 vaults.</summary>
+        internal static bool DispatchAsksWhetherVaults(Transaction tx, long height) =>
+            tx.TransactionType.ToString().StartsWith("VBTC_V2_", StringComparison.Ordinal)
+            || (tx.Data != null && SmartContractDeployBinding.ReadPayload(tx.Data, height).Function == "TransferVBTCV2()");
+
+        /// <summary>The contracts <paramref name="tx"/> names whose code this node has yet to read to tell whether they are vBTC V2 vaults.</summary>
+        internal static List<SmartContractHeader> VaultChecksToRead(Transaction tx) =>
+            tx?.Data == null || VerifiedXCore.Privacy.PrivateTransactionTypes.IsPrivateTransaction(tx.TransactionType)
+                || VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType)
+                ? new List<SmartContractHeader>()
+                : ReferencedContractUids(tx).Select(SmartContractStateTrei.GetSmartContractHeader)
+                    .Where(header => header != null && !string.IsNullOrEmpty(header.ContractData) && !VBTCService.VaultAnswerKept(header)).ToList()!;
 
         /// <summary>
         /// From <see cref="Globals.StoredReadOncePerBlockHeight"/>, for the producer's pass over its pool: whether judging
@@ -2667,7 +2850,8 @@ namespace VerifiedXCore.Services
                 var payload = SmartContractDeployBinding.ReadPayload(tx.Data, height);
                 if (payload.Function != null && (ContractRewritingFunctions.Contains(payload.Function) || EvolutionFunctions.Contains(payload.Function))) return false;
                 return !string.IsNullOrEmpty(payload.ContractUID) && SmartContractStateTrei.GetSmartContractHeader(payload.ContractUID) is { ContractData: { Length: > 0 } body }
-                    && VerifiedXCore.Trillium.ContractReadWork.IsCounted(V1ReadKey(BodyDigest(body)));
+                    && BodyDigest(body) is var digest
+                    && (VerifiedXCore.Trillium.ContractReadWork.IsCounted(V1ReadKey(digest)) || VerifiedXCore.Trillium.ContractReadWork.IsCounted(ParsedKey(digest)));
             }
             catch { return false; }
         }
@@ -2684,6 +2868,24 @@ namespace VerifiedXCore.Services
             height >= Globals.ContractBlockReadBudgetHeight && units > Globals.MaxBlockContractReadWork / 10 * 9
                 ? $"{CarriedReadOverBudget}: {units} units, at most {Globals.MaxBlockContractReadWork / 10 * 9} for one transaction to be admitted (a block's producer takes nine tenths of {Globals.MaxBlockContractReadWork})."
                 : null;
+
+        /// <summary>
+        /// At admission: why <paramref name="tx"/>, whose carried bodies counted <paramref name="carried"/> units, would never be
+        /// taken into a block with the stored code its judgment reads (<see cref="CarriedReadOverAdmissionRoom"/>), or null.
+        /// Compared with its carried bodies alone, a rewrite that fits by itself and not with the body it replaces was admitted,
+        /// and was verified again for every block until it aged out. <paramref name="units"/> is what a producer counts for it
+        /// (<see cref="WithinContractReadBudget"/>).
+        /// </summary>
+        internal static string? BlockReadRefusal(Transaction tx, long carried, long height, out long units)
+        {
+            units = carried;
+            if (height >= Globals.ContractBlockReadBudgetHeight && height >= Globals.StoredBodyReadCountHeight)
+            {
+                using var asInABlock = VerifiedXCore.Trillium.ContractReadWork.BeginBlock(); // each stored body once
+                units = VerifiedXCore.Trillium.ContractReadWork.Add(carried, StoredReadUnitsAsJudged(tx, height));
+            }
+            return CarriedReadOverAdmissionRoom(units, height);
+        }
 
         /// <summary>
         /// From <see cref="Globals.ContractBlockReadBudgetHeight"/>: why carried-body read work of <paramref name="units"/>
@@ -2777,25 +2979,27 @@ namespace VerifiedXCore.Services
         /// the owner before the block, so an owner's Transfer() to B and its own M_Sale_Start to an accomplice both passed
         /// in one block: B then owned an NFT locked into the sale A set up, at A's price. Honest blocks never pair them: a
         /// transfer or burn needs the contract unlocked, and a sale's completion or cancel needs it locked.
+        /// With <paramref name="register"/> false it is only asked: <paramref name="state"/> stays as it is.
         /// </summary>
-        public static string? RegisterNftStepInBlock(Transaction tx, NftStepState state, long height)
+        public static string? RegisterNftStepInBlock(Transaction tx, NftStepState state, long height, bool register = true)
         {
+            bool First(HashSet<string> taken, string key) => register ? taken.Add(key) : !taken.Contains(key);
             // From CsReportV3RulesHeight one registration or heartbeat per sender in a block: each is judged against the
             // blocks before it (TransactionValidatorService.ValidatorTxRateRefusal), so a block could carry any number from
             // one address, each rewriting the epoch's signer-set row.
             if (height >= Globals.CsReportV3RulesHeight
                 && (tx.TransactionType == TransactionType.VBTC_V2_VALIDATOR_REGISTER || tx.TransactionType == TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT))
-                return state.ValidatorSenders.Add(tx.FromAddress ?? "") ? null : $"{ValidatorTxTwiceInBlock}: {tx.FromAddress}";
+                return First(state.ValidatorSenders, tx.FromAddress ?? "") ? null : $"{ValidatorTxTwiceInBlock}: {tx.FromAddress}";
             // From VoteTopicRulesHeight one TokenVoteTopicCast() per (holder, topic) in a block: each was judged against
             // the votes stored before the block, and the apply counts every one, so two raised the tally by two while one
             // vote row was kept.
             if (height >= Globals.VoteTopicRulesHeight && TokenVoteKey(tx, height) is { } voteKey)
-                return state.TokenVotes.Add(voteKey) ? null : $"{TokenVotedTwiceInBlock}: {voteKey.Replace('\u001d', '/')}";
+                return First(state.TokenVotes, voteKey) ? null : $"{TokenVotedTwiceInBlock}: {voteKey.Replace('\u001d', '/')}";
             // From TokenMintRulesHeight one TokenMint() per contract in a block: each is judged against the supply and
             // balance before the block, so a second could overflow at apply after the first (balance written, supply not).
             if (height >= Globals.TokenMintRulesHeight && ContractFunctionTypes.Contains(tx.TransactionType)
                 && DispatchedCall(tx.Data, height) is { Function: "TokenMint()", ContractUID: { Length: > 0 } mintedUid })
-                return state.TokenMints.Add(mintedUid) ? null : $"{TokenMintedTwiceInBlock}: {mintedUid}";
+                return First(state.TokenMints, mintedUid) ? null : $"{TokenMintedTwiceInBlock}: {mintedUid}";
             var moveOrSale = height >= Globals.PathAuditRulesHeight;
             var oneMove = height >= Globals.OneMovePerContractHeight;
             if (!moveOrSale && !oneMove) return null;
@@ -2814,7 +3018,7 @@ namespace VerifiedXCore.Services
             // before the block, so an owner's second Transfer() (or a Burn()) undid a confirmed one. The type-pair check
             // in ValidateBlock missed pairs such as FTKN_TX beside FTKN_BURN.
             if (!isSale && oneMove && state.Moves.Contains(uid)) return $"{NftMovedTwiceInBlock}: {uid}";
-            (isSale ? state.Sales : state.Moves).Add(uid);
+            if (register) (isSale ? state.Sales : state.Moves).Add(uid);
             return null;
         }
 

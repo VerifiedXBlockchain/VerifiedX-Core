@@ -255,6 +255,7 @@ namespace VerifiedXCore.Models.SmartContracts
 
         private static async Task EvolveNFTAsync(Transaction tx)
         {
+            using var budget = VerifiedXCore.Trillium.ContractReadBudget.Begin(); // the call's body, within one read's budget
             try { await EvolveNFTCore(tx); }
             catch (Exception ex) { ErrorLogUtility.LogError(ex.ToString(), "EvolvingFeature.EvolveNFT()"); }
         }
@@ -331,6 +332,7 @@ namespace VerifiedXCore.Models.SmartContracts
 
         private static async Task DevolveNFTAsync(Transaction tx)
         {
+            using var budget = VerifiedXCore.Trillium.ContractReadBudget.Begin(); // the call's body, within one read's budget
             try { await DevolveNFTCore(tx); }
             catch (Exception ex) { ErrorLogUtility.LogError(ex.ToString(), "EvolvingFeature.DevolveNFT()"); }
         }
@@ -409,6 +411,7 @@ namespace VerifiedXCore.Models.SmartContracts
 
         private static async Task EvolveToSpecificStateNFTAsync(Transaction tx)
         {
+            using var budget = VerifiedXCore.Trillium.ContractReadBudget.Begin(); // the call's body, within one read's budget
             try { await EvolveToSpecificStateNFTCore(tx); }
             catch (Exception ex) { ErrorLogUtility.LogError(ex.ToString(), "EvolvingFeature.EvolveToSpecificStateNFT()"); }
         }

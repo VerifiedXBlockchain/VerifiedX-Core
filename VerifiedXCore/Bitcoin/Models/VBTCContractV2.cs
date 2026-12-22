@@ -347,59 +347,8 @@ namespace VerifiedXCore.Bitcoin.Models
         {
             try
             {
-                if (GetContract(scUID) == null)
+                if (GetContract(scUID) == null || HasLocalClaim(scUID) != false)
                     return false;
-
-                var scStateTreiRec = SmartContractStateTrei.GetSmartContractState(scUID);
-                if (scStateTreiRec == null)
-                    return false;
-
-                var localAddrs = new HashSet<string>(AccountData.GetAccounts().FindAll().Select(x => x.Address));
-                var rAccounts = ReserveAccount.GetReserveAccounts();
-                if (rAccounts != null)
-                {
-                    foreach (var r in rAccounts)
-                        localAddrs.Add(r.Address);
-                }
-
-                if (scStateTreiRec.OwnerAddress != null && localAddrs.Contains(scStateTreiRec.OwnerAddress))
-                    return false;
-
-                if (scStateTreiRec.NextOwner != null && localAddrs.Contains(scStateTreiRec.NextOwner))
-                    return false;
-
-                if (VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.HasRows(scStateTreiRec))
-                {
-                    bool holdsBalance = localAddrs.Any(a => VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Balance(scStateTreiRec, a) > 0);
-                    if (holdsBalance)
-                        return false;
-                }
-
-                // Keep-reason: an in-flight reserve send TO a local address (pending reserve
-                // transfers are always single-shape — xRBX cannot send multi).
-                try
-                {
-                    var rtxDb = ReserveTransactions.GetReserveTransactionsDb();
-                    if (rtxDb != null)
-                    {
-                        var pendingInbound = rtxDb.Query().Where(x =>
-                            x.TransactionType == TransactionType.VBTC_V2_TRANSFER &&
-                            x.ReserveTransactionStatus == ReserveTransactionStatus.Pending).ToList();
-                        foreach (var prtx in pendingInbound)
-                        {
-                            if (prtx.ToAddress == null || !localAddrs.Contains(prtx.ToAddress) || string.IsNullOrEmpty(prtx.Data))
-                                continue;
-                            try
-                            {
-                                var pj = JObject.Parse(prtx.Data);
-                                if (pj["ContractUID"]?.ToObject<string>() == scUID)
-                                    return false;
-                            }
-                            catch { }
-                        }
-                    }
-                }
-                catch { }
 
                 SmartContractMain.SmartContractData.DeleteSmartContract(scUID);
                 DeleteContract(scUID);
@@ -411,6 +360,62 @@ namespace VerifiedXCore.Bitcoin.Models
                 ErrorLogUtility.LogError(ex.ToString(), "VBTCContractV2.PruneLocalRecordsIfNoClaim()");
                 return false;
             }
+        }
+
+        /// <summary>
+        /// Whether an address of this wallet has a claim on a contract: it owns it or is about to, holds a balance on its
+        /// ledger, or is sent some by a reserve account's transfer that is not final yet. Null when the state has no such contract.
+        /// </summary>
+        internal static bool? HasLocalClaim(string scUID)
+        {
+            var scStateTreiRec = SmartContractStateTrei.GetSmartContractState(scUID);
+            if (scStateTreiRec == null)
+                return null;
+
+            var localAddrs = new HashSet<string>(AccountData.GetAccounts().FindAll().Select(x => x.Address));
+            var rAccounts = ReserveAccount.GetReserveAccounts();
+            if (rAccounts != null)
+            {
+                foreach (var r in rAccounts)
+                    localAddrs.Add(r.Address);
+            }
+
+            if (scStateTreiRec.OwnerAddress != null && localAddrs.Contains(scStateTreiRec.OwnerAddress))
+                return true;
+
+            if (scStateTreiRec.NextOwner != null && localAddrs.Contains(scStateTreiRec.NextOwner))
+                return true;
+
+            if (VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.HasRows(scStateTreiRec)
+                && localAddrs.Any(a => VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Balance(scStateTreiRec, a) > 0))
+                return true;
+
+            // Keep-reason: an in-flight reserve send TO a local address (pending reserve
+            // transfers are always single-shape — xRBX cannot send multi).
+            try
+            {
+                var rtxDb = ReserveTransactions.GetReserveTransactionsDb();
+                if (rtxDb != null)
+                {
+                    var pendingInbound = rtxDb.Query().Where(x =>
+                        x.TransactionType == TransactionType.VBTC_V2_TRANSFER &&
+                        x.ReserveTransactionStatus == ReserveTransactionStatus.Pending).ToList();
+                    foreach (var prtx in pendingInbound)
+                    {
+                        if (prtx.ToAddress == null || !localAddrs.Contains(prtx.ToAddress) || string.IsNullOrEmpty(prtx.Data))
+                            continue;
+                        try
+                        {
+                            var pj = JObject.Parse(prtx.Data);
+                            if (pj["ContractUID"]?.ToObject<string>() == scUID)
+                                return true;
+                        }
+                        catch { }
+                    }
+                }
+            }
+            catch { }
+            return false;
         }
 
         public static bool HasActiveWithdrawal(string smartContractUID)

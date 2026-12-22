@@ -185,6 +185,7 @@ namespace VerifiedXCore
             Globals.HeldRowsTurnHeight = Globals.IsTestNet ? Globals.HeldRowsTurnTestnetHeight : Globals.HeldRowsTurnHeight;
             Globals.OwnerChangeTypesHeight = Globals.IsTestNet ? Globals.OwnerChangeTypesTestnetHeight : Globals.OwnerChangeTypesHeight;
             Globals.StoredReadOncePerBlockHeight = Globals.IsTestNet ? Globals.StoredReadOncePerBlockTestnetHeight : Globals.StoredReadOncePerBlockHeight;
+            Globals.ContractTextReadCountHeight = Globals.IsTestNet ? Globals.ContractTextReadCountTestnetHeight : Globals.ContractTextReadCountHeight;
             Globals.OutageRowsBoundHeight = Globals.IsTestNet ? Globals.OutageRowsBoundTestnetHeight : Globals.OutageRowsBoundHeight;
             Globals.CommitmentAccumulatorHeight = Globals.IsTestNet ? Globals.CommitmentAccumulatorTestnetHeight : Globals.CommitmentAccumulatorHeight;
             Globals.BaseListReferenceRuleHeight = Globals.IsTestNet ? Globals.BaseListReferenceRuleTestnetHeight : Globals.BaseListReferenceRuleHeight;
@@ -784,6 +785,7 @@ namespace VerifiedXCore
             Globals.TransparentContractsNamedHeight = CustomTestNetReportV3RulesHeight;
             Globals.TypeDefinedFieldsHeight = CustomTestNetReportV3RulesHeight;
             Globals.ContractTextBoundHeight = CustomTestNetReportV4RulesHeight;
+            Globals.ContractTextReadCountHeight = CustomTestNetReportV4RulesHeight;
             // END v2 marigold
             Globals.BaseBridgeV6Height = CustomTestNetBaseBridgeV6Height;
             Globals.SeatAgeBlocks = CustomTestNetSeatAgeBlocks;

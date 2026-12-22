@@ -1811,6 +1811,16 @@ namespace VerifiedXCore
         public static long StoredReadOncePerBlockHeight = long.MaxValue;
         public const long StoredReadOncePerBlockTestnetHeight = 420_700L;
         /// <summary>
+        /// From this height the read work a block counts (ContractBlockReadBudgetHeight, StoredBodyReadCountHeight) includes
+        /// the length of the code read: its characters, its line breaks, its syntax errors and the text its runs work through
+        /// (Trillium.ContractReadUnits). Before it only the compile work, calls and steps of code that parses were counted, so
+        /// a body padded with line breaks counted as a short one, and one with a syntax error counted nothing. A vault the
+        /// chain watches is no longer read to tell whether it is a V1 contract (LedgerIntegrityRules.VbtcV1Frozen), so a
+        /// transaction on it takes none of the block's read work. Unset (long.MaxValue) on mainnet and testnet.
+        /// </summary>
+        public static long ContractTextReadCountHeight = long.MaxValue;
+        public const long ContractTextReadCountTestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this height a seat's attestation-outage record (Bitcoin.Attestation.BtcReportOutage) speaks only for the
         /// suspension it was written at. It goes when its seat leaves that suspension (out, or a request to leave served), as
         /// it already did on a return. A seat counts as suspended for the outage only while it is still suspended at that

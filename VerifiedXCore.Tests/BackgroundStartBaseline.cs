@@ -72,6 +72,7 @@ namespace VerifiedXCore.Tests
             ["Services/StateSnapshotService.cs"] = 1,
             ["Services/ValidatorService.cs"] = 9,
             ["Services/VreeService.cs"] = 2,
+            ["Services/WalletContractWork.cs"] = 2,
             ["Utilities/APILogUtility.cs"] = 1,
             ["Utilities/AdjLogUtility.cs"] = 1,
             ["Utilities/AuctionLogUtility.cs"] = 1,
