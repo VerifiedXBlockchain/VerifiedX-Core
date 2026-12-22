@@ -383,6 +383,100 @@ namespace VerifiedXCore.Tests
             Assert.Equal(names == "this-block", ReferenceEquals(before, block.ConsensusCertificate)); // a sound one is left as it is
         }
 
+        // ── A copy of the round's block that reaches this caster another way ─────────────────────────────────
+
+        /// <summary>
+        /// A block's hash covers neither its certificate nor its transactions' signatures, so a copy with the hash the round
+        /// agreed on can be one validation refuses. Such a copy is pushed to this caster through its hub's gate and staging
+        /// while the round gathers the certificate (here: at the first request for attestations, so no timing decides it).
+        /// The round still judges and commits the copy it agreed on, and the copy's refusal does not withdraw the round's approval.
+        /// </summary>
+        [Theory]
+        [InlineData("staged")]
+        [InlineData("staged-and-judged")]
+        [InlineData("not-staged")]
+        public async Task ACopyOfTheRoundsBlockPushedToThisCaster_DoesNotTakeItsPlace(string pushed)
+        {
+            await StartAtAnElection(chain: true, namedCommittee: false, held: false);
+            var height = Globals.LastBlock.Height + 1;
+            var draft = Draft();
+            var served = JsonConvert.SerializeObject(draft);
+            var pushes = 0;
+            var admitted = false;
+            void Push()
+            {
+                if (Interlocked.Exchange(ref pushes, 1) != 0) return;
+                var copy = JsonConvert.DeserializeObject<VfxBlock>(served)!; // the same hash, and no certificate
+                if (pushed == "not-staged") copy.ValidatorSignature = SignatureService.CreateSignature(copy.Hash, _peers[0].Key, _peers[0].Pub); // not its producer's: the staging checks refuse it
+                admitted = BlockcasterNode.TryAdmitLiveBlockAsCasterAsync(copy, "a peer").GetAwaiter().GetResult();
+                var staged = admitted && BlockcasterNode.StageGossipOrWithdrawPin(copy, "10.9.0.1");
+                Assert.Equal(pushed != "not-staged", staged);
+                if (pushed == "staged-and-judged")
+                    BlockValidatorService.ValidateBlocks().GetAwaiter().GetResult();
+            }
+            Globals.HttpClientFactory = new Node(served, (peer, hash) =>
+            {
+                if (hash == draft.Hash && Globals.CasterApprovedBlockHashDict.ContainsKey(height)) Push();
+                return hash == draft.Hash && peer >= 0 && peer < _peers.Count ? JsonConvert.SerializeObject(new[] { PeerSigns(peer, served) }) : "[]";
+            });
+
+            var (taken, fetched) = await ProofUtility.VerifyValAvailability(ProducerIp, _producer.Address, height);
+            Assert.True(taken);
+            Globals.CasterRoundDict[height] = new CasterRound { BlockHeight = height, Validator = _producer.Address, Block = fetched }; // as the casting loop keeps the round's block
+            if (pushed == "not-staged")
+                BlockcasterNode.RegisterGossipPin(height, fetched!.Hash); // an attested copy of it came by gossip earlier
+            await BlockcasterNode.SettleAgreedRoundAsync(height, _producer.Address, _producer.Address, fetched, ProducerIp);
+
+            Assert.Equal(1, pushes);
+            Assert.True(admitted, "the copy carries the agreed hash, so the gate admits it");
+            Assert.True(Globals.LastBlock.Height == height, string.Join(" | ", BlockDiagnostics.RollbackSnapshot().OrderByDescending(r => r.TimeUtc).Take(3).Select(r => $"{r.Location} {r.Message}")));
+            Assert.True(ReferenceEquals(fetched, Globals.LastBlock), "the copy the round agreed on is the one committed");
+            Assert.False(ProofUtility.ProducedARefusedBlockAt(_producer.Address, height));
+        }
+
+        /// <summary>A certified block pushed to a caster that is running no round at the height is admitted, staged and committed.</summary>
+        [Fact]
+        public async Task ACertifiedBlockPushedToACasterWithNoRoundAtTheHeight_IsCommitted()
+        {
+            await StartAtAnElection(chain: true, namedCommittee: false, held: false);
+            var height = Globals.LastBlock.Height + 1;
+            var block = Draft();
+            var asFetched = JsonConvert.SerializeObject(block);
+            block.ConsensusCertificate = new ConsensusCertificate
+            {
+                BlockHeight = height, BlockHash = block.Hash, WinnerAddress = block.Validator, PrevHash = block.PrevHash,
+                Attestations = Enumerable.Range(0, _peers.Count).Select(i => PeerSigns(i, asFetched)).ToList(),
+            };
+            Globals.HttpClientFactory = new Node(asFetched, (peer, hash) => hash == block.Hash && peer >= 0 && peer < _peers.Count ? JsonConvert.SerializeObject(new[] { PeerSigns(peer, asFetched) }) : "[]");
+
+            Assert.True(await BlockcasterNode.TryAdmitLiveBlockAsCasterAsync(block, "a peer"));
+            Assert.True(BlockcasterNode.StageGossipOrWithdrawPin(block, "10.9.0.1"));
+            await BlockValidatorService.ValidateBlocks();
+
+            Assert.Equal(height, Globals.LastBlock.Height);
+        }
+
+        /// <summary>The refusal of a block pushed to a caster with no round at the height still withdraws the approval the gate gave it.</summary>
+        [Fact]
+        public async Task ARefusedBlockPushedToACasterWithNoRoundAtTheHeight_LosesTheApprovalTheGateGaveIt()
+        {
+            await StartAtAnElection(chain: true, namedCommittee: false, held: false);
+            var height = Globals.LastBlock.Height + 1;
+            var block = Draft();
+            var asFetched = JsonConvert.SerializeObject(block);
+            // The casters attest it, and the copy pushed carries no certificate: the gate admits it and validation refuses it.
+            Globals.HttpClientFactory = new Node(asFetched, (peer, hash) => hash == block.Hash && peer >= 0 && peer < _peers.Count && !Globals.CasterApprovedBlockHashDict.ContainsKey(height)
+                ? JsonConvert.SerializeObject(new[] { PeerSigns(peer, asFetched) }) : "[]");
+
+            Assert.True(await BlockcasterNode.TryAdmitLiveBlockAsCasterAsync(block, "a peer"));
+            Assert.Equal(block.Hash, Globals.CasterApprovedBlockHashDict[height]);
+            Assert.True(BlockcasterNode.StageGossipOrWithdrawPin(block, "10.9.0.1"));
+            await BlockValidatorService.ValidateBlocks();
+
+            Assert.Equal(height - 1, Globals.LastBlock.Height);
+            Assert.False(Globals.CasterApprovedBlockHashDict.ContainsKey(height));
+        }
+
         // ── A copy got from another caster ─────────────────────────────────────────────────────────────────────
 
         private sealed class CasterAnswers : HttpMessageHandler

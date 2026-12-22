@@ -590,7 +590,8 @@ namespace VerifiedXCore.Services
                             // A pin naming the block just refused at our tip is withdrawn, whichever path pinned it (the
                             // gossip gate, our round's agreement): left, it made the gate refuse every other block at the
                             // height until the next agreement. Without it a block there needs a majority attestation.
-                            if (Globals.IsBlockCaster)
+                            // Not for another copy of the block this caster's round holds: the round's own copy is still to be judged.
+                            if (Globals.IsBlockCaster && !Nodes.BlockcasterNode.RoundHoldsAnotherCopyOf(block))
                                 Nodes.BlockcasterNode.ReleaseRefusedCommitPin(block.Height, block.Hash, triedAtTip: true);
                             if (Globals.AdjudicateAccount != null)
                                 continue;

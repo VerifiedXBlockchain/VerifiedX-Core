@@ -133,9 +133,13 @@ namespace VerifiedXCore.Services
         {
             if (block.Height != blockHeight || ProofUtility.FetchedBlockRefusal(block, out _) != null)
                 return null;
-            ProofUtility.KeepOnlyACertifiedRecord(block);
-            if (MembershipChain.ActivationSigningRefusal(block) != null && !ConsensusCertificateVerifier.HasValidCertificate(block))
-                return null;
+            // The certificate is read as validation reads it: under the committee the block itself is judged by.
+            using (MembershipChain.Judging(block))
+            {
+                ProofUtility.KeepOnlyACertifiedRecord(block);
+                if (MembershipChain.ActivationSigningRefusal(block) != null && !ConsensusCertificateVerifier.HasValidCertificate(block))
+                    return null;
+            }
             return block;
         }
 

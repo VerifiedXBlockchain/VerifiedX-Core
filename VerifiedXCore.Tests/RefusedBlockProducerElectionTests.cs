@@ -41,7 +41,8 @@ namespace VerifiedXCore.Tests
         private readonly string _priorAddress = Globals.ValidatorAddress, _priorChainRef = BlockchainData.ChainRef;
         private readonly long _priorCert = Globals.CertEnforceHeight, _priorSpecial = Globals.SpecialBlockHeight;
         private readonly long _priorChain = Globals.MembershipChainHeight, _priorVree = Globals.VreeActivationHeight;
-        private readonly string _priorAnchor = Globals.MembershipAnchorRecordHash;
+        private readonly string _priorAnchor = Globals.MembershipAnchorRecordHash, _priorAnchorJson = Globals.MembershipAnchorRecordJson;
+        private readonly long _priorRemainderRules = Globals.ReportV3RemainderRulesHeight;
         private readonly ConcurrentBag<Peers> _priorCasters = Globals.BlockCasters;
         private readonly ConcurrentDictionary<string, NetworkValidator> _priorValidators = Globals.NetworkValidators;
         private readonly IHttpClientFactory _priorFactory = Globals.HttpClientFactory;
@@ -78,6 +79,8 @@ namespace VerifiedXCore.Tests
             Globals.SpecialBlockHeight = _priorSpecial;
             Globals.MembershipChainHeight = _priorChain;
             Globals.MembershipAnchorRecordHash = _priorAnchor;
+            Globals.MembershipAnchorRecordJson = _priorAnchorJson;
+            Globals.ReportV3RemainderRulesHeight = _priorRemainderRules;
             Globals.VreeActivationHeight = _priorVree;
             MembershipChain.ResetForTests();
             VreeElection.ClearCachesForTests();
@@ -430,6 +433,60 @@ namespace VerifiedXCore.Tests
             Assert.Equal(_second.Address, await Elected());
             Assert.False(BlockValidatorService.WasRefusedForItsContents(height, block.Hash));
             Assert.Null(ProofUtility.ProducerIneligibility(_first.Address, height));
+        }
+
+        /// <summary>
+        /// A copy of the block that starts the membership chain that the casters have certified is taken from a caster, also
+        /// by a caster that would not have certified it: its certificate is read as validation reads it, under the committee
+        /// the block itself is judged by (the anchor's), whoever the later record this caster holds seats. Without a
+        /// certificate the same copy is not taken.
+        /// </summary>
+        [Theory]
+        [InlineData(true, true)]
+        [InlineData(true, false)]
+        [InlineData(false, true)]
+        [InlineData(false, false)]
+        public async Task ACertifiedCopyOfTheBlockThatStartsTheMembershipChain_IsTakenFromACaster(bool certified, bool laterRecordSeatsTheSameCommittee)
+        {
+            await StartElection();
+            var height = Globals.LastBlock.Height + 1;
+            var peers = Enumerable.Range(0, 4).Select(_ => NewKey()).ToList();
+            AccountData.GetAccounts().InsertSafe(new Account { Address = _caster.Address, PublicKey = _caster.Pub, PrivateKey = _caster.Key.secret.ToString("x"), IsValidating = true });
+            Globals.BlockCasters = new ConcurrentBag<Peers>(peers.Select((c, i) => new Peers { ValidatorAddress = c.Address, PeerIP = $"10.8.0.{i + 1}" })
+                .Append(new Peers { ValidatorAddress = _caster.Address, PeerIP = "10.8.0.9" }));
+            Globals.CertEnforceHeight = 1;
+            var five = peers.Append(_caster).ToArray();
+            var anchor = Record(3, 50, "prev", "Promotion", five);
+            var later = laterRecordSeatsTheSameCommittee ? five : Enumerable.Range(0, 4).Select(_ => NewKey()).Append(_caster).ToArray();
+            var reset = Record(4, 60, anchor.RecordHash, CasterMembershipStore.BootstrapResetChangeType, later);
+            Hold(anchor);
+            Hold(reset);
+            Globals.MembershipChainHeight = height;
+            Globals.MembershipAnchorRecordHash = anchor.RecordHash;
+            Globals.MembershipAnchorRecordJson = JsonConvert.SerializeObject(anchor); // the anchor as a release ships it: its committee judges the block that starts the chain
+            Globals.ReportV3RemainderRulesHeight = 1;
+            MembershipChain.ResetForTests();
+            var block = Block(_first, "sound", b => b.MembershipRun = new List<CasterMembershipRecord> { anchor });
+            Assert.NotNull(MembershipChain.ActivationSigningRefusal(block));
+            if (certified)
+                block.ConsensusCertificate = new ConsensusCertificate
+                {
+                    BlockHeight = block.Height, BlockHash = block.Hash, WinnerAddress = block.Validator, PrevHash = block.PrevHash,
+                    Attestations = peers.Select(p => new CasterAttestation { CasterAddress = p.Address, Signature = SignatureService.CreateSignature(
+                        ConsensusMessageFormatter.FormatAttestationV1(block.Height, block.Hash, block.Validator, block.PrevHash), p.Key, p.Pub) }).ToList(),
+                };
+            var copy = JsonConvert.DeserializeObject<VfxBlock>(JsonConvert.SerializeObject(block))!;
+            bool validationTakesItsCertificate;
+            using (MembershipChain.Judging(copy)) validationTakesItsCertificate = ConsensusCertificateVerifier.HasValidCertificate(copy);
+            Assert.Equal(certified, validationTakesItsCertificate);
+
+            NodeHttp.PeerHandlerForTests = new CasterAnswers(JsonConvert.SerializeObject(block));
+            try
+            {
+                var taken = await CasterBlockFetch.TryFetchBlockAsync(new Peers { PeerIP = "10.8.0.1", ValidatorAddress = peers[0].Address }, height, _first.Address);
+                Assert.Equal(certified, taken != null);
+            }
+            finally { NodeHttp.PeerHandlerForTests = null; }
         }
 
         // ── A block that is not the elected producer's own for the height ──────────────────────────────────────
