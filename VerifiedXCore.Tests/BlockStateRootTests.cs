@@ -133,6 +133,55 @@ namespace VerifiedXCore.Tests
             Assert.Equal(sent.Hash, BlockchainData.GetBlockByHeight(sent.Height)!.GetBlockHash());
         }
 
+        /// <summary>
+        /// The other texts a block's hash does not cover and no rule reads: a copy with a long one is the same block, and the
+        /// store keeps what a producer puts there. The next block is taken on top of it.
+        /// </summary>
+        [Theory]
+        [InlineData("adjudicator signature")]
+        [InlineData("VRF proof below its height")]
+        [InlineData("VRF mix below its height")]
+        [InlineData("reward signature")]
+        public async Task ABlockWhoseCopyCarriesALongTextOutsideItsHash_IsStoredWithoutIt(string field)
+        {
+            await StartOnAHashedBlock();
+            var block = NextBlock(null, null, Transfer());
+            Assert.False(BlockVrf.Active(block.Height));
+            var copy = Relayed(block);
+            var text = new string('a', 1_000_000);
+            switch (field)
+            {
+                case "adjudicator signature": copy.AdjudicatorSignature = text; break;
+                case "VRF proof below its height": copy.VrfProof = text; break;
+                case "VRF mix below its height": copy.VrfMix = text; break;
+                default: copy.Transactions.First(LedgerIntegrityRules.IsCoinbase).Signature = text; break;
+            }
+            Assert.Equal(block.Hash, copy.GetBlockHash());
+
+            Assert.True(await BlockValidatorService.ValidateBlock(copy, false));
+
+            AssertHeldWithItsOwnRoot(block);
+            var stored = DbContext.DB.GetCollection(DbContext.RSRV_BLOCKS).Find(LiteDB.Query.EQ("Height", block.Height)).Single();
+            Assert.InRange(LiteDB.BsonSerializer.Serialize(stored).Length, 1, 10_000);
+            Assert.InRange(JsonConvert.SerializeObject(Globals.LastBlock).Length, 1, 10_000);
+            Assert.True(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null)), false));
+        }
+
+        /// <summary>Texts a block needs are kept: a transfer's signature, and the fixed text a reward or genesis transaction may be built with.</summary>
+        [Fact]
+        public async Task ABlocksOwnTexts_AreStoredAsTheyWereSent()
+        {
+            await StartOnAHashedBlock();
+            var block = NextBlock(null, null, Transfer());
+            block.Transactions.First(LedgerIntegrityRules.IsCoinbase).Signature = "COINBASE_TX";
+
+            Assert.True(await BlockValidatorService.ValidateBlock(Relayed(block), false));
+
+            var stored = BlockchainData.GetBlockByHeight(block.Height)!;
+            Assert.Equal(block.Transactions.Select(t => t.Signature), stored.Transactions.Select(t => t.Signature));
+            Assert.Equal(block.ValidatorSignature, stored.ValidatorSignature);
+        }
+
         public static IEnumerable<object[]> Routes() => new[] { "caster", "caster in the round", "validator", "download" }.Select(r => new object[] { r });
 
         /// <summary>

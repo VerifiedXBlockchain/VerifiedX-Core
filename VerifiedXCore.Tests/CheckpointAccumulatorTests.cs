@@ -132,6 +132,42 @@ namespace VerifiedXCore.Tests
             Assert.Equal(chars, Account("xLong000").StateRoot.Length);
         }
 
+        /// <summary>
+        /// A whole build reads the accounts through the index on their key and holds one key's rows at a time: what it keeps in
+        /// memory does not grow with the number of accounts.
+        /// </summary>
+        [Fact]
+        public void AWholeBuild_DoesNotHoldEveryAccount()
+        {
+            const int accounts = 40_000;                                    // about 1,200 bytes each when they are all held
+            StateData.GetAccountStateTrei().InsertBulk(Enumerable.Range(0, accounts)
+                .Select(i => new AccountStateTrei { Key = $"xMany{i:D6}", Balance = 1M + i, LastModifiedHeight = Gate - 20 }));
+            var value = CheckpointAccumulator.FromScratch();                // and the store's own page cache is as large as it gets
+            Assert.Equal(accounts + 21, value.Count);
+
+            Assert.InRange(MostKeptDuring(() => Assert.Equal(value, CheckpointAccumulator.FromScratch())), 0, 20_000_000);
+        }
+
+        /// <summary>
+        /// The index takes keys that differ only in case as one and may give them in any order. Each is still an element of its
+        /// own, with every row under exactly that key, and the value is the one a scan of the rows in store order gave.
+        /// </summary>
+        [Fact]
+        public void KeysThatDifferOnlyInCase_AreElementsOfTheirOwn_AndTheValueIsAsItWas()
+        {
+            At(Gate - 20, () =>
+            {
+                var i = 0;
+                foreach (var key in new[] { "xCaseB", "xcaseb", "xCaseB", "xCASEB", "xcaseb", "xCaseA", "xCaseC" })
+                    StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = key, Balance = 10M + i++ });
+            });
+
+            var (digest, count) = CheckpointAccumulator.FromScratch();
+
+            Assert.Equal(21 + 5, count);
+            Assert.Equal("d5fb88f72d5ee52afbc1ac31495f1de354daaa2f8d0f83b707693a2d100d12bd", digest);
+        }
+
         /// <summary>The most memory still in use at any full collection while <paramref name="work"/> runs, above what was in use before it.</summary>
         private static long MostKeptDuring(Action work)
         {
