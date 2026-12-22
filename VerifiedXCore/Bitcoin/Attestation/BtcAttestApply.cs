@@ -38,12 +38,6 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (!BtcAttestRules.Recording(vfxHeight)) return;
             try
             {
-                // Stalled reports recorded before this height may name positions the rule refuses. They are dropped as when a
-                // report is mined (a return already earned is kept), before the seats' step of this block: what an outage is
-                // judged by from here was all checked by the rule. The signers record theirs again. First, so that no other
-                // step here can keep it from its one block.
-                if (vfxHeight == Globals.BtcEventProofHeight)
-                    BtcReportOutage.OnReportMined(vfxHeight, db);
                 if (BtcAttestStore.GetMeta(db) == null)
                     Initialize(vfxHeight, db);
                 VaultFigures.OnBlockStart(vfxHeight, db); // first: every write after it moves the totals
