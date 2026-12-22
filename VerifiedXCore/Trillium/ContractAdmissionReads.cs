@@ -219,8 +219,15 @@ namespace VerifiedXCore.Trillium
         {
             var read = Math.Max(_work.Units, _work.Spent);
             if (!_entered || read <= _charged) return;
-            Charge(_tx.FromAddress, _tx.Hash, _height, _charged, read);
+            Charge(_tx.FromAddress, _tx.Hash, _height, _charged, read, InPool(_tx.Hash));
             _charged = read;
+        }
+
+        /// <summary>Whether this node's pool holds the transaction: it was taken, so judging it again uses up nothing of its sender's.</summary>
+        private static bool InPool(string? hash)
+        {
+            try { return !string.IsNullOrEmpty(hash) && TransactionData.GetPool().Exists(x => x.Hash == hash); }
+            catch { return false; }
         }
 
         public void Dispose()
@@ -278,9 +285,9 @@ namespace VerifiedXCore.Trillium
 
         /// <summary>
         /// One judgement of the transaction, at <paramref name="height"/>, has read <paramref name="now"/> units, <paramref name="before"/>
-        /// of them counted already.
+        /// of them counted already. <paramref name="pooled"/>: it is in the pool, and uses up nothing.
         /// </summary>
-        private static void Charge(string sender, string hash, long height, long before, long now)
+        private static void Charge(string sender, string hash, long height, long before, long now, bool pooled)
         {
             lock (Tally)
             {
@@ -289,7 +296,7 @@ namespace VerifiedXCore.Trillium
                 if (before == 0 && height > tx.Height) (tx.Height, tx.Times, tx.Heights) = (height, 0, tx.Heights + 1);
                 if (before == 0) tx.Times++;
                 reads.Read = ContractReadWork.Add(reads.Read, now - before);
-                if (now <= tx.Charged) return;
+                if (pooled || now <= tx.Charged) return;
                 reads.Units = ContractReadWork.Add(reads.Units, now - tx.Charged);
                 tx.Charged = now;
             }

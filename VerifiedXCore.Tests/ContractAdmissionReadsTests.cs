@@ -405,6 +405,24 @@ namespace VerifiedXCore.Tests
             finally { Globals.LastBlock = tip; }
         }
 
+        /// <summary>A transaction waiting in the pool, judged again (as the verify route does), uses up nothing of its sender's.</summary>
+        [Fact]
+        public async Task ATransactionInThePool_JudgedAgain_UsesUpNothing()
+        {
+            await Start();
+            var sender = Casters[0];
+            var uid = NewUid();
+            var mint = Mint(uid, Plain(uid, sender), sender);
+            Assert.True((await TransactionValidatorService.VerifyTX(mint)).Item1);
+            mint.TransactionRating = await TransactionRatingService.GetTransactionRating(mint);
+            Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(mint, TransactionData.GetPool(), out var why), why);
+            Assert.True((await TransactionValidatorService.VerifyTX(mint)).Item1);
+            Assert.Equal(0, ContractAdmissionReads.UnitsOf(sender.Address));
+            ContractAdmissionReads.Forget(); // a window later: nothing is known of its earlier reading
+            Assert.True((await TransactionValidatorService.VerifyTX(mint)).Item1);
+            Assert.Equal(0, ContractAdmissionReads.UnitsOf(sender.Address));
+        }
+
         /// <summary>Transactions offered at once are read a few at a time; one that gets no place in time is not judged, and a block is judged all the same.</summary>
         [Fact]
         public async Task TransactionsOfferedTogether_AreReadAFewAtATime()
