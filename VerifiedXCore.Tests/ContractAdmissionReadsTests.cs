@@ -4,11 +4,16 @@ using System.Linq;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.AspNetCore.Http.Features;
+using Microsoft.AspNetCore.SignalR;
+using Moq;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using VerifiedXCore.Data;
+using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
 using VerifiedXCore.Models.SmartContracts;
+using VerifiedXCore.P2P;
 using VerifiedXCore.Services;
 using VerifiedXCore.Trillium;
 using VerifiedXCore.Utilities;
@@ -427,42 +432,83 @@ namespace VerifiedXCore.Tests
             Assert.Equal(0, ContractAdmissionReads.UnitsOf(sender.Address));
         }
 
+        private static HubCallerContext Caller()
+        {
+            var features = new FeatureCollection();
+            var connection = new Mock<IHttpConnectionFeature>();
+            connection.Setup(x => x.RemoteIpAddress).Returns(System.Net.IPAddress.Parse("172.28.0.99"));
+            features.Set(connection.Object);
+            var context = new Mock<HubCallerContext>();
+            context.Setup(x => x.Features).Returns(features);
+            context.Setup(x => x.ConnectionId).Returns(Guid.NewGuid().ToString());
+            return context.Object;
+        }
+
         /// <summary>
-        /// One in the pool, judged again, refused and taken out as the relay routes do it. Where its code reads the clock, what was read
-        /// for it is used up, and it is not judged again for a while, whatever blocks come: it could be pooled and refused over and
-        /// over. Any other uses up nothing then, and neither does one taken out because it is in a block.
+        /// A copy a peer relays waits to be read while another reaches the pool; it is then refused, and the pooled one is taken out.
+        /// Where its code refuses it, having accepted it before, what was read for it is used up and it is not judged again for a
+        /// while: it could be pooled and refused over and over. One refused because it was mined meanwhile uses up nothing.
         /// </summary>
         [Theory]
-        [InlineData(true, true)]
-        [InlineData(false, true)]
-        [InlineData(true, false)]
-        public async Task ATransactionTakenOutOfThePool_UsesUpItsReading_WhereItCouldBeRefusedOverAndOver(bool readsTheClock, bool refused)
+        [InlineData(false, false, false)]
+        [InlineData(false, true, false)]
+        [InlineData(true, false, false)]
+        [InlineData(true, true, false)]
+        [InlineData(false, false, true)]
+        [InlineData(true, true, true)]
+        public async Task ACopyRefusedOnceAnotherIsPooled_UsesUpWhatWasReadForIt_WhereItsCodeRefusedIt(bool validatorsRoute, bool othersPooled, bool mined)
         {
             await Start();
-            var sender = Casters[0];
-            var uid = NewUid();
-            var source = NEW29_ContractCodeTests.Source(Plain(uid, sender)) + new string('\n', 100_000);
-            if (readsTheClock) source = source.Replace("let Features = ", $"var passed = dateProc(\"{DateTime.UtcNow.Ticks}\")\nlet Features = ");
-            var mint = Mint(uid, Pack(source), sender);
+            V sender = Casters[0], other = Casters[1];
+            async Task Pool(VfxTx tx)
+            {
+                tx.TransactionRating = await TransactionRatingService.GetTransactionRating(tx);
+                Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(tx, TransactionData.GetPool(), out var why), why);
+            }
+            if (othersPooled) { var id = NewUid(); await Pool(Mint(id, Plain(id, other), other)); }
+            var (uid, changes) = (NewUid(), TimeUtil.GetTime() + (mined ? 600 : 4));
+            var mint = Mint(uid, TooLongToRead(uid, sender, from: changes), sender);
             Assert.Equal((true, "Transaction has been verified."), await TransactionValidatorService.VerifyTX(mint));
-            mint.TransactionRating = await TransactionRatingService.GetTransactionRating(mint);
-            Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(mint, TransactionData.GetPool(), out var why), why);
-            Assert.Equal(0, ContractAdmissionReads.UnitsOf(sender.Address));
 
-            Stored(uid, Plain(uid, Casters[1]), Casters[1]); // another mint of the contract was mined
-            CacheTip.StateApplied();
-            var (ok, verdict) = await TransactionValidatorService.VerifyTX(mint);
-            Assert.False(ok);
-            Assert.Equal(1, TransactionData.RemoveRefusedFromPool(TransactionData.GetPool(), mint, refused ? verdict : null));
-            var barred = readsTheClock && refused;
+            var held = await EveryPlaceTaken();
+            ContractAdmissionReads.PlaceWaitMs = 60_000;
+            string answer;
+            try
+            {
+                var copy = Task.Run(() => validatorsRoute ? new P2PValidatorServer { Context = Caller() }.SendTxToMempoolVals(mint) : new P2PServer { Context = Caller() }.SendTxToMempool(mint));
+                for (var i = 0; i < 500 && ContractAdmissionReads.WaitingForTests != 1; i++) await Task.Delay(10);
+                Assert.Equal(1, ContractAdmissionReads.WaitingForTests);
+                await Pool(mint);
+                Assert.Equal(0, ContractAdmissionReads.UnitsOf(sender.Address));
+                if (mined)
+                {
+                    Stored(uid, Plain(uid, sender), sender);
+                    var account = StateData.GetSpecificAccountStateTrei(sender.Address);
+                    account.Nonce++;
+                    StateData.GetAccountStateTrei().UpdateSafe(account);
+                    CacheTip.StateApplied();
+                }
+                else while (TimeUtil.GetTime() <= changes) await Task.Delay(50);
+                held.ForEach(h => h.Dispose());
+                answer = await copy;
+            }
+            finally { held.ForEach(h => h.Dispose()); }
+
+            Assert.Equal("TFVP", answer);
+            Assert.False(TransactionData.GetPool().Exists(x => x.Hash == mint.Hash));
             var used = ContractAdmissionReads.UnitsOf(sender.Address);
-            if (barred) Assert.True(used > 100_000, $"{used}");
-            else Assert.Equal(0, used);
-
             CacheTip.StateApplied();
-            if (barred) Assert.Contains("send the transaction again later", (await Assert.ThrowsAsync<NodeStateFaultException>(() => TransactionValidatorService.VerifyTX(mint))).Message);
-            else Assert.False((await TransactionValidatorService.VerifyTX(mint)).Item1);
-            Assert.Equal(used, ContractAdmissionReads.UnitsOf(sender.Address)); // counted once; refused again before its code is read
+            if (mined)
+            {
+                Assert.Equal(0, used);
+                Assert.False((await TransactionValidatorService.VerifyTX(mint)).Item1);
+            }
+            else
+            {
+                Assert.True(used > 100_000, $"{used}");
+                Assert.Contains("send the transaction again later", (await Assert.ThrowsAsync<NodeStateFaultException>(() => TransactionValidatorService.VerifyTX(mint))).Message);
+            }
+            Assert.Equal(used, ContractAdmissionReads.UnitsOf(sender.Address)); // counted once
         }
 
         /// <summary>Transactions offered at once are read a few at a time; one that gets no place in time is not judged, and a block is judged all the same.</summary>
@@ -502,13 +548,15 @@ namespace VerifiedXCore.Tests
             Assert.True((await TransactionValidatorService.VerifyTX(mints[1])).Item1);
         }
 
-        /// <summary>A body whose feature list is so long that a read of it is stopped by a limit.</summary>
-        private static string TooLongToRead(string uid, V owner)
+        /// <summary>A body whose feature list is so long, once <paramref name="from"/> (unix seconds) has passed if it is given, that a read of it is stopped by a limit.</summary>
+        private static string TooLongToRead(string uid, V owner, long? from = null)
         {
             var source = NEW29_ContractCodeTests.Source(WithRoyalty(uid, owner, "grown")).Replace("\r\n", "\n");
             var at = source.IndexOf("let Features = ", StringComparison.Ordinal);
             Assert.True(at >= 0);
-            return Pack(source[..at] + "var Features = \"1\"\n" + string.Concat(Enumerable.Repeat("Features = Features + \":\" + Features\n", 8)) + source[(source.IndexOf('\n', at) + 1)..]);
+            var growth = string.Concat(Enumerable.Repeat("Features = Features + \":\" + Features\n", 8));
+            if (from is { } time) growth = $"if(dateProc(\"{DateTimeOffset.FromUnixTimeSeconds(time).UtcDateTime.Ticks}\") == true)\n{{\n{growth}}}\n";
+            return Pack(source[..at] + "var Features = \"1\"\n" + growth + source[(source.IndexOf('\n', at) + 1)..]);
         }
 
         /// <summary>
