@@ -635,16 +635,16 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 lock (DkgPlaceGate)
                 {
                     if (!DKGSessions.TryUpdate(kept.SessionId, kept, held)) return null;
-                    var outcome = SettleKept(kept, settle, nowSeconds, out _);
-                    if (outcome != DkgKeep.Kept)
+                    var outcome = DkgKeep.RoomFull;
+                    try { outcome = SettleKept(kept, settle, nowSeconds, out _); }
+                    finally
                     {
-                        // The start gave its place back, and the held session keeps the place it had.
-                        overLeaderPlaces = outcome == DkgKeep.LeaderPlacesFull;
-                        if (!DKGSessions.TryAdd(held.SessionId, held)) AbortDkg(held);
-                        return false;
+                        // Refused, or a read it is judged by failed: the start gave its place back, and the held session keeps
+                        // the place it had.
+                        if (outcome == DkgKeep.Kept || !DKGSessions.TryAdd(held.SessionId, held)) AbortDkg(held);
                     }
-                    AbortDkg(held);
-                    return true;
+                    overLeaderPlaces = outcome == DkgKeep.LeaderPlacesFull;
+                    return outcome == DkgKeep.Kept;
                 }
             }
             finally { held.Gate.Release(); }

@@ -174,6 +174,29 @@ namespace VerifiedXCore.Tests
             Assert.Equal(new[] { again }, FrostSessionStorage.DKGSessions.Values);
         }
 
+        /// <summary>The same for a signed start judged in place of a session a copy opened under its id: the held session goes on as it was, and the start can be sent again.</summary>
+        [Fact]
+        public void AReplacingStartWhoseJudgingFails_LeavesTheHeldSessionAsItWas()
+        {
+            var held = Session("203.0.113.0/24", leader: "xOwner");
+            (held.LeaderSigned, held.StartBodyHash, held.Round1SecretPackage) = (false, "unsigned", "secret");
+            Held(held);
+            DKGSession Signed()
+            {
+                var s = Session("10.1.0.0/24", leader: "xOwner");
+                (s.SessionId, s.SmartContractUID, s.LeaderSigned, s.StartBodyHash) = (held.SessionId, held.SmartContractUID, true, "signed");
+                return s;
+            }
+            Assert.Throws<InvalidOperationException>(() => FrostSessionStorage.ReplaceWithSignedStart(Signed(), "signed", _ => throw new InvalidOperationException("a read failed")));
+            Assert.Equal(new[] { held }, FrostSessionStorage.DKGSessions.Values);
+            Assert.False(held.IsAborted);
+            Assert.Equal("secret", held.Round1SecretPackage);
+            var again = Signed();
+            Assert.True(FrostSessionStorage.ReplaceWithSignedStart(again, "signed", _ => true));
+            Assert.Equal(new[] { again }, FrostSessionStorage.DKGSessions.Values);
+            Assert.True(held.IsAborted);
+        }
+
         /// <summary>With every place held by ceremonies under way, a start finds none: nothing is dropped for it, and its session id stays free.</summary>
         [Theory]
         [InlineData(false)]
