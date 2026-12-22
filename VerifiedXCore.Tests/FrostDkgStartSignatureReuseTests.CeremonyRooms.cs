@@ -170,7 +170,7 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// Eight networks have finished eight creations each, all held until their leaders have collected them and together as large as
         /// the room. Another creation is started and its Round 2 made: the finished ones make room, the oldest of the network that
-        /// keeps most first, and no more than are needed.
+        /// keeps most first, and no more than are needed. A network's only one, older than all of them, stays to be collected.
         /// </summary>
         [Fact]
         public async Task CreationsFinishedByOthers_MakeRoomForAnother()
@@ -180,6 +180,8 @@ namespace VerifiedXCore.Tests
             using var checks = new CountedChecks();
             var networks = Enumerable.Range(0, 8).Select(n => $"203.0.{n}.5").ToList();
             var finished = networks.SelectMany(n => Enumerable.Range(0, 8).Select(i => { var s = Holding(n, 4, finished: true); s.StartTimestamp -= 100 - i; return s; })).ToList();
+            var only = Holding("203.0.99.5", 4, finished: true);
+            only.StartTimestamp -= 500;
 
             var id = (await StartedCeremony(server)).SessionId;
             var (status, body) = await SendRound(server, "round2", id, Dealt(FrostSessionStorage.DKGSessions[id]).Round2);
@@ -187,6 +189,7 @@ namespace VerifiedXCore.Tests
             Assert.True(status == HttpStatusCode.OK, body);
             var kept = finished.Where(s => FrostSessionStorage.DKGSessions.ContainsKey(s.SessionId)).ToList();
             Assert.InRange(kept.Count, 60, 63);
+            Assert.Same(only, FrostSessionStorage.DKGSessions.GetValueOrDefault(only.SessionId));
             var perNetwork = networks.Select(n => kept.Count(s => s.SourceIp == NetworkOf(n))).ToList();
             Assert.True(perNetwork.Max() - perNetwork.Min() <= 1, string.Join(",", perNetwork));
             Assert.All(finished.Except(kept), s => Assert.Equal(finished.Where(o => o.SourceIp == s.SourceIp).Min(o => o.StartTimestamp), s.StartTimestamp));

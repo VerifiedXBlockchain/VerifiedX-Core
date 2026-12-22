@@ -364,8 +364,9 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// minutes (its few steps are each taken once), and one leader and one network (a /24 or /64) each hold only a
         /// few. 50 places with none of that were filled, for fifteen minutes at a time, by thirteen made-up leader keys
         /// from one machine (third pass, 14 October 2026). Re-keys do not use these places (<see cref="MAX_REKEY_DKG_SESSIONS"/>).
-        /// When they are all taken, a start whose leader holds more on chain for each place than another leader does takes
-        /// that leader's place (<see cref="DkgPlaceToTake"/>).
+        /// There are fewer where the ceremonies of all the validators there are would not fit their memory (<see cref="DkgPlaces"/>).
+        /// When they are all taken, a start whose leader paid the priority fee for each place it would hold takes the place of
+        /// one that paid less (<see cref="DkgPlaceToTake"/>).
         /// </summary>
         public const int MAX_DKG_SESSIONS = 200;
 
@@ -386,19 +387,19 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// new one whoever is filling the creations' places. A re-key's ceremony is joined only for a vault the chain
         /// says is due, led by a validator that may hold a key share (active, its stake bonded for two days), at most
         /// <see cref="MAX_REKEY_DKG_SESSIONS_PER_LEADER"/> a leader. There is no limit per vault: a limit of two let one
-        /// validator restarting its own two starts keep every other leader off a vault (fourth review). Filling every
-        /// place takes fifty such validators. When they are all taken, the leader whose turn it is for a due vault's key
-        /// takes the place of a ceremony whose leader's turn it is not (<see cref="RekeyPlaceToTake"/>): fifty validators
-        /// renewing starts kept every re-key out, for every vault.
+        /// validator restarting its own two starts keep every other leader off a vault (fourth review). There are fewer
+        /// places where the ceremonies would not fit their memory (<see cref="DkgPlaces"/>). When they are all taken, the leader
+        /// whose turn it is for a due vault's key takes the place of a ceremony whose leader's turn it is not
+        /// (<see cref="RekeyPlaceToTake"/>): validators renewing starts out of turn kept every re-key out, for every vault.
         /// </summary>
         public const int MAX_REKEY_DKG_SESSIONS = 100;
 
         /// <summary>
-        /// How many re-keys may be under way here: <see cref="MAX_REKEY_DKG_SESSIONS"/>, or two places for every key due for
-        /// replacement when more are due. A re-key starts only for a due key, and the turn holder of a due key takes the
-        /// place of a ceremony led out of turn (<see cref="RekeyPlaceToTake"/>), so with a place for each due key's turn
-        /// holder and its retry, seats holding the turns of some due keys can no longer keep every other due key out of the
-        /// room; each holds only its own keys' places, which refusing to take part would hold up anyway.
+        /// The most re-keys that may be under way here, their memory allowing (<see cref="DkgPlaces"/>): <see cref="MAX_REKEY_DKG_SESSIONS"/>,
+        /// or two places for every key due for replacement when more are due. A re-key starts only for a due key, and the turn
+        /// holder of a due key takes the place of a ceremony led out of turn (<see cref="RekeyPlaceToTake"/>). Where there is a
+        /// place for each due key's turn holder and its retry, seats holding the turns of some due keys do not keep the others
+        /// out; where the memory gives fewer, the turn holders share them, and one waits while each holds one.
         /// </summary>
         public static int RekeyRoomSize() => Math.Max(MAX_REKEY_DKG_SESSIONS, MAX_REKEY_DKG_SESSIONS_PER_LEADER * DueKeysNow());
 
@@ -702,16 +703,25 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             superseded = earlier.Count;
             // Its place counts for all the ceremony will hold here (FullCeremonyBytes), so its room is made now or not at all.
             bool HasMemory(DKGSession s) { lock (DkgMemoryGate) return DropForRoom(s, 0, nowSeconds); }
-            var outcome = !KeepsItsPlaceAfterStart(kept) ? DkgKeep.LeaderSignedOneRuns
-                : !SettleLeaderPlaces(kept, nowSeconds) ? DkgKeep.LeaderPlacesFull
-                : !settle(kept) || !HasMemory(kept) ? DkgKeep.RoomFull
-                : DkgKeep.Kept;
-            if (outcome == DkgKeep.Kept) return outcome;
-            AbortDkg(kept);
-            DKGSessions.TryRemove(new KeyValuePair<string, DKGSession>(kept.SessionId, kept));
-            foreach (var session in earlier) DKGSessions.TryAdd(session.SessionId, session);
-            superseded = 0;
-            return outcome;
+            var outcome = DkgKeep.RoomFull;
+            try
+            {
+                return outcome = !KeepsItsPlaceAfterStart(kept) ? DkgKeep.LeaderSignedOneRuns
+                    : !SettleLeaderPlaces(kept, nowSeconds) ? DkgKeep.LeaderPlacesFull
+                    : !settle(kept) || !HasMemory(kept) ? DkgKeep.RoomFull
+                    : DkgKeep.Kept;
+            }
+            finally
+            {
+                // Refused, or a read it is judged by failed: it holds nothing here.
+                if (outcome != DkgKeep.Kept)
+                {
+                    AbortDkg(kept);
+                    DKGSessions.TryRemove(new KeyValuePair<string, DKGSession>(kept.SessionId, kept));
+                    foreach (var session in earlier) DKGSessions.TryAdd(session.SessionId, session);
+                    superseded = 0;
+                }
+            }
         }
 
         /// <summary>The settled session held under an id, or null: one still being settled (<see cref="KeepDkgStart"/>) is waited for, and may yet be refused.</summary>

@@ -157,6 +157,23 @@ namespace VerifiedXCore.Tests
             Assert.All(elsewhere, s => Assert.True(Kept(s)));
         }
 
+        /// <summary>A start whose judging fails on a read holds nothing afterwards: its session id stays free, and its leader's earlier ceremony for the contract goes on.</summary>
+        [Fact]
+        public void AStartWhoseJudgingFails_HoldsNothing_AndLeavesItsLeadersEarlierOne()
+        {
+            var earlier = Held(Session("10.1.0.0/24", leader: "xLeader"));
+            var start = Session("10.1.0.0/24", leader: "xLeader");
+            start.SmartContractUID = earlier.SmartContractUID;
+            Assert.Throws<InvalidOperationException>(() => FrostSessionStorage.KeepDkgStart(start, _ => throw new InvalidOperationException("a read failed"), TimeUtil.GetTime(), out _));
+            Assert.Equal(new[] { earlier }, FrostSessionStorage.DKGSessions.Values);
+            Assert.False(earlier.IsAborted);
+            Assert.False(FrostSessionStorage.DkgStartWasSeen(start.SessionId));
+            var again = Session("10.1.0.0/24", leader: "xLeader");
+            (again.SessionId, again.SmartContractUID) = (start.SessionId, start.SmartContractUID);
+            Assert.Equal(FrostSessionStorage.DkgKeep.Kept, Keep(again));
+            Assert.Equal(new[] { again }, FrostSessionStorage.DKGSessions.Values);
+        }
+
         /// <summary>With every place held by ceremonies under way, a start finds none: nothing is dropped for it, and its session id stays free.</summary>
         [Theory]
         [InlineData(false)]
