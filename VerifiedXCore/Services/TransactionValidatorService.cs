@@ -3370,7 +3370,7 @@ namespace VerifiedXCore.Services
                                             var (named, tokensRefusal) = RecoveryTokens.Read(jobj, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1));
                                             if (tokensRefusal != null)
                                                 return (txResult, tokensRefusal);
-                                            string message = RecoveryTokens.SignedMessage(sigTime, recoveryAddress, named);
+                                            string message = RecoveryTokens.SignedMessage(sigTime, recoveryAddress, txRequest.FromAddress, named);
 
                                             var sigVerify = SignatureService.VerifySignature(recoveryAddress, message, recoverySigScript);
 

@@ -1249,7 +1249,9 @@ namespace VerifiedXCore.Models
         #endregion
 
         #region Create Reserve Recover TX
-        public static async Task<(Transaction?, string)> CreateReserveRecoverTx(ReserveAccount account, string password, string recoveryPhrase)
+        /// <param name="take">The reserve's tokens to bring first, and <paramref name="leave"/>, the recovery address's that may give way to them, when it is full; null for the wallet's choice (RecoveryTokens.Plan).</param>
+        public static async Task<(Transaction?, string)> CreateReserveRecoverTx(ReserveAccount account, string password, string recoveryPhrase,
+            IReadOnlyCollection<string>? take = null, IReadOnlyCollection<string>? leave = null)
         {
             var txData = "";
             var timestamp = TimeUtil.GetTime();
@@ -1277,8 +1279,8 @@ namespace VerifiedXCore.Models
 
             var currentTime = TimeUtil.GetTime();
             // When the recovery address is full of tokens it cannot send on, the ones that give way to the reserve's.
-            var named = RecoveryTokens.Plan(stateRec, StateData.GetSpecificAccountStateTrei(recoveryAccount.Address), (Globals.LastBlock?.Height ?? 0) + 1);
-            var message = RecoveryTokens.SignedMessage(currentTime, recoveryAccount.Address, named);
+            var named = RecoveryTokens.Plan(stateRec, StateData.GetSpecificAccountStateTrei(recoveryAccount.Address), (Globals.LastBlock?.Height ?? 0) + 1, take, leave);
+            var message = RecoveryTokens.SignedMessage(currentTime, recoveryAccount.Address, account.Address, named);
             var sigScript = SignatureService.CreateSignature(message, recoveryAccount.GetPrivKey, recoveryAccount.PublicKey);
             var verify = SignatureService.VerifySignature(recoveryAccount.Address, message, sigScript);
 

@@ -1909,8 +1909,9 @@ namespace VerifiedXCore.Data
         /// ones in UID order while it holds fewer than LedgerIntegrityRules.MaxTokenAccounts, its entries that hold nothing
         /// making room once it is full: the rest stay on the reserve, balances kept, for a later Recover() once the address
         /// has sent tokens on (refusing the recovery would let anyone who fills the address with dust tokens
-        /// hold the VFX back). Before that, entries of a full recovery address the Recover() names go onto the reserve's row to
-        /// make room for the tokens it names (<see cref="RecoveryTokens"/>). A reserve that names itself moves nothing.
+        /// hold the VFX back). Before that, the tokens the Recover() names take the place of entries of a full recovery address it
+        /// names, which go onto the reserve's row (<see cref="RecoveryTokens"/>) once both debits stand, in a third write. A reserve
+        /// that names itself moves nothing.
         /// </summary>
         /// <summary>Runs between a recovery's debit of the reserve and its credit of the recovery address, in tests.</summary>
         internal static Action? BeforeRecoveryCreditForTests;
@@ -1921,11 +1922,12 @@ namespace VerifiedXCore.Data
             if (string.Equals(rsrv.Key, recoveryAddress, StringComparison.Ordinal)) return;
             var credit = rsrv.Balance;
             List<TokenAccount>? tokens = recovery?.TokenAccounts;
+            var left = new List<TokenAccount>();
             if (height >= Globals.PathAuditRulesHeight && rsrv.TokenAccounts?.Count > 0)
             {
                 tokens ??= new List<TokenAccount>();
-                var left = named?.MakeRoom(rsrv, tokens, height);
-                var moving = rsrv.TokenAccounts.Where(t => t != null && t.Balance > 0M && left?.Contains(t.SmartContractUID) != true)
+                if (named != null) left = named.Exchange(rsrv, tokens, height);
+                var moving = rsrv.TokenAccounts.Where(t => t != null && t.Balance > 0M && !left.Any(l => l.SmartContractUID == t.SmartContractUID))
                     .OrderBy(t => tokens.Any(h => h.SmartContractUID == t.SmartContractUID) ? 0 : 1)
                     .ThenBy(t => t.SmartContractUID, StringComparer.Ordinal).ToList();
                 foreach (var token in moving)
@@ -1963,6 +1965,9 @@ namespace VerifiedXCore.Data
                 if (tokens != null) row.TokenAccounts = tokens;
                 await Written(stDb.InsertSafeAsync(row), "acctStateTreiTo");
             }
+            if (left.Count == 0) return;
+            RecoveryTokens.PutOnReserve(rsrv, left, height);
+            await Written(stDb.UpdateSafeAsync(rsrv), "rsrvAccount");
         }
 
         /// <summary>
