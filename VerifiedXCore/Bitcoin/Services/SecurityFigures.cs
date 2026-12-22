@@ -257,7 +257,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 {
                     Address = a, AgeBlocks = Age(a), AgedAtHeight = rowOf.TryGetValue(a, out var row) ? row.AgedAtHeight : 0,
                 }).ToList(),
-                JoinQueue = rows.Where(r => r.State == SeatState.Queued).OrderBy(r => r.AgedAtHeight).ThenBy(r => r.Address, StringComparer.Ordinal)
+                JoinQueue = ValidatorSeats.InQueueOrder(rows, next)
                     .Select((r, i) => new SeatEntry { Address = r.Address, AgeBlocks = Age(r.Address), AgedAtHeight = r.AgedAtHeight, Place = i + 1 }).ToList(),
                 // In the order ValidatorSeats.Step serves them: a suspended seat's request at the next change point, unpaced;
                 // then the seats' requests by the block that mined them, at the leave pace.
