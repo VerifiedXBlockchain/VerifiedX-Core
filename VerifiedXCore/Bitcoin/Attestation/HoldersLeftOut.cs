@@ -15,8 +15,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
     /// <para><b>For being slow</b> in a run that then failed, it is left out of that key's signing for an hour. It says nothing
     /// about the holder: its answer may have been slow to arrive.</para>
     ///
-    /// <para>Where the rest are fewer than the key signs with, the slow ones are asked after all, then as many of the others as are
-    /// missing, those with the least against them first. This node never leaves itself out. Kept in memory, by this node for
+    /// <para>Where the rest are fewer than the key signs with, as many as are missing are asked after all, those that failed the
+    /// fewest sessions first: one that fails again goes behind the others, so each has its turn and no holder that does nothing
+    /// keeps the place of one that would sign. This node never leaves itself out. Kept in memory, by this node for
     /// itself: no other node hears of it, and it changes no key, no seat and no block.</para>
     /// </summary>
     internal static class HoldersLeftOut
@@ -30,8 +31,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static readonly object Gate = new();
         /// <summary>By holder: how many times it was named, and when last.</summary>
         private static readonly Dictionary<string, (int Times, DateTime Last)> Named = new(StringComparer.Ordinal);
-        /// <summary>By key and holder: when it was last slow.</summary>
-        private static readonly Dictionary<(string KeyUid, string Holder), DateTime> Slow = new();
+        /// <summary>By key and holder: how many times it was slow, each within <see cref="SlowFor"/> of the last, and when last.</summary>
+        private static readonly Dictionary<(string KeyUid, string Holder), (int Times, DateTime Last)> Slow = new();
 
         /// <summary>Replaceable for tests.</summary>
         internal static Func<DateTime> Clock = () => DateTime.UtcNow;
@@ -81,15 +82,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
             lock (Gate)
             {
                 Forget(now);
-                foreach (var holder in slow) Slow[(keyUid, holder)] = now;
+                foreach (var holder in slow) Slow[(keyUid, holder)] = ((Slow.TryGetValue((keyUid, holder), out var known) ? known.Times : 0) + 1, now);
             }
         }
 
         /// <summary>
         /// Whom to ask to sign with the key <paramref name="keyUid"/>: the reachable holders less those left out. When they are
-        /// fewer than <paramref name="minSigners"/>, the slow ones too (a session goes on without one that does not answer in
-        /// time); when they still are, as many of the others as are missing, those named the fewest times first, and of those
-        /// the one named longest ago (one of them fails the session again, and another is asked the next time).
+        /// fewer than <paramref name="minSigners"/>, as many of those left out as are missing: the one that failed the fewest sessions
+        /// first (named, or slow for this key), of those a slow one before a named one, and then the one that failed longest ago.
+        /// Every slow one is asked beside them, and counted on only where it was picked: a session with holders to spare goes on
+        /// without one that does not answer, but one that opens no session filled the place of one that would have signed.
         /// </summary>
         internal static List<VBTCValidator> ToAsk(string keyUid, List<VBTCValidator> reachable, int minSigners, string me)
         {
@@ -98,15 +100,19 @@ namespace VerifiedXCore.Bitcoin.Attestation
             lock (Gate)
             {
                 bool IsNamed(string holder) => holder != me && Named.TryGetValue(holder, out var n) && now - n.Last < LeftOutFor(n.Times);
-                bool IsSlow(string holder) => holder != me && Slow.TryGetValue((keyUid, holder), out var at) && now - at < SlowFor;
-                var named = reachable.Select(v => v.ValidatorAddress).Where(IsNamed).ToHashSet(StringComparer.Ordinal);
-                var slow = reachable.Select(v => v.ValidatorAddress).Where(a => !named.Contains(a) && IsSlow(a)).ToHashSet(StringComparer.Ordinal);
-                if (reachable.Count - named.Count - slow.Count < needed) slow.Clear();
-                var missing = needed - (reachable.Count - named.Count - slow.Count);
-                foreach (var back in named.OrderBy(a => Named[a].Times).ThenBy(a => Named[a].Last).ThenBy(a => a, StringComparer.Ordinal).Take(Math.Max(0, missing)).ToList())
-                    named.Remove(back);
-                return named.Count + slow.Count == 0 ? reachable
-                    : reachable.Where(v => !named.Contains(v.ValidatorAddress) && !slow.Contains(v.ValidatorAddress)).ToList();
+                bool IsSlow(string holder) => holder != me && Slow.TryGetValue((keyUid, holder), out var s) && now - s.Last < SlowFor;
+                var leftOut = reachable.Select(v => v.ValidatorAddress).Distinct(StringComparer.Ordinal).Select(a =>
+                {
+                    var (n, s) = (IsNamed(a) ? Named[a] : default, IsSlow(a) ? Slow[(keyUid, a)] : default);
+                    return (Holder: a, Named: n.Times > 0, Failed: n.Times + s.Times, Last: n.Last > s.Last ? n.Last : s.Last);
+                }).Where(h => h.Failed > 0).ToList();
+                if (leftOut.Count == 0) return reachable;
+                var missing = needed - (reachable.Count - leftOut.Count);
+                var back = missing <= 0 ? new HashSet<string>() : leftOut
+                    .OrderBy(h => h.Failed).ThenBy(h => h.Named).ThenBy(h => h.Last).ThenBy(h => h.Holder, StringComparer.Ordinal).Take(missing)
+                    .Concat(leftOut.Where(h => !h.Named)).Select(h => h.Holder).ToHashSet(StringComparer.Ordinal);
+                var stillOut = leftOut.Select(h => h.Holder).Where(a => !back.Contains(a)).ToHashSet(StringComparer.Ordinal);
+                return stillOut.Count == 0 ? reachable : reachable.Where(v => !stillOut.Contains(v.ValidatorAddress)).ToList();
             }
         }
 
@@ -114,8 +120,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             foreach (var (holder, n) in Named.ToList())
                 if (now - n.Last >= LeftOutFor(n.Times) + ForgottenAfter) Named.Remove(holder);
-            foreach (var (key, at) in Slow.ToList())
-                if (now - at >= SlowFor) Slow.Remove(key);
+            foreach (var (key, s) in Slow.ToList())
+                if (now - s.Last >= SlowFor) Slow.Remove(key);
         }
 
         /// <summary>Tests only.</summary>

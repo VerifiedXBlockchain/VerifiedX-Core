@@ -204,5 +204,50 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(new[] { 4, 4, 4 }, asked);
             });
         }
+
+        /// <summary>
+        /// Six holders of a key that signs with four, and so many of them left out that some have to be asked again. Each letter
+        /// is what a holder beside this node does: 's' signs; 'f' signs, but gave no share the first time it was asked; 'r' opens no
+        /// session, ever; 'w' gave no share the first time and opens no session after; 'l' signs, but was slow in the first run.
+        /// One that takes no part does not keep its place: another is asked the next time, and the payout is signed within the
+        /// runs given. Before, the same four were asked for an hour.
+        /// </summary>
+        [Theory]
+        [InlineData("ssffr", 4)]
+        [InlineData("sswwf", 4)]
+        [InlineData("ssfrr", 4)]
+        [InlineData("slfww", 4)]
+        public async Task WhenHoldersLeftOutAreNeeded_EachHasItsTurn(string does, int withinRuns)
+        {
+            await Start();
+            var holders = Signers.Concat(Enumerable.Range(0, 2).Select(_ => NewKey())).ToList();
+            var vault = await CreateVault(Tip + 1, keyHolders: holders);
+            await Report(_btc.Mine(Pay(vault.Script, 150_000)));
+            await Request(vault.Uid, 0.001M);
+            var me = holders[0].Address;
+            var part = holders.Skip(1).Select((h, i) => (h.Address, Does: does[i])).ToDictionary(h => h.Address, h => h.Does);
+            const int signsWith = 4;
+            Assert.Equal(signsWith, BtcVaultKeys.MinSigners(BtcVaultKeys.KeyRow(vault.Uid)!));
+            var asks = new List<string>();
+            var ends = new List<bool>();
+            BtcWithdrawalSigner.CeremonyForTests = (signers, _) =>
+            {
+                FrostCeremonyOutcome outcome;
+                var asked = signers.Select(v => v.ValidatorAddress).Where(part.ContainsKey).ToList();
+                asks.Add(string.Concat(holders.Skip(1).Select(h => asked.Contains(h.Address) ? part[h.Address] : '-')));
+                var noShare = ends.Count == 0 ? asked.Where(a => part[a] is 'f' or 'w').ToArray() : Array.Empty<string>();
+                var silent = asked.Where(a => part[a] == 'r' || (ends.Count > 0 && part[a] == 'w') || (ends.Count == 0 && part[a] == 'l')).ToList();
+                if (noShare.Length > 0) outcome = Withheld(noShare);
+                else outcome = FrostCeremonyOutcome.Fail(signers.Count - silent.Count < signsWith ? FrostCeremonyFailureCode.StartInsufficientResponses : FrostCeremonyFailureCode.CoordinatorException, "s", "not signed here");
+                outcome.SlowHolders = silent;
+                ends.Add(noShare.Length == 0 && signers.Count - silent.Count >= signsWith);
+                return Task.FromResult((false, "", "", "not signed", (FrostCeremonyOutcome?)outcome));
+            };
+            await AsLeader(me, holders, async () =>
+            {
+                while (ends.Count < 8 && !ends.Contains(true)) Assert.Single(await Pass(me));
+                Assert.True(ends.Count <= withinRuns && ends.Last(), string.Join(" ", asks));
+            });
+        }
     }
 }
