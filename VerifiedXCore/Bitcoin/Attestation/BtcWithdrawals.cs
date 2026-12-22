@@ -581,7 +581,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             if (row.IsBridgeExit)
             {
-                EndRowReads(); // an exit writes as it is tried
+                // From Globals.CoinsInValueOrderHeight it shares what the pass keeps, dropped before it writes (TryPinExit).
+                if (vfxHeight < Globals.CoinsInValueOrderHeight) EndRowReads(); // an exit writes as it is tried
+                else if (!FirstTryOfExit(row)) return false;
                 return TryPinExit(row, vfxHeight, db); // with the exit's other vaults, or not at all
             }
             if (row.State != VaultWithdrawalState.Waiting || string.IsNullOrEmpty(row.DestinationScriptHex)) return false;
@@ -607,8 +609,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 NoteWaiting(row, PinBudgetWaitingReason, db);
                 return false;
             }
+            ChargePinWork(vfxHeight, PinTryCharge);
             row.ShortfallShareSats = ShareLeftUnpaid(row, figure ??= ShortfallOf(row.SmartContractUID, vfxHeight, db), 0);
-            var tx = BtcCanonicalWithdrawal.Build(row.SmartContractUID, row.DestinationScriptHex, PayableSats(row), row.FeeRate, out var reason, db);
+            var tx = BtcCanonicalWithdrawal.Build(row.SmartContractUID, row.DestinationScriptHex, PayableSats(row), row.FeeRate, vfxHeight, out var reason, db);
             if (tx == null)
             {
                 // The free coins cannot pay it. Coins held by withdrawals that have stopped moving may (plan 5.5).
@@ -654,6 +657,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <remarks><paramref name="vaultsOfCoins"/>, when given, is told the vault of each coin it holds (PinInPass).</remarks>
         private static void Pin(VaultWithdrawalRow row, BtcCanonicalTx tx, long vfxHeight, LiteDatabase? db, HashSet<string>? vaultsOfCoins = null)
         {
+            ChargePinWork(vfxHeight, PinFixCharge + PinCoinWriteCharge * tx.Inputs.Count);
             foreach (var outpoint in tx.Inputs)
             {
                 var coin = BtcAttestStore.Coin(outpoint, db)!;

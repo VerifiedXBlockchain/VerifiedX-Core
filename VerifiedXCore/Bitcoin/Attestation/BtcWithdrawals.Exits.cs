@@ -324,10 +324,20 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // A part refunded by rule (Globals.ExitPartRefundHeight) has paid too: the exit is paying.
             var committed = parts.Any(p => p.State is VaultWithdrawalState.Pinned or VaultWithdrawalState.Settled || RefundedByRule(p));
             if (!committed && OpenParts(parts, vfxHeight, db).Any(p => p.State != VaultWithdrawalState.Waiting)) return false;
+            // From Globals.CoinsInValueOrderHeight an exit is held back once the block's budget is spent, as a withdrawal is, and tried
+            // again at the next block's start: read outside the budget, the exits waiting on a vault cost every node its coins
+            // each. In a retry pass only: an exit just recorded, failed at the end of its window or refunded is tried whatever
+            // the block has spent.
+            if (vfxHeight >= Globals.CoinsInValueOrderHeight && _retryReads != null && PinBudgetSpent(vfxHeight, db))
+            {
+                foreach (var part in parts.Where(p => p.State == VaultWithdrawalState.Waiting)) NoteWaiting(part, PinBudgetWaitingReason, db);
+                return false;
+            }
 
             var built = new List<(VaultWithdrawalRow Row, BtcCanonicalTx? Tx, string? Reason)>();
             foreach (var part in parts.Where(p => p.State == VaultWithdrawalState.Waiting))
             {
+                ChargePinWork(vfxHeight, PinTryCharge);
                 // A part reopened after its transactions were voided waits until the voiding spend is buried: its earlier
                 // transaction is signed, and a rewind that drops that spend lets it confirm - a transaction on other coins
                 // fixed meanwhile would pay it twice. A rewind during the wait brings the earlier one back instead.
@@ -347,7 +357,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 part.ShortfallShareSats = ShareLeftUnpaid(part, vfxHeight, db);
                 var tx = string.IsNullOrEmpty(part.DestinationScriptHex) || cannotSign != null || ownVault != null
                     ? null
-                    : BtcCanonicalWithdrawal.Build(part.SmartContractUID, part.DestinationScriptHex, PayableSats(part), part.FeeRate, out reason, db);
+                    : BtcCanonicalWithdrawal.Build(part.SmartContractUID, part.DestinationScriptHex, PayableSats(part), part.FeeRate, vfxHeight, out reason, db);
                 // MinExitPartSats is sized for one coin. A part is first pinned only if it bears the rule's doublings on the
                 // coins it would really spend (which coins does not depend on the rate, so this is the transaction the last
                 // raise would build): fixed on many small coins it could be raised fewer times or never, and nothing else
@@ -366,7 +376,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 // where they reach from the rule's own (the holder chose to pay more at once).
                 var bearRate = part.FeeRate > ExitFeeRate ? Math.Max(part.FeeRate, ExitFeeRate << ExitPartBearsDoublings) : part.FeeRate << ExitPartBearsDoublings;
                 if (tx != null && !committed
-                    && BtcCanonicalWithdrawal.Build(part.SmartContractUID, part.DestinationScriptHex, PayableSats(part), bearRate, out var bears, db) == null)
+                    && BtcCanonicalWithdrawal.Build(part.SmartContractUID, part.DestinationScriptHex, PayableSats(part), bearRate, vfxHeight, out var bears, db) == null)
                 {
                     reason = $"on the {tx.Inputs.Count} coin(s) it would spend, its fee could not be raised to {bearRate} sat/vB ({bears})";
                     tx = null;
@@ -374,6 +384,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 built.Add((part, tx, reason));
             }
 
+            // An exit about to be fixed writes: nothing the pass kept is read again. One that waits on writes only why.
+            if (built.Any(b => b.Tx != null) && (committed || built.All(b => b.Tx != null))) EndRowReads();
             if (committed)
             {
                 var any = false;

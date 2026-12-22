@@ -138,6 +138,37 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 .Where(c => under == null || string.Equals(c.KeyScriptHex, under.ScriptHex, StringComparison.Ordinal))
                 .Select(c => (c.Coin, c.Holders)).ToList();
 
+        /// <summary>
+        /// Those of <see cref="TakeableCoins"/> the coin rule could choose for <paramref name="amountSats"/>, whatever free coins it
+        /// chooses them with (from Globals.CoinsInValueOrderHeight): the smallest one that covers the amount, and when none does the
+        /// largest <see cref="BtcCanonicalWithdrawal.MaxInputs"/>. The vault's are put in value order once for a retry pass, not
+        /// for each of its withdrawals.
+        /// </summary>
+        internal static List<(VaultCoinRow Coin, List<VaultWithdrawalRow> Holders)> TakeableCoinsFor(string scUID, long amountSats, long feeRate, long vfxHeight,
+            LiteDatabase? db, VaultDepositScriptRow under)
+        {
+            var byValue = TakeableByValue(scUID, db, TakeableCoinsRead(scUID, vfxHeight, db, () => ReadTakeableFacts(scUID, vfxHeight, db)));
+            bool Takes(TakeableFact c) => c.MinListingPays < feeRate && c.MaxHolderPays < feeRate && string.Equals(c.KeyScriptHex, under.ScriptHex, StringComparison.Ordinal);
+            int covers = 0, end = byValue.Count; // the first covers of them cover the amount
+            while (covers < end)
+            {
+                var middle = (covers + end) / 2;
+                if (byValue[middle].Coin.ValueSats >= amountSats) covers = middle + 1;
+                else end = middle;
+            }
+            var looked = 0;
+            TakeableFact? covering = null;
+            for (var i = covers - 1; i >= 0 && (covering == null || byValue[i].Coin.ValueSats == covering.Coin.ValueSats); i--, looked++)
+                if (Takes(byValue[i])) covering = byValue[i]; // of equal ones the first in order
+            var takes = new List<TakeableFact>();
+            if (covering != null) takes.Add(covering);
+            else
+                for (var i = covers; i < byValue.Count && takes.Count < BtcCanonicalWithdrawal.MaxInputs; i++, looked++)
+                    if (Takes(byValue[i])) takes.Add(byValue[i]);
+            ChargePinWork(vfxHeight, looked / TakeableCoinsPerUnit);
+            return takes.Select(c => (c.Coin, c.Holders)).ToList();
+        }
+
         /// <summary>Pinned-set reads of <see cref="ReadTakeableFacts"/> on this thread (tests).</summary>
         [ThreadStatic] internal static long PinnedSetReads;
 
@@ -179,16 +210,19 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 return found;
             }
             var lowestListing = new SortedDictionary<string, long>(StringComparer.Ordinal);
-            foreach (var row in BtcAttestStore.WithdrawalsOf(scUID, VaultWithdrawalState.Pinned, db))
+            var pinned = BtcAttestStore.WithdrawalsOf(scUID, VaultWithdrawalState.Pinned, db);
+            foreach (var row in pinned)
             {
                 rowOf.TryAdd(row.Ref, row);
                 if (PaysOf(row) is not long pays || !Stopped(row)) continue;
                 foreach (var outpoint in row.Pins.Where(p => !p.Dead).SelectMany(p => p.Inputs))
                     lowestListing[outpoint] = lowestListing.TryGetValue(outpoint, out var low) ? Math.Min(low, pays) : pays;
             }
+            ChargeTakeableRead(scUID, vfxHeight, pinned.Count + lowestListing.Count);
+            var coins = BtcAttestStore.CoinsAt(lowestListing.Keys, db); // read at once: one search of the store each was most of the cost
             foreach (var (outpoint, minListing) in lowestListing)
             {
-                var coin = BtcAttestStore.Coin(outpoint, db);
+                var coin = coins.GetValueOrDefault(outpoint);
                 if (coin == null || coin.Status != VaultCoinStatus.Pinned || coin.SmartContractUID != scUID || coin.ValueSats <= 0) continue;
                 var holders = Holders(coin);
                 if (holders.Count == 0) continue;

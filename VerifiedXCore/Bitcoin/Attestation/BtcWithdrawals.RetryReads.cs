@@ -25,13 +25,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public long FigureHeight;
             public VaultShortfall? Figure;
             public string? FreeCoinsKey;
-            public List<VaultCoinRow>? FreeCoins;
-            public int FreeCoinsRead;
+            public (List<VaultCoinRow> Coins, int Read, bool StoppedEarly)? FreeCoins;
             public List<VaultDepositScriptRow>? Scripts;
             public long PaymentsFrom;
             public List<VaultPaymentRow>? Payments;
             public long TakeableHeight;
             public List<TakeableFact>? Takeable;
+            /// <summary>The same in value order (<see cref="TakeableByValue"/>).</summary>
+            public List<TakeableFact>? TakeableByValue;
             /// <summary>The takeable coins were kept across a fix (<see cref="PinInPass"/>), not read since it.</summary>
             public bool TakeableKeptAcrossFix;
         }
@@ -46,7 +47,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (_retryReads != null) return new RetryReadsScope(false);
             _retryReads = new Dictionary<string, VaultReads>(StringComparer.Ordinal);
             _retryReadsDb = db;
-            _chargedVaults = null;
+            _chargedVaults = _chargedTakeable = null;
+            _triedExits = null;
             return new RetryReadsScope(true);
         }
 
@@ -60,9 +62,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 _retryReads = null;
                 _retryReadsDb = null;
                 _rowReadsOpen = false;
-                _chargedVaults = null;
+                _chargedVaults = _chargedTakeable = null;
+                _triedExits = null;
             }
         }
+
+        /// <summary>The exits the open pass has tried (from Globals.CoinsInValueOrderHeight): an exit is tried whole, so once a pass, not once for each of its parts.</summary>
+        [ThreadStatic] private static HashSet<string>? _triedExits;
+
+        /// <summary>Whether the open pass has yet to try this part's exit; it is counted as tried.</summary>
+        private static bool FirstTryOfExit(VaultWithdrawalRow part) =>
+            _retryReads == null || (_triedExits ??= new HashSet<string>(StringComparer.Ordinal)).Add($"{part.RequestHash}@{part.RequestVfxHeight}");
 
         /// <summary>A row of the open pass is about to be judged: what the pass keeps may be read until the row writes.</summary>
         private static void BeginRowReads() => _rowReadsOpen = _retryReads != null;
@@ -76,6 +86,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             _rowReadsOpen = false;
             _retryReads?.Clear();
             _chargedVaults?.Clear(); // what is read from now on is read again, and counted again
+            _chargedTakeable?.Clear();
         }
 
         /// <summary>What the open pass keeps of this vault, current with the store; null outside a pass or for another database.</summary>
@@ -122,22 +133,35 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// The coins a withdrawal's transaction may be built on under the vault's key <paramref name="keyScriptHex"/>, read
         /// once per pass (BtcCanonicalWithdrawal). Not changed by its callers, which build lists of their own from it.
         /// </summary>
-        internal static List<VaultCoinRow> FreeCoinsRead(string scUID, string keyScriptHex, LiteDatabase? db, Func<(List<VaultCoinRow> Coins, int Read)> read)
+        internal static (List<VaultCoinRow> Coins, int Read, bool StoppedEarly) FreeCoinsRead(string scUID, string keyScriptHex, LiteDatabase? db,
+            Func<(List<VaultCoinRow> Coins, int Read, bool StoppedEarly)> read)
         {
             if (RetryReadsOf(scUID, db) is not { } reads)
             {
                 var direct = read();
                 ChargePinRead(scUID, direct.Read, always: true);
-                return direct.Coins;
+                return direct;
             }
             if (reads.FreeCoins == null || reads.FreeCoinsKey != keyScriptHex)
             {
-                (reads.FreeCoins, reads.FreeCoinsRead) = read();
+                reads.FreeCoins = read();
                 reads.FreeCoinsKey = keyScriptHex;
             }
-            ChargePinRead(scUID, reads.FreeCoinsRead, always: false);
-            return reads.FreeCoins;
+            ChargePinRead(scUID, reads.FreeCoins.Value.Read, always: false);
+            return reads.FreeCoins.Value;
         }
+
+        /// <summary>The one coin that covers an amount, searched for each withdrawal and counted each time (BtcCanonicalWithdrawal, from Globals.CoinsInValueOrderHeight).</summary>
+        internal static (List<VaultCoinRow> Coins, int Read, bool StoppedEarly) CoveringCoinRead(string scUID, Func<(List<VaultCoinRow> Coins, int Read, bool StoppedEarly)> read)
+        {
+            var found = read();
+            ChargePinRead(scUID, found.Read, always: true);
+            return found;
+        }
+
+        /// <summary>Whether this is the vault's first key, under which its coins recorded without a script are held (<see cref="BtcAttestStore.ScriptRowOfCoin"/>).</summary>
+        internal static bool IsFirstKey(VaultDepositScriptRow key, LiteDatabase? db) =>
+            ScriptsOf(key.SmartContractUID, db).FirstOrDefault()?.ScriptHex == key.ScriptHex;
 
         // ── The block's budget for reading free coins (from Globals.VaultPinBudgetHeight) ──────────────────
 
@@ -151,7 +175,24 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// of a block is never held back, whatever its vault holds. Bridge exits are not held back. A withdrawal held back is
         /// tried again at the next block's start, ahead of that block's own requests (<see cref="RetryHeldByPinBudget"/>).
         /// </summary>
+        /// <remarks>
+        /// From Globals.CoinsInValueOrderHeight a try reads only the coins it needs (BtcCanonicalWithdrawal.FreeCoinsFor), and the
+        /// budget counts what is left of its cost, in coins read: <see cref="PinTryCharge"/> for each withdrawal or exit part tried,
+        /// the coins it looks at, <see cref="PinFixCharge"/> for each one fixed and <see cref="PinCoinWriteCharge"/> for each coin a
+        /// fix holds: over two hundred fixes on one coin each, or forty on fifty coins. A first try no longer spends it whatever its
+        /// vault holds. Exits are held back too, and tried again as withdrawals are (<see cref="TryPinExit"/>).
+        /// </remarks>
         public const int PinCoinReadBudget = 50_000;
+        /// <summary>From Globals.CoinsInValueOrderHeight: what trying one withdrawal or exit part counts, whatever it reads.</summary>
+        public const int PinTryCharge = 25;
+        /// <summary>From Globals.CoinsInValueOrderHeight: what fixing one counts besides its coins (its rows are written, and its vault's figures are read again for the next).</summary>
+        public const int PinFixCharge = 125;
+        /// <summary>From Globals.CoinsInValueOrderHeight: what each coin a fix holds counts (its row and its vault's totals are written).</summary>
+        public const int PinCoinWriteCharge = 20;
+        /// <summary>From Globals.CoinsInValueOrderHeight: how many coins it may take from others a try looks through for one unit (they are in memory, not read).</summary>
+        public const int TakeableCoinsPerUnit = 1_000;
+        /// <summary>From Globals.CoinsInValueOrderHeight: how many of a vault's fixed withdrawals and the coins they hold are read for one unit, to find those a try may take.</summary>
+        public const int HeldRowsPerUnit = 2;
         /// <summary>Tests only: a smaller budget.</summary>
         internal static int? PinCoinReadBudgetForTests;
         /// <summary>Why a withdrawal waits that the block's budget held back.</summary>
@@ -161,6 +202,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static PinBudget? _pinBudget;
         /// <summary>The vaults whose free coins the open pass has counted since its last fix.</summary>
         [ThreadStatic] private static HashSet<string>? _chargedVaults;
+        /// <summary>The vaults whose coins held by stopped withdrawals the open pass has counted, since it last settled a row or fixed an exit (a withdrawal's fix keeps them).</summary>
+        [ThreadStatic] private static HashSet<string>? _chargedTakeable;
 
         /// <summary>At a block's start: the block's budget, from Globals.VaultPinBudgetHeight; none below it.</summary>
         private static void OpenPinBudget(long vfxHeight, LiteDatabase? db) =>
@@ -186,6 +229,23 @@ namespace VerifiedXCore.Bitcoin.Attestation
             _pinBudget.Used += rows;
         }
 
+        /// <summary>Counts work other than reading coins for the block's budget, from Globals.CoinsInValueOrderHeight, in a pass of its apply.</summary>
+        internal static void ChargePinWork(long vfxHeight, int units)
+        {
+            if (_pinBudget == null || _retryReads == null || vfxHeight < Globals.CoinsInValueOrderHeight) return;
+            _pinBudget.Used += units;
+        }
+
+        /// <summary>
+        /// Counts the read of a vault's coins held by withdrawals that have stopped moving (<see cref="ReadTakeableFacts"/>), from
+        /// Globals.CoinsInValueOrderHeight: once for as long as a pass keeps them, whether or not this node read them again.
+        /// </summary>
+        private static void ChargeTakeableRead(string scUID, long vfxHeight, int rows)
+        {
+            if (_pinBudget == null || _retryReads == null) return;
+            if ((_chargedTakeable ??= new HashSet<string>(StringComparer.Ordinal)).Add(scUID)) ChargePinWork(vfxHeight, rows / HeldRowsPerUnit);
+        }
+
         /// <summary>
         /// At a block's start (from Globals.VaultPinBudgetHeight): the withdrawals the last block held back are tried again,
         /// themselves only, within this block's budget and before this block's own requests. Waiting only for the retry of
@@ -197,15 +257,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// budget (many coins) and whose requester asked the highest rate was tried first every block, so the withdrawals of
         /// every other vault were held again until they expired. Once the budget is spent, the rest are only settled by a
         /// payment Bitcoin already shows for them, as before, and stay held for the next block.
+        /// From Globals.CoinsInValueOrderHeight exits are held back too, and tried here with the withdrawals.
         /// </summary>
         private static void RetryHeldByPinBudget(long vfxHeight, LiteDatabase? db)
         {
             if (_pinBudget == null || vfxHeight % BtcAttestRules.TakeRetryBlocks == 0) return; // that block retries every waiting row
+            var exitsToo = vfxHeight >= Globals.CoinsInValueOrderHeight;
             using (RetryReadsOnce(db))
-                foreach (var held in HeldInTurn(BtcAttestStore.WithdrawalsHeldByPinBudget(db).Where(w => !w.IsBridgeExit), vfxHeight))
+                foreach (var held in HeldInTurn(BtcAttestStore.WithdrawalsHeldByPinBudget(db).Where(w => !w.IsBridgeExit || exitsToo), vfxHeight))
                 {
                     BeginRowReads();
-                    if (PinBudgetSpent(vfxHeight, db))
+                    if (!held.IsBridgeExit && PinBudgetSpent(vfxHeight, db))
                     {
                         VaultShortfall? figure = null;
                         if (held.State == VaultWithdrawalState.Waiting && !string.IsNullOrEmpty(held.DestinationScriptHex))
@@ -221,6 +283,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// vault's second, and so on. The vaults of one round are in an order the block's height fixes (a digest of the height
         /// and the vault), the same on every node and different from one block to the next, so no vault, and no requester of
         /// many withdrawals, is first in every block.
+        /// From Globals.CoinsInValueOrderHeight a vault's own are taken by turns from two queues: the highest fee rate first, and
+        /// the order the height draws. Many cheap requests then do not hold back one that pays more, and one that pays little, or
+        /// comes behind requests that cannot be built, has its turn as before. Which queue is first changes with every block, so a
+        /// vault of which a block tries one only is not tried with the same one each time.
         /// </summary>
         internal static IEnumerable<VaultWithdrawalRow> HeldInTurn(IEnumerable<VaultWithdrawalRow> held, long vfxHeight) =>
             held.GroupBy(w => w.SmartContractUID ?? "", StringComparer.Ordinal)
@@ -229,13 +295,18 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     var turn = TurnOf($"{vfxHeight}|{vault.Key}");
                     // From Globals.HeldRowsTurnHeight a vault's own held withdrawals are turned by the height too, so no request
                     // (an unbuildable one at the highest fee rate, sent every block) is first in its vault in every block.
-                    var inVault = vfxHeight >= Globals.HeldRowsTurnHeight
-                        ? vault.OrderBy(w => TurnOf($"{vfxHeight}|{w.Ref}"), StringComparer.Ordinal).ThenBy(w => w.Ref, StringComparer.Ordinal)
+                    IEnumerable<VaultWithdrawalRow> Drawn() => vault.OrderBy(w => TurnOf($"{vfxHeight}|{w.Ref}"), StringComparer.Ordinal).ThenBy(w => w.Ref, StringComparer.Ordinal);
+                    var inVault = vfxHeight >= Globals.CoinsInValueOrderHeight ? vfxHeight % 2 == 0 ? ByTurns(InTurn(vault), Drawn()) : ByTurns(Drawn(), InTurn(vault))
+                        : vfxHeight >= Globals.HeldRowsTurnHeight ? Drawn()
                         : InTurn(vault);
                     return inVault.Select((row, round) => (Row: row, Round: round, Turn: turn));
                 })
                 .OrderBy(x => x.Round).ThenBy(x => x.Turn, StringComparer.Ordinal).ThenBy(x => x.Row.Ref, StringComparer.Ordinal)
                 .Select(x => x.Row);
+
+        /// <summary>The same rows in two orders, one from each by turns, each row once.</summary>
+        private static IEnumerable<VaultWithdrawalRow> ByTurns(IEnumerable<VaultWithdrawalRow> first, IEnumerable<VaultWithdrawalRow> second) =>
+            first.Zip(second, (a, b) => new[] { a, b }).SelectMany(pair => pair).DistinctBy(w => w.Ref, StringComparer.Ordinal);
 
         private static string TurnOf(string text) =>
             Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text)));
@@ -251,10 +322,19 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 reads.Takeable = read();
                 reads.TakeableHeight = vfxHeight;
+                reads.TakeableByValue = null;
                 reads.TakeableKeptAcrossFix = false;
             }
             else if (CheckKeptTakeableForTests) CheckKeptTakeable(reads, read);
             return reads.Takeable;
+        }
+
+        /// <summary>These takeable coins the largest first, then the older, then the lower outpoint; put in order once for as long as a pass keeps them.</summary>
+        private static List<TakeableFact> TakeableByValue(string scUID, LiteDatabase? db, List<TakeableFact> takeable)
+        {
+            List<TakeableFact> InOrder() =>
+                takeable.OrderByDescending(f => f.Coin.ValueSats).ThenBy(f => f.Coin.CreatedInHeight).ThenBy(f => f.Coin.Outpoint, StringComparer.Ordinal).ToList();
+            return RetryReadsOf(scUID, db) is { } reads && ReferenceEquals(reads.Takeable, takeable) ? reads.TakeableByValue ??= InOrder() : InOrder();
         }
 
         /// <summary>
@@ -281,10 +361,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var ownWrites = BtcAttestStore.WritesOnThisThread;
             var kept = KeepTakeableAcrossFixesOffForTests || BtcAttestRules.StuckPinBlocks <= 0 || _retryReads == null || !_rowReadsOpen
                        || !ReferenceEquals(_retryReadsDb, db)
-                ? new List<(string Vault, List<TakeableFact> Takeable)>()
+                ? new List<(string Vault, List<TakeableFact> Takeable, List<TakeableFact>? ByValue)>()
                 : _retryReads.Where(e => e.Value.Version == version && e.Value.Takeable != null && e.Value.TakeableHeight == vfxHeight)
-                    .Select(e => (Vault: e.Key, Takeable: e.Value.Takeable!)).ToList();
+                    .Select(e => (Vault: e.Key, Takeable: e.Value.Takeable!, ByValue: e.Value.TakeableByValue)).ToList();
+            var counted = _chargedTakeable;
+            _chargedTakeable = null;
             EndRowReads();
+            _chargedTakeable = counted; // not counted again: whether a node keeps them across this fix is its own affair
             if (kept.Count == 0)
             {
                 Pin(row, tx, vfxHeight, db);
@@ -301,17 +384,19 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (row.IsBridgeExit || row.IsSweep || row.State != VaultWithdrawalState.Pinned
                 || row.Pins.Take(row.Pins.Count - 1).Any(p => !p.Dead) || StuckAtAnyRate(row, vfxHeight, db)) return;
             var spent = new HashSet<string>(tx.Inputs, StringComparer.Ordinal);
-            foreach (var (vault, takeable) in kept)
+            foreach (var (vault, takeable, byValue) in kept)
+            {
+                // A vault's list holds only coins that name it as their vault (ReadTakeableFacts): the list of a vault none of
+                // the spent coins name is kept as it is, without looking through it. The others are copied only when the fix
+                // spent one of their coins.
+                var spentSome = vaultsOfSpent.Contains(vault) && takeable.Any(f => spent.Contains(f.Coin.Outpoint));
                 _retryReads![vault] = new VaultReads
                 {
                     Version = afterFix, TakeableHeight = vfxHeight, TakeableKeptAcrossFix = true,
-                    // A vault's list holds only coins that name it as their vault (ReadTakeableFacts): the list of a vault none of
-                    // the spent coins name is kept as it is, without looking through it. The others are copied only when the fix
-                    // spent one of their coins.
-                    Takeable = vaultsOfSpent.Contains(vault) && takeable.Any(f => spent.Contains(f.Coin.Outpoint))
-                        ? takeable.Where(f => !spent.Contains(f.Coin.Outpoint)).ToList()
-                        : takeable,
+                    Takeable = spentSome ? takeable.Where(f => !spent.Contains(f.Coin.Outpoint)).ToList() : takeable,
+                    TakeableByValue = spentSome ? byValue?.Where(f => !spent.Contains(f.Coin.Outpoint)).ToList() : byValue,
                 };
+            }
             TakeableKeptAcrossFixes++;
         }
 

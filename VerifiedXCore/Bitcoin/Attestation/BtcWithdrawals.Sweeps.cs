@@ -175,6 +175,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (state == null || string.IsNullOrEmpty(state.OwnerAddress)) return null;
             // A coin not yet deep enough is the vault's all the same: it waits to be spent by its owner, it is no shortfall.
             var height = StateWriteContext.StampHeight > 0 ? StateWriteContext.StampHeight : (Globals.LastBlock?.Height ?? 0);
+            // With both counted, what the owner can spend is less the young coins and the sweep fees, and each is added back below: the
+            // same figure without either, which are read from the vault's coins (its recent ones, and every free one of a vault with a
+            // replaced key) and were read again after each withdrawal a block fixed.
+            if (withYoungCoins && withSweepFees)
+                return BtcVaultKeys.BackingSats(state.SmartContractUID) / BtcAttestBalance.SatsPerBtc
+                       + VBTCService.GetOwnerLedgerBalance(state, state.OwnerAddress, height, feesFromHeight: -1) + BtcAttestBalance.OwedBackBtc(scUID, db);
             // The sweep fees kept back from what the owner can spend are not paid yet: until they are, they are no shortfall.
             return VBTCService.AttestedOwnerSpendable(state, state.OwnerAddress, height)
                    + BtcAttestBalance.OwedBackBtc(scUID, db) + (withYoungCoins ? BtcAttestBalance.YoungBtc(scUID, db) : 0M)
@@ -557,8 +563,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (keys.Count < 2) return;
             var current = keys[^1];
             long? market = null;
-            // What the vault holds, read once for all its replaced keys (fourth review, round 3: once per key).
-            var freeCoins = BtcAttestStore.FreeCoinsOf(scUID, db);
+            // What withdrawals hold, read once for all its replaced keys (fourth review, round 3: once per key).
             var heldCoins = BtcAttestStore.WithdrawalsOf(scUID, VaultWithdrawalState.Pinned, db).Where(r => !r.IsSweep)
                 .SelectMany(r => r.Pins.Where(p => !p.Dead).SelectMany(p => p.Inputs)).Distinct(StringComparer.Ordinal)
                 .Select(i => BtcAttestStore.Coin(i, db)).Where(c => c is { Status: VaultCoinStatus.Pinned }).Select(c => c!).ToList();
@@ -567,7 +572,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 // A replaced key with no free coin and no coin a withdrawal holds has nothing a sweep could take: the
                 // same answer as building one, without reading the market (most re-keyed vaults, most of the time).
-                if (!freeCoins.Concat(heldCoins).Any(c => string.Equals(KeyScriptOf(c, keyOf, db), old.ScriptHex, StringComparison.Ordinal))) continue;
+                if (!heldCoins.Any(c => string.Equals(KeyScriptOf(c, keyOf, db), old.ScriptHex, StringComparison.Ordinal))
+                    && BtcAttestStore.FreeCoinsInValueOrder(scUID, old.ScriptHex, withScriptless: old.ScriptHex == keys[0].ScriptHex, largestFirst: true, 0, want: 1, most: 1, _ => true, db).Read == 0) continue;
                 var marketRate = market ??= SweepRateAt(vfxHeight, db);
                 // A withdrawal on the replaced key that has gone unconfirmed past the stopped window gives its coins up
                 // at double its own rate, even when that rate is above the market's: otherwise one that never confirms

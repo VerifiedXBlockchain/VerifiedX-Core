@@ -186,6 +186,7 @@ namespace VerifiedXCore
             Globals.OwnerChangeTypesHeight = Globals.IsTestNet ? Globals.OwnerChangeTypesTestnetHeight : Globals.OwnerChangeTypesHeight;
             Globals.StoredReadOncePerBlockHeight = Globals.IsTestNet ? Globals.StoredReadOncePerBlockTestnetHeight : Globals.StoredReadOncePerBlockHeight;
             Globals.ContractTextReadCountHeight = Globals.IsTestNet ? Globals.ContractTextReadCountTestnetHeight : Globals.ContractTextReadCountHeight;
+            Globals.CoinsInValueOrderHeight = Globals.IsTestNet ? Globals.CoinsInValueOrderTestnetHeight : Globals.CoinsInValueOrderHeight;
             Globals.MarkedReportCountsOnHeight = Globals.IsTestNet ? Globals.MarkedReportCountsOnTestnetHeight : Globals.MarkedReportCountsOnHeight;
             Globals.SeatReturnsUnpacedHeight = Globals.IsTestNet ? Globals.SeatReturnsUnpacedTestnetHeight : Globals.SeatReturnsUnpacedHeight;
             Globals.RecoveryTokensNamedHeight = Globals.IsTestNet ? Globals.RecoveryTokensNamedTestnetHeight : Globals.RecoveryTokensNamedHeight;
@@ -789,6 +790,7 @@ namespace VerifiedXCore
             Globals.TypeDefinedFieldsHeight = CustomTestNetReportV3RulesHeight;
             Globals.ContractTextBoundHeight = CustomTestNetReportV4RulesHeight;
             Globals.ContractTextReadCountHeight = CustomTestNetReportV4RulesHeight;
+            Globals.CoinsInValueOrderHeight = CustomTestNetReportV4RulesHeight;
             Globals.MarkedReportCountsOnHeight = CustomTestNetReportV4RulesHeight;
             Globals.SeatReturnsUnpacedHeight = CustomTestNetReportV4RulesHeight;
             Globals.RecoveryTokensNamedHeight = CustomTestNetReportV4RulesHeight;
