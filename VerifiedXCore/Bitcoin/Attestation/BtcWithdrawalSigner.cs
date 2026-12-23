@@ -160,7 +160,36 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 // Held signed (this node's own copy, or one a host shows whose every input verifies): sent again to every
                 // host, with no ceremony. A host's word that Bitcoin has the transaction is not asked for: it proves
                 // nothing, and the unsigned pinned transaction has the same txid. With no signed copy, this node leads.
-                var copy = SignedCopies.TryGetValue(pin.Txid, out var held) ? held : (await SignedCopyOnBitcoin(pin))?.ToHex();
+                // The rows are led one after another: a run that does not end would keep every row after it from being led.
+                var deadline = LeadDeadline(pin.Inputs.Count);
+                string? copy = SignedCopies.TryGetValue(pin.Txid, out var held) ? held : null;
+                if (copy == null)
+                {
+                    // The hosts are asked only within the pass's budget, and for no longer than what is left of it: the
+                    // asking counts toward the budget, and a row that would not be led this pass is not asked about.
+                    var left = PassLeadBudget - (PassClock() - passStarted);
+                    if (left <= TimeSpan.Zero || (led.Count > 0 && deadline > left))
+                    {
+                        _resumeAt ??= row.Ref;
+                        continue;
+                    }
+                    var asking = SignedCopyOnBitcoin(pin);
+                    using (var waited = new CancellationTokenSource())
+                    {
+                        if (await Task.WhenAny(asking, Task.Delay(left, waited.Token)) == asking)
+                        {
+                            waited.Cancel();
+                            copy = (await asking)?.ToHex();
+                        }
+                        else
+                        {
+                            // Not answered within the budget: the pass's time is spent, and the next pass begins here.
+                            _ = asking.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                            _resumeAt ??= row.Ref;
+                            continue;
+                        }
+                    }
+                }
                 if (copy != null)
                 {
                     SignedCopies[pin.Txid] = copy;
@@ -171,8 +200,6 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     continue;
                 }
 
-                // The rows are led one after another: a run that does not end would keep every row after it from being led.
-                var deadline = LeadDeadline(pin.Inputs.Count);
                 // A run is begun only within what is left of the pass's budget: the first run of the pass is cut to it, and
                 // a later run that would outlast it is not begun. A row not led is where the next pass begins.
                 var remaining = PassLeadBudget - (PassClock() - passStarted);

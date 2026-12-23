@@ -119,6 +119,58 @@ namespace VerifiedXCore.Tests
             Assert.False(FrostSignatureStore.TryGet(GroupKey, sighashes[1], out _));
         }
 
+        /// <summary>
+        /// One holder hands back a wrong signature for an input and the others the right one: the leader tries each holder's
+        /// answer until one signs the input, so the input is taken whichever answer is read first. The wrong one arrives last
+        /// here; run several times, since the answers are kept in no set order.
+        /// </summary>
+        [Fact]
+        public async Task ALeader_TakesARightHandedBackSignature_ThoughAnotherHolderHandsBackAWrongOne()
+        {
+            Globals.FrostFFIAvailable = true;
+            for (var run = 0; run < 12; run++)
+            {
+                var (tx, coins) = TwoInputs();
+                var sighashes = SighashesOf(tx, coins);
+                FrostSignatureStore.Keep(GroupKey, sighashes[1], RealSignature(sighashes[1]));
+                var wrong = new[] { new KeptInputSignature { InputIndex = 0, Signature = RealSignature(sighashes[1]) } };
+                var right = new[] { new KeptInputSignature { InputIndex = 0, Signature = RealSignature(sighashes[0]) } };
+                var handler = new HandsBack(host => host == "10.0.0.1" ? wrong : right, lateHost: "10.0.0.1");
+                FrostMPCService.SigningHttpForTests = new HttpClient(handler);
+
+                var result = await BitcoinTransactionService.SignTransactionWithFROST(tx.Clone(), coins, KeyUid, Holders("xA", "xB", "xC", "xD"), 51);
+
+                Assert.True(result.Success, $"run {run}: {result.ErrorMessage}");
+                Assert.DoesNotContain(handler.Paths, p => p.StartsWith("/frost/sign/round"));
+                Assert.True(FrostSignatureStore.TryGet(GroupKey, sighashes[0], out var kept));
+                Assert.Equal(RealSignature(sighashes[0]), kept);
+            }
+        }
+
+        /// <summary>
+        /// Each holder's first signature for an input is the only one of its tried: a holder that names an input many times
+        /// costs no more checks than one that names it once.
+        /// </summary>
+        [Fact]
+        public void HandedBackSignatures_AreTriedOncePerHolderAndInput()
+        {
+            var (tx, coins) = TwoInputs();
+            var sighashes = SighashesOf(tx, coins);
+            var prevouts = PrevoutsOf(tx, coins);
+            var wrongThenRight = new[]
+            {
+                new KeptInputSignature { InputIndex = 0, Signature = RealSignature(sighashes[1]) },
+                new KeptInputSignature { InputIndex = 0, Signature = RealSignature(sighashes[0]) },
+            };
+
+            Assert.Equal(0, FrostKeptSignatures.TakeValidFromEach("onekey", tx.ToHex(), prevouts, new[] { wrongThenRight }));
+            Assert.False(FrostSignatureStore.TryGet("onekey", sighashes[0], out _));
+
+            // The same right signature from a second holder is taken.
+            Assert.Equal(1, FrostKeptSignatures.TakeValidFromEach("onekey", tx.ToHex(), prevouts, new[] { wrongThenRight, wrongThenRight.Skip(1) }));
+            Assert.True(FrostSignatureStore.TryGet("onekey", sighashes[0], out _));
+        }
+
         /// <summary>What a holder runs on a start it has authorized: it keeps only what signs its input, and answers what it holds.</summary>
         [Fact]
         public void AHolder_KeepsOnlyHandedSignaturesThatSignTheirInput_AndAnswersWhatItHolds()
@@ -160,10 +212,13 @@ namespace VerifiedXCore.Tests
         /// <summary>Holders that answer a start with the signatures given, and nothing else.</summary>
         private sealed class HandsBack : HttpMessageHandler
         {
-            private readonly KeptInputSignature[] _pairs;
+            private readonly Func<string, KeptInputSignature[]> _pairs;
             public readonly ConcurrentQueue<string> Paths = new();
             public readonly ConcurrentQueue<string> Starts = new();
-            public HandsBack(KeptInputSignature[] pairs) => _pairs = pairs;
+            public HandsBack(KeptInputSignature[] pairs) => _pairs = _ => pairs;
+            /// <summary>Each holder (by its host) answers the signatures <paramref name="byHost"/> gives it.</summary>
+            public HandsBack(Func<string, KeptInputSignature[]> byHost, string? lateHost = null) { _pairs = byHost; _lateHost = lateHost; }
+            private readonly string? _lateHost;
 
             protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
             {
@@ -173,7 +228,8 @@ namespace VerifiedXCore.Tests
                 if (path == "/frost/sign/start")
                 {
                     Starts.Enqueue(await request.Content!.ReadAsStringAsync(ct));
-                    body = new { Success = true, NonceGenerated = true, KeptSignatures = _pairs };
+                    if (request.RequestUri!.Host == _lateHost) await Task.Delay(300, ct); // answers after the others
+                    body = new { Success = true, NonceGenerated = true, KeptSignatures = _pairs(request.RequestUri!.Host) };
                 }
                 else if (path == "/frost/sign/abort") body = new { Success = true };
                 return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(JsonConvert.SerializeObject(body), Encoding.UTF8, "application/json") };

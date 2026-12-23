@@ -125,5 +125,117 @@ namespace VerifiedXCore.Tests
                 BtcWithdrawalSigner.ForgetAttempts();
             }
         }
+
+        /// <summary>
+        /// Before a row is led, the hosts are asked whether they show its transaction signed. That asking counts toward the
+        /// pass's budget: once the budget is spent, the rows after it are not asked about, and the next pass begins with the
+        /// first row this one did not reach. Measured on a test clock.
+        /// </summary>
+        [Fact]
+        public async Task AskingTheHostsForASignedCopy_CountsTowardThePassBudget_AndRowsPastItAreNotAskedAbout()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1, keyHolders: Signers);
+            for (var i = 0; i < 3; i++) await Deposit(vault.Script, 1_000_000);
+            var burns = Enumerable.Range(0, 3).Select(_ => NewBurn()).ToList();
+            foreach (var burn in burns) await Mine(Exit(burn, BtcDest, (await Lock(vault.Uid, 0.004M), vault.Uid, 0.004M)));
+            var pins = burns.Select(b => Assert.Single(Part(b, vault.Uid).Pins)).ToList();
+            var tip = pins.Max(p => p.PinnedAtVfxHeight) + 4 * BtcWithdrawalSigner.TurnBlocks;
+
+            var priorBudget = BtcWithdrawalSigner.PassLeadBudget;
+            var priorClock = BtcWithdrawalSigner.PassClock;
+            var now = new DateTime(2026, 12, 20, 12, 0, 0, DateTimeKind.Utc);
+            BtcWithdrawalSigner.PassClock = () => now;
+            BtcWithdrawalSigner.PassLeadBudget = TimeSpan.FromSeconds(BtcWithdrawalSigner.LeadSliceSeconds);
+            BtcWithdrawalSigner.ForgetResumePoint();
+            BtcWithdrawalSigner.ForgetAttempts();
+            var asked = new List<string>();
+            var taken = new List<string>();
+            var slowHosts = true;
+            try
+            {
+                BtcWithdrawalSigner.SignedCopyOnBitcoin = p =>
+                {
+                    lock (asked) asked.Add(p.Txid);
+                    if (slowHosts) now += TimeSpan.FromSeconds(BtcWithdrawalSigner.LeadSliceSeconds + 10); // the hosts answer slowly
+                    return Task.FromResult<NBitcoin.Transaction?>(null);
+                };
+                BtcWithdrawalSigner.SignAndBroadcast = (row, p) =>
+                {
+                    lock (taken) taken.Add(p.Txid);
+                    return Task.FromResult((false, "slow holders"));
+                };
+
+                var first = await BtcWithdrawalSigner.TickAsync(Signers[1].Address, tip);
+                // The first asking used the whole budget: nothing is led, and the other two rows are not asked about.
+                Assert.Single(asked);
+                Assert.Empty(first);
+                Assert.Empty(taken);
+                var reachedFirst = asked[0];
+
+                // Hosts that answer at once: the next pass begins with the row the last one stopped at, and leads all three.
+                slowHosts = false;
+                asked.Clear();
+                var second = await BtcWithdrawalSigner.TickAsync(Signers[1].Address, tip);
+                Assert.Equal(reachedFirst, asked.First());
+                Assert.Equal(reachedFirst, second.First());
+                Assert.Equal(3, second.Count);
+                Assert.Equal(3, asked.Count);
+            }
+            finally
+            {
+                BtcWithdrawalSigner.PassLeadBudget = priorBudget;
+                BtcWithdrawalSigner.PassClock = priorClock;
+                BtcWithdrawalSigner.ForgetResumePoint();
+                BtcWithdrawalSigner.ForgetAttempts();
+            }
+        }
+
+        /// <summary>
+        /// Hosts that take the question and never answer it hold the pass for no longer than what is left of its budget; the
+        /// row asked about is where the next pass begins.
+        /// </summary>
+        [Fact]
+        public async Task HostsThatNeverAnswer_HoldThePassNoLongerThanItsBudget()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1, keyHolders: Signers);
+            for (var i = 0; i < 2; i++) await Deposit(vault.Script, 1_000_000);
+            var burns = Enumerable.Range(0, 2).Select(_ => NewBurn()).ToList();
+            foreach (var burn in burns) await Mine(Exit(burn, BtcDest, (await Lock(vault.Uid, 0.004M), vault.Uid, 0.004M)));
+            var pins = burns.Select(b => Assert.Single(Part(b, vault.Uid).Pins)).ToList();
+            var tip = pins.Max(p => p.PinnedAtVfxHeight) + 4 * BtcWithdrawalSigner.TurnBlocks;
+
+            var priorBudget = BtcWithdrawalSigner.PassLeadBudget;
+            BtcWithdrawalSigner.PassLeadBudget = TimeSpan.FromMilliseconds(500);
+            BtcWithdrawalSigner.ForgetResumePoint();
+            BtcWithdrawalSigner.ForgetAttempts();
+            var asked = 0;
+            var taken = 0;
+            try
+            {
+                BtcWithdrawalSigner.SignedCopyOnBitcoin = _ =>
+                {
+                    Interlocked.Increment(ref asked);
+                    return new TaskCompletionSource<NBitcoin.Transaction?>().Task; // never answers
+                };
+                BtcWithdrawalSigner.SignAndBroadcast = (row, p) => { Interlocked.Increment(ref taken); return Task.FromResult((true, p.Txid)); };
+
+                var watch = Stopwatch.StartNew();
+                var led = await BtcWithdrawalSigner.TickAsync(Signers[1].Address, tip).WaitAsync(TimeSpan.FromSeconds(30));
+                watch.Stop();
+
+                Assert.True(watch.Elapsed < TimeSpan.FromSeconds(10), $"the pass took {watch.Elapsed.TotalSeconds:0.0} s");
+                Assert.Equal(1, asked);
+                Assert.Equal(0, taken);
+                Assert.Empty(led);
+            }
+            finally
+            {
+                BtcWithdrawalSigner.PassLeadBudget = priorBudget;
+                BtcWithdrawalSigner.ForgetResumePoint();
+                BtcWithdrawalSigner.ForgetAttempts();
+            }
+        }
     }
 }
