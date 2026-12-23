@@ -479,6 +479,51 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task ADownloadBehindOneThatEndsJustBeforeItsStageRunsOut_IsNotCounted_AndIsReachedInTheNextPass()
+        {
+            // A pass of 3 s gives downloads 2 s; the first sender's file takes 1.85 s and then fails, leaving too little for
+            // the next download's beacon, which answers in 0.2 s.
+            var priorTotal = P2PClient.BeaconPassTotal;
+            P2PClient.BeaconPassTotal = TimeSpan.FromSeconds(3);
+            P2PClient.BeaconCallTimeout = TimeSpan.FromSeconds(3);
+            const string senderHost = "203.0.113.50", honestHost = "203.0.113.51";
+            var connections = new List<HubConnection>();
+            try
+            {
+                foreach (var host in new[] { senderHost, honestHost })
+                {
+                    var connection = new HubConnectionBuilder().WithBoundedReplies()
+                        .WithUrl($"http://127.0.0.1:{_beacon.Port}/beacon", options => options.StayAtItsHost()).Build();
+                    await connection.StartAsync();
+                    connections.Add(connection);
+                    Globals.Beacon[host] = new BeaconNodeInfo { Connection = connection, IPAddress = host, Beacons = FakeBeacon.BeaconAt(host) };
+                    Globals.Beacons[host] = FakeBeacon.BeaconAt(host);
+                }
+                var (sender, _) = Queued(senderHost, accepted: true, "art.png");
+                var (honest, honestContract) = Queued(honestHost, accepted: true, "art.png");
+                _beacon.Delay = (method, data) => method == "BeaconIsFileReady" && data.Contains(honestContract) ? TimeSpan.FromSeconds(0.2) : TimeSpan.Zero;
+                _files.Delay = host => host == senderHost ? TimeSpan.FromSeconds(1.85) : TimeSpan.Zero;
+                _files.Fails = host => host == senderHost;
+
+                await ClientCallService.DownloadAcceptedAssetsAsync(Queue(), DateTime.UtcNow.AddDays(1)).WaitAsync(TimeSpan.FromSeconds(30));
+
+                Assert.Equal(1, Row(sender).Attempts);
+                Assert.Equal(0, Row(honest).Attempts);
+                Assert.False(Row(honest).IsDownloaded);
+
+                await ClientCallService.DownloadAcceptedAssetsAsync(Queue(), DateTime.UtcNow.AddDays(1)).WaitAsync(TimeSpan.FromSeconds(30));
+
+                Assert.True(Row(honest).IsDownloaded);
+            }
+            finally
+            {
+                P2PClient.BeaconPassTotal = priorTotal;
+                foreach (var host in new[] { senderHost, honestHost }) { Globals.Beacon.TryRemove(host, out _); Globals.Beacons.TryRemove(host, out _); }
+                foreach (var connection in connections) await connection.DisposeAsync();
+            }
+        }
+
+        [Fact]
         public async Task ABeaconThatDidNotAnswer_IsAskedAgainInTheNextPass()
         {
             _beacon.Hold = (_, _) => true;

@@ -258,12 +258,16 @@ namespace VerifiedXCore.Services
                                 {
                                     // The pass used up its time: this request and the rest wait for the next pass, which
                                     // starts here.
-                                    if (PassOverAt(aq, RequestTurn))
+                                    if (PassOverAt(aq, RequestTurn, out var requestPrior))
                                         continue;
                                     // Every beacon it names failed or used up its time earlier in this pass: not asked, not
                                     // counted, and due again in the next pass.
                                     if (AllBeaconsSkippedThisPass(aq.Locator))
                                         continue;
+                                    var attemptsBefore = aq.Attempts;
+                                    var nextBefore = aq.NextAttempt;
+                                    var cutBefore = P2PClient.BeaconCallsCutThisPass;
+                                    var madeBefore = P2PClient.BeaconCallsMadeThisPass;
                                     aq.Attempts = aq.Attempts < 4 ? aq.Attempts + 1 : aq.Attempts;
                                     var nextAttemptValue = AssetQueue.GetNextAttemptInterval(aq.Attempts);
                                     aq.NextAttempt = DateTime.UtcNow.AddSeconds(nextAttemptValue);
@@ -279,6 +283,15 @@ namespace VerifiedXCore.Services
                                             aq.Attempts = 0;
                                             aq.NextAttempt = DateTime.UtcNow;
                                             aqDB.UpdateSafe(aq);
+                                        }
+                                        else if (P2PClient.BeaconCallsCutThisPass != cutBefore && P2PClient.BeaconCallsMadeThisPass == madeBefore)
+                                        {
+                                            // No beacon was asked, for want of time left in the stage: not counted, and the
+                                            // request keeps its place for the next pass.
+                                            aq.Attempts = attemptsBefore;
+                                            aq.NextAttempt = nextBefore;
+                                            aqDB.UpdateSafe(aq);
+                                            RequestTurn.Restore(aq, requestPrior);
                                         }
                                         else
                                         {
@@ -362,7 +375,15 @@ namespace VerifiedXCore.Services
                 return due.OrderBy(x => _last.TryGetValue(x.Id, out var t) ? t : 0).ThenBy(x => x.Id).ToList();
             }
 
-            public void Reached(AssetQueue aq) => _last[aq.Id] = Now();
+            public long Reached(AssetQueue aq)
+            {
+                var prior = _last.TryGetValue(aq.Id, out var t) ? t : 0;
+                _last[aq.Id] = Now();
+                return prior;
+            }
+
+            /// <summary>Puts the entry back where it was in the turn: it was reached, but its stage ran out before it was heard.</summary>
+            public void Restore(AssetQueue aq, long prior) => _last[aq.Id] = prior;
         }
 
         private static readonly Turns RequestTurn = new(), DownloadTurn = new(), NoticeTurn = new();
@@ -370,11 +391,18 @@ namespace VerifiedXCore.Services
         private static List<AssetQueue> InTurn(List<AssetQueue> entries, Turns turns) => turns.Order(entries);
 
         /// <summary>Whether the stage used up its time, leaving the entry for a later pass; otherwise the entry is reached now.</summary>
-        private static bool PassOverAt(AssetQueue aq, Turns turns)
+        private static bool PassOverAt(AssetQueue aq, Turns turns) => PassOverAt(aq, turns, out _);
+
+        /// <summary>
+        /// Whether the stage has too little time left to start the entry (<see cref="P2PClient.BeaconStageFloor"/>), leaving
+        /// it for a later pass; otherwise the entry is reached now, and <paramref name="prior"/> is where it stood.
+        /// </summary>
+        private static bool PassOverAt(AssetQueue aq, Turns turns, out long prior)
         {
-            if (P2PClient.BeaconPassOver)
+            prior = 0;
+            if (P2PClient.BeaconStageNearlyOver)
                 return true;
-            turns.Reached(aq);
+            prior = turns.Reached(aq);
             return false;
         }
 
@@ -399,6 +427,8 @@ namespace VerifiedXCore.Services
             catch { }
             var left = new List<string>();
             var sent = 0;
+            var cutBefore = P2PClient.BeaconCallsCutThisPass;
+            var madeBefore = P2PClient.BeaconCallsMadeThisPass;
             foreach (var asset in pending)
             {
                 // Not sent while its beacon failed or used up its notice allowance in this pass: kept, and not counted.
@@ -414,7 +444,9 @@ namespace VerifiedXCore.Services
                 if (!taken)
                     left.Add(asset);
             }
-            if (sent > 0 && left.Count == pending.Count)
+            // Notices not sent for want of time left in the stage, with none sent at all: the pass is not counted.
+            var noneMade = P2PClient.BeaconCallsCutThisPass != cutBefore && P2PClient.BeaconCallsMadeThisPass == madeBefore;
+            if (sent > 0 && left.Count == pending.Count && !noneMade)
                 aq.NoticeAttempts += 1;
             aq.NoticesPendingJson = left.Count == 0 || aq.NoticeAttempts >= AssetQueue.MaxDownloadAttempts ? null : JsonConvert.SerializeObject(left);
             aqDB.UpdateSafe(aq);
@@ -444,8 +476,10 @@ namespace VerifiedXCore.Services
             foreach (var aq in InTurn(aqCompleteList, DownloadTurn))
             {
                 // The pass used up its time: this download and the rest wait for the next pass, uncounted.
-                if (PassOverAt(aq, DownloadTurn))
+                if (PassOverAt(aq, DownloadTurn, out var downloadPrior))
                     continue;
+                var cutBefore = P2PClient.BeaconCallsCutThisPass;
+                var madeBefore = P2PClient.BeaconCallsMadeThisPass;
                 try
                 {
                     await NFTAssetFileUtility.CheckForAssets(aq);
@@ -512,7 +546,16 @@ namespace VerifiedXCore.Services
                     // Only when every asset still missing was refused for want of room is the pass not counted: an asset that
                     // failed otherwise (not ready, an error) counts it, as before, so attempts stay limited.
                     var missing = (assetList ?? new List<string>()).Where(a => !System.IO.File.Exists(NFTAssetFileUtility.NFTAssetPath(a, aq.SmartContractUID))).ToList();
-                    if (!refused && missing.Count > 0 && missing.All(skipped.Contains))
+                    if (!refused && missing.Count > 0 && missing.Count == missingBefore && P2PClient.BeaconCallsCutThisPass != cutBefore
+                        && P2PClient.BeaconCallsMadeThisPass == madeBefore)
+                    {
+                        // No beacon was asked, for want of time left in the stage: not counted, and the download keeps its
+                        // place for the next pass.
+                        aq.Attempts = Math.Max(0, aq.Attempts - 1);
+                        aq.NextAttempt = DateTime.UtcNow;
+                        DownloadTurn.Restore(aq, downloadPrior);
+                    }
+                    else if (!refused && missing.Count > 0 && missing.All(skipped.Contains))
                     {
                         // Its beacon was skipped for every asset still missing (it failed or used up its time earlier in this
                         // pass): this pass is not counted, and the download is due again in the next one. Any other outcome,

@@ -1191,6 +1191,10 @@ namespace VerifiedXCore.P2P
             public readonly System.Diagnostics.Stopwatch Clock = System.Diagnostics.Stopwatch.StartNew();
             /// <summary>The stage of the pass running (1 requests, 2 downloads, 3 notices): it may run until stage thirds of the pass total.</summary>
             public int Stage = 3;
+            /// <summary>How many calls of the pass were not made because their stage had less than <see cref="BeaconStageFloor"/> left.</summary>
+            public int CutShort;
+            /// <summary>How many calls of the pass were made.</summary>
+            public int CallsMade;
             public readonly ConcurrentDictionary<string, long> SpentTicks = new(StringComparer.OrdinalIgnoreCase);
             public readonly ConcurrentDictionary<string, long> NoticeTicks = new(StringComparer.OrdinalIgnoreCase);
             public readonly ConcurrentDictionary<string, byte> Failed = new(StringComparer.OrdinalIgnoreCase);
@@ -1218,6 +1222,23 @@ namespace VerifiedXCore.P2P
 
         /// <summary>Whether the current pass of the asset timer has used up its time (<see cref="BeaconPassTotal"/>).</summary>
         internal static bool BeaconPassOver => BeaconPass.Value is { } pass && PassTimeLeft(pass) <= TimeSpan.Zero;
+
+        /// <summary>
+        /// The least time a stage must have left for an entry to be started in it, or a call to a beacon made in it: one made
+        /// with less would be cut to what is left before the beacon had a fair time to answer. A connection's opening and a
+        /// call's limit, at most a twelfth of the pass (15 s of the default 3 min).
+        /// </summary>
+        internal static TimeSpan BeaconStageFloor =>
+            BeaconConnectTimeout + BeaconCallTimeout < BeaconPassTotal / 12 ? BeaconConnectTimeout + BeaconCallTimeout : BeaconPassTotal / 12;
+
+        /// <summary>Whether the current stage has less than <see cref="BeaconStageFloor"/> left, so no entry is started in it.</summary>
+        internal static bool BeaconStageNearlyOver => BeaconPass.Value is { } pass && PassTimeLeft(pass) < BeaconStageFloor;
+
+        /// <summary>How many calls of the current pass were not made because their stage had too little time left.</summary>
+        internal static int BeaconCallsCutThisPass => BeaconPass.Value?.CutShort ?? 0;
+
+        /// <summary>How many calls of the current pass were made.</summary>
+        internal static int BeaconCallsMadeThisPass => BeaconPass.Value?.CallsMade ?? 0;
 
         private static TimeSpan PassTimeLeft(BeaconPassState pass) => BeaconPassTotal * pass.Stage / 3 - pass.Clock.Elapsed;
 
@@ -1530,6 +1551,13 @@ namespace VerifiedXCore.P2P
             var limit = BeaconCallTimeout;
             if (pass != null)
             {
+                // Not made with less than the floor left in its stage: it would be cut before the beacon had a fair time to
+                // answer. Not the beacon's failure; the entry is not counted for it (BeaconCallsCutThisPass).
+                if (PassTimeLeft(pass) < BeaconStageFloor)
+                {
+                    Interlocked.Increment(ref pass.CutShort);
+                    return null;
+                }
                 var left = notice ? BeaconNoticeTimeLeft(pass, ipAddress) : BeaconTimeLeft(pass, ipAddress);
                 if (PassTimeLeft(pass) < left)
                     left = PassTimeLeft(pass);
@@ -1537,6 +1565,7 @@ namespace VerifiedXCore.P2P
                     return null;
                 if (left < limit)
                     limit = left;
+                Interlocked.Increment(ref pass.CallsMade);
             }
             var clock = System.Diagnostics.Stopwatch.StartNew();
             HubConnection? own = null;
