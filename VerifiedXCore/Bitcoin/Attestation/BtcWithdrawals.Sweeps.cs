@@ -616,11 +616,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static void PlanSweeps(string? scUID, long vfxHeight, LiteDatabase? db = null)
         {
             if (string.IsNullOrEmpty(scUID)) return;
-            var keysVersion = BtcAttestStore.ScriptsVersion; // before the keys: a key written after it is read again
+            var (keysVersion, commits) = (BtcAttestStore.ScriptsVersion, BtcAttestStore.Commits); // before the keys: a key written or committed after them is read again
             var keys = BtcAttestStore.ScriptRowsForVault(scUID, db);
             if (keys.Count < 2) return;
             var outerPlan = _planReads;
-            _planReads = new PlanReads(scUID, db, keysVersion, keys); // the keys it read, for every sweep it builds
+            _planReads = new PlanReads(scUID, db, keysVersion, commits, keys); // the keys it read, for every sweep it builds
             try { PlanSweepsOfKeys(scUID, keys, vfxHeight, db); }
             finally { _planReads = outerPlan; }
         }
@@ -716,17 +716,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>
         /// The keys of the vault a sweep plan (<see cref="PlanSweeps"/>) is for, as it read them, for the sweeps it builds
         /// (<see cref="IsFirstKey"/>): built one replaced key after another outside a retry pass, each read every key row of the
-        /// vault again. Kept while no key is written (<see cref="BtcAttestStore.ScriptsVersion"/>, read before the keys; a sweep's
+        /// vault again. Kept while no key is written (<see cref="BtcAttestStore.ScriptsVersion"/>) nor the store's writes committed (<see cref="BtcAttestStore.Commits"/>), both read before the keys; a sweep's
         /// fix writes none) and dropped when the plan ends. It lives only in memory, on the thread running the plan.
         /// </summary>
-        private sealed record PlanReads(string Vault, LiteDatabase? Db, long ScriptsVersion, List<VaultDepositScriptRow> Keys);
+        private sealed record PlanReads(string Vault, LiteDatabase? Db, long ScriptsVersion, long Commits, List<VaultDepositScriptRow> Keys);
 
         [ThreadStatic] private static PlanReads? _planReads;
 
         /// <summary>The vault's keys as the open sweep plan read them, while none has been written since; null outside one.</summary>
         private static List<VaultDepositScriptRow>? KeysOfPlan(string scUID, LiteDatabase? db) =>
             _planReads is { } plan && string.Equals(plan.Vault, scUID, StringComparison.Ordinal) && ReferenceEquals(plan.Db, db)
-            && plan.ScriptsVersion == BtcAttestStore.ScriptsVersion ? plan.Keys : null;
+            && plan.ScriptsVersion == BtcAttestStore.ScriptsVersion && plan.Commits == BtcAttestStore.Commits ? plan.Keys : null;
 
         /// <summary>
         /// The script of the key a coin is held under (<see cref="BtcAttestStore.ScriptRowOfCoin"/>), looked up once per script in
