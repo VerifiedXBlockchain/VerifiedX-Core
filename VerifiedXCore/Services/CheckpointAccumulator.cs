@@ -44,16 +44,17 @@ namespace VerifiedXCore.Services
         /// </summary>
         internal const int WritesPerCommit = 2_000;
         /// <summary>
-        /// An update reads the keys written since the checkpoint before in one pass through the rows and the kept elements in key
-        /// order (<see cref="Sweep"/>) rather than two reads a key, when at least this many were written and they are at least
-        /// one in <see cref="SweepShare"/> of the kept elements: then the pass reads fewer rows than the reads a key would.
+        /// About how many items read in index order cost what one seek costs (measured on the account store with 180,000 keys
+        /// written: a seek about 0.013 ms at 100,000 accounts and 0.02 ms at a million, an item read in order about 0.002 ms).
         /// </summary>
-        internal const int SweepMinKeys = 4_096;
-        internal const int SweepShare = 4;
-        /// <summary>Test seam: true makes every update take the pass, false none; null leaves it to the rule above.</summary>
+        internal const int ScansPerSeek = 6;
+        /// <summary>Test seam: true makes every update take the pass, false the seeks; null leaves it to the rule.</summary>
         internal static bool? SweepForTests;
-        /// <summary>Test seam: the passes taken.</summary>
+        /// <summary>Test seams: the passes taken; the rows and kept elements read; the keys read one by one, in their turn.</summary>
         internal static long SweepsForTests;
+        internal static long RowsVisitedForTests;
+        internal static long ElementsVisitedForTests;
+        internal static long KeysReadAloneForTests;
         /// <summary>Raised when the canonical form of a row changes: a value of another format is built whole again.</summary>
         private const int Format = 1;
         private const string ElementDomain = "VFX_CHECKPOINT_ELEMENT_V1";
@@ -158,52 +159,136 @@ namespace VerifiedXCore.Services
             CheckpointCommitment.NaturalKeyOf(tag) is { } natural ? doc[natural] : doc["_id"];
 
         /// <summary>
-        /// The kept element and the element now of each of <paramref name="keys"/>, read in one pass through the collection's
-        /// index on its key and one through the kept elements' index on their id, each merged with the keys in the same order.
-        /// Each key gets exactly what the reads a key give (<see cref="RowsUnder"/> and the kept element by id): the rows and
-        /// the kept element its store's collation takes as equal to it. A key that collation takes as equal to another of the
-        /// keys, by key or by element id, or that is not text, is left to the reads a key (Swept false), in its turn, as one
-        /// key's writes may then be read for another.
+        /// The kept element and the element now of each of <paramref name="keys"/>, read before any of them is written. Each key
+        /// gets exactly what the reads of <see cref="Refresh"/> give it (<see cref="RowsUnder"/> and the kept element by id): the
+        /// rows and the kept element its store's collation takes as equal to it. A key that the collation takes as equal to another
+        /// of the keys, by key or by element id, or that is not text, is left to those reads (Read false), in its turn, as one such
+        /// key's write may be read for another. The others are read in the order of each index, so that the pages one read needs
+        /// are those the read before it needed: either by a seek a key (<see cref="RowsUnder"/>, FindById), or, when the index
+        /// holds no more than <see cref="ScansPerSeek"/> items a key, in one pass through it merged with the keys.
         /// </summary>
-        private static (bool[] Swept, byte[]?[] Old, byte[]?[] Now) Sweep(LiteDatabase d, LiteDatabase sdb, ILiteCollection<BsonDocument> coll, string tag, List<BsonValue> keys, BsonDocument? defaults)
+        private static (bool[] Read, byte[]?[] Old, byte[]?[] Now) ReadKeys(LiteDatabase d, LiteDatabase sdb, ILiteCollection<BsonDocument> coll, string tag, List<BsonValue> keys, BsonDocument? defaults, long kept)
         {
-            SweepsForTests++;
             var n = keys.Count;
+            var keyCollation = sdb.Collation;                        // built anew each time it is asked for: asked once
+            var idCollation = d.Collation;
             var ids = keys.Select(k => (BsonValue)ElementId(tag, k)).ToArray();
-            var swept = keys.Select(k => k.IsString).ToArray();
+            var read = keys.Select(k => k.IsString).ToArray();
             List<int> InOrder(Func<int, BsonValue> of, Collation collation)
             {
                 var order = Enumerable.Range(0, n).Where(i => keys[i].IsString).ToList();
                 order.Sort((a, b) => collation.Compare(of(a), of(b)));
                 for (var j = 1; j < order.Count; j++)
-                    if (collation.Compare(of(order[j - 1]), of(order[j])) == 0) swept[order[j - 1]] = swept[order[j]] = false;
+                    if (collation.Compare(of(order[j - 1]), of(order[j])) == 0) read[order[j - 1]] = read[order[j]] = false;
                 return order;
             }
-            var byKey = InOrder(i => keys[i], sdb.Collation);
-            var byId = InOrder(i => ids[i], d.Collation);
-            byKey.RemoveAll(i => !swept[i]);
-            byId.RemoveAll(i => !swept[i]);
-
+            var byKey = InOrder(i => keys[i], keyCollation);
+            var byId = InOrder(i => ids[i], idCollation);
+            byKey.RemoveAll(i => !read[i]);
+            byId.RemoveAll(i => !read[i]);
             var now = new byte[]?[n];
-            var natural = CheckpointCommitment.NaturalKeyOf(tag);
-            var rows = HashedRows(natural != null ? coll.Find(Query.All(natural)) : coll.FindAll(), tag);
-            var p = 0;
-            foreach (var (key, alike) in Alike(rows, doc => natural != null ? doc[natural] : doc["_id"], sdb.Collation))
-            {
-                while (p < byKey.Count && sdb.Collation.Compare(keys[byKey[p]], key) < 0) p++;   // no rows under it
-                if (p == byKey.Count) break;
-                if (sdb.Collation.Compare(keys[byKey[p]], key) == 0) { now[byKey[p]] = ElementOf(tag, keys[byKey[p]], alike, defaults); p++; }
-            }
-
             var old = new byte[]?[n];
-            p = 0;
-            foreach (var e in Elements(d).FindAll())                     // in the order of their id
+            var elements = Elements(d);
+            var natural = CheckpointCommitment.NaturalKeyOf(tag);
+
+            // Each index is read by a seek a key, or in one pass from its start when it holds no more than ScansPerSeek items a
+            // key: so its reads cost at most about a seek a key, however many rows and elements there are.
+            var rowsInOnePass = SweepForTests ?? (kept <= (long)ScansPerSeek * byKey.Count && coll.LongCount() <= (long)ScansPerSeek * byKey.Count);
+            var elementsInOnePass = SweepForTests ?? kept <= (long)ScansPerSeek * byId.Count;
+            if (rowsInOnePass || elementsInOnePass) SweepsForTests++;
+
+            var reading = sdb.BeginTrans();                              // the rows' reads in one read transaction, not one each
+            try
             {
-                while (p < byId.Count && d.Collation.Compare(ids[byId[p]], e["_id"]) < 0) p++;    // none kept
-                if (p == byId.Count) break;
-                if (d.Collation.Compare(ids[byId[p]], e["_id"]) == 0) { old[byId[p]] = e["Hash"].AsBinary; p++; }
+                if (!rowsInOnePass)
+                {
+                    foreach (var i in byKey)
+                    {
+                        var rows = RowsUnder(coll, tag, keys[i]).ToList();
+                        RowsVisitedForTests += rows.Count;
+                        now[i] = ElementOf(tag, keys[i], rows, defaults);
+                    }
+                }
+                else
+                {
+                    var p = 0;
+                    var all = HashedRows(natural != null ? coll.Find(Query.All(natural)) : coll.FindAll(), tag);
+                    foreach (var (key, alike) in Alike(all, doc => natural != null ? doc[natural] : doc["_id"], keyCollation))
+                    {
+                        if (p == byKey.Count) break;
+                        RowsVisitedForTests += alike.Count;
+                        while (p < byKey.Count && keyCollation.Compare(keys[byKey[p]], key) < 0) p++;   // no rows under it
+                        if (p < byKey.Count && keyCollation.Compare(keys[byKey[p]], key) == 0) { now[byKey[p]] = ElementOf(tag, keys[byKey[p]], alike, defaults); p++; }
+                    }
+                }
             }
-            return (swept, old, now);
+            finally { if (reading) sdb.Rollback(); }
+
+            if (!elementsInOnePass)
+            {
+                foreach (var i in byId) old[i] = elements.FindById(ids[i])?["Hash"].AsBinary;
+                ElementsVisitedForTests += byId.Count;
+            }
+            else
+            {
+                var p = 0;
+                foreach (var e in elements.FindAll())                     // in the order of their id
+                {
+                    if (p == byId.Count) break;
+                    ElementsVisitedForTests++;
+                    while (p < byId.Count && idCollation.Compare(ids[byId[p]], e["_id"]) < 0) p++;    // none kept
+                    if (p < byId.Count && idCollation.Compare(ids[byId[p]], e["_id"]) == 0) { old[byId[p]] = e["Hash"].AsBinary; p++; }
+                }
+            }
+            return (read, old, now);
+        }
+
+        /// <summary>The threads an update's products run on (each key's are independent of every other's).</summary>
+        internal static int ReadThreads = Math.Clamp(Environment.ProcessorCount, 1, 8);
+
+        /// <summary>
+        /// Runs <paramref name="work"/> over <paramref name="order"/> cut into runs of consecutive items, on up to
+        /// <see cref="ReadThreads"/> threads, and returns when all are done; an exception is rethrown as it was thrown.
+        /// </summary>
+        private static void InRuns(List<int> order, Action<List<int>> work)
+        {
+            if (order.Count == 0) return;
+            var runs = Math.Min(ReadThreads, (order.Count + 511) / 512);
+            var size = (order.Count + runs - 1) / runs;
+            try
+            {
+                Parallel.For(0, runs, new ParallelOptions { MaxDegreeOfParallelism = runs },
+                    r => work(order.GetRange(r * size, Math.Min(size, order.Count - r * size))));
+            }
+            catch (AggregateException ex) when (ex.InnerExceptions.Count >= 1)
+            {
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex.InnerExceptions[0]).Throw();
+                throw;
+            }
+        }
+
+        /// <summary>
+        /// The products of the widened elements now and as kept of the keys read (<see cref="ReadKeys"/>), on several threads:
+        /// the value is multiplied by the first and divided by the second. A key whose element is unchanged is in both, which
+        /// changes nothing, as the set's value is a product modulo a prime and no widened element is zero.
+        /// </summary>
+        private static (BigInteger Num, BigInteger Den) Products(bool[] read, byte[]?[] old, byte[]?[] now)
+        {
+            var order = Enumerable.Range(0, read.Length).Where(i => read[i]).ToList();
+            var parts = new System.Collections.Concurrent.ConcurrentBag<(BigInteger, BigInteger)>();
+            InRuns(order, run =>
+            {
+                var (num, den) = (BigInteger.One, BigInteger.One);
+                foreach (var i in run)
+                {
+                    if (now[i] != null) num = MulMod(num, Widen(now[i]!));
+                    if (old[i] != null) den = MulMod(den, Widen(old[i]!));
+                }
+                parts.Add((num, den));
+            });
+            var (n, d) = (BigInteger.One, BigInteger.One);
+            foreach (var (pn, pd) in parts) (n, d) = (MulMod(n, pn), MulMod(d, pd));
+            return (n, d);
         }
 
         /// <summary>Documents in index order, in runs the collation takes as one key, one run held at a time.</summary>
@@ -359,7 +444,7 @@ namespace VerifiedXCore.Services
             var inTransaction = d.BeginTrans();
             var writes = 0;
             // The writes of keys read in one pass, held until the batch ends or a key is read on its own: no other key's read
-            // can see them (Sweep leaves every key that shares a collation class with another to the reads a key).
+            // can see them (ReadKeys leaves every key that shares a collation class with another to the reads a key).
             var updates = new List<BsonDocument>();
             var inserts = new List<BsonDocument>();
             void Flush()
@@ -391,6 +476,7 @@ namespace VerifiedXCore.Services
             }
 
             // A key's element as kept and as it is now, taken into the value and the kept elements.
+            // held: read by ReadKeys, whose products (Products) are taken into the value apart; its write waits for the batch.
             void Apply(string tag, BsonValue key, string id, byte[]? old, byte[]? now, bool healing, bool held = false)
             {
                 KeysReadForTests++;
@@ -398,10 +484,10 @@ namespace VerifiedXCore.Services
                 if (old == null && now == null) return;
                 if (healing)
                     ErrorLogUtility.LogError($"Checkpoint {checkpoint}: the {tag} row(s) under {CheckpointCommitment.Canonical(key)} changed without a write height; taken in now.", "CheckpointAccumulator.BringTo()");
-                if (old != null) { den = MulMod(den, Widen(old)); count--; }
+                if (old != null) { if (!held) den = MulMod(den, Widen(old)); count--; }
                 if (now != null)
                 {
-                    num = MulMod(num, Widen(now));
+                    if (!held) num = MulMod(num, Widen(now));
                     count++;
                     var element = new BsonDocument { ["_id"] = id, ["Hash"] = now, ["Bucket"] = BucketOf(id), ["Tag"] = tag, ["Key"] = key };
                     if (!held) elements.Upsert(element);
@@ -423,16 +509,21 @@ namespace VerifiedXCore.Services
                     var seen = new HashSet<string>(StringComparer.Ordinal);
                     var keys = coll.Find(Query.GT("LastModifiedHeight", through)).Select(doc => KeyOf(doc, tag)).ToList() // the keys, not the rows
                         .Where(key => seen.Add(CheckpointCommitment.Canonical(key))).ToList();
-                    var swept = SweepForTests ?? (keys.Count >= SweepMinKeys && (long)keys.Count * SweepShare >= count)
-                        ? Sweep(d, sdb, coll, tag, keys, defaults) : ((bool[] Swept, byte[]?[] Old, byte[]?[] Now)?)null;
+                    var (read, olds, nows) = ReadKeys(d, sdb, coll, tag, keys, defaults, count);
+                    var (pn, pd) = Products(read, olds, nows);
+                    (num, den) = (MulMod(num, pn), MulMod(den, pd));
                     for (var i = 0; i < keys.Count; i++)
                     {
-                        if (swept != null && swept.Value.Swept[i])
+                        if (read[i])
                         {
                             KeyReadStepForTests?.Invoke();
-                            Apply(tag, keys[i], ElementId(tag, keys[i]), swept.Value.Old[i], swept.Value.Now[i], healing: false, held: true);
+                            Apply(tag, keys[i], ElementId(tag, keys[i]), olds[i], nows[i], healing: false, held: true);
                         }
-                        else Refresh(tag, coll, keys[i], defaults, healing: false);
+                        else
+                        {
+                            KeysReadAloneForTests++;
+                            Refresh(tag, coll, keys[i], defaults, healing: false);
+                        }
                     }
                 }
 

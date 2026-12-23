@@ -325,7 +325,7 @@ namespace VerifiedXCore.Tests
 
         private void ManyShapesOfChange(bool? sweep)
         {
-            const int bulk = CheckpointAccumulator.SweepMinKeys + 500;
+            const int bulk = 4_596;                                       // more than one batch, and enough for the pass at Gate + 13
             var healBucket = (int)((Gate + 40) / 10 % CheckpointAccumulator.Buckets);
             var healKey = Enumerable.Range(0, 100_000).Select(i => $"xHeal{i}").First(k => CheckpointAccumulator.BucketOf(CheckpointAccumulator.ElementId("astate", k)) == healBucket);
             var odd = new[] { "x\"quoted\"", "x\\back\\slash", "x\u00dcn\u00efc\u00f8d\u00e9", "x\u65e5\u672c", "x\U0001F600", "x tab\there", "x{\"a\":1}" };
@@ -492,16 +492,58 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// An update over many keys reads them together, none on its own in its turn, and reads at most a bounded number of rows
+        /// and kept elements for each key written, whether the accounts beside them are few (one pass) or many (a seek each):
+        /// its work grows with the keys written, not with the state. Only keys the collation takes as one are read on their own.
+        /// </summary>
+        [Theory]
+        [InlineData(0)]
+        [InlineData(20_000)]
+        public void AnUpdateReadsTheKeysWrittenTogether_AndAtMostABoundedNumberOfItemsForEach(int others)
+        {
+            const int keys = 3_000;
+            At(Gate - 40, () =>
+            {
+                StateData.GetAccountStateTrei().InsertBulkSafe(Enumerable.Range(0, keys).Select(i => new AccountStateTrei { Key = $"xTogether{i:D5}", Balance = 1M }).ToList());
+                StateData.GetAccountStateTrei().InsertBulkSafe(Enumerable.Range(0, others).Select(i => new AccountStateTrei { Key = $"xBeside{i:D5}", Balance = 1M }).ToList());
+            });
+            Checkpoint(Gate);
+            At(Gate + 3, () =>
+            {
+                var rows = StateData.GetAccountStateTrei().Find(x => x.Key.StartsWith("xTogether")).ToList();
+                foreach (var a in rows) a.Balance = 2M;
+                StateData.GetAccountStateTrei().UpdateSafe(rows);
+                StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = "xAlike", Balance = 1M });
+                StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = "XALIKE", Balance = 2M });
+            });
+
+            var (alone, rows0, elements0, read0) = (CheckpointAccumulator.KeysReadAloneForTests, CheckpointAccumulator.RowsVisitedForTests, CheckpointAccumulator.ElementsVisitedForTests, CheckpointAccumulator.KeysReadForTests);
+            CheckpointCommitment.OnBlockStart(new Block { Height = Gate + 11 });
+            Assert.NotNull(CheckpointCommitment.At(Gate + 10));
+            Assert.Equal(2, CheckpointAccumulator.KeysReadAloneForTests - alone);      // the two the collation takes as one
+            Assert.InRange(CheckpointAccumulator.KeysReadForTests - read0, keys + 2, keys + 2 + 50);
+            var items = CheckpointAccumulator.RowsVisitedForTests - rows0 + CheckpointAccumulator.ElementsVisitedForTests - elements0;
+            Assert.InRange(items, keys, 2L * CheckpointAccumulator.ScansPerSeek * (keys + 2));
+        }
+
+        /// <summary>
         /// An update writes the kept elements in transactions of WritesPerCommit. One that fails part way keeps the batches it
         /// committed and none of the one it had open, leaves no transaction open and the value marked as updating: the next
-        /// try, after the store is opened again, builds it whole, and it is the one built from the state.
+        /// try, after the store is opened again, builds it whole, and it is the one built from the state. So whether the update
+        /// reads its keys in one pass (few accounts beside the ones written) or by a seek each (many), as it chooses itself,
+        /// and writes them in bulk.
         /// </summary>
-        [Fact]
-        public void AnUpdateThatFailsPartWay_LeavesNoTransactionOpen_AndTheNextTryBuildsTheValueWhole()
+        [Theory]
+        [InlineData(0)]
+        [InlineData(20_000)]
+        public void AnUpdateThatFailsPartWay_LeavesNoTransactionOpen_AndTheNextTryBuildsTheValueWhole(int others)
         {
             const int keys = CheckpointAccumulator.WritesPerCommit + 500;
             At(Gate - 40, () => StateData.GetAccountStateTrei().InsertBulkSafe(Enumerable.Range(0, keys)
                 .Select(i => new AccountStateTrei { Key = $"xPart{i:D5}", Balance = 1M }).ToList()));
+            if (others > 0)
+                At(Gate - 40, () => StateData.GetAccountStateTrei().InsertBulkSafe(Enumerable.Range(0, others)
+                    .Select(i => new AccountStateTrei { Key = $"xOther{i:D5}", Balance = 1M }).ToList()));
             Checkpoint(Gate);
             System.Collections.Generic.Dictionary<string, byte[]> Kept() => DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.ElementsCollection)
                 .FindAll().Where(e => e["Key"].AsString.StartsWith("xPart")).ToDictionary(e => e["_id"].AsString, e => e["Hash"].AsBinary);
@@ -514,10 +556,13 @@ namespace VerifiedXCore.Tests
             });
 
             var read = 0;
+            var (sweeps, alone) = (CheckpointAccumulator.SweepsForTests, CheckpointAccumulator.KeysReadAloneForTests);
             CheckpointAccumulator.KeyReadStepForTests = () => { if (++read == CheckpointAccumulator.WritesPerCommit + 100) throw new InvalidOperationException("stopped"); };
             try { Assert.Throws<InvalidOperationException>(() => CheckpointCommitment.OnBlockStart(new Block { Height = Gate + 11 })); }
             finally { CheckpointAccumulator.KeyReadStepForTests = null; }
             Assert.Null(CheckpointCommitment.At(Gate + 10));
+            Assert.Equal(alone, CheckpointAccumulator.KeysReadAloneForTests);     // all read together, written in bulk
+            Assert.Equal(others == 0, CheckpointAccumulator.SweepsForTests > sweeps); // the pass for few others, the seeks for many
             var written = Kept().Count(e => !e.Value.AsSpan().SequenceEqual(keptAtGate[e.Key]));
             Assert.Equal(CheckpointAccumulator.WritesPerCommit, written);   // the first batch; the 99 writes of the open one are gone
 
