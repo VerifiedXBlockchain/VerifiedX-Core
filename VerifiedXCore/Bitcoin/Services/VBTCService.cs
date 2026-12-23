@@ -184,7 +184,13 @@ namespace VerifiedXCore.Bitcoin.Services
         /// startup (no tip loaded: every block read under the old rule) and in a rebuild while running (every block read
         /// under the new one), and one block late while a block is applied (the tip has already moved to it).
         /// </summary>
-        public static long RuleHeight => VerifiedXCore.Services.ContractClock.BlockHeight ?? NextBlockHeight;
+        public static long RuleHeight => VerifiedXCore.Services.ContractClock.BlockHeight ?? _storedTipRuleHeight.Value ?? NextBlockHeight;
+
+        /// <summary>
+        /// The height after the stored tip, for work that reads contracts at startup before the tip is loaded into memory
+        /// (<see cref="BackfillLocalVBTCContracts"/>): there the tip is not yet known, and the next block would read as height 0.
+        /// </summary>
+        private static readonly System.Threading.AsyncLocal<long?> _storedTipRuleHeight = new();
 
         /// <summary>
         /// The height a contract's active-request gate and a requester's repeat cooldown judge a withdrawal request at, given
@@ -318,7 +324,12 @@ namespace VerifiedXCore.Bitcoin.Services
             if (string.IsNullOrEmpty(scUID) || string.IsNullOrEmpty(contractData)) return false;
             try
             {
-                return IsVbtcV2Contract(new SmartContractStateTrei { SmartContractUID = scUID, ContractData = contractData });
+                if (IsVbtcV2Contract(new SmartContractStateTrei { SmartContractUID = scUID, ContractData = contractData })) return true;
+                // "Not a vault" is taken only as a settled answer: one the check keeps. A read that failed (whatever the reason,
+                // running out of memory included) answers no without keeping it, and the record stays until it reads.
+                if (NotAVaultSettled(scUID, contractData)) return false;
+                ErrorLogUtility.LogError($"Could not read whether contract {scUID} is a vault; its wallet record is kept.", "VBTCService.WalletKeepsVaultRecord()");
+                return true;
             }
             catch (Exception ex)
             {
@@ -327,6 +338,11 @@ namespace VerifiedXCore.Bitcoin.Services
                 return true;
             }
         }
+
+        /// <summary>Whether <see cref="IsVbtcV2Contract"/> keeps the answer "not a vault" for this contract's code under the rule it reads by now.</summary>
+        private static bool NotAVaultSettled(string scUID, string contractData) =>
+            _vbtcV2ContractCache.TryGetValue(scUID, out var kept) && !kept.IsV2 && kept.Plain == RuleHeight >= Globals.PathAuditRulesHeight
+            && kept.DataDigest == Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(contractData)));
 
         /// <summary>The same check from a contract's header (it reads only the UID and the code).</summary>
         public static bool IsVbtcV2ContractHeader(SmartContractHeader? header) => header != null && IsVbtcV2Contract(header.CodeOnly());
@@ -4224,8 +4240,13 @@ namespace VerifiedXCore.Bitcoin.Services
         public static async Task<(int Scanned, int LocalInvolvement, int Created, int SkippedExisting)> BackfillLocalVBTCContracts()
         {
             int scanned = 0, localInvolvement = 0, created = 0, skippedExisting = 0;
+            var priorRuleHeight = _storedTipRuleHeight.Value;
             try
             {
+                // Run at startup before the tip is loaded: contracts are read at the height after the stored tip, as they will
+                // be once it is, not as at height 0.
+                if ((Globals.LastBlock?.Height ?? -1) < 0 && BlockchainData.GetLastBlock() is { } storedTip)
+                    _storedTipRuleHeight.Value = storedTip.Height + 1;
                 var accountDb = AccountData.GetAccounts();
                 if (accountDb == null)
                     return (scanned, localInvolvement, created, skippedExisting);
@@ -4277,6 +4298,14 @@ namespace VerifiedXCore.Bitcoin.Services
 
                         if (VBTCContractV2.GetContract(scState.SmartContractUID) != null)
                         {
+                            // A record kept before the wallet asked the chain (see WalletKeepsVaultRecord): one for a contract that
+                            // is no vault goes; the contract itself stays in the wallet.
+                            if (!WalletKeepsVaultRecord(scState.SmartContractUID, scState.ContractData))
+                            {
+                                VBTCContractV2.DeleteContract(scState.SmartContractUID);
+                                SCLogUtility.Log($"VBTC-TRACE [6-Backfill]: REMOVED (not-a-vault-on-chain) — SCUID: {scState.SmartContractUID}", "VBTCService.BackfillLocalVBTCContracts()");
+                                continue;
+                            }
                             skippedExisting++;
                             SCLogUtility.Log($"VBTC-TRACE [6-Backfill]: SKIP (already-exists) — SCUID: {scState.SmartContractUID}", "VBTCService.BackfillLocalVBTCContracts()");
                             continue; // record already present; logo handled by the startup logo sweep
@@ -4337,6 +4366,10 @@ namespace VerifiedXCore.Bitcoin.Services
             catch (Exception ex)
             {
                 ErrorLogUtility.LogError(ex.ToString(), "VBTCService.BackfillLocalVBTCContracts()");
+            }
+            finally
+            {
+                _storedTipRuleHeight.Value = priorRuleHeight;
             }
 
             return (scanned, localInvolvement, created, skippedExisting);

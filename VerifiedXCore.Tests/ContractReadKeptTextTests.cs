@@ -121,8 +121,21 @@ namespace VerifiedXCore.Tests
             foreach (var generation in new[] { "_current", "_old" })
             {
                 var entries = (IDictionary)cache.GetType().GetField(generation, BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(cache)!;
-                foreach (var value in entries.Values) chars += value?.ToString()?.Length ?? 0;
+                foreach (var value in entries.Values) chars += StringChars(value, 0);
             }
+            return chars;
+        }
+
+        /// <summary>The characters of every string an object holds, through its fields (value types and strings only, as the kept entries are).</summary>
+        private static long StringChars(object? value, int depth)
+        {
+            if (value == null || depth > 6) return 0;
+            if (value is string text) return text.Length;
+            var type = value.GetType();
+            if (!type.IsValueType || type.IsPrimitive || value is decimal) return 0;
+            long chars = 0;
+            foreach (var field in type.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
+                chars += StringChars(field.GetValue(value), depth + 1);
             return chars;
         }
 
@@ -155,8 +168,16 @@ namespace VerifiedXCore.Tests
             Assert.True(kept > 0, "the stored body's features were kept");
             Assert.True(kept < 1_000, $"the kept features hold {kept} characters");
 
-            var (okAgain, msgAgain) = await TransactionValidatorService.VerifyTX(keeping); // from what was kept
-            Assert.True(okAgain, msgAgain);
+            var stored = SmartContractStateTrei.GetSmartContractState(uid)!.ContractData;
+            var storedReads = 0;
+            SmartContractMain.DecompileForTests = text => { if (text == stored) storedReads++; };
+            try
+            {
+                var (okAgain, msgAgain) = await TransactionValidatorService.VerifyTX(keeping); // from what was kept
+                Assert.True(okAgain, msgAgain);
+            }
+            finally { SmartContractMain.DecompileForTests = null; }
+            Assert.Equal(0, storedReads);
             Assert.Null(LedgerIntegrityRules.RoyaltyUnchangedByRewrite(keeping, Gate));
         }
 
@@ -421,22 +442,119 @@ namespace VerifiedXCore.Tests
             Assert.NotNull(VBTCContractV2.GetContract(uid));
         }
 
+        /// <summary>
+        /// Transfers whose wallet work found no place in the queue: the wallet brings the contracts they name in line later
+        /// (WalletContractWork), and keeps a vault record only for the vault.
+        /// </summary>
         [Fact]
         public async Task BringingAWalletsClaimsInLine_KeepsNoVaultRecord_ForAContractTheChainDoesNotReadAsAVault_AndStillKeepsAVaults()
         {
             Globals.PathAuditRulesHeight = 0;
-            var keep = typeof(BlockTransactionValidatorService).Assembly.GetType("VerifiedXCore.Services.WalletContractWork")!
-                .GetMethod("KeepVaultRecordAsync", BindingFlags.NonPublic | BindingFlags.Static)!;
+            var nonVaultUid = NewUid();
+            var nonVaultBody = VaultBodyWithAConversion(nonVaultUid);
+            OwnedHere(nonVaultBody, nonVaultUid);
+            var vaultUid = NewUid();
+            var vaultBody = VbtcTestContracts.VaultContractData(vaultUid, "xSender", "tb1qfixture");
+            OwnedHere(vaultBody, vaultUid);
+
+            using var hold = new System.Threading.SemaphoreSlim(0);
+            using (WalletContractWork.BeginBlock()) await WalletContractWork.RunAsync("x", () => hold.WaitAsync(TimeSpan.FromSeconds(60)));
+            var priorMost = WalletContractWork.MostWaiting;
+            WalletContractWork.MostWaiting = 0; // that one runs, and nothing may wait behind it
+            try
+            {
+                await BlockTransactionValidatorService.ProcessIncomingTransactions(Transfer(_owner.Address, nonVaultUid, nonVaultBody), new Account { Address = _owner.Address }, 500);
+                await BlockTransactionValidatorService.ProcessIncomingTransactions(Transfer(_owner.Address, vaultUid, vaultBody), new Account { Address = _owner.Address }, 500);
+            }
+            finally { WalletContractWork.MostWaiting = priorMost; }
+            Assert.Null(VBTCContractV2.GetContract(vaultUid)); // left out for now
+            hold.Release();
+            for (var i = 0; i < 300 && WalletContractWork.RunningForTests; i++) await Task.Delay(50);
+
+            Assert.NotNull(SmartContractMain.SmartContractData.GetSmartContract(nonVaultUid));
+            Assert.Null(VBTCContractV2.GetContract(nonVaultUid));
+            Assert.NotNull(VBTCContractV2.GetContract(vaultUid));
+        }
+
+        /// <summary>A contract this wallet owns whose stored chain is past the vault rule, with the tip not yet loaded (startup).</summary>
+        [Fact]
+        public async Task TheStartupBackfill_ReadsContractsAtTheStoredTipsHeight_BeforeTheTipIsLoaded()
+        {
+            Globals.PathAuditRulesHeight = 400;
+            BlockchainData.GetBlocks().InsertSafe(new Block { Height = 500, Hash = "stored-tip-" + Guid.NewGuid().ToString("N"), Transactions = new List<Transaction>() });
+            Globals.LastBlock = new Block { Height = -1 };
             var nonVaultUid = NewUid();
             OwnedHere(VaultBodyWithAConversion(nonVaultUid), nonVaultUid);
             var vaultUid = NewUid();
             OwnedHere(VbtcTestContracts.VaultContractData(vaultUid, "xSender", "tb1qfixture"), vaultUid);
 
-            await (Task)keep.Invoke(null, new object[] { _owner.Address, nonVaultUid })!;
-            await (Task)keep.Invoke(null, new object[] { _owner.Address, vaultUid })!;
+            await VerifiedXCore.Bitcoin.Services.VBTCService.BackfillLocalVBTCContracts();
 
             Assert.Null(VBTCContractV2.GetContract(nonVaultUid));
             Assert.NotNull(VBTCContractV2.GetContract(vaultUid));
+            Assert.Equal(0, VerifiedXCore.Bitcoin.Services.VBTCService.RuleHeight); // the stored tip's height is the backfill's alone
+        }
+
+        [Fact]
+        public async Task TheStartupBackfill_RemovesARecordKeptForAContractTheChainDoesNotReadAsAVault_AndKeepsTheContract()
+        {
+            Globals.PathAuditRulesHeight = 0;
+            var nonVaultUid = NewUid();
+            var nonVaultBody = VaultBodyWithAConversion(nonVaultUid);
+            OwnedHere(nonVaultBody, nonVaultUid);
+            HoldCopy(nonVaultBody);
+            await VBTCContractV2.SaveSmartContract(SmartContractMain.GenerateSmartContractInMemory(nonVaultBody)!, null, _owner.Address); // kept before the upgrade
+            var vaultUid = NewUid();
+            var vaultBody = VbtcTestContracts.VaultContractData(vaultUid, "xSender", "tb1qfixture");
+            OwnedHere(vaultBody, vaultUid);
+            HoldCopy(vaultBody);
+            await VBTCContractV2.SaveSmartContract(SmartContractMain.GenerateSmartContractInMemory(vaultBody)!, null, _owner.Address);
+            Assert.NotNull(VBTCContractV2.GetContract(nonVaultUid));
+
+            await VerifiedXCore.Bitcoin.Services.VBTCService.BackfillLocalVBTCContracts();
+
+            Assert.Null(VBTCContractV2.GetContract(nonVaultUid));
+            Assert.NotNull(SmartContractMain.SmartContractData.GetSmartContract(nonVaultUid));
+            Assert.NotNull(VBTCContractV2.GetContract(vaultUid));
+        }
+
+        [Fact]
+        public async Task TheStartupBackfill_KeepsAVaultsRecord_WhenItsCodeCannotBeReadNow()
+        {
+            Globals.PathAuditRulesHeight = 0;
+            var uid = NewUid();
+            var body = VbtcTestContracts.VaultContractData(uid, "xSender", "tb1qfixture");
+            OwnedHere(body, uid);
+            HoldCopy(body);
+            await VBTCContractV2.SaveSmartContract(SmartContractMain.GenerateSmartContractInMemory(body)!, null, _owner.Address);
+            SmartContractMain.DecompileForTests = text => { if (text == body) throw new InvalidOperationException("out of memory"); };
+            try { await VerifiedXCore.Bitcoin.Services.VBTCService.BackfillLocalVBTCContracts(); }
+            finally { SmartContractMain.DecompileForTests = null; }
+
+            Assert.NotNull(VBTCContractV2.GetContract(uid));
+        }
+
+        /// <summary>A read that fails for a reason that is not this node's disk (out of memory, say) answers no without keeping it: the record stays.</summary>
+        [Fact]
+        public async Task AReceivedVault_KeepsItsVaultRecord_WhenItsCodeFailsToReadForAnyReason()
+        {
+            Globals.PathAuditRulesHeight = 0;
+            var uid = NewUid();
+            var body = VbtcTestContracts.VaultContractData(uid, "xSender", "tb1qfixture");
+            var to = "xReceiver" + Guid.NewGuid().ToString("N")[..8];
+            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei { SmartContractUID = uid, ContractData = body, MinterAddress = "xSender", OwnerAddress = to, IsLocked = false, Nonce = 0 });
+            HoldCopy(body);
+            var faults = 0;
+            SmartContractMain.DecompileForTests = text => { if (text == body) { faults++; throw new InvalidOperationException("out of memory"); } };
+            try
+            {
+                Assert.False(VerifiedXCore.Bitcoin.Services.VBTCService.IsVbtcV2Contract(new SmartContractStateTrei { SmartContractUID = uid, ContractData = body }));
+                Assert.True(faults > 0);
+                await BlockTransactionValidatorService.ProcessIncomingTransactions(Transfer(to, uid, body), new Account { Address = to }, 500);
+            }
+            finally { SmartContractMain.DecompileForTests = null; }
+
+            Assert.NotNull(VBTCContractV2.GetContract(uid));
         }
 
         [Fact]
