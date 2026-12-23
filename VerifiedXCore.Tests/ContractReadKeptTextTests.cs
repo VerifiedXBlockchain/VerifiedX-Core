@@ -457,18 +457,27 @@ namespace VerifiedXCore.Tests
             var vaultBody = VbtcTestContracts.VaultContractData(vaultUid, "xSender", "tb1qfixture");
             OwnedHere(vaultBody, vaultUid);
 
-            using var hold = new System.Threading.SemaphoreSlim(0);
-            using (WalletContractWork.BeginBlock()) await WalletContractWork.RunAsync("x", () => hold.WaitAsync(TimeSpan.FromSeconds(60)));
+            // Not disposed while the held piece may still wait on it (a wait on a disposed semaphore never ends), and released
+            // however the test goes, so the wallet's work drains before the stores close.
+            var hold = new System.Threading.SemaphoreSlim(0);
             var priorMost = WalletContractWork.MostWaiting;
-            WalletContractWork.MostWaiting = 0; // that one runs, and nothing may wait behind it
+            Task drained;
             try
             {
+                using (WalletContractWork.BeginBlock()) await WalletContractWork.RunAsync("x", () => hold.WaitAsync(TimeSpan.FromSeconds(60)));
+                WalletContractWork.MostWaiting = 0; // that one runs, and nothing may wait behind it
                 await BlockTransactionValidatorService.ProcessIncomingTransactions(Transfer(_owner.Address, nonVaultUid, nonVaultBody), new Account { Address = _owner.Address }, 500);
                 await BlockTransactionValidatorService.ProcessIncomingTransactions(Transfer(_owner.Address, vaultUid, vaultBody), new Account { Address = _owner.Address }, 500);
+                Assert.Null(VBTCContractV2.GetContract(vaultUid)); // left out for now
             }
-            finally { WalletContractWork.MostWaiting = priorMost; }
-            Assert.Null(VBTCContractV2.GetContract(vaultUid)); // left out for now
-            hold.Release();
+            finally
+            {
+                WalletContractWork.MostWaiting = priorMost;
+                hold.Release();
+                drained = WalletContractWork.RunAsync("", () => Task.CompletedTask);
+                await Task.WhenAny(drained, Task.Delay(TimeSpan.FromMinutes(2)));
+            }
+            Assert.True(drained.IsCompleted, "the wallet's contract work drained");
             for (var i = 0; i < 300 && WalletContractWork.RunningForTests; i++) await Task.Delay(50);
 
             Assert.NotNull(SmartContractMain.SmartContractData.GetSmartContract(nonVaultUid));
