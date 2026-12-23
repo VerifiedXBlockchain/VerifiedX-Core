@@ -570,6 +570,101 @@ namespace VerifiedXCore.Tests
             Assert.NotNull(VBTCContractV2.GetContract(uid));
         }
 
+        private static Transaction VbtcTransfer(string to, string uid) => new Transaction
+        {
+            Hash = Guid.NewGuid().ToString("N"), FromAddress = "xSender", ToAddress = to, Amount = 0, Fee = 0, Nonce = 0,
+            Timestamp = TimeUtil.GetTime(), TransactionType = TransactionType.VBTC_V2_TRANSFER,
+            Data = JsonConvert.SerializeObject(new { Function = "TransferVBTCV2()", ContractUID = uid, FromAddress = "xSender", ToAddress = to, Amount = 0.1M }),
+        };
+
+        /// <summary>A received vBTC amount on a contract the chain does not read as a vault keeps no vault record; one on a vault does.</summary>
+        [Fact]
+        public async Task AReceivedVbtcAmount_KeepsNoVaultRecord_ForAContractTheChainDoesNotReadAsAVault_AndStillKeepsAVaults()
+        {
+            Globals.PathAuditRulesHeight = 0;
+            var to = _owner.Address;
+            AccountData.GetAccounts().InsertSafe(new Account { Address = to, PublicKey = _owner.Pub, PrivateKey = "0" + _owner.Key.secret.ToString("x") });
+            string Credited(string uid, string body)
+            {
+                var state = new SmartContractStateTrei { SmartContractUID = uid, ContractData = body, MinterAddress = "xSender", OwnerAddress = "xSender", IsLocked = false, Nonce = 0 };
+                VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Append(state, new SmartContractStateTreiTokenizationTX { FromAddress = "+", ToAddress = "xSender", Amount = 1M });
+                VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Append(state, new SmartContractStateTreiTokenizationTX { FromAddress = "xSender", ToAddress = to, Amount = 0.1M });
+                SmartContractStateTrei.SaveSmartContract(state);
+                return uid;
+            }
+            var nonVaultUid = NewUid();
+            Credited(nonVaultUid, VaultBodyWithAConversion(nonVaultUid));
+            var vaultUid = NewUid();
+            Credited(vaultUid, VbtcTestContracts.VaultContractData(vaultUid, "xSender", "tb1qfixture"));
+
+            await BlockTransactionValidatorService.ProcessIncomingTransactions(VbtcTransfer(to, nonVaultUid), new Account { Address = to }, 500);
+            await BlockTransactionValidatorService.ProcessIncomingTransactions(VbtcTransfer(to, vaultUid), new Account { Address = to }, 500);
+
+            Assert.Null(VBTCContractV2.GetContract(nonVaultUid));
+            Assert.NotNull(VBTCContractV2.GetContract(vaultUid));
+        }
+
+        /// <summary>
+        /// A vault received while reading its text fails on this node: the failed read is kept as "it cannot be read", which
+        /// says nothing of the code, so the record is still kept.
+        /// </summary>
+        [Fact]
+        public async Task AReceivedVault_KeepsItsVaultRecord_WhenReadingItsTextFailedOnThisNode()
+        {
+            Globals.PathAuditRulesHeight = 0;
+            var uid = NewUid();
+            var body = VbtcTestContracts.VaultContractData(uid, "xSender", "tb1qfixture");
+            var to = "xReceiver" + Guid.NewGuid().ToString("N")[..8];
+            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei { SmartContractUID = uid, ContractData = body, MinterAddress = "xSender", OwnerAddress = to, IsLocked = false, Nonce = 0 });
+            HoldCopy(body);
+            ForgetVaultAnswers();
+            var faults = 0;
+            LedgerIntegrityRules.ParseFactsForTests = text => { if (text == body) { faults++; throw new InsufficientMemoryException(); } };
+            try
+            {
+                Assert.Equal(LedgerIntegrityRules.CannotBeRead, LedgerIntegrityRules.NotTimelessBecause(body));
+                await BlockTransactionValidatorService.ProcessIncomingTransactions(Transfer(to, uid, body), new Account { Address = to }, 500);
+            }
+            finally { LedgerIntegrityRules.ParseFactsForTests = null; ForgetVaultAnswers(); }
+
+            Assert.True(faults > 0);
+            Assert.NotNull(VBTCContractV2.GetContract(uid));
+        }
+
+        /// <summary>The older state row under an id is no vault and a newer one is vault-shaped: the chain reads the older, so the backfill keeps no record.</summary>
+        [Fact]
+        public async Task TheStartupBackfill_KeepsNoVaultRecord_WhenOnlyALaterStateRowUnderTheIdIsVaultShaped()
+        {
+            Globals.PathAuditRulesHeight = 0;
+            AccountData.GetAccounts().InsertSafe(new Account { Address = _owner.Address, PublicKey = _owner.Pub, PrivateKey = "0" + _owner.Key.secret.ToString("x") });
+            var uid = NewUid();
+            var states = SmartContractStateTrei.GetSCST();
+            states.Insert(new SmartContractStateTrei { SmartContractUID = uid, ContractData = VaultBodyWithAConversion(uid), MinterAddress = "xSender", OwnerAddress = _owner.Address, IsLocked = false, Nonce = 0 });
+            states.Insert(new SmartContractStateTrei { SmartContractUID = uid, ContractData = VbtcTestContracts.VaultContractData(uid, "xSender", "tb1qfixture"), MinterAddress = "xSender", OwnerAddress = _owner.Address, IsLocked = false, Nonce = 0 });
+
+            await VerifiedXCore.Bitcoin.Services.VBTCService.BackfillLocalVBTCContracts();
+
+            Assert.Null(VBTCContractV2.GetContract(uid));
+        }
+
+        /// <summary>The wallet's vault check reads the code within a read budget of its own.</summary>
+        [Fact]
+        public void TheWalletsVaultCheck_ReadsWithinABudget()
+        {
+            Globals.PathAuditRulesHeight = 0;
+            var uid = NewUid();
+            var body = VbtcTestContracts.VaultContractData(uid, "xSender", "tb1qfixture");
+            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei { SmartContractUID = uid, ContractData = body, MinterAddress = "xSender", OwnerAddress = "xSomeone", IsLocked = false, Nonce = 0 });
+            ForgetVaultAnswers();
+            bool? budgeted = null;
+            SmartContractMain.DecompileForTests = text => { if (text == body) budgeted = VerifiedXCore.Trillium.ContractReadScope.IsOpen; };
+            try { Assert.True(VerifiedXCore.Bitcoin.Services.VBTCService.WalletKeepsVaultRecord(uid)); }
+            finally { SmartContractMain.DecompileForTests = null; ForgetVaultAnswers(); }
+
+            Assert.True(budgeted);
+            Assert.False(VerifiedXCore.Trillium.ContractReadScope.IsOpen); // closed again after
+        }
+
         /// <summary>A record of a contract that is no vault, but that holds what only this node has: kept.</summary>
         [Theory]
         [InlineData("history")]

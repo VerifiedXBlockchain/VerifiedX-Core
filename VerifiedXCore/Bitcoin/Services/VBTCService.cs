@@ -324,6 +324,9 @@ namespace VerifiedXCore.Bitcoin.Services
             if (string.IsNullOrEmpty(scUID) || string.IsNullOrEmpty(contractData)) return false;
             try
             {
+                // The wallet's own read is held to a budget of its own, as a restore's is (AccountData.ReadForRestore); one the
+                // budget stops is kept as a failed read, below.
+                using var scope = VerifiedXCore.Trillium.ContractReadScope.IsOpen ? null : VerifiedXCore.Trillium.ContractReadScope.Begin(RuleHeight);
                 if (IsVbtcV2Contract(new SmartContractStateTrei { SmartContractUID = scUID, ContractData = contractData })) return true;
                 // "Not a vault" is taken only as a settled answer: one the check keeps. A read that failed (whatever the reason,
                 // running out of memory included) answers no without keeping it, and the record stays until it reads.
@@ -359,7 +362,10 @@ namespace VerifiedXCore.Bitcoin.Services
 
         /// <summary>Whether <see cref="IsVbtcV2Contract"/> keeps the answer "not a vault" for this contract's code under the rule it reads by now.</summary>
         private static bool NotAVaultSettled(string scUID, string contractData) =>
-            _vbtcV2ContractCache.TryGetValue(scUID, out var kept) && !kept.IsV2 && kept.Plain == RuleHeight >= Globals.PathAuditRulesHeight
+            // Not when the answer came of a read of the text that failed (LedgerIntegrityRules.CannotBeRead): that says nothing of
+            // what the code is, and may come of a fault of this node.
+            LedgerIntegrityRules.NotTimelessBecause(contractData) != LedgerIntegrityRules.CannotBeRead
+            && _vbtcV2ContractCache.TryGetValue(scUID, out var kept) && !kept.IsV2 && kept.Plain == RuleHeight >= Globals.PathAuditRulesHeight
             && kept.DataDigest == Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(contractData)));
 
         /// <summary>The same check from a contract's header (it reads only the UID and the code).</summary>
@@ -4342,6 +4348,14 @@ namespace VerifiedXCore.Bitcoin.Services
 
                         // Prefer the locally-saved SC record; if it is missing OR lacks the V2 feature
                         // (stale/partial save), decompile the authoritative state-trei contract data.
+                        // The contract as the chain reads it: its header (the first state row of its UID), not this row, which a
+                        // later row under the same UID may be.
+                        var chainCodeForRecord = SmartContractStateTrei.GetSmartContractHeader(scState.SmartContractUID)?.ContractData;
+                        if (string.IsNullOrEmpty(chainCodeForRecord) || !string.Equals(chainCodeForRecord, scState.ContractData, StringComparison.Ordinal))
+                        {
+                            SCLogUtility.Log($"VBTC-TRACE [6-Backfill]: SKIP (not-the-contract's-first-state-row) — SCUID: {scState.SmartContractUID}", "VBTCService.BackfillLocalVBTCContracts()");
+                            continue;
+                        }
                         var scMain = SmartContractMain.SmartContractData.GetSmartContract(scState.SmartContractUID);
                         if (scMain?.Features?.Exists(x => x.FeatureName == FeatureName.TokenizationV2) != true)
                             scMain = SmartContractMain.GenerateSmartContractInMemory(scState.ContractData);
