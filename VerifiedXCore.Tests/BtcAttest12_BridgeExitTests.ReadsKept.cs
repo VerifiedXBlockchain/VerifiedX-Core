@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
 using VerifiedXCore.Bitcoin.Attestation;
@@ -110,6 +111,62 @@ namespace VerifiedXCore.Tests
                 else Assert.True(used < payments, $"{used} counted");
             }
             finally { (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.WithdrawalMatchBudgetHeight, Globals.VreeActivationHeight) = prior; }
+        }
+
+        /// <summary>
+        /// An exit over two vaults, waiting, each vault with kept payments of its key to the exit's address, and a block's budget
+        /// that matching one part spends: from WithdrawalMatchBudgetHeight the exit is tried in full, so both its parts are matched
+        /// to their vaults' payments before either is fixed (one not matched could be fixed on coins while a payment pays it).
+        /// </summary>
+        [Fact]
+        public async Task AnExitOverTwoVaults_TriedInFull_HasEveryPartMatched_ThoughTheFirstSpentTheBudget()
+        {
+            const int payments = 60;
+            var prior = (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.WithdrawalMatchBudgetHeight, Globals.VreeActivationHeight, Globals.DepthAtCreditHeight, BtcWithdrawals.PinCoinReadBudgetForTests);
+            try
+            {
+                (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.VreeActivationHeight, Globals.DepthAtCreditHeight) = (1, 1, 1, 1);
+                Globals.WithdrawalMatchBudgetHeight = 1;
+                await Start();
+                var vaults = new[] { await CreateVault(H1 + 1), await CreateVault(H1 + 2) };
+                var locks = new List<string>();
+                foreach (var vault in vaults)
+                {
+                    await Deposit(vault.Script, 2_000_000);
+                    locks.Add(await Lock(vault.Uid, 0.0003M));
+                    await Mine(Request(vault.Uid, 0.001M, feeRate: 100)); // holds the vault's only large coin
+                }
+                var burn = NewBurn();
+                await Mine(Exit(burn, BtcDest, (locks[0], vaults[0].Uid, 0.0003M), (locks[1], vaults[1].Uid, 0.0003M)));
+                Assert.All(vaults, v => Assert.Equal(VaultWithdrawalState.Waiting, Part(burn, v.Uid).State));
+                // Kept payments of each vault's key that send dust to the exit's address and pay nothing open.
+                var destination = NBitcoin.BitcoinAddress.Create(BtcDest, NBitcoin.Network.Main).ScriptPubKey;
+                foreach (var vault in vaults)
+                {
+                    await Report(_btc.Mine(Enumerable.Range(0, payments).Select(_ => Pay(vault.Script, 2_000)).ToArray()));
+                    var spends = BtcAttestStore.FreeCoinsOf(vault.Uid).Select(coin =>
+                    {
+                        var split = coin.Outpoint.LastIndexOf(':');
+                        return Pay(new[] { new NBitcoin.OutPoint(NBitcoin.uint256.Parse(coin.Outpoint[..split]), uint.Parse(coin.Outpoint[(split + 1)..])) },
+                            (destination, 546L), (vault.Script, coin.ValueSats - 546 - 300));
+                    }).ToArray();
+                    await Report(_btc.Mine(spends));
+                    Assert.Equal(payments, BtcAttestStore.PaymentsOf(vault.Uid).Count);
+                }
+                Assert.All(vaults, v => Assert.Equal(VaultWithdrawalState.Waiting, Part(burn, v.Uid).State));
+                while (!IsLook(Tip + 1)) await Apply(Tip + 1);
+
+                // A budget that matching one part (4 + its payments, read and to the address) spends.
+                BtcWithdrawals.PinCoinReadBudgetForTests = payments;
+                var matched = BtcWithdrawals.ClaimsMatchedForTests;
+                await Apply(Tip + 1); // the 30th block: every waiting exit part is tried
+                Assert.True(BtcWithdrawals.ClaimsMatchedForTests - matched >= 2, $"{BtcWithdrawals.ClaimsMatchedForTests - matched} part(s) matched");
+                Assert.True(BtcWithdrawals.PinBudgetUsedForTests > payments, "the budget was not spent by the first part");
+            }
+            finally
+            {
+                (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.WithdrawalMatchBudgetHeight, Globals.VreeActivationHeight, Globals.DepthAtCreditHeight, BtcWithdrawals.PinCoinReadBudgetForTests) = prior;
+            }
         }
     }
 }

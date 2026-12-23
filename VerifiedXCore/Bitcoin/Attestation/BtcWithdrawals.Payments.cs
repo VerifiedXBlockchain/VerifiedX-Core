@@ -517,7 +517,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// A waiting row takes the payment a transaction already made for its destination and amount, if the vault has one
         /// kept and still claimable: settled by it, nothing fixed. True when it did.
         /// </summary>
-        private static bool ClaimRememberedPayment(VaultWithdrawalRow row, long vfxHeight, LiteDatabase? db, ref VaultShortfall? figure)
+        /// <remarks><paramref name="evenIfSpent"/>: matched though the block's budget is spent (still counted), for the parts of an exit tried in full (TryPinExit).</remarks>
+        private static bool ClaimRememberedPayment(VaultWithdrawalRow row, long vfxHeight, LiteDatabase? db, ref VaultShortfall? figure, bool evenIfSpent = false)
         {
             if (!BtcAttestRules.PaysByDestination(vfxHeight) || row.State != VaultWithdrawalState.Waiting || row.IsSweep || string.IsNullOrEmpty(row.DestinationScriptHex)) return false;
             // The vault's figures are read once (the caller keeps them): nothing is written until a payment pays the row.
@@ -526,7 +527,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // From Globals.WithdrawalMatchBudgetHeight matching counts for the block's budget, and once it is spent none is matched
             // (the caller holds the row back: MatchHeldBack).
             var budgeted = MatchBudgeted(vfxHeight, db);
-            if (budgeted && PinBudgetSpent(vfxHeight, db)) return false;
+            if (budgeted && !evenIfSpent && PinBudgetSpent(vfxHeight, db)) return false;
+            if (budgeted) ClaimsMatchedForTests++;
             var kept = PaymentsSeenSince(row.SmartContractUID, vfxHeight - BtcAttestRules.RememberedPaymentBlocks, db);
             if (budgeted)
             {
@@ -805,8 +807,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>Tests only: kept payments are matched one by one to a row, as before they were looked up by amount (<see cref="ClaimByAmount"/>).</summary>
         internal static bool PaymentAmountsOffForTests;
-        /// <summary>Tests only: kept payments looked at for a row, and rows a report's payment was matched to, on this thread.</summary>
-        [ThreadStatic] internal static long PaymentsLookedAtForTests, RowsMatchedForTests, RowsOfferedForTests;
+        /// <summary>Tests only: kept payments looked at for a row, rows a report's payment was matched to, and rows matched under the budget, on this thread.</summary>
+        [ThreadStatic] internal static long PaymentsLookedAtForTests, RowsMatchedForTests, RowsOfferedForTests, ClaimsMatchedForTests;
 
         /// <summary>
         /// <see cref="ClaimRememberedPaymentIndexed"/> without going through the payments one by one, when nothing the row is

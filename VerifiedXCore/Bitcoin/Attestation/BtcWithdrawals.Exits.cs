@@ -325,9 +325,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 foreach (var part in parts.Where(p => p.State == VaultWithdrawalState.Waiting)) NoteWaiting(part, PinBudgetWaitingReason, vfxHeight, db);
                 return false;
             }
-            // From the height an exit whose matching the budget had room for is tried in full, though its matching spent the rest.
+            // From the height an exit whose matching the budget had room for is tried in full, though its matching spent the rest:
+            // every one of its parts is matched (and counted) before any is fixed, so none is fixed on coins while a payment Bitcoin
+            // already shows pays it.
             var triedInFull = MatchBudgeted(vfxHeight, db) && !PinBudgetSpent(vfxHeight, db);
-            if (parts.Where(p => p.State == VaultWithdrawalState.Waiting).Count(p => { VaultShortfall? figure = null; return ClaimRememberedPayment(p, vfxHeight, db, ref figure); }) > 0)
+            if (parts.Where(p => p.State == VaultWithdrawalState.Waiting).Count(p => { VaultShortfall? figure = null; return ClaimRememberedPayment(p, vfxHeight, db, ref figure, evenIfSpent: triedInFull); }) > 0)
                 parts = BtcAttestStore.ExitParts(anyPart.RequestHash, anyPart.RequestVfxHeight, db).OrderBy(p => p.Ref, StringComparer.Ordinal).ToList();
             // A part refunded by rule (Globals.ExitPartRefundHeight) has paid too: the exit is paying.
             var committed = parts.Any(p => p.State is VaultWithdrawalState.Pinned or VaultWithdrawalState.Settled || RefundedByRule(p));
