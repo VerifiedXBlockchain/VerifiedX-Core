@@ -14,8 +14,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>No Bitcoin block needs a deeper tree (2^20 leaves is over a million transactions).</summary>
         public const int MaxDepth = 20;
 
-        /// <summary>The root reached from <paramref name="txid"/> at <paramref name="position"/> through <paramref name="branch"/>; null when the inputs are malformed.</summary>
-        public static string? RootFromBranch(string? txid, long position, IReadOnlyList<string>? branch)
+        /// <summary>
+        /// The root reached from <paramref name="txid"/> at <paramref name="position"/> through <paramref name="branch"/>; null when the inputs are malformed.
+        /// With <paramref name="onePosition"/> also null when the position is not one of the block's own: the last node of an
+        /// odd level is paired with itself, so what is under it leads to the same root from the copy's side too. There, and
+        /// nowhere else in a block Bitcoin accepts (it holds no transaction twice), the left of a pair equals the right.
+        /// </summary>
+        public static string? RootFromBranch(string? txid, long position, IReadOnlyList<string>? branch, bool onePosition = false)
         {
             if (branch == null || branch.Count > MaxDepth || position < 0 || position >= (1L << branch.Count))
                 return null;
@@ -25,6 +30,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             foreach (var sibling in branch)
             {
                 if (!TryInternal(sibling, out var other))
+                    return null;
+                if (onePosition && (index & 1) == 1 && other.AsSpan().SequenceEqual(node))
                     return null;
                 node = (index & 1) == 1 ? HashPair(other, node) : HashPair(node, other);
                 index >>= 1;
@@ -229,16 +236,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>
         /// Checks that the transaction is at <paramref name="position"/> of the block with <paramref name="header"/>, in
         /// a tree of <paramref name="treeDepth"/> levels (from <see cref="VerifyCoinbase"/>). Null reason on success.
+        /// With <paramref name="onePosition"/> only at the position the block has it at (<see cref="BtcMerkle.RootFromBranch"/>).
         /// </summary>
-        public static string? Verify(BtcHeader header, string? strippedHex, long position, IReadOnlyList<string>? branch, int treeDepth, out Transaction? tx, out string? txid) =>
-            Check(header, strippedHex, position, branch, treeDepth, out tx, out txid);
+        public static string? Verify(BtcHeader header, string? strippedHex, long position, IReadOnlyList<string>? branch, int treeDepth, out Transaction? tx, out string? txid, bool onePosition = false) =>
+            Check(header, strippedHex, position, branch, treeDepth, out tx, out txid, onePosition: onePosition);
 
         /// <summary>
         /// A transaction too large to carry, by its id: at <paramref name="position"/> of the block, in a tree of
         /// <paramref name="treeDepth"/> levels (the coinbase's, so the id is a leaf: a transaction). Nothing is learnt of
-        /// what it spends or pays. Null reason on success.
+        /// what it spends or pays. Null reason on success. <paramref name="onePosition"/> as in <see cref="Verify"/>.
         /// </summary>
-        public static string? VerifyTxid(BtcHeader header, string? txid, long position, IReadOnlyList<string>? branch, int treeDepth)
+        public static string? VerifyTxid(BtcHeader header, string? txid, long position, IReadOnlyList<string>? branch, int treeDepth, bool onePosition = false)
         {
             if (header == null) return "no header";
             if (branch == null) return "no Merkle branch";
@@ -247,7 +255,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 return $"the proof has {branch.Count} levels; this block's tree has {treeDepth} (every transaction of a block sits at the same depth)";
             if (position <= 0) return "position 0 is the coinbase, which spends no coin";
             if (!BtcReportVerifier.IsLowerHex64(txid)) return "the txid is not 64 lowercase hex characters";
-            var root = BtcMerkle.RootFromBranch(txid, position, branch);
+            var root = BtcMerkle.RootFromBranch(txid, position, branch, onePosition);
             if (root == null) return "the Merkle branch or the position is malformed";
             return string.Equals(root, header.MerkleRoot, StringComparison.Ordinal) ? null : $"transaction {txid} is not in block {header.Hash} at position {position}";
         }
@@ -255,7 +263,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>The size of an inner node of the tree: two hashes.</summary>
         public const int InnerNodeBytes = 64;
 
-        private static string? Check(BtcHeader header, string? strippedHex, long position, IReadOnlyList<string>? branch, int treeDepth, out Transaction? tx, out string? txid, bool asCoinbase = false)
+        private static string? Check(BtcHeader header, string? strippedHex, long position, IReadOnlyList<string>? branch, int treeDepth, out Transaction? tx, out string? txid, bool asCoinbase = false, bool onePosition = false)
         {
             tx = null;
             txid = null;
@@ -290,7 +298,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (parsed.Inputs.Count == 0 || parsed.Outputs.Count == 0) return "the transaction has no inputs or no outputs";
 
             var id = BtcMerkle.TxidOfStripped(bytes);
-            var root = BtcMerkle.RootFromBranch(id, position, branch);
+            var root = BtcMerkle.RootFromBranch(id, position, branch, onePosition);
             if (root == null) return "the Merkle branch or the position is malformed";
             if (!string.Equals(root, header.MerkleRoot, StringComparison.Ordinal))
                 return $"transaction {id} is not in block {header.Hash} at position {position}";

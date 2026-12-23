@@ -231,6 +231,33 @@ namespace VerifiedXCore.Tests
             Assert.NotNull(inner);
         }
 
+        /// <summary>
+        /// Asked for one position, a transaction proves at its own and at no other the tree has room for, in every block of
+        /// 1 to 40 transactions; without it, one under a node paired with itself proves at a position past the block's end too.
+        /// </summary>
+        [Fact]
+        public void AskedForOnePosition_ATransactionProvesAtItsOwnOnly_InEveryTree()
+        {
+            var copies = 0;
+            for (var count = 1; count <= 40; count++)
+            {
+                var txids = Enumerable.Range(0, count).Select(_ => Convert.ToHexString(RandomUtils.GetBytes(32)).ToLowerInvariant()).ToList();
+                var root = BtcMerkle.RootOf(txids)!;
+                for (var own = 0; own < count; own++)
+                {
+                    var branch = BtcMerkle.BranchFor(txids, own)!;
+                    for (var position = 0; position < 1 << branch.Count; position++)
+                    {
+                        Assert.Equal(position == own, BtcMerkle.RootFromBranch(txids[own], position, branch, onePosition: true) == root);
+                        if (position == own || BtcMerkle.RootFromBranch(txids[own], position, branch) != root) continue;
+                        Assert.True(position >= count);
+                        copies++;
+                    }
+                }
+            }
+            Assert.True(copies > 0);
+        }
+
         /// <summary>Validators build branches from a block's transaction list; the builder and the checker agree, odd levels included.</summary>
         [Fact]
         public void BranchesBuiltFromABlocksTransactions_VerifyAgainstItsRoot()
@@ -246,8 +273,8 @@ namespace VerifiedXCore.Tests
                     Assert.Equal(depth, branch.Count);                                   // every leaf at the same depth
                     Assert.Equal(root, BtcMerkle.RootFromBranch(txids[position], position, branch));
                     // The last transaction of an odd level is paired with itself, so it proves at its own position and
-                    // at the one beside it. That is a property of Bitcoin's tree, and harmless here: a coin is known by
-                    // its outpoint, so the same transaction shown twice is still one coin.
+                    // at the one beside it. That is a property of Bitcoin's tree; a report's events are held to their own
+                    // position by the test below's rule.
                     var pairedWithItself = count > 1 && branch[0] == txids[position];
                     if (count > 1 && !pairedWithItself)
                         Assert.NotEqual(root, BtcMerkle.RootFromBranch(txids[position], position ^ 1, branch));
