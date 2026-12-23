@@ -113,7 +113,7 @@ namespace VerifiedXCore.Tests
                         break;
                 }
                 do await Apply(Tip + 1);                                                                     // what the coins are worth is written, some of it by a second block
-                while (BtcAttestStore.WithdrawalsWithCoinsToNote().Count > 0);
+                while (BtcAttestStore.WithdrawalsWithCoinsToNote(1).Count > 0);
                 var request = Request(uid, amount, feeRate: rate);
                 Globals.CoinsInValueOrderHeight = long.MaxValue;
                 var fromAll = BtcCanonicalWithdrawal.BuildTaking(uid, ScriptOf(BtcDest).ToHex(), (long)(amount * 100_000_000M), rate, Tip + 1, out _, out var why);
@@ -190,8 +190,40 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A Bitcoin reorganisation puts a deposit in a later block while a withdrawal is fixed on it: the row says the new height
+        /// from the report that shows it, as the coin does.
+        /// </summary>
+        [Fact]
+        public async Task TheHeightACoinWasMadeAt_ChangesOnTheRowFixedOnIt_WhenBitcoinPutsItInAnotherBlock()
+        {
+            var prior = Globals.CoinsInValueOrderHeight;
+            try
+            {
+                await Start();
+                Globals.CoinsInValueOrderHeight = 0;
+                var vault = await CreateVault(H1 + 1, keyHolders: Signers);
+                var first = await Deposit(vault.Script, 300_000);
+                var second = await Deposit(vault.Script, 200_000);
+                var request = await Mine(Request(vault.Uid, 0.004M, feeRate: 10));
+                await Apply(Tip + 1);
+                var (kept, was) = (Coin(first, 0).CreatedInHeight, Coin(second, 0).CreatedInHeight);
+                Assert.Equal(new[] { kept, was }, Row(request, vault.Uid).CoinHeights);
+
+                await Reorganise(was - 1);
+                Assert.Equal(VaultCoinStatus.Orphaned, Coin(second, 0).Status);
+                var now = await MineAndReport(second);
+                Assert.True(now > was);
+                Assert.Equal((VaultCoinStatus.Pinned, now), (Coin(second, 0).Status, Coin(second, 0).CreatedInHeight));
+                Assert.Equal(new[] { kept, now }, Row(request, vault.Uid).CoinHeights);
+                Assert.Equal(new long[] { 300_000, 200_000 }, Row(request, vault.Uid).CoinSats);
+            }
+            finally { Globals.CoinsInValueOrderHeight = prior; }
+        }
+
+        /// <summary>
         /// Many withdrawals fixed before the height: a block writes what the coins of a share of them are worth, the oldest first, and
-        /// the blocks after it go on until each row has it. A request is fixed on their coins from then on.
+        /// the blocks after it go on until each row has it. It reads about as many of them as it writes, not all that are left. A
+        /// request is fixed on their coins from then on.
         /// </summary>
         [Fact]
         public async Task ManyWithdrawalsFixedBeforeTheHeight_AreNotedByTheBlocksAfterIt_TheOldestFirst()
@@ -208,24 +240,27 @@ namespace VerifiedXCore.Tests
                 await Deposit(vault.Script, 50_000_000);
                 await Mine(Request(vault.Uid, 0.001M, feeRate: 100));                                        // holds the only large coin
                 while (Tip % BtcAttestRules.TakeRetryBlocks is > 10 or < 1) await Apply(Tip + 1);
-                StoppedWithdrawals(vault.Uid, 7);
-                for (var h = 0; h < 7; h++)
+                const int many = 60;
+                StoppedWithdrawals(vault.Uid, many);
+                for (var h = 0; h < many; h++)
                 {
                     var row = BtcAttestStore.Withdrawal($"held-{h}|{vault.Uid}")!;
-                    row.RequestVfxHeight = 10 - h;                                                           // the last by reference is the oldest
+                    row.RequestVfxHeight = 100 - h / 3;                                                      // the last are the oldest, three of each block
                     BtcAttestStore.SaveWithdrawal(row);
                 }
-                string[] Noted() => Enumerable.Range(0, 7).Where(h => BtcAttestStore.Withdrawal($"held-{h}|{vault.Uid}")!.CoinSats?.Count == 50).Select(h => $"{h}").ToArray();
+                int[] Noted() => Enumerable.Range(0, many).Where(h => BtcAttestStore.Withdrawal($"held-{h}|{vault.Uid}")!.CoinSats?.Count == 50).ToArray();
                 Globals.CoinsInValueOrderHeight = Tip + 2;
                 await Apply(Tip + 1);
                 Assert.Empty(Noted());
+                var counts = CountedAttestStore.Install();
                 await Apply(Tip + 1);
-                Assert.Equal(new[] { "5", "6" }, Noted());                                                   // two of fifty coins, and what each row counts
+                Assert.InRange(counts.Documents(BtcAttestStore.Withdrawals), 2, 20);
+                Assert.Equal(new[] { 57, 58 }, Noted());                                                     // two of fifty coins, and what each row counts; of one block's by reference
                 await Apply(Tip + 1);
-                Assert.Equal(new[] { "3", "4", "5", "6" }, Noted());
-                for (var block = 0; block < 3; block++) await Apply(Tip + 1);
-                Assert.Equal(7, Noted().Length);
-                Assert.Empty(BtcAttestStore.WithdrawalsWithCoinsToNote());
+                Assert.Equal(new[] { 54, 57, 58, 59 }, Noted());
+                for (var block = 0; block < many / 2; block++) await Apply(Tip + 1);
+                Assert.Equal(many, Noted().Length);
+                Assert.Empty(BtcAttestStore.WithdrawalsWithCoinsToNote(1));
 
                 var request = await Mine(Request(vault.Uid, 0.00025M, feeRate: 5));
                 Assert.Equal(VaultWithdrawalState.Pinned, Row(request, vault.Uid).State);

@@ -278,15 +278,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// At a block's start, from Globals.CoinsInValueOrderHeight: what the coins of each fixed withdrawal and exit part are worth is
         /// written on its row (<see cref="VaultWithdrawalRow.CoinSats"/>), once for as long as it is fixed on them. The oldest
         /// first, <see cref="NotedPerBlock"/> a block: long before any fixed from the height on stops moving, and those fixed before it
-        /// in the blocks after it. Until then none is taken from. What a coin is worth, and the script it pays, never change.
+        /// in the blocks after it. Until then none is taken from. What a coin is worth, and the script it pays, never change; the
+        /// Bitcoin height it was made at can, and is written again with the coin (BtcAttestStore.SaveCoin).
         /// </summary>
         private static void NoteCoins(long vfxHeight, LiteDatabase? db)
         {
             if (vfxHeight < Globals.CoinsInValueOrderHeight) return;
-            var noted = 0;
-            foreach (var row in BtcAttestStore.WithdrawalsWithCoinsToNote(db).OrderBy(r => r.RequestVfxHeight).ThenBy(r => r.Ref, StringComparer.Ordinal))
+            var (noted, most) = (0, NotedPerBlockForTests ?? NotedPerBlock);
+            foreach (var row in BtcAttestStore.WithdrawalsWithCoinsToNote(most / NotedRowCharge + 1, db)) // no more rows than that fit in a block's share
             {
-                if (noted >= (NotedPerBlockForTests ?? NotedPerBlock)) return;
+                if (noted >= most) return;
                 var live = row.LiveCoins();
                 var coins = BtcAttestStore.CoinsAt(live, db);
                 row.CoinSats = live.Select(o => coins.GetValueOrDefault(o)?.ValueSats ?? 0).ToList();
