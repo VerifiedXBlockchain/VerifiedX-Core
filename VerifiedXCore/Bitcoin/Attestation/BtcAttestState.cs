@@ -489,6 +489,19 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>Bitcoin dropped the block it confirmed in (a rewind): not claimable until it confirms again.</summary>
         public bool Dropped { get; set; }
         public long LastModifiedHeight { get; set; }
+        /// <summary>
+        /// From Globals.WithdrawalMatchBudgetHeight: what its outputs of less than dust to the vault's own key scripts held, not kept
+        /// in <see cref="Outputs"/> (BtcWithdrawals.KeptOutputs). Null on a payment kept whole, so it reads, and commits, as it did.
+        /// </summary>
+        public long? OmittedToVaultSats { get; set; }
+        /// <summary>Of <see cref="OmittedToVaultSats"/>, what went to scripts whose key row is this vault's: change, as a settlement counts it.</summary>
+        public long? OmittedChangeSats { get; set; }
+
+        /// <summary>
+        /// What its matching counts as its inputs: <see cref="InputSats"/> less <see cref="OmittedToVaultSats"/>, so that with the
+        /// outputs kept the fee and what left the vault come out as with every output.
+        /// </summary>
+        [BsonIgnore] public long MatchInputSats => InputSats - (OmittedToVaultSats ?? 0);
 
         public static string IdOf(string txid, string scUID) => $"{txid}|{scUID}";
     }
@@ -1044,6 +1057,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static void SaveWithdrawal(VaultWithdrawalRow row, LiteDatabase? db, bool reasonOnly)
         {
             if (!reasonOnly) BtcWithdrawals.DropNote(row.Ref);
+            if (row.State != VaultWithdrawalState.Waiting) row.HeldSinceVfxHeight = null; // held only while waiting (set from Globals.WithdrawalMatchBudgetHeight)
             // No figure of a vault's held coins reads a withdrawal row (HeldCoinsVersion).
             if (!(reasonOnly && row.State == VaultWithdrawalState.Waiting)) NoteWritten(keepsHeldCoins: true);
             // What is noted of its coins goes when it is no longer fixed on them, and is noted again when it is again.

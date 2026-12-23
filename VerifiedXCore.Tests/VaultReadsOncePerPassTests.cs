@@ -9,6 +9,7 @@ using VerifiedXCore.Bitcoin.FROST;
 using VerifiedXCore.Bitcoin.Models;
 using VerifiedXCore.Bitcoin.Services;
 using VerifiedXCore.Data;
+using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
 using VerifiedXCore.Utilities;
 using Xunit;
@@ -64,6 +65,21 @@ namespace VerifiedXCore.Tests
         }
 
         private static long Tip => Globals.LastBlock.Height;
+
+        /// <summary>
+        /// The transactions put in the pool as a peer's delivery leaves them, and checked together by a block's building
+        /// (TransactionData.ProcessTxPool): what it proposes of them. The pool is emptied after.
+        /// </summary>
+        private static async Task<List<VfxTx>> ThroughThePool(IEnumerable<VfxTx> txs)
+        {
+            foreach (var tx in txs)
+            {
+                tx.TransactionRating = TransactionRating.A;
+                TransactionData.GetPool().InsertSafe(tx);
+            }
+            try { return await TransactionData.ProcessTxPool(); }
+            finally { TransactionData.GetPool().DeleteAll(); }
+        }
 
         private async Task MineAndReport(params BtcTx[] txs)
         {
@@ -363,14 +379,8 @@ namespace VerifiedXCore.Tests
             var one = await Verify(txs[0], Tip + 1);
             var ofOne = counts.Documents(BtcAttestStore.Scripts);
             counts.Reset();
-            // As a block's validation, a block's building and a pool pass check their transactions: inside one check.
-            using (VaultFigureReads.Open())
-            using (VaultKeyCheckReads.Open())
-                foreach (var tx in txs)
-                {
-                    var (ok, why) = await Verify(tx, Tip + 1);
-                    Assert.True(ok, why);
-                }
+            // A block's building checks the pool's transactions together, as a block's validation checks the block's.
+            Assert.Equal(requests, (await ThroughThePool(txs)).Count);
             var ofAll = counts.Documents(BtcAttestStore.Scripts);
 
             // Checked alone, a request read the vault's eight key rows twice (its keys, once for every rule that looks at them,

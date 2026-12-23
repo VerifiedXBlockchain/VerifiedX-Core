@@ -214,13 +214,7 @@ namespace VerifiedXCore.Tests
 
             var reads = BtcAttestStore.ScriptRowsForVaultCallsForTests;
             var height = Tip + 1;
-            using (VaultFigureReads.Open())
-            using (VaultKeyCheckReads.Open()) // as a block's check checks them
-                foreach (var tx in bumps)
-                {
-                    var (ok, why) = await Verify(tx, height);
-                    Assert.True(ok, why);
-                }
+            Assert.Equal(raises, (await ThroughThePool(bumps)).Count); // checked together, as a block's building checks them
             var checkReads = BtcAttestStore.ScriptRowsForVaultCallsForTests - reads;
             reads = BtcAttestStore.ScriptRowsForVaultCallsForTests;
             await Apply(height, bumps);

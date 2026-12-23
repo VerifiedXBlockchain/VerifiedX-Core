@@ -195,13 +195,25 @@ namespace VerifiedXCore.Tests
                     var (ok, why) = await Verify(Cancel(Signers[0], shape.Vault, heldOne.Hash), Tip + 1);
                     Assert.False(ok);
                     Assert.Contains("held back", why);
+                    // And the wallet's views say so: not cancellable now, held back.
+                    Assert.False(BtcVaultView.CanCancel(shape.Vault, heldOne.Hash));
+                    var view = Newtonsoft.Json.Linq.JObject.FromObject(BtcVaultView.Withdrawal(shape.Vault, heldOne.Hash)!);
+                    Assert.False((bool)view["CanCancel"]!);
+                    Assert.True((bool)view["HeldBack"]!);
+                    Assert.Contains("held it back", view.ToString());
+                    // A row no longer waiting keeps no held height.
+                    Assert.All(shape.Requests.Select(r => Row(r, shape.Vault)).Where(r => r.State != VaultWithdrawalState.Waiting), r => Assert.Null(r.HeldSinceVfxHeight));
                 }
                 else
                 {
                     // Below the height every request is matched to every kept payment to its address, whatever the block spent.
                     Assert.True(shape.LookedPerBlock[0] >= (long)requests * payments / 5, $"{shape.LookedPerBlock[0]} payments looked at");
                     var anyHeld = shape.Requests.FirstOrDefault(r => Row(r, shape.Vault) is { State: VaultWithdrawalState.Waiting, WaitingReason: var w } && w == BtcWithdrawals.PinBudgetWaitingReason);
-                    if (anyHeld != null) Assert.True((await Verify(Cancel(Signers[0], shape.Vault, anyHeld.Hash), Tip + 1)).Ok);
+                    if (anyHeld != null)
+                    {
+                        Assert.True((await Verify(Cancel(Signers[0], shape.Vault, anyHeld.Hash), Tip + 1)).Ok);
+                        Assert.True(BtcVaultView.CanCancel(shape.Vault, anyHeld.Hash));
+                    }
                 }
             }
             finally { RestoreMatchHeights(prior); }

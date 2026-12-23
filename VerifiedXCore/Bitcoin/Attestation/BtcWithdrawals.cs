@@ -132,9 +132,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         // From Globals.WithdrawalMatchBudgetHeight a withdrawal the block's budget held back has not been matched to the
                         // payments Bitcoin already shows for its vault: one may pay it, so it is not cancelled (and refunded) before it is
                         // tried again, first, at the next block's start.
-                        if (row.State == VaultWithdrawalState.Waiting && row.WaitingReason == PinBudgetWaitingReason
-                            && (atHeight ?? (Globals.LastBlock?.Height ?? 0) + 1) >= Globals.WithdrawalMatchBudgetHeight)
-                            return "This withdrawal was held back by its block's budget and is tried again first at the next block's start; it can be cancelled once it has been tried.";
+                        if (HeldFromCancel(row, atHeight ?? (Globals.LastBlock?.Height ?? 0) + 1)) return HeldFromCancelMessage;
                         return row.State switch
                         {
                             VaultWithdrawalState.Waiting => null,
@@ -612,6 +610,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
             return true;
         }
+
+        /// <summary>
+        /// Whether a cancellation of the row judged at <paramref name="atHeight"/> is refused because the block's budget held it back
+        /// (from Globals.WithdrawalMatchBudgetHeight, <see cref="Refusal"/>): what the wallet's views say too.
+        /// </summary>
+        internal static bool HeldFromCancel(VaultWithdrawalRow row, long atHeight) =>
+            row.State == VaultWithdrawalState.Waiting && row.WaitingReason == PinBudgetWaitingReason && atHeight >= Globals.WithdrawalMatchBudgetHeight;
+
+        internal const string HeldFromCancelMessage = "This withdrawal was held back by its block's budget and is tried again first at the next block's start; it can be cancelled once it has been tried.";
 
         // ── Steps ───────────────────────────────────────────────────────────────────────────────────────────
 

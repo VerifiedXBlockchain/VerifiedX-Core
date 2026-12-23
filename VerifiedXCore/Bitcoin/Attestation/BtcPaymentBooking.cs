@@ -191,7 +191,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 return "the booked request's destination is not a Bitcoin address on this network";
             draft.DestinationScriptHex = script;
             draft.ShortfallShareSats = BtcWithdrawals.ShortfallShare(scUID, draft.AmountSats, vfxHeight, db);
-            if (BtcWithdrawals.PaidOutput(draft, payment.Outputs, payment.InputSats, vfxHeight, db) == null)
+            if (BtcWithdrawals.PaidOutput(draft, payment.Outputs, payment.MatchInputSats, vfxHeight, db) == null)
                 return $"payment {booking.Txid} does not pay withdrawal request {request.Hash}'s destination and amount";
 
             // Its requester holds what the request debits, by the figure a request mined now is judged by: a booking never

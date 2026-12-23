@@ -51,17 +51,18 @@ namespace VerifiedXCore.Tests
             for (var i = 0; i < exits; i++) locks.Add(await Lock(vault.Uid, 0.0003M));
             var txs = locks.Select(l => Exit(NewBurn(), BtcDest, (l, vault.Uid, 0.0003M))).ToArray();
 
+            // Put in the pool as a peer's delivery leaves them, and checked together by a block's building.
+            foreach (var tx in txs)
+            {
+                tx.TransactionRating = VerifiedXCore.Models.TransactionRating.A;
+                VerifiedXCore.Extensions.DbExtensions.InsertSafe(VerifiedXCore.Data.TransactionData.GetPool(), tx);
+            }
             var reads = BtcAttestStore.ScriptRowsForVaultCallsForTests;
-            using (VaultFigureReads.Open())
-            using (VaultKeyCheckReads.Open())
-                foreach (var tx in txs)
-                {
-                    var (ok, why) = await Verify(tx, Tip + 1);
-                    Assert.True(ok, why);
-                }
+            try { Assert.Equal(exits, (await VerifiedXCore.Data.TransactionData.ProcessTxPool()).Count); }
+            finally { VerifiedXCore.Data.TransactionData.GetPool().DeleteAll(); }
             var vaultKeyReads = BtcAttestStore.ScriptRowsForVaultCallsForTests - reads;
 
-            // Checked as a block's check checks them: each exit's part asked whether its destination is the vault's own address,
+            // Checked as a block's building checks them: each exit's part asked whether its destination is the vault's own address,
             // reading every key of the vault for it.
             Assert.True(vaultKeyReads < exits, $"{vaultKeyReads} reads of the vault's keys checking {exits} exits");
         }
