@@ -1178,6 +1178,7 @@ namespace VerifiedXCore.P2P
         private sealed class BeaconPassState
         {
             public readonly ConcurrentDictionary<string, long> SpentTicks = new(StringComparer.OrdinalIgnoreCase);
+            public readonly ConcurrentDictionary<string, long> NoticeTicks = new(StringComparer.OrdinalIgnoreCase);
             public readonly ConcurrentDictionary<string, byte> Failed = new(StringComparer.OrdinalIgnoreCase);
         }
 
@@ -1204,6 +1205,20 @@ namespace VerifiedXCore.P2P
         /// <summary>Counts time the beacon at the address took against its time in the current pass, if one is running.</summary>
         internal static void ChargeBeacon(string ipAddress, TimeSpan taken) =>
             BeaconPass.Value?.SpentTicks.AddOrUpdate(BeaconKey(ipAddress), taken.Ticks, (_, spent) => spent + taken.Ticks);
+
+        /// <summary>
+        /// The time each beacon's notices that a download was taken may take of one pass, apart from
+        /// <see cref="BeaconPassBudget"/>: a notice is sent after the download is saved as done, so it is not held back by the
+        /// time the download itself took. Once used up, the beacon's other notices in the pass are not sent.
+        /// </summary>
+        internal static TimeSpan BeaconNoticeAllowance = TimeSpan.FromSeconds(30);
+
+        /// <summary>Whether a notice to the beacon at the address is not sent in the current pass: it failed, or used up its notice allowance.</summary>
+        internal static bool BeaconNoticeSkippedThisPass(string ipAddress) => BeaconPass.Value is { } pass
+            && (pass.Failed.ContainsKey(BeaconKey(ipAddress)) || BeaconNoticeTimeLeft(pass, ipAddress) <= TimeSpan.Zero);
+
+        private static TimeSpan BeaconNoticeTimeLeft(BeaconPassState pass, string ipAddress) =>
+            BeaconNoticeAllowance - TimeSpan.FromTicks(pass.NoticeTicks.TryGetValue(BeaconKey(ipAddress), out var spent) ? spent : 0);
 
         private static TimeSpan BeaconTimeLeft(BeaconPassState pass, string ipAddress) =>
             BeaconPassBudget - TimeSpan.FromTicks(pass.SpentTicks.TryGetValue(BeaconKey(ipAddress), out var spent) ? spent : 0);
@@ -1340,18 +1355,26 @@ namespace VerifiedXCore.P2P
         /// Calls a beacon's hub and returns its answer, or null when it was not reached or did not answer within
         /// <see cref="BeaconCallTimeout"/>. A connection to the beacon that is already open (an upload's) is used and left
         /// open; otherwise one is opened for this call alone and closed after it. A beacon that is not reached or does not
-        /// answer, or has used up its time in the current pass of the asset timer (<see cref="BeaconPassBudget"/>), is not
-        /// asked again in that pass.
+        /// answer, or has used up its time in the current pass of the asset timer (<see cref="BeaconPassBudget"/>, or for a
+        /// notice <see cref="BeaconNoticeAllowance"/>), is not asked again in that pass.
         /// </summary>
-        internal static async Task<bool?> InvokeBeacon(string ipAddress, string method, object?[] args, bool withinPassTime = true)
+        internal static async Task<bool?> InvokeBeacon(string ipAddress, string method, object?[] args, bool notice = false)
         {
-            // A call made whatever the beacon's time in the pass (withinPassTime false) is still skipped once it failed.
-            if (withinPassTime ? BeaconFailedThisPass(ipAddress) : BeaconPass.Value?.Failed.ContainsKey(BeaconKey(ipAddress)) == true)
+            // A notice is held to the beacon's notice allowance in the pass instead of its time in the pass; either is
+            // skipped once the beacon failed in the pass.
+            var pass = BeaconPass.Value;
+            if (pass != null && pass.Failed.ContainsKey(BeaconKey(ipAddress)))
                 return null;
-            // Within a pass, a call is also given up when the beacon's time in the pass runs out.
+            // Within a pass, a call is also given up when the beacon's time (or notice allowance) in the pass runs out.
             var limit = BeaconCallTimeout;
-            if (withinPassTime && BeaconPass.Value is { } pass && BeaconTimeLeft(pass, ipAddress) < limit)
-                limit = BeaconTimeLeft(pass, ipAddress);
+            if (pass != null)
+            {
+                var left = notice ? BeaconNoticeTimeLeft(pass, ipAddress) : BeaconTimeLeft(pass, ipAddress);
+                if (left <= TimeSpan.Zero)
+                    return null;
+                if (left < limit)
+                    limit = left;
+            }
             var clock = System.Diagnostics.Stopwatch.StartNew();
             HubConnection? own = null;
             try
@@ -1381,7 +1404,10 @@ namespace VerifiedXCore.P2P
             }
             finally
             {
-                ChargeBeacon(ipAddress, clock.Elapsed);
+                if (!notice)
+                    ChargeBeacon(ipAddress, clock.Elapsed);
+                else
+                    pass?.NoticeTicks.AddOrUpdate(BeaconKey(ipAddress), clock.Elapsed.Ticks, (_, spent) => spent + clock.Elapsed.Ticks);
                 if (own != null)
                     CloseLater(own);
             }
@@ -1962,9 +1988,10 @@ namespace VerifiedXCore.P2P
 
                     }
 
-                    // Sent once, after the download is saved as done, and not again: so not skipped for the beacon's time in
-                    // the pass, only for its own time limit or the beacon having failed.
-                    return await InvokeBeacon(beacon.IPAddress, "BeaconFileIsDownloaded", new object?[] { payloadJson }, withinPassTime: false) == true;
+                    // Sent once, after the download is saved as done: held to the beacon's notice allowance in the pass, not
+                    // to the time its downloads took.
+                    // True when the beacon took the notice, whatever it answered.
+                    return await InvokeBeacon(beacon.IPAddress, "BeaconFileIsDownloaded", new object?[] { payloadJson }, notice: true) != null;
                 }
             }
             catch (Exception ex)

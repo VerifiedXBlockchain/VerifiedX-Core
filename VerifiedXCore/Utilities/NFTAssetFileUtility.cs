@@ -5,6 +5,7 @@ using Newtonsoft.Json;
 using VerifiedXCore.Models;
 using VerifiedXCore.Models.SmartContracts;
 using VerifiedXCore.P2P;
+using VerifiedXCore.Services;
 using System;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
@@ -748,6 +749,8 @@ namespace VerifiedXCore.Utilities
                                 {
                                     aq.IsDownloaded = true;
                                     aq.IsComplete = true;
+                                    aq.NoticesPendingJson = JsonConvert.SerializeObject(assetList);
+                                    aq.NoticeAttempts = 0;
                                     aqDB.UpdateSafe(aq);
 
                                     var beaconString = aq.Locator.ToStringFromBase64();
@@ -760,14 +763,8 @@ namespace VerifiedXCore.Utilities
                                         Globals.Beacon[globalBeacon.IPAddress] = globalBeacon;
                                     }
 
-                                    foreach (string asset in assetList)
-                                    {
-                                        try
-                                        {
-                                            await P2PClient.BeaconFileIsDownloaded(aq.SmartContractUID, asset, aq.Locator);
-                                        }
-                                        catch { }
-                                    }
+                                    // The beacon is told each asset was taken; those it does not take now are sent again later.
+                                    await ClientCallService.SendDownloadNotices(aq, aqDB);
 
                                 }
                             }

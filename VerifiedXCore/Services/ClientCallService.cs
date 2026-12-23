@@ -321,7 +321,7 @@ namespace VerifiedXCore.Services
             {
                 foreach (var locator in locators.Split(","))
                 {
-                    var beacon = JsonConvert.DeserializeObject<BeaconInfo.BeaconInfoJson>(locator.ToStringFromBase64());
+                    var beacon = BeaconAt(locator);
                     if (beacon?.IPAddress == null || !P2PClient.BeaconFailedThisPass(beacon.IPAddress))
                         return false;
                 }
@@ -331,6 +331,48 @@ namespace VerifiedXCore.Services
             {
                 return false;
             }
+        }
+
+        /// <summary>The beacon a locator names.</summary>
+        private static BeaconInfo.BeaconInfoJson? BeaconAt(string locator) =>
+            JsonConvert.DeserializeObject<BeaconInfo.BeaconInfoJson>(locator.ToStringFromBase64());
+
+        /// <summary>A download's list of asset names, from its JSON.</summary>
+        private static List<string>? AssetNames(string? json) => json != null ? JsonConvert.DeserializeObject<List<string>>(json) : null;
+
+        /// <summary>
+        /// Tells the beacon of a finished download each asset still waiting to be noticed (<see cref="AssetQueue.NoticesPendingJson"/>)
+        /// was taken, and keeps those it did not take for a later pass. A pass in which it takes none counts; after
+        /// <see cref="AssetQueue.MaxDownloadAttempts"/> such passes the notices are dropped.
+        /// </summary>
+        internal static async Task SendDownloadNotices(AssetQueue aq, LiteDB.ILiteCollection<AssetQueue> aqDB)
+        {
+            var pending = aq.NoticesPendingJson != null ? AssetNames(aq.NoticesPendingJson) : null;
+            pending ??= new List<string>();
+            string? beaconAddress = null;
+            try { beaconAddress = BeaconAt(aq.Locator)?.IPAddress; }
+            catch { }
+            var left = new List<string>();
+            var sent = 0;
+            foreach (var asset in pending)
+            {
+                // Not sent while its beacon failed or used up its notice allowance in this pass: kept, and not counted.
+                if (beaconAddress != null && P2PClient.BeaconNoticeSkippedThisPass(beaconAddress))
+                {
+                    left.Add(asset);
+                    continue;
+                }
+                sent++;
+                var taken = false;
+                try { taken = await P2PClient.BeaconFileIsDownloaded(aq.SmartContractUID, asset, aq.Locator); }
+                catch { }
+                if (!taken)
+                    left.Add(asset);
+            }
+            if (sent > 0 && left.Count == pending.Count)
+                aq.NoticeAttempts += 1;
+            aq.NoticesPendingJson = left.Count == 0 || aq.NoticeAttempts >= AssetQueue.MaxDownloadAttempts ? null : JsonConvert.SerializeObject(left);
+            aqDB.UpdateSafe(aq);
         }
 
         /// <summary>Asks whether the beacon has an asset ready. Not a method call only so that tests can stand in for the beacon.</summary>
@@ -370,7 +412,7 @@ namespace VerifiedXCore.Services
                     var skipped = new HashSet<string>(StringComparer.Ordinal);
                     var noRoom = new HashSet<string>(StringComparer.Ordinal);
                     //attempt to get file again. call out to beacon
-                    var assetList = aq.MediaListJson != null ? JsonConvert.DeserializeObject<List<string>>(aq.MediaListJson) : null;
+                    var assetList = AssetNames(aq.MediaListJson);
                     var missingBefore = (assetList ?? new List<string>()).Count(a => !System.IO.File.Exists(NFTAssetFileUtility.NFTAssetPath(a, aq.SmartContractUID)));
                     foreach (string asset in assetList ?? new List<string>())
                     {
@@ -380,7 +422,7 @@ namespace VerifiedXCore.Services
                         BeaconInfo.BeaconInfoJson? beacon = null;
                         try
                         {
-                            beacon = JsonConvert.DeserializeObject<BeaconInfo.BeaconInfoJson>(aq.Locator.ToStringFromBase64());
+                            beacon = BeaconAt(aq.Locator);
                             // A beacon that did not answer earlier in this pass, or used up its time in it, is not asked
                             // again until the next one.
                             if (beacon != null && P2PClient.BeaconFailedThisPass(beacon.IPAddress))
@@ -453,6 +495,16 @@ namespace VerifiedXCore.Services
                 catch (Exception ex)
                 {
                     SCLogUtility.Log($"Error performing asset download of {aq.SmartContractUID}. Error: {ex.Message}", "ClientCallService.DownloadAcceptedAssetsAsync()");
+                }
+            }
+
+            // Notices a beacon did not take in an earlier pass (it failed, or used up its notice allowance) are sent again.
+            foreach (var aq in aqDB.Find(x => x.IsDownloaded == true && x.NoticesPendingJson != null).ToList())
+            {
+                try { await SendDownloadNotices(aq, aqDB); }
+                catch (Exception ex)
+                {
+                    SCLogUtility.Log($"Error telling the beacon of {aq.SmartContractUID} it was downloaded. Error: {ex.Message}", "ClientCallService.DownloadAcceptedAssetsAsync()");
                 }
             }
         }

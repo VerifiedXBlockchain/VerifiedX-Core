@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Threading;
@@ -328,6 +329,45 @@ namespace VerifiedXCore.Tests
 
             Assert.True(Row(id).IsDownloaded);
             Assert.Equal(1, _beacon.CallsOf("BeaconFileIsDownloaded"));
+        }
+
+        [Fact]
+        public async Task ABeaconTakingNoticesSlowly_HoldsAPassNoLongerThanItsAllowance_AndGetsEveryNoticeInTime()
+        {
+            // Six assets, each notice that it was taken answered after half a second; notices may take 1.2 s of a pass.
+            var priorAllowance = P2PClient.BeaconNoticeAllowance;
+            P2PClient.BeaconNoticeAllowance = TimeSpan.FromSeconds(1.2);
+            try
+            {
+                var assets = new[] { "a.png", "b.png", "c.png", "d.png", "e.png", "f.png" };
+                var (id, contract) = Queued("127.0.0.1", accepted: true, assets);
+                _beacon.Delay = (method, _) => method == "BeaconFileIsDownloaded" ? TimeSpan.FromSeconds(0.5) : TimeSpan.Zero;
+                bool Noticed(string asset) => _beacon.Calls.Keys.Any(k => k.StartsWith("BeaconFileIsDownloaded#") && k.Contains(contract) && k.Contains(asset));
+
+                var clock = Stopwatch.StartNew();
+                await ClientCallService.DownloadAcceptedAssetsAsync(Queue(), DateTime.UtcNow).WaitAsync(TimeSpan.FromSeconds(30));
+                var first = clock.Elapsed;
+
+                Assert.True(Row(id).IsDownloaded);
+                // Six notices would take three seconds; the pass gave them 1.2 (plus the downloads and opening connections).
+                Assert.True(first < TimeSpan.FromSeconds(2.5), $"took {first}");
+                Assert.NotNull(Row(id).NoticesPendingJson);
+                Assert.Contains(assets, a => !Noticed(a));
+
+                for (var pass = 0; pass < 8 && Row(id).NoticesPendingJson != null; pass++)
+                {
+                    clock.Restart();
+                    await ClientCallService.DownloadAcceptedAssetsAsync(Queue(), DateTime.UtcNow).WaitAsync(TimeSpan.FromSeconds(30));
+                    Assert.True(clock.Elapsed < TimeSpan.FromSeconds(2.5), $"pass took {clock.Elapsed}");
+                }
+
+                Assert.Null(Row(id).NoticesPendingJson);
+                Assert.All(assets, a => Assert.True(Noticed(a), $"{a} was never noticed"));
+            }
+            finally
+            {
+                P2PClient.BeaconNoticeAllowance = priorAllowance;
+            }
         }
 
         [Fact]
