@@ -891,6 +891,27 @@ namespace VerifiedXCore.Tests
             Assert.Equal("tb1qfixture", VBTCContractV2.GetContract(uid)?.DepositAddress);
         }
 
+        /// <summary>A record that matches the chain's vault in all but the contract it links to is filled again from the vault.</summary>
+        [Fact]
+        public async Task TheStartupBackfill_RefillsARecordWhoseLinkedContractDiffersFromTheChainsVault()
+        {
+            Globals.PathAuditRulesHeight = 0;
+            var uid = NewUid();
+            var body = Vault(uid);
+            LocalOwner(); State(uid, body, _owner.Address); HoldCopy(body);
+            await VBTCContractV2.SaveSmartContract(SmartContractMain.GenerateSmartContractInMemory(body)!, null, _owner.Address);
+            var record = VBTCContractV2.GetContract(uid)!;
+            Assert.True(string.IsNullOrEmpty(record.LinkedContractUID));
+            record.LinkedContractUID = "stale-link:1";
+            VBTCContractV2.GetDb().Update(record);
+
+            await VerifiedXCore.Bitcoin.Services.VBTCService.BackfillLocalVBTCContracts();
+
+            var after = VBTCContractV2.GetContract(uid)!;
+            Assert.True(string.IsNullOrEmpty(after.LinkedContractUID), $"the record still links to {after.LinkedContractUID}");
+            Assert.Equal("tb1qfixture", after.DepositAddress);
+        }
+
         [Fact]
         public async Task AReceivedVault_StillKeepsItsVaultRecord()
         {

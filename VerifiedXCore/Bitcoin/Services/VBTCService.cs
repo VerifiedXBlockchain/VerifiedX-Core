@@ -388,7 +388,7 @@ namespace VerifiedXCore.Bitcoin.Services
         /// the record holds nothing this node alone has (withdrawal history or an open withdrawal, the FROST package, the
         /// creating transaction), which nothing could bring back.
         /// </summary>
-        /// <summary>Whether a wallet record says what the chain's vault says of itself: its deposit address, key, proof and S3C setting.</summary>
+        /// <summary>Whether a wallet record says what the chain's vault says of itself: its deposit address, key, proof, S3C setting and linked contract.</summary>
         private static bool RecordMatchesVault(VBTCContractV2 record, SmartContractMain vault)
         {
             var feature = vault.Features?.FirstOrDefault(f => f != null && f.FeatureName == FeatureName.TokenizationV2)?.FeatureFeatures;
@@ -398,7 +398,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 && string.Equals(record.DepositAddress, tknz.DepositAddress, StringComparison.Ordinal)
                 && string.Equals(record.FrostGroupPublicKey, tknz.FrostGroupPublicKey, StringComparison.Ordinal)
                 && string.Equals(record.DKGProof, tknz.DKGProof, StringComparison.Ordinal)
-                && record.IsS3C == tknz.IsS3C;
+                && record.IsS3C == tknz.IsS3C
+                && string.Equals(record.LinkedContractUID ?? "", tknz.LinkedContractUID ?? "", StringComparison.Ordinal);
         }
 
         private static bool RecordMayBeRemoved(VBTCContractV2? record, string contractData)
