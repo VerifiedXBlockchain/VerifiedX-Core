@@ -19,6 +19,46 @@ namespace VerifiedXCore.Trillium
 		private bool _showTree;
 		private bool _showProgram;
 		private readonly Dictionary<VariableSymbol, object> _variables = new Dictionary<VariableSymbol, object>();
+
+		/// <summary>
+		/// The table the language's send() writes (global::Trillium.ReadConstants.ReadConstants.SCReadData), as the process
+		/// started with it. It is static and is never emptied, and send() throws on a key already in it, so code that sends
+		/// kept every text it sent until the node restarted, and read differently on a node that had run it before.
+		/// </summary>
+		private static readonly Dictionary<string, string[]> ProcessSendTable = global::Trillium.ReadConstants.ReadConstants.SCReadData;
+
+		/// <summary>Held around every run of code that calls send(): the table is one field for the whole process.</summary>
+		private static readonly object SendTableLock = new object();
+
+		/// <summary>Whether a submission of this session calls send(), which a later one can reach through a function.</summary>
+		private bool _callsSend;
+
+		/// <summary>The texts this session's code sent, where they are kept for the session only (<see cref="SendsKeptForTheRead"/>).</summary>
+		private Dictionary<string, string[]>? _ownSends;
+
+		/// <summary>
+		/// Whether what send() writes is kept for this one read and dropped with it: outside a block (admission, a key
+		/// ceremony, the API) at every height, and in a block from Globals.ContractSendsPerReadHeight. Every read then starts
+		/// with an empty table, as on a node that has just started. Below it a block's code writes the process's table, as
+		/// before.
+		/// </summary>
+		internal static bool SendsKeptForTheRead(long? blockHeight) =>
+			!(blockHeight is long h && h < Globals.ContractSendsPerReadHeight);
+
+		private static bool CallsSend(SyntaxNode root)
+		{
+			var pending = new Stack<SyntaxNode>();
+			pending.Push(root);
+			while (pending.Count > 0)
+			{
+				var node = pending.Pop();
+				if (node is CallExpressionSyntax call && call.Identifier.Text == "send") // the language binds its built-ins by name
+					return true;
+				foreach (var child in node.GetChildren())
+					pending.Push(child);
+			}
+			return false;
+		}
         private static string MainFolder = Globals.IsTestNet != true ? "RBX" : "RBXTest";
         public TrilliumRepl()
 		{
@@ -64,6 +104,8 @@ namespace VerifiedXCore.Trillium
 			_previous = null;
 			_compiledWork = 0;
 			_variables.Clear();
+			_callsSend = false;
+			_ownSends = null;
 			ClearSubmissions();
 		}
 
@@ -177,7 +219,21 @@ namespace VerifiedXCore.Trillium
 			var budget = ContractReadBudget.Active;
 			var compileWork = budget == null ? 0L : VerifiedXCore.Services.LedgerIntegrityRules.ContractCompileCost(syntaxTree.Root).Work
 				+ (_previous == null ? budget.TakeBodyCompileWork() : 0); // the body is the first submission
-			var result = compilation.Evaluate(_variables, ContractRunLimits.For(VerifiedXCore.Services.ContractClock.BlockHeight, budget, _compiledWork + compileWork));
+			var limits = ContractRunLimits.For(VerifiedXCore.Services.ContractClock.BlockHeight, budget, _compiledWork + compileWork);
+			_callsSend |= CallsSend(syntaxTree.Root);
+			EvaluationResult result;
+			if (!_callsSend)
+				result = compilation.Evaluate(_variables, limits);
+			else
+			{
+				lock (SendTableLock)
+				{
+					if (SendsKeptForTheRead(VerifiedXCore.Services.ContractClock.BlockHeight))
+						global::Trillium.ReadConstants.ReadConstants.SCReadData = _ownSends ??= new Dictionary<string, string[]>();
+					try { result = compilation.Evaluate(_variables, limits); }
+					finally { global::Trillium.ReadConstants.ReadConstants.SCReadData = ProcessSendTable; }
+				}
+			}
 			budget?.AfterRun(result);
 
 			if (!result.Diagnostics.Any())

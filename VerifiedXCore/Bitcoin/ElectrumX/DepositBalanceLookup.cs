@@ -21,7 +21,18 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
         /// <summary>Bound on the best server's attempt, and again on the fan-out to the others.</summary>
         public static readonly TimeSpan AttemptTimeout = TimeSpan.FromSeconds(3);
 
+        /// <summary>
+        /// The longest text whose answer is remembered. A Bitcoin address is at most 90 characters; a deposit address comes
+        /// from a contract's code, which can give any text, and a longer one is asked again each time (it is not an address,
+        /// so it is answered at once without a server).
+        /// </summary>
+        internal const int MaxRememberedAddressLength = 128;
+
+        /// <summary>The most addresses whose answers are remembered; past it the oldest answers are let go first. (Tests lower it.)</summary>
+        internal static int MaxRememberedAddresses = 20_000;
+
         private static readonly ConcurrentDictionary<string, (decimal Btc, string Server, DateTime AtUtc)> _cache = new();
+        private static readonly object _evictLock = new();
 
         /// <summary>
         /// How one server is asked for a balance (Ok, BTC). Tests replace it; production asks Electrum through
@@ -53,9 +64,32 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
                 return DepositBalanceAnswer.NoAnswer();
 
             var (server, btc) = found.Value;
-            _cache[address] = (btc, server.Label, DateTime.UtcNow);
+            Remember(address, (btc, server.Label, DateTime.UtcNow));
             return new DepositBalanceAnswer(true, btc, server.Label, false);
         }
+
+        private static void Remember(string address, (decimal Btc, string Server, DateTime AtUtc) answer)
+        {
+            if (address.Length > MaxRememberedAddressLength)
+                return;
+            if (!_cache.ContainsKey(address) && _cache.Count >= MaxRememberedAddresses)
+            {
+                lock (_evictLock)
+                {
+                    var over = _cache.Count - MaxRememberedAddresses + 1;
+                    if (over > 0)
+                    {
+                        // A quarter at a time, so a full table is not sorted again for every new address.
+                        var drop = Math.Max(over, MaxRememberedAddresses / 4);
+                        foreach (var oldest in _cache.OrderBy(e => e.Value.AtUtc).Take(drop).Select(e => e.Key).ToList())
+                            _cache.TryRemove(oldest, out _);
+                    }
+                }
+            }
+            _cache[address] = answer;
+        }
+
+        internal static int RememberedCount => _cache.Count;
 
         /// <summary>The last answer for this address, however old, for display when no server answers now.</summary>
         public static decimal? LastKnownBalance(string address)

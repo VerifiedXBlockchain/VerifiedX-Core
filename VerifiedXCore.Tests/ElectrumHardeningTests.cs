@@ -265,6 +265,57 @@ namespace VerifiedXCore.Tests
             Assert.Empty(fake.Asked);
         }
 
+        [Fact]
+        public async Task Lookup_TextLongerThanAnAddress_IsAnsweredAsHoldingNothing_AndNotRemembered()
+        {
+            Globals.ClientSettings = new List<ClientSettings> { Server("a"), Server("b") };
+            var text = new string('q', 1_000_000); // what a contract's code can give as its deposit address
+
+            var first = await DepositBalanceLookup.GetConfirmedBalanceAsync(text);
+            var again = await DepositBalanceLookup.GetConfirmedBalanceAsync(text);
+
+            Assert.True(first.Answered);
+            Assert.Equal(0M, first.ConfirmedBtc);
+            Assert.True(again.Answered);
+            Assert.Equal(0M, again.ConfirmedBtc);
+            Assert.Equal(0, DepositBalanceLookup.RememberedCount);
+        }
+
+        [Fact]
+        public async Task Lookup_RemembersAtMostItsLimit_LettingTheOldestGoFirst()
+        {
+            var prior = DepositBalanceLookup.MaxRememberedAddresses;
+            DepositBalanceLookup.MaxRememberedAddresses = 8;
+            try
+            {
+                using var fake = new FakeElectrum(("a", true, 1.0M));
+                for (var i = 0; i < 30; i++)
+                    await DepositBalanceLookup.GetConfirmedBalanceAsync($"addr{i}");
+
+                Assert.True(DepositBalanceLookup.RememberedCount <= 8, $"{DepositBalanceLookup.RememberedCount} remembered");
+                Assert.Null(DepositBalanceLookup.LastKnownBalance("addr0"));
+
+                // The newest is still remembered: asked again, no server is asked.
+                fake.Asked.Clear();
+                Assert.Equal(1.0M, (await DepositBalanceLookup.GetConfirmedBalanceAsync("addr29")).ConfirmedBtc);
+                Assert.Empty(fake.Asked);
+            }
+            finally { DepositBalanceLookup.MaxRememberedAddresses = prior; }
+        }
+
+        [Fact]
+        public async Task Lookup_ABitcoinAddress_IsStillRemembered()
+        {
+            using var fake = new FakeElectrum(("a", true, 0.25M));
+            var address = new Key().PubKey.GetAddress(ScriptPubKeyType.TaprootBIP86, Network.Main).ToString();
+
+            Assert.Equal(0.25M, (await DepositBalanceLookup.GetConfirmedBalanceAsync(address)).ConfirmedBtc);
+            Assert.Equal(0.25M, DepositBalanceLookup.LastKnownBalance(address));
+            fake.Asked.Clear();
+            Assert.Equal(0.25M, (await DepositBalanceLookup.GetConfirmedBalanceAsync(address)).ConfirmedBtc);
+            Assert.Empty(fake.Asked);
+        }
+
         // ---------------------------------------------------------------- owner deposit check
 
         private static Task<OwnerDepositCheck> Check(decimal needed, bool blockDownloads = false, bool blockVerify = false)
