@@ -521,6 +521,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             OpenPinBudget(vfxHeight, db); // first: every try of this block counts against it
             try
             {
+                NoteCoins(vfxHeight, db); // from Globals.CoinsInValueOrderHeight, before any try of this block chooses from them
                 var exits = new HashSet<string>(StringComparer.Ordinal);
                 // Worked out once for all the waiting rows of a vault: closing one below changes coins' holders and status, never
                 // a fixed row, the script a coin pays nor a vault's keys.
@@ -532,6 +533,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 {
                     if (!row.IsBridgeExit)
                     {
+                        if (HeldBackUntried(row, vfxHeight)) continue; // tried below, before the block that would close it
                         // Kept past its window while it is waiting for a withdrawal that pays less to stop moving,
                         // so that it can take that one's coins without having to be requested again.
                         if (!waitedForByVault.TryGetValue(row.SmartContractUID, out var waitedFor))

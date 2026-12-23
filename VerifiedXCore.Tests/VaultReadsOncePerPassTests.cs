@@ -340,7 +340,7 @@ namespace VerifiedXCore.Tests
 
             // One plan, seven replaced keys with a coin: the stopped withdrawals, their coins, the vault's free coins and the coins
             // a sweep may take read once for the plan, not once per key.
-            Assert.Equal(1, pinnedSetReads);
+            Assert.True(pinnedSetReads <= 1, $"{pinnedSetReads} reads of the pinned set"); // none of its own when the plan reads them itself
             Assert.True(coinRows < (keys - 1) * stuck * coinsEach, $"{coinRows} coin rows read by the plan");
             // The vault's pinned withdrawals (the stopped ones and the owner's) read once for the plan, not twice for each key.
             Assert.True(withdrawalRows < (keys - 1) * (stuck + 1), $"{withdrawalRows} withdrawal rows read by the retry block");
@@ -531,7 +531,7 @@ namespace VerifiedXCore.Tests
             Assert.Equal(replaced.Select(k => k.ScriptHex).OrderBy(x => x, StringComparer.Ordinal), sweeps.Select(w => w.SweepFromScriptHex!).OrderBy(x => x, StringComparer.Ordinal));
             // Each sweep fixed kept what the plan had read: the stopped withdrawals and their coins read once, not again for each key,
             // and the vault's keys read once for the plan, not again for each sweep built.
-            Assert.Equal(1, pinnedSetReads);
+            Assert.True(pinnedSetReads <= 1, $"{pinnedSetReads} reads of the pinned set"); // none of its own when the plan reads them itself
             Assert.True(withdrawalRows < (keys - 1) * (stuck + 1), $"{withdrawalRows} withdrawal rows read by the report");
             // From the height the sweep reads only its key's coins in value order; below it, every free coin of the vault and each
             // coin's key, as before.

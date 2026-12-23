@@ -4,6 +4,7 @@ using System.Linq;
 using System.Threading.Tasks;
 using NBitcoin;
 using VerifiedXCore.Bitcoin.Attestation;
+using VerifiedXCore.Bitcoin.Models;
 using Xunit;
 using VfxTx = VerifiedXCore.Models.Transaction;
 
@@ -163,6 +164,40 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(VaultWithdrawalState.Pinned, Part(burn, b.Uid).State);
             }
             finally { (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.DepthAtCreditHeight, BtcWithdrawals.PinCoinReadBudgetForTests) = prior; }
+        }
+
+        /// <summary>
+        /// An exit the block's budget holds back in the last block of its window has not been tried on the coins that came for it: it
+        /// is not failed until it has been. Then it is fixed on them, or failed and its locks restored when they cannot pay it.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task FromTheHeight_AnExitTheBudgetHeldBack_IsNotFailedAtItsExpiry_BeforeItIsTried(bool payable)
+        {
+            var prior = (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, BtcWithdrawals.PinCoinReadBudgetForTests);
+            try
+            {
+                Globals.VaultPinBudgetHeight = Globals.CoinsInValueOrderHeight = 1;
+                await Start();
+                var (vault, script, burns) = await VaultWithWaitingExits(exits: 1, smallCoins: 0);
+                var last = Part(burns[0], vault).RequestVfxHeight + VBTCWithdrawalRequest.EXPIRY_BLOCKS;
+                await AdvanceTo(last - 1);
+                BtcWithdrawals.PinCoinReadBudgetForTests = 0;                                                      // spent before the first try
+                await Deposit(script, payable ? 60_000 : 1_000);
+                Assert.Equal(last, Tip);
+                Assert.Equal(BtcWithdrawals.PinBudgetWaitingReason, Part(burns[0], vault).WaitingReason);
+
+                await Apply(Tip + 1);
+                Assert.Equal(VaultWithdrawalState.Waiting, Part(burns[0], vault).State);
+                BtcWithdrawals.PinCoinReadBudgetForTests = null;
+                await Apply(Tip + 1);
+                Assert.Equal(payable ? VaultWithdrawalState.Pinned : VaultWithdrawalState.Waiting, Part(burns[0], vault).State);
+                await Apply(Tip + 1);
+                Assert.Equal(payable ? VaultWithdrawalState.Pinned : VaultWithdrawalState.Expired, Part(burns[0], vault).State);
+                Assert.Equal(!payable, VBTCBridgeBtcExitState.GetByBurnHash(burns[0])!.IsComplete);
+            }
+            finally { (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, BtcWithdrawals.PinCoinReadBudgetForTests) = prior; }
         }
 
         /// <summary>As <see cref="Report"/>, with more transactions behind the report in its block.</summary>
