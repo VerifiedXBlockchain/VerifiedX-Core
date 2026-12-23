@@ -239,6 +239,7 @@ namespace VerifiedXCore.Services
         internal static async Task DoAssetPassAsync()
         {
                 P2PClient.BeginBeaconPass();
+                P2PClient.BeginBeaconStage(1);
                 {
                     bool encPassNeeded = false;
                     var currentDate = DateTime.UtcNow;
@@ -425,6 +426,7 @@ namespace VerifiedXCore.Services
                 x.AssetTransferType == AssetQueue.TransferType.Download && x.NextAttempt <= now &&
                 x.Attempts < AssetQueue.MaxDownloadAttempts).ToList();
 
+            P2PClient.BeginBeaconStage(2);
             foreach (var aq in InTurn(aqCompleteList, ref DownloadTurn))
             {
                 // The pass used up its time: this download and the rest wait for the next pass, uncounted.
@@ -532,6 +534,7 @@ namespace VerifiedXCore.Services
             }
 
             // Notices a beacon did not take in an earlier pass (it failed, or used up its notice allowance) are sent again.
+            P2PClient.BeginBeaconStage(3);
             foreach (var aq in InTurn(aqDB.Find(x => x.IsDownloaded == true && x.NoticesPendingJson != null).ToList(), ref NoticeTurn))
             {
                 if (PassOverAt(aq, ref NoticeTurn))

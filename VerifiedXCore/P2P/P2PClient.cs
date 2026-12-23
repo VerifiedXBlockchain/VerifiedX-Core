@@ -1174,20 +1174,23 @@ namespace VerifiedXCore.P2P
         /// </summary>
         internal static TimeSpan BeaconPassBudget = TimeSpan.FromSeconds(60);
 
-        /// <summary>What the beacons have used of the current pass, by address: the time taken, and whether one failed.</summary>
         /// <summary>
-        /// The time one pass of the asset timer may take with all beacons together. Once it is used up no beacon is asked again
-        /// until the next pass, which starts where this one stopped (<see cref="ClientCallService"/>), so the downloads still
-        /// due wait their turn, uncounted.
+        /// The time one pass of the asset timer may take with all beacons together. Its three stages (requests, downloads,
+        /// notices) each have a third of it, and a stage that ends early leaves the rest to the stages after it. Once a
+        /// stage's time is used up no beacon is asked again in it, and the stage starts its next pass where this one stopped
+        /// (<see cref="ClientCallService"/>), so the entries still due wait their turn, uncounted.
         /// </summary>
         internal static TimeSpan BeaconPassTotal = TimeSpan.FromMinutes(3);
 
-        /// <summary>The most beacon addresses one download request tries: an honest transfer names one or two.</summary>
+        /// <summary>The most beacon addresses one download request tries, each once: an honest transfer names one or two.</summary>
         internal const int MaxBeaconsPerRequest = 3;
 
+        /// <summary>What the beacons have used of the current pass, by address: the time taken, and whether one failed.</summary>
         private sealed class BeaconPassState
         {
             public readonly System.Diagnostics.Stopwatch Clock = System.Diagnostics.Stopwatch.StartNew();
+            /// <summary>The stage of the pass running (1 requests, 2 downloads, 3 notices): it may run until stage thirds of the pass total.</summary>
+            public int Stage = 3;
             public readonly ConcurrentDictionary<string, long> SpentTicks = new(StringComparer.OrdinalIgnoreCase);
             public readonly ConcurrentDictionary<string, long> NoticeTicks = new(StringComparer.OrdinalIgnoreCase);
             public readonly ConcurrentDictionary<string, byte> Failed = new(StringComparer.OrdinalIgnoreCase);
@@ -1216,7 +1219,14 @@ namespace VerifiedXCore.P2P
         /// <summary>Whether the current pass of the asset timer has used up its time (<see cref="BeaconPassTotal"/>).</summary>
         internal static bool BeaconPassOver => BeaconPass.Value is { } pass && PassTimeLeft(pass) <= TimeSpan.Zero;
 
-        private static TimeSpan PassTimeLeft(BeaconPassState pass) => BeaconPassTotal - pass.Clock.Elapsed;
+        private static TimeSpan PassTimeLeft(BeaconPassState pass) => BeaconPassTotal * pass.Stage / 3 - pass.Clock.Elapsed;
+
+        /// <summary>Starts a stage of the current pass (1 requests, 2 downloads, 3 notices), if one is running.</summary>
+        internal static void BeginBeaconStage(int stage)
+        {
+            if (BeaconPass.Value is { } pass)
+                pass.Stage = Math.Clamp(stage, 1, 3);
+        }
 
         /// <summary>Notes that the beacon at the address failed to answer in the current pass, if one is running.</summary>
         internal static void NoteBeaconFailed(string ipAddress) => BeaconPass.Value?.Failed.TryAdd(BeaconKey(ipAddress), 0);
@@ -1855,7 +1865,7 @@ namespace VerifiedXCore.P2P
                     throw new ArgumentException($"Unsafe NFT asset path refused. File: '{asset}', Contract: '{bdd.SmartContractUID}'");
             }
 
-            // At most MaxBeaconsPerRequest addresses are tried; the locators past them are left alone.
+            // At most MaxBeaconsPerRequest addresses are tried, each once; the other locators are left alone.
             var tried = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var locator in locators)
             {
@@ -1863,7 +1873,7 @@ namespace VerifiedXCore.P2P
                 {
                     var beaconString = locator.ToStringFromBase64();
                     var beacon = JsonConvert.DeserializeObject<BeaconInfo.BeaconInfoJson>(beaconString);
-                    if (beacon != null && !tried.Contains(BeaconKey(beacon.IPAddress ?? "")) && tried.Count >= MaxBeaconsPerRequest)
+                    if (beacon != null && (tried.Contains(BeaconKey(beacon.IPAddress ?? "")) || tried.Count >= MaxBeaconsPerRequest))
                         continue;
                     if (beacon != null)
                         tried.Add(BeaconKey(beacon.IPAddress ?? ""));
