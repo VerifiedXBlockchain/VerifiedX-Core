@@ -148,25 +148,31 @@ namespace VerifiedXCore.Utilities
 
             public bool TryParseMessage(ref ReadOnlySequence<byte> input, IInvocationBinder binder, out HubMessage message)
             {
-                // More than one message may be waiting; only the first one's own length and text count.
-                var end = input.PositionOf(RecordSeparator);
-                if (_maxBytes?.Invoke() is { } limit && input.Length > limit && (end == null || input.Slice(0, end.Value).Length > limit))
-                    throw new InvalidDataException($"A hub message is longer than {limit} bytes.");
-                // A whole message: read once as tokens, building nothing, before the protocol builds what it names.
-                // What the connection still takes, counted before the message is parsed: what is waiting of it already counts.
-                if (_budget != null && (end == null ? input.Length : input.Slice(0, end.Value).Length + 1) > _budget.BytesLeft)
-                    throw new InvalidDataException("A hub message is past the bytes this connection takes.");
-                if (end != null && BoundedJson.Refusal(input.Slice(0, end.Value), _shape()) is { } refusal)
-                    throw new InvalidDataException($"A hub message is refused: {refusal}.");
-                if (_budget == null)
-                    return _json.TryParseMessage(ref input, binder, out message!);
-                var before = input.Length;
-                if (!_json.TryParseMessage(ref input, binder, out message!))
-                    return false;
-                _budget.BytesLeft -= before - input.Length;
-                if (message is not PingMessage && --_budget.MessagesLeft < 0)
-                    throw new InvalidDataException("A hub message is past the messages this connection takes.");
-                return true;
+                while (true)
+                {
+                    // More than one message may be waiting; only the first one's own length and text count.
+                    var end = input.PositionOf(RecordSeparator);
+                    if (_maxBytes?.Invoke() is { } limit && input.Length > limit && (end == null || input.Slice(0, end.Value).Length > limit))
+                        throw new InvalidDataException($"A hub message is longer than {limit} bytes.");
+                    // What the connection still takes, counted before the message is parsed: what is waiting of it already counts.
+                    if (_budget != null && (end == null ? input.Length : input.Slice(0, end.Value).Length + 1) > _budget.BytesLeft)
+                        throw new InvalidDataException("A hub message is past the bytes this connection takes.");
+                    // A whole message: read once as tokens, building nothing, before the protocol builds what it names.
+                    if (end != null && BoundedJson.Refusal(input.Slice(0, end.Value), _shape()) is { } refusal)
+                        throw new InvalidDataException($"A hub message is refused: {refusal}.");
+                    if (_budget == null)
+                        return _json.TryParseMessage(ref input, binder, out message!);
+                    var before = input.Length;
+                    var parsed = _json.TryParseMessage(ref input, binder, out message!);
+                    var consumed = before - input.Length;
+                    _budget.BytesLeft -= consumed;
+                    if ((parsed ? message is not PingMessage : consumed > 0) && --_budget.MessagesLeft < 0)
+                        throw new InvalidDataException("A hub message is past the messages this connection takes.");
+                    // A whole message of a kind the protocol ignores was read and dropped, charged above: go on to the next
+                    // one waiting, which the connection would otherwise not read until more arrives.
+                    if (parsed || consumed == 0)
+                        return parsed;
+                }
             }
         }
 

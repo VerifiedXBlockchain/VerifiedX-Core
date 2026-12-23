@@ -1343,13 +1343,14 @@ namespace VerifiedXCore.P2P
         /// answer, or has used up its time in the current pass of the asset timer (<see cref="BeaconPassBudget"/>), is not
         /// asked again in that pass.
         /// </summary>
-        internal static async Task<bool?> InvokeBeacon(string ipAddress, string method, object?[] args)
+        internal static async Task<bool?> InvokeBeacon(string ipAddress, string method, object?[] args, bool withinPassTime = true)
         {
-            if (BeaconFailedThisPass(ipAddress))
+            // A call made whatever the beacon's time in the pass (withinPassTime false) is still skipped once it failed.
+            if (withinPassTime ? BeaconFailedThisPass(ipAddress) : BeaconPass.Value?.Failed.ContainsKey(BeaconKey(ipAddress)) == true)
                 return null;
             // Within a pass, a call is also given up when the beacon's time in the pass runs out.
             var limit = BeaconCallTimeout;
-            if (BeaconPass.Value is { } pass && BeaconTimeLeft(pass, ipAddress) < limit)
+            if (withinPassTime && BeaconPass.Value is { } pass && BeaconTimeLeft(pass, ipAddress) < limit)
                 limit = BeaconTimeLeft(pass, ipAddress);
             var clock = System.Diagnostics.Stopwatch.StartNew();
             HubConnection? own = null;
@@ -1961,7 +1962,9 @@ namespace VerifiedXCore.P2P
 
                     }
 
-                    return await InvokeBeacon(beacon.IPAddress, "BeaconFileIsDownloaded", new object?[] { payloadJson }) == true;
+                    // Sent once, after the download is saved as done, and not again: so not skipped for the beacon's time in
+                    // the pass, only for its own time limit or the beacon having failed.
+                    return await InvokeBeacon(beacon.IPAddress, "BeaconFileIsDownloaded", new object?[] { payloadJson }, withinPassTime: false) == true;
                 }
             }
             catch (Exception ex)

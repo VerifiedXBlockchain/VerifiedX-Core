@@ -317,6 +317,20 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task TheBeaconIsToldOfACompletedDownload_ThoughItsTimeInThePassRanOut()
+        {
+            // The one file takes longer than the beacon's time in the pass; the notice that it was taken still goes out.
+            P2PClient.BeaconPassBudget = TimeSpan.FromSeconds(0.3);
+            _files.Delay = _ => TimeSpan.FromSeconds(0.5);
+            var (id, _) = Queued("127.0.0.1", accepted: true, "art.png");
+
+            await ClientCallService.DownloadAcceptedAssetsAsync(Queue(), DateTime.UtcNow).WaitAsync(TimeSpan.FromSeconds(30));
+
+            Assert.True(Row(id).IsDownloaded);
+            Assert.Equal(1, _beacon.CallsOf("BeaconFileIsDownloaded"));
+        }
+
+        [Fact]
         public async Task ABeaconThatDidNotAnswer_IsAskedAgainInTheNextPass()
         {
             _beacon.Hold = (_, _) => true;

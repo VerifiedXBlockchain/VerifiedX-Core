@@ -201,6 +201,67 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task ABeaconThatKeepsSendingMessagesOfAnUnknownKind_HasItsConnectionEnded()
+        {
+            // A hub written by hand: it opens the connection as SignalR does, then sends messages of a kind the protocol
+            // reads and drops without handing them on.
+            var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var sent = 0;
+            using var host = new WebHostBuilder()
+                .UseKestrel(options => options.Listen(IPAddress.Loopback, 0))
+                .Configure(app =>
+                {
+                    app.UseWebSockets();
+                    app.Run(async context =>
+                    {
+                        if (context.Request.Path.Value!.EndsWith("/negotiate"))
+                        {
+                            context.Response.ContentType = "application/json";
+                            await context.Response.WriteAsync("{\"connectionId\":\"c1\",\"negotiateVersion\":0,\"availableTransports\":[{\"transport\":\"WebSockets\",\"transferFormats\":[\"Text\",\"Binary\"]}]}");
+                            return;
+                        }
+                        if (!context.WebSockets.IsWebSocketRequest) { context.Response.StatusCode = 400; return; }
+                        using var socket = await context.WebSockets.AcceptWebSocketAsync();
+                        var buffer = new byte[4096];
+                        await socket.ReceiveAsync(buffer, CancellationToken.None); // the handshake request
+                        await socket.SendAsync(System.Text.Encoding.UTF8.GetBytes("{}\u001e"), System.Net.WebSockets.WebSocketMessageType.Text, true, CancellationToken.None);
+                        var reading = Task.Run(async () =>
+                        {
+                            try
+                            {
+                                while (true)
+                                {
+                                    var r = await socket.ReceiveAsync(buffer, CancellationToken.None);
+                                    if (r.MessageType == System.Net.WebSockets.WebSocketMessageType.Close) break;
+                                }
+                            }
+                            catch { }
+                            closed.TrySetResult();
+                        });
+                        var unknown = System.Text.Encoding.UTF8.GetBytes("{\"type\":99}\u001e");
+                        try
+                        {
+                            for (var i = 0; i < 2_000 && !closed.Task.IsCompleted; i++)
+                            {
+                                await socket.SendAsync(unknown, System.Net.WebSockets.WebSocketMessageType.Text, true, CancellationToken.None);
+                                sent++;
+                            }
+                        }
+                        catch { }
+                        await Task.WhenAny(reading, Task.Delay(TimeSpan.FromSeconds(10)));
+                    });
+                })
+                .Build();
+            host.Start();
+            var port = new Uri(host.ServerFeatures.Get<IServerAddressesFeature>()!.Addresses.First()).Port;
+
+            await P2PClient.ConnectBeacon_New($"http://{Host}:{port}/beacon", FakeBeacon.BeaconAt(Host), "y");
+
+            await Task.WhenAny(closed.Task, Task.Delay(TimeSpan.FromSeconds(8)));
+            Assert.True(closed.Task.IsCompleted, $"the connection stayed open after {sent} messages");
+        }
+
+        [Fact]
         public async Task ABeaconThatSendsLittle_KeepsAnUploadsConnection()
         {
             _beacon.PushMessages = 20;
