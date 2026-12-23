@@ -1568,7 +1568,7 @@ namespace VerifiedXCore.Nodes
 
                                 if (!verificationResult)
                                 {
-                                    if (validator != null)
+                                    if (CountsAgainstCandidate(validator, winningCasterProof.Address, nextblock))
                                     {
                                         // FIX F: Bump by 3 instead of 1 so the CheckFailCount <= 3 filter
                                         // in proof generation kicks in after just ONE VersionGate timeout.
@@ -4546,6 +4546,24 @@ namespace VerifiedXCore.Nodes
                 CasterLogUtility.Log($"COMMIT-FAILED: h={height} agreed hash {hash[..Math.Min(16, hash.Length)]} withdrawn after validation refused it.", "ROUND");
         }
 
+        /// <summary>
+        /// Whether a candidate's failed check at <paramref name="height"/> is counted against it. One that failed only
+        /// because the block it served is not on this node's tip, is stamped ahead of this node's clock, or starts the
+        /// membership chain without a record this node holds, is not: the candidate answered, and the difference may be this node's.
+        /// </summary>
+        internal static bool CountsAgainstCandidate(NetworkValidator? candidate, string? address, long height) =>
+            candidate != null && !ProofUtility.NotTakenOnThisNodesAccount(address, height);
+
+        /// <summary>
+        /// Whether <paramref name="block"/> is a copy of the block this caster's round holds at its height (the same hash)
+        /// that is not the round's own. A block's hash covers neither its transactions' signatures nor its certificate, so
+        /// such a copy can be refused where the round's block is taken: its refusal says nothing about the round's block,
+        /// and does not withdraw the approval the round published for it.
+        /// </summary>
+        internal static bool RoundHoldsAnotherCopyOf(Block? block) =>
+            block != null && Globals.CasterRoundDict.TryGetValue(block.Height, out var round) && round?.Block is { } own
+            && own.Hash == block.Hash && !ReferenceEquals(own, block);
+
         /// <summary>The agreed winners this caster got no block from at one height: that height, and their addresses.</summary>
         private static (long Height, HashSet<string> Winners) _undeliveredWinners = (-1, new HashSet<string>(StringComparer.Ordinal));
         private static readonly object UndeliveredWinnersLock = new();
@@ -4572,6 +4590,10 @@ namespace VerifiedXCore.Nodes
             {
                 var winnerCraftedLayout = terminalWinner == Globals.ValidatorAddress;
                 await CommitCasterBlockPostAgreementAsync(agreedBlock, terminalWinner, producerIp, winnerCraftedLayout);
+                // The round went on with another producer's block because the agreed winner served none of its own. When
+                // that block is not taken either, the winner has still served nothing (noted only while the tip has not moved).
+                if (!string.Equals(agreedBlock.Validator, agreedWinner, StringComparison.Ordinal))
+                    NoteUndeliveredWinner(height, agreedWinner, "no block of its own, and the block taken in its place was not committed");
                 return;
             }
             await OnBlockHashAgreementRoundRejectedAsync(height, terminalWinner);
@@ -4711,6 +4733,9 @@ namespace VerifiedXCore.Nodes
                 return true;
             if (string.IsNullOrEmpty(block.Hash) || BlockStaging.IsStaged(block))
                 return false;
+            // Nor is the approval of this caster's own round withdrawn for a copy of its block that was not staged.
+            if (RoundHoldsAnotherCopyOf(block))
+                return false;
             if (_gossipPins.TryRemove(new KeyValuePair<long, string>(block.Height, block.Hash))
                 && Globals.CasterApprovedBlockHashDict.TryRemove(new KeyValuePair<long, string>(block.Height, block.Hash)))
                 CasterLogUtility.Log($"GOSSIP-GATE: h={block.Height} pin {block.Hash[..Math.Min(16, block.Hash.Length)]} withdrawn — the block was not staged.", "GOSSIP-GATE");
@@ -4833,7 +4858,8 @@ namespace VerifiedXCore.Nodes
             // queued for the height yet — so a peer's block the download loop had queued (mainnet fork at 7,414,815: a
             // block from a rejected round) was validated instead, and the agreed block was never staged.
             DropOtherCandidates(currentHeight, block.Hash);
-            BlockStaging.Stage(block, producerIp); // VX-19: de-duplicated staging (our own agreed block)
+            // And as this copy: one with the same hash that reached staging another way is not the one judged in its place.
+            BlockStaging.StageAgreed(block, producerIp);
             if (nextHeight == currentHeight)
                 await BlockValidatorService.ValidateBlocks();
             if (nextHeight < currentHeight)

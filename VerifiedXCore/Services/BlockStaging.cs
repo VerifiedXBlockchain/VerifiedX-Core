@@ -271,6 +271,25 @@ namespace VerifiedXCore.Services
             }
         }
 
+        /// <summary>
+        /// Stages the block a caster's round agreed on as the one copy at its height. Whatever else is staged there goes,
+        /// another copy with the same hash too: a block's hash covers neither its transactions' signatures nor its
+        /// certificate, so a copy that came another way can differ from the one the round agreed on and certified.
+        /// </summary>
+        public static void StageAgreed(Block block, string sourceIp)
+        {
+            if (block == null || string.IsNullOrEmpty(block.Hash)) return;
+            TrimCertificate(block);
+            var size = LocalSize(block);
+            lock (_lock)
+            {
+                if (BlockDownloadService.BlockDict.TryRemove(block.Height, out var others))
+                    foreach (var (other, _) in others)
+                        if (other?.Hash != null) _meta.TryRemove(other.Hash, out _);
+                AddLocked(block, sourceIp, size);
+            }
+        }
+
         /// <summary>The bytes staged now, each block by its length as measured when it was staged (not its own Size).</summary>
         public static long StagedBytes()
         {

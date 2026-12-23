@@ -184,7 +184,8 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A copy whose carried membership record has another body under the same sequence, hash and signatures is another copy:
-        /// refused for that body, it counts against nobody, since its producer served the other one.
+        /// refused for that body, it counts against nobody, since its producer served the other one. From the membership chain
+        /// height, where a block carries such records.
         /// </summary>
         [Fact]
         public void ACopyWhoseMembershipRecordBodyDiffers_IsAnotherCopy()
@@ -197,10 +198,17 @@ namespace VerifiedXCore.Tests
             Block Copy(string caster) => new() { Height = 50, Hash = "block-hash", MerkleRoot = "root", Transactions = new List<Transaction>(), MembershipRun = new List<CasterMembershipRecord> { Record(caster) } };
             var served = Copy("xHonest");
             var relayed = Copy("xSwapped");
-            Assert.NotEqual(VerifiedXCore.Utilities.ProofUtility.CopyFingerprint(served), VerifiedXCore.Utilities.ProofUtility.CopyFingerprint(relayed));
-            VerifiedXCore.Utilities.ProofUtility.NoteServedByProducer(served);
-            Assert.False(VerifiedXCore.Utilities.ProofUtility.WasServedByItsProducer(relayed.Hash, relayed.Height, VerifiedXCore.Utilities.ProofUtility.CopyFingerprint(relayed)));
-            Assert.True(VerifiedXCore.Utilities.ProofUtility.WasServedByItsProducer(served.Hash, served.Height, VerifiedXCore.Utilities.ProofUtility.CopyFingerprint(served)));
+            // From the membership chain height a block carries its records under its hash; below it a run is no part of a block.
+            var priorChainHeight = Globals.MembershipChainHeight;
+            Globals.MembershipChainHeight = served.Height;
+            try
+            {
+                Assert.NotEqual(VerifiedXCore.Utilities.ProofUtility.CopyFingerprint(served), VerifiedXCore.Utilities.ProofUtility.CopyFingerprint(relayed));
+                VerifiedXCore.Utilities.ProofUtility.NoteServedByProducer(served);
+                Assert.False(VerifiedXCore.Utilities.ProofUtility.WasServedByItsProducer(relayed.Hash, relayed.Height, VerifiedXCore.Utilities.ProofUtility.CopyFingerprint(relayed)));
+                Assert.True(VerifiedXCore.Utilities.ProofUtility.WasServedByItsProducer(served.Hash, served.Height, VerifiedXCore.Utilities.ProofUtility.CopyFingerprint(served)));
+            }
+            finally { Globals.MembershipChainHeight = priorChainHeight; }
         }
     }
 }
