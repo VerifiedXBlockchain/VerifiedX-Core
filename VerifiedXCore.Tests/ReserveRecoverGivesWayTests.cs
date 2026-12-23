@@ -179,6 +179,50 @@ namespace VerifiedXCore.Tests
             Assert.Equal(Sorted(recover), Pooled());
         }
 
+        private Transaction CallBack(string ofHash, int padding = 0) => Sign(new Transaction
+        {
+            FromAddress = _reserve, ToAddress = "Reserve_Base", Amount = 0M, Nonce = 0, TransactionType = TransactionType.RESERVE,
+            Data = JsonConvert.SerializeObject(new { Function = "CallBack()", Hash = ofHash, Pad = new string('p', padding) }),
+        }, _vault);
+
+        [Fact]
+        public async Task AWaitingCallBackOfTheReserve_StaysBesideItsRecover_AndTheBlockTakesTheRecover()
+        {
+            var callBack = CallBack(new string('a', 64));
+            Waiting(callBack);
+
+            var recover = Recover(1);
+            Assert.True(await PeerTakes(recover));
+
+            Assert.Equal(Sorted(callBack, recover), Pooled());
+            var chosen = TransactionData.ClosingPasses(new List<Transaction> { callBack, recover });
+            Assert.Equal(new[] { recover.Hash }, chosen.Select(x => x.Hash).ToArray());
+        }
+
+        [Fact]
+        public void TheRecoverCheckUnderTheAdmissionLock_ReadsNoWaitingTransaction()
+        {
+            for (var i = 0; i < 200; i++)
+                Assert.True(TransactionData.GetPool().InsertSafe(CallBack(i.ToString("x64"), padding: 20_000)) != null);
+            var other = OtherSend(0);
+            Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(other, TransactionData.GetPool())); // the pool is read once, at its first admission
+
+            var cheap = ReserveSend(0);
+            cheap.Fee = 0.0000001M;
+            cheap.Build();
+            cheap.Signature = SignatureService.CreateSignature(cheap.Hash, _vault.Key, _vault.Pub);
+            var before = MempoolEvictionUtility.RecoverCheckLookups;
+            Assert.False(MempoolEvictionUtility.TryAdmitAndInsert(cheap, TransactionData.GetPool(), out var why));
+            Assert.Contains("fee", why, StringComparison.OrdinalIgnoreCase);
+            Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(ReserveSend(1), TransactionData.GetPool()));
+            Assert.Equal(before, MempoolEvictionUtility.RecoverCheckLookups);
+
+            var recover = Recover(2);
+            Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(recover, TransactionData.GetPool()));
+            Assert.False(MempoolEvictionUtility.TryAdmitAndInsert(ReserveSend(3, 0.0003M), TransactionData.GetPool()));
+            Assert.Equal(before + 1, MempoolEvictionUtility.RecoverCheckLookups);
+        }
+
         [Fact]
         public async Task ASecondRecoverOfAReserve_IsRefusedBesideTheFirst_WhichStays()
         {
