@@ -69,6 +69,52 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A stuck exit part left with transactions on the coins of two keys: a sweep of the replaced key outbids it when its newest one
+        /// is on that key's coins, and not for an earlier one, whatever the rows say of their coins.
+        /// </summary>
+        [Theory]
+        [InlineData(true, true)]
+        [InlineData(true, false)]
+        [InlineData(false, true)]
+        [InlineData(false, false)]
+        public async Task ASweepOutbidsAStuckExitPart_ByTheKeyItsNewestTransactionIsOn(bool newestOnTheReplacedKey, bool rule)
+        {
+            var prior = (Globals.CoinsInValueOrderHeight, Globals.ReplacedKeyCoinsHeight, Globals.ExitPartTakeoverHeight);
+            try
+            {
+                BtcAttestRules.StuckPinBlocksOverride = 5;
+                await Start();
+                (Globals.CoinsInValueOrderHeight, Globals.ReplacedKeyCoinsHeight, Globals.ExitPartTakeoverHeight) = (rule ? 0 : long.MaxValue, 0, 0);
+                var vault = await CreateVault(H1 + 1, keyHolders: Signers);
+                while (Tip % BtcAttestRules.TakeRetryBlocks is > 15 or < 6) await Apply(Tip + 1);
+                var replaced = BtcAttestStore.ScriptRowForVault(vault.Uid)!.ScriptHex;
+                ReplaceTheKey(vault.Uid);
+                var part = new VaultWithdrawalRow
+                {
+                    Ref = $"part|{vault.Uid}", RequestHash = "part", ExitBurnHash = "part", SmartContractUID = vault.Uid, AmountSats = 50_000, FeeRate = 200, RequestVfxHeight = 1,
+                    State = VaultWithdrawalState.Pinned, DestinationScriptHex = ScriptOf(BtcDest).ToHex(), Requester = "", IsBridgeExit = true,
+                };
+                var scripts = new[] { BtcAttestStore.ScriptRowForVault(vault.Uid)!.ScriptHex, replaced };
+                foreach (var script in newestOnTheReplacedKey ? scripts : scripts.Reverse())
+                    SeedCoins(vault.Uid, script, 1, _ => 200_000, (c, _) =>
+                    {
+                        (c.Status, c.FreeOf, c.PinnedToRef) = (VaultCoinStatus.Pinned, null, part.Ref);
+                        part.Pins.Add(new VaultPin { Txid = c.Outpoint[..64], Inputs = new List<string> { c.Outpoint }, FeeRate = 200, FeeSats = 200 * BtcCanonicalWithdrawal.VSize(1), DestinationSats = 10_000, PinnedAtVfxHeight = 1 });
+                    }, script);
+                BtcAttestStore.SaveWithdrawal(part);
+
+                BtcWithdrawals.PlanSweeps(vault.Uid, Tip + 1);
+                var sweeps = BtcAttestStore.WithdrawalsOf(vault.Uid, VaultWithdrawalState.Pinned).Where(w => w.IsSweep).ToList();
+                Assert.Equal(newestOnTheReplacedKey ? new long[] { 400 } : new long[0], sweeps.Select(s => s.Pins.Single().FeeRate));
+            }
+            finally
+            {
+                (Globals.CoinsInValueOrderHeight, Globals.ReplacedKeyCoinsHeight, Globals.ExitPartTakeoverHeight) = prior;
+                BtcAttestRules.StuckPinBlocksOverride = null;
+            }
+        }
+
+        /// <summary>
         /// Twelve replaced keys with a small coin each, two more with a withdrawal that stopped moving, and forty stopped withdrawals of
         /// fifty coins on the current key: the block that plans the sweeps reads the vault's fixed withdrawals a few times, not a
         /// few times for each key, and fixes the two sweeps that reading everything gives.

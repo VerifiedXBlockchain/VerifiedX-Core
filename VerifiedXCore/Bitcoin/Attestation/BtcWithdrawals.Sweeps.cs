@@ -629,7 +629,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 // keeps its coins (with the vault's change) under a key whose holders are leaving. Only when it is
                 // actually taken; free coins alone go at the market rate.
                 var rate = marketRate;
-                var stalled = StalledOnKeyRate(onIt, vfxHeight, db);
+                // One is on the key its newest transaction spends coins of: an exit part can have an earlier one on another key's.
+                var stalled = StalledOnKeyRate(onIt.Where(r => r.Pins.LastOrDefault(p => !p.Dead) is { } newest
+                    && newest.Inputs.Any(o => !string.IsNullOrEmpty(o) && coinsOfFixed.GetValueOrDefault(o).KeyScriptHex == old.ScriptHex)), vfxHeight, db);
                 List<string> takenFrom = new();
                 string? reason = null;
                 var tx = stalled > marketRate ? BtcCanonicalWithdrawal.BuildSweep(old, current, stalled, vfxHeight, out takenFrom, out reason, db, TakeableAt) : null;
@@ -657,7 +659,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// the highest such withdrawal's rate, at most <see cref="SweepMaxFeeRate"/>. 0 when there is none, or when double
         /// its rate would pass the ceiling (it pays enough to be confirmed).
         /// </summary>
-        private static long StalledOnKeyRate(List<VaultWithdrawalRow> onTheKey, long vfxHeight, LiteDatabase? db)
+        private static long StalledOnKeyRate(IEnumerable<VaultWithdrawalRow> onTheKey, long vfxHeight, LiteDatabase? db)
         {
             long best = 0;
             foreach (var row in onTheKey)
