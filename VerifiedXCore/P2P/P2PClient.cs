@@ -1385,9 +1385,11 @@ namespace VerifiedXCore.P2P
                 options.TransportMaxBufferSize = BeaconTransportBufferBytes;
                 // Everything the socket takes from the beacon, counted as it arrives: the transport holds a message until its
                 // end, so a message that does not end is cut here, before any parser sees it.
+                // With no socket of its own to wrap, none is opened: a beacon socket is never left unbounded.
                 var openSocket = options.WebSocketFactory;
-                if (openSocket != null)
-                    options.WebSocketFactory = async (context, cancel) => new BoundedBeaconSocket(await openSocket(context, cancel), BeaconSocketBytes);
+                options.WebSocketFactory = openSocket != null
+                    ? async (context, cancel) => new BoundedBeaconSocket(await openSocket(context, cancel), BeaconSocketBytes)
+                    : (_, _) => ValueTask.FromException<System.Net.WebSockets.WebSocket>(new InvalidOperationException("A beacon connection opens its socket through the host rule only."));
             })
             .Build();
 
