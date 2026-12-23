@@ -1941,10 +1941,9 @@ namespace VerifiedXCore.Data
                         tokens.RemoveAll(h => h != null && h.Balance == 0M && h.LockedBalance == 0M);
                     if (held != null)
                     {
-                        // From RecoveryOverflowStaysHeight a sum past the largest amount, or one that rounds, leaves the token on
-                        // the reserve: the throw stopped the whole recovery, the NFTs, token contracts and vBTC after it included,
-                        // and a rounded sum dropped the reserve's balance.
-                        if (height >= Globals.RecoveryOverflowStaysHeight && !LedgerIntegrityRules.AddsExactly(held.Balance, token.Balance)) continue;
+                        // From RecoveryOverflowStaysHeight a sum past the largest amount leaves the token on the reserve: the
+                        // throw stopped the whole recovery, the NFTs, token contracts and vBTC after it included.
+                        if (height >= Globals.RecoveryOverflowStaysHeight && !LedgerIntegrityRules.AddsWithoutOverflow(held.Balance, token.Balance)) continue;
                         held.Balance += token.Balance;
                     }
                     else if (LedgerIntegrityRules.TokenAccountsHaveRoom(tokens, height))

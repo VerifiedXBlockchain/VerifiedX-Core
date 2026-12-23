@@ -1857,7 +1857,7 @@ namespace VerifiedXCore
         public const long RecoveryTokensNamedTestnetHeight = long.MaxValue;
         /// <summary>
         /// From this height a recovery leaves on the reserve a token whose balance the recovery address could not take without
-        /// passing the largest amount or rounding the sum, and moves the rest, the NFTs, token contracts and vBTC behind it as ever. Before it the
+        /// passing the largest amount, and moves the rest, the NFTs, token contracts and vBTC behind it as ever. Before it the
         /// sum threw and the recovery moved nothing at all. Unset (long.MaxValue) on mainnet and testnet.
         /// </summary>
         public static long RecoveryOverflowStaysHeight = long.MaxValue;

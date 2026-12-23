@@ -371,12 +371,12 @@ namespace VerifiedXCore.Services
             accounts?.Sum(t => (long)(t?.SmartContractUID?.Length ?? 0) + (t?.TokenName?.Length ?? 0) + (t?.TokenTicker?.Length ?? 0)) ?? 0;
 
         /// <summary>
-        /// Whether two balances add up exactly: without passing the largest amount a decimal holds, and without rounding, which
-        /// near that amount drops the digits of the smaller one. It does the addition itself, so it answers as the sum does.
+        /// Whether two balances add up without passing the largest amount a decimal holds. It does the addition itself, so it
+        /// answers as the sum does, rounding included: a comparison with a difference, itself rounded, can let the sum throw.
         /// </summary>
-        public static bool AddsExactly(decimal a, decimal b)
+        public static bool AddsWithoutOverflow(decimal a, decimal b)
         {
-            try { var sum = a + b; return sum - a == b && sum - b == a; }
+            try { _ = a + b; return true; }
             catch (OverflowException) { return false; }
         }
 

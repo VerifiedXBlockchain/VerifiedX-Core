@@ -116,12 +116,12 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// From <see cref="Globals.RecoveryOverflowStaysHeight"/>, whether an entry can go onto the reserve's row: added to the reserve's
-        /// balance of the same token (<see cref="PutOnReserve"/>), the sum is exact. One that is not stays on the recovery address, as
-        /// one with a locked balance does: added, it threw or was rounded down to the largest amount.
+        /// balance of the same token (<see cref="PutOnReserve"/>), the sum does not pass the largest amount. One that would stays on the
+        /// recovery address, as one with a locked balance does: added, it threw, or was cut down to the largest amount.
         /// </summary>
         private static bool FitsOnReserve(AccountStateTrei reserve, TokenAccount entry, long height) =>
             height < Globals.RecoveryOverflowStaysHeight
-            || LedgerIntegrityRules.AddsExactly(reserve.TokenAccounts?.FirstOrDefault(t => !Empty(t) && t.SmartContractUID == entry.SmartContractUID)?.Balance ?? 0M, entry.Balance);
+            || LedgerIntegrityRules.AddsWithoutOverflow(reserve.TokenAccounts?.FirstOrDefault(t => !Empty(t) && t.SmartContractUID == entry.SmartContractUID)?.Balance ?? 0M, entry.Balance);
 
         /// <summary>
         /// Puts the entries that left the recovery address at the end of the reserve's row, in place of the ones that went the other
@@ -134,7 +134,7 @@ namespace VerifiedXCore.Services
             foreach (var entry in left)
                 if (reserve.TokenAccounts.FirstOrDefault(t => t.SmartContractUID == entry.SmartContractUID) is { } has)
                     has.Balance = height >= Globals.RecoveryOverflowStaysHeight
-                        ? (LedgerIntegrityRules.AddsExactly(has.Balance, entry.Balance) ? has.Balance + entry.Balance : decimal.MaxValue)   // Exchange let only exact sums leave
+                        ? (LedgerIntegrityRules.AddsWithoutOverflow(has.Balance, entry.Balance) ? has.Balance + entry.Balance : decimal.MaxValue)   // Exchange let only sums within the largest amount leave
                         : entry.Balance > decimal.MaxValue - has.Balance ? decimal.MaxValue : has.Balance + entry.Balance;
                 else
                     reserve.TokenAccounts.Add(Entry(entry, height));
