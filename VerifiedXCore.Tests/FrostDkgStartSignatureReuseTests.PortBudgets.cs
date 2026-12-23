@@ -73,13 +73,19 @@ namespace VerifiedXCore.Tests
             private int _sent;
             public readonly TaskCompletionSource Started = new(TaskCreationOptions.RunContinuationsAsynchronously);
             public bool WasRead => Started.Task.IsCompleted;
+            /// <summary>The request's own abort: its body ends with an error then, as a connection's does when the server closes it.</summary>
+            public CancellationToken Aborted { get; set; }
             public SlowBody(int length, Task release) { _length = length; _release = release; }
 
             public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
             {
                 Started.TrySetResult();
                 if (_sent >= _length) return 0;
-                if (_sent == _length - 1) await _release.WaitAsync(cancellationToken);
+                if (_sent == _length - 1)
+                {
+                    using var either = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, Aborted);
+                    await _release.WaitAsync(either.Token);
+                }
                 var n = Math.Min(buffer.Length, _sent < _length - 1 ? _length - 1 - _sent : 1);
                 buffer.Span.Slice(0, n).Fill((byte)' ');
                 _sent += n;
@@ -118,6 +124,7 @@ namespace VerifiedXCore.Tests
                 c.Request.ContentLength = bytes;
                 c.Request.ContentType = "application/json";
                 c.Request.Body = body;
+                body.Aborted = c.RequestAborted;
                 foreach (var h in headers ?? new Dictionary<string, string>()) c.Request.Headers[h.Key] = h.Value;
             });
             var first = await Task.WhenAny(sent, body.Started.Task);
