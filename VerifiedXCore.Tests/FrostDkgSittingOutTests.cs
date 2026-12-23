@@ -61,6 +61,10 @@ namespace VerifiedXCore.Tests
             public readonly HashSet<string> Full = new(StringComparer.Ordinal);
             /// <summary>Full from this attempt on.</summary>
             public readonly Dictionary<string, int> FullFrom = new(StringComparer.Ordinal);
+            /// <summary>In good faith: loses its place at a later step of this attempt, or of the first after it that gets so far, and is full from then on.</summary>
+            public readonly Dictionary<string, int> LosesItsPlaceAt = new(StringComparer.Ordinal);
+            /// <summary>In good faith: has no room at the start of this attempt, and has room again after it.</summary>
+            public readonly Dictionary<string, int> HasNoRoomAt = new(StringComparer.Ordinal);
             /// <summary>What each does in turn; past the end, it fails.</summary>
             public readonly Dictionary<string, Queue<Does>> Acting = new(StringComparer.Ordinal);
             /// <summary>One of them at a time, the first that takes part; else all of them at once.</summary>
@@ -89,6 +93,11 @@ namespace VerifiedXCore.Tests
                     atTheStart.Failed[a] = FrostMPCService.PriorityFeeNeededFailure;
                     atTheStart.Busy.Add(a);
                 }
+                foreach (var a in here.Where(a => HasNoRoomAt.TryGetValue(a, out var at) && Attempts == at))
+                {
+                    atTheStart.Failed[a] = "refused the DKG start (HTTP 429)";
+                    atTheStart.Busy.Add(a);
+                }
                 var acting = Acting.Keys.Where(here.Contains).ToList();
                 foreach (var a in InTurn ? acting.Take(1) : acting)
                 {
@@ -108,6 +117,14 @@ namespace VerifiedXCore.Tests
                     };
                     if (does is not (Does.Fails or Does.IsOverTheBudget)) attempt.Busy.Add(a);
                 }
+                if (atTheStart.Failed.Count == 0)
+                    foreach (var a in here.Where(a => !seen && LosesItsPlaceAt.TryGetValue(a, out var at) && Attempts >= at).ToList()) // not once this leader paid
+                    {
+                        later.Failed[a] = "did not provide a Round 1 commitment (HTTP 404)";
+                        later.Busy.Add(a);
+                        LosesItsPlaceAt.Remove(a);
+                        FullFrom[a] = Attempts + 1;
+                    }
                 var outcome = atTheStart.Failed.Count > 0 ? atTheStart : later;
                 if (outcome.Failed.Count == 0)
                 {
@@ -117,10 +134,10 @@ namespace VerifiedXCore.Tests
                 return Task.FromResult(outcome);
             }
 
-            public async Task<FrostMPCService.FrostDkgRun> Create(bool mayPay = true)
+            public async Task<FrostMPCService.FrostDkgRun> Create(bool mayPay = true, IReadOnlyList<PreSignedLeaderAuth>? signed = null)
             {
                 FrostMPCService.AttemptRunnerForTests = Run;
-                return await FrostMPCService.CoordinateDKGCeremony("c", "xOwner", All, 51,
+                return await FrostMPCService.CoordinateDKGCeremony("c", "xOwner", All, 51, preSignedAuths: signed,
                     participantShortfall: k => k >= Needed(N) ? null : $"Only {k} validator(s) are reachable; {Needed(N)} needed",
                     payPriorityFee: mayPay ? Pay : () => throw new InvalidOperationException("no fee is to be paid"));
             }
@@ -204,6 +221,131 @@ namespace VerifiedXCore.Tests
                     Assert.True(network.Paid <= 1, $"{what}, paid {network.Paid}");
                     Assert.True(run.Result!.ParticipantAddresses.Count >= Needed(n), what);
                 }
+        }
+
+        /// <summary>
+        /// Validators that lose their place, one more than the floor can spare, are asked again, ask for the fee, and once it is paid may be a
+        /// block behind it: that is no third refusal, and the creation completes with them.
+        /// </summary>
+        [Theory]
+        [InlineData(5)]
+        [InlineData(9)]
+        [InlineData(18)]
+        [InlineData(162)]
+        [InlineData(512)]
+        public async Task OneThatLostItsPlace_AndIsABlockBehindTheFee_IsAskedOnceMore(int n)
+        {
+            var network = new Network(n) { SeesTheFeeAfter = 1 };
+            foreach (var a in network.Names(0, network.Spare + 1)) network.LosesItsPlaceAt[a] = 1;
+            var run = await network.Create();
+            Assert.True(run.Result != null, run.Error);
+            Assert.Equal((n, 1), (run.Result!.ParticipantAddresses.Count, network.Paid));
+        }
+
+        /// <summary>
+        /// Beside validators that asked for the fee, others lose their place in the attempt before it is paid, and others fail in it. All but
+        /// the failing come back together, and all may be a block behind the fee: each is asked once more after it, whichever way it sat out.
+        /// </summary>
+        [Theory]
+        [InlineData(10)]
+        [InlineData(40)]
+        [InlineData(162)]
+        [InlineData(512)]
+        public async Task WhoeverComesBackWithTheFee_MayBeABlockBehindIt(int n)
+        {
+            var spare = new Network(n).Spare;
+            foreach (var asking in new[] { 1, (spare + 1) / 2, spare }.Distinct().Where(k => k > 0))
+                foreach (var losing in new[] { 1, spare, 8 * n / 10 }.Distinct().Where(k => k > 0))
+                {
+                    var failing = spare + 1 - asking;
+                    var network = new Network(n) { SeesTheFeeAfter = 1 };
+                    foreach (var a in network.Names(0, asking)) network.FullFrom[a] = 1;
+                    foreach (var a in network.Names(asking, losing)) network.LosesItsPlaceAt[a] = 1;
+                    foreach (var a in network.Names(n - failing, failing)) network.Acting[a] = new Queue<Does>();
+                    ForgetFailures();
+                    var run = await network.Create();
+                    Assert.True(run.Result != null, $"n={n} asking={asking} losing={losing}: {run.Error} after {run.Attempts}");
+                    Assert.Equal((n - failing, 1), (run.Result!.ParticipantAddresses.Count, network.Paid));
+                }
+        }
+
+        /// <summary>
+        /// The attempts kept for validators that fail in turn are free again once as many failed as the floor can spare: honest ones that
+        /// have no room for a moment, one after another, are asked once more then, though the attempts to spare were few before.
+        /// </summary>
+        [Theory]
+        [InlineData(350, 40)]
+        [InlineData(512, 40)]
+        public async Task OnceTheFloorsSpareIsGone_NoAttemptIsKeptForIt(int n, int honest)
+        {
+            var network = new Network(n);
+            foreach (var a in network.Names(n - network.Spare, network.Spare)) network.Acting[a] = new Queue<Does>();      // fail at once
+            for (var i = 0; i < honest; i++) network.HasNoRoomAt[network.Names(i, 1)[0]] = 2 + i;
+            var run = await network.Create();
+            Assert.True(run.Result != null, $"{run.Error} after {run.Attempts}");
+            Assert.Equal((Needed(n), honest + 2, 0), (run.Result!.ParticipantAddresses.Count, run.Attempts, network.Paid));
+        }
+
+        /// <summary>
+        /// With no attempt left to spare, those that asked for the fee come back though the floor holds without them; those that had no
+        /// room do not, as asking them again takes attempts and the ceremony can do without them.
+        /// </summary>
+        [Theory]
+        [InlineData(350)]
+        [InlineData(512)]
+        public async Task ThoseThatHadNoRoom_AreNotAskedAgain_WhileTheFloorHolds(int n)
+        {
+            var network = new Network(n) { InTurn = true };
+            foreach (var a in network.Names(1, network.Spare)) network.Acting[a] = new Queue<Does>(Enumerable.Repeat(Does.HasNoRoom, 3));
+            network.FullFrom[network.Names(0, 1)[0]] = 1;
+            var run = await network.Create();
+            Assert.True(run.Result != null, $"{run.Error} after {run.Attempts}");
+            Assert.Equal((Needed(n), 1), (run.Result!.ParticipantAddresses.Count, network.Paid));
+            Assert.Equal(network.Spare + 1, run.Attempts);
+        }
+
+        /// <summary>
+        /// At a large network, validators that say one after another that they have no room use up the attempts there are to spare on that.
+        /// Those that lose their place after it were dropped, the fee never asked for. It is paid for them, and they come back.
+        /// </summary>
+        [Theory]
+        [InlineData(162)]
+        [InlineData(250)]
+        [InlineData(310)]
+        [InlineData(400)]
+        [InlineData(512)]
+        public async Task ThoseThatLoseTheirPlace_AfterNoAttemptIsLeftToSpare_ComeBackWithTheFee(int n)
+        {
+            var spare = new Network(n).Spare;
+            for (var saying = 1; saying <= spare; saying += Math.Max(1, spare / 12))
+            {
+                var network = new Network(n) { InTurn = true };
+                foreach (var a in network.Names(n - saying, saying)) network.Acting[a] = new Queue<Does>(new[] { Does.HasNoRoom });
+                foreach (var a in network.Names(0, spare + 2 - saying)) network.LosesItsPlaceAt[a] = saying + 1;
+                ForgetFailures();
+                var run = await network.Create();
+                Assert.True(run.Result != null && network.Paid <= 1, $"n={n} saying={saying}: {run.Error} after {run.Attempts}, paid {network.Paid}");
+            }
+        }
+
+        /// <summary>
+        /// A web wallet's owner signs six attempts beforehand. Two validators that had no room, asked once more before the fee is paid, used
+        /// them up; the fee goes first there, and the creation completes as it did when they were not asked at all.
+        /// </summary>
+        [Theory]
+        [InlineData(20)]
+        [InlineData(40)]
+        [InlineData(162)]
+        [InlineData(350)]
+        public async Task WithAnOwnersSixAttempts_TheFeeComesBeforeASecondChance(int n)
+        {
+            var network = new Network(n) { InTurn = true };
+            foreach (var a in network.Names(0, 2)) network.Acting[a] = new Queue<Does>(new[] { Does.HasNoRoom, Does.AsksForTheFee });
+            foreach (var a in network.Names(2, network.Spare)) network.FullFrom[a] = 3;
+            var signed = Enumerable.Range(0, FrostMPCService.MaxPreSignedDkgAttempts).Select(i => new PreSignedLeaderAuth { SessionId = "s" + i, StartSignature = "x" }).ToList();
+            var run = await network.Create(signed: signed);
+            Assert.True(run.Result != null, $"{run.Error} after {run.Attempts}");
+            Assert.Equal((4, 1), (run.Attempts, network.Paid));
         }
 
         /// <summary>

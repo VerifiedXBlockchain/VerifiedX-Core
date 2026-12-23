@@ -285,7 +285,9 @@ namespace VerifiedXCore.Bitcoin.Services
 
         /// <summary>
         /// Why a participant sits out a ceremony's attempts though it did nothing wrong in this ceremony, in the order such
-        /// participants come back once the participation floor needs them: what brings them back costs more with each.
+        /// participants come back once the participation floor needs them: what brings them back costs more with each. Where the
+        /// attempts are few (an owner's six signed ones), those that asked for the fee come before those that had no room: an
+        /// attempt spent on asking the latter once more is one the ceremony may lack in the end.
         /// </summary>
         private enum DkgSitsOut
         {
@@ -293,7 +295,10 @@ namespace VerifiedXCore.Bitcoin.Services
             UploadBudget,
             /// <summary>It had no room for the ceremony (<see cref="DkgAttempt.Busy"/>): it is asked once more, and dropped if it has none then.</summary>
             NoRoom,
-            /// <summary>Its places are full and it asked for the priority fee (<see cref="PriorityFeeNeededFailure"/>): the fee is paid first.</summary>
+            /// <summary>
+            /// Its places are full and it asked for the priority fee (<see cref="PriorityFeeNeededFailure"/>), or it had no room again
+            /// or with no attempt left to ask it once more: the fee is paid first.
+            /// </summary>
             AskedForFee,
             /// <summary>It failed a recent ceremony (<see cref="RecentDkgFailures"/>), and may fail this one.</summary>
             FailedLately,
@@ -484,14 +489,15 @@ namespace VerifiedXCore.Bitcoin.Services
             string? ShortfallOf(int count) => count < FrostDkgAttestation.MinParticipants
                 ? $"Only {count} validator(s) remain; a key ceremony needs at least {FrostDkgAttestation.MinParticipants}."
                 : participantShortfall?.Invoke(count);
-            // An attempt that drops nobody brings the floor no nearer: with as many failing in turn as the floor can spare, only
-            // this many such attempts leave one to finish with. Two are kept for the fee: the attempt it is asked in, and one for
-            // those that do not see it mined yet. Where the attempts are too few for that from the start (an owner's few signed
+            // An attempt that drops nobody brings the floor no nearer: beside the one to finish with, an attempt is kept for each
+            // validator the floor can still lose, as they may fail in turn, and two for the fee: the attempt it is asked in, and one
+            // for those that do not see it mined yet. Where the attempts are too few for that from the start (an owner's few signed
             // ones), they are used as they come.
             var spare = SpareForTheFloor(participants.Count, participantShortfall);
-            var idleAttempts = attempts - 1 - spare;
-            if (idleAttempts < 4) idleAttempts = int.MaxValue;
-            bool NoneToSpare() => idleAttempts <= (feeAsked ? 0 : 2);
+            var fewAttempts = attempts - 1 - spare < 4;
+            var order = fewAttempts ? new[] { DkgSitsOut.UploadBudget, DkgSitsOut.AskedForFee, DkgSitsOut.NoRoom, DkgSitsOut.FailedLately } : Enum.GetValues<DkgSitsOut>();
+            int Turn(DkgSitsOut why) => Array.IndexOf(order, why);
+            bool NoneToSpare() => !fewAttempts && attempts - run.Attempts - 1 - Math.Max(0, spare - run.Excluded.Count) <= (feeAsked ? 0 : 2);
             FrostDkgRun Ended()
             {
                 foreach (var (address, sits) in sittingOut)
@@ -508,15 +514,10 @@ namespace VerifiedXCore.Bitcoin.Services
                     break;
                 }
                 participants = participants.Where(v => !run.Excluded.ContainsKey(v.ValidatorAddress)).ToList();
-                int CountWith(DkgSitsOut? back) => participants.Count(v => !sittingOut.TryGetValue(v.ValidatorAddress, out var sits) || sits.Why <= back);
-                DkgSitsOut? comeBack = null;
-                var shortfall = ShortfallOf(CountWith(null));
-                foreach (var next in Enum.GetValues<DkgSitsOut>())
-                {
-                    if (shortfall == null) break;
-                    comeBack = next;
-                    shortfall = ShortfallOf(CountWith(next));
-                }
+                int CountWith(int back) => participants.Count(v => !sittingOut.TryGetValue(v.ValidatorAddress, out var sits) || Turn(sits.Why) <= back);
+                var comeBack = -1;
+                var shortfall = ShortfallOf(CountWith(comeBack));
+                while (shortfall != null && comeBack < order.Length - 1) shortfall = ShortfallOf(CountWith(++comeBack));
                 if (shortfall != null)
                 {
                     run.Error = run.Excluded.Count == 0 ? shortfall
@@ -525,15 +526,11 @@ namespace VerifiedXCore.Bitcoin.Services
                 }
                 // No attempt left to spare on more of them taking turns: nobody is left out for the budget from here on, and those
                 // that asked for the fee come back though the floor holds without them.
-                if (NoneToSpare())
+                var noneToSpare = NoneToSpare();
+                if (noneToSpare) sendWholeSet = true;
+                var back = sittingOut.Where(sits => Turn(sits.Value.Why) <= comeBack || (noneToSpare && sits.Value.Why is DkgSitsOut.UploadBudget or DkgSitsOut.AskedForFee)).ToList();
+                if (back.Count > 0)
                 {
-                    sendWholeSet = true;
-                    if (comeBack is null or < DkgSitsOut.AskedForFee && sittingOut.Values.Any(sits => sits.Why is DkgSitsOut.UploadBudget or DkgSitsOut.AskedForFee))
-                        comeBack = DkgSitsOut.AskedForFee;
-                }
-                if (comeBack != null)
-                {
-                    var back = sittingOut.Where(sits => sits.Value.Why <= comeBack).ToList();
                     var asking = back.Count(sits => sits.Value.Why == DkgSitsOut.AskedForFee);
                     var paid = false;
                     if (asking > 0)
@@ -555,14 +552,16 @@ namespace VerifiedXCore.Bitcoin.Services
                     {
                         sittingOut.Remove(address);
                         if (sits.Why == DkgSitsOut.UploadBudget) sendWholeSet = true;
-                        // One the fee was paid for may be a block behind it: refusing once more, it sits out once more.
-                        if (sits.Why == DkgSitsOut.NoRoom || (sits.Why == DkgSitsOut.AskedForFee && !paid)) hadNoRoom.Add(address);
+                        if (sits.Why is DkgSitsOut.NoRoom or DkgSitsOut.AskedForFee) hadNoRoom.Add(address);
                     }
+                    // Any of them may be a block behind the fee: one that has no room in the attempt after it sits out once more, whatever came before.
+                    if (paid) hadNoRoom.Clear();
                     LogUtility.Log($"[FROST MPC] Bringing back {back.Count} validator(s) that sat out: " + string.Join(", ", back.Select(sits => $"{sits.Key} ({sits.Value.Why})")),
                         "FrostMPCService.CoordinateDKGCeremony");
                 }
                 var running = participants.Where(v => !sittingOut.ContainsKey(v.ValidatorAddress)).ToList();
 
+                var attemptsToSpare = !NoneToSpare();
                 run.Attempts = attempt;
                 var auth = preSignedAuths is { Count: > 0 } ? preSignedAuths[attempt - 1] : null;
                 // A rerun runs under a fresh UID: the one a web wallet's owner delegated for it (TM-K1), else a new one.
@@ -590,26 +589,24 @@ namespace VerifiedXCore.Bitcoin.Services
 
                 run.Error = outcome.Error ?? "The key ceremony failed.";
                 bool SaidNoRoom(string address, string reason) => (reason == PriorityFeeNeededFailure || outcome.Busy.Contains(address)) && !outcome.Proven.Contains(address);
-                var dropped = false;
                 foreach (var (address, reason) in outcome.Failed)
                 {
+                    var mayComeBack = attemptsToSpare && !hadNoRoom.Contains(address);
                     DkgSitsOut? why = reason == UploadBudgetLeftOutFailure ? (sendWholeSet ? null : DkgSitsOut.UploadBudget)
-                        : reason == PriorityFeeNeededFailure && !feeAsked ? DkgSitsOut.AskedForFee
-                        : (reason == PriorityFeeNeededFailure || outcome.Busy.Contains(address)) && !outcome.Proven.Contains(address) && !hadNoRoom.Contains(address) && !NoneToSpare() ? DkgSitsOut.NoRoom
-                        : null;
+                        : !SaidNoRoom(address, reason) ? null
+                        : !feeAsked && (reason == PriorityFeeNeededFailure || !mayComeBack) ? DkgSitsOut.AskedForFee
+                        : mayComeBack ? DkgSitsOut.NoRoom : null;
                     if (why != null)
                     {
                         sittingOut[address] = (why.Value, reason);
                         LogUtility.Log($"[FROST MPC] DKG attempt {attempt}: {address} sits out — {reason}", "FrostMPCService.CoordinateDKGCeremony");
                         continue;
                     }
-                    dropped = true;
                     run.Excluded.TryAdd(address, reason);
                     if (outcome.Proven.Contains(address))
                         RecentDkgFailures[address] = (TimeUtil.GetTime() + DkgFailureMemorySeconds, reason);
                     LogUtility.Log($"[FROST MPC] DKG attempt {attempt}: dropping {address} — {reason}", "FrostMPCService.CoordinateDKGCeremony");
                 }
-                if (!dropped && idleAttempts != int.MaxValue) idleAttempts--;
                 // What its own output does not show is counted, once a ceremony (UnshownDkgFailures says what is not). More at once than the
                 // floor can spare are likely this node's own connection. In a ceremony a web wallet's owner signed alone
                 // anybody can send the rounds' messages, so a participant that refuses them is not counted.
