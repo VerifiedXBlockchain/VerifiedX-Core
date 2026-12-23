@@ -290,6 +290,155 @@ namespace VerifiedXCore.Tests
             Assert.NotNull(VBTCContractV2.GetContract(vaultUid));
         }
 
+        /// <summary>
+        /// A vault's body that also converts a value (string(5)): deterministic code every reader reads the same, but not a
+        /// vault to the chain, whose vault code calls nothing outside itself (type conversions are not taken as pure there).
+        /// </summary>
+        private static string VaultBodyWithAConversion(string uid) =>
+            NEW29_ContractCodeTests.WithCode(VbtcTestContracts.VaultContractData(uid, "xSender", "tb1qfixture"), "var converted = string(5)");
+
+        private static void HoldCopy(string body) =>
+            SmartContractMain.SmartContractData.SaveSmartContract(SmartContractMain.GenerateSmartContractInMemory(body)!, null);
+
+        [Fact]
+        public void TheNonVaultFixture_ReadsEverywhere_ButIsNoVaultToTheChain()
+        {
+            Globals.PathAuditRulesHeight = 0;
+            var uid = NewUid();
+            var body = VaultBodyWithAConversion(uid);
+            Assert.True(AccountData.ReadForRestore(body).Features!.Exists(f => f.FeatureName == FeatureName.TokenizationV2));
+            Assert.False(LedgerIntegrityRules.ContractCodeIsTimeless(body));
+            Assert.False(VerifiedXCore.Bitcoin.Services.VBTCService.IsVbtcV2Contract(new SmartContractStateTrei { SmartContractUID = uid, ContractData = body }));
+        }
+
+        [Fact]
+        public async Task AFreshRestore_KeepsNoVaultRecord_ForAContractTheChainDoesNotReadAsAVault()
+        {
+            Globals.PathAuditRulesHeight = 0;
+            var uid = NewUid();
+            OwnedHere(VaultBodyWithAConversion(uid), uid);
+
+            await AccountData.RestoreSmartContractsForAddress(_owner.Address);
+
+            Assert.NotNull(SmartContractMain.SmartContractData.GetSmartContract(uid));  // restored as an ordinary contract
+            Assert.Null(VBTCContractV2.GetContract(uid));
+        }
+
+        [Fact]
+        public async Task ARestoresBalancePass_KeepsNoVaultRecord_ForAContractTheChainDoesNotReadAsAVault_AndStillKeepsAVaults()
+        {
+            Globals.PathAuditRulesHeight = 0;
+            AccountData.GetAccounts().InsertSafe(new Account { Address = _owner.Address, PublicKey = _owner.Pub, PrivateKey = "0" + _owner.Key.secret.ToString("x") });
+            string Held(string body, string uid)
+            {
+                var state = new SmartContractStateTrei { SmartContractUID = uid, ContractData = body, MinterAddress = "xSender", OwnerAddress = "xSomeoneElse", IsLocked = false, Nonce = 0 };
+                VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Append(state,
+                    new SmartContractStateTreiTokenizationTX { FromAddress = "+", ToAddress = _owner.Address, Amount = 1.5M });
+                SmartContractStateTrei.SaveSmartContract(state);
+                return uid;
+            }
+            var otherUid = NewUid();
+            Held(VaultBodyWithAConversion(otherUid), otherUid);
+            var vaultUid = NewUid();
+            Held(VbtcTestContracts.VaultContractData(vaultUid, "xSender", "tb1qfixture"), vaultUid);
+
+            await AccountData.RestoreSmartContractsForAddress(_owner.Address);
+
+            Assert.Null(VBTCContractV2.GetContract(otherUid));
+            Assert.NotNull(VBTCContractV2.GetContract(vaultUid));
+        }
+
+        [Fact]
+        public async Task AReserveAccountsReceivedTransfer_KeepsNoVaultRecord_ForAContractTheChainDoesNotReadAsAVault()
+        {
+            Globals.PathAuditRulesHeight = 0;
+            var reserve = new ReserveAccount { Address = "xRBX" + Guid.NewGuid().ToString("N")[..30] };
+            var uid = NewUid();
+            var body = VaultBodyWithAConversion(uid);
+            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei { SmartContractUID = uid, ContractData = body, MinterAddress = "xSender", OwnerAddress = reserve.Address, IsLocked = false, Nonce = 0 });
+            HoldCopy(body);
+            var vaultUid = NewUid();
+            var vaultBody = VbtcTestContracts.VaultContractData(vaultUid, "xSender", "tb1qfixture");
+            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei { SmartContractUID = vaultUid, ContractData = vaultBody, MinterAddress = "xSender", OwnerAddress = reserve.Address, IsLocked = false, Nonce = 0 });
+            HoldCopy(vaultBody);
+
+            await BlockTransactionValidatorService.ProcessIncomingReserveTransactions(Transfer(reserve.Address, uid, body), reserve, 500);
+            await BlockTransactionValidatorService.ProcessIncomingReserveTransactions(Transfer(reserve.Address, vaultUid, vaultBody), reserve, 500);
+
+            Assert.Null(VBTCContractV2.GetContract(uid));
+            Assert.NotNull(VBTCContractV2.GetContract(vaultUid));
+        }
+
+        [Fact]
+        public async Task AReserveAccountsCalledBackTransfer_KeepsNoVaultRecord_ForAContractTheChainDoesNotReadAsAVault()
+        {
+            Globals.PathAuditRulesHeight = 0;
+            var reserve = new ReserveAccount { Address = "xRBX" + Guid.NewGuid().ToString("N")[..30] };
+            async Task<string> CallBack(string uid, string body)
+            {
+                SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei { SmartContractUID = uid, ContractData = body, MinterAddress = "xSender", OwnerAddress = reserve.Address, IsLocked = false, Nonce = 0 });
+                HoldCopy(body);
+                var sent = Transfer("xReceiver", uid, body);
+                sent.FromAddress = reserve.Address;
+                TransactionData.GetAll().InsertSafe(sent);
+                var callBack = new Transaction
+                {
+                    Hash = Guid.NewGuid().ToString("N"), FromAddress = reserve.Address, ToAddress = "Reserve_Base", Amount = 0, Fee = 0, Nonce = 0,
+                    Timestamp = TimeUtil.GetTime(), TransactionType = TransactionType.RESERVE,
+                    Data = JsonConvert.SerializeObject(new { Function = "CallBack()", Hash = sent.Hash }),
+                };
+                await BlockTransactionValidatorService.ProcessOutgoingReserveTransaction(callBack, reserve, 500);
+                return uid;
+            }
+            var nonVaultUid = NewUid();
+            await CallBack(nonVaultUid, VaultBodyWithAConversion(nonVaultUid));
+            var vaultUid = NewUid();
+            await CallBack(vaultUid, VbtcTestContracts.VaultContractData(vaultUid, "xSender", "tb1qfixture"));
+
+            Assert.Null(VBTCContractV2.GetContract(nonVaultUid));
+            Assert.NotNull(VBTCContractV2.GetContract(vaultUid));
+        }
+
+        [Fact]
+        public async Task AReadThatFailsForAReasonOfThisNode_KeepsTheVaultRecord_AsBefore()
+        {
+            Globals.PathAuditRulesHeight = 0;
+            var uid = NewUid();
+            var body = VbtcTestContracts.VaultContractData(uid, "xSender", "tb1qfixture");
+            var to = "xReceiver" + Guid.NewGuid().ToString("N")[..8];
+            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei { SmartContractUID = uid, ContractData = body, MinterAddress = "xSender", OwnerAddress = to, IsLocked = false, Nonce = 0 });
+            HoldCopy(body);
+            var faults = 0;
+            SmartContractMain.DecompileForTests = text => { if (text == body) { faults++; throw new IOException("the disk is busy"); } };
+            try
+            {
+                Assert.True(VerifiedXCore.Bitcoin.Services.VBTCService.WalletKeepsVaultRecord(uid));
+                Assert.True(faults > 0, "the read failed on this node");
+                await BlockTransactionValidatorService.ProcessIncomingTransactions(Transfer(to, uid, body), new Account { Address = to }, 500);
+            }
+            finally { SmartContractMain.DecompileForTests = null; }
+
+            Assert.NotNull(VBTCContractV2.GetContract(uid));
+        }
+
+        [Fact]
+        public async Task BringingAWalletsClaimsInLine_KeepsNoVaultRecord_ForAContractTheChainDoesNotReadAsAVault_AndStillKeepsAVaults()
+        {
+            Globals.PathAuditRulesHeight = 0;
+            var keep = typeof(BlockTransactionValidatorService).Assembly.GetType("VerifiedXCore.Services.WalletContractWork")!
+                .GetMethod("KeepVaultRecordAsync", BindingFlags.NonPublic | BindingFlags.Static)!;
+            var nonVaultUid = NewUid();
+            OwnedHere(VaultBodyWithAConversion(nonVaultUid), nonVaultUid);
+            var vaultUid = NewUid();
+            OwnedHere(VbtcTestContracts.VaultContractData(vaultUid, "xSender", "tb1qfixture"), vaultUid);
+
+            await (Task)keep.Invoke(null, new object[] { _owner.Address, nonVaultUid })!;
+            await (Task)keep.Invoke(null, new object[] { _owner.Address, vaultUid })!;
+
+            Assert.Null(VBTCContractV2.GetContract(nonVaultUid));
+            Assert.NotNull(VBTCContractV2.GetContract(vaultUid));
+        }
+
         [Fact]
         public async Task AReceivedVault_StillKeepsItsVaultRecord()
         {
