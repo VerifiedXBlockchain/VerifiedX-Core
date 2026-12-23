@@ -309,12 +309,23 @@ namespace VerifiedXCore.Tests
         /// key reads took the key as a parameter: the commitments of a run of checkpoints over many shapes of change (rows
         /// added, changed, emptied and filled again, a contract held twice and removed, keys of every sort of character, more
         /// keys than one transaction takes, a row changed without a write height and taken in at its bucket, a checkpoint with
-        /// nothing written) are those the earlier update gave, and each is the one built whole.
+        /// nothing written) are those the earlier update gave, and each is the one built whole: whether each update reads the
+        /// keys one by one, in one pass in key order, or as the rule chooses (the pass for the 4,596 rows changed at once).
         /// </summary>
-        [Fact]
-        public void TheValueBroughtToEachCheckpoint_IsTheOneTheEarlierUpdateGave_OverManyShapesOfChange()
+        [Theory]
+        [InlineData(null)]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void TheValueBroughtToEachCheckpoint_IsTheOneTheEarlierUpdateGave_OverManyShapesOfChange(bool? sweep)
         {
-            const int bulk = CheckpointAccumulator.WritesPerCommit + 500;
+            CheckpointAccumulator.SweepForTests = sweep;
+            try { ManyShapesOfChange(sweep); }
+            finally { CheckpointAccumulator.SweepForTests = null; }
+        }
+
+        private void ManyShapesOfChange(bool? sweep)
+        {
+            const int bulk = CheckpointAccumulator.SweepMinKeys + 500;
             var healBucket = (int)((Gate + 40) / 10 % CheckpointAccumulator.Buckets);
             var healKey = Enumerable.Range(0, 100_000).Select(i => $"xHeal{i}").First(k => CheckpointAccumulator.BucketOf(CheckpointAccumulator.ElementId("astate", k)) == healBucket);
             var odd = new[] { "x\"quoted\"", "x\\back\\slash", "x\u00dcn\u00efc\u00f8d\u00e9", "x\u65e5\u672c", "x\U0001F600", "x tab\there", "x{\"a\":1}" };
@@ -337,6 +348,7 @@ namespace VerifiedXCore.Tests
             });
             commitments.Add(Checkpoint(Gate + 10).Commitment);
 
+            var sweeps = CheckpointAccumulator.SweepsForTests;
             At(Gate + 13, () =>
             {
                 var rows = StateData.GetAccountStateTrei().Find(x => x.Key.StartsWith("xBulk")).ToList();
@@ -348,6 +360,8 @@ namespace VerifiedXCore.Tests
                 SmartContractStateTrei.GetSCST().InsertSafe(new SmartContractStateTrei { SmartContractUID = "uid-2", OwnerAddress = "xA003", MinterAddress = "xA003" });
             });
             commitments.Add(Checkpoint(Gate + 20).Commitment);
+            if (sweep != false) Assert.True(CheckpointAccumulator.SweepsForTests > sweeps);
+            if (sweep == false) Assert.Equal(sweeps, CheckpointAccumulator.SweepsForTests);
 
             At(Gate + 24, () =>
             {
@@ -369,13 +383,79 @@ namespace VerifiedXCore.Tests
 
             Assert.Equal(new[]
             {
-                "2ced22c024d3b65db64d4345388898a0bdd73421fbd2eb6b01ca7c5df682aa54",
-                "4391c5e1966cba2e7aabcc7f16e3aef25285a600a1e8fd3ce69d1758935d53e9",
-                "c1770d059b1a05bc8fbe2f907daf6c83bde32e50fa936efb47e4f105bce6f9a6",
-                "a19616f8c7f557305a0c78140d43636105cb538e4cd53f94c0a11befe9e9bc16",
-                "90db9a67f17725de7d30e5df87f7a968a3cd04de3c94dc6f4351fca2c6d9e746",
-                "0ec1c8b37e1e2609944916b0a7d150c9139b2d99b143e9ed692c08c58829fd04",
+                "91867ea741ebd6148d96342cb4d6b5690148e0ce88ef131ade7e823dae3dc054",
+                "27e4c4a67ffbd14a4d789dd293503fbfca71fde44e018a3b9ce4b2c0307fa483",
+                "6c980d19e5e81f2ed5e4788d95e21943ae3ab910112b8836e75acc96fef50bb9",
+                "00ec0a55d2f454634a24dcbd5602535cc43328e758f6d1ecd8c55f0994172205",
+                "ae62691f573ffd674c2e80c8bd5f9470bbdfa0889e4a13960f8dad2f58c4be32",
+                "3b777358d77308b1bd5af99b42ec55508b952f3938a75da65723d75561019891",
             }, commitments);
+        }
+
+
+        /// <summary>
+        /// Keys the store's collation takes as one (they differ in case, or by a character it ignores) are read as the reads a key
+        /// read them, in one pass or one by one: changed together, or one changed beside another left as it was. The commitments
+        /// are those the earlier update gave. (Such keys are not built whole here: the value kept for them is the update's.)
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void KeysTheCollationTakesAsOne_AreReadAsBefore_InOnePassOrOneByOne(bool sweep)
+        {
+            Checkpoint(Gate);
+            CheckpointAccumulator.SweepForTests = sweep;
+            try
+            {
+                var commitments = new System.Collections.Generic.List<string>();
+                void Next(long checkpoint) { CheckpointCommitment.OnBlockStart(new Block { Height = checkpoint + 1 }); commitments.Add(CheckpointCommitment.At(checkpoint)!.Commitment); }
+                void Put(string key, decimal balance) { var a = StateData.GetAccountStateTrei().FindOne(x => x.Key == key); if (a == null) StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = key, Balance = balance }); else { a.Balance = balance; StateData.GetAccountStateTrei().UpdateSafe(a); } }
+                void PutExact(string key, decimal balance)
+                {
+                    var coll = DbContext.DB_AccountStateTrei.GetCollection<AccountStateTrei>(DbContext.RSRV_ASTATE_TREI);
+                    var a = coll.FindAll().FirstOrDefault(x => string.Equals(x.Key, key, StringComparison.Ordinal));
+                    if (a == null) StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = key, Balance = balance });
+                    else { a.Balance = balance; StateData.GetAccountStateTrei().UpdateSafe(a); }
+                }
+                At(Gate + 2, () => { PutExact("xCaseB", 10M); PutExact("xcaseb", 11M); PutExact("xIgn", 5M); Put("xPlain", 1M); });
+                Next(Gate + 10);
+                At(Gate + 12, () => { PutExact("xcaseb", 12M); PutExact("x\u0001Ign", 6M); Put("xPlain", 2M); });
+                Next(Gate + 20);
+                At(Gate + 22, () => { PutExact("xCASEB", 13M); PutExact("xIgn", 7M); });
+                Next(Gate + 30);
+                Next(Gate + 40);
+                Assert.Equal(new[]
+                {
+                    "9f7c1bb159a27d09459ae287823a0f293a313c572cccc237dcd326554eabf0cf",
+                    "58de4c470c8e3e72eed8d796310ce369cb88523db305bf6e89edd97b2cd7aa97",
+                    "9a7b2084f1dbe824925ff8bdeae6f837d9b93021609a0714983dc5db3e4372c3",
+                    "327efe6c3d63f8777081c6a5ace4fd8659d511f358806c7d5e23f7965ec14b4a",
+                }, commitments);
+            }
+            finally { CheckpointAccumulator.SweepForTests = null; }
+        }
+
+        /// <summary>The product modulo the prime without a division is the one the division gives, at the edges and for many values.</summary>
+        [Fact]
+        public void TheProductModuloThePrime_IsTheOneTheDivisionGives()
+        {
+            var p = CheckpointAccumulator.PrimeForTests;
+            var random = new Random(7);
+            System.Numerics.BigInteger Below()
+            {
+                var b = new byte[384];
+                random.NextBytes(b);
+                return new System.Numerics.BigInteger(b, isUnsigned: true) % p;
+            }
+            var edges = new[] { System.Numerics.BigInteger.Zero, System.Numerics.BigInteger.One, 2, p - 1, p - 2, (p - 1) / 2, System.Numerics.BigInteger.Pow(2, 3071), System.Numerics.BigInteger.Pow(2, 3072) - p + 1103717 - 1 };
+            foreach (var a in edges)
+                foreach (var b in edges)
+                    Assert.Equal(a * b % p, CheckpointAccumulator.MulMod(a, b));
+            for (var i = 0; i < 5_000; i++)
+            {
+                var (a, b) = (Below(), Below());
+                Assert.Equal(a * b % p, CheckpointAccumulator.MulMod(a, b));
+            }
         }
 
         /// <summary>

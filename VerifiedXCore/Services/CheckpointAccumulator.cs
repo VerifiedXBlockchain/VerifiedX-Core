@@ -43,6 +43,17 @@ namespace VerifiedXCore.Services
         /// what the store holds until a commit stays small, however many rows changed.
         /// </summary>
         internal const int WritesPerCommit = 2_000;
+        /// <summary>
+        /// An update reads the keys written since the checkpoint before in one pass through the rows and the kept elements in key
+        /// order (<see cref="Sweep"/>) rather than two reads a key, when at least this many were written and they are at least
+        /// one in <see cref="SweepShare"/> of the kept elements: then the pass reads fewer rows than the reads a key would.
+        /// </summary>
+        internal const int SweepMinKeys = 4_096;
+        internal const int SweepShare = 4;
+        /// <summary>Test seam: true makes every update take the pass, false none; null leaves it to the rule above.</summary>
+        internal static bool? SweepForTests;
+        /// <summary>Test seam: the passes taken.</summary>
+        internal static long SweepsForTests;
         /// <summary>Raised when the canonical form of a row changes: a value of another format is built whole again.</summary>
         private const int Format = 1;
         private const string ElementDomain = "VFX_CHECKPOINT_ELEMENT_V1";
@@ -104,6 +115,24 @@ namespace VerifiedXCore.Services
             return n.IsZero ? BigInteger.One : n;
         }
 
+        private static readonly BigInteger Low3072 = BigInteger.Pow(2, 3072) - 1;
+        private const int PrimeOffset = 1103717;
+
+        /// <summary>
+        /// a * b modulo the prime, for a and b below it, without a division: as the prime is 2^3072 - c, the part of a number
+        /// above its low 3,072 bits counts c times in them. Two folds bring a product (below 2^6144) below 2^3072 + 2^43, so
+        /// below twice the prime, and one subtraction at most below the prime: the same number <c>a * b % Prime</c> gives.
+        /// </summary>
+        internal static BigInteger MulMod(BigInteger a, BigInteger b)
+        {
+            var x = a * b;
+            x = (x & Low3072) + (x >> 3072) * PrimeOffset;
+            x = (x & Low3072) + (x >> 3072) * PrimeOffset;
+            return x >= Prime ? x - Prime : x;
+        }
+
+        internal static BigInteger PrimeForTests => Prime;
+
         private static string Digest(BigInteger value) =>
             Convert.ToHexString(SHA256.HashData(value.ToByteArray(isUnsigned: true, isBigEndian: false))).ToLowerInvariant();
 
@@ -127,6 +156,71 @@ namespace VerifiedXCore.Services
 
         private static BsonValue KeyOf(BsonDocument doc, string tag) =>
             CheckpointCommitment.NaturalKeyOf(tag) is { } natural ? doc[natural] : doc["_id"];
+
+        /// <summary>
+        /// The kept element and the element now of each of <paramref name="keys"/>, read in one pass through the collection's
+        /// index on its key and one through the kept elements' index on their id, each merged with the keys in the same order.
+        /// Each key gets exactly what the reads a key give (<see cref="RowsUnder"/> and the kept element by id): the rows and
+        /// the kept element its store's collation takes as equal to it. A key that collation takes as equal to another of the
+        /// keys, by key or by element id, or that is not text, is left to the reads a key (Swept false), in its turn, as one
+        /// key's writes may then be read for another.
+        /// </summary>
+        private static (bool[] Swept, byte[]?[] Old, byte[]?[] Now) Sweep(LiteDatabase d, LiteDatabase sdb, ILiteCollection<BsonDocument> coll, string tag, List<BsonValue> keys, BsonDocument? defaults)
+        {
+            SweepsForTests++;
+            var n = keys.Count;
+            var ids = keys.Select(k => (BsonValue)ElementId(tag, k)).ToArray();
+            var swept = keys.Select(k => k.IsString).ToArray();
+            List<int> InOrder(Func<int, BsonValue> of, Collation collation)
+            {
+                var order = Enumerable.Range(0, n).Where(i => keys[i].IsString).ToList();
+                order.Sort((a, b) => collation.Compare(of(a), of(b)));
+                for (var j = 1; j < order.Count; j++)
+                    if (collation.Compare(of(order[j - 1]), of(order[j])) == 0) swept[order[j - 1]] = swept[order[j]] = false;
+                return order;
+            }
+            var byKey = InOrder(i => keys[i], sdb.Collation);
+            var byId = InOrder(i => ids[i], d.Collation);
+            byKey.RemoveAll(i => !swept[i]);
+            byId.RemoveAll(i => !swept[i]);
+
+            var now = new byte[]?[n];
+            var natural = CheckpointCommitment.NaturalKeyOf(tag);
+            var rows = HashedRows(natural != null ? coll.Find(Query.All(natural)) : coll.FindAll(), tag);
+            var p = 0;
+            foreach (var (key, alike) in Alike(rows, doc => natural != null ? doc[natural] : doc["_id"], sdb.Collation))
+            {
+                while (p < byKey.Count && sdb.Collation.Compare(keys[byKey[p]], key) < 0) p++;   // no rows under it
+                if (p == byKey.Count) break;
+                if (sdb.Collation.Compare(keys[byKey[p]], key) == 0) { now[byKey[p]] = ElementOf(tag, keys[byKey[p]], alike, defaults); p++; }
+            }
+
+            var old = new byte[]?[n];
+            p = 0;
+            foreach (var e in Elements(d).FindAll())                     // in the order of their id
+            {
+                while (p < byId.Count && d.Collation.Compare(ids[byId[p]], e["_id"]) < 0) p++;    // none kept
+                if (p == byId.Count) break;
+                if (d.Collation.Compare(ids[byId[p]], e["_id"]) == 0) { old[byId[p]] = e["Hash"].AsBinary; p++; }
+            }
+            return (swept, old, now);
+        }
+
+        /// <summary>Documents in index order, in runs the collation takes as one key, one run held at a time.</summary>
+        private static IEnumerable<(BsonValue Key, List<BsonDocument> Rows)> Alike(IEnumerable<BsonDocument> docs, Func<BsonDocument, BsonValue> keyOf, Collation collation)
+        {
+            var run = new List<BsonDocument>();
+            foreach (var doc in docs)
+            {
+                if (run.Count > 0 && collation.Compare(keyOf(run[0]), keyOf(doc)) != 0)
+                {
+                    yield return (keyOf(run[0]), run);
+                    run = new List<BsonDocument>();
+                }
+                run.Add(doc);
+            }
+            if (run.Count > 0) yield return (keyOf(run[0]), run);
+        }
 
         /// <summary>
         /// The rows, less the path fields their element leaves out (<see cref="CheckpointCommitment.PathFieldsOf"/>) as each is
@@ -192,7 +286,7 @@ namespace VerifiedXCore.Services
                 {
                     var element = ElementOf(tag, key, rows, defaults);
                     if (element == null) continue;
-                    value = value * Widen(element) % Prime;
+                    value = MulMod(value, Widen(element));
                     count++;
                     if (keep == null) continue;
                     var id = ElementId(tag, key);
@@ -264,31 +358,55 @@ namespace VerifiedXCore.Services
             // whole at the next checkpoint, as before.
             var inTransaction = d.BeginTrans();
             var writes = 0;
+            // The writes of keys read in one pass, held until the batch ends or a key is read on its own: no other key's read
+            // can see them (Sweep leaves every key that shares a collation class with another to the reads a key).
+            var updates = new List<BsonDocument>();
+            var inserts = new List<BsonDocument>();
+            void Flush()
+            {
+                if (updates.Count > 0)
+                {
+                    if (elements.Update(updates) != updates.Count)
+                        throw new NodeStateFaultException($"a kept element read for checkpoint {checkpoint}'s commitment was gone when it was written");
+                    updates.Clear();
+                }
+                if (inserts.Count > 0) { elements.Insert(inserts); inserts.Clear(); }
+            }
             void Wrote()
             {
-                if (!inTransaction || ++writes % WritesPerCommit != 0) return;
+                if (++writes % WritesPerCommit != 0) return;
+                Flush();
+                if (!inTransaction) return;
                 d.Commit();
                 inTransaction = d.BeginTrans();
             }
 
             void Refresh(string tag, ILiteCollection<BsonDocument> coll, BsonValue key, BsonDocument? defaults, bool healing)
             {
-                KeysReadForTests++;
                 KeyReadStepForTests?.Invoke();
+                Flush();
                 var id = ElementId(tag, key);
                 var kept = elements.FindById(id);
-                var now = ElementOf(tag, key, RowsUnder(coll, tag, key), defaults);
-                var old = kept?["Hash"].AsBinary;
+                Apply(tag, key, id, kept?["Hash"].AsBinary, ElementOf(tag, key, RowsUnder(coll, tag, key), defaults), healing);
+            }
+
+            // A key's element as kept and as it is now, taken into the value and the kept elements.
+            void Apply(string tag, BsonValue key, string id, byte[]? old, byte[]? now, bool healing, bool held = false)
+            {
+                KeysReadForTests++;
                 if (old != null && now != null && old.AsSpan().SequenceEqual(now)) return;
                 if (old == null && now == null) return;
                 if (healing)
                     ErrorLogUtility.LogError($"Checkpoint {checkpoint}: the {tag} row(s) under {CheckpointCommitment.Canonical(key)} changed without a write height; taken in now.", "CheckpointAccumulator.BringTo()");
-                if (old != null) { den = den * Widen(old) % Prime; count--; }
+                if (old != null) { den = MulMod(den, Widen(old)); count--; }
                 if (now != null)
                 {
-                    num = num * Widen(now) % Prime;
+                    num = MulMod(num, Widen(now));
                     count++;
-                    elements.Upsert(new BsonDocument { ["_id"] = id, ["Hash"] = now, ["Bucket"] = BucketOf(id), ["Tag"] = tag, ["Key"] = key });
+                    var element = new BsonDocument { ["_id"] = id, ["Hash"] = now, ["Bucket"] = BucketOf(id), ["Tag"] = tag, ["Key"] = key };
+                    if (!held) elements.Upsert(element);
+                    else (old != null ? updates : inserts).Add(element);  // a kept one under the collation's id, or none: as Upsert would
+
                 }
                 else elements.Delete(id);
                 Wrote();
@@ -303,12 +421,22 @@ namespace VerifiedXCore.Services
                     var coll = sdb.GetCollection(collName);
                     var defaults = CheckpointCommitment.DefaultFields(tag, sdb);
                     var seen = new HashSet<string>(StringComparer.Ordinal);
-                    foreach (var key in coll.Find(Query.GT("LastModifiedHeight", through)).Select(doc => KeyOf(doc, tag)).ToList()) // the keys, not the rows
+                    var keys = coll.Find(Query.GT("LastModifiedHeight", through)).Select(doc => KeyOf(doc, tag)).ToList() // the keys, not the rows
+                        .Where(key => seen.Add(CheckpointCommitment.Canonical(key))).ToList();
+                    var swept = SweepForTests ?? (keys.Count >= SweepMinKeys && (long)keys.Count * SweepShare >= count)
+                        ? Sweep(d, sdb, coll, tag, keys, defaults) : ((bool[] Swept, byte[]?[] Old, byte[]?[] Now)?)null;
+                    for (var i = 0; i < keys.Count; i++)
                     {
-                        if (seen.Add(CheckpointCommitment.Canonical(key))) Refresh(tag, coll, key, defaults, healing: false);
+                        if (swept != null && swept.Value.Swept[i])
+                        {
+                            KeyReadStepForTests?.Invoke();
+                            Apply(tag, keys[i], ElementId(tag, keys[i]), swept.Value.Old[i], swept.Value.Now[i], healing: false, held: true);
+                        }
+                        else Refresh(tag, coll, keys[i], defaults, healing: false);
                     }
                 }
 
+                Flush();
                 // The keys whose rows were removed (a contract's), each checked against the state now.
                 var removed = Removed(d);
                 foreach (var r in removed.FindAll().ToList())
@@ -327,6 +455,7 @@ namespace VerifiedXCore.Services
                     if (!sources.TryGetValue(e["Tag"].AsString, out var s) || s.Db() is not { } sdb) continue;
                     Refresh(s.Tag, sdb.GetCollection(s.Coll), e["Key"], CheckpointCommitment.DefaultFields(s.Tag, sdb), healing: true);
                 }
+                Flush();
                 if (inTransaction) d.Commit();
             }
             catch
