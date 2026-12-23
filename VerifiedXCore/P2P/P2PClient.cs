@@ -1167,24 +1167,46 @@ namespace VerifiedXCore.P2P
             options => options.StayAtItsHost(refuseLocalOnly: true);
 
         /// <summary>
-        /// The beacons that failed to answer during the current pass of the asset timer, by address: each is not asked again
-        /// until the next pass, so a beacon that does not answer costs a pass one time limit, not one for each of its calls.
-        /// Null outside a pass.
+        /// The time each beacon may take of one pass of the asset timer, its hub calls and its file downloads together. Once
+        /// used up, the beacon is not asked again until the next pass, so a beacon that answers slowly, each answer within the
+        /// time limits, holds the downloads from other beacons no longer than this, the call or download under way when it
+        /// ran out, and the opening of a connection.
         /// </summary>
-        private static readonly AsyncLocal<ConcurrentDictionary<string, byte>?> BeaconsFailedThisPass = new();
+        internal static TimeSpan BeaconPassBudget = TimeSpan.FromSeconds(60);
+
+        /// <summary>What the beacons have used of the current pass, by address: the time taken, and whether one failed.</summary>
+        private sealed class BeaconPassState
+        {
+            public readonly ConcurrentDictionary<string, long> SpentTicks = new(StringComparer.OrdinalIgnoreCase);
+            public readonly ConcurrentDictionary<string, byte> Failed = new(StringComparer.OrdinalIgnoreCase);
+        }
+
+        /// <summary>
+        /// The current pass of the asset timer: a beacon that failed to answer, or has used up <see cref="BeaconPassBudget"/>,
+        /// is not asked again until the next pass. Null outside a pass.
+        /// </summary>
+        private static readonly AsyncLocal<BeaconPassState?> BeaconPass = new();
 
         /// <summary>Starts a pass of the asset timer for the calling flow, unless one is already running in it.</summary>
         internal static void BeginBeaconPass()
         {
-            if (BeaconsFailedThisPass.Value == null)
-                BeaconsFailedThisPass.Value = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
+            if (BeaconPass.Value == null)
+                BeaconPass.Value = new BeaconPassState();
         }
 
-        /// <summary>Whether the beacon at the address failed to answer earlier in the current pass.</summary>
-        internal static bool BeaconFailedThisPass(string ipAddress) => BeaconsFailedThisPass.Value?.ContainsKey(BeaconKey(ipAddress)) == true;
+        /// <summary>Whether the beacon at the address is not asked again in the current pass: it failed to answer, or used up its time.</summary>
+        internal static bool BeaconFailedThisPass(string ipAddress) => BeaconPass.Value is { } pass
+            && (pass.Failed.ContainsKey(BeaconKey(ipAddress)) || BeaconTimeLeft(pass, ipAddress) <= TimeSpan.Zero);
 
         /// <summary>Notes that the beacon at the address failed to answer in the current pass, if one is running.</summary>
-        internal static void NoteBeaconFailed(string ipAddress) => BeaconsFailedThisPass.Value?.TryAdd(BeaconKey(ipAddress), 0);
+        internal static void NoteBeaconFailed(string ipAddress) => BeaconPass.Value?.Failed.TryAdd(BeaconKey(ipAddress), 0);
+
+        /// <summary>Counts time the beacon at the address took against its time in the current pass, if one is running.</summary>
+        internal static void ChargeBeacon(string ipAddress, TimeSpan taken) =>
+            BeaconPass.Value?.SpentTicks.AddOrUpdate(BeaconKey(ipAddress), taken.Ticks, (_, spent) => spent + taken.Ticks);
+
+        private static TimeSpan BeaconTimeLeft(BeaconPassState pass, string ipAddress) =>
+            BeaconPassBudget - TimeSpan.FromTicks(pass.SpentTicks.TryGetValue(BeaconKey(ipAddress), out var spent) ? spent : 0);
 
         /// <summary>An address as one text however it is written (127.000.000.001 is 127.0.0.1).</summary>
         private static string BeaconKey(string ipAddress) => IPAddress.TryParse(ipAddress, out var address) ? address.ToString() : ipAddress;
@@ -1318,12 +1340,18 @@ namespace VerifiedXCore.P2P
         /// Calls a beacon's hub and returns its answer, or null when it was not reached or did not answer within
         /// <see cref="BeaconCallTimeout"/>. A connection to the beacon that is already open (an upload's) is used and left
         /// open; otherwise one is opened for this call alone and closed after it. A beacon that is not reached or does not
-        /// answer is not asked again in the current pass of the asset timer.
+        /// answer, or has used up its time in the current pass of the asset timer (<see cref="BeaconPassBudget"/>), is not
+        /// asked again in that pass.
         /// </summary>
         internal static async Task<bool?> InvokeBeacon(string ipAddress, string method, object?[] args)
         {
             if (BeaconFailedThisPass(ipAddress))
                 return null;
+            // Within a pass, a call is also given up when the beacon's time in the pass runs out.
+            var limit = BeaconCallTimeout;
+            if (BeaconPass.Value is { } pass && BeaconTimeLeft(pass, ipAddress) < limit)
+                limit = BeaconTimeLeft(pass, ipAddress);
+            var clock = System.Diagnostics.Stopwatch.StartNew();
             HubConnection? own = null;
             try
             {
@@ -1341,8 +1369,8 @@ namespace VerifiedXCore.P2P
                     connection = own;
                 }
 
-                using var cancel = new CancellationTokenSource(BeaconCallTimeout);
-                return await connection.InvokeCoreAsync<bool>(method, args, cancel.Token).WaitAsync(BeaconCallTimeout);
+                using var cancel = new CancellationTokenSource(limit);
+                return await connection.InvokeCoreAsync<bool>(method, args, cancel.Token).WaitAsync(limit);
             }
             catch (Exception ex)
             {
@@ -1352,6 +1380,7 @@ namespace VerifiedXCore.P2P
             }
             finally
             {
+                ChargeBeacon(ipAddress, clock.Elapsed);
                 if (own != null)
                     CloseLater(own);
             }

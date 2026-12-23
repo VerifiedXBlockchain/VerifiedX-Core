@@ -7,6 +7,7 @@ using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
 using LiteDB;
+using Microsoft.AspNetCore.SignalR.Client;
 using Newtonsoft.Json;
 using VerifiedXCore.Beacon;
 using VerifiedXCore.Data;
@@ -45,10 +46,15 @@ namespace VerifiedXCore.Tests
         private sealed class Files : HttpMessageHandler
         {
             public int Requests;
-            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            /// <summary>How long a request is answered after, by the host it went to.</summary>
+            public Func<string, TimeSpan> Delay = _ => TimeSpan.Zero;
+            protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
             {
                 Interlocked.Increment(ref Requests);
-                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(new byte[] { 1, 2, 3 }) });
+                var delay = Delay(request.RequestUri!.Host);
+                if (delay > TimeSpan.Zero)
+                    await Task.Delay(delay, cancellationToken);
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(new byte[] { 1, 2, 3 }) };
             }
         }
 
@@ -65,7 +71,7 @@ namespace VerifiedXCore.Tests
             BeaconClient.MinFreeDiskBytes = 0;
             AssetStorage.ForgetCount();
             ClientCallService.BeaconFileReady = P2PClient.BeaconFileReadyCheck;
-            foreach (var host in new[] { "127.0.0.1", "203.0.113.9" })
+            foreach (var host in new[] { "127.0.0.1", "203.0.113.9", "203.0.113.7" })
                 Globals.Beacons[host] = FakeBeacon.BeaconAt(host);
         }
 
@@ -153,7 +159,9 @@ namespace VerifiedXCore.Tests
             Assert.True(clock.Elapsed < TimeSpan.FromSeconds(8), $"took {clock.Elapsed}");
             Assert.Equal(1, _beacon.CallsOf("BeaconIsFileReady"));
             Assert.Equal(1, Row(first).Attempts);
-            Assert.Equal(1, Row(second).Attempts);
+            // The second was not asked about in this pass: not counted, and due again in the next.
+            Assert.Equal(0, Row(second).Attempts);
+            Assert.True(Row(second).NextAttempt <= DateTime.UtcNow);
             Assert.Equal(0, _files.Requests);
         }
 
@@ -177,6 +185,56 @@ namespace VerifiedXCore.Tests
             Assert.True(File.Exists(NFTAssetFileUtility.NFTAssetPath("art.png", honestContract)));
             Assert.Equal(1, _files.Requests);
             Assert.Equal(1, _beacon.CallsOf("BeaconIsFileReady"));
+        }
+
+        [Fact]
+        public async Task ABeaconThatAnswersSlowly_DoesNotHoldTheDownloadsFromOtherBeacons()
+        {
+            // The first sender's beacon answers each call and serves each file just within the time limits; its NFT names
+            // six assets, its second NFT one more. The other sender's beacon, at another address, answers at once (over an
+            // upload's connection already open to it, which here reaches the same hub).
+            var priorBudget = P2PClient.BeaconPassBudget;
+            P2PClient.BeaconPassBudget = TimeSpan.FromSeconds(2);
+            P2PClient.BeaconCallTimeout = TimeSpan.FromSeconds(1.5);
+            await using var otherBeacon = new HubConnectionBuilder().WithBoundedReplies()
+                .WithUrl($"http://127.0.0.1:{_beacon.Port}/beacon", options => options.StayAtItsHost()).Build();
+            await otherBeacon.StartAsync();
+            Globals.Beacon["203.0.113.7"] = new BeaconNodeInfo { Connection = otherBeacon, IPAddress = "203.0.113.7", Beacons = FakeBeacon.BeaconAt("203.0.113.7") };
+            try
+            {
+                var (slow, slowContract) = Queued("127.0.0.1", accepted: true, "a.png", "b.png", "c.png", "d.png", "e.png", "f.png");
+                var (slowSecond, _) = Queued("127.0.0.1", accepted: true, "g.png");
+                var (honest, honestContract) = Queued("203.0.113.7", accepted: true, "art.png");
+                _beacon.Delay = (method, data) => method == "BeaconIsFileReady" && !data.Contains(honestContract) ? TimeSpan.FromSeconds(0.7) : TimeSpan.Zero;
+                _files.Delay = host => host == "127.0.0.1" ? TimeSpan.FromSeconds(0.7) : TimeSpan.Zero;
+                var clock = Stopwatch.StartNew();
+
+                await ClientCallService.DownloadAcceptedAssetsAsync(Queue(), DateTime.UtcNow).WaitAsync(TimeSpan.FromSeconds(30));
+
+                // Asking about and taking all seven assets would take about ten seconds; the beacon's two are used up after two.
+                Assert.True(clock.Elapsed < TimeSpan.FromSeconds(5), $"took {clock.Elapsed}");
+                Assert.True(_beacon.CallsOf("BeaconIsFileReady") < 7, $"asked {_beacon.CallsOf("BeaconIsFileReady")} times");
+                Assert.False(Row(slow).IsDownloaded);
+                Assert.True(File.Exists(NFTAssetFileUtility.NFTAssetPath("a.png", slowContract)));
+                Assert.Equal(1, Row(slow).Attempts);
+                // Not asked about in this pass: not counted.
+                Assert.Equal(0, Row(slowSecond).Attempts);
+                // The other sender's download went ahead.
+                Assert.True(Row(honest).IsDownloaded);
+                Assert.True(File.Exists(NFTAssetFileUtility.NFTAssetPath("art.png", honestContract)));
+
+                // The next pass gives the slow beacon its time again, and its download goes on where it stopped.
+                _beacon.Delay = (_, _) => TimeSpan.Zero;
+                _files.Delay = _ => TimeSpan.Zero;
+                await ClientCallService.DownloadAcceptedAssetsAsync(Queue(), DateTime.UtcNow.AddDays(1)).WaitAsync(TimeSpan.FromSeconds(30));
+                Assert.True(Row(slow).IsDownloaded);
+                Assert.True(Row(slowSecond).IsDownloaded);
+            }
+            finally
+            {
+                P2PClient.BeaconPassBudget = priorBudget;
+                Globals.Beacon.TryRemove("203.0.113.7", out _);
+            }
         }
 
         [Fact]

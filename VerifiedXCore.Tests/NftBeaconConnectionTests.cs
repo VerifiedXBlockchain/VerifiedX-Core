@@ -38,6 +38,8 @@ namespace VerifiedXCore.Tests
         public readonly ConcurrentDictionary<string, int> Calls = new();
         /// <summary>Whether a call, by the host it was addressed to and its method, is held unanswered.</summary>
         public Func<string, string, bool> Hold = (_, _) => false;
+        /// <summary>How long a call, by its method and its payload, is answered after.</summary>
+        public Func<string, string, TimeSpan> Delay = (_, _) => TimeSpan.Zero;
         public int PushMessages;
         public int PushMessageLength;
         public TimeSpan NegotiateDelay = TimeSpan.Zero;
@@ -93,7 +95,7 @@ namespace VerifiedXCore.Tests
 
         public void Dispose()
         {
-            foreach (var host in new[] { "127.0.0.1", "203.0.113.9" })
+            foreach (var host in new[] { "127.0.0.1", "203.0.113.9", "203.0.113.7" })
             {
                 if (Globals.Beacon.TryRemove(host, out var held) && held.Connection != null)
                     try { held.Connection.DisposeAsync().AsTask().Wait(TimeSpan.FromSeconds(5)); } catch { }
@@ -142,19 +144,23 @@ namespace VerifiedXCore.Tests
             return Task.CompletedTask;
         }
 
-        private async Task<bool> Answer(string method)
+        private async Task<bool> Answer(string method, string data = "")
         {
             var host = Context.GetHttpContext()?.Request.Host.Host ?? "";
             B.Calls.AddOrUpdate(method + "@" + host, 1, (_, n) => n + 1);
+            B.Calls.AddOrUpdate(method + "#" + data, 1, (_, n) => n + 1);
             if (B.Hold(host, method))
                 await Task.Delay(Timeout.Infinite, Context.ConnectionAborted);
+            var delay = B.Delay(method, data);
+            if (delay > TimeSpan.Zero)
+                await Task.Delay(delay, Context.ConnectionAborted);
             return true;
         }
 
         public Task<bool> ReceiveDownloadRequest(BeaconData.BeaconDownloadData bdd) => Answer(nameof(ReceiveDownloadRequest));
-        public Task<bool> BeaconIsFileReady(string data) => Answer(nameof(BeaconIsFileReady));
-        public Task<bool> BeaconFileIsDownloaded(string data) => Answer(nameof(BeaconFileIsDownloaded));
-        public Task<bool> BeaconDataIsReady(string data) => Answer(nameof(BeaconDataIsReady));
+        public Task<bool> BeaconIsFileReady(string data) => Answer(nameof(BeaconIsFileReady), data);
+        public Task<bool> BeaconFileIsDownloaded(string data) => Answer(nameof(BeaconFileIsDownloaded), data);
+        public Task<bool> BeaconDataIsReady(string data) => Answer(nameof(BeaconDataIsReady), data);
     }
 
     /// <summary>

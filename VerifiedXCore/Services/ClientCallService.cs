@@ -231,9 +231,10 @@ namespace VerifiedXCore.Services
         internal static Func<string, string, string, string, Task<string>> RequestDownload = NFTAssetFileUtility.DownloadAssetFromBeacon;
 
         /// <summary>
-        /// One pass of the asset timer. Every call to a beacon has a time limit, and a beacon that does not answer is not
-        /// asked again in the pass (<see cref="P2PClient.BeginBeaconPass"/>), so no beacon holds the pass, and with it the
-        /// downloads from other beacons, for longer than one time limit.
+        /// One pass of the asset timer. Every call to a beacon has a time limit, and a beacon that does not answer, or has
+        /// used up its time in the pass (<see cref="P2PClient.BeaconPassBudget"/>, its calls and file downloads together), is
+        /// not asked again in the pass. A beacon holds the pass, and with it the downloads from other beacons, for at most its
+        /// time in the pass plus the one call or file download under way when that ran out.
         /// </summary>
         internal static async Task DoAssetPassAsync()
         {
@@ -337,6 +338,7 @@ namespace VerifiedXCore.Services
                     // Counted before the beacon is asked, so a pass the node does not live through still counts.
                     aqDB.UpdateSafe(aq);
                     var refused = false;
+                    var asked = false;
                     var noRoom = new HashSet<string>(StringComparer.Ordinal);
                     //attempt to get file again. call out to beacon
                     var assetList = aq.MediaListJson != null ? JsonConvert.DeserializeObject<List<string>>(aq.MediaListJson) : null;
@@ -349,14 +351,19 @@ namespace VerifiedXCore.Services
                         try
                         {
                             beacon = JsonConvert.DeserializeObject<BeaconInfo.BeaconInfoJson>(aq.Locator.ToStringFromBase64());
-                            // A beacon that did not answer earlier in this pass is not asked again until the next one.
+                            // A beacon that did not answer earlier in this pass, or used up its time in it, is not asked
+                            // again until the next one.
                             if (beacon != null && P2PClient.BeaconFailedThisPass(beacon.IPAddress))
                                 continue;
+                            asked = true;
                             if (!await BeaconFileReady(aq.SmartContractUID, asset, aq.Locator))
                                 continue;
                             if (beacon == null)
                                 continue;
-                            BeaconResponse rsp = await BeaconClient.Receive_New(asset, beacon.IPAddress, beacon.Port, aq.SmartContractUID);
+                            var clock = System.Diagnostics.Stopwatch.StartNew();
+                            BeaconResponse rsp;
+                            try { rsp = await BeaconClient.Receive_New(asset, beacon.IPAddress, beacon.Port, aq.SmartContractUID); }
+                            finally { P2PClient.ChargeBeacon(beacon.IPAddress, clock.Elapsed); }
                             if (rsp.Status != 1 && !rsp.Refused)
                                 P2PClient.NoteBeaconFailed(beacon.IPAddress);
                             if (rsp.Refused)
@@ -382,7 +389,14 @@ namespace VerifiedXCore.Services
                     // Only when every asset still missing was refused for want of room is the pass not counted: an asset that
                     // failed otherwise (not ready, an error) counts it, as before, so attempts stay limited.
                     var missing = (assetList ?? new List<string>()).Where(a => !System.IO.File.Exists(NFTAssetFileUtility.NFTAssetPath(a, aq.SmartContractUID))).ToList();
-                    if (!refused && missing.Count > 0 && missing.All(noRoom.Contains))
+                    if (!asked && !refused && missing.Count > 0)
+                    {
+                        // Its beacon was not asked in this pass (it failed or used up its time on other downloads): this pass
+                        // is not counted, and the download is due again in the next one.
+                        aq.Attempts = Math.Max(0, aq.Attempts - 1);
+                        aq.NextAttempt = DateTime.UtcNow;
+                    }
+                    else if (!refused && missing.Count > 0 && missing.All(noRoom.Contains))
                     {
                         // No room to keep it: taken once room is freed, so tried again later; this pass is not counted.
                         aq.Attempts = Math.Max(0, aq.Attempts - 1);
