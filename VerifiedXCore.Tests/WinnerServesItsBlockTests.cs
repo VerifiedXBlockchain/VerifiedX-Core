@@ -27,7 +27,7 @@ namespace VerifiedXCore.Tests
     {
         private const long Tip = 700;
         private const string TipHash = "7a1d0a6e2b9f8e7d6c5b4a39281706f5e4d3c2b1a09f8e7d6c5b4a3928170600";
-        private const string Candidate = "xCandidateAddress";
+        private static string Candidate => ServedBlockSigner.Address;
         private const string CandidateIp = "10.6.0.1";
 
         private readonly Block _priorLastBlock = Globals.LastBlock;
@@ -63,9 +63,10 @@ namespace VerifiedXCore.Tests
             var reward = new Transaction { FromAddress = "Coinbase_BlkRwd", ToAddress = Candidate, TransactionType = TransactionType.TX, Timestamp = 1_000, Amount = 0M };
             reward.Build();
             var b = new Block { Height = Tip + 1, PrevHash = TipHash, Validator = Candidate, Timestamp = 1_000, Version = 4, ChainRefId = "test", Transactions = new List<Transaction> { reward } };
+            b.NumOfTx = b.Transactions.Count;
             b.MerkleRoot = b.MerkleRootOf();
             b.Hash = b.GetBlockHash();
-            return b;
+            return ServedBlockSigner.Sign(b);
         }
 
         private static Proof CandidateProof() =>

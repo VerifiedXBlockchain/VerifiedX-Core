@@ -32,7 +32,7 @@ namespace VerifiedXCore.Tests
     {
         private const long Tip = 800;
         private const string TipHash = "8a1d0a6e2b9f8e7d6c5b4a39281706f5e4d3c2b1a09f8e7d6c5b4a3928170600";
-        private const string Candidate = "xProbeCandidate";
+        private static string Candidate => ServedBlockSigner.Address;
         private const string CandidateIp = "10.9.0.1";
         private const string PeerIp = "10.9.0.2";
         /// <summary>Far more than any answer here may be, so an answer read whole shows.</summary>
@@ -104,9 +104,10 @@ namespace VerifiedXCore.Tests
             var reward = new Transaction { FromAddress = "Coinbase_BlkRwd", ToAddress = Candidate, TransactionType = TransactionType.TX, Timestamp = 1_000, Amount = 0M };
             reward.Build();
             var b = new Block { Height = Tip + 1, PrevHash = TipHash, Validator = Candidate, Timestamp = 1_000, Version = 4, ChainRefId = "test", Transactions = new List<Transaction> { reward } };
+            b.NumOfTx = b.Transactions.Count;
             b.MerkleRoot = b.MerkleRootOf();
             b.Hash = b.GetBlockHash();
-            return b;
+            return ServedBlockSigner.Sign(b);
         }
 
         private static Proof CandidateProof() =>
@@ -232,8 +233,10 @@ namespace VerifiedXCore.Tests
             var reward = Draft().Transactions[0];
             var draft = Draft();
             draft.Transactions = Enumerable.Repeat(reward, references + 1).ToList();
+            draft.NumOfTx = draft.Transactions.Count;
             draft.MerkleRoot = draft.MerkleRootOf();
             draft.Hash = draft.GetBlockHash();
+            ServedBlockSigner.Sign(draft);
             var rewardJson = JsonConvert.SerializeObject(reward);
             var listed = "[" + string.Join(",", Enumerable.Repeat(rewardJson, references + 1)) + "]";
             var referencing = "[{\"$id\":\"1\"," + rewardJson.Substring(1) + "," + string.Join(",", Enumerable.Repeat("{\"$ref\":\"1\"}", references)) + "]";
