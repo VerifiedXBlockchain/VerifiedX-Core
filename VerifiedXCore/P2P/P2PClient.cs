@@ -1727,8 +1727,6 @@ namespace VerifiedXCore.P2P
                             }
 
                         }
-                        //Remove this. Just for testing!
-                        Console.WriteLine($"Download request: {bdd.Assets} SCUID: {bdd.SmartContractUID} Signature: {bdd.Signature} Ref: {bdd.Reference}");
                         var response = await InvokeBeacon(beacon.IPAddress, "ReceiveDownloadRequest", new object?[] { bdd });
                         if (response != true)
                         {
