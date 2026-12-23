@@ -118,13 +118,17 @@ namespace VerifiedXCore.Services
         /// Puts the entries that left the recovery address at the end of the reserve's row, in place of the ones that went the other
         /// way; one the reserve holds a balance of is added to it. The two together are past the largest amount only for a
         /// token of which more was made than its supply can say: the largest amount is kept, so such a token cannot keep its place either.
+        /// From <see cref="Globals.RecoveryOverflowStaysHeight"/> that is judged by the addition itself; before it, by a difference that
+        /// is rounded too, which let some sums throw after both rows were written.
         /// </summary>
         public static void PutOnReserve(AccountStateTrei reserve, List<TokenAccount> left, long height)
         {
             reserve.TokenAccounts.RemoveAll(Empty);
             foreach (var entry in left)
                 if (reserve.TokenAccounts.FirstOrDefault(t => t.SmartContractUID == entry.SmartContractUID) is { } has)
-                    has.Balance = entry.Balance > decimal.MaxValue - has.Balance ? decimal.MaxValue : has.Balance + entry.Balance;
+                    has.Balance = height >= Globals.RecoveryOverflowStaysHeight
+                        ? (LedgerIntegrityRules.AddsWithoutOverflow(has.Balance, entry.Balance) ? has.Balance + entry.Balance : decimal.MaxValue)   // from the height the check is the addition itself: it cannot throw
+                        : entry.Balance > decimal.MaxValue - has.Balance ? decimal.MaxValue : has.Balance + entry.Balance;
                 else
                     reserve.TokenAccounts.Add(Entry(entry, height));
         }
