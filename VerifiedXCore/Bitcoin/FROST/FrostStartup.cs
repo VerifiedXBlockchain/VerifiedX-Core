@@ -1337,6 +1337,9 @@ namespace VerifiedXCore.Bitcoin.FROST
                             FrostReadAuth.SignedFor(context.Request.Headers, FrostReadAuth.DkgRound1, sessionId, Globals.ValidatorAddress,
                                 FrostSignatureChecks.OfHeldSession(context, session.StartRemoteIp, session), session);
 
+                        // Every participant's commitment is a few megabytes in all: read at a real pace, or the connection is closed.
+                        PaceCeremonyAnswer(context);
+
                         // Return all commitments collected so far, or, to a participant pulling its Round 2 set
                         // (FrostRound2Delivery), this node's own alone: after its Round 2 it holds every participant's.
                         var ownOnly = context.Request.Query.ContainsKey(FrostRound2Delivery.OwnOnlyQuery);
@@ -1402,6 +1405,10 @@ namespace VerifiedXCore.Bitcoin.FROST
                             await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "Session not found" }));
                             return;
                         }
+                        // What this Round 2 pulls and makes is the ceremony's: given up or replaced meanwhile, the request ends
+                        // with it. Its answer, every share made here, is read at a real pace.
+                        using var endsWithCeremony = session.OnEnd(context.Abort);
+                        PaceCeremonyAnswer(context);
 
                         if (session.IsCompleted)
                         {
@@ -4033,6 +4040,18 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// <summary>Who may read a signing session's round data: its leader and its signers.</summary>
         internal static IEnumerable<string?> SigningReaders(SigningSession session) =>
             new[] { session.LeaderAddress }.Concat(session.SignerAddresses ?? new List<string>());
+
+        /// <summary>
+        /// Asks an answer carrying a key ceremony's data to be read at the pace a recovery answer is
+        /// (<see cref="FrostPeerKeyBackup.MinAnswerBytesPerSecond"/>), or its connection is closed. The server's own minimum, a few
+        /// hundred bytes a second, gives an answer of a few megabytes written at once hours, and a caller that does not read it
+        /// held a place and the answer's memory for all of them. Validators read it in seconds.
+        /// </summary>
+        internal static void PaceCeremonyAnswer(HttpContext context)
+        {
+            if (context.Features.Get<Microsoft.AspNetCore.Server.Kestrel.Core.Features.IHttpMinResponseDataRateFeature>() is { } answerPace)
+                answerPace.MinDataRate = new Microsoft.AspNetCore.Server.Kestrel.Core.MinDataRate(FrostPeerKeyBackup.MinAnswerBytesPerSecond, FrostPeerKeyBackup.AnswerStallGrace);
+        }
 
         /// <summary>
         /// TM-K2: whether a read of a held session's round data is refused (and answered 403). From the signed-start height it

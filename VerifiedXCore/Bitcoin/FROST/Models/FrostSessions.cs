@@ -154,6 +154,22 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// </summary>
         internal (object? List, int Count, object? Keys, int KeyCount, long Bytes) ParticipantBytes;
 
+        /// <summary>Ended once the ceremony is given up or no longer kept here (<see cref="EndRequests"/>).</summary>
+        private readonly System.Threading.CancellationTokenSource _ended = new();
+
+        /// <summary>
+        /// Runs <paramref name="end"/> once the ceremony is given up or no longer kept here, at once if it already is, unless the
+        /// registration is disposed first. A request reading or answering for the ceremony ends with it: what it holds is
+        /// counted in the ceremony's memory, and is not counted once the ceremony is gone.
+        /// </summary>
+        internal System.Threading.CancellationTokenRegistration OnEnd(Action end) => _ended.Token.Register(() => { try { end(); } catch { } });
+
+        /// <summary>Ends every request registered with <see cref="OnEnd"/>: the ceremony is given up or no longer kept here.</summary>
+        internal void EndRequests()
+        {
+            try { _ended.Cancel(); } catch { }
+        }
+
         public DKGSession()
         {
             ParticipantAddresses = new List<string>();
@@ -721,6 +737,8 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                     foreach (var session in earlier) DKGSessions.TryAdd(session.SessionId, session);
                     superseded = 0;
                 }
+                // Kept: the earlier sessions it replaced are gone, and what is still being read for them ends with them.
+                else foreach (var session in earlier) session.EndRequests();
             }
         }
 
@@ -1403,8 +1421,10 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 // Nothing is asked of a given-up ceremony again (a later attempt runs under a new session id, and this one's
                 // id stays refused as a start already used): it is not kept, so what it held is free at once.
                 if (s.SessionId != null) DKGSessions.TryRemove(new KeyValuePair<string, DKGSession>(s.SessionId, s));
-                return true;
             }
+            // A body still being read for it, or an answer being made, ends now: it would hold its memory outside every room.
+            s.EndRequests();
+            return true;
         }
 
         /// <summary>
@@ -1801,8 +1821,12 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// "{sessionId}.{leader}.{timestamp}", which a signing start's signature also covers, so a holder could carry one to
         /// a participant under the UID of the vault the leader was creating and delete the leader's signed ceremony.
         /// </summary>
-        public static int SupersedeOwnDkgSessions(string? smartContractUID, string? leaderAddress, string? exceptSessionId, bool bySignedStart) =>
-            TakeOwnDkgSessions(smartContractUID, leaderAddress, exceptSessionId, bySignedStart).Count;
+        public static int SupersedeOwnDkgSessions(string? smartContractUID, string? leaderAddress, string? exceptSessionId, bool bySignedStart)
+        {
+            var taken = TakeOwnDkgSessions(smartContractUID, leaderAddress, exceptSessionId, bySignedStart);
+            foreach (var session in taken) session.EndRequests();
+            return taken.Count;
+        }
 
         /// <summary><see cref="SupersedeOwnDkgSessions"/>, giving the sessions it took out.</summary>
         private static List<DKGSession> TakeOwnDkgSessions(string? smartContractUID, string? leaderAddress, string? exceptSessionId, bool bySignedStart)
@@ -1885,7 +1909,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             var oldDKG = DKGSessions.Where(kvp => kvp.Value.StartTimestamp < oneHourAgo).Select(kvp => kvp.Key).ToList();
             foreach (var key in oldDKG)
             {
-                DKGSessions.TryRemove(key, out _);
+                if (DKGSessions.TryRemove(key, out var old)) old.EndRequests();
             }
             
             // Cleanup signing sessions (a shorter life than a key ceremony's: see SIGNING_SESSION_SECONDS), and sooner
