@@ -1025,8 +1025,8 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// whose leader (<paramref name="leaderAddress"/>) then still holds fewer. The turn of an S3C vault's move does not pass
         /// on: it stays its owner's while the move is open, and owners holding one place each would keep another's move out for
         /// as long as they liked. So where each holds one, a move of a vault (<paramref name="vaultUid"/>) whose owner holds none
-        /// takes the place of the move whose vault holds the least Bitcoin, if its own holds more. A start's other limits (its
-        /// leader's two places) are judged before this.
+        /// takes the place of the move whose vault holds the least Bitcoin, if its own holds more; never of one that received its
+        /// shares here (<see cref="HoldsItsShares"/>). A start's other limits (its leader's two places) are judged before this.
         /// </summary>
         public static DKGSession? RekeyPlaceToTake(IEnumerable<DKGSession> sessions, long nowSeconds, string? leaderAddress = null, string? vaultUid = null)
         {
@@ -1049,12 +1049,17 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             var most = places.GroupBy(s => s.LeaderAddress ?? "", StringComparer.Ordinal).OrderByDescending(g => g.Count()).ThenBy(g => g.Key, StringComparer.Ordinal).FirstOrDefault();
             var mine = places.Count(s => string.Equals(s.LeaderAddress, leaderAddress, StringComparison.Ordinal));
             if (most != null && most.Count() > mine + 1) return Least(most);
-            static long? MovesSats(string? vault) => VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.ScriptRowForVault(vault) is { MoveRequestedAtVfxHeight: > 0 }
-                ? VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Total(vault!).HeldSats : null;
-            if (mine > 0 || MovesSats(vaultUid) is not { } sats) return null;
-            var lowest = places.Select(s => (Place: s, Sats: MovesSats(s.RekeyOf))).Where(p => p.Sats < sats).GroupBy(p => p.Sats!.Value).OrderBy(g => g.Key).FirstOrDefault();
+            if (mine > 0 || !IsS3CMove(vaultUid)) return null;
+            static long Sats(string? vault) => VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Total(vault!).HeldSats;
+            var sats = Sats(vaultUid);
+            var lowest = places.Where(s => IsS3CMove(s.RekeyOf) && !HoldsItsShares(s)).Select(s => (Place: s, Sats: Sats(s.RekeyOf)))
+                .Where(p => p.Sats < sats).GroupBy(p => p.Sats).OrderBy(g => g.Key).FirstOrDefault();
             return lowest == null ? null : Least(lowest.Select(p => p.Place));
         }
+
+        /// <summary>Whether a re-key of this vault is an S3C vault's move: it is made by every validator its owner named, so one ended here is made again from its start.</summary>
+        private static bool IsS3CMove(string? vaultUid) =>
+            VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.ScriptRowForVault(vaultUid) is { MoveRequestedAtVfxHeight: > 0 };
 
         private static readonly object DkgPlaceGate = new();
 
@@ -1131,9 +1136,9 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                     return false;
                 }
                 var others = DKGSessions.Values.Where(s => !ReferenceEquals(s, kept));
-                // A creation is given up only while it has not received its shares (EvictDkg, under its step lock); one that
-                // has by now leaves the next lowest, chosen again, to give its place.
-                bool GiveUp(DKGSession? v) => v != null && !ReferenceEquals(v, kept) && (rekey ? AbortDkg(v) : EvictDkg(v));
+                // A creation, and an S3C vault's move, is given up only while it has not received its shares (EvictDkg, under its
+                // step lock); a creation that has by now leaves the next lowest, chosen again, to give its place.
+                bool GiveUp(DKGSession? v) => v != null && !ReferenceEquals(v, kept) && (rekey && !IsS3CMove(v.RekeyOf) ? AbortDkg(v) : EvictDkg(v));
                 var victim = DkgIsUnderWay(chosen, nowSeconds) ? chosen
                     : rekey ? RekeyPlaceToTake(others, nowSeconds, kept.LeaderAddress, kept.RekeyOf) : DkgPlaceToTake(others, nowSeconds, kept.LeaderAddress);
                 if (GiveUp(victim)) { gaveUp = victim; return true; }

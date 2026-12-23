@@ -229,13 +229,16 @@ namespace VerifiedXCore.Tests
         /// An S3C vault's move is led by its owner, and the turns go round the public validators: at an S3C validator whose re-key places were
         /// all taken by other owners' moves, a move gave nobody's place up, however long they were kept. Its owner holds its vault's
         /// turn while its move is open: it takes a place of an owner that holds two, and where each holds one, that of the vault that
-        /// holds the least Bitcoin, if its own holds more.
+        /// holds the least Bitcoin, if its own holds more. A move that holds its shares here (<paramref name="finishing"/> of them) finishes at
+        /// once and gives none up.
         /// </summary>
         [Theory]
-        [InlineData(2, 0L, true)]
-        [InlineData(1, 0L, true)]
-        [InlineData(1, 200_000L, false)]
-        public async Task AnS3CVaultsMove_TakesAPlaceInAFullReKeyRoom(int placesEach, long theirSats, bool taken)
+        [InlineData(2, 0L, 0, true)]
+        [InlineData(1, 0L, 0, true)]
+        [InlineData(1, 200_000L, 0, false)]
+        [InlineData(1, 0L, 5, true)]
+        [InlineData(1, 0L, int.MaxValue, false)]
+        public async Task AnS3CVaultsMove_TakesAPlaceInAFullReKeyRoom(int placesEach, long theirSats, int finishing, bool taken)
         {
             var (priorMove, priorSynced, priorValidator) = (Globals.S3CVaultMoveHeight, Globals.IsChainSynced, Globals.ValidatorAddress);
             try
@@ -274,6 +277,7 @@ namespace VerifiedXCore.Tests
                         SessionId = Guid.NewGuid().ToString(), SmartContractUID = "rk-" + Guid.NewGuid().ToString("N"), RekeyOf = theirs, LeaderAddress = owner, LeaderSigned = true,
                         ParticipantAddresses = key.MoveTo!.ToList(), RequiredThreshold = FrostDkgAttestation.RekeyThresholdPercent, StartTimestamp = now, LastProgressTimestamp = now, Round1SecretPackage = "secret",
                     };
+                    if (i < finishing) FrostSessionStorage.MarkDkgStage(s, FrostSessionStorage.DkgStage.SharesIn, now);
                     Assert.True(FrostSessionStorage.DKGSessions.TryAdd(s.SessionId, s));
                     fillers.Add(s);
                 }
@@ -284,6 +288,7 @@ namespace VerifiedXCore.Tests
                 var (status, body) = await PostRekeyStart(client, key, vault, Minter, _pool.Select(p => p.Address).ToList(), new List<string>());
                 Assert.True(status == (taken ? HttpStatusCode.OK : HttpStatusCode.TooManyRequests), $"{status}: {body}");
                 Assert.Equal(taken ? 1 : 0, fillers.Count(f => f.IsAborted));
+                Assert.DoesNotContain(fillers.Take(finishing), f => f.IsAborted);
                 Assert.Equal(places, FrostSessionStorage.DKGSessions.Values.Count(s => FrostSessionStorage.DkgIsUnderWay(s, TimeUtil.GetTime()) && !string.IsNullOrEmpty(s.RekeyOf)));
 
                 // The owner whose place was taken does not take it back.
