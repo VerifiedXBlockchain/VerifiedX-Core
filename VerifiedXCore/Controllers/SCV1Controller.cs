@@ -1239,7 +1239,7 @@ namespace VerifiedXCore.Controllers
             var sc = SmartContractMain.SmartContractData.GetSmartContract(scUID);
             if (sc == null)
             {
-                var transferTask = Task.Run(() => { SmartContractMain.SmartContractData.CreateSmartContract(scState.ContractData); });
+                var transferTask = Task.Run(() => { SmartContractMain.SmartContractData.CreateSmartContract(scState.ContractData, chainUid: scUID); });
                 bool isCompletedSuccessfully = transferTask.Wait(TimeSpan.FromMilliseconds(Globals.NFTTimeout * 1000));
 
                 if (!isCompletedSuccessfully)

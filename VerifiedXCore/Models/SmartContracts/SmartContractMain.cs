@@ -149,6 +149,64 @@ namespace VerifiedXCore.Models.SmartContracts
                 
             }
 
+            /// <summary>
+            /// The most a wallet's copy of a contract read from code the chain holds takes as stored, in bytes: six times the largest
+            /// kind of contract the node writes itself (a royalty, 25 evolve states and 25 assets), room for names and descriptions
+            /// of tens of thousands of characters. Code can compute texts of any length; past this the copy is not kept, and the
+            /// contract on the chain is untouched. A contract the chain reads as a vault is kept at any size.
+            /// </summary>
+            public const int MaxReadCopyBytes = 128 * 1024;
+
+            /// <summary>Why a copy read from code the chain holds under <paramref name="chainUid"/> is not kept, or null.</summary>
+            internal static string? ReadCopyRefusal(SmartContractMain copy, string chainUid)
+            {
+                long stored;
+                try { stored = StoredLength(copy); }
+                catch (Exception ex) { return $"its size could not be measured: {ex.Message}"; }
+                if (stored <= MaxReadCopyBytes) return null;
+                if (VerifiedXCore.Bitcoin.Services.VBTCService.ChainVaultForRecord(chainUid) != null) return null;
+                return $"it takes {stored} bytes, more than the {MaxReadCopyBytes} a copy of a contract may take";
+            }
+
+            /// <summary>
+            /// What the texts of a copy take as the store writes them. The copy's own fields that read the state (IsLocked,
+            /// NextOwner) are left out: they are not texts of the code.
+            /// </summary>
+            internal static long StoredLength(SmartContractMain copy)
+            {
+                var mapper = LiteDB.BsonMapper.Global;
+                var texts = new LiteDB.BsonDocument
+                {
+                    [nameof(Name)] = copy.Name,
+                    [nameof(Description)] = copy.Description,
+                    [nameof(MinterAddress)] = copy.MinterAddress,
+                    [nameof(MinterName)] = copy.MinterName,
+                    [nameof(SmartContractUID)] = copy.SmartContractUID,
+                    [nameof(SmartContractAsset)] = mapper.Serialize(typeof(SmartContractAsset), copy.SmartContractAsset),
+                    [nameof(Properties)] = mapper.Serialize(typeof(Dictionary<string, string>), copy.Properties),
+                    [nameof(Features)] = mapper.Serialize(typeof(List<SmartContractFeatures>), copy.Features),
+                };
+                return LiteDB.BsonSerializer.Serialize(texts).LongLength;
+            }
+
+            /// <summary>
+            /// Keeps the wallet's copy of the contract the chain holds under <paramref name="chainUid"/>, read from its code: under
+            /// that id, whatever id the code gives (code that reads the clock can give another at each read, and a copy under one
+            /// of those would never be found again), and only within <see cref="MaxReadCopyBytes"/>
+            /// (<see cref="ReadCopyRefusal"/>). False when it is not kept; a copy already there under the id stays as it is.
+            /// </summary>
+            public static bool SaveReadCopy(SmartContractMain scMain, string chainUid, string? scText = null)
+            {
+                scMain.SmartContractUID = chainUid;
+                if (ReadCopyRefusal(scMain, chainUid) is { } why)
+                {
+                    SCLogUtility.Log($"The wallet keeps no copy of contract {chainUid}: {why}.", "SmartContractMain.SaveReadCopy()");
+                    return false;
+                }
+                SaveSmartContract(scMain, scText);
+                return true;
+            }
+
             public static void UpdateSmartContract(SmartContractMain scMain)
             {
                 var scs = GetSCs();
@@ -222,9 +280,11 @@ namespace VerifiedXCore.Models.SmartContracts
 
             // Runs on past the caller (block apply waits for it only so long): inside DbBackgroundWork, so closing the stores waits
             // for it. While a close is under way the contract is not saved.
-            public static void CreateSmartContract(string scText, bool alreadyDecoded = false) => VerifiedXCore.Utilities.SafeTask.Forget(VerifiedXCore.Data.DbBackgroundWork.RunAsync(() => CreateSmartContractAsync(scText, alreadyDecoded)), "SmartContractData.CreateSmartContract");
+            /// <remarks><paramref name="chainUid"/>: the id the chain holds the contract under, when the code is the chain's or a
+            /// transaction's for it; the copy is then kept as <see cref="SaveReadCopy"/> keeps it.</remarks>
+            public static void CreateSmartContract(string scText, bool alreadyDecoded = false, string? chainUid = null) => VerifiedXCore.Utilities.SafeTask.Forget(VerifiedXCore.Data.DbBackgroundWork.RunAsync(() => CreateSmartContractAsync(scText, alreadyDecoded, chainUid)), "SmartContractData.CreateSmartContract");
 
-            private static async Task CreateSmartContractAsync(string scText, bool alreadyDecoded = false)
+            private static async Task CreateSmartContractAsync(string scText, bool alreadyDecoded, string? chainUid)
             {
                 try
                 {
@@ -537,8 +597,18 @@ namespace VerifiedXCore.Models.SmartContracts
                         smartContractMain.Features = featuresList;
                     }
 
+                    if (chainUid != null)
+                    {
+                        smartContractMain.SmartContractUID = chainUid; // the local text names the id the copy is kept under
+                        if (ReadCopyRefusal(smartContractMain, chainUid) is { } why)
+                        {
+                            SCLogUtility.Log($"The wallet keeps no copy of contract {chainUid}: {why}.", "SmartContractMain.CreateSmartContractAsync()");
+                            return;
+                        }
+                    }
                     var result = await SmartContractWriterService.WriteSmartContractFromTX(smartContractMain);
-                    SaveSmartContract(result.Item2, result.Item1);
+                    if (chainUid != null) SaveReadCopy(result.Item2, chainUid, result.Item1);
+                    else SaveSmartContract(result.Item2, result.Item1);
                 }
                 catch (Exception ex) when (ex is VerifiedXCore.Trillium.ContractReadLimitException or global::Trillium.CodeAnalysis.EvaluationLimitException)
                 {

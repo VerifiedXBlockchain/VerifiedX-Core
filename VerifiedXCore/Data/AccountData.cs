@@ -308,7 +308,8 @@ namespace VerifiedXCore.Data
 							}
 						}
 
-						if (held == null) SmartContractMain.SmartContractData.SaveSmartContract(scMain, null);
+						// Kept under the chain's id, within the size of a copy; one that is not kept is passed over as an unreadable body is.
+						if (held == null && !SmartContractMain.SmartContractData.SaveReadCopy(scMain, sc.SmartContractUID)) continue;
 
 						if (scMain.Features != null)
 						{
@@ -366,7 +367,7 @@ namespace VerifiedXCore.Data
 						var held = onlyMissing ? SmartContractMain.SmartContractData.GetSmartContract(sc.SmartContractUID) : null;
 						var scMain = held ?? ReadForRestore(sc.ContractData);
 
-						if (held == null) SmartContractMain.SmartContractData.SaveSmartContract(scMain, null);
+						if (held == null && !SmartContractMain.SmartContractData.SaveReadCopy(scMain, sc.SmartContractUID)) continue; // as above
 
 						if (scMain.Features != null)
 						{

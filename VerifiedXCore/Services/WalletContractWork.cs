@@ -193,12 +193,21 @@ namespace VerifiedXCore.Services
                         missing.Add(uid);
                         // Sent here by a reserve account and not final yet: the state's owner is still the sender.
                         if (state.NextOwner == address)
-                            SmartContractMain.SmartContractData.SaveSmartContract(AccountData.ReadForRestore(state.ContractData), null);
+                            SmartContractMain.SmartContractData.SaveReadCopy(AccountData.ReadForRestore(state.ContractData), uid);
                     }
                     else if (held.Features?.Exists(f => f.FeatureName == FeatureName.Evolving) == true)
                     {
-                        held.Features = AccountData.ReadForRestore(state.ContractData).Features;
-                        SmartContractMain.SmartContractData.UpdateSmartContract(held);
+                        var evolved = AccountData.ReadForRestore(state.ContractData).Features;
+                        var before = held.Features;
+                        held.Features = evolved;
+                        // Within the size of a copy, as when it was saved: past that the copy keeps the state it has.
+                        if (SmartContractMain.SmartContractData.ReadCopyRefusal(held, uid) is { } why)
+                        {
+                            held.Features = before;
+                            SCLogUtility.Log($"The wallet's copy of contract {uid} keeps its evolve state: {why}.", "WalletContractWork.BringInLineAsync()");
+                        }
+                        else
+                            SmartContractMain.SmartContractData.UpdateSmartContract(held);
                     }
                 }
                 catch (Exception ex)
@@ -232,7 +241,7 @@ namespace VerifiedXCore.Services
                     // Filled from the vault as the chain has it, not from this wallet's copy (held), which can be of another
                     // contract whose code gave this id.
                     if (VerifiedXCore.Bitcoin.Services.VBTCService.ChainVaultForRecord(uid, state.ContractData) is not { } chainVault) return;
-                    if (held == null) SmartContractMain.SmartContractData.SaveSmartContract(contract, null);
+                    if (held == null) SmartContractMain.SmartContractData.SaveReadCopy(contract, uid);
                     await VBTCContractV2.SaveSmartContract(chainVault, null, state.OwnerAddress).ConfigureAwait(false);
                 }
                 else if (state.NextOwner == address && contract?.Features?.Exists(f => f.FeatureName == FeatureName.Tokenization) == true)

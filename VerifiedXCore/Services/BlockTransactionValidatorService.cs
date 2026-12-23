@@ -328,7 +328,7 @@ namespace VerifiedXCore.Services
                                         }
                                         else
                                         {
-                                            var transferTask = Task.Run(() => { SmartContractMain.SmartContractData.CreateSmartContract(data); });
+                                            var transferTask = Task.Run(() => { SmartContractMain.SmartContractData.CreateSmartContract(data, chainUid: scUID); });
                                             bool isCompletedSuccessfully = transferTask.Wait(TimeSpan.FromMilliseconds(Globals.NFTTimeout * 1000));
                                             //testing
                                             //bool isCompletedSuccessfully = true;
@@ -445,7 +445,7 @@ namespace VerifiedXCore.Services
                                             if(scState != null)
                                             {
                                                 var trill = scState.ContractData;
-                                                var transferTask = Task.Run(() => { SmartContractMain.SmartContractData.CreateSmartContract(trill); });
+                                                var transferTask = Task.Run(() => { SmartContractMain.SmartContractData.CreateSmartContract(trill, chainUid: scUID); });
                                                 bool isCompletedSuccessfully = transferTask.Wait(TimeSpan.FromMilliseconds(Globals.NFTTimeout * 1000));
                                                 //testing
                                                 //bool isCompletedSuccessfully = true;
@@ -490,7 +490,7 @@ namespace VerifiedXCore.Services
 
                                         if (scState != null)
                                         {
-                                            var transferTask = Task.Run(() => { SmartContractMain.SmartContractData.CreateSmartContract(scState.ContractData); });
+                                            var transferTask = Task.Run(() => { SmartContractMain.SmartContractData.CreateSmartContract(scState.ContractData, chainUid: scUID); });
                                             bool isCompletedSuccessfully = transferTask.Wait(TimeSpan.FromMilliseconds(Globals.NFTTimeout * 1000));
                                             //testing
                                             //bool isCompletedSuccessfully = true;
@@ -556,7 +556,7 @@ namespace VerifiedXCore.Services
 
                                                 if(scState != null)
                                                 {
-                                                    var transferTask = Task.Run(() => { SmartContractMain.SmartContractData.CreateSmartContract(scState.ContractData); });
+                                                    var transferTask = Task.Run(() => { SmartContractMain.SmartContractData.CreateSmartContract(scState.ContractData, chainUid: input.SCUID); });
                                                     bool isCompletedSuccessfully = transferTask.Wait(TimeSpan.FromMilliseconds(Globals.NFTTimeout * 1000));
                                                     //testing
                                                     //bool isCompletedSuccessfully = true;
@@ -678,7 +678,7 @@ namespace VerifiedXCore.Services
                                     if (scMainRecMulti?.Features?.Exists(x => x.FeatureName == FeatureName.TokenizationV2) == true
                                         && VerifiedXCore.Bitcoin.Services.VBTCService.WalletMayCreateVaultRecord(input.SCUID, scStateMulti.ContractData))
                                     {
-                                        SmartContractMain.SmartContractData.SaveSmartContract(scMainRecMulti, null);
+                                        SmartContractMain.SmartContractData.SaveReadCopy(scMainRecMulti, input.SCUID);
                                         await VBTCContractV2.SaveSmartContractTransfer(scMainRecMulti, tx.ToAddress);
                                         if (Globals.VBTCDefaultAssetOnly)
                                             await NFTAssetFileUtility.AssociateDefaultVBTCLogo(input.SCUID);
@@ -764,7 +764,7 @@ namespace VerifiedXCore.Services
                                 var logoAssociated = false;
                                 if (hasV2Feature)
                                 {
-                                    SmartContractMain.SmartContractData.SaveSmartContract(scMainRec, null);
+                                    SmartContractMain.SmartContractData.SaveReadCopy(scMainRec, scUID);
                                     await VBTCContractV2.SaveSmartContractTransfer(scMainRec, tx.ToAddress);
                                     if (Globals.VBTCDefaultAssetOnly)
                                         logoAssociated = await NFTAssetFileUtility.AssociateDefaultVBTCLogo(scUID);
@@ -1628,7 +1628,7 @@ namespace VerifiedXCore.Services
                                         else
                                         {
                                             SCLogUtility.Log($"NFT XFER LOG -1", "BlockTransactionValidatorService.ProcessIncomingTransactions()");
-                                            var transferTask = Task.Run(() => { SmartContractMain.SmartContractData.CreateSmartContract(scStateTrei.ContractData); });
+                                            var transferTask = Task.Run(() => { SmartContractMain.SmartContractData.CreateSmartContract(scStateTrei.ContractData, chainUid: scUID); });
                                             bool isCompletedSuccessfully = transferTask.Wait(TimeSpan.FromMilliseconds(Globals.NFTTimeout * 1000));
 
                                             if (!isCompletedSuccessfully)
@@ -1949,7 +1949,7 @@ namespace VerifiedXCore.Services
                                         }
                                         else
                                         {
-                                            var transferTask = Task.Run(() => { SmartContractMain.SmartContractData.CreateSmartContract(data); });
+                                            var transferTask = Task.Run(() => { SmartContractMain.SmartContractData.CreateSmartContract(data, chainUid: scUID); });
                                             bool isCompletedSuccessfully = transferTask.Wait(TimeSpan.FromMilliseconds(Globals.NFTTimeout * 1000));
                                             //testing
                                             //bool isCompletedSuccessfully = true;
@@ -2029,7 +2029,7 @@ namespace VerifiedXCore.Services
                                             if (scState != null)
                                             {
                                                 var trill = scState.ContractData;
-                                                var transferTask = Task.Run(() => { SmartContractMain.SmartContractData.CreateSmartContract(trill); });
+                                                var transferTask = Task.Run(() => { SmartContractMain.SmartContractData.CreateSmartContract(trill, chainUid: scUID); });
                                                 bool isCompletedSuccessfully = transferTask.Wait(TimeSpan.FromMilliseconds(Globals.NFTTimeout * 1000));
                                                 //testing
                                                 //bool isCompletedSuccessfully = true;
@@ -2092,7 +2092,7 @@ namespace VerifiedXCore.Services
 
                                         if (scState != null)
                                         {
-                                            var transferTask = Task.Run(() => { SmartContractMain.SmartContractData.CreateSmartContract(scState.ContractData); });
+                                            var transferTask = Task.Run(() => { SmartContractMain.SmartContractData.CreateSmartContract(scState.ContractData, chainUid: scUID); });
                                             bool isCompletedSuccessfully = transferTask.Wait(TimeSpan.FromMilliseconds(Globals.NFTTimeout * 1000));
                                             //testing
                                             //bool isCompletedSuccessfully = true;
@@ -2189,7 +2189,7 @@ namespace VerifiedXCore.Services
                                     if (scMainRecMulti?.Features?.Exists(x => x.FeatureName == FeatureName.TokenizationV2) == true
                                         && VerifiedXCore.Bitcoin.Services.VBTCService.WalletMayCreateVaultRecord(input.SCUID, scStateMulti.ContractData))
                                     {
-                                        SmartContractMain.SmartContractData.SaveSmartContract(scMainRecMulti, null);
+                                        SmartContractMain.SmartContractData.SaveReadCopy(scMainRecMulti, input.SCUID);
                                         await VBTCContractV2.SaveSmartContractTransfer(scMainRecMulti, tx.ToAddress);
                                         if (Globals.VBTCDefaultAssetOnly)
                                             await NFTAssetFileUtility.AssociateDefaultVBTCLogo(input.SCUID);
@@ -2241,7 +2241,7 @@ namespace VerifiedXCore.Services
                                     if (scMainRec?.Features?.Exists(x => x.FeatureName == FeatureName.TokenizationV2) == true
                                         && VerifiedXCore.Bitcoin.Services.VBTCService.WalletMayCreateVaultRecord(scUID, scStateTrei.ContractData))
                                     {
-                                        SmartContractMain.SmartContractData.SaveSmartContract(scMainRec, null);
+                                        SmartContractMain.SmartContractData.SaveReadCopy(scMainRec, scUID);
                                         await VBTCContractV2.SaveSmartContractTransfer(scMainRec, tx.ToAddress);
                                         if (Globals.VBTCDefaultAssetOnly)
                                             await NFTAssetFileUtility.AssociateDefaultVBTCLogo(scUID);
@@ -2413,7 +2413,7 @@ namespace VerifiedXCore.Services
                                                     var sc = SmartContractMain.SmartContractData.GetSmartContract(scUID);
                                                     if (sc == null)
                                                     {
-                                                        var transferTask = Task.Run(() => { SmartContractMain.SmartContractData.CreateSmartContract(data); });
+                                                        var transferTask = Task.Run(() => { SmartContractMain.SmartContractData.CreateSmartContract(data, chainUid: scUID); });
                                                         bool isCompletedSuccessfully = transferTask.Wait(TimeSpan.FromMilliseconds(Globals.NFTTimeout * 1000));
 
                                                         if (!isCompletedSuccessfully)
