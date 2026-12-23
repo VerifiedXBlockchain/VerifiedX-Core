@@ -39,6 +39,9 @@ namespace VerifiedXCore.Tests
         private readonly long _priorMinFree = BeaconClient.MinFreeDiskBytes;
         private readonly Func<string, string, string, Task<bool>> _priorReady = ClientCallService.BeaconFileReady;
         private readonly Func<string, string, string, string, Task<string>> _priorRequest = ClientCallService.RequestDownload;
+        private readonly TimeSpan _priorConnect = P2PClient.BeaconConnectTimeout;
+        private readonly TimeSpan _priorCall = P2PClient.BeaconCallTimeout;
+        private readonly TimeSpan _priorBudget = P2PClient.BeaconPassBudget;
         private readonly Files _files = new();
         private readonly List<string> _contracts = new();
 
@@ -84,6 +87,9 @@ namespace VerifiedXCore.Tests
             BeaconClient.MinFreeDiskBytes = _priorMinFree;
             AssetStorage.ForgetCount();
             _beacon.Dispose();
+            P2PClient.BeaconConnectTimeout = _priorConnect;
+            P2PClient.BeaconCallTimeout = _priorCall;
+            P2PClient.BeaconPassBudget = _priorBudget;
             Globals.CustomPath = _priorCustomPath;
             try { DbContext.DB_AssetQueue?.Dispose(); } catch { }
             DbContext.DB_AssetQueue = _priorDb;
@@ -235,6 +241,59 @@ namespace VerifiedXCore.Tests
                 P2PClient.BeaconPassBudget = priorBudget;
                 Globals.Beacon.TryRemove("203.0.113.7", out _);
             }
+        }
+
+        [Fact]
+        public async Task ADownloadWhoseLocatorDoesNotRead_IsCountedEachPass_AndParked()
+        {
+            // A beacon's locator followed by a second entry that is not one: the list as a whole does not read.
+            var (id, _) = Queued("127.0.0.1", accepted: true, "art.png");
+            var row = Row(id);
+            row.Locator = FakeBeacon.LocatorOf("127.0.0.1") + ",x";
+            Queue().Update(row);
+
+            for (var pass = 0; pass < AssetQueue.MaxDownloadAttempts + 2; pass++)
+                await ClientCallService.DownloadAcceptedAssetsAsync(Queue(), DateTime.UtcNow.AddDays(1)).WaitAsync(TimeSpan.FromSeconds(30));
+
+            Assert.Equal(AssetQueue.MaxDownloadAttempts, Row(id).Attempts);
+            Assert.False(Row(id).IsDownloaded);
+        }
+
+        [Fact]
+        public async Task AQueuedDownloadRequest_WhoseBeaconFailedEarlierInThePass_IsNotAskedOrCounted()
+        {
+            // The first request to a beacon fails; the second, to the same beacon, waits for the next pass uncounted; a
+            // request to another beacon is still sent.
+            var (first, _) = Queued("203.0.113.9", accepted: false, "a.png");
+            var (second, _) = Queued("203.0.113.9", accepted: false, "b.png");
+            var (other, _) = Queued("127.0.0.1", accepted: false, "c.png");
+            var sent = new List<int>();
+            ClientCallService.RequestDownload = (scUID, locator, _, _) =>
+            {
+                var row = Queue().FindOne(x => x.SmartContractUID == scUID);
+                sent.Add(row.Id);
+                if (locator.Contains(FakeBeacon.LocatorOf("203.0.113.9")))
+                {
+                    P2PClient.NoteBeaconFailed("203.0.113.9");
+                    return Task.FromResult("Fail");
+                }
+                return Task.FromResult("Success");
+            };
+
+            await ClientCallService.DoAssetPassAsync().WaitAsync(TimeSpan.FromSeconds(30));
+
+            Assert.Equal(new List<int> { first, other }, sent);
+            Assert.Equal(1, Row(first).Attempts);
+            Assert.Equal(0, Row(second).Attempts);
+            Assert.True(Row(second).NextAttempt <= DateTime.UtcNow);
+            Assert.True(Row(other).IsComplete);
+
+            // In the next pass the beacon is asked again.
+            sent.Clear();
+            ClientCallService.RequestDownload = (scUID, _, _, _) => { sent.Add(Queue().FindOne(x => x.SmartContractUID == scUID).Id); return Task.FromResult("Fail"); };
+            await ClientCallService.DoAssetPassAsync().WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.Contains(second, sent);
+            Assert.Equal(1, Row(second).Attempts);
         }
 
         [Fact]

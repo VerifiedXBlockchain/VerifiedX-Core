@@ -255,6 +255,10 @@ namespace VerifiedXCore.Services
                                 Globals.NFTsDownloading = true;
                                 foreach (var aq in aqList)
                                 {
+                                    // Every beacon it names failed or used up its time earlier in this pass: not asked, not
+                                    // counted, and due again in the next pass.
+                                    if (AllBeaconsSkippedThisPass(aq.Locator))
+                                        continue;
                                     aq.Attempts = aq.Attempts < 4 ? aq.Attempts + 1 : aq.Attempts;
                                     var nextAttemptValue = AssetQueue.GetNextAttemptInterval(aq.Attempts);
                                     aq.NextAttempt = DateTime.UtcNow.AddSeconds(nextAttemptValue);
@@ -304,6 +308,31 @@ namespace VerifiedXCore.Services
                 }
         }
 
+        /// <summary>
+        /// Whether every beacon a download's locators name is skipped for the rest of the current pass
+        /// (<see cref="P2PClient.BeaconFailedThisPass"/>). False when any locator does not read as a beacon, so such a download
+        /// is asked about, and counted, as before.
+        /// </summary>
+        internal static bool AllBeaconsSkippedThisPass(string? locators)
+        {
+            if (string.IsNullOrEmpty(locators))
+                return false;
+            try
+            {
+                foreach (var locator in locators.Split(","))
+                {
+                    var beacon = JsonConvert.DeserializeObject<BeaconInfo.BeaconInfoJson>(locator.ToStringFromBase64());
+                    if (beacon?.IPAddress == null || !P2PClient.BeaconFailedThisPass(beacon.IPAddress))
+                        return false;
+                }
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         /// <summary>Asks whether the beacon has an asset ready. Not a method call only so that tests can stand in for the beacon.</summary>
         internal static Func<string, string, string, Task<bool>> BeaconFileReady = P2PClient.BeaconFileReadyCheck;
 
@@ -338,7 +367,7 @@ namespace VerifiedXCore.Services
                     // Counted before the beacon is asked, so a pass the node does not live through still counts.
                     aqDB.UpdateSafe(aq);
                     var refused = false;
-                    var asked = false;
+                    var skipped = new HashSet<string>(StringComparer.Ordinal);
                     var noRoom = new HashSet<string>(StringComparer.Ordinal);
                     //attempt to get file again. call out to beacon
                     var assetList = aq.MediaListJson != null ? JsonConvert.DeserializeObject<List<string>>(aq.MediaListJson) : null;
@@ -354,8 +383,10 @@ namespace VerifiedXCore.Services
                             // A beacon that did not answer earlier in this pass, or used up its time in it, is not asked
                             // again until the next one.
                             if (beacon != null && P2PClient.BeaconFailedThisPass(beacon.IPAddress))
+                            {
+                                skipped.Add(asset);
                                 continue;
-                            asked = true;
+                            }
                             if (!await BeaconFileReady(aq.SmartContractUID, asset, aq.Locator))
                                 continue;
                             if (beacon == null)
@@ -389,10 +420,11 @@ namespace VerifiedXCore.Services
                     // Only when every asset still missing was refused for want of room is the pass not counted: an asset that
                     // failed otherwise (not ready, an error) counts it, as before, so attempts stay limited.
                     var missing = (assetList ?? new List<string>()).Where(a => !System.IO.File.Exists(NFTAssetFileUtility.NFTAssetPath(a, aq.SmartContractUID))).ToList();
-                    if (!asked && !refused && missing.Count > 0)
+                    if (!refused && missing.Count > 0 && missing.All(skipped.Contains))
                     {
-                        // Its beacon was not asked in this pass (it failed or used up its time on other downloads): this pass
-                        // is not counted, and the download is due again in the next one.
+                        // Its beacon was skipped for every asset still missing (it failed or used up its time earlier in this
+                        // pass): this pass is not counted, and the download is due again in the next one. Any other outcome,
+                        // a locator that does not read included, counts.
                         aq.Attempts = Math.Max(0, aq.Attempts - 1);
                         aq.NextAttempt = DateTime.UtcNow;
                     }

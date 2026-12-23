@@ -191,7 +191,9 @@ namespace VerifiedXCore.Tests
             _beacon.PushMessages = messages;
             _beacon.PushMessageLength = length;
 
-            Assert.True(await P2PClient.ConnectBeacon_New($"http://{Host}:{_beacon.Port}/beacon", FakeBeacon.BeaconAt(Host), "y"));
+            // The connection may already have ended by the time the call returns, so its answer is not judged.
+            await P2PClient.ConnectBeacon_New($"http://{Host}:{_beacon.Port}/beacon", FakeBeacon.BeaconAt(Host), "y");
+            Assert.Equal(1, _beacon.Connects);
 
             await FakeBeacon.Until(() => _beacon.OpenNow == 0, TimeSpan.FromSeconds(10));
             Assert.Equal(0, _beacon.OpenNow);
