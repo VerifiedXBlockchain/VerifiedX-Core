@@ -2008,7 +2008,8 @@ namespace VerifiedXCore.Bitcoin.Services
                     // The inputs this node holds signed, for the holders to keep for any later leader (FrostKeptSignatures).
                     KeptSignatures = txContext == null ? null : FrostKeptSignatures.Held(txContext.GroupKey, txContext.UnsignedTxHex, txContext.Prevouts),
                 };
-                var handedBack = new System.Collections.Concurrent.ConcurrentBag<KeptInputSignature>();
+                // One answer per holder, kept apart: each holder's signature for an input is tried until one signs it.
+                var handedBack = new System.Collections.Concurrent.ConcurrentBag<List<KeptInputSignature>>();
                 // The whole start, signed on the leader's node (required for a vault the chain watches; round 17).
                 if (preSignedAuth == null || string.IsNullOrEmpty(preSignedAuth.StartSignature))
                     startRequest.ContentSignature = VerifiedXCore.Services.SignatureService.AddressSignature(leaderAddress, FrostDkgLeaderAuth.SigningStartMessage(startRequest));
@@ -2047,9 +2048,13 @@ namespace VerifiedXCore.Bitcoin.Services
                         {
                             var answer = VerifiedXCore.Utilities.BoundedJson.Parse(await response.Content.ReadAsStringAsync(ct), FrostKeptSignatures.StartAnswerShape);
                             if (answer["KeptSignatures"] is JArray pairs)
+                            {
+                                var fromHolder = new List<KeptInputSignature>();
                                 foreach (var pair in pairs.OfType<JObject>().Take(txContext?.InputCount ?? 0))
                                     if (pair["InputIndex"]?.Type == JTokenType.Integer && pair["Signature"]?.Type == JTokenType.String)
-                                        handedBack.Add(new KeptInputSignature { InputIndex = pair["InputIndex"]!.Value<int>(), Signature = pair["Signature"]!.Value<string>()! });
+                                        fromHolder.Add(new KeptInputSignature { InputIndex = pair["InputIndex"]!.Value<int>(), Signature = pair["Signature"]!.Value<string>()! });
+                                if (fromHolder.Count > 0) handedBack.Add(fromHolder);
+                            }
                         }
                         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
                         catch { } // an answer not read hands back nothing
@@ -2071,7 +2076,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 foreach (var v in lateHere) late?.Add(v.ValidatorAddress);
 
                 if (txContext != null && !handedBack.IsEmpty)
-                    FrostKeptSignatures.TakeValid(txContext.GroupKey, txContext.UnsignedTxHex, txContext.Prevouts, handedBack);
+                    FrostKeptSignatures.TakeValidFromEach(txContext.GroupKey, txContext.UnsignedTxHex, txContext.Prevouts, handedBack);
                 var results = answers.Values.ToList();
                 var successCount = results.Count(r => r.Success);
                 var failures = results.Where(r => r.Failure != null).Select(r => r.Failure!).ToList();

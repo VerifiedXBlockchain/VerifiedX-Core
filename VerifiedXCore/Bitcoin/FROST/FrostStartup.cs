@@ -1337,27 +1337,41 @@ namespace VerifiedXCore.Bitcoin.FROST
                             FrostReadAuth.SignedFor(context.Request.Headers, FrostReadAuth.DkgRound1, sessionId, Globals.ValidatorAddress,
                                 FrostSignatureChecks.OfHeldSession(context, session.StartRemoteIp, session), session);
 
+                        // Every participant's commitment is a few megabytes in all: read at a real pace, or the connection is closed.
+                        PaceCeremonyAnswer(context);
+
                         // Return all commitments collected so far, or, to a participant pulling its Round 2 set
                         // (FrostRound2Delivery), this node's own alone: after its Round 2 it holds every participant's.
+                        // The whole set goes to one reader at a time, over every ceremony held here: each answer holds the set
+                        // again until it is read, so answers asked again and again, unread, held a validator's memory outside every
+                        // room. Another reader meanwhile gets this node's own commitment, the one entry a coordinator takes from it.
                         var ownOnly = context.Request.Query.ContainsKey(FrostRound2Delivery.OwnOnlyQuery);
-                        var me = Globals.ValidatorAddress;
-                        var commitments = ownOnly
-                            ? session.Round1Commitments.Where(kvp => kvp.Key == me).ToDictionary(kvp => kvp.Key, kvp => kvp.Value)
-                            : session.Round1Commitments.ToDictionary(kvp => kvp.Key, kvp => kvp.Value);
-                        var requiredCount = (int)Math.Ceiling(session.ParticipantAddresses.Count * (session.RequiredThreshold / 100.0));
-
-                        context.Response.StatusCode = StatusCodes.Status200OK;
-                        await context.Response.WriteAsync(JsonConvert.SerializeObject(new Dictionary<string, object>
+                        var answersWholeSet = !ownOnly && Interlocked.CompareExchange(ref FrostSessionStorage.WholeRound1SetAnswers, 1, 0) == 0;
+                        // Given up, replaced, dropped or cleared meanwhile, the ceremony's answer ends with it: what it holds is
+                        // counted in no room from then on.
+                        using var endsWithCeremony = session.OnEnd(context.Abort);
+                        try
                         {
-                            ["Success"] = true,
-                            ["Message"] = "Round 1 commitments retrieved",
-                            ["SessionId"] = sessionId,
-                            ["Commitments"] = commitments,
-                            ["CommitmentCount"] = commitments.Count,
-                            ["RequiredCount"] = requiredCount,
-                            ["ThresholdReached"] = commitments.Count >= requiredCount,
-                            [FrostRound2Delivery.CapabilityField] = true,
-                        }, Formatting.Indented));
+                            var me = Globals.ValidatorAddress;
+                            var commitments = !answersWholeSet
+                                ? session.Round1Commitments.Where(kvp => kvp.Key == me).ToDictionary(kvp => kvp.Key, kvp => kvp.Value)
+                                : session.Round1Commitments.ToDictionary(kvp => kvp.Key, kvp => kvp.Value);
+                            var requiredCount = (int)Math.Ceiling(session.ParticipantAddresses.Count * (session.RequiredThreshold / 100.0));
+
+                            context.Response.StatusCode = StatusCodes.Status200OK;
+                            await WriteCeremonyAnswerAsync(context, JsonConvert.SerializeObject(new Dictionary<string, object>
+                            {
+                                ["Success"] = true,
+                                ["Message"] = "Round 1 commitments retrieved",
+                                ["SessionId"] = sessionId,
+                                ["Commitments"] = commitments,
+                                ["CommitmentCount"] = commitments.Count,
+                                ["RequiredCount"] = requiredCount,
+                                ["ThresholdReached"] = commitments.Count >= requiredCount,
+                                [FrostRound2Delivery.CapabilityField] = true,
+                            }, Formatting.Indented));
+                        }
+                        finally { if (answersWholeSet) Interlocked.Exchange(ref FrostSessionStorage.WholeRound1SetAnswers, 0); }
                     }
                     catch (Exception ex)
                     {
@@ -1402,6 +1416,10 @@ namespace VerifiedXCore.Bitcoin.FROST
                             await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "Session not found" }));
                             return;
                         }
+                        // What this Round 2 pulls and makes is the ceremony's: given up or replaced meanwhile, the request ends
+                        // with it. Its answer, every share made here, is read at a real pace.
+                        using var endsWithCeremony = session.OnEnd(context.Abort);
+                        PaceCeremonyAnswer(context);
 
                         if (session.IsCompleted)
                         {
@@ -1415,7 +1433,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                         if (session.GeneratedSharesJson is { Length: > 0 } madeBefore && !string.IsNullOrEmpty(session.Round2Secret))
                         {
                             context.Response.StatusCode = StatusCodes.Status200OK;
-                            await context.Response.WriteAsync(JsonConvert.SerializeObject(new
+                            await WriteCeremonyAnswerAsync(context, JsonConvert.SerializeObject(new
                             {
                                 Success = true,
                                 Message = "Round 2 shares were generated before",
@@ -1454,9 +1472,10 @@ namespace VerifiedXCore.Bitcoin.FROST
                             // participant) each sealed with their own one-time keys, the last one stored, and the leader
                             // relayed the other's ciphertext; a reveal then failed to open it and the dealer was dropped
                             // (fifth review, round 13). Held to the end of this request; asked again, the stored answer.
-                            using var round2Hold = await HoldGate(session.Gate, TimeSpan.FromSeconds(30));
+                            using var round2Hold = await HoldGate(session.Gate, TimeSpan.FromSeconds(30), context.RequestAborted);
                             if (round2Hold == null)
                             {
+                                if (context.RequestAborted.IsCancellationRequested) return; // ended: nobody to answer
                                 context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "Busy with this session; ask again." }));
                                 return;
@@ -1472,7 +1491,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                             {
                                 round2Hold.Dispose(); // not held while a requester reads slowly (round 14)
                                 context.Response.StatusCode = StatusCodes.Status200OK;
-                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new
+                                await WriteCeremonyAnswerAsync(context, JsonConvert.SerializeObject(new
                                 {
                                     Success = true,
                                     Message = "Round 2 shares were generated before",
@@ -1666,7 +1685,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                             LogUtility.Log($"[FROST] DKG Round 2 shares generated via native library for session {sessionId}", "FrostStartup.DKGRound2");
 
                             context.Response.StatusCode = StatusCodes.Status200OK;
-                            await context.Response.WriteAsync(JsonConvert.SerializeObject(new
+                            await WriteCeremonyAnswerAsync(context, JsonConvert.SerializeObject(new
                             {
                                 Success = true,
                                 Message = "Round 2 shares generated via FROST native library",
@@ -1908,8 +1927,9 @@ namespace VerifiedXCore.Bitcoin.FROST
                         }
                         catch (Newtonsoft.Json.JsonException) { } // judged under the lock as before
                         // One batch at a time per session, and none while it gives its attestation (round 11).
-                        if (!await session.Gate.WaitAsync(TimeSpan.FromSeconds(30)))
+                        if (!await TakeGate(session.Gate, TimeSpan.FromSeconds(30), context.RequestAborted))
                         {
+                            if (context.RequestAborted.IsCancellationRequested) return; // ended: nobody to answer
                             context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
                             await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "Busy with this session; ask again." }));
                             return;
@@ -2395,8 +2415,9 @@ namespace VerifiedXCore.Bitcoin.FROST
                         {
                         int resultStatus;
                         string resultAnswer;
-                        if (!await session.Gate.WaitAsync(TimeSpan.FromSeconds(30))) // not while a share batch is being taken (round 11); bounded (round 12)
+                        if (!await TakeGate(session.Gate, TimeSpan.FromSeconds(30), context.RequestAborted)) // not while a share batch is being taken (round 11); bounded (round 12)
                         {
+                            if (context.RequestAborted.IsCancellationRequested) return; // ended: nobody to answer
                             context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
                             await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "Busy taking a share batch; ask again." }));
                             return;
@@ -4035,6 +4056,35 @@ namespace VerifiedXCore.Bitcoin.FROST
             new[] { session.LeaderAddress }.Concat(session.SignerAddresses ?? new List<string>());
 
         /// <summary>
+        /// Asks an answer carrying a key ceremony's data to be read at the pace a recovery answer is
+        /// (<see cref="FrostPeerKeyBackup.MinAnswerBytesPerSecond"/>), or its connection is closed. The server's own minimum, a few
+        /// hundred bytes a second, gives an answer of a few megabytes written at once hours, and a caller that does not read it
+        /// held a place and the answer's memory for all of them. Validators read it in seconds.
+        /// </summary>
+        internal static void PaceCeremonyAnswer(HttpContext context)
+        {
+            if (context.Features.Get<Microsoft.AspNetCore.Server.Kestrel.Core.Features.IHttpMinResponseDataRateFeature>() is { } answerPace)
+                answerPace.MinDataRate = new Microsoft.AspNetCore.Server.Kestrel.Core.MinDataRate(FrostPeerKeyBackup.MinAnswerBytesPerSecond, FrostPeerKeyBackup.AnswerStallGrace);
+        }
+
+        /// <summary>
+        /// The longest an answer of <paramref name="bytes"/> carrying a key ceremony's data is held, however it is read: twice what
+        /// the pace asked of it gives (<see cref="PaceCeremonyAnswer"/>), and its grace. The server times a connection's writes
+        /// together, so answers sent on the same connection before this one gave it their time too; this limit is its own.
+        /// </summary>
+        internal static TimeSpan CeremonyAnswerHoldLimit(long bytes) =>
+            FrostPeerKeyBackup.AnswerStallGrace + TimeSpan.FromSeconds(2.0 * bytes / Math.Max(1, FrostPeerKeyBackup.MinAnswerBytesPerSecond));
+
+        /// <summary>Writes an answer carrying a key ceremony's data, paced, and closes the connection if it is not read within its hold limit.</summary>
+        internal static async Task WriteCeremonyAnswerAsync(HttpContext context, string answer)
+        {
+            PaceCeremonyAnswer(context);
+            using var heldTooLong = new CancellationTokenSource(CeremonyAnswerHoldLimit(System.Text.Encoding.UTF8.GetByteCount(answer)));
+            using var closeAtLimit = heldTooLong.Token.Register(() => { try { context.Abort(); } catch { } });
+            await context.Response.WriteAsync(answer);
+        }
+
+        /// <summary>
         /// TM-K2: whether a read of a held session's round data is refused (and answered 403). From the signed-start height it
         /// must be signed by one of <paramref name="allowed"/> (FrostReadAuth); a caller with no such signature is banned for
         /// good, which leaves validator and caster addresses alone. Below the height every read is answered, as before.
@@ -4994,8 +5044,18 @@ namespace VerifiedXCore.Bitcoin.FROST
         }
 
         /// <summary>The gate, taken within <paramref name="wait"/> and released when the result is disposed; null when not taken.</summary>
-        internal static async Task<IDisposable?> HoldGate(SemaphoreSlim gate, TimeSpan wait) =>
-            await gate.WaitAsync(wait) ? new GateRelease(gate) : null;
+        internal static async Task<IDisposable?> HoldGate(SemaphoreSlim gate, TimeSpan wait, CancellationToken ended = default) =>
+            await TakeGate(gate, wait, ended) ? new GateRelease(gate) : null;
+
+        /// <summary>
+        /// Whether <paramref name="gate"/> was taken within <paramref name="wait"/>; false at once when <paramref name="ended"/> fires
+        /// (the request was ended, by its caller or with its ceremony): it does not wait on, holding what it read.
+        /// </summary>
+        internal static async Task<bool> TakeGate(SemaphoreSlim gate, TimeSpan wait, CancellationToken ended)
+        {
+            try { return await gate.WaitAsync(wait, ended); }
+            catch (OperationCanceledException) when (ended.IsCancellationRequested) { return false; }
+        }
 
         private sealed class GateRelease : IDisposable
         {

@@ -27,7 +27,8 @@ namespace VerifiedXCore.Bitcoin.FROST
     /// batches), one at a time for the ceremony and <see cref="SignedBodiesPerLeaderAtOnce"/> over all of a leader's
     /// ceremonies.</item>
     /// <item>The body is counted in the memory the session has had since its start (FrostSessionStorage.MakeRoomForDkgState), and
-    /// not in the room other callers' bodies share: no other ceremony's body or data can leave it none.</item>
+    /// not in the room other callers' bodies share: no other ceremony's body or data can leave it none. A ceremony given up
+    /// or replaced while its body is read ends the request, so the body is never held outside that memory.</item>
     /// <item>A ceremony whose start its owner signed alone (a web wallet's, below the height) names no key that could sign
     /// the headers: its bodies are read as any other caller's, as before.</item>
     /// <item>A signature that does not verify is counted with the sender's network (FrostSignatureChecks), never another's;
@@ -122,19 +123,23 @@ namespace VerifiedXCore.Bitcoin.FROST
             private readonly PostState _state;
             private readonly string _leader;
             private FrostSessionStorage.DkgRoom? _room;
+            private CancellationTokenRegistration _endsWithCeremony;
             private int _done;
 
             /// <param name="leader">The leader of the signed post.</param>
-            internal Admitted(PostState state, string leader, FrostSessionStorage.DkgRoom? room)
+            /// <param name="endsWithCeremony">Ends the request when its ceremony is given up or no longer kept here.</param>
+            internal Admitted(PostState state, string leader, FrostSessionStorage.DkgRoom? room, CancellationTokenRegistration endsWithCeremony = default)
             {
                 _state = state;
                 _leader = leader;
                 _room = room;
+                _endsWithCeremony = endsWithCeremony;
             }
 
             public void Dispose()
             {
                 if (Interlocked.Exchange(ref _done, 1) == 1) return;
+                _endsWithCeremony.Dispose();
                 lock (_state) _state.SignedReading = false;
                 LeaveLeader(_leader);
                 _room?.Dispose();
@@ -252,7 +257,9 @@ namespace VerifiedXCore.Bitcoin.FROST
                 LeaveLeader(leader);
                 return new Outcome(StatusCodes.Status503ServiceUnavailable, full, null);
             }
-            return new Outcome(0, null, new Admitted(state, leader, room));
+            // The body is counted in the ceremony's memory only while the ceremony is kept: given up (its leader's abort) or
+            // replaced, it is counted nowhere, so the request ends with it and what was read of the body is let go.
+            return new Outcome(0, null, new Admitted(state, leader, room, session.OnEnd(context.Abort)));
         }
 
         /// <summary>The answer to a post for a ceremony this validator has finished, or reported a share in.</summary>
