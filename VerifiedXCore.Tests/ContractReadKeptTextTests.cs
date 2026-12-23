@@ -820,6 +820,77 @@ namespace VerifiedXCore.Tests
             Assert.Null(VBTCContractV2.GetContract(uid));
         }
 
+        // ── A vault's record is filled from the chain's vault, never from the wallet's copy ───────────────────────
+
+        /// <summary>
+        /// Another contract whose code gives the vault's id (it reads the clock and names an address of its own): the wallet's
+        /// copy under that id, as a catch-up that read it after the chosen second would leave it.
+        /// </summary>
+        private static string ContractGivingTheVaultsId(string vaultUid) =>
+            NEW29_ContractCodeTests.WithCode(VbtcTestContracts.VaultContractData(vaultUid, "xSender", "tb1qattacker"), "var passed = dateProc(\"5\")");
+
+        /// <summary>
+        /// The chain holds a real vault; the wallet's copy under its id is another contract's. On each route that makes the vault's
+        /// record, the record says what the chain's vault says (its deposit address), not what the copy does.
+        /// </summary>
+        [Theory]
+        [InlineData("received transfer")]
+        [InlineData("reserve received transfer")]
+        [InlineData("restore")]
+        [InlineData("restore balance pass")]
+        [InlineData("backfill")]
+        [InlineData("claims brought in line")]
+        [InlineData("backfill refills a record made from the copy")]
+        public async Task AVaultsRecord_IsFilledFromTheChainsVault_NotFromAWalletCopyOfAnotherContract(string route)
+        {
+            Globals.PathAuditRulesHeight = 0;
+            var uid = NewUid();
+            var body = Vault(uid);
+            var copy = ContractGivingTheVaultsId(uid);
+            Assert.Equal(uid, SmartContractMain.GenerateSmartContractInMemory(copy)!.SmartContractUID);
+            var reserve = new ReserveAccount { Address = "xRBX" + Guid.NewGuid().ToString("N")[..30] };
+            switch (route)
+            {
+                case "received transfer":
+                    State(uid, body, _owner.Address); HoldCopy(copy);
+                    await BlockTransactionValidatorService.ProcessIncomingTransactions(Transfer(_owner.Address, uid, body), new Account { Address = _owner.Address }, 500);
+                    break;
+                case "reserve received transfer":
+                    State(uid, body, reserve.Address); HoldCopy(copy);
+                    await BlockTransactionValidatorService.ProcessIncomingReserveTransactions(Transfer(reserve.Address, uid, body), reserve, 500);
+                    break;
+                case "restore":
+                    LocalOwner(); State(uid, body, _owner.Address); HoldCopy(copy);
+                    await AccountData.RestoreSmartContractsForAddress(_owner.Address, onlyMissing: true);
+                    break;
+                case "restore balance pass":
+                    LocalOwner(); State(uid, body, "xSomeoneElse", creditTo: 1.5M); HoldCopy(copy);
+                    await AccountData.RestoreSmartContractsForAddress(_owner.Address, onlyMissing: true);
+                    break;
+                case "backfill":
+                    LocalOwner(); State(uid, body, _owner.Address); HoldCopy(copy);
+                    await VerifiedXCore.Bitcoin.Services.VBTCService.BackfillLocalVBTCContracts();
+                    break;
+                case "claims brought in line":
+                {
+                    LocalOwner(); State(uid, body, _owner.Address); HoldCopy(copy);
+                    var keep = typeof(BlockTransactionValidatorService).Assembly.GetType("VerifiedXCore.Services.WalletContractWork")!
+                        .GetMethod("KeepVaultRecordAsync", BindingFlags.NonPublic | BindingFlags.Static)!;
+                    await (Task)keep.Invoke(null, new object[] { _owner.Address, uid })!;
+                    break;
+                }
+                case "backfill refills a record made from the copy":
+                    LocalOwner(); State(uid, body, _owner.Address); HoldCopy(copy);
+                    await VBTCContractV2.SaveSmartContract(SmartContractMain.GenerateSmartContractInMemory(copy)!, null, _owner.Address); // as before the fix
+                    Assert.Equal("tb1qattacker", VBTCContractV2.GetContract(uid)!.DepositAddress);
+                    await VerifiedXCore.Bitcoin.Services.VBTCService.BackfillLocalVBTCContracts();
+                    break;
+                default: throw new ArgumentOutOfRangeException(nameof(route));
+            }
+
+            Assert.Equal("tb1qfixture", VBTCContractV2.GetContract(uid)?.DepositAddress);
+        }
+
         [Fact]
         public async Task AReceivedVault_StillKeepsItsVaultRecord()
         {

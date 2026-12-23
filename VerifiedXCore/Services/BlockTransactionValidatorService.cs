@@ -365,7 +365,7 @@ namespace VerifiedXCore.Services
                                             }
                                         }
 
-                                        if (sc?.Features?.Exists(x => x.FeatureName == FeatureName.TokenizationV2) == true && VerifiedXCore.Bitcoin.Services.VBTCService.WalletMayCreateVaultRecord(scUID))
+                                        if (sc?.Features?.Exists(x => x.FeatureName == FeatureName.TokenizationV2) == true && VerifiedXCore.Bitcoin.Services.VBTCService.ChainVaultForRecord(scUID) is { } chainVault)
                                         {
                                             // Ensure the local vBTC V2 record exists for the recipient (insert-only;
                                             // existing rows get owner-synced by StateData.TransferSmartContract).
@@ -378,7 +378,9 @@ namespace VerifiedXCore.Services
                                             // later one may have moved the contract on.
                                             var vbtcLocalOwner = SmartContractStateTrei.GetSmartContractState(scUID)?.OwnerAddress
                                                 ?? (tx.FromAddress.StartsWith("xRBX") ? tx.FromAddress : tx.ToAddress);
-                                            await VBTCContractV2.SaveSmartContract(sc, null, vbtcLocalOwner);
+                                            // Filled from the vault as the chain has it, not from this wallet's copy: a copy can be of
+                                            // another contract whose code gave this id.
+                                            await VBTCContractV2.SaveSmartContract(chainVault, null, vbtcLocalOwner);
                                             // vBTC V2 default-asset mode: associate the local default logo; no beacon download needed.
                                             if (Globals.VBTCDefaultAssetOnly)
                                                 await NFTAssetFileUtility.AssociateDefaultVBTCLogo(scUID);
@@ -1984,7 +1986,7 @@ namespace VerifiedXCore.Services
                                             }
                                         }
 
-                                        if (sc?.Features?.Exists(x => x.FeatureName == FeatureName.TokenizationV2) == true && VerifiedXCore.Bitcoin.Services.VBTCService.WalletMayCreateVaultRecord(scUID))
+                                        if (sc?.Features?.Exists(x => x.FeatureName == FeatureName.TokenizationV2) == true && VerifiedXCore.Bitcoin.Services.VBTCService.ChainVaultForRecord(scUID) is { } chainVault)
                                         {
                                             // Ensure the local vBTC V2 record exists for the recipient (insert-only;
                                             // existing rows get owner-synced by StateData.TransferSmartContract).
@@ -1997,7 +1999,9 @@ namespace VerifiedXCore.Services
                                             // later one may have moved the contract on.
                                             var vbtcLocalOwner = SmartContractStateTrei.GetSmartContractState(scUID)?.OwnerAddress
                                                 ?? (tx.FromAddress.StartsWith("xRBX") ? tx.FromAddress : tx.ToAddress);
-                                            await VBTCContractV2.SaveSmartContract(sc, null, vbtcLocalOwner);
+                                            // Filled from the vault as the chain has it, not from this wallet's copy: a copy can be of
+                                            // another contract whose code gave this id.
+                                            await VBTCContractV2.SaveSmartContract(chainVault, null, vbtcLocalOwner);
                                             // vBTC V2 default-asset mode: associate the local default logo; no beacon download needed.
                                             if (Globals.VBTCDefaultAssetOnly)
                                                 await NFTAssetFileUtility.AssociateDefaultVBTCLogo(scUID);

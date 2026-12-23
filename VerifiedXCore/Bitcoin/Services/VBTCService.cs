@@ -328,19 +328,33 @@ namespace VerifiedXCore.Bitcoin.Services
             !string.IsNullOrEmpty(scUID) && WalletMayCreateVaultRecord(scUID, SmartContractStateTrei.GetSmartContractHeader(scUID)?.ContractData);
 
         /// <summary><see cref="WalletMayCreateVaultRecord(string?)"/> for a contract whose stored code the caller has.</summary>
-        public static bool WalletMayCreateVaultRecord(string? scUID, string? contractData)
+        public static bool WalletMayCreateVaultRecord(string? scUID, string? contractData) => ChainVaultForRecord(scUID, contractData) != null;
+
+        /// <summary>
+        /// The vault a wallet record is filled from: the chain's own code for <paramref name="scUID"/>, read within the wallet's
+        /// budget, when the chain reads it as a vault (<see cref="WalletMayCreateVaultRecord(string?, string?)"/>) and it names
+        /// that id; null otherwise. Never the wallet's own copy, which can be of another contract whose code gave this id.
+        /// </summary>
+        public static SmartContractMain? ChainVaultForRecord(string? scUID) =>
+            string.IsNullOrEmpty(scUID) ? null : ChainVaultForRecord(scUID, SmartContractStateTrei.GetSmartContractHeader(scUID)?.ContractData);
+
+        /// <summary><see cref="ChainVaultForRecord(string?)"/> for a contract whose stored code (the chain's) the caller has.</summary>
+        public static SmartContractMain? ChainVaultForRecord(string? scUID, string? contractData)
         {
-            if (string.IsNullOrEmpty(scUID) || string.IsNullOrEmpty(contractData)) return false;
+            if (string.IsNullOrEmpty(scUID) || string.IsNullOrEmpty(contractData)) return null;
             try
             {
                 using var scope = VerifiedXCore.Trillium.ContractReadScope.IsOpen ? null : VerifiedXCore.Trillium.ContractReadScope.Begin(RuleHeight);
-                return IsVbtcV2Contract(new SmartContractStateTrei { SmartContractUID = scUID, ContractData = contractData });
+                if (!IsVbtcV2Contract(new SmartContractStateTrei { SmartContractUID = scUID, ContractData = contractData })) return null;
+                var vault = SmartContractMain.GenerateSmartContractInMemory(contractData);
+                return vault != null && string.Equals(vault.SmartContractUID, scUID, StringComparison.Ordinal)
+                    && vault.Features?.Exists(f => f != null && f.FeatureName == FeatureName.TokenizationV2) == true ? vault : null;
             }
             catch (Exception ex)
             {
                 ErrorLogUtility.LogError($"Could not tell whether contract {scUID} is a vault; no wallet record is made for it now: {ex.Message}",
                     "VBTCService.WalletMayCreateVaultRecord()");
-                return false;
+                return null;
             }
         }
 
@@ -374,6 +388,19 @@ namespace VerifiedXCore.Bitcoin.Services
         /// the record holds nothing this node alone has (withdrawal history or an open withdrawal, the FROST package, the
         /// creating transaction), which nothing could bring back.
         /// </summary>
+        /// <summary>Whether a wallet record says what the chain's vault says of itself: its deposit address, key, proof and S3C setting.</summary>
+        private static bool RecordMatchesVault(VBTCContractV2 record, SmartContractMain vault)
+        {
+            var feature = vault.Features?.FirstOrDefault(f => f != null && f.FeatureName == FeatureName.TokenizationV2)?.FeatureFeatures;
+            var tknz = feature as TokenizationV2Feature
+                ?? (feature == null ? null : Newtonsoft.Json.JsonConvert.DeserializeObject<TokenizationV2Feature>(feature.ToString() ?? ""));
+            return tknz != null
+                && string.Equals(record.DepositAddress, tknz.DepositAddress, StringComparison.Ordinal)
+                && string.Equals(record.FrostGroupPublicKey, tknz.FrostGroupPublicKey, StringComparison.Ordinal)
+                && string.Equals(record.DKGProof, tknz.DKGProof, StringComparison.Ordinal)
+                && record.IsS3C == tknz.IsS3C;
+        }
+
         private static bool RecordMayBeRemoved(VBTCContractV2? record, string contractData)
         {
             if (record == null) return false;
@@ -4367,6 +4394,21 @@ namespace VerifiedXCore.Bitcoin.Services
                                     SCLogUtility.Log($"VBTC-TRACE [6-Backfill]: KEPT (not-a-vault-on-chain, but the answer is not certain or the record holds this node's own data) — SCUID: {scState.SmartContractUID}", "VBTCService.BackfillLocalVBTCContracts()");
                                 continue;
                             }
+                            // A record filled from another contract (a wallet copy whose code gave this vault's id) is filled again
+                            // from the vault as the chain has it, when it holds nothing of this node's own.
+                            if (!string.IsNullOrEmpty(chainCode) && ChainVaultForRecord(scState.SmartContractUID, chainCode) is { } heldVault
+                                && VBTCContractV2.GetContract(scState.SmartContractUID) is { } held && !RecordMatchesVault(held, heldVault))
+                            {
+                                if (RecordMayBeRemoved(held, chainCode))
+                                {
+                                    VBTCContractV2.DeleteContract(scState.SmartContractUID);
+                                    await VBTCContractV2.SaveSmartContract(heldVault, null, held.OwnerAddress);
+                                    SCLogUtility.Log($"VBTC-TRACE [6-Backfill]: REFILLED (record differed from the chain's vault) — SCUID: {scState.SmartContractUID}", "VBTCService.BackfillLocalVBTCContracts()");
+                                }
+                                else
+                                    SCLogUtility.Log($"VBTC-TRACE [6-Backfill]: KEPT (record differs from the chain's vault, but holds this node's own data) — SCUID: {scState.SmartContractUID}", "VBTCService.BackfillLocalVBTCContracts()");
+                                continue;
+                            }
                             skippedExisting++;
                             SCLogUtility.Log($"VBTC-TRACE [6-Backfill]: SKIP (already-exists) — SCUID: {scState.SmartContractUID}", "VBTCService.BackfillLocalVBTCContracts()");
                             continue; // record already present; logo handled by the startup logo sweep
@@ -4398,7 +4440,9 @@ namespace VerifiedXCore.Bitcoin.Services
                             continue;
                         }
 
-                        if (!WalletMayCreateVaultRecord(scState.SmartContractUID, scState.ContractData))
+                        // The record is filled from the vault as the chain has it, not from this wallet's copy, which can be of
+                        // another contract whose code gave this id.
+                        if (ChainVaultForRecord(scState.SmartContractUID, scState.ContractData) is not { } chainVault)
                         {
                             SCLogUtility.Log($"VBTC-TRACE [6-Backfill]: SKIP (not-a-vault-on-chain) — SCUID: {scState.SmartContractUID}", "VBTCService.BackfillLocalVBTCContracts()");
                             continue;
@@ -4408,14 +4452,14 @@ namespace VerifiedXCore.Bitcoin.Services
 
                         if (isLocalOwner)
                         {
-                            await VBTCContractV2.SaveSmartContract(scMain, null, scState.OwnerAddress);
+                            await VBTCContractV2.SaveSmartContract(chainVault, null, scState.OwnerAddress);
                         }
                         else
                         {
                             // FIND-001: the holder param is deliberately ignored — this creates
                             // the single canonical record (owner = minter); balances live in the
                             // state trei, so which local address triggered the backfill is moot.
-                            await VBTCContractV2.SaveSmartContractTransfer(scMain, localAddresses.First());
+                            await VBTCContractV2.SaveSmartContractTransfer(chainVault, localAddresses.First());
                         }
 
                         if (Globals.VBTCDefaultAssetOnly)
