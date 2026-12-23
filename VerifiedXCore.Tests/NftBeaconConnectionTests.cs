@@ -401,6 +401,68 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task ANegotiateAnswerMovingToHttpsOnTheSameHost_LeavesNoConnectionOpen()
+        {
+            // A beacon written over a plain socket: an HTTP request gets a negotiate answer naming the same host and port over
+            // https; a connection opened for TLS is held, never answered.
+            var listener = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            var open = 0;
+            var tlsAttempts = 0;
+            using var stop = new CancellationTokenSource();
+            var serve = Task.Run(async () =>
+            {
+                while (!stop.IsCancellationRequested)
+                {
+                    var socket = await listener.AcceptSocketAsync(stop.Token);
+                    Interlocked.Increment(ref open);
+                    _ = Task.Run(async () =>
+                    {
+                        using (socket)
+                        {
+                            try
+                            {
+                                var buffer = new byte[8192];
+                                var n = await socket.ReceiveAsync(buffer, System.Net.Sockets.SocketFlags.None);
+                                if (n > 0 && buffer[0] == 0x16)
+                                {
+                                    // A TLS handshake begun: held, read until the node closes it.
+                                    Interlocked.Increment(ref tlsAttempts);
+                                    while (await socket.ReceiveAsync(buffer, System.Net.Sockets.SocketFlags.None) > 0) { }
+                                }
+                                else if (n > 0)
+                                {
+                                    var body = "{\"url\":\"https://127.0.0.1:" + port + "/beacon\"}";
+                                    await socket.SendAsync(System.Text.Encoding.ASCII.GetBytes(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + body.Length + "\r\nConnection: close\r\n\r\n" + body),
+                                        System.Net.Sockets.SocketFlags.None);
+                                    while (await socket.ReceiveAsync(buffer, System.Net.Sockets.SocketFlags.None) > 0) { }
+                                }
+                            }
+                            catch { }
+                        }
+                        Interlocked.Decrement(ref open);
+                    });
+                }
+            });
+            try
+            {
+                Assert.False(await P2PClient.ConnectBeacon_New($"http://{Host}:{port}/beacon", FakeBeacon.BeaconAt(Host), "n", "y"));
+
+                await FakeBeacon.Until(() => Volatile.Read(ref open) == 0, TimeSpan.FromSeconds(8));
+                Assert.Equal(0, Volatile.Read(ref open));
+                Assert.Equal(0, Volatile.Read(ref tlsAttempts));
+            }
+            finally
+            {
+                stop.Cancel();
+                listener.Stop();
+                try { await serve; } catch { }
+            }
+        }
+
+        [Fact]
         public async Task ABeaconThatSendsLittle_KeepsAnUploadsConnection()
         {
             _beacon.PushMessages = 20;

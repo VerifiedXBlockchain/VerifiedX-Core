@@ -254,7 +254,14 @@ namespace VerifiedXCore.Utilities
         private static bool SameHost(Uri? a, Uri b) =>
             a != null && a.Port == b.Port && string.Equals(a.IdnHost, b.IdnHost, StringComparison.OrdinalIgnoreCase);
 
-        /// <summary>Sends a hub connection's HTTP requests to the hub's host and nowhere else.</summary>
+        /// <summary>
+        /// Whether a request, or the socket opened for one, keeps the hub's scheme: http stays http (ws), https stays https
+        /// (wss). A hub connection is not moved from one to the other by an answer it gets.
+        /// </summary>
+        private static bool SameScheme(Uri? a, Uri hub) =>
+            a != null && (a.Scheme is "https" or "wss") == (hub.Scheme is "https" or "wss");
+
+        /// <summary>Sends a hub connection's HTTP requests to the hub's host, on the hub's scheme, and nowhere else.</summary>
         private sealed class HubHostOnly : DelegatingHandler
         {
             private readonly Uri _hub;
@@ -262,7 +269,7 @@ namespace VerifiedXCore.Utilities
             public HubHostOnly(Uri hub, HttpMessageHandler inner) : base(inner) => _hub = hub;
 
             protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
-                SameHost(request.RequestUri, _hub)
+                SameHost(request.RequestUri, _hub) && SameScheme(request.RequestUri, _hub)
                     ? base.SendAsync(request, cancellationToken)
                     : throw new HttpRequestException($"A hub connection stays at {_hub.Authority}; it is not moved to {request.RequestUri?.Authority}.");
         }
@@ -276,7 +283,7 @@ namespace VerifiedXCore.Utilities
         /// </summary>
         internal static async ValueTask<WebSocket> OpenSocketAsync(Uri uri, Uri hub, IDictionary<string, string> headers, bool refuseLocalOnly, CancellationToken cancel)
         {
-            if (!SameHost(uri, hub))
+            if (!SameHost(uri, hub) || !SameScheme(uri, hub))
                 throw new WebSocketException(WebSocketError.Faulted, $"A hub connection stays at {hub.Authority}; it is not moved to {uri.Authority}.");
 
             var handler = refuseLocalOnly ? BeaconClient.NewBeaconHandler() : new SocketsHttpHandler { AllowAutoRedirect = false };
