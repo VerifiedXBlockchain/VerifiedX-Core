@@ -42,12 +42,19 @@ namespace VerifiedXCore.Tests
         {
             SmartContractMain.SmartContractData.CreateForTests = null;
             WalletContractWork.MostWaiting = _priorMost;
-            // Bounded: a piece that never ends fails this test instead of holding the whole run.
-            if (!Drained().Wait(DrainLimit))
-                throw new TimeoutException($"The wallet's contract work did not drain within {DrainLimit}.");
-            Globals.IgnoreIncomingNFTs = _priorIgnoreNfts;
-            Globals.NFTTimeout = _priorTimeout;
-            base.Dispose();
+            try
+            {
+                // Bounded: a piece that never ends fails this test instead of holding the whole run.
+                if (!Drained().Wait(DrainLimit))
+                    throw new TimeoutException($"The wallet's contract work did not drain within {DrainLimit}.");
+            }
+            finally
+            {
+                // Also after a timeout: later tests start from the settings and the store this one found.
+                Globals.IgnoreIncomingNFTs = _priorIgnoreNfts;
+                Globals.NFTTimeout = _priorTimeout;
+                base.Dispose();
+            }
         }
 
         /// <summary>How long a test waits for the wallet's work to drain before it fails.</summary>
