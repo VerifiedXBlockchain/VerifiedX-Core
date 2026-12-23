@@ -209,6 +209,40 @@ namespace VerifiedXCore.Tests
             Assert.False((await TransactionValidatorService.VerifyTX(nine)).Item1);                                 // and at admission
         }
 
+        /// <summary>
+        /// Every string tried as contract code counts, one that is no base64 and one that does not unpack too: a transaction
+        /// holds over a thousand, and each is tried by every node. A block holds only so many, and the producer makes no other.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task StringsThatAreNoCode_CountForEach_FromTheHeight(bool base64)
+        {
+            await Start();
+            Globals.MaxBlockContractReadWork = 2_500_000;
+            const int strings = 1_000;
+            var next = 0;
+            VfxTx[] Payments() => Enumerable.Range(0, 3).Select(_ => PaymentCarrying(Casters[0], Casters[1],
+                Enumerable.Range(0, strings).Select(_ => base64 ? Convert.ToBase64String(BitConverter.GetBytes(++next).Take(3).ToArray()) : "!" + ++next).ToArray())).ToArray();
+            var (tip, now, payments) = (Tip, TimeUtil.GetTime(), Payments());
+
+            Globals.ContractTextReadCountHeight = tip + 2;
+            Assert.Equal(0, await CountedInABlock(tip + 1, now, payments[0]));
+            Assert.True(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null, payments)), false));
+            Assert.Equal(tip + 1, Tip);
+
+            payments = Payments();
+            var units = await CountedInABlock(tip + 2, now, payments[0]);
+            Assert.Equal(LedgerIntegrityRules.CarriedBodyReads * strings * ContractReadWork.EachBodyUnits, units);
+            Assert.Equal(units, CountedByTheProducer(payments[0], tip + 2, now));
+            Assert.False(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null, payments)), false));
+            Assert.Equal(tip + 1, Tip);
+            var chosen = LedgerIntegrityRules.WithinContractReadBudget(payments.ToList(), tip + 2, now);
+            Assert.Equal(2, chosen.Count);
+            Assert.True(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null, chosen.ToArray())), false));
+            Assert.Equal(tip + 2, Tip);
+        }
+
         // ── Stored bodies ───────────────────────────────────────────────────────────────────────────────────────
 
         /// <summary>

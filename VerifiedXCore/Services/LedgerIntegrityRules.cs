@@ -1454,12 +1454,14 @@ namespace VerifiedXCore.Services
         private static BodyFacts ParseFacts(string body)
         {
             TimelessParses++;
+            byte[]? packed = null;
             long? textUnits = null;
             BodyFacts All(string why, bool neverRuns = true) =>
-                new(why, why, why, textUnits ?? VerifiedXCore.Trillium.ContractReadWork.UnpackUnits(body, SmartContractUtility.MaxDecompressedContractBytes), neverRuns);
+                new(why, why, why, textUnits ?? VerifiedXCore.Trillium.ContractReadWork.UnpackUnits(packed, SmartContractUtility.MaxDecompressedContractBytes), neverRuns);
             try
             {
-                var text = System.Text.Encoding.Unicode.GetString(SmartContractUtility.Decompress(Convert.FromBase64String(body)));
+                packed = Convert.FromBase64String(body);
+                var text = System.Text.Encoding.Unicode.GetString(SmartContractUtility.Decompress(packed));
                 var length = VerifiedXCore.Trillium.ContractReadWork.TextUnits(text);
                 textUnits = length;
                 if (text.TrimStart().StartsWith("#", StringComparison.Ordinal)) return All("it is a console command, not code");
@@ -1618,19 +1620,23 @@ namespace VerifiedXCore.Services
             foreach (var body in everySpelling ? CarriedContractBodies(tx?.Data) : CarriedContractBodiesBeforeKeySpelling(tx?.Data))
             {
                 string text;
-                byte[]? unpacked;
+                byte[]? packed = null, unpacked;
                 // The fee is on the packed body: under the limits it is unpacked no further than the most characters it
                 // may have (two bytes each), so a small transaction cannot make every node unpack and read megabytes.
-                try { unpacked = limits ? SmartContractUtility.DecompressAtMost(Convert.FromBase64String(body), 2 * MaxContractBodyChars) : SmartContractUtility.Decompress(Convert.FromBase64String(body)); }
+                try
+                {
+                    packed = Convert.FromBase64String(body);
+                    unpacked = limits ? SmartContractUtility.DecompressAtMost(packed, 2 * MaxContractBodyChars) : SmartContractUtility.Decompress(packed);
+                }
                 catch // not a contract body: nothing ever runs it, but every reader unpacks it as far as this did
                 {
-                    counted.AddText(VerifiedXCore.Trillium.ContractReadWork.UnpackUnits(body, 2 * MaxContractBodyChars));
+                    counted.AddText(VerifiedXCore.Trillium.ContractReadWork.UnpackUnits(packed, 2 * MaxContractBodyChars));
                     if (OverRoom() is { } unpackedOverRoom) return unpackedOverRoom;
                     continue;
                 }
                 if (unpacked == null)
                 {
-                    counted.AddText(VerifiedXCore.Trillium.ContractReadWork.UnpackUnits(body, 2 * MaxContractBodyChars));
+                    counted.AddText(VerifiedXCore.Trillium.ContractReadWork.UnpackUnits(packed, 2 * MaxContractBodyChars));
                     return $"Contract code is too large: more than {MaxContractBodyChars} characters.";
                 }
                 text = System.Text.Encoding.Unicode.GetString(unpacked);

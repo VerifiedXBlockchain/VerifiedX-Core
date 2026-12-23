@@ -145,13 +145,19 @@ namespace VerifiedXCore.Trillium
         public static long UnitsOf(long compileWork, long callWork, long steps) => Add(Add(compileWork, callWork / 16), steps);
 
         /// <summary>
-        /// What the length of a body costs its read, as units, on top of its compile work: one for every eight characters and
-        /// one for every line-break character (the parser keeps a record of each line). Counted from the text alone. A million
-        /// line breaks take about a tenth of a second a read, a million spaces a hundredth.
+        /// What each body costs its read, as units, however short it is and whatever is in it, text that is no code included: about
+        /// a twelfth of a millisecond, to decode it and, where that fails, to find out why. A transaction holds over a thousand.
+        /// </summary>
+        internal const long EachBodyUnits = 256;
+
+        /// <summary>
+        /// What the length of a body costs its read, as units, on top of its compile work: <see cref="EachBodyUnits"/>, one for
+        /// every eight characters and one for every line-break character (the parser keeps a record of each line). Counted from
+        /// the text alone. A million line breaks take about a tenth of a second a read, a million spaces a hundredth.
         /// </summary>
         internal static long TextUnits(string text)
         {
-            var units = text.Length / 8L;
+            var units = EachBodyUnits + text.Length / 8L;
             foreach (var c in text)
                 if (c == '\n' || c == '\r') units++;
             return units;
@@ -161,18 +167,14 @@ namespace VerifiedXCore.Trillium
         internal static long SyntaxErrorUnits(int errors) => 2L * errors;
 
         /// <summary>
-        /// What packed data that does not unpack costs its read, as units: one for every 128 bytes the most it can have
-        /// unpacked to before the fault was found (packed data grows at most 1,032 times, and no further than
-        /// <paramref name="most"/>), none for data that is not GZip, which is found at once. Taken from the packed length, so it
-        /// does not depend on where the unpacking library stopped.
+        /// What packed data that does not unpack costs its read, as units: <see cref="EachBodyUnits"/>, and one for every 128 bytes
+        /// the most it can have unpacked to before the fault was found (packed data grows at most 1,032 times, and no further than
+        /// <paramref name="most"/>), none of those for data that is not GZip, which is found at once, or for a string that is not
+        /// base64 (<paramref name="packed"/> null). Taken from the packed length, so it does not depend on where the unpacking
+        /// library stopped.
         /// </summary>
-        internal static long UnpackUnits(string packedBase64, long most)
-        {
-            byte[] packed;
-            try { packed = VerifiedXCore.Utilities.BoundedDecode.Base64(packedBase64, (int)Math.Min(int.MaxValue, most)); }
-            catch (FormatException) { return 0; }
-            return packed.Length > 2 && packed[0] == 0x1f && packed[1] == 0x8b ? Math.Min(most, packed.Length * 1_032L) / 128 : 0;
-        }
+        internal static long UnpackUnits(byte[]? packed, long most) =>
+            EachBodyUnits + (packed is { Length: > 2 } && packed[0] == 0x1f && packed[1] == 0x8b ? Math.Min(most, packed.Length * 1_032L) / 128 : 0);
 
         /// <summary>Adds a transaction's units to every scope open on this flow.</summary>
         internal static void Note(long units)
