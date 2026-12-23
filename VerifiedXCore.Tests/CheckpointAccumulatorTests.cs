@@ -412,8 +412,9 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// An update that fails after some of its writes were committed leaves no transaction open and the value marked as
-        /// updating: the next try builds it whole, and it is the one built from the state.
+        /// An update writes the kept elements in transactions of WritesPerCommit. One that fails part way keeps the batches it
+        /// committed and none of the one it had open, leaves no transaction open and the value marked as updating: the next
+        /// try, after the store is opened again, builds it whole, and it is the one built from the state.
         /// </summary>
         [Fact]
         public void AnUpdateThatFailsPartWay_LeavesNoTransactionOpen_AndTheNextTryBuildsTheValueWhole()
@@ -422,6 +423,9 @@ namespace VerifiedXCore.Tests
             At(Gate - 40, () => StateData.GetAccountStateTrei().InsertBulkSafe(Enumerable.Range(0, keys)
                 .Select(i => new AccountStateTrei { Key = $"xPart{i:D5}", Balance = 1M }).ToList()));
             Checkpoint(Gate);
+            System.Collections.Generic.Dictionary<string, byte[]> Kept() => DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.ElementsCollection)
+                .FindAll().Where(e => e["Key"].AsString.StartsWith("xPart")).ToDictionary(e => e["_id"].AsString, e => e["Hash"].AsBinary);
+            var keptAtGate = Kept();
             At(Gate + 3, () =>
             {
                 var rows = StateData.GetAccountStateTrei().Find(x => x.Key.StartsWith("xPart")).ToList();
@@ -434,12 +438,16 @@ namespace VerifiedXCore.Tests
             try { Assert.Throws<InvalidOperationException>(() => CheckpointCommitment.OnBlockStart(new Block { Height = Gate + 11 })); }
             finally { CheckpointAccumulator.KeyReadStepForTests = null; }
             Assert.Null(CheckpointCommitment.At(Gate + 10));
+            var written = Kept().Count(e => !e.Value.AsSpan().SequenceEqual(keptAtGate[e.Key]));
+            Assert.Equal(CheckpointAccumulator.WritesPerCommit, written);   // the first batch; the 99 writes of the open one are gone
 
             var db = DbContext.DB_BtcAttest;
             Assert.True(db.BeginTrans());                                   // none was left open on this thread
             db.Rollback();
             Assert.True(db.GetCollection(CheckpointAccumulator.MetaCollection).FindById(1)["Updating"].AsBoolean);
 
+            DbContext.CloseDB();                                            // a restart
+            DbContext.Initialize();
             var built = CheckpointAccumulator.BuiltWholeForTests;
             Checkpoint(Gate + 10);
             Assert.Equal(built + 1, CheckpointAccumulator.BuiltWholeForTests);
