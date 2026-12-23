@@ -166,7 +166,7 @@ namespace VerifiedXCore.Bitcoin.FROST
         }
 
         private const string NeedMet = "This ceremony has taken all the bodies of this step it needs.";
-        private const string BeingRead = "A body for this ceremony is being read; ask again.";
+        internal const string BeingRead = "A body for this ceremony is being read; ask again.";
 
         /// <summary>
         /// Judges a post to a key ceremony's Round 2 or share route whose body may be over
@@ -182,8 +182,9 @@ namespace VerifiedXCore.Bitcoin.FROST
             if (!FrostSessionStorage.DKGSessions.TryGetValue(post.SessionId, out var session) || session.IsAborted) return Unverified;
             // A start its owner signed alone (below the signed-start height) names no key to sign these: read as before.
             if (!session.LeaderSigned) return Unverified;
-            // Nothing more is taken for a finished ceremony, and no memory is counted for it: refused before any of it is read.
-            if (session.IsCompleted) return new Outcome(StatusCodes.Status409Conflict, Settled, null);
+            // Nothing more is taken for a finished ceremony, or one that reported a share, and no memory is counted for it: refused
+            // before any of it is read.
+            if (session.IsSettled) return new Outcome(StatusCodes.Status409Conflict, Settled, null);
             // Round 2 made here: the route answers what it made, but the body's shape is still read before the route runs
             // (BoundedJsonBodies), so the body is held like any other.
             var state = States.GetOrCreateValue(session);
@@ -230,6 +231,8 @@ namespace VerifiedXCore.Bitcoin.FROST
             lock (state)
             {
                 // Judged again with the place taken: a nonce is kept only for a post admitted, so a refused one keeps nothing.
+                // Settled since: it settles only while it holds this place (TakeReading), so not once this post has it.
+                if (session.IsSettled) return new Outcome(StatusCodes.Status409Conflict, Settled, null);
                 if (state.Nonces.Contains(nonce)) return new Outcome(StatusCodes.Status409Conflict, "This post was received before.", null);
                 if (state.Signed(post.Step) >= allowed) return new Outcome(StatusCodes.Status429TooManyRequests, NeedMet, null);
                 if (state.SignedReading) return new Outcome(StatusCodes.Status503ServiceUnavailable, BeingRead, null);
@@ -240,6 +243,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                     LeaderReading[leader] = reading + 1;
                 }
                 state.SignedReading = true;
+                context.Items[ReadingItem] = session;
                 state.Taken[post.Step] = state.Signed(post.Step) + 1;
                 state.Nonces.Add(nonce);
             }
@@ -251,6 +255,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                 lock (state)
                 {
                     state.SignedReading = false;
+                    context.Items.Remove(ReadingItem);
                     state.Taken[post.Step]--; // nothing was read
                     state.Nonces.Remove(nonce);
                 }
@@ -260,6 +265,42 @@ namespace VerifiedXCore.Bitcoin.FROST
             // The body is counted in the ceremony's memory only while the ceremony is kept: given up (its leader's abort) or
             // replaced, it is counted nowhere, so the request ends with it and what was read of the body is let go.
             return new Outcome(0, null, new Admitted(state, leader, room, session.OnEnd(context.Abort)));
+        }
+
+        /// <summary>Set on a request that holds its ceremony's one reading place (<see cref="PostState.SignedReading"/>) from its admission on.</summary>
+        private static readonly object ReadingItem = new();
+
+        /// <summary>
+        /// The ceremony's one reading place, for a share batch about to be answered: the ceremony may settle on it, finished or
+        /// with a share reported, and it settles only with no other body being read for it. A small batch, read without the
+        /// place, otherwise finished a ceremony whose large body was still being sent, and what was read of that one stayed in
+        /// memory for a ceremony that no longer holds a place. A batch admitted by <see cref="Check"/> has the place already.
+        /// Given back when disposed; null while another body has it, and the batch is asked for again (<see cref="BeingRead"/>).
+        /// </summary>
+        internal static IDisposable? TakeReading(HttpContext context, DKGSession session)
+        {
+            if (context.Items.TryGetValue(ReadingItem, out var of) && ReferenceEquals(of, session)) return NothingToGiveBack;
+            var state = States.GetOrCreateValue(session);
+            lock (state)
+            {
+                if (state.SignedReading) return null;
+                state.SignedReading = true;
+            }
+            return new Reading(state);
+        }
+
+        private static readonly IDisposable NothingToGiveBack = new Reading(null);
+
+        private sealed class Reading : IDisposable
+        {
+            private PostState? _state;
+            internal Reading(PostState? state) { _state = state; }
+
+            public void Dispose()
+            {
+                if (Interlocked.Exchange(ref _state, null) is not { } state) return;
+                lock (state) state.SignedReading = false;
+            }
         }
 
         /// <summary>The answer to a post for a ceremony this validator has finished, or reported a share in.</summary>

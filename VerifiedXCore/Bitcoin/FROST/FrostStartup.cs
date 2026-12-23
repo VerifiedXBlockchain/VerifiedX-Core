@@ -969,6 +969,10 @@ namespace VerifiedXCore.Bitcoin.FROST
                             {
                                 // A copy of this very start, sent at the same moment, may have been opened since the check above.
                                 if (await AnsweredAsAlreadyOpen()) return;
+                                // The one refusal its coordinator answers by coming back here with a new start, the fee paid: this one is
+                                // remembered, so that a copy of it does not take the place the fee was paid for.
+                                if (dkgLeaderRefusal.StartsWith(DkgPriorityFee.Marker, StringComparison.Ordinal))
+                                    FrostSessionStorage.NoteDkgStartAskedForFee(request.SessionId, dkgNow, request.LeaderAddress, contentSigner);
                                 LogUtility.Log($"[FROST] DKG start refused for leader {request.LeaderAddress} from {dkgSource}: {dkgLeaderRefusal}", "FrostStartup.DKGStart");
                                 context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new
@@ -1947,7 +1951,14 @@ namespace VerifiedXCore.Bitcoin.FROST
                         // The answer is made with the gate held and written once it is given back: a caller that does not read
                         // its answer would otherwise keep the gate, and the leader's request for this session's result would time out.
                         (int Status, string Answer) batchAnswer;
-                        try { batchAnswer = ShareBatchAnswer(session, sessionId, body, FrostSignatureChecks.OfHeldSession(context, session.StartRemoteIp, session)); }
+                        try
+                        {
+                            // The batch may settle the ceremony, which it does only with no other body being read for it.
+                            using var reading = FrostCeremonyPostAuth.TakeReading(context, session);
+                            batchAnswer = reading == null
+                                ? (StatusCodes.Status503ServiceUnavailable, JsonConvert.SerializeObject(new { Success = false, Message = FrostCeremonyPostAuth.BeingRead }))
+                                : ShareBatchAnswer(session, sessionId, body, FrostSignatureChecks.OfHeldSession(context, session.StartRemoteIp, session));
+                        }
                         finally { session.Gate.Release(); }
                         context.Response.StatusCode = batchAnswer.Status;
                         await context.Response.WriteAsync(batchAnswer.Answer);
@@ -2257,21 +2268,26 @@ namespace VerifiedXCore.Bitcoin.FROST
                             await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "SessionId, LeaderAddress and LeaderSignature are required" }));
                             return;
                         }
-                        if (!FrostSessionStorage.DKGSessions.TryGetValue(request.SessionId, out var session)
-                            || !string.Equals(session.LeaderAddress, request.LeaderAddress, StringComparison.Ordinal))
+                        if (FrostSessionStorage.DKGSessions.TryGetValue(request.SessionId, out var session)
+                            && !string.Equals(session.LeaderAddress, request.LeaderAddress, StringComparison.Ordinal)) session = null;
+                        // A start this validator refused for want of the priority fee holds nothing here, and is given up all the same:
+                        // its coordinator comes back with a new one once the fee is paid, and no copy of this one is taken after that.
+                        var refusedStartSigner = FrostSessionStorage.SignerOfDkgStartAskedForFee(request.SessionId, request.LeaderAddress);
+                        if (session == null && refusedStartSigner == null)
                         {
                             context.Response.StatusCode = StatusCodes.Status404NotFound;
                             await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "No session of this leader" }));
                             return;
                         }
                         // Signed by the leader, or by the coordinator a web wallet's owner delegated the ceremony to (the session's
-                        // content signer): that coordinator gives up its failed attempts as a leader does.
+                        // content signer, or the refused start's: a copy without the coordinator's signature may have opened the
+                        // session since): that coordinator gives up its failed attempts as a leader does.
                         var abortMessage = FrostDKGAbortRequest.Message(request.SessionId, request.LeaderAddress, request.Timestamp);
                         // Checked only while the sender's source has room, and counted there when it does not verify
                         // (FrostSignatureChecks).
                         // Every check is counted, a completed ceremony's too, and within the leader's count for the session; a copy
                         // of an abort that verified this minute is not checked again.
-                        var dkgAbortSource = FrostSignatureChecks.OfHeldSession(context, session.StartRemoteIp, session);
+                        var dkgAbortSource = session != null ? FrostSignatureChecks.OfHeldSession(context, session.StartRemoteIp, session) : FrostSignatureChecks.OfStartOrBackup(context);
                         var dkgAbortInDate = Math.Abs(TimeUtil.GetTime() - request.Timestamp) <= FrostSessionStorage.DKG_START_MAX_AGE_SECONDS;
                         var dkgAbortVerified = false;
                         string dkgAbortRefusal = "";
@@ -2279,8 +2295,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                         {
                             // The coordinator first when there is one (it is the one that gives up a delegated ceremony), and both
                             // under one place: an abort signed by the coordinator is never charged as a leader's that did not verify.
-                            var abortSigners = !string.IsNullOrEmpty(session.ContentSigner) && session.ContentSigner != request.LeaderAddress
-                                ? new[] { session.ContentSigner!, request.LeaderAddress } : new[] { request.LeaderAddress };
+                            var abortSigners = new[] { refusedStartSigner, session?.ContentSigner, request.LeaderAddress }
+                                .Where(s => !string.IsNullOrEmpty(s)).Select(s => s!).Distinct(StringComparer.Ordinal).ToArray();
                             dkgAbortVerified = FrostSignatureChecks.CheckedByAny(dkgAbortSource, abortSigners, abortMessage, request.LeaderSignature, out dkgAbortRefusal, "Invalid or old leader signature", session);
                         }
                         if (dkgAbortRefusal == FrostSignatureChecks.Busy)
@@ -2295,7 +2311,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                             await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "Invalid or old leader signature" }));
                             return;
                         }
-                        var aborted = FrostSessionStorage.AbortDkg(session);
+                        session ??= FrostSessionStorage.GiveUpDkgStartAskedForFee(request.SessionId, request.LeaderAddress);
+                        var aborted = session != null && FrostSessionStorage.AbortDkg(session);
                         if (aborted) LogUtility.Log($"[FROST] DKG session {request.SessionId} given up by its leader {request.LeaderAddress}.", "FrostStartup.DKGAbort");
                         context.Response.StatusCode = StatusCodes.Status200OK;
                         await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = true, Aborted = aborted }));

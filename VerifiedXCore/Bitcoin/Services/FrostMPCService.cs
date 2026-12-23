@@ -681,7 +681,9 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (attempt.Failed.Count > 0)
                 {
                     attempt.Error = $"{attempt.Failed.Count} of {validators.Count} validators did not join the key ceremony.";
-                    await AbortDkgAttempt(sessionId, leaderAddress, validators.Where(v => !attempt.Failed.ContainsKey(v.ValidatorAddress)), preSignedAuth);
+                    // Those that asked for the priority fee too: they may be asked again under a new start once it is paid, and by
+                    // then no copy of this one is taken there.
+                    await AbortDkgAttempt(sessionId, leaderAddress, validators.Where(v => !attempt.Failed.TryGetValue(v.ValidatorAddress, out var why) || why == PriorityFeeNeededFailure), preSignedAuth);
                     return attempt;
                 }
                 progressCallback?.Invoke(0, 10);
@@ -777,7 +779,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
                 await Task.WhenAll(validators.Where(v => InputValidationHelper.ValidateValidatorIPAddress(v.IPAddress, out _)).Select(async v =>
                 {
-                    try { await _httpClient.PostAsJsonAsync($"http://{v.IPAddress}:{Globals.FrostValidatorPort}/frost/dkg/abort", request, cts.Token); }
+                    // Asked again on a reset or a "busy" answer, within the same ten seconds.
+                    try { (await SendRetryingBusy(_httpClient, () => new HttpRequestMessage(HttpMethod.Post, $"http://{v.IPAddress}:{Globals.FrostValidatorPort}/frost/dkg/abort") { Content = JsonContent.Create(request) }, cancel: cts.Token)).Dispose(); }
                     catch { }
                 }));
             }

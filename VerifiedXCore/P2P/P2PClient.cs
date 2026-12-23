@@ -1958,6 +1958,7 @@ namespace VerifiedXCore.P2P
                                         SelfBeacon = false,
                                         SelfBeaconActive = false,
                                         BeaconLocator = beaconLocJson1.ToBase64(),
+                                        Learned = true,
                                     };
 
                                     beaconDb.InsertSafe(beacon1);
@@ -2044,6 +2045,7 @@ namespace VerifiedXCore.P2P
                                     SelfBeacon = false,
                                     SelfBeaconActive = false,
                                     BeaconLocator = beaconLocJson1.ToBase64(),
+                                    Learned = true,
                                 };
 
                                 beaconDb.InsertSafe(beacon1);
@@ -2119,6 +2121,7 @@ namespace VerifiedXCore.P2P
                                     SelfBeacon = false,
                                     SelfBeaconActive = false,
                                     BeaconLocator = beaconLocJson1.ToBase64(),
+                                    Learned = true,
                                 };
 
                                 beaconDb.InsertSafe(beacon1);
@@ -2191,6 +2194,7 @@ namespace VerifiedXCore.P2P
                                     SelfBeacon = false,
                                     SelfBeaconActive = false,
                                     BeaconLocator = beaconLocJson1.ToBase64(),
+                                    Learned = true,
                                 };
 
                                 beaconDb.InsertSafe(beacon1);

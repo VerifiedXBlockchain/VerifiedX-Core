@@ -633,6 +633,51 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A coin the block has fixed a request on is not counted among those a later try looks through, as a node that reads the
+        /// stopped withdrawals' coins again no longer finds it there. Here they are 1,000, one unit for each try, before the first
+        /// request takes one of them, and 999 after it: with a budget only just enough for the block, every request is tried on a
+        /// node that kept them and on one that did not.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task FromTheHeight_ACoinTheBlockTook_IsNotCountedByItsLaterTries_WhateverTheNodeKept(bool keeps)
+        {
+            var prior = (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, BtcWithdrawals.KeepTakeableAcrossFixesOffForTests, BtcWithdrawals.PinCoinReadBudgetForTests);
+            try
+            {
+                BtcAttestRules.StuckPinBlocksOverride = 40;
+                await Start();
+                Globals.VaultPinBudgetHeight = Globals.CoinsInValueOrderHeight = 0;
+                BtcWithdrawals.KeepTakeableAcrossFixesOffForTests = !keeps;
+                var vault = await CreateVault(H1 + 1, keyHolders: Signers);
+                await Deposit(vault.Script, 500_000_000);
+                await Mine(Request(vault.Uid, 0.001M, feeRate: 100));                                        // holds the only large coin, looked through too: it has stopped by then
+                StoppedWithdrawals(vault.Uid, 19, sats: 60_000, rate: 90, tag: "dear");                      // looked through, never taken: 950 coins
+                StoppedWithdrawals(vault.Uid, 1, sats: 30_000, rate: 1, tag: "cheap", coins: 49);
+                await AdvanceTo((Tip / BtcAttestRules.TakeRetryBlocks + 2) * BtcAttestRules.TakeRetryBlocks + 1);
+                var takes = Request(vault.Uid, 0.0001M, feeRate: 30);
+                var unpaid = Enumerable.Range(0, 61).Select(_ => Request(vault.Uid, 0.05M, feeRate: 20)).ToArray();
+                // The tries, the one fixed on one coin, the figures before and after it, and each of the 49 coins read once.
+                const int counts = 62 * BtcWithdrawals.PinTryCharge + BtcWithdrawals.PinFixCharge + BtcWithdrawals.PinCoinWriteCharge + 2 * BtcWithdrawals.PinVaultCharge + 49;
+                BtcWithdrawals.PinCoinReadBudgetForTests = counts;
+
+                var reads = BtcWithdrawals.PinnedSetReads;
+                await Apply(Tip + 1, new[] { takes }.Concat(unpaid).ToArray());
+                Assert.Equal(keeps ? 1 : 2, BtcWithdrawals.PinnedSetReads - reads);
+                Assert.Contains("cheap", BtcAttestStore.Coin(Assert.Single(Assert.Single(Row(takes, vault.Uid).Pins).Inputs))!.PinnedToRef);
+                Assert.Equal(counts, BtcWithdrawals.PinBudgetUsedForTests);
+                Assert.All(unpaid, r => Assert.Equal(VaultWithdrawalState.Waiting, Row(r, vault.Uid).State));
+                Assert.Empty(BtcAttestStore.WithdrawalsHeldByPinBudget());
+            }
+            finally
+            {
+                (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, BtcWithdrawals.KeepTakeableAcrossFixesOffForTests, BtcWithdrawals.PinCoinReadBudgetForTests) = prior;
+                BtcAttestRules.StuckPinBlocksOverride = null;
+            }
+        }
+
+        /// <summary>
         /// Requests of two vaults tried by turns, those of one fixed: a fix drops what is kept of both, and the figures of each are
         /// counted again at its next try. Those of a vault with no try between two fixes are not.
         /// </summary>
