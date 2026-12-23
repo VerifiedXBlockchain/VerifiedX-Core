@@ -272,9 +272,12 @@ namespace VerifiedXCore.Bitcoin.Services
             /// Of <see cref="Failed"/>: the validators whose fault is shown by what they themselves gave (a Round 1 commitment or
             /// Round 2 output that does not hold, a share shown bad or a good one reported bad, another key or package, a
             /// possession proof or attestation that does not verify, a registered key no share can be sealed to). Only these
-            /// are remembered across ceremonies: a refusal, a timeout or a reset can be anyone's doing.
+            /// are remembered across ceremonies from the first time: a refusal, a timeout or a reset can be anyone's doing
+            /// (<see cref="UnshownDkgFailures"/>).
             /// </summary>
             public readonly HashSet<string> Proven = new(StringComparer.Ordinal);
+            /// <summary>Every participant took the start: what failed this attempt failed a later step.</summary>
+            public bool Started;
             public string? Error;
             /// <summary>The hash of the start every participant opened its session with (reports are signed over it).</summary>
             public string? StartBodyHash;
@@ -370,10 +373,35 @@ namespace VerifiedXCore.Bitcoin.Services
         /// again: the mainnet validators that never finish failed every ceremony at its last step. Only a fault a
         /// participant's own output shows is remembered (<see cref="DkgAttempt.Proven"/>): a validator refusing for reasons
         /// it did not cause (its memory or room taken by others, another leader's ceremony, a tip a block apart) or one
-        /// request lost to a reset was left out of this coordinator's ceremonies for six hours.
+        /// request lost to a reset was left out of this coordinator's ceremonies for six hours. One that wastes one ceremony
+        /// after another without its output showing why is remembered too, from the second (<see cref="UnshownDkgFailures"/>).
         /// </summary>
         internal static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (long Until, string Reason)> RecentDkgFailures = new(StringComparer.Ordinal);
         public const long DkgFailureMemorySeconds = 6 * 3600;
+
+        /// <summary>
+        /// Participants that failed a ceremony coordinated by this node with nothing of theirs to show it (no commitment, no shares, no
+        /// answer): in how many ceremonies, and when last. Once can be anyone's doing. Never remembered, one that withheld its
+        /// commitment cost every ceremony an attempt, again and again. From the second, within a day of the one before, it is left
+        /// out as one shown at fault is (<see cref="RecentDkgFailures"/>), for <see cref="LeftOutAfter"/>, and like it comes back
+        /// before a ceremony falls short. A completed ceremony does not clear the count: one that fails every other time is known.
+        /// </summary>
+        internal static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (int Times, long Last)> UnshownDkgFailures = new(StringComparer.Ordinal);
+        /// <summary>How long after its last failure such a participant's count is kept.</summary>
+        public const long UnshownDkgFailureKeptSeconds = 24 * 3600;
+
+        /// <summary>How long a participant that failed <paramref name="times"/> ceremonies, unshown, is left out: an hour from the second, twice as long each time, <see cref="DkgFailureMemorySeconds"/> at most.</summary>
+        internal static long LeftOutAfter(int times) => times < 2 ? 0 : Math.Min(DkgFailureMemorySeconds, 3600L << Math.Min(times - 2, 3));
+
+        private static void NoteUnshownDkgFailure(string address, string reason)
+        {
+            var now = TimeUtil.GetTime();
+            foreach (var known in UnshownDkgFailures)
+                if (now - known.Value.Last > UnshownDkgFailureKeptSeconds) UnshownDkgFailures.TryRemove(known);
+            var times = UnshownDkgFailures.AddOrUpdate(address, (1, now), (_, known) => (known.Times + 1, now)).Times;
+            if (LeftOutAfter(times) is var seconds and > 0)
+                RecentDkgFailures.AddOrUpdate(address, (now + seconds, reason), (_, known) => known.Until > now + seconds ? known : (now + seconds, reason));
+        }
 
         /// <summary>
         /// Coordinate a FROST key ceremony (DKG) for a vBTC V2 vault. Any node (validator or wallet) can coordinate; the
@@ -440,6 +468,7 @@ namespace VerifiedXCore.Bitcoin.Services
             if (sittingOut.Count > 0)
                 LogUtility.Log($"[FROST MPC] {sittingOut.Count} validator(s) failed a recent key ceremony and sit out while the participation floor holds without them: " +
                     string.Join(", ", sittingOut.Keys), "FrostMPCService.CoordinateDKGCeremony");
+            var noted = new HashSet<string>(StringComparer.Ordinal);       // failed this ceremony unshown: counted once for it
             var sendWholeSet = false;
             var feeAsked = payPriorityFee == null;                         // the fee is asked of the owner once, whether it could be paid or not
             string? ShortfallOf(int count) => count < FrostDkgAttestation.MinParticipants
@@ -565,12 +594,18 @@ namespace VerifiedXCore.Bitcoin.Services
                     }
                     dropped = true;
                     run.Excluded.TryAdd(address, reason);
-                    // Only a fault its own output shows is remembered; any other failure sits out this ceremony only.
                     if (outcome.Proven.Contains(address))
                         RecentDkgFailures[address] = (TimeUtil.GetTime() + DkgFailureMemorySeconds, reason);
                     LogUtility.Log($"[FROST MPC] DKG attempt {attempt}: dropping {address} — {reason}", "FrostMPCService.CoordinateDKGCeremony");
                 }
                 if (!dropped && idleAttempts != int.MaxValue) idleAttempts--;
+                // What its own output does not show is counted, once a ceremony: all but a start refused for want of room, which costs a
+                // moment and says nothing of the validator. More at once than the floor can spare are likely this node's own connection.
+                var unshown = outcome.Failed.Where(f => !outcome.Proven.Contains(f.Key) && f.Value != UploadBudgetLeftOutFailure
+                    && (outcome.Started || (f.Value != PriorityFeeNeededFailure && !outcome.Busy.Contains(f.Key)))).ToList();
+                if (unshown.Count <= spare)
+                    foreach (var (address, reason) in unshown)
+                        if (noted.Add(address)) NoteUnshownDkgFailure(address, reason);
                 if (outcome.Failed.Count == 0)
                     break; // nobody to drop: another attempt would fail the same way
             }
@@ -737,6 +772,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     await AbortDkgAttempt(sessionId, leaderAddress, validators.Where(v => !attempt.Failed.TryGetValue(v.ValidatorAddress, out var why) || why == PriorityFeeNeededFailure), preSignedAuth);
                     return attempt;
                 }
+                attempt.Started = true;
                 progressCallback?.Invoke(0, 10);
 
                 // Round 1: each validator's own commitment, and its proof of knowledge (a bad one fails every honest

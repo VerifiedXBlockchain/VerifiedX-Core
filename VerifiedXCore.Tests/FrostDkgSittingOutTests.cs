@@ -28,7 +28,7 @@ namespace VerifiedXCore.Tests
 
         public FrostDkgSittingOutTests()
         {
-            FrostMPCService.RecentDkgFailures.Clear();
+            ForgetFailures();
             Globals.FrostFFIAvailable = true;
         }
 
@@ -36,7 +36,13 @@ namespace VerifiedXCore.Tests
         {
             Globals.FrostFFIAvailable = _priorLibrary;
             FrostMPCService.AttemptRunnerForTests = null;
+            ForgetFailures();
+        }
+
+        private static void ForgetFailures()
+        {
             FrostMPCService.RecentDkgFailures.Clear();
+            FrostMPCService.UnshownDkgFailures.Clear();
         }
 
         private static List<VBTCValidator> Validators(int n) =>
@@ -141,7 +147,7 @@ namespace VerifiedXCore.Tests
                         var network = new Network(n) { InTurn = inTurn };
                         foreach (var a in network.Names(0, full)) network.Full.Add(a);
                         foreach (var a in network.Names(n - failing, failing)) network.Acting[a] = new Queue<Does>();
-                        FrostMPCService.RecentDkgFailures.Clear();
+                        ForgetFailures();
                         var run = await network.Create();
                         var what = $"n={n} full={full} failing={failing} inTurn={inTurn}: {run.Error} after {run.Attempts}";
                         Assert.True(run.Result != null, what);
@@ -191,7 +197,7 @@ namespace VerifiedXCore.Tests
                     for (var i = 0; i < full; i++)
                         if (oneByOne) network.FullFrom[filling[i]] = i + 1;
                         else network.Full.Add(filling[i]);
-                    FrostMPCService.RecentDkgFailures.Clear();
+                    ForgetFailures();
                     var run = await network.Create();
                     var what = $"n={n} full={full} oneByOne={oneByOne} inTurn={inTurn} [{string.Join(" ", does.Take(5).Select(l => string.Join(",", l.Take(5)) + ";"))}]: {run.Error} after {run.Attempts}";
                     Assert.True(run.Result != null, what);
@@ -287,6 +293,97 @@ namespace VerifiedXCore.Tests
             finally { (FrostMPCService.CeremonyHttpForTests, FrostMPCService.SigningHttpForTests) = (priorCeremony, priorSigning); }
             Assert.Equal(5, failed.Count);
             Assert.Equal(validators.Take(3).Select(v => v.ValidatorAddress), busy.OrderBy(a => a, StringComparer.Ordinal));
+        }
+
+        /// <summary>
+        /// A validator that takes part and gives nothing, once, is asked by the next creation. Doing it again within a day, it is left out
+        /// from the start, an hour and then longer, and costs the next creation no attempt; a creation it completed in between does not
+        /// clear the count, a day without a failure does. It comes back all the same before a creation falls short.
+        /// </summary>
+        [Fact]
+        public async Task OneThatWithholdsAgainAndAgain_IsLeftOutFromTheStart_AndComesBackWhereItIsNeeded()
+        {
+            const string withholds = "xS100";
+            Network Withholding(bool fails = true)
+            {
+                var network = new Network(162);
+                if (fails) network.Acting[withholds] = new Queue<Does>();
+                return network;
+            }
+            async Task<(int Attempts, bool TookPart)> Creation(Network network)
+            {
+                var run = await network.Create();
+                Assert.NotNull(run.Result);
+                return (network.Attempts, run.Result!.ParticipantAddresses.Contains(withholds));
+            }
+            void HoursPass(int hours)
+            {
+                foreach (var (a, f) in FrostMPCService.RecentDkgFailures.ToList()) FrostMPCService.RecentDkgFailures[a] = (f.Until - hours * 3600, f.Reason);
+                foreach (var (a, f) in FrostMPCService.UnshownDkgFailures.ToList()) FrostMPCService.UnshownDkgFailures[a] = (f.Times, f.Last - hours * 3600);
+            }
+
+            Assert.Equal((2, false), await Creation(Withholding()));                 // the first time: asked again by the next
+            Assert.Empty(FrostMPCService.RecentDkgFailures);
+            Assert.Equal((1, true), await Creation(Withholding(fails: false)));      // which it completes
+            Assert.Equal((2, false), await Creation(Withholding()));                 // the second time
+            Assert.Equal((1, false), await Creation(Withholding()));                 // left out from the start
+            HoursPass(2);
+            Assert.Equal((2, false), await Creation(Withholding()));                 // its hour over, a third time
+            HoursPass(1);
+            Assert.Equal((1, false), await Creation(Withholding()));                 // left out longer than an hour
+
+            // With as many full as the floor can spare, the fee brings those back, not the one that failed.
+            var full = Withholding();
+            foreach (var a in full.Names(0, full.Spare)) full.Full.Add(a);
+            Assert.Equal((2, false), await Creation(full));
+            Assert.Equal(1, full.Paid);
+
+            // Needed, it is asked: as many others as the floor can spare are gone.
+            var needed = Withholding(fails: false);
+            foreach (var a in needed.Names(0, needed.Spare)) needed.Acting[a] = new Queue<Does>();
+            Assert.Equal((2, true), await Creation(needed));
+
+            HoursPass(48);
+            Assert.Equal((2, false), await Creation(Withholding()));
+            Assert.False(FrostMPCService.RecentDkgFailures.ContainsKey(withholds));  // counted anew
+        }
+
+        /// <summary>
+        /// Every way to waste an attempt that was started is counted, losing its place each time among them. A start refused for want of
+        /// room is not, nor more failures at once than the floor can spare: those are likely the coordinator's own connection.
+        /// </summary>
+        [Fact]
+        public async Task WhatIsCounted_IsAnAttemptWasted_NotAFullValidatorNorACoordinatorsOwnOutage()
+        {
+            FrostMPCService.DkgAttempt Outcome(string address, string reason, bool busy, bool started)
+            {
+                var outcome = new FrostMPCService.DkgAttempt { Error = "failed", Started = started };
+                outcome.Failed[address] = reason;
+                if (busy) outcome.Busy.Add(address);
+                return outcome;
+            }
+            var outcomes = new Queue<FrostMPCService.DkgAttempt>(new[]
+            {
+                Outcome("xS001", "did not provide a Round 1 commitment", busy: false, started: true),
+                Outcome("xS002", "did not generate Round 2 shares (HTTP 404)", busy: true, started: true),
+                Outcome("xS003", "did not answer the DKG start", busy: false, started: false),
+                Outcome("xS004", "refused the DKG start (HTTP 429)", busy: true, started: false),
+                Outcome("xS005", FrostMPCService.PriorityFeeNeededFailure, busy: true, started: false),
+                Outcome("xS006", FrostMPCService.UploadBudgetLeftOutFailure, busy: false, started: true),
+            });
+            var validators = Validators(162);
+            FrostMPCService.AttemptRunnerForTests = (uid, session, participants, auth, wholeSet) => Task.FromResult(outcomes.TryDequeue(out var next) ? next
+                : new FrostMPCService.DkgAttempt { Result = new FrostDKGResult { TaprootAddress = "tb1q", ParticipantAddresses = participants.Select(p => p.ValidatorAddress).ToList() } });
+            Func<int, string?> floor = k => k >= 146 ? null : $"Only {k} validator(s) are reachable";
+            Assert.NotNull((await FrostMPCService.CoordinateDKGCeremony("c", "xOwner", validators, 51, participantShortfall: floor, payPriorityFee: () => Task.FromResult(false))).Result);
+            Assert.Equal(new[] { "xS001", "xS002", "xS003" }, FrostMPCService.UnshownDkgFailures.Keys.OrderBy(a => a, StringComparer.Ordinal));
+
+            ForgetFailures();
+            var outage = new FrostMPCService.DkgAttempt { Error = "failed" };
+            foreach (var v in validators.Take(17)) outage.Failed[v.ValidatorAddress] = "did not answer the DKG start";
+            outcomes.Enqueue(outage);
+            Assert.Null((await FrostMPCService.CoordinateDKGCeremony("c", "xOwner", validators, 51, participantShortfall: floor)).Result);
+            Assert.Empty(FrostMPCService.UnshownDkgFailures);
         }
     }
 }
