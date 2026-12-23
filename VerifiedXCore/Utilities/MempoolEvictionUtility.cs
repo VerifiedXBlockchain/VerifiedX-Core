@@ -104,19 +104,23 @@ namespace VerifiedXCore.Utilities
 
         /// <summary>
         /// The deadline-bound entries no other deadline-bound transaction displaces: each sender's earliest
-        /// <see cref="ProtectedPerSender"/>. Beyond that a sender's entries can go, so one sender's many callbacks cannot
-        /// hold every protected place and keep out another owner's.
+        /// <see cref="ProtectedPerSender"/>, its Recover() first (a reserve's CallBack()s waiting before it do not take its
+        /// place: they go before it). Beyond that a sender's entries can go, so one sender's many callbacks cannot hold every
+        /// protected place and keep out another owner's.
         /// </summary>
         private static HashSet<string> ProtectedEntries(List<Transaction> pooled) =>
             pooled.Where(x => x.Hash != null && IsDeadlineBound(x))
                 .GroupBy(x => x.FromAddress ?? "")
-                .SelectMany(g => g.OrderBy(x => x.Hash != null && ArrivedAtUtc.TryGetValue(x.Hash, out var at) ? at : DateTime.MinValue)
+                .SelectMany(g => g.OrderByDescending(x => VerifiedXCore.Services.SameBlockDebitGuard.IsReserveRecover(x))
+                    .ThenBy(x => x.Hash != null && ArrivedAtUtc.TryGetValue(x.Hash, out var at) ? at : DateTime.MinValue)
                     .ThenBy(x => x.Timestamp)
                     .Take(ProtectedPerSender))
                 .Select(x => x.Hash)
                 .ToHashSet();
 
-        private static (bool admit, string reason, List<Transaction> victims) PlanAdmission(Transaction tx)
+        /// <param name="replacing">Entries the transaction takes the place of once it is in (a reserve's Recover() it outranks,
+        /// OutrankedWaitingRecovers): their room counts as free for it, and they are among the entries removed after the insert.</param>
+        private static (bool admit, string reason, List<Transaction> victims) PlanAdmission(Transaction tx, List<Transaction>? replacing = null)
         {
             var none = new List<Transaction>();
             var feeValidation = ValidateMinimumFee(tx);
@@ -128,6 +132,12 @@ namespace VerifiedXCore.Utilities
             var canAdd = CanAddToMempool(tx, stats.count, stats.sizeBytes);
             if (canAdd.canAdd)
                 return (true, canAdd.reason, none);
+            if (replacing is { Count: > 0 })
+            {
+                var withTheirRoom = CanAddToMempool(tx, stats.count - replacing.Count, stats.sizeBytes - replacing.Sum(SizeOf));
+                if (withTheirRoom.canAdd)
+                    return (true, withTheirRoom.reason, replacing);
+            }
 
             // A transaction valid only until a deadline may also displace same-rated ordinary entries: otherwise a pool
             // kept full of same-rated transfers holds it out until the deadline passes.
@@ -361,7 +371,24 @@ namespace VerifiedXCore.Utilities
                     return false;
                 }
 
-                var plan = PlanAdmission(tx);
+                // The fee floor first: it reads nothing, and a transaction it refuses costs no read of the pool below.
+                var fee = ValidateMinimumFee(tx);
+                if (!fee.isValid)
+                {
+                    reason = fee.reason;
+                    return false;
+                }
+
+                // Asked again here, under the lock GiveWayToRecover runs under: a transaction checked before its reserve's
+                // Recover() came in must not enter beside it.
+                if (WaitingRecoverRefusal(tx, mempool) is { } recovering)
+                {
+                    reason = recovering;
+                    return false;
+                }
+
+                // A waiting Recover() this one outranks makes room for it: it stays until this one is in, then goes.
+                var plan = PlanAdmission(tx, OutrankedWaitingRecovers(tx, mempool));
                 reason = plan.reason;
                 if (!plan.admit)
                     return false;
@@ -378,8 +405,128 @@ namespace VerifiedXCore.Utilities
                 VerifiedXCore.Trillium.ContractAdmissionReads.NotePooled(tx);
                 VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.DropCopiesReplacedBy(tx);
                 Evict(plan.victims);
+                GiveWayToRecover(tx, mempool);
                 return true;
             }
+        }
+
+        /// <summary>
+        /// The reserves with a Recover() waiting in the pool, by address, with those Recover()s' hashes: the admission lock asks
+        /// it instead of reading a reserve's waiting transactions. An entry is added when a Recover() is put in the pool, and
+        /// checked against the pool (by hash) and dropped once its Recover() has left. Read from the pool once for each pool
+        /// (a node's own at start). Node-local.
+        /// </summary>
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, System.Collections.Concurrent.ConcurrentDictionary<string, byte>> WaitingRecovers = new(StringComparer.Ordinal);
+        private static object? _waitingRecoversOf;
+
+        /// <summary>How many pool lookups the Recover() checks under the admission lock have made (for tests).</summary>
+        internal static int RecoverCheckLookups;
+
+        private static void SeedWaitingRecovers(LiteDB.ILiteCollection<Transaction> mempool)
+        {
+            if (ReferenceEquals(_waitingRecoversOf, DbContext.DB_Mempool)) return;
+            WaitingRecovers.Clear();
+            foreach (var row in TransactionData.WaitingRows(mempool, x => x.TransactionType == TransactionType.RESERVE))
+                if (mempool.FindById(row.Id) is { } reserve && VerifiedXCore.Services.SameBlockDebitGuard.IsReserveRecover(reserve))
+                    NoteRecover(reserve);
+            _waitingRecoversOf = DbContext.DB_Mempool;
+        }
+
+        private static void NoteRecover(Transaction tx) =>
+            WaitingRecovers.GetOrAdd(tx.FromAddress, _ => new(StringComparer.Ordinal))[tx.Hash] = 0;
+
+        /// <summary>The hash of a Recover() of <paramref name="address"/> still in <paramref name="mempool"/>, other than <paramref name="except"/>, or null.</summary>
+        private static string? WaitingRecoverOf(string address, string? except, LiteDB.ILiteCollection<Transaction> mempool, List<string>? skip = null)
+        {
+            SeedWaitingRecovers(mempool);
+            if (!WaitingRecovers.TryGetValue(address, out var hashes)) return null;
+            foreach (var hash in hashes.Keys)
+            {
+                if (hash == except || (skip != null && skip.Contains(hash))) continue;
+                System.Threading.Interlocked.Increment(ref RecoverCheckLookups);
+                if (mempool.Exists(x => x.Hash == hash)) return hash;
+                hashes.TryRemove(hash, out _);
+            }
+            if (hashes.IsEmpty) WaitingRecovers.TryRemove(new KeyValuePair<string, System.Collections.Concurrent.ConcurrentDictionary<string, byte>>(address, hashes));
+            return null;
+        }
+
+        /// <summary>
+        /// Why <paramref name="tx"/>, another transaction of a reserve, may not join its reserve's Recover() already waiting in
+        /// <paramref name="mempool"/>, or null. A block carries a Recover() as its reserve's only transaction. Asked under
+        /// <see cref="AdmitLock"/> right before the insert, from <see cref="WaitingRecovers"/>: no waiting transaction is read.
+        /// </summary>
+        internal static string? WaitingRecoverRefusal(Transaction tx, LiteDB.ILiteCollection<Transaction> mempool)
+        {
+            if (string.IsNullOrEmpty(tx.FromAddress))
+                return null;
+            if (!VerifiedXCore.Services.SameBlockDebitGuard.IsReserveRecover(tx))
+                return WaitingRecoverOf(tx.FromAddress, tx.Hash, mempool) is { } waiting
+                    ? $"{tx.FromAddress} has Recover() {waiting} waiting; no other transaction of it may join it."
+                    : null;
+            // A Recover() beside a waiting one of its reserve: it takes the waiting one's place only when it outranks it
+            // (SameBlockDebitGuard.ReplacesWaitingRecover); otherwise it is refused, as at the receipt check.
+            foreach (var hash in WaitingRecoverHashes(tx.FromAddress, tx.Hash, mempool))
+            {
+                System.Threading.Interlocked.Increment(ref RecoverCheckLookups);
+                if (mempool.FindOne(x => x.Hash == hash) is { } waiting && !VerifiedXCore.Services.SameBlockDebitGuard.ReplacesWaitingRecover(tx, waiting))
+                    return $"{tx.FromAddress} has Recover() {hash} waiting, signed no earlier and still valid; a second one may not join it.";
+            }
+            return null;
+        }
+
+        /// <summary>The waiting Recover()s of <paramref name="tx"/>'s reserve that it outranks (SameBlockDebitGuard.ReplacesWaitingRecover); none unless <paramref name="tx"/> is a Recover().</summary>
+        private static List<Transaction> OutrankedWaitingRecovers(Transaction tx, LiteDB.ILiteCollection<Transaction> mempool)
+        {
+            if (string.IsNullOrEmpty(tx.FromAddress) || !VerifiedXCore.Services.SameBlockDebitGuard.IsReserveRecover(tx))
+                return new List<Transaction>();
+            return WaitingRecoverHashes(tx.FromAddress, tx.Hash, mempool)
+                .Select(hash => mempool.FindOne(x => x.Hash == hash))
+                .Where(waiting => waiting != null && VerifiedXCore.Services.SameBlockDebitGuard.ReplacesWaitingRecover(tx, waiting))
+                .Select(waiting => waiting!)
+                .ToList();
+        }
+
+        /// <summary>The hashes of <paramref name="address"/>'s Recover()s still in <paramref name="mempool"/>, other than <paramref name="except"/>.</summary>
+        private static List<string> WaitingRecoverHashes(string address, string? except, LiteDB.ILiteCollection<Transaction> mempool)
+        {
+            var found = new List<string>();
+            while (WaitingRecoverOf(address, except, mempool, found) is { } hash)
+                found.Add(hash);
+            return found;
+        }
+
+        /// <summary>
+        /// When <paramref name="tx"/>, just put in <paramref name="mempool"/>, is a reserve's Recover(): notes it in
+        /// <see cref="WaitingRecovers"/> and removes its reserve's other waiting transactions that are not reserve transactions
+        /// (its sends), and a waiting Recover() of the reserve it outranks (SameBlockDebitGuard.ReplacesWaitingRecover). A
+        /// block carries a Recover() as its reserve's only transaction, so one of them waiting kept the Recover()
+        /// out of the pool and of every block, and none of them is valid once it is applied. The reserve's own reserve
+        /// transactions (a CallBack(), a Register(), another Recover()) are not removed: a CallBack() stays beside it, and a
+        /// block takes the Recover() first (DropSameBlockOverspends); another Recover() it does not outrank refuses it at
+        /// admission. Every caller
+        /// has verified the Recover() (its reserve's key and its recovery key), so only those holding both remove anything, and
+        /// only their reserve's sends. Node-local. Called under <see cref="AdmitLock"/>.
+        /// </summary>
+        internal static void GiveWayToRecover(Transaction tx, LiteDB.ILiteCollection<Transaction> mempool)
+        {
+            if (string.IsNullOrEmpty(tx.FromAddress) || !VerifiedXCore.Services.SameBlockDebitGuard.IsReserveRecover(tx))
+                return;
+            SeedWaitingRecovers(mempool);
+            // A waiting Recover() of the reserve it outranks (one signed earlier, or one past its time) goes too.
+            var outranked = OutrankedWaitingRecovers(tx, mempool);
+            NoteRecover(tx);
+            // Read without their Data: what goes is told by its type alone.
+            var replaced = TransactionData.WaitingRows(mempool, x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash && x.TransactionType != TransactionType.RESERVE)
+                .Where(x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash && x.TransactionType != TransactionType.RESERVE)
+                .Select(x => x.WithoutData())
+                .Concat(outranked)
+                .ToList();
+            if (replaced.Count == 0)
+                return;
+            ExecuteEviction(mempool, replaced, out var freed);
+            lock (AdmissionStatsLock) _cachedSizeBytes = Math.Max(0, _cachedSizeBytes - freed);
+            LogUtility.Log($"Recover() {tx.Hash} of {tx.FromAddress} takes the place of its {replaced.Count} other waiting transactions.", "MempoolEvictionUtility.GiveWayToRecover()");
         }
 
         /// <summary>Counts a transaction just inserted into the mempool toward the byte total and records when it arrived.</summary>

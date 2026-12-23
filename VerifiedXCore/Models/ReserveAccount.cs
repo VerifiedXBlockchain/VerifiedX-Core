@@ -1335,7 +1335,12 @@ namespace VerifiedXCore.Models
                 {
                     tx.TransactionStatus = TransactionStatus.Pending;
 
-                    await WalletService.SendReserveTransaction(tx, account);
+                    // Reported as sent only when a peer took it: its recovery signature is dead ten minutes after it is made.
+                    if (await TransactionData.SubmitOwnRecover(tx) is { } noneTook)
+                    {
+                        ErrorLogUtility.LogError($"Recover() {tx.Hash} of {account.Address}: {noneTook}.", "ReserveAccount.CreateReserveRecoverTx()");
+                        return (null, $"Recover() {tx.Hash} was not sent: {noneTook}.");
+                    }
 
                     return (tx, "");
                 }
