@@ -24,7 +24,7 @@ namespace VerifiedXCore.Tests
     /// payments stay kept, and no sweep is fixed that was not.
     /// </summary>
     [Collection("DbContextSequential")]
-    public class VaultReadsOncePerPassTests : BtcAttestTestBase
+    public partial class VaultReadsOncePerPassTests : BtcAttestTestBase
     {
         private const long Checkpoint = 4032;
         private const string BtcDest = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";

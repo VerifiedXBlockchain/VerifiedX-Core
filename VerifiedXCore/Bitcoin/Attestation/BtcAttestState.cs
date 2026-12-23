@@ -655,7 +655,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             row.ScriptHex = row.ScriptHex.ToLowerInvariant();
             row.LastModifiedHeight = StateWriteContext.StampHeight;
             try { (db ?? Db).GetCollection<VaultDepositScriptRow>(Scripts).Upsert(row); }
-            finally { NoteScriptsWritten(); }
+            finally { NoteScriptsWritten(row.SmartContractUID); }
         }
 
         /// <summary>
@@ -677,12 +677,35 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         internal static void NoteCommitted() => Interlocked.Increment(ref _commits);
 
-        /// <summary>The vault key rows may have changed: read after the write, so a reader that saw the old number reads the rows again.</summary>
-        internal static void NoteScriptsWritten()
+        /// <summary>
+        /// The vault key rows may have changed: read after the write, so a reader that saw the old number reads the rows again.
+        /// <paramref name="vault"/>: the one vault whose key was written (<see cref="KeysVersionOf"/>); none for every vault's (a
+        /// wipe, a restore, a rollback: <see cref="AllKeysVersion"/>).
+        /// </summary>
+        internal static void NoteScriptsWritten(string? vault = null)
         {
+            if (vault == null)
+            {
+                Interlocked.Increment(ref _allKeysVersion); // before the per-vault counts are let go: a reader that saw them sees this moved
+                _keysVersionOf.Clear();
+            }
+            else _keysVersionOf.AddOrUpdate(vault, 1, (_, n) => n + 1);
             Interlocked.Increment(ref _scriptsVersion);
             NoteWritten();
         }
+
+        /// <summary>Moves on when the key rows of every vault may have changed (a wipe, a snapshot restore, a rollback). Node-local.</summary>
+        public static long AllKeysVersion => Interlocked.Read(ref _allKeysVersion);
+        private static long _allKeysVersion;
+
+        /// <summary>
+        /// Moves on after every key row saved for <paramref name="vault"/> (<see cref="SaveScript"/>), under the vault UID the row
+        /// is stored with (a reader looks it up under the UIDs of the rows it read, not the spelling it asked with). With
+        /// <see cref="AllKeysVersion"/>, a reader of one vault's keys reads them again only when they may have changed
+        /// (VaultKeyCheckReads). Let go of when every vault's keys may have changed. Node-local.
+        /// </summary>
+        public static long KeysVersionOf(string vault) => _keysVersionOf.TryGetValue(vault, out var n) ? n : 0;
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> _keysVersionOf = new(StringComparer.Ordinal);
 
         /// <summary>
         /// Moves on after every write to the coins, totals, keys, meta, withdrawals or kept payments, through this class (and

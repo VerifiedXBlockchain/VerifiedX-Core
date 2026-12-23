@@ -31,6 +31,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public List<VaultDepositScriptRow>? Scripts;
             public long PaymentsFrom;
             public List<VaultPaymentRow>? Payments;
+            /// <summary>The same by destination (<see cref="KeptPaymentsByDestination"/>), kept with the list.</summary>
+            public KeptPaymentsByDestination? PaymentsByDestination;
             public long TakeableHeight;
             public List<TakeableFact>? Takeable;
             /// <summary>What they are chosen from, from Globals.CoinsInValueOrderHeight (<see cref="HeldCoinsRead"/>).</summary>
@@ -162,14 +164,18 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// read once per pass. Read for each request, every key row the vault has had was read for each of them.
         /// </summary>
         internal static VaultDepositScriptRow? CurrentKeyRead(string? scUID, LiteDatabase? db) =>
-            string.IsNullOrEmpty(scUID) ? null : ScriptsOf(scUID, db).LastOrDefault();
+            string.IsNullOrEmpty(scUID) ? null
+            : RetryReadsOf(scUID, db) != null ? ScriptsOf(scUID, db).LastOrDefault()
+            : db == null ? VaultKeyCheckReads.CurrentKey(scUID) // outside a pass: once per vault in a check or a block's apply
+            : BtcAttestStore.ScriptRowForVault(scUID, db);
 
         /// <summary>The vault's key scripts (<see cref="ScriptsOf"/>), as a set whose lookups ignore case, made once per pass.</summary>
         private static HashSet<string> OwnScriptsOf(string? scUID, LiteDatabase? db)
         {
             static HashSet<string> Of(List<VaultDepositScriptRow> keys) => keys.Select(k => k.ScriptHex).ToHashSet(StringComparer.OrdinalIgnoreCase);
             // Outside a pass, as a Bitcoin report being applied read them (no key is written meanwhile), or now.
-            if (RetryReadsOf(scUID, db) is not { } reads) return (string.IsNullOrEmpty(scUID) ? null : ReportOwnScripts(scUID, db)) ?? Of(BtcAttestStore.ScriptRowsForVault(scUID, db));
+            if (RetryReadsOf(scUID, db) is not { } reads)
+                return (string.IsNullOrEmpty(scUID) ? null : SettlingScripts(scUID, db) ?? ReportOwnScripts(scUID, db)) ?? Of(BtcAttestStore.ScriptRowsForVault(scUID, db));
             return reads.OwnScripts ??= Of(ScriptsOf(scUID!, db));
         }
 
@@ -553,7 +559,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var reads = KeepAcrossWritesOffForTests ? new VaultReads { Version = afterFix } : new VaultReads
                 {
                     Version = afterFix, Scripts = old.Scripts, OwnScripts = old.OwnScripts, SignChecked = old.SignChecked, CannotSign = old.CannotSign,
-                    Payments = old.Payments, PaymentsFrom = old.PaymentsFrom,
+                    Payments = old.Payments, PaymentsFrom = old.PaymentsFrom, PaymentsByDestination = old.PaymentsByDestination,
                 };
                 if (takeableOk && (old.Takeable != null || old.Held != null) && old.TakeableHeight == vfxHeight)
                 {
@@ -583,6 +589,24 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// holders of coins those created, which may be another vault's: then nothing is kept, as before.
         /// </summary>
         private static void SettleInPass(VaultWithdrawalRow row, LiteDatabase? db, Action settle)
+        {
+            // The settlement asks whether the row's destination is its own vault's (Settle): on the scripts the pass has, as no key
+            // is written by it, not on every key row read again once the pass's reads are closed.
+            var outer = _settlingScripts;
+            _settlingScripts = string.IsNullOrEmpty(row.SmartContractUID) || RetryReadsOf(row.SmartContractUID, db) == null ? null
+                : (row.SmartContractUID, db, OwnScriptsOf(row.SmartContractUID, db), BtcAttestStore.ScriptsVersion);
+            try { SettleInPassKeeping(row, db, settle); }
+            finally { _settlingScripts = outer; }
+        }
+
+        /// <summary>The scripts of the vault a settlement in a pass is for, while no key has been written since (<see cref="SettleInPass"/>).</summary>
+        [ThreadStatic] private static (string Vault, LiteDatabase? Db, HashSet<string> Scripts, long ScriptsVersion)? _settlingScripts;
+
+        private static HashSet<string>? SettlingScripts(string scUID, LiteDatabase? db) =>
+            _settlingScripts is { } s && string.Equals(s.Vault, scUID, StringComparison.Ordinal) && ReferenceEquals(s.Db, db) && s.ScriptsVersion == BtcAttestStore.ScriptsVersion
+                ? s.Scripts : null;
+
+        private static void SettleInPassKeeping(VaultWithdrawalRow row, LiteDatabase? db, Action settle)
         {
             if (row.IsBridgeExit || row.IsSweep || row.Pins.Count > 0 || string.IsNullOrEmpty(row.SmartContractUID))
             {
@@ -628,7 +652,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 _retryReads[vault] = new VaultReads
                 {
                     Version = afterWrites, Scripts = old.Scripts, OwnScripts = old.OwnScripts, SignChecked = old.SignChecked, CannotSign = old.CannotSign,
-                    Payments = old.Payments, PaymentsFrom = old.PaymentsFrom,
+                    Payments = old.Payments, PaymentsFrom = old.PaymentsFrom, PaymentsByDestination = old.PaymentsByDestination,
                 };
             KeptAcrossSettlements++;
         }

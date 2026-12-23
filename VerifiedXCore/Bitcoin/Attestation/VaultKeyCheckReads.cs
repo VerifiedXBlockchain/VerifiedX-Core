@@ -9,13 +9,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
     /// transactions, of the transactions a block is built from, or of one transaction (<see cref="Open"/>) read every key row of a
     /// vault several times for each withdrawal request on it, so a vault of many keys made each of its requests cost every node
     /// all of them again. What is kept is what a read now would return: it is read again once the vault keys may have changed
-    /// (<see cref="BtcAttestStore.ScriptsVersion"/>, moved by every key written, a rollback, a wipe or a restore) or the store's
+    /// (<see cref="BtcAttestStore.KeysVersionOf"/>, moved by each key of the vault written, and <see cref="BtcAttestStore.AllKeysVersion"/>, by a rollback, a wipe or a restore) or the store's
     /// writes were committed (<see cref="BtcAttestStore.Commits"/>), and only the node's own store is kept. Nothing outlives the
     /// check: the same refusals as before. The key rows given out are only read by their callers.
     /// </summary>
     public static class VaultKeyCheckReads
     {
-        private sealed record Keys(LiteDatabase Db, long Version, long Commits, List<VaultDepositScriptRow> Rows, HashSet<string> Scripts)
+        private sealed record Keys(LiteDatabase Db, long AllVersion, long VaultVersion, long Commits, List<VaultDepositScriptRow> Rows, HashSet<string> Scripts)
         {
             public VaultDepositScriptRow? Current => Rows.LastOrDefault();
         }
@@ -57,14 +57,23 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static Keys? Of(string? scUID)
         {
             if (string.IsNullOrEmpty(scUID) || Current is not { } scope || BtcAttestStore.Db is not { } db) return null;
-            // The numbers are read before the rows: a write or a commit after them moves one, and the rows are read again.
-            var (version, commits) = (BtcAttestStore.ScriptsVersion, BtcAttestStore.Commits);
-            if (scope.ByVault.TryGetValue(scUID, out var kept) && ReferenceEquals(kept.Db, db) && kept.Version == version && kept.Commits == commits) return kept;
+            // Kept under the version of each UID its rows are stored with (the store matches a vault by its collation, which can
+            // take another spelling for the same vault), every vault's version and the commits. Valid while none has moved.
+            if (scope.ByVault.TryGetValue(scUID, out var kept) && ReferenceEquals(kept.Db, db) && kept.AllVersion == BtcAttestStore.AllKeysVersion
+                && kept.VaultVersion == VersionOf(kept.Rows) && kept.Commits == BtcAttestStore.Commits) return kept;
+            // The store's key version is read before the rows: a key written meanwhile moves it, and what was read is not kept.
+            var (before, all, commits) = (BtcAttestStore.ScriptsVersion, BtcAttestStore.AllKeysVersion, BtcAttestStore.Commits);
             var rows = BtcAttestStore.ScriptRowsForVault(scUID);
-            var keys = new Keys(db, version, commits, rows, rows.Select(k => k.ScriptHex).ToHashSet(StringComparer.Ordinal));
+            var keys = new Keys(db, all, VersionOf(rows), commits, rows, rows.Select(k => k.ScriptHex).ToHashSet(StringComparer.Ordinal));
+            // A vault with no key yet is not kept: its first key, stored under a spelling not known yet, would not be seen.
+            if (rows.Count == 0 || BtcAttestStore.ScriptsVersion != before) return keys;
             if (!scope.Closed) scope.ByVault[scUID] = keys;
             return keys;
         }
+
+        /// <summary>The key versions of the UIDs these rows are stored with (BtcAttestStore.KeysVersionOf).</summary>
+        private static long VersionOf(IReadOnlyList<VaultDepositScriptRow> rows) =>
+            rows.Select(r => r.SmartContractUID).Distinct(StringComparer.Ordinal).Sum(uid => BtcAttestStore.KeysVersionOf(uid));
 
         /// <summary><see cref="BtcAttestStore.ScriptRowsForVault"/> on the node's own store, once per vault in an open check. Only read.</summary>
         public static IReadOnlyList<VaultDepositScriptRow> Rows(string? scUID) =>
