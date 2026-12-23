@@ -45,7 +45,7 @@ namespace VerifiedXCore.Tests
             var me = AccountData.CreateNewAccount(skipSave: true)!;
             me.IsValidating = true;
             AccountData.GetAccounts().Insert(me);
-            Globals.LastBlock = new Block { Height = Height - 1 };
+            Globals.LastBlock = new Block { Height = Height - 1, Hash = new string('p', 64) };
         }
 
         public void Dispose()
@@ -94,7 +94,7 @@ namespace VerifiedXCore.Tests
         [Fact]
         public async Task ACasterThatNeverAnswers_SpendsOnlyItsShare_AndTheNextCasterIsStillAsked()
         {
-            var json = Newtonsoft.Json.JsonConvert.SerializeObject(new Block { Height = Height, Validator = "xWinner", Hash = new string('c', 64), Transactions = new System.Collections.Generic.List<Transaction>() });
+            var json = Newtonsoft.Json.JsonConvert.SerializeObject(ServedBlockSigner.Sign(new Block { Height = Height, PrevHash = new string('p', 64), Hash = new string('c', 64), Transactions = new System.Collections.Generic.List<Transaction>() }));
             var asked = new System.Collections.Concurrent.ConcurrentBag<string>();
             NodeHttp.PeerHandlerForTests = new ByHost(asked, json);
 
@@ -144,12 +144,72 @@ namespace VerifiedXCore.Tests
         [Fact]
         public async Task ABlockAnswer_IsStillTaken()
         {
-            var json = Newtonsoft.Json.JsonConvert.SerializeObject(new Block { Height = Height, Validator = "xWinner", Hash = new string('c', 64), Transactions = new System.Collections.Generic.List<Transaction>() });
+            var json = Newtonsoft.Json.JsonConvert.SerializeObject(ServedBlockSigner.Sign(new Block { Height = Height, PrevHash = new string('p', 64), Hash = new string('c', 64), Transactions = new System.Collections.Generic.List<Transaction>() }));
             NodeHttp.PeerHandlerForTests = new Answering(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(json, Encoding.UTF8, "application/json") }));
 
             var block = await CasterBlockFetch.TryFetchBlockAsync(Caster, Height, "xWinner");
 
             Assert.Equal(Height, block?.Height);
+        }
+
+        /// <summary>
+        /// A copy a caster passes on that this node's validation refuses before it reads a transaction is not taken from that
+        /// caster: its producer's signature is outside the block hash, so the copy can have lost it on the way, and another
+        /// caster may hold the block as it was signed.
+        /// </summary>
+        [Theory]
+        [InlineData(false, "no-signature")]
+        [InlineData(false, "anothers-signature")]
+        [InlineData(false, "another-count")]
+        [InlineData(false, "another-predecessor")]
+        [InlineData(false, "stamped-ahead")]
+        [InlineData(true, "no-signature")]
+        [InlineData(true, "anothers-signature")]
+        [InlineData(true, "another-count")]
+        [InlineData(true, "another-predecessor")]
+        [InlineData(true, "stamped-ahead")]
+        [InlineData(false, "another-height")]
+        [InlineData(true, "another-height")]
+        public async Task ACopyThisNodeRefusesBeforeItsTransactions_IsNotTakenFromACaster(bool restarting, string fault)
+        {
+            var copy = ServedBlockSigner.Sign(new Block { Height = Height, PrevHash = Globals.LastBlock.Hash, Hash = new string('c', 64), Transactions = new System.Collections.Generic.List<Transaction>() });
+            switch (fault)
+            {
+                case "no-signature": copy.ValidatorSignature = null!; break;
+                case "anothers-signature": copy.Validator = AccountData.GetLocalValidator()!.Address; break; // signed by a key that is not the named producer's
+                case "another-count": copy.NumOfTx = 1; break;
+                case "another-predecessor": copy.PrevHash = new string('q', 64); break;
+                case "stamped-ahead": copy.Timestamp = TimeUtil.GetTime() + 86_400; break;
+                case "another-height": copy.Height = Height + 1; break;
+            }
+            var serving = Serving(Newtonsoft.Json.JsonConvert.SerializeObject(copy));
+
+            Assert.Null(await Fetch(restarting));
+            Assert.Equal(1, serving.Requests); // and that caster is not asked for it again
+
+            // The block as its producer signed it is taken.
+            Serving(Newtonsoft.Json.JsonConvert.SerializeObject(ServedBlockSigner.Sign(new Block { Height = Height, PrevHash = Globals.LastBlock.Hash, Hash = new string('c', 64), Transactions = new System.Collections.Generic.List<Transaction>() })));
+            Assert.Equal(Height, (await Fetch(restarting))?.Height);
+        }
+
+        /// <summary>
+        /// A copy from a caster keeps an election record only when the record is valid for the block here and the block's
+        /// certificate holds under it: the record is outside the block's hash, so the copy is the same block with or without
+        /// it, and it is taken without it.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ACopyWithARecordAndNoCertificateThatHoldsUnderIt_IsTakenFromACasterWithoutIt(bool restarting)
+        {
+            var copy = ServedBlockSigner.Sign(new Block { Height = Height, PrevHash = Globals.LastBlock.Hash, Hash = new string('c', 64), Transactions = new System.Collections.Generic.List<Transaction>() });
+            copy.MembershipRecord = new CasterMembershipRecord();
+            Serving(Newtonsoft.Json.JsonConvert.SerializeObject(copy));
+
+            var block = await Fetch(restarting);
+
+            Assert.Equal(Height, block?.Height);
+            Assert.Null(block!.MembershipRecord);
         }
 
         /// <summary>A block of the round's height by its winner, as a caster serves it, with <paramref name="entries"/> entries of <c>{}</c> in a list.</summary>
@@ -211,7 +271,8 @@ namespace VerifiedXCore.Tests
             };
             // One transaction of the largest size a vault transaction may be, among them.
             full.Transactions[1].Data = new string('d', Globals.MaxVbtcVaultTxSizeBytes);
-            Serving(Newtonsoft.Json.JsonConvert.SerializeObject(full));
+            full.PrevHash = Globals.LastBlock.Hash;
+            Serving(Newtonsoft.Json.JsonConvert.SerializeObject(ServedBlockSigner.Sign(full)));
 
             var block = await Fetch(restarting);
 
@@ -227,7 +288,9 @@ namespace VerifiedXCore.Tests
         {
             var transaction = new Transaction { Hash = new string('a', 64), FromAddress = new string('x', 34), ToAddress = new string('y', 34), Amount = 1M, Data = new string('d', dataChars) };
             var transactionJson = Newtonsoft.Json.JsonConvert.SerializeObject(transaction);
-            var block = Newtonsoft.Json.JsonConvert.SerializeObject(new Block { Height = Height, Validator = "xWinner", Hash = new string('c', 64), Transactions = new System.Collections.Generic.List<Transaction> { transaction } });
+            var signed = ServedBlockSigner.Sign(new Block { Height = Height, PrevHash = Globals.LastBlock.Hash, Hash = new string('c', 64), Transactions = new System.Collections.Generic.List<Transaction> { transaction } });
+            signed.NumOfTx = references + 1; // the count of the entries as they are served
+            var block = Newtonsoft.Json.JsonConvert.SerializeObject(signed);
             var referencing = "[{\"$id\":\"1\"," + transactionJson.Substring(1) + "," + string.Join(",", Enumerable.Repeat("{\"$ref\":\"1\"}", references)) + "]";
             var body = block.Replace("[" + transactionJson + "]", referencing);
             Assert.NotEqual(block, body);
@@ -275,7 +338,7 @@ namespace VerifiedXCore.Tests
                 },
             };
             BlockStaging.TrimCertificate(served);
-            var json = Newtonsoft.Json.JsonConvert.SerializeObject(served);
+            var json = Newtonsoft.Json.JsonConvert.SerializeObject(ServedBlockSigner.Sign(served));
             Serving(json);
 
             var block = await Fetch(restarting);

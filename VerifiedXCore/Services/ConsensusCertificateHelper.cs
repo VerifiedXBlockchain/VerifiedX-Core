@@ -140,17 +140,38 @@ namespace VerifiedXCore.Services
             VreeElection.AttachRecord(block);
 
             // A certificate the block already carries is complete only for the attestations in it that count: its entries
-            // are not covered by the block's hash, and any number of them can come from made-up keys.
+            // are not covered by the block's hash, and any number of them can come from made-up keys. And only when it
+            // passes the check the commit makes on it (ConsensusCertificateVerifier.VerifyOrNotRequired): the certificate is
+            // outside the block's hash as a whole, so one that counted as complete here and failed there would leave the
+            // block neither signed nor committed. Where the entries that count are enough and the rest of it is not what
+            // the commit takes (it names another block), the certificate is made again from those entries for this block.
             if (block.ConsensusCertificate?.Attestations?.Count > 0)
             {
+                var carried = new Dictionary<string, CasterAttestation>(StringComparer.Ordinal);
+                bool enough;
                 using (ConsensusCertificateVerifier.JudgingFromV2(block))
                 {
                     var have = ConsensusCertificateVerifier.RequiredAttestationsFor(block);
-                    var carried = new Dictionary<string, CasterAttestation>(StringComparer.Ordinal);
                     ConsensusCertificateVerifier.Count(block.ConsensusCertificate.Attestations, ConsensusCertificateVerifier.AttestorSetFor(block),
                         ConsensusCertificateVerifier.TargetFor(block), have, carried);
-                    if (carried.Count >= have)
+                    enough = carried.Count >= have;
+                }
+                if (enough)
+                {
+                    if (ConsensusCertificateVerifier.VerifyOrNotRequired(block))
                         return true;
+                    var asCarried = block.ConsensusCertificate;
+                    block.ConsensusCertificate = new ConsensusCertificate
+                    {
+                        BlockHeight = block.Height,
+                        BlockHash = block.Hash,
+                        WinnerAddress = block.Validator,
+                        PrevHash = block.PrevHash,
+                        Attestations = carried.Values.ToList()
+                    };
+                    if (ConsensusCertificateVerifier.VerifyOrNotRequired(block))
+                        return true;
+                    block.ConsensusCertificate = asCarried; // not complete: collected below as for a block that carries none
                 }
             }
 
@@ -329,9 +350,11 @@ namespace VerifiedXCore.Services
                 var target = ConsensusCertificateVerifier.TargetFor(block);
                 var merged = new Dictionary<string, CasterAttestation>(StringComparer.Ordinal);
 
-                // The carried certificate is complete only for the attestations in it that count, not for its length.
+                // The carried certificate is complete only for the attestations in it that count, not for its length, and
+                // only when it passes the check validation makes on it: one that names another block is made again below
+                // from the entries that count.
                 ConsensusCertificateVerifier.Count(block.ConsensusCertificate?.Attestations, attestorSet, target, need, merged);
-                if (merged.Count >= need)
+                if (merged.Count >= need && ConsensusCertificateVerifier.VerifyOrNotRequired(block))
                     return;
 
                 ConsensusCertificateVerifier.Count(ConsensusAttestationStore.GetForHeight(block.Height, block.Hash), attestorSet, target, need, merged);
