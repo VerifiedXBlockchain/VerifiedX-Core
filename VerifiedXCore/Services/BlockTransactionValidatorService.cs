@@ -365,7 +365,7 @@ namespace VerifiedXCore.Services
                                             }
                                         }
 
-                                        if (sc?.Features?.Exists(x => x.FeatureName == FeatureName.TokenizationV2) == true)
+                                        if (sc?.Features?.Exists(x => x.FeatureName == FeatureName.TokenizationV2) == true && VerifiedXCore.Bitcoin.Services.VBTCService.ChainVaultForRecord(scUID) is { } chainVault)
                                         {
                                             // Ensure the local vBTC V2 record exists for the recipient (insert-only;
                                             // existing rows get owner-synced by StateData.TransferSmartContract).
@@ -378,7 +378,9 @@ namespace VerifiedXCore.Services
                                             // later one may have moved the contract on.
                                             var vbtcLocalOwner = SmartContractStateTrei.GetSmartContractState(scUID)?.OwnerAddress
                                                 ?? (tx.FromAddress.StartsWith("xRBX") ? tx.FromAddress : tx.ToAddress);
-                                            await VBTCContractV2.SaveSmartContract(sc, null, vbtcLocalOwner);
+                                            // Filled from the vault as the chain has it, not from this wallet's copy: a copy can be of
+                                            // another contract whose code gave this id.
+                                            await VBTCContractV2.SaveSmartContract(chainVault, null, vbtcLocalOwner);
                                             // vBTC V2 default-asset mode: associate the local default logo; no beacon download needed.
                                             if (Globals.VBTCDefaultAssetOnly)
                                                 await NFTAssetFileUtility.AssociateDefaultVBTCLogo(scUID);
@@ -673,7 +675,8 @@ namespace VerifiedXCore.Services
                                 {
                                     var scStateMulti = SmartContractStateTrei.GetSmartContractState(input.SCUID);
                                     var scMainRecMulti = AccountData.ReadForRestore(scStateMulti.ContractData);
-                                    if (scMainRecMulti?.Features?.Exists(x => x.FeatureName == FeatureName.TokenizationV2) == true)
+                                    if (scMainRecMulti?.Features?.Exists(x => x.FeatureName == FeatureName.TokenizationV2) == true
+                                        && VerifiedXCore.Bitcoin.Services.VBTCService.WalletMayCreateVaultRecord(input.SCUID, scStateMulti.ContractData))
                                     {
                                         SmartContractMain.SmartContractData.SaveSmartContract(scMainRecMulti, null);
                                         await VBTCContractV2.SaveSmartContractTransfer(scMainRecMulti, tx.ToAddress);
@@ -756,7 +759,8 @@ namespace VerifiedXCore.Services
                             {
                                 var recordExistedBefore = VBTCContractV2.GetContract(scUID) != null;
                                 var scMainRec = AccountData.ReadForRestore(scStateTrei.ContractData);
-                                var hasV2Feature = scMainRec?.Features?.Exists(x => x.FeatureName == FeatureName.TokenizationV2) == true;
+                                var hasV2Feature = scMainRec?.Features?.Exists(x => x.FeatureName == FeatureName.TokenizationV2) == true
+                                    && VerifiedXCore.Bitcoin.Services.VBTCService.WalletMayCreateVaultRecord(scUID, scStateTrei.ContractData);
                                 var logoAssociated = false;
                                 if (hasV2Feature)
                                 {
@@ -1982,7 +1986,7 @@ namespace VerifiedXCore.Services
                                             }
                                         }
 
-                                        if (sc?.Features?.Exists(x => x.FeatureName == FeatureName.TokenizationV2) == true)
+                                        if (sc?.Features?.Exists(x => x.FeatureName == FeatureName.TokenizationV2) == true && VerifiedXCore.Bitcoin.Services.VBTCService.ChainVaultForRecord(scUID) is { } chainVault)
                                         {
                                             // Ensure the local vBTC V2 record exists for the recipient (insert-only;
                                             // existing rows get owner-synced by StateData.TransferSmartContract).
@@ -1995,7 +1999,9 @@ namespace VerifiedXCore.Services
                                             // later one may have moved the contract on.
                                             var vbtcLocalOwner = SmartContractStateTrei.GetSmartContractState(scUID)?.OwnerAddress
                                                 ?? (tx.FromAddress.StartsWith("xRBX") ? tx.FromAddress : tx.ToAddress);
-                                            await VBTCContractV2.SaveSmartContract(sc, null, vbtcLocalOwner);
+                                            // Filled from the vault as the chain has it, not from this wallet's copy: a copy can be of
+                                            // another contract whose code gave this id.
+                                            await VBTCContractV2.SaveSmartContract(chainVault, null, vbtcLocalOwner);
                                             // vBTC V2 default-asset mode: associate the local default logo; no beacon download needed.
                                             if (Globals.VBTCDefaultAssetOnly)
                                                 await NFTAssetFileUtility.AssociateDefaultVBTCLogo(scUID);
@@ -2180,7 +2186,8 @@ namespace VerifiedXCore.Services
                                 {
                                     var scStateMulti = SmartContractStateTrei.GetSmartContractState(input.SCUID);
                                     var scMainRecMulti = AccountData.ReadForRestore(scStateMulti.ContractData);
-                                    if (scMainRecMulti?.Features?.Exists(x => x.FeatureName == FeatureName.TokenizationV2) == true)
+                                    if (scMainRecMulti?.Features?.Exists(x => x.FeatureName == FeatureName.TokenizationV2) == true
+                                        && VerifiedXCore.Bitcoin.Services.VBTCService.WalletMayCreateVaultRecord(input.SCUID, scStateMulti.ContractData))
                                     {
                                         SmartContractMain.SmartContractData.SaveSmartContract(scMainRecMulti, null);
                                         await VBTCContractV2.SaveSmartContractTransfer(scMainRecMulti, tx.ToAddress);
@@ -2231,7 +2238,8 @@ namespace VerifiedXCore.Services
                                 await WalletContractWork.RunAsync(tx, tx.ToAddress, async () =>
                                 {
                                     var scMainRec = AccountData.ReadForRestore(scStateTrei.ContractData);
-                                    if (scMainRec?.Features?.Exists(x => x.FeatureName == FeatureName.TokenizationV2) == true)
+                                    if (scMainRec?.Features?.Exists(x => x.FeatureName == FeatureName.TokenizationV2) == true
+                                        && VerifiedXCore.Bitcoin.Services.VBTCService.WalletMayCreateVaultRecord(scUID, scStateTrei.ContractData))
                                     {
                                         SmartContractMain.SmartContractData.SaveSmartContract(scMainRec, null);
                                         await VBTCContractV2.SaveSmartContractTransfer(scMainRec, tx.ToAddress);
@@ -2425,7 +2433,8 @@ namespace VerifiedXCore.Services
                                                     {
                                                         var scMainRec = AccountData.ReadForRestore(data);
                                                         if (scMainRec?.Features?.Exists(x => x.FeatureName == FeatureName.TokenizationV2) == true &&
-                                                            VBTCContractV2.GetContract(scUID) == null)
+                                                            VBTCContractV2.GetContract(scUID) == null &&
+                                                            VerifiedXCore.Bitcoin.Services.VBTCService.WalletMayCreateVaultRecord(scUID, data))
                                                         {
                                                             await VBTCContractV2.SaveSmartContract(scMainRec, null, scState.OwnerAddress);
                                                         }

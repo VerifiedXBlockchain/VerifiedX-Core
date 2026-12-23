@@ -184,7 +184,13 @@ namespace VerifiedXCore.Bitcoin.Services
         /// startup (no tip loaded: every block read under the old rule) and in a rebuild while running (every block read
         /// under the new one), and one block late while a block is applied (the tip has already moved to it).
         /// </summary>
-        public static long RuleHeight => VerifiedXCore.Services.ContractClock.BlockHeight ?? NextBlockHeight;
+        public static long RuleHeight => VerifiedXCore.Services.ContractClock.BlockHeight ?? _storedTipRuleHeight.Value ?? NextBlockHeight;
+
+        /// <summary>
+        /// The height after the stored tip, for work that reads contracts at startup before the tip is loaded into memory
+        /// (<see cref="BackfillLocalVBTCContracts"/>): there the tip is not yet known, and the next block would read as height 0.
+        /// </summary>
+        private static readonly System.Threading.AsyncLocal<long?> _storedTipRuleHeight = new();
 
         /// <summary>
         /// The height a contract's active-request gate and a requester's repeat cooldown judge a withdrawal request at, given
@@ -302,6 +308,133 @@ namespace VerifiedXCore.Bitcoin.Services
                     return true;
             return false;
         }
+
+        /// <summary>
+        /// Whether this wallet keeps a vBTC V2 vault record it already has (the backfill's clean-up): unless the chain settles that
+        /// the contract is no vault (<see cref="IsVbtcV2Contract"/>). A body whose code the chain does not take as a vault's (it
+        /// reads the clock, say) is an ordinary contract, and a record of it would only take this node's disk and scans. A read
+        /// that fails keeps the record. A new record is made only by <see cref="WalletMayCreateVaultRecord(string?, string?)"/>.
+        /// </summary>
+        public static bool WalletKeepsVaultRecord(string? scUID) =>
+            !string.IsNullOrEmpty(scUID) && WalletKeepsVaultRecord(scUID, SmartContractStateTrei.GetSmartContractHeader(scUID)?.ContractData);
+
+        /// <summary>
+        /// Whether this wallet may create a vBTC V2 vault record for a contract: only on the definite answer that the chain reads it
+        /// as a vault (<see cref="IsVbtcV2Contract"/>), within a read budget of the wallet's own. A read that fails, or code whose
+        /// text could not be read, creates nothing: a later backfill adds the record once the code reads. An existing record is
+        /// judged by <see cref="WalletKeepsVaultRecord(string?, string?)"/>, which keeps it on a failed read.
+        /// </summary>
+        public static bool WalletMayCreateVaultRecord(string? scUID) =>
+            !string.IsNullOrEmpty(scUID) && WalletMayCreateVaultRecord(scUID, SmartContractStateTrei.GetSmartContractHeader(scUID)?.ContractData);
+
+        /// <summary><see cref="WalletMayCreateVaultRecord(string?)"/> for a contract whose stored code the caller has.</summary>
+        public static bool WalletMayCreateVaultRecord(string? scUID, string? contractData) => ChainVaultForRecord(scUID, contractData) != null;
+
+        /// <summary>
+        /// The vault a wallet record is filled from: the chain's own code for <paramref name="scUID"/>, read within the wallet's
+        /// budget, when the chain reads it as a vault (<see cref="WalletMayCreateVaultRecord(string?, string?)"/>) and it names
+        /// that id; null otherwise. Never the wallet's own copy, which can be of another contract whose code gave this id.
+        /// </summary>
+        public static SmartContractMain? ChainVaultForRecord(string? scUID) =>
+            string.IsNullOrEmpty(scUID) ? null : ChainVaultForRecord(scUID, SmartContractStateTrei.GetSmartContractHeader(scUID)?.ContractData);
+
+        /// <summary><see cref="ChainVaultForRecord(string?)"/> for a contract whose stored code (the chain's) the caller has.</summary>
+        public static SmartContractMain? ChainVaultForRecord(string? scUID, string? contractData)
+        {
+            if (string.IsNullOrEmpty(scUID) || string.IsNullOrEmpty(contractData)) return null;
+            try
+            {
+                using var scope = VerifiedXCore.Trillium.ContractReadScope.IsOpen ? null : VerifiedXCore.Trillium.ContractReadScope.Begin(RuleHeight);
+                if (!IsVbtcV2Contract(new SmartContractStateTrei { SmartContractUID = scUID, ContractData = contractData })) return null;
+                var vault = SmartContractMain.GenerateSmartContractInMemory(contractData);
+                return vault != null && string.Equals(vault.SmartContractUID, scUID, StringComparison.Ordinal)
+                    && vault.Features?.Exists(f => f != null && f.FeatureName == FeatureName.TokenizationV2) == true ? vault : null;
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"Could not tell whether contract {scUID} is a vault; no wallet record is made for it now: {ex.Message}",
+                    "VBTCService.WalletMayCreateVaultRecord()");
+                return null;
+            }
+        }
+
+        /// <summary><see cref="WalletKeepsVaultRecord(string?)"/> for a contract whose stored code the caller has.</summary>
+        public static bool WalletKeepsVaultRecord(string? scUID, string? contractData)
+        {
+            if (string.IsNullOrEmpty(scUID) || string.IsNullOrEmpty(contractData)) return false;
+            try
+            {
+                // The wallet's own read is held to a budget of its own, as a restore's is (AccountData.ReadForRestore); one the
+                // budget stops is kept as a failed read, below.
+                using var scope = VerifiedXCore.Trillium.ContractReadScope.IsOpen ? null : VerifiedXCore.Trillium.ContractReadScope.Begin(RuleHeight);
+                if (IsVbtcV2Contract(new SmartContractStateTrei { SmartContractUID = scUID, ContractData = contractData })) return true;
+                // "Not a vault" is taken only as a settled answer: one the check keeps. A read that failed (whatever the reason,
+                // running out of memory included) answers no without keeping it, and the record stays until it reads.
+                if (NotAVaultSettled(scUID, contractData)) return false;
+                ErrorLogUtility.LogError($"Could not read whether contract {scUID} is a vault; its wallet record is kept.", "VBTCService.WalletKeepsVaultRecord()");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"Could not tell whether contract {scUID} is a vault; its wallet record is kept: {ex.Message}",
+                    "VBTCService.WalletKeepsVaultRecord()");
+                return true;
+            }
+        }
+
+        /// <summary>
+        /// Whether the backfill may remove a vault record whose contract the chain does not read as a vault: only when that
+        /// answer comes of what the code is (not of a read of its text that failed, which a fault of this node can cause), and
+        /// the record holds nothing this node alone has (withdrawal history or an open withdrawal, the FROST package, the
+        /// creating transaction), which nothing could bring back.
+        /// </summary>
+        /// <summary>Tests only: runs between the backfill's look at an existing record and its write to it.</summary>
+        internal static Action<string>? BeforeRecordWriteForTests;
+
+        private static TokenizationV2Feature? VaultFeature(SmartContractMain vault)
+        {
+            var feature = vault.Features?.FirstOrDefault(f => f != null && f.FeatureName == FeatureName.TokenizationV2)?.FeatureFeatures;
+            return feature as TokenizationV2Feature
+                ?? (feature == null ? null : Newtonsoft.Json.JsonConvert.DeserializeObject<TokenizationV2Feature>(feature.ToString() ?? ""));
+        }
+
+        /// <summary>
+        /// Whether a wallet record says what the chain's vault says of itself: its deposit address, validators, key, threshold,
+        /// proof, S3C setting and linked contract.
+        /// </summary>
+        private static bool RecordMatchesVault(VBTCContractV2 record, SmartContractMain vault)
+        {
+            var tknz = VaultFeature(vault);
+            return tknz != null
+                && (record.ValidatorAddressesSnapshot ?? new List<string>()).SequenceEqual(tknz.ValidatorAddressesSnapshot ?? new List<string>(), StringComparer.Ordinal)
+                && record.RequiredThreshold == tknz.RequiredThreshold
+                && record.ProofBlockHeight == tknz.ProofBlockHeight
+                && string.Equals(record.DepositAddress, tknz.DepositAddress, StringComparison.Ordinal)
+                && string.Equals(record.FrostGroupPublicKey, tknz.FrostGroupPublicKey, StringComparison.Ordinal)
+                && string.Equals(record.DKGProof, tknz.DKGProof, StringComparison.Ordinal)
+                && record.IsS3C == tknz.IsS3C
+                && string.Equals(record.LinkedContractUID ?? "", tknz.LinkedContractUID ?? "", StringComparison.Ordinal);
+        }
+
+        private static bool RecordMayBeRemoved(VBTCContractV2? record, string contractData)
+        {
+            if (record == null) return false;
+            if (LedgerIntegrityRules.NotTimelessBecause(contractData) == LedgerIntegrityRules.CannotBeRead) return false;
+            return (record.WithdrawalHistory == null || record.WithdrawalHistory.Count == 0)
+                && record.WithdrawalStatus == VBTCWithdrawalStatus.None
+                && record.ActiveWithdrawalRequestHash == null && record.ActiveWithdrawalAmount == null && record.WithdrawalRequestBlock == null
+                && string.IsNullOrEmpty(record.ActiveWithdrawalBTCDestination)
+                && string.IsNullOrEmpty(record.FrostPubkeyPackage)
+                && string.IsNullOrEmpty(record.CreateTxHash);
+        }
+
+        /// <summary>Whether <see cref="IsVbtcV2Contract"/> keeps the answer "not a vault" for this contract's code under the rule it reads by now.</summary>
+        private static bool NotAVaultSettled(string scUID, string contractData) =>
+            // Not when the answer came of a read of the text that failed (LedgerIntegrityRules.CannotBeRead): that says nothing of
+            // what the code is, and may come of a fault of this node.
+            LedgerIntegrityRules.NotTimelessBecause(contractData) != LedgerIntegrityRules.CannotBeRead
+            && _vbtcV2ContractCache.TryGetValue(scUID, out var kept) && !kept.IsV2 && kept.Plain == RuleHeight >= Globals.PathAuditRulesHeight
+            && kept.DataDigest == Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(contractData)));
 
         /// <summary>The same check from a contract's header (it reads only the UID and the code).</summary>
         public static bool IsVbtcV2ContractHeader(SmartContractHeader? header) => header != null && IsVbtcV2Contract(header.CodeOnly());
@@ -4212,8 +4345,13 @@ namespace VerifiedXCore.Bitcoin.Services
         public static async Task<(int Scanned, int LocalInvolvement, int Created, int SkippedExisting)> BackfillLocalVBTCContracts()
         {
             int scanned = 0, localInvolvement = 0, created = 0, skippedExisting = 0;
+            var priorRuleHeight = _storedTipRuleHeight.Value;
             try
             {
+                // Run at startup before the tip is loaded: contracts are read at the height after the stored tip, as they will
+                // be once it is, not as at height 0.
+                if ((Globals.LastBlock?.Height ?? -1) < 0 && BlockchainData.GetLastBlock() is { } storedTip)
+                    _storedTipRuleHeight.Value = storedTip.Height + 1;
                 var accountDb = AccountData.GetAccounts();
                 if (accountDb == null)
                     return (scanned, localInvolvement, created, skippedExisting);
@@ -4265,6 +4403,42 @@ namespace VerifiedXCore.Bitcoin.Services
 
                         if (VBTCContractV2.GetContract(scState.SmartContractUID) != null)
                         {
+                            // A record kept before the wallet asked the chain (see WalletKeepsVaultRecord): one for a contract that
+                            // is no vault goes; the contract itself stays in the wallet.
+                            // Judged by the contract's code as the chain reads it (the header: the first state row of its UID), not
+                            // by this row's, which a later row under the same UID may be.
+                            var chainCode = SmartContractStateTrei.GetSmartContractHeader(scState.SmartContractUID)?.ContractData;
+                            if (!string.IsNullOrEmpty(chainCode) && !WalletKeepsVaultRecord(scState.SmartContractUID, chainCode))
+                            {
+                                if (RecordMayBeRemoved(VBTCContractV2.GetContract(scState.SmartContractUID), chainCode))
+                                {
+                                    BeforeRecordWriteForTests?.Invoke(scState.SmartContractUID);
+                                    // Removed only if it still holds nothing of this node's own as the store removes it: a withdrawal
+                                    // saved since the look above (another request) keeps it.
+                                    if (VBTCContractV2.DeleteContractIfItHoldsNoNodeData(scState.SmartContractUID))
+                                        SCLogUtility.Log($"VBTC-TRACE [6-Backfill]: REMOVED (not-a-vault-on-chain) — SCUID: {scState.SmartContractUID}", "VBTCService.BackfillLocalVBTCContracts()");
+                                    else
+                                        SCLogUtility.Log($"VBTC-TRACE [6-Backfill]: KEPT (not-a-vault-on-chain, but it holds this node's own data now, or could not be removed) — SCUID: {scState.SmartContractUID}", "VBTCService.BackfillLocalVBTCContracts()");
+                                }
+                                else
+                                    SCLogUtility.Log($"VBTC-TRACE [6-Backfill]: KEPT (not-a-vault-on-chain, but the answer is not certain or the record holds this node's own data) — SCUID: {scState.SmartContractUID}", "VBTCService.BackfillLocalVBTCContracts()");
+                                continue;
+                            }
+                            // A record filled from another contract (a wallet copy whose code gave this vault's id) is filled again
+                            // from the vault as the chain has it, when it holds nothing of this node's own.
+                            if (!string.IsNullOrEmpty(chainCode) && ChainVaultForRecord(scState.SmartContractUID, chainCode) is { } heldVault
+                                && VBTCContractV2.GetContract(scState.SmartContractUID) is { } held && !RecordMatchesVault(held, heldVault))
+                            {
+                                // In place, the vault's own fields only: what this node keeps in the record (withdrawals) stays, also
+                                // one saved meanwhile by another request. A record of a vault this node made or expects (its creating
+                                // transaction or FROST package is there) is never written: its key is what this node expects.
+                                BeforeRecordWriteForTests?.Invoke(scState.SmartContractUID);
+                                if (VaultFeature(heldVault) is { } chainFeature && VBTCContractV2.SetVaultFieldsFrom(scState.SmartContractUID, chainFeature))
+                                    SCLogUtility.Log($"VBTC-TRACE [6-Backfill]: REFILLED (record differed from the chain's vault) — SCUID: {scState.SmartContractUID}", "VBTCService.BackfillLocalVBTCContracts()");
+                                else
+                                    ErrorLogUtility.LogError($"The vault record of {scState.SmartContractUID} differs from the chain's vault and was kept as it is (this node made or expects it, or the write failed).", "VBTCService.BackfillLocalVBTCContracts()");
+                                continue;
+                            }
                             skippedExisting++;
                             SCLogUtility.Log($"VBTC-TRACE [6-Backfill]: SKIP (already-exists) — SCUID: {scState.SmartContractUID}", "VBTCService.BackfillLocalVBTCContracts()");
                             continue; // record already present; logo handled by the startup logo sweep
@@ -4272,6 +4446,14 @@ namespace VerifiedXCore.Bitcoin.Services
 
                         // Prefer the locally-saved SC record; if it is missing OR lacks the V2 feature
                         // (stale/partial save), decompile the authoritative state-trei contract data.
+                        // The contract as the chain reads it: its header (the first state row of its UID), not this row, which a
+                        // later row under the same UID may be.
+                        var chainCodeForRecord = SmartContractStateTrei.GetSmartContractHeader(scState.SmartContractUID)?.ContractData;
+                        if (string.IsNullOrEmpty(chainCodeForRecord) || !string.Equals(chainCodeForRecord, scState.ContractData, StringComparison.Ordinal))
+                        {
+                            SCLogUtility.Log($"VBTC-TRACE [6-Backfill]: SKIP (not-the-contract's-first-state-row) — SCUID: {scState.SmartContractUID}", "VBTCService.BackfillLocalVBTCContracts()");
+                            continue;
+                        }
                         var scMain = SmartContractMain.SmartContractData.GetSmartContract(scState.SmartContractUID);
                         if (scMain?.Features?.Exists(x => x.FeatureName == FeatureName.TokenizationV2) != true)
                             scMain = SmartContractMain.GenerateSmartContractInMemory(scState.ContractData);
@@ -4288,18 +4470,26 @@ namespace VerifiedXCore.Bitcoin.Services
                             continue;
                         }
 
+                        // The record is filled from the vault as the chain has it, not from this wallet's copy, which can be of
+                        // another contract whose code gave this id.
+                        if (ChainVaultForRecord(scState.SmartContractUID, scState.ContractData) is not { } chainVault)
+                        {
+                            SCLogUtility.Log($"VBTC-TRACE [6-Backfill]: SKIP (not-a-vault-on-chain) — SCUID: {scState.SmartContractUID}", "VBTCService.BackfillLocalVBTCContracts()");
+                            continue;
+                        }
+
                         SmartContractMain.SmartContractData.SaveSmartContract(scMain, null);
 
                         if (isLocalOwner)
                         {
-                            await VBTCContractV2.SaveSmartContract(scMain, null, scState.OwnerAddress);
+                            await VBTCContractV2.SaveSmartContract(chainVault, null, scState.OwnerAddress);
                         }
                         else
                         {
                             // FIND-001: the holder param is deliberately ignored — this creates
                             // the single canonical record (owner = minter); balances live in the
                             // state trei, so which local address triggered the backfill is moot.
-                            await VBTCContractV2.SaveSmartContractTransfer(scMain, localAddresses.First());
+                            await VBTCContractV2.SaveSmartContractTransfer(chainVault, localAddresses.First());
                         }
 
                         if (Globals.VBTCDefaultAssetOnly)
@@ -4319,6 +4509,10 @@ namespace VerifiedXCore.Bitcoin.Services
             catch (Exception ex)
             {
                 ErrorLogUtility.LogError(ex.ToString(), "VBTCService.BackfillLocalVBTCContracts()");
+            }
+            finally
+            {
+                _storedTipRuleHeight.Value = priorRuleHeight;
             }
 
             return (scanned, localInvolvement, created, skippedExisting);
