@@ -1856,6 +1856,15 @@ namespace VerifiedXCore
         public static long RecoveryTokensNamedHeight = long.MaxValue;
         public const long RecoveryTokensNamedTestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this height an event of a Bitcoin report is proven at its transaction's own position in the block only
+        /// (Bitcoin.Attestation.BtcMerkle.RootFromBranch). Bitcoin pairs the last node of an odd tree level with itself, so a
+        /// transaction under one also proved at a later position the block does not have. And no seat is suspended for a Bitcoin
+        /// attestation outage any more (Bitcoin.Attestation.BtcReportOutage.Active): stalled reports are not recorded, and a seat
+        /// suspended for one comes back on a heartbeat. Unset (long.MaxValue) on mainnet and testnet.
+        /// </summary>
+        public static long BtcEventProofHeight = long.MaxValue;
+        public const long BtcEventProofTestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this height a seat's attestation-outage record (Bitcoin.Attestation.BtcReportOutage) speaks only for the
         /// suspension it was written at. It goes when its seat leaves that suspension (out, or a request to leave served), as
         /// it already did on a return. A seat counts as suspended for the outage only while it is still suspended at that

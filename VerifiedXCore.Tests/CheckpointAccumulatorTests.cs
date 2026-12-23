@@ -99,6 +99,91 @@ namespace VerifiedXCore.Tests
             Assert.Equal(built + 1, CheckpointAccumulator.BuiltWholeForTests);  // every later one brought the kept value along
         }
 
+        /// <summary>
+        /// An account row's StateRoot is in no element, so a checkpoint keeps none of it in memory while it works: neither a whole
+        /// build, which holds every row at once, nor an update over many rows written since the checkpoint before. A row
+        /// written by an earlier build may keep a long text there. The value and the rows are as they were.
+        /// </summary>
+        [Fact]
+        public void ACheckpointOverRowsWithALongStateRoot_KeepsNoneOfItInMemory_AndGivesTheSameValue()
+        {
+            const int rows = 400, chars = 65_536;
+            const long half = (long)rows * chars;                           // half of what the rows' texts take, at two bytes a character
+            void Write(long height, string root) => At(height, () =>
+            {
+                for (var i = 0; i < rows; i++)
+                {
+                    var key = $"xLong{i:D3}";
+                    var row = StateData.GetAccountStateTrei().FindOne(x => x.Key == key);
+                    if (row == null) StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = key, Balance = 1M, StateRoot = root });
+                    else { row.StateRoot = root; StateData.GetAccountStateTrei().UpdateSafe(row); }
+                }
+            });
+            Write(Gate - 20, "short");
+            var value = CheckpointAccumulator.FromScratch();
+            Write(Gate - 10, new string('a', chars));
+            Assert.Equal(value, CheckpointAccumulator.FromScratch());       // and the store's own page cache is as large as it gets
+
+            Assert.InRange(MostKeptDuring(() => Assert.Equal(value, CheckpointAccumulator.FromScratch())), 0, half);
+
+            Checkpoint(Gate);
+            Write(Gate + 3, new string('b', chars));
+            Assert.InRange(MostKeptDuring(() => Assert.Equal(value, CheckpointAccumulator.BringTo(Gate + 10))), 0, half);
+            Assert.Equal(chars, Account("xLong000").StateRoot.Length);
+        }
+
+        /// <summary>
+        /// A whole build reads the accounts through the index on their key and holds one key's rows at a time: what it keeps in
+        /// memory does not grow with the number of accounts.
+        /// </summary>
+        [Fact]
+        public void AWholeBuild_DoesNotHoldEveryAccount()
+        {
+            const int accounts = 40_000;                                    // about 1,200 bytes each when they are all held
+            StateData.GetAccountStateTrei().InsertBulk(Enumerable.Range(0, accounts)
+                .Select(i => new AccountStateTrei { Key = $"xMany{i:D6}", Balance = 1M + i, LastModifiedHeight = Gate - 20 }));
+            var value = CheckpointAccumulator.FromScratch();                // and the store's own page cache is as large as it gets
+            Assert.Equal(accounts + 21, value.Count);
+
+            Assert.InRange(MostKeptDuring(() => Assert.Equal(value, CheckpointAccumulator.FromScratch())), 0, 20_000_000);
+        }
+
+        /// <summary>
+        /// The index takes keys that differ only in case as one and may give them in any order. Each is still an element of its
+        /// own, with every row under exactly that key, and the value is the one a scan of the rows in store order gave.
+        /// </summary>
+        [Fact]
+        public void KeysThatDifferOnlyInCase_AreElementsOfTheirOwn_AndTheValueIsAsItWas()
+        {
+            At(Gate - 20, () =>
+            {
+                var i = 0;
+                foreach (var key in new[] { "xCaseB", "xcaseb", "xCaseB", "xCASEB", "xcaseb", "xCaseA", "xCaseC" })
+                    StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = key, Balance = 10M + i++ });
+            });
+
+            var (digest, count) = CheckpointAccumulator.FromScratch();
+
+            Assert.Equal(21 + 5, count);
+            Assert.Equal("d5fb88f72d5ee52afbc1ac31495f1de354daaa2f8d0f83b707693a2d100d12bd", digest);
+        }
+
+        /// <summary>The most memory still in use at any full collection while <paramref name="work"/> runs, above what was in use before it.</summary>
+        private static long MostKeptDuring(Action work)
+        {
+            var before = GC.GetTotalMemory(forceFullCollection: true);
+            long most = 0;
+            using var done = new System.Threading.ManualResetEventSlim();
+            var watch = new System.Threading.Thread(() =>
+            {
+                do { most = Math.Max(most, GC.GetTotalMemory(forceFullCollection: true) - before); } while (!done.Wait(1));
+            });
+            watch.Start();
+            try { work(); }
+            finally { done.Set(); watch.Join(); }
+            return most;
+        }
+
         [Fact]
         public void AContractRemoved_LeavesTheSet_AndAUidHeldTwiceIsOneElementOfBothRows()
         {

@@ -931,7 +931,7 @@ namespace VerifiedXCore.Services
                     if (debitNow)
                     {
                         account!.Balance -= row.Burned;
-                        if (BlockchainData.GetBlockByHeight(BurnHeightOf(row))?.StateRoot is { } root) account.StateRoot = root;
+                        if (BlockchainData.GetBlockByHeight(BurnHeightOf(row))?.GetStateRoot() is { } root) account.StateRoot = root;
                         var written = BurnDebitForTests?.Invoke(account) ?? StateData.GetAccountStateTrei().UpdateSafe(account);
                         if (!written) throw new NodeStateFaultException($"the balance of {row.Address} was not written");
                     }

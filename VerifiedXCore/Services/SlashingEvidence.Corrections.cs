@@ -341,7 +341,7 @@ namespace VerifiedXCore.Services
                     if (creditNow)
                     {
                         account!.Balance += row.Burned;
-                        if (row.CorrectedAtHeight is long at && BlockchainData.GetBlockByHeight(at)?.StateRoot is { } root) account.StateRoot = root;
+                        if (row.CorrectedAtHeight is long at && BlockchainData.GetBlockByHeight(at)?.GetStateRoot() is { } root) account.StateRoot = root;
                         var written = CorrectionCreditForTests?.Invoke(account) ?? StateData.GetAccountStateTrei().UpdateSafe(account);
                         if (!written) throw new NodeStateFaultException($"the balance of {row.Address} was not written");
                     }
