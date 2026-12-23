@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
 using VerifiedXCore;
+using VerifiedXCore.Bitcoin.Attestation;
 using VerifiedXCore.Data;
 using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
@@ -19,10 +20,11 @@ namespace VerifiedXCore.Tests
     {
         private const string Nft = "nft:1";
         private const string OwnedToken = "own:1";
+        private const string Vault = "vault:1";
 
         /// <summary>
         /// The reserve holds 0.8 of "big:1", of which the recovery address holds the largest amount, and 5 of "a1:1" and "a2:1"; the
-        /// recovery address holds 3 of "a2:1" too. The reserve owns an NFT and a token contract.
+        /// recovery address holds 3 of "a2:1" too. The reserve owns an NFT and a token contract, and holds 0.01 vBTC of a vault someone else owns.
         /// </summary>
         private void HoldingTheLargestAmount()
         {
@@ -42,6 +44,16 @@ namespace VerifiedXCore.Tests
                 SmartContractUID = OwnedToken, OwnerAddress = "someoneelse", ContractData = "x", Nonce = 0,
                 TokenDetails = new TokenDetails { TokenName = "T", TokenTicker = "T", ContractOwner = _reserve },
             });
+            contracts.InsertSafe(new SmartContractStateTrei { SmartContractUID = Vault, OwnerAddress = "someoneelse", ContractData = "x", Nonce = 0 });
+            var vault = SmartContractStateTrei.GetSmartContractState(Vault)!;
+            VaultLedgerStore.Append(vault, new[] { new SmartContractStateTreiTokenizationTX { FromAddress = "+", ToAddress = _reserve, Amount = 0.01M } });
+            SmartContractStateTrei.UpdateSmartContract(vault);
+        }
+
+        private decimal[] VbtcOfBoth()
+        {
+            var vault = SmartContractStateTrei.GetSmartContractState(Vault)!;
+            return new[] { VaultLedgerStore.Balance(vault, _recoveryAddress), VaultLedgerStore.Balance(vault, _reserve) };
         }
 
         /// <summary>The recovery rules of a chain past its earlier ones, with the overflow rule in force from the height returned or, without it, the block after.</summary>
@@ -81,22 +93,25 @@ namespace VerifiedXCore.Tests
                 Assert.Equal((5M, 0M), (Of(to, "a1:1"), Of(from, "a1:1")));
                 Assert.Equal((8M, 0M), (Of(to, "a2:1"), Of(from, "a2:1")));
                 Assert.Equal((_recoveryAddress, _recoveryAddress), (nftOwner, tokenOwner));
+                Assert.Equal(new[] { 0.01M, 0M }, VbtcOfBoth());
             }
             else
             {
                 Assert.Equal((7M, 1000M - tx.Fee), (to.Balance, from.Balance));
                 Assert.Equal((0M, 5M), (Of(to, "a1:1"), Of(from, "a1:1")));
                 Assert.Equal((_reserve, _reserve), (nftOwner, tokenOwner));
+                Assert.Equal(new[] { 0M, 0.01M }, VbtcOfBoth());
             }
         });
 
-        /// <summary>Once the recovery address has sent some of the token on, a later Recover() brings what stayed.</summary>
+        /// <summary>Once the recovery address has sent some of the token on, a later Recover() brings what stayed; it pays its fee as any Recover() does.</summary>
         [Fact]
         public async Task WhatStayed_ComesWithALaterRecover_OnceTheSumFits() => await AtTheOverflowHeight(true, async height =>
         {
             HoldingTheLargestAmount();
             await Apply(RecoverNaming(), height);
             var to = Row(_recoveryAddress);
+            Assert.Equal((5M, decimal.MaxValue, 0.8M), (Of(to, "a1:1"), Of(to, "big:1"), Of(Row(_reserve), "big:1")));   // the rest came the first time
             to.TokenAccounts!.Single(t => t.SmartContractUID == "big:1").Balance = 100M;
             StateData.GetAccountStateTrei().UpdateSafe(to);
             Fund(_reserve);
