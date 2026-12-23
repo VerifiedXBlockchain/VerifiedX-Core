@@ -1,0 +1,287 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Linq;
+using System.Net;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.SignalR;
+using Microsoft.AspNetCore.SignalR.Client;
+using Microsoft.Extensions.DependencyInjection;
+using Newtonsoft.Json;
+using VerifiedXCore.Beacon;
+using VerifiedXCore.Extensions;
+using VerifiedXCore.Models;
+using VerifiedXCore.P2P;
+using VerifiedXCore.Utilities;
+using Xunit;
+
+namespace VerifiedXCore.Tests
+{
+    /// <summary>
+    /// A beacon's hub on this machine, standing in for the beacon an NFT names. It counts the connections opened to it and
+    /// closed, answers each call with yes or holds it unanswered, and can push messages to each connection it takes.
+    /// </summary>
+    internal sealed class FakeBeacon : IDisposable
+    {
+        public static FakeBeacon? Current;
+
+        private readonly IWebHost _host;
+        public readonly int Port;
+        public int Connects;
+        public int Disconnects;
+        public readonly ConcurrentDictionary<string, HubCallerContext> Open = new();
+        public readonly ConcurrentDictionary<string, int> Calls = new();
+        /// <summary>Whether a call, by the host it was addressed to and its method, is held unanswered.</summary>
+        public Func<string, string, bool> Hold = (_, _) => false;
+        public int PushMessages;
+        public int PushMessageLength;
+        public TimeSpan NegotiateDelay = TimeSpan.Zero;
+
+        private readonly int _priorPort = Globals.Port;
+        private readonly string? _priorRef = Globals.BeaconReference.Reference;
+        private readonly Action<Microsoft.AspNetCore.Http.Connections.Client.HttpConnectionOptions> _priorRule = P2PClient.BeaconHostRule;
+        private readonly TimeSpan _priorConnect = P2PClient.BeaconConnectTimeout;
+        private readonly TimeSpan _priorCall = P2PClient.BeaconCallTimeout;
+
+        public FakeBeacon()
+        {
+            Current = this;
+            _host = new WebHostBuilder()
+                .UseKestrel(options => options.Listen(IPAddress.Loopback, 0))
+                .ConfigureServices(services => { services.AddRouting(); services.AddSignalR(); })
+                .Configure(app =>
+                {
+                    app.Use(async (context, next) =>
+                    {
+                        if (context.Request.Path.Value?.EndsWith("/negotiate") == true && NegotiateDelay > TimeSpan.Zero)
+                            await Task.Delay(NegotiateDelay);
+                        await next();
+                    });
+                    app.UseRouting();
+                    app.UseEndpoints(endpoints => endpoints.MapHub<FakeBeaconHub>("/beacon"));
+                })
+                .Build();
+            _host.Start();
+            Port = new Uri(_host.ServerFeatures.Get<IServerAddressesFeature>()!.Addresses.First()).Port;
+            // The node reaches a beacon's hub on the node port, and here on this machine.
+            Globals.Port = Port;
+            Globals.BeaconReference.Reference = "test-beacon-reference";
+            P2PClient.BeaconHostRule = options => options.StayAtItsHost();
+            P2PClient.BeaconConnectTimeout = TimeSpan.FromSeconds(3);
+            P2PClient.BeaconCallTimeout = TimeSpan.FromSeconds(1);
+        }
+
+        public int OpenNow => Volatile.Read(ref Connects) - Volatile.Read(ref Disconnects);
+        public int CallsOf(string method, string host = "127.0.0.1") => Calls.TryGetValue(method + "@" + host, out var n) ? n : 0;
+
+        public static Beacons BeaconAt(string host) => new() { IPAddress = host, Name = "test", BeaconUID = "test-" + host, Port = Current!.Port };
+
+        public static string LocatorOf(string host) =>
+            JsonConvert.SerializeObject(new BeaconInfo.BeaconInfoJson { IPAddress = host, Port = Current!.Port, Name = "test", BeaconUID = "test-" + host }).ToBase64();
+
+        public static async Task Until(Func<bool> condition, TimeSpan within)
+        {
+            var end = DateTime.UtcNow + within;
+            while (!condition() && DateTime.UtcNow < end)
+                await Task.Delay(50);
+        }
+
+        public void Dispose()
+        {
+            foreach (var host in new[] { "127.0.0.1", "203.0.113.9" })
+            {
+                if (Globals.Beacon.TryRemove(host, out var held) && held.Connection != null)
+                    try { held.Connection.DisposeAsync().AsTask().Wait(TimeSpan.FromSeconds(5)); } catch { }
+                Globals.Beacons.TryRemove(host, out _);
+            }
+            Globals.Port = _priorPort;
+            Globals.BeaconReference.Reference = _priorRef;
+            P2PClient.BeaconHostRule = _priorRule;
+            P2PClient.BeaconConnectTimeout = _priorConnect;
+            P2PClient.BeaconCallTimeout = _priorCall;
+            _host.Dispose();
+            Current = null;
+        }
+    }
+
+    public sealed class FakeBeaconHub : Hub
+    {
+        private readonly IHubContext<FakeBeaconHub> _hub;
+        public FakeBeaconHub(IHubContext<FakeBeaconHub> hub) => _hub = hub;
+
+        private static FakeBeacon B => FakeBeacon.Current!;
+
+        public override Task OnConnectedAsync()
+        {
+            var beacon = B;
+            Interlocked.Increment(ref beacon.Connects);
+            beacon.Open[Context.ConnectionId] = Context;
+            if (beacon.PushMessages > 0)
+            {
+                var id = Context.ConnectionId;
+                var hub = _hub;
+                _ = Task.Run(async () =>
+                {
+                    var text = new string('f', beacon.PushMessageLength);
+                    for (var i = 0; i < beacon.PushMessages && beacon.Open.ContainsKey(id); i++)
+                        try { await hub.Clients.Client(id).SendAsync("GetBeaconData", "send", text); } catch { return; }
+                });
+            }
+            return Task.CompletedTask;
+        }
+
+        public override Task OnDisconnectedAsync(Exception? exception)
+        {
+            Interlocked.Increment(ref B.Disconnects);
+            B.Open.TryRemove(Context.ConnectionId, out _);
+            return Task.CompletedTask;
+        }
+
+        private async Task<bool> Answer(string method)
+        {
+            var host = Context.GetHttpContext()?.Request.Host.Host ?? "";
+            B.Calls.AddOrUpdate(method + "@" + host, 1, (_, n) => n + 1);
+            if (B.Hold(host, method))
+                await Task.Delay(Timeout.Infinite, Context.ConnectionAborted);
+            return true;
+        }
+
+        public Task<bool> ReceiveDownloadRequest(BeaconData.BeaconDownloadData bdd) => Answer(nameof(ReceiveDownloadRequest));
+        public Task<bool> BeaconIsFileReady(string data) => Answer(nameof(BeaconIsFileReady));
+        public Task<bool> BeaconFileIsDownloaded(string data) => Answer(nameof(BeaconFileIsDownloaded));
+        public Task<bool> BeaconDataIsReady(string data) => Answer(nameof(BeaconDataIsReady));
+    }
+
+    /// <summary>
+    /// A connection this node opens to an NFT's beacon, whose address the NFT's sender names, holds nothing the beacon
+    /// can grow: it takes a bounded total of bytes and messages from the beacon and ends past it, it is closed when it does
+    /// not open in time (whenever the beacon answers), when it is lost (no reconnecting), when another replaces it, and
+    /// after the call it was opened for. A connection an upload opened is used and left open. Driven over a real socket
+    /// against a beacon hub on this machine.
+    /// </summary>
+    [Collection("DbContextSequential")]
+    public class NftBeaconConnectionTests : IDisposable
+    {
+        private readonly FakeBeacon _beacon = new();
+        private const string Host = "127.0.0.1";
+
+        public NftBeaconConnectionTests()
+        {
+            Globals.Beacons[Host] = FakeBeacon.BeaconAt(Host);
+        }
+
+        public void Dispose() => _beacon.Dispose();
+
+        [Theory]
+        [InlineData(2_000, 10)]        // more messages than a connection takes, each small
+        [InlineData(40, 64 * 1024)]    // fewer messages, more bytes than a connection takes
+        public async Task ABeaconThatKeepsSending_HasItsConnectionEnded(int messages, int length)
+        {
+            _beacon.PushMessages = messages;
+            _beacon.PushMessageLength = length;
+
+            Assert.True(await P2PClient.ConnectBeacon_New($"http://{Host}:{_beacon.Port}/beacon", FakeBeacon.BeaconAt(Host), "y"));
+
+            await FakeBeacon.Until(() => _beacon.OpenNow == 0, TimeSpan.FromSeconds(10));
+            Assert.Equal(0, _beacon.OpenNow);
+            Assert.False(Globals.Beacon.TryGetValue(Host, out var held) && held.IsConnected);
+        }
+
+        [Fact]
+        public async Task ABeaconThatSendsLittle_KeepsAnUploadsConnection()
+        {
+            _beacon.PushMessages = 20;
+            _beacon.PushMessageLength = 100;
+
+            Assert.True(await P2PClient.ConnectBeacon_New($"http://{Host}:{_beacon.Port}/beacon", FakeBeacon.BeaconAt(Host), "y"));
+            await Task.Delay(1500);
+
+            Assert.Equal(1, _beacon.OpenNow);
+            Assert.True(Globals.Beacon[Host].IsConnected);
+        }
+
+        [Fact]
+        public async Task AConnectionThatDoesNotOpenInTime_IsClosed_WhenTheBeaconAnswersLate()
+        {
+            _beacon.NegotiateDelay = TimeSpan.FromSeconds(5);
+
+            Assert.False(await P2PClient.ConnectBeacon_New($"http://{Host}:{_beacon.Port}/beacon", FakeBeacon.BeaconAt(Host), "n", "y"));
+
+            // Past the beacon's late answer: no connection was left open by it.
+            await Task.Delay(TimeSpan.FromSeconds(4));
+            await FakeBeacon.Until(() => _beacon.OpenNow == 0, TimeSpan.FromSeconds(5));
+            Assert.Equal(0, _beacon.OpenNow);
+            Assert.False(Globals.Beacon.ContainsKey(Host));
+        }
+
+        [Fact]
+        public async Task ALostConnection_IsNotOpenedAgainOnItsOwn()
+        {
+            Assert.True(await P2PClient.ConnectBeacon_New($"http://{Host}:{_beacon.Port}/beacon", FakeBeacon.BeaconAt(Host), "y"));
+            Assert.Equal(1, _beacon.Connects);
+
+            foreach (var context in _beacon.Open.Values)
+                context.Abort();
+            await Task.Delay(TimeSpan.FromSeconds(3));
+
+            Assert.Equal(1, Volatile.Read(ref _beacon.Connects));
+            Assert.Equal(0, _beacon.OpenNow);
+            Assert.False(Globals.Beacon.ContainsKey(Host));
+        }
+
+        [Fact]
+        public async Task AReplacedConnection_IsClosed()
+        {
+            Assert.True(await P2PClient.ConnectBeacon_New($"http://{Host}:{_beacon.Port}/beacon", FakeBeacon.BeaconAt(Host), "y"));
+            Assert.True(await P2PClient.ConnectBeacon_New($"http://{Host}:{_beacon.Port}/beacon", FakeBeacon.BeaconAt(Host), "y"));
+
+            await FakeBeacon.Until(() => _beacon.OpenNow == 1, TimeSpan.FromSeconds(5));
+            Assert.Equal(2, _beacon.Connects);
+            Assert.Equal(1, _beacon.OpenNow);
+            Assert.True(Globals.Beacon[Host].IsConnected);
+        }
+
+        [Fact]
+        public async Task AConnectionOpenedForADownloadCall_IsClosedAfterIt_AndTheCallIsAnswered()
+        {
+            var locator = FakeBeacon.LocatorOf(Host);
+
+            Assert.True(await P2PClient.BeaconFileReadyCheck("sc:1", "art.png", locator));
+            Assert.True(await P2PClient.BeaconFileIsDownloaded("sc:1", "art.png", locator));
+
+            await FakeBeacon.Until(() => _beacon.OpenNow == 0, TimeSpan.FromSeconds(5));
+            Assert.Equal(1, _beacon.CallsOf("BeaconIsFileReady"));
+            Assert.Equal(1, _beacon.CallsOf("BeaconFileIsDownloaded"));
+            Assert.Equal(0, _beacon.OpenNow);
+            Assert.False(Globals.Beacon.TryGetValue(Host, out var held) && held.IsConnected);
+        }
+
+        [Fact]
+        public async Task ABeaconNamedOtherThanByAnIPv4Address_IsNotConnectedTo()
+        {
+            Assert.False(await P2PClient.ConnectBeacon_New($"http://localhost:{_beacon.Port}/beacon", FakeBeacon.BeaconAt("localhost"), "y"));
+            Assert.False(await P2PClient.BeaconFileReadyCheck("sc:1", "art.png", FakeBeacon.LocatorOf("localhost")));
+
+            Assert.Equal(0, _beacon.Connects);
+            Globals.Beacons.TryRemove("localhost", out _);
+        }
+
+        [Fact]
+        public async Task AnUploadsOpenConnection_IsUsedForADownloadCall_AndLeftOpen()
+        {
+            Assert.True(await P2PClient.ConnectBeacon_New($"http://{Host}:{_beacon.Port}/beacon", FakeBeacon.BeaconAt(Host), "y"));
+
+            Assert.True(await P2PClient.BeaconFileReadyCheck("sc:1", "art.png", FakeBeacon.LocatorOf(Host)));
+            await Task.Delay(500);
+
+            Assert.Equal(1, _beacon.Connects);
+            Assert.Equal(1, _beacon.OpenNow);
+            Assert.True(Globals.Beacon[Host].IsConnected);
+        }
+    }
+}

@@ -216,6 +216,28 @@ namespace VerifiedXCore.Services
             if (!AssetLock && Globals.AutoDownloadNFTAsset)
             {
                 AssetLock = true;
+                try
+                {
+                    await DoAssetPassAsync();
+                }
+                finally
+                {
+                    AssetLock = false;
+                }
+            }
+        }
+
+        /// <summary>Sends the download request of every queued download that is due. Not a method call only so that tests can stand in for the beacon.</summary>
+        internal static Func<string, string, string, string, Task<string>> RequestDownload = NFTAssetFileUtility.DownloadAssetFromBeacon;
+
+        /// <summary>
+        /// One pass of the asset timer. Every call to a beacon has a time limit, and a beacon that does not answer is not
+        /// asked again in the pass (<see cref="P2PClient.BeginBeaconPass"/>), so no beacon holds the pass, and with it the
+        /// downloads from other beacons, for longer than one time limit.
+        /// </summary>
+        internal static async Task DoAssetPassAsync()
+        {
+                P2PClient.BeginBeaconPass();
                 {
                     bool encPassNeeded = false;
                     var currentDate = DateTime.UtcNow;
@@ -237,7 +259,9 @@ namespace VerifiedXCore.Services
                                     aq.NextAttempt = DateTime.UtcNow.AddSeconds(nextAttemptValue);
                                     try
                                     {
-                                        var result = await NFTAssetFileUtility.DownloadAssetFromBeacon(aq.SmartContractUID, aq.Locator, "NA", aq.MD5List);
+                                        // Counted before the beacon is asked, so a pass the node does not live through still counts.
+                                        aqDB.UpdateSafe(aq);
+                                        var result = await RequestDownload(aq.SmartContractUID, aq.Locator, "NA", aq.MD5List);
                                         if (result == "Success")
                                         {
                                             SCLogUtility.Log($"Download Request has been sent", "ClientCallService.DoAssetWork()");
@@ -277,9 +301,6 @@ namespace VerifiedXCore.Services
                         await DownloadAcceptedAssetsAsync(aqDB, DateTime.UtcNow);
                     }
                 }
-
-                AssetLock = false;
-            }
         }
 
         /// <summary>Asks whether the beacon has an asset ready. Not a method call only so that tests can stand in for the beacon.</summary>
@@ -297,6 +318,7 @@ namespace VerifiedXCore.Services
 
         internal static async Task DownloadAcceptedAssetsAsync(LiteDB.ILiteCollection<AssetQueue> aqDB, DateTime now)
         {
+            P2PClient.BeginBeaconPass();
             var aqCompleteList = aqDB.Find(x => x.IsComplete == true && x.IsDownloaded == false &&
                 x.AssetTransferType == AssetQueue.TransferType.Download && x.NextAttempt <= now &&
                 x.Attempts < AssetQueue.MaxDownloadAttempts).ToList();
@@ -323,14 +345,20 @@ namespace VerifiedXCore.Services
                         var path = NFTAssetFileUtility.NFTAssetPath(asset, aq.SmartContractUID);
                         if (System.IO.File.Exists(path))
                             continue;
+                        BeaconInfo.BeaconInfoJson? beacon = null;
                         try
                         {
+                            beacon = JsonConvert.DeserializeObject<BeaconInfo.BeaconInfoJson>(aq.Locator.ToStringFromBase64());
+                            // A beacon that did not answer earlier in this pass is not asked again until the next one.
+                            if (beacon != null && P2PClient.BeaconFailedThisPass(beacon.IPAddress))
+                                continue;
                             if (!await BeaconFileReady(aq.SmartContractUID, asset, aq.Locator))
                                 continue;
-                            var beacon = JsonConvert.DeserializeObject<BeaconInfo.BeaconInfoJson>(aq.Locator.ToStringFromBase64());
                             if (beacon == null)
                                 continue;
                             BeaconResponse rsp = await BeaconClient.Receive_New(asset, beacon.IPAddress, beacon.Port, aq.SmartContractUID);
+                            if (rsp.Status != 1 && !rsp.Refused)
+                                P2PClient.NoteBeaconFailed(beacon.IPAddress);
                             if (rsp.Refused)
                             {
                                 if (rsp.NoRoom) noRoom.Add(asset);
@@ -340,6 +368,8 @@ namespace VerifiedXCore.Services
                         }
                         catch (Exception ex)
                         {
+                            if (beacon != null)
+                                P2PClient.NoteBeaconFailed(beacon.IPAddress);
                             SCLogUtility.Log($"Asset {asset} of {aq.SmartContractUID} was not downloaded. Error: {ex.Message}", "ClientCallService.DownloadAcceptedAssetsAsync()");
                         }
                     }

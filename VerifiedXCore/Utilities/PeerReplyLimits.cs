@@ -85,6 +85,29 @@ namespace VerifiedXCore.Utilities
         }
 
         /// <summary>
+        /// Holds a connection to <paramref name="totalBytes"/> of messages and <paramref name="totalMessages"/> messages
+        /// (keep-alive pings are counted in bytes only) over its whole life, besides the bounds of
+        /// <see cref="WithBoundedReplies"/>. A message past either is refused as it is read, before the connection hands
+        /// it on or queues it for a handler, and the connection then ends. Each connection built has a budget of its own.
+        /// </summary>
+        public static IHubConnectionBuilder WithReplyBudget(this IHubConnectionBuilder builder, long totalBytes, int totalMessages)
+        {
+            // Registered after WithBoundedReplies, so this one is used: the same bounds, and the budget.
+            builder.Services.AddSingleton<IHubProtocol>(services =>
+                new BoundedJsonHubProtocol(new JsonHubProtocol(services.GetRequiredService<IOptions<JsonHubProtocolOptions>>()), () => Replies, () => MaxMessageBytes,
+                    new ReplyBudget(totalBytes, totalMessages)));
+            return builder;
+        }
+
+        /// <summary>What is left of a connection's budget (<see cref="WithReplyBudget"/>). Read by its one receive loop.</summary>
+        internal sealed class ReplyBudget
+        {
+            public long BytesLeft;
+            public int MessagesLeft;
+            public ReplyBudget(long bytes, int messages) { BytesLeft = bytes; MessagesLeft = messages; }
+        }
+
+        /// <summary>
         /// Refuses a message a peer sends to this node's hubs that holds more than <see cref="Requests"/>, before the hub
         /// builds its arguments; the connection then ends. Its length is bounded by the hub (MaximumReceiveMessageSize).
         /// </summary>
@@ -106,12 +129,14 @@ namespace VerifiedXCore.Utilities
             private readonly IHubProtocol _json;
             private readonly Func<JsonShape> _shape;
             private readonly Func<long>? _maxBytes;
+            private readonly ReplyBudget? _budget;
 
-            public BoundedJsonHubProtocol(IHubProtocol json, Func<JsonShape> shape, Func<long>? maxBytes)
+            public BoundedJsonHubProtocol(IHubProtocol json, Func<JsonShape> shape, Func<long>? maxBytes, ReplyBudget? budget = null)
             {
                 _json = json;
                 _shape = shape;
                 _maxBytes = maxBytes;
+                _budget = budget;
             }
 
             public string Name => _json.Name;
@@ -128,9 +153,20 @@ namespace VerifiedXCore.Utilities
                 if (_maxBytes?.Invoke() is { } limit && input.Length > limit && (end == null || input.Slice(0, end.Value).Length > limit))
                     throw new InvalidDataException($"A hub message is longer than {limit} bytes.");
                 // A whole message: read once as tokens, building nothing, before the protocol builds what it names.
+                // What the connection still takes, counted before the message is parsed: what is waiting of it already counts.
+                if (_budget != null && (end == null ? input.Length : input.Slice(0, end.Value).Length + 1) > _budget.BytesLeft)
+                    throw new InvalidDataException("A hub message is past the bytes this connection takes.");
                 if (end != null && BoundedJson.Refusal(input.Slice(0, end.Value), _shape()) is { } refusal)
                     throw new InvalidDataException($"A hub message is refused: {refusal}.");
-                return _json.TryParseMessage(ref input, binder, out message!);
+                if (_budget == null)
+                    return _json.TryParseMessage(ref input, binder, out message!);
+                var before = input.Length;
+                if (!_json.TryParseMessage(ref input, binder, out message!))
+                    return false;
+                _budget.BytesLeft -= before - input.Length;
+                if (message is not PingMessage && --_budget.MessagesLeft < 0)
+                    throw new InvalidDataException("A hub message is past the messages this connection takes.");
+                return true;
             }
         }
 
