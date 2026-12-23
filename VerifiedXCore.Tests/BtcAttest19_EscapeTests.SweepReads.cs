@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
 using VerifiedXCore.Bitcoin.Attestation;
+using VerifiedXCore.Bitcoin.Models;
 using Xunit;
 
 namespace VerifiedXCore.Tests
@@ -156,6 +157,23 @@ namespace VerifiedXCore.Tests
                 (Globals.CoinsInValueOrderHeight, Globals.ReplacedKeyCoinsHeight, Globals.ExitPartTakeoverHeight) = prior;
                 BtcAttestRules.StuckPinBlocksOverride = null;
             }
+        }
+
+        /// <summary>The block a waiting exit part is failed at is told from its own row: it waits for no other withdrawal, so none of the vault's is read.</summary>
+        [Fact]
+        public async Task WhenAWaitingExitPartIsFailed_IsToldWithoutReadingTheVaultsWithdrawals()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1, keyHolders: Signers);
+            StoppedWithdrawals(vault.Uid, 40, coins: 1);
+            var waiting = new VaultWithdrawalRow
+            {
+                Ref = $"part|{vault.Uid}", RequestHash = "part", SmartContractUID = vault.Uid, AmountSats = 20_000, FeeRate = 10, RequestVfxHeight = Tip,
+                State = VaultWithdrawalState.Waiting, DestinationScriptHex = ScriptOf(BtcDest).ToHex(), IsBridgeExit = true,
+            };
+            var counts = CountedAttestStore.Install();
+            Assert.Equal(Tip + VBTCWithdrawalRequest.EXPIRY_BLOCKS + 1, BtcWithdrawals.ExpiresAtVfxHeight(waiting));
+            Assert.Equal(0, counts.Documents(BtcAttestStore.Withdrawals));
         }
 
         /// <summary>
