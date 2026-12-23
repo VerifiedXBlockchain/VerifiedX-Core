@@ -539,10 +539,11 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
 
         /// <summary>
         /// Why a delegated start's owner time is refused: older than <see cref="DKG_DELEGATED_OWNER_SIGNATURE_MAX_AGE_SECONDS"/>,
-        /// or ahead of this validator's clock by more than a start may be. Null when it is in date.
+        /// or ahead of this validator's clock by more than a start may be. Null when it is in date. The limits are taken from
+        /// the clock alone and the owner's time is compared with them, so every value is judged.
         /// </summary>
         public static string? DelegatedOwnerTimeRefusal(long ownerTimestamp, long nowSeconds) =>
-            nowSeconds - ownerTimestamp > DKG_DELEGATED_OWNER_SIGNATURE_MAX_AGE_SECONDS || ownerTimestamp - nowSeconds > DKG_START_MAX_AGE_SECONDS
+            ownerTimestamp < nowSeconds - DKG_DELEGATED_OWNER_SIGNATURE_MAX_AGE_SECONDS || ownerTimestamp > nowSeconds + DKG_START_MAX_AGE_SECONDS
                 ? "The owner's signature on this delegated start is out of date"
                 : null;
 

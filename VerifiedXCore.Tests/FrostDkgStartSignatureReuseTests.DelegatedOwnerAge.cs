@@ -53,6 +53,38 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The owner's time is judged for every value it can hold: the furthest from the clock are out of date like any other,
+        /// and the limits themselves are still taken.
+        /// </summary>
+        [Fact]
+        public async Task AnOwnerTimeOfAnyValue_IsJudgedAgainstTheClocksLimits()
+        {
+            const long now = 1_800_000_000;
+            foreach (var farBack in new[] { long.MinValue, now + long.MinValue, now + long.MinValue + 1, now + long.MinValue + 43_200, long.MaxValue, 0L })
+                Assert.NotNull(FrostSessionStorage.DelegatedOwnerTimeRefusal(farBack, now));
+            Assert.Null(FrostSessionStorage.DelegatedOwnerTimeRefusal(now - FrostSessionStorage.DKG_DELEGATED_OWNER_SIGNATURE_MAX_AGE_SECONDS, now));
+            Assert.NotNull(FrostSessionStorage.DelegatedOwnerTimeRefusal(now - FrostSessionStorage.DKG_DELEGATED_OWNER_SIGNATURE_MAX_AGE_SECONDS - 1, now));
+            Assert.Null(FrostSessionStorage.DelegatedOwnerTimeRefusal(now + FrostSessionStorage.DKG_START_MAX_AGE_SECONDS, now));
+            Assert.NotNull(FrostSessionStorage.DelegatedOwnerTimeRefusal(now + FrostSessionStorage.DKG_START_MAX_AGE_SECONDS + 1, now));
+
+            var client = await Participant();
+            using var gate = new SignedStartsFrom(Globals.LastBlock.Height + 1);
+            var priorLiveness = Globals.CeremonyLivenessHeight;
+            Globals.CeremonyLivenessHeight = Globals.LastBlock.Height + 1;
+            try
+            {
+                // This second and the next two, so that one of them is the second the start arrives in.
+                for (var ahead = 0; ahead < 3; ahead++)
+                {
+                    var (status, body) = await Post(client, DelegatedStartSignedAt(Holder, TimeUtil.GetTime() + ahead + long.MinValue));
+                    Assert.Equal(HttpStatusCode.Forbidden, status);
+                    Assert.Contains("out of date", body);
+                }
+            }
+            finally { Globals.CeremonyLivenessHeight = priorLiveness; }
+        }
+
+        /// <summary>
         /// The owner's time is judged before any signature is checked: an out-of-date delegated start whose owner delegation
         /// and coordinator signature are both bad is refused for its age, not for its signatures, and costs no check.
         /// </summary>
