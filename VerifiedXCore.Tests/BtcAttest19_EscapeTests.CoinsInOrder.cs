@@ -545,23 +545,23 @@ namespace VerifiedXCore.Tests
                 }
         }
 
-        /// <summary>Withdrawals of the vault that stopped moving at 1 sat/vB, each holding fifty coins of 600 sats.</summary>
-        private void StoppedWithdrawals(string uid, int stopped)
+        /// <summary>Withdrawals of the vault, each holding fifty coins, that stopped moving <see cref="BtcAttestRules.StuckPinBlocks"/> blocks after <paramref name="pinnedAt"/>.</summary>
+        private void StoppedWithdrawals(string uid, int stopped, long sats = 600, long rate = 1, long pinnedAt = 1, string tag = "held")
         {
             for (var h = 0; h < stopped; h++)
             {
                 var held = new VaultWithdrawalRow
                 {
-                    Ref = $"held-{h}|{uid}", RequestHash = $"held-{h}", SmartContractUID = uid, AmountSats = 20_000, FeeRate = 1, RequestVfxHeight = 1,
+                    Ref = $"{tag}-{h}|{uid}", RequestHash = $"{tag}-{h}", SmartContractUID = uid, AmountSats = 20_000, FeeRate = rate, RequestVfxHeight = 1,
                     State = VaultWithdrawalState.Pinned, DestinationScriptHex = ScriptOf(BtcDest).ToHex(), Requester = Minter.Address,
                 };
                 var inputs = new List<string>();
-                SeedCoins(uid, BtcAttestStore.ScriptRowForVault(uid)!.ScriptHex, 50, _ => 600, (c, _) =>
+                SeedCoins(uid, BtcAttestStore.ScriptRowForVault(uid)!.ScriptHex, 50, _ => sats, (c, _) =>
                 {
                     (c.Status, c.FreeOf, c.PinnedToRef) = (VaultCoinStatus.Pinned, null, held.Ref);
                     inputs.Add(c.Outpoint);
-                }, $"held{h}");
-                held.Pins.Add(new VaultPin { Txid = $"{h:x64}", Inputs = inputs, FeeRate = 1, FeeSats = 200, DestinationSats = 10_000, PinnedAtVfxHeight = 1 });
+                }, $"{tag}{h}");
+                held.Pins.Add(new VaultPin { Txid = $"{h:x64}", Inputs = inputs, FeeRate = rate, FeeSats = 200, DestinationSats = 50 * sats - 200, PinnedAtVfxHeight = pinnedAt });
                 BtcAttestStore.SaveWithdrawal(held);
             }
         }
@@ -680,7 +680,7 @@ namespace VerifiedXCore.Tests
                 HashSet<string> TakenFrom(long height) => BtcWithdrawals.TakeableCoins(vault.Uid, 20, height, null).SelectMany(t => t.Holders).Select(h => h.Ref).ToHashSet();
                 var counts = CountedAttestStore.Install();
                 var seen = new HashSet<string>();
-                for (var height = Tip + 1; height <= Tip + 40; height++)
+                for (var height = Tip + 1; height <= Tip + 150; height++)
                 {
                     counts.Reset();
                     var from = TakenFrom(height);
@@ -702,6 +702,48 @@ namespace VerifiedXCore.Tests
             finally
             {
                 (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.ExitPartTakeoverHeight, BtcWithdrawals.HeldRowsBudgetForTests) = prior;
+                BtcAttestRules.StuckPinBlocksOverride = null;
+            }
+        }
+
+        /// <summary>
+        /// A request kept past its window for a withdrawal that pays less and has not stopped moving yet, on a vault where far more
+        /// than one read takes are held by stopped withdrawals that pay more than the request, on more valuable coins. It has one
+        /// retry of every waiting row before it is closed, and is fixed there on the one it waited for.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ARequestKeptForACheaperWithdrawal_IsFixedOnItsCoins_HoweverManyStoppedOnesPayMore(bool rule)
+        {
+            var prior = (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, BtcWithdrawals.HeldRowsBudgetForTests);
+            try
+            {
+                BtcAttestRules.StuckPinBlocksOverride = 40;
+                await Start();
+                Globals.VaultPinBudgetHeight = 0;
+                Globals.CoinsInValueOrderHeight = rule ? 0 : long.MaxValue;
+                BtcWithdrawals.HeldRowsBudgetForTests = 500;
+                var vault = await CreateVault(H1 + 1, keyHolders: Signers);
+                await Deposit(vault.Script, 50_000_000);
+                await Mine(Request(vault.Uid, 0.001M, feeRate: 100));                                        // holds the only large coin
+                StoppedWithdrawals(vault.Uid, 150, sats: 2_000, rate: 10);
+                while (Tip % BtcAttestRules.TakeRetryBlocks != 10) await Apply(Tip + 1);
+                var request = await Mine(Request(vault.Uid, 0.00045M, feeRate: 5));
+                await AdvanceTo(Tip + 340);                                                                  // the late one stops a block after a retry, the 380th
+                StoppedWithdrawals(vault.Uid, 1, sats: 1_000, rate: 1, pinnedAt: Tip, tag: "late");
+                var late = BtcAttestStore.Withdrawal($"late-0|{vault.Uid}")!;
+
+                for (var block = 0; block < 40; block++) await Apply(Tip + 1);
+                Assert.Equal(VaultWithdrawalState.Waiting, Row(request, vault.Uid).State);
+                for (var block = 0; block <= BtcAttestRules.TakeRetryBlocks; block++) await Apply(Tip + 1);
+                Assert.True(Tip > Row(request, vault.Uid).RequestVfxHeight + VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest.EXPIRY_BLOCKS);
+                Assert.Equal(VaultWithdrawalState.Pinned, Row(request, vault.Uid).State);
+                Assert.Empty(Row(request, vault.Uid).Pins.Single().Inputs.Except(late.Pins[0].Inputs));
+            }
+            finally
+            {
+                (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, BtcWithdrawals.HeldRowsBudgetForTests) = prior;
                 BtcAttestRules.StuckPinBlocksOverride = null;
             }
         }

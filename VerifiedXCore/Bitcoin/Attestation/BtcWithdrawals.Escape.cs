@@ -257,14 +257,19 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>
         /// The withdrawals of <paramref name="pinned"/> past the time they are given to move, in the order a read takes them in: by
-        /// turns the one whose coins are worth the most each, and the next in an order the block's height draws. A withdrawal is
-        /// paid with the largest coins it may take, and none of the others is left out block after block.
+        /// turns from two queues. One goes round the fee rates, the lowest first, each round with the next of each rate whose coins
+        /// are worth the most each: a withdrawal is paid with the largest coins of those that pay less than it, and the best of
+        /// those are in the first rounds, however many pay more than it. The other is in an order the block's height draws, so none
+        /// is left out block after block.
         /// </summary>
         private static IEnumerable<VaultWithdrawalRow> StoppedInTurn(List<VaultWithdrawalRow> pinned, long vfxHeight)
         {
             static long SatsACoin(VaultPin pin) => pin.Inputs.Count == 0 ? 0 : (pin.DestinationSats + pin.ChangeSats + pin.FeeSats) / pin.Inputs.Count;
             var stopped = pinned.Where(r => PastItsMoving(r, vfxHeight)).ToList();
-            return ByTurns(stopped.OrderByDescending(r => SatsACoin(r.Pins.Last(p => !p.Dead))).ThenBy(r => r.Ref, StringComparer.Ordinal), InDrawnOrder(stopped, vfxHeight));
+            var roundTheRates = stopped.GroupBy(PaysOf)
+                .SelectMany(rate => rate.OrderByDescending(r => SatsACoin(r.Pins.Last(p => !p.Dead))).ThenBy(r => r.Ref, StringComparer.Ordinal).Select((row, round) => (Row: row, Round: round, Rate: rate.Key)))
+                .OrderBy(x => x.Round).ThenBy(x => x.Rate).Select(x => x.Row);
+            return ByTurns(roundTheRates, InDrawnOrder(stopped, vfxHeight));
         }
 
         private sealed record TakeableFact(VaultCoinRow Coin, List<VaultWithdrawalRow> Holders, long MinListingPays, long MaxHolderPays, string? KeyScriptHex);
