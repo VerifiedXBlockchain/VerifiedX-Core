@@ -19,6 +19,7 @@ using System.Linq;
 using System.Net;
 using System.Numerics;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Xml.Linq;
 
@@ -1143,83 +1144,371 @@ namespace VerifiedXCore.P2P
         #endregion
 
         #region Connect Beacon ConnectBeacon_New
+
+        /// <summary>How long opening a connection to a beacon's hub may take; the attempt is then cancelled and the connection closed.</summary>
+        internal static TimeSpan BeaconConnectTimeout = TimeSpan.FromSeconds(3);
+
+        /// <summary>How long a beacon's hub may take to answer a call; the call is then given up.</summary>
+        internal static TimeSpan BeaconCallTimeout = TimeSpan.FromSeconds(30);
+
+        /// <summary>
+        /// The most a connection to a beacon's hub takes from it over its whole life: bytes, and messages besides keep-alive
+        /// pings. A beacon answers each call with a yes or a no and sends a line of status, so this is far more than one
+        /// needs; a connection past it ends (<see cref="PeerReplyLimits.WithReplyBudget"/>).
+        /// </summary>
+        internal const long BeaconReplyBytes = 1024 * 1024;
+        internal const int BeaconReplyMessages = 256;
+
+        /// <summary>
+        /// Keeps a beacon connection at the beacon's own host, never this machine. Settable only so tests can reach a
+        /// beacon on this machine; production code never replaces it.
+        /// </summary>
+        internal static Action<Microsoft.AspNetCore.Http.Connections.Client.HttpConnectionOptions> BeaconHostRule =
+            options => options.StayAtItsHost(refuseLocalOnly: true);
+
+        /// <summary>
+        /// The time each beacon may take of one pass of the asset timer, its hub calls and its file downloads together. Once
+        /// used up, the beacon is not asked again until the next pass, so a beacon that answers slowly, each answer within the
+        /// time limits, holds the downloads from other beacons no longer than this, the call or download under way when it
+        /// ran out, and the opening of a connection.
+        /// </summary>
+        internal static TimeSpan BeaconPassBudget = TimeSpan.FromSeconds(60);
+
+        /// <summary>
+        /// The time one pass of the asset timer may take with all beacons together. Its three stages (requests, downloads,
+        /// notices) each have a third of it, and a stage that ends early leaves the rest to the stages after it. Once a
+        /// stage's time is used up no beacon is asked again in it, and the stage starts its next pass where this one stopped
+        /// (<see cref="ClientCallService"/>), so the entries still due wait their turn, uncounted.
+        /// </summary>
+        internal static TimeSpan BeaconPassTotal = TimeSpan.FromMinutes(3);
+
+        /// <summary>The most beacon addresses one download request tries, each once: an honest transfer names one or two.</summary>
+        internal const int MaxBeaconsPerRequest = 3;
+
+        /// <summary>What the beacons have used of the current pass, by address: the time taken, and whether one failed.</summary>
+        private sealed class BeaconPassState
+        {
+            public readonly System.Diagnostics.Stopwatch Clock = System.Diagnostics.Stopwatch.StartNew();
+            /// <summary>The stage of the pass running (1 requests, 2 downloads, 3 notices): it may run until stage thirds of the pass total.</summary>
+            public int Stage = 3;
+            /// <summary>How many calls of the pass were not made because their stage had less than <see cref="BeaconStageFloor"/> left.</summary>
+            public int CutShort;
+            /// <summary>How many calls of the pass were made.</summary>
+            public int CallsMade;
+            public readonly ConcurrentDictionary<string, long> SpentTicks = new(StringComparer.OrdinalIgnoreCase);
+            public readonly ConcurrentDictionary<string, long> NoticeTicks = new(StringComparer.OrdinalIgnoreCase);
+            public readonly ConcurrentDictionary<string, byte> Failed = new(StringComparer.OrdinalIgnoreCase);
+        }
+
+        /// <summary>
+        /// The current pass of the asset timer: a beacon that failed to answer, or has used up <see cref="BeaconPassBudget"/>,
+        /// is not asked again until the next pass. Null outside a pass.
+        /// </summary>
+        private static readonly AsyncLocal<BeaconPassState?> BeaconPass = new();
+
+        /// <summary>Starts a pass of the asset timer for the calling flow, unless one is already running in it.</summary>
+        internal static void BeginBeaconPass()
+        {
+            if (BeaconPass.Value == null)
+                BeaconPass.Value = new BeaconPassState();
+        }
+
+        /// <summary>
+        /// Whether the beacon at the address is not asked again in the current pass: it failed to answer, used up its time,
+        /// or the pass used up its own (<see cref="BeaconPassTotal"/>).
+        /// </summary>
+        internal static bool BeaconFailedThisPass(string ipAddress) => BeaconPass.Value is { } pass
+            && (pass.Failed.ContainsKey(BeaconKey(ipAddress)) || BeaconTimeLeft(pass, ipAddress) < BeaconOwnFloor || PassTimeLeft(pass) <= TimeSpan.Zero);
+
+        /// <summary>
+        /// The least of its own time in the pass a beacon must have left to be asked (<see cref="BeaconStageFloor"/>, at most a
+        /// quarter of <see cref="BeaconPassBudget"/>): with less, a call to it would be cut before it had a fair time to answer,
+        /// so it is skipped for the rest of the pass instead, uncounted and not marked failed.
+        /// </summary>
+        internal static TimeSpan BeaconOwnFloor => BeaconStageFloor < BeaconPassBudget / 4 ? BeaconStageFloor : BeaconPassBudget / 4;
+
+        /// <summary>The same floor for a beacon's notice allowance (at most a quarter of <see cref="BeaconNoticeAllowance"/>).</summary>
+        internal static TimeSpan BeaconNoticeFloor => BeaconStageFloor < BeaconNoticeAllowance / 4 ? BeaconStageFloor : BeaconNoticeAllowance / 4;
+
+        /// <summary>Whether the current pass of the asset timer has used up its time (<see cref="BeaconPassTotal"/>).</summary>
+        internal static bool BeaconPassOver => BeaconPass.Value is { } pass && PassTimeLeft(pass) <= TimeSpan.Zero;
+
+        /// <summary>
+        /// The least time a stage must have left for an entry to be started in it, or a call to a beacon made in it: one made
+        /// with less would be cut to what is left before the beacon had a fair time to answer. A connection's opening and a
+        /// call's limit, at most a twelfth of the pass (15 s of the default 3 min).
+        /// </summary>
+        internal static TimeSpan BeaconStageFloor =>
+            BeaconConnectTimeout + BeaconCallTimeout < BeaconPassTotal / 12 ? BeaconConnectTimeout + BeaconCallTimeout : BeaconPassTotal / 12;
+
+        /// <summary>Whether the current stage has less than <see cref="BeaconStageFloor"/> left, so no entry is started in it.</summary>
+        internal static bool BeaconStageNearlyOver => BeaconPass.Value is { } pass && PassTimeLeft(pass) < BeaconStageFloor;
+
+        /// <summary>How many calls of the current pass were not made because their stage had too little time left.</summary>
+        internal static int BeaconCallsCutThisPass => BeaconPass.Value?.CutShort ?? 0;
+
+        /// <summary>How many calls of the current pass were made (hub calls and file downloads).</summary>
+        internal static int BeaconCallsMadeThisPass => BeaconPass.Value?.CallsMade ?? 0;
+
+        /// <summary>Notes a call to a beacon made outside <see cref="InvokeBeacon"/> (a file download), if a pass is running.</summary>
+        internal static void NoteBeaconCallMade()
+        {
+            if (BeaconPass.Value is { } pass)
+                Interlocked.Increment(ref pass.CallsMade);
+        }
+
+        private static TimeSpan PassTimeLeft(BeaconPassState pass) => BeaconPassTotal * pass.Stage / 3 - pass.Clock.Elapsed;
+
+        /// <summary>Starts a stage of the current pass (1 requests, 2 downloads, 3 notices), if one is running.</summary>
+        internal static void BeginBeaconStage(int stage)
+        {
+            if (BeaconPass.Value is { } pass)
+                pass.Stage = Math.Clamp(stage, 1, 3);
+        }
+
+        /// <summary>Notes that the beacon at the address failed to answer in the current pass, if one is running.</summary>
+        internal static void NoteBeaconFailed(string ipAddress) => BeaconPass.Value?.Failed.TryAdd(BeaconKey(ipAddress), 0);
+
+        /// <summary>Counts time the beacon at the address took against its time in the current pass, if one is running.</summary>
+        internal static void ChargeBeacon(string ipAddress, TimeSpan taken) =>
+            BeaconPass.Value?.SpentTicks.AddOrUpdate(BeaconKey(ipAddress), taken.Ticks, (_, spent) => spent + taken.Ticks);
+
+        /// <summary>
+        /// The time each beacon's notices that a download was taken may take of one pass, apart from
+        /// <see cref="BeaconPassBudget"/>: a notice is sent after the download is saved as done, so it is not held back by the
+        /// time the download itself took. Once used up, the beacon's other notices in the pass are not sent.
+        /// </summary>
+        internal static TimeSpan BeaconNoticeAllowance = TimeSpan.FromSeconds(30);
+
+        /// <summary>Whether a notice to the beacon at the address is not sent in the current pass: it failed, or used up its notice allowance.</summary>
+        internal static bool BeaconNoticeSkippedThisPass(string ipAddress) => BeaconPass.Value is { } pass
+            && (pass.Failed.ContainsKey(BeaconKey(ipAddress)) || BeaconNoticeTimeLeft(pass, ipAddress) < BeaconNoticeFloor || PassTimeLeft(pass) <= TimeSpan.Zero);
+
+        private static TimeSpan BeaconNoticeTimeLeft(BeaconPassState pass, string ipAddress) =>
+            BeaconNoticeAllowance - TimeSpan.FromTicks(pass.NoticeTicks.TryGetValue(BeaconKey(ipAddress), out var spent) ? spent : 0);
+
+        private static TimeSpan BeaconTimeLeft(BeaconPassState pass, string ipAddress) =>
+            BeaconPassBudget - TimeSpan.FromTicks(pass.SpentTicks.TryGetValue(BeaconKey(ipAddress), out var spent) ? spent : 0);
+
+        /// <summary>An address as one text however it is written (127.000.000.001 is 127.0.0.1).</summary>
+        private static string BeaconKey(string ipAddress) => IPAddress.TryParse(ipAddress, out var address) ? address.ToString() : ipAddress;
+
+        /// <summary>
+        /// Whether a beacon's address is one this node connects to a beacon's hub at: an IPv4 address written in four parts,
+        /// as the node's beacon addresses are. A name is not looked up for it.
+        /// </summary>
+        internal static bool IsBeaconAddress(string? host) =>
+            host != null && host.Split('.').Length == 4 && IPAddress.TryParse(host, out var address)
+            && address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork;
+
+        /// <summary>The most a beacon's HTTP answer may hold before the socket opens: a negotiate answer is a few hundred bytes.</summary>
+        internal const int BeaconAnswerBytes = 16 * 1024;
+
+        /// <summary>The most a beacon connection holds unread from its socket (SignalR's TransportMaxBufferSize; its default is 1 MiB).</summary>
+        internal const long BeaconTransportBufferBytes = 64 * 1024;
+
+        /// <summary>
+        /// The longest hub message a beacon connection takes. Half of <see cref="BeaconTransportBufferBytes"/>, so a longer
+        /// one is refused as soon as it is seen, not left waiting for room in the transport until the call's time limit.
+        /// </summary>
+        internal const long BeaconMessageBytes = BeaconTransportBufferBytes / 2;
+
+        /// <summary>
+        /// Reads each HTTP answer of a beacon connection whole before handing it on, refusing one longer than
+        /// <see cref="BeaconAnswerBytes"/> (announced or as read) and stopping the read when the connection's opening is
+        /// cancelled, so neither a long answer nor a slow one is read on past the opening's time limit.
+        /// </summary>
+        internal sealed class BoundedBeaconAnswers : DelegatingHandler
+        {
+            private readonly CancellationToken _opening;
+            public BoundedBeaconAnswers(HttpMessageHandler inner, CancellationToken opening) : base(inner) => _opening = opening;
+
+            protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            {
+                using var both = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _opening);
+                var response = await base.SendAsync(request, both.Token);
+                try
+                {
+                    if (response.Content.Headers.ContentLength > BeaconAnswerBytes)
+                        throw new HttpRequestException($"A beacon's answer is longer than {BeaconAnswerBytes} bytes.");
+                    using var body = await response.Content.ReadAsStreamAsync(both.Token);
+                    var buffer = new byte[BeaconAnswerBytes + 1];
+                    var read = 0;
+                    int n;
+                    while ((n = await body.ReadAsync(buffer.AsMemory(read), both.Token)) > 0)
+                    {
+                        read += n;
+                        if (read > BeaconAnswerBytes)
+                            throw new HttpRequestException($"A beacon's answer is longer than {BeaconAnswerBytes} bytes.");
+                    }
+                    var content = new ByteArrayContent(buffer, 0, read);
+                    foreach (var header in response.Content.Headers)
+                        if (!string.Equals(header.Key, "Content-Length", StringComparison.OrdinalIgnoreCase))
+                            content.Headers.TryAddWithoutValidation(header.Key, header.Value);
+                    response.Content.Dispose();
+                    response.Content = content;
+                    return response;
+                }
+                catch
+                {
+                    response.Dispose();
+                    throw;
+                }
+            }
+        }
+
+        /// <summary>
+        /// The most a beacon connection's socket takes from the beacon over its life: the reply budget, and room for the
+        /// handshake's answer and keep-alive pings.
+        /// </summary>
+        internal const long BeaconSocketBytes = BeaconReplyBytes + 64 * 1024;
+
+        /// <summary>
+        /// A beacon connection's socket, ended once it has taken more than its bound from the beacon. Everything else is the
+        /// socket's own.
+        /// </summary>
+        internal sealed class BoundedBeaconSocket : System.Net.WebSockets.WebSocket
+        {
+            private readonly System.Net.WebSockets.WebSocket _socket;
+            private readonly long _bound;
+            private long _taken;
+            public BoundedBeaconSocket(System.Net.WebSockets.WebSocket socket, long bound) { _socket = socket; _bound = bound; }
+
+            private void Take(int count)
+            {
+                if ((_taken += count) <= _bound) return;
+                _socket.Abort();
+                throw new System.Net.WebSockets.WebSocketException(System.Net.WebSockets.WebSocketError.Faulted, $"A beacon sent more than {_bound} bytes on one connection.");
+            }
+
+            public override async Task<System.Net.WebSockets.WebSocketReceiveResult> ReceiveAsync(ArraySegment<byte> buffer, CancellationToken cancellationToken)
+            {
+                var result = await _socket.ReceiveAsync(buffer, cancellationToken);
+                Take(result.Count);
+                return result;
+            }
+
+            public override async ValueTask<System.Net.WebSockets.ValueWebSocketReceiveResult> ReceiveAsync(Memory<byte> buffer, CancellationToken cancellationToken)
+            {
+                var result = await _socket.ReceiveAsync(buffer, cancellationToken);
+                Take(result.Count);
+                return result;
+            }
+
+            public override System.Net.WebSockets.WebSocketCloseStatus? CloseStatus => _socket.CloseStatus;
+            public override string? CloseStatusDescription => _socket.CloseStatusDescription;
+            public override System.Net.WebSockets.WebSocketState State => _socket.State;
+            public override string? SubProtocol => _socket.SubProtocol;
+            public override void Abort() => _socket.Abort();
+            public override Task CloseAsync(System.Net.WebSockets.WebSocketCloseStatus closeStatus, string? statusDescription, CancellationToken cancellationToken) =>
+                _socket.CloseAsync(closeStatus, statusDescription, cancellationToken);
+            public override Task CloseOutputAsync(System.Net.WebSockets.WebSocketCloseStatus closeStatus, string? statusDescription, CancellationToken cancellationToken) =>
+                _socket.CloseOutputAsync(closeStatus, statusDescription, cancellationToken);
+            public override void Dispose() => _socket.Dispose();
+            public override Task SendAsync(ArraySegment<byte> buffer, System.Net.WebSockets.WebSocketMessageType messageType, bool endOfMessage, CancellationToken cancellationToken) =>
+                _socket.SendAsync(buffer, messageType, endOfMessage, cancellationToken);
+            public override ValueTask SendAsync(ReadOnlyMemory<byte> buffer, System.Net.WebSockets.WebSocketMessageType messageType, bool endOfMessage, CancellationToken cancellationToken) =>
+                _socket.SendAsync(buffer, messageType, endOfMessage, cancellationToken);
+            public override ValueTask SendAsync(ReadOnlyMemory<byte> buffer, System.Net.WebSockets.WebSocketMessageType messageType, System.Net.WebSockets.WebSocketMessageFlags messageFlags, CancellationToken cancellationToken) =>
+                _socket.SendAsync(buffer, messageType, messageFlags, cancellationToken);
+        }
+
+        /// <summary>How long closing a beacon connection is waited for; the close goes on after it if the beacon is slow.</summary>
+        internal static TimeSpan BeaconCloseWait = TimeSpan.FromSeconds(1);
+
+        /// <summary>
+        /// Closes a beacon connection, waiting for it at most <see cref="BeaconCloseWait"/>. One still opening is closed once
+        /// its opening ends. Touches no store.
+        /// </summary>
+        private static async Task CloseBeaconConnection(HubConnection connection)
+        {
+            try { await connection.DisposeAsync().AsTask().WaitAsync(BeaconCloseWait); }
+            catch { }
+        }
+
+        /// <summary>
+        /// Opens a connection to a beacon's hub, or returns null. It does not reconnect once lost, takes no more than
+        /// <see cref="BeaconReplyBytes"/> and <see cref="BeaconReplyMessages"/> from the beacon, and is closed when it
+        /// does not open within <see cref="BeaconConnectTimeout"/>, whenever the beacon answers.
+        /// </summary>
+        internal static async Task<HubConnection?> OpenBeaconConnection(string url, string uplReq, string dwnlReq)
+        {
+            var beaconRef = Globals.BeaconReference.Reference;
+            if (beaconRef == null || !Uri.TryCreate(url, UriKind.Absolute, out var uri) || !IsBeaconAddress(uri.Host))
+                return null;
+
+            // Not disposed with the method: the connection's HTTP answers are read under its token (BoundedBeaconAnswers).
+            var cancel = new CancellationTokenSource(BeaconConnectTimeout);
+            var opening = cancel.Token;
+            var connection = new HubConnectionBuilder().WithBoundedReplies()
+            .WithReplyBudget(BeaconReplyBytes, BeaconReplyMessages, BeaconMessageBytes)
+            .WithUrl(url, options => {
+                options.Headers.Add("beaconRef", beaconRef);
+                options.Headers.Add("walver", Globals.CLIVersion);
+                options.Headers.Add("uplReq", uplReq);
+                options.Headers.Add("dwnlReq", dwnlReq);
+                options.Transports = HubTransports.Allowed;
+                // The beacon is named by whoever sent the NFT: no redirect, and never this machine (BeaconClient.NewBeaconHandler).
+                BeaconHostRule(options);
+                // What the beacon answers over HTTP before the socket opens (the negotiate request) is held to
+                // BeaconAnswerBytes and stops being read when the opening is cancelled.
+                // What waits unread from the socket, the handshake's answer included, before the hub protocol reads it.
+                options.TransportMaxBufferSize = BeaconTransportBufferBytes;
+                // Everything the socket takes from the beacon, counted as it arrives: the transport holds a message until its
+                // end, so a message that does not end is cut here, before any parser sees it. With no socket of the host
+                // rule's own to wrap, none is opened: a beacon socket is never left unbounded.
+                options.WrapHostRule(inner => new BoundedBeaconAnswers(inner, opening), socket => new BoundedBeaconSocket(socket, BeaconSocketBytes));
+            })
+            .Build();
+
+            LogUtility.Log("Connecting to Beacon", "ConnectBeacon()");
+
+            connection.Closed += (sender) =>
+            {
+                LogUtility.Log("Closed to Beacon", "ConnectBeacon()");
+                return Task.CompletedTask;
+            };
+
+            connection.On<string, string>("GetBeaconData", async (message, data) => {
+                switch (message)
+                {
+                    case "status":
+                        LogUtility.Log("Success! Connected to Beacon", "ConnectBeacon()");
+                        break;
+                    case "disconnect":
+                        await DisconnectBeacon();
+                        break;
+                }
+            });
+
+            try
+            {
+                // Bounded twice: the attempt is cancelled at the time limit, and not waited for past it.
+                await connection.StartAsync(opening).WaitAsync(BeaconConnectTimeout);
+            }
+            catch (Exception ex)
+            {
+                cancel.Cancel();
+                // Closed once the attempt has ended, so a beacon that answers late leaves nothing open.
+                await CloseBeaconConnection(connection);
+                LogUtility.Log("Failed! Connecting to Beacon: Reason - " + ex.Message, "ConnectBeacon()");
+                return null;
+            }
+
+            if (connection.State != HubConnectionState.Connected || string.IsNullOrEmpty(connection.ConnectionId))
+            {
+                await CloseBeaconConnection(connection);
+                return null;
+            }
+            return connection;
+        }
+
         public static async Task<bool> ConnectBeacon_New(string url, Beacons beacon, string uplReq = "n", string dwnlReq = "n")
         {
             try
             {
-                var beaconRef = Globals.BeaconReference.Reference;
-                if (beaconRef == null)
-                {
-                    return false;
-                }
-
-                var beaconHubConnection = new HubConnectionBuilder().WithBoundedReplies()
-                .WithUrl(url, options => {
-                    options.Headers.Add("beaconRef", beaconRef);
-                    options.Headers.Add("walver", Globals.CLIVersion);
-                    options.Headers.Add("uplReq", uplReq);
-                    options.Headers.Add("dwnlReq", dwnlReq);
-                    options.Transports = HubTransports.Allowed;
-                    // The beacon is named by whoever sent the NFT: no redirect, and never this machine (BeaconClient.NewBeaconHandler).
-                    options.StayAtItsHost(refuseLocalOnly: true);
-                })
-                .WithAutomaticReconnect()
-                .Build();
-
-                LogUtility.Log("Connecting to Beacon", "ConnectBeacon()");
-
-                var ipAddress = GetPathUtility.IPFromURL(url);
-                beaconHubConnection.Reconnecting += (sender) =>
-                {
-                    LogUtility.Log("Reconnecting to Beacon", "ConnectBeacon()");
-                    Console.WriteLine("[" + DateTime.Now.ToString() + "] Connection to Beacon lost. Attempting to Reconnect.");
-                    return Task.CompletedTask;
-                };
-
-                beaconHubConnection.Reconnected += (sender) =>
-                {
-                    LogUtility.Log("Success! Reconnected to Beacon", "ConnectBeacon()");
-                    Console.WriteLine("[" + DateTime.Now.ToString() + "] Connection to Beacon has been restored.");
-                    return Task.CompletedTask;
-                };
-
-                beaconHubConnection.Closed += (sender) =>
-                {
-                    LogUtility.Log("Closed to Beacon", "ConnectBeacon()");
-                    Console.WriteLine("[" + DateTime.Now.ToString() + "] Connection to Beacon has been closed.");
-                    return Task.CompletedTask;
-                };
-
-                //Globals.AdjudicatorConnectDate = DateTime.UtcNow;
-
-                beaconHubConnection.On<string, string>("GetBeaconData", async (message, data) => {
-                    if (message == "send" ||
-                    message == "receive" ||
-                    message == "status" ||
-                    message == "disconnect")
-                    {
-                        switch (message)
-                        {
-                            case "status":
-                                Console.WriteLine(data);
-                                LogUtility.Log("Success! Connected to Beacon", "ConnectBeacon()");
-                                break;
-                            case "send":
-                                //await BeaconProcessor.ProcessData(message, data);
-                                break;
-                            case "receive":
-                                //await BeaconProcessor.ProcessData(message, data);
-                                break;
-                            case "disconnect":
-                                await DisconnectBeacon();
-                                break;
-                        }
-                    }
-                });
-
-                await beaconHubConnection.StartAsync().WaitAsync(new TimeSpan(0,0,3)); // wait 3 seconds to connect. Should happen faster, but giving some room.
-
-                if (string.IsNullOrEmpty(beaconHubConnection.ConnectionId))
+                var beaconHubConnection = await OpenBeaconConnection(url, uplReq, dwnlReq);
+                if (beaconHubConnection == null)
                     return false;
 
                 BeaconNodeInfo nBeacon = new BeaconNodeInfo
@@ -1233,7 +1522,24 @@ namespace VerifiedXCore.P2P
                     Uploading = false,
                 };
 
-                Globals.Beacon[beacon.IPAddress] = nBeacon;
+                // A lost connection gives up its entry; the next call to the beacon opens a new one.
+                beaconHubConnection.Closed += (sender) =>
+                {
+                    Globals.Beacon.TryRemove(new KeyValuePair<string, BeaconNodeInfo>(beacon.IPAddress, nBeacon));
+                    return Task.CompletedTask;
+                };
+
+                // The connection this one replaces is closed.
+                BeaconNodeInfo? replaced = null;
+                Globals.Beacon.AddOrUpdate(beacon.IPAddress, nBeacon, (_, prior) => { replaced = prior; return nBeacon; });
+                if (replaced?.Connection != null && !ReferenceEquals(replaced.Connection, beaconHubConnection))
+                    await CloseBeaconConnection(replaced.Connection);
+
+                if (beaconHubConnection.State != HubConnectionState.Connected)
+                {
+                    Globals.Beacon.TryRemove(new KeyValuePair<string, BeaconNodeInfo>(beacon.IPAddress, nBeacon));
+                    return false;
+                }
 
                 return true;
             }
@@ -1244,6 +1550,79 @@ namespace VerifiedXCore.P2P
             }
         }
 
+        /// <summary>
+        /// Calls a beacon's hub and returns its answer, or null when it was not reached or did not answer within
+        /// <see cref="BeaconCallTimeout"/>. A connection to the beacon that is already open (an upload's) is used and left
+        /// open; otherwise one is opened for this call alone and closed after it. A beacon that is not reached or does not
+        /// answer, or has used up its time in the current pass of the asset timer (<see cref="BeaconPassBudget"/>, or for a
+        /// notice <see cref="BeaconNoticeAllowance"/>), is not asked again in that pass.
+        /// </summary>
+        internal static async Task<bool?> InvokeBeacon(string ipAddress, string method, object?[] args, bool notice = false)
+        {
+            // A notice is held to the beacon's notice allowance in the pass instead of its time in the pass; either is
+            // skipped once the beacon failed in the pass.
+            var pass = BeaconPass.Value;
+            if (pass != null && pass.Failed.ContainsKey(BeaconKey(ipAddress)))
+                return null;
+            // Within a pass, a call is also given up when the beacon's time (or notice allowance) in the pass runs out.
+            var limit = BeaconCallTimeout;
+            if (pass != null)
+            {
+                // Not made with less than the floor left in its stage: it would be cut before the beacon had a fair time to
+                // answer. Not the beacon's failure; the entry is not counted for it (BeaconCallsCutThisPass).
+                // Likewise with less than the floor left of the beacon's own time in the pass (or of its notice allowance).
+                if (PassTimeLeft(pass) < BeaconStageFloor
+                    || (notice ? BeaconNoticeTimeLeft(pass, ipAddress) < BeaconNoticeFloor : BeaconTimeLeft(pass, ipAddress) < BeaconOwnFloor))
+                {
+                    Interlocked.Increment(ref pass.CutShort);
+                    return null;
+                }
+                var left = notice ? BeaconNoticeTimeLeft(pass, ipAddress) : BeaconTimeLeft(pass, ipAddress);
+                if (PassTimeLeft(pass) < left)
+                    left = PassTimeLeft(pass);
+                if (left <= TimeSpan.Zero)
+                    return null;
+                if (left < limit)
+                    limit = left;
+                Interlocked.Increment(ref pass.CallsMade);
+            }
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            HubConnection? own = null;
+            try
+            {
+                HubConnection? connection;
+                if (Globals.Beacon.TryGetValue(ipAddress, out var held) && held.IsConnected)
+                    connection = held.Connection;
+                else
+                {
+                    own = await OpenBeaconConnection("http://" + ipAddress + ":" + Globals.Port + "/beacon", "n", "y");
+                    if (own == null)
+                    {
+                        NoteBeaconFailed(ipAddress);
+                        return null;
+                    }
+                    connection = own;
+                }
+
+                using var cancel = new CancellationTokenSource(limit);
+                return await connection.InvokeCoreAsync<bool>(method, args, cancel.Token).WaitAsync(limit);
+            }
+            catch (Exception ex)
+            {
+                NoteBeaconFailed(ipAddress);
+                SCLogUtility.Log($"Beacon {ipAddress} did not answer {method}: {ex.Message}", "P2PClient.InvokeBeacon()");
+                return null;
+            }
+            finally
+            {
+                if (own != null)
+                    await CloseBeaconConnection(own);
+                if (!notice)
+                    ChargeBeacon(ipAddress, clock.Elapsed);
+                else
+                    pass?.NoticeTicks.AddOrUpdate(BeaconKey(ipAddress), clock.Elapsed.Ticks, (_, spent) => spent + clock.Elapsed.Ticks);
+            }
+        }
 
         #endregion
 
@@ -1259,6 +1638,7 @@ namespace VerifiedXCore.P2P
                 }
 
                 hubBeaconConnection = new HubConnectionBuilder().WithBoundedReplies()
+                .WithReplyBudget(BeaconReplyBytes, BeaconReplyMessages)
                 .WithUrl(url, options => {
                     options.Headers.Add("beaconRef", beaconRef);
                     options.Headers.Add("walver", Globals.CLIVersion);
@@ -1268,7 +1648,6 @@ namespace VerifiedXCore.P2P
                     // The beacon is named by whoever sent the NFT: no redirect, and never this machine (BeaconClient.NewBeaconHandler).
                     options.StayAtItsHost(refuseLocalOnly: true);
                 })
-                .WithAutomaticReconnect()
                 .Build();
 
                 LogUtility.Log("Connecting to Beacon", "ConnectBeacon()");
@@ -1427,7 +1806,8 @@ namespace VerifiedXCore.P2P
                 {
                     if (beaconNode.Connection != null)
                     {
-                        var response = await beaconNode.Connection.InvokeCoreAsync<bool>("ReceiveUploadRequest", args: new object?[] { bsd });
+                        using var cancel = new CancellationTokenSource(BeaconCallTimeout);
+                        var response = await beaconNode.Connection.InvokeCoreAsync<bool>("ReceiveUploadRequest", new object?[] { bsd }, cancel.Token).WaitAsync(BeaconCallTimeout);
                         if (!response)
                         {
                             var errorMsg = string.Format("Failed to talk to beacon.");
@@ -1533,12 +1913,18 @@ namespace VerifiedXCore.P2P
                     throw new ArgumentException($"Unsafe NFT asset path refused. File: '{asset}', Contract: '{bdd.SmartContractUID}'");
             }
 
+            // At most MaxBeaconsPerRequest addresses are tried, each once; the other locators are left alone.
+            var tried = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var locator in locators)
             {
                 try
                 {
                     var beaconString = locator.ToStringFromBase64();
                     var beacon = JsonConvert.DeserializeObject<BeaconInfo.BeaconInfoJson>(beaconString);
+                    if (beacon != null && (tried.Contains(BeaconKey(beacon.IPAddress ?? "")) || tried.Count >= MaxBeaconsPerRequest))
+                        continue;
+                    if (beacon != null)
+                        tried.Add(BeaconKey(beacon.IPAddress ?? ""));
                     if (beacon != null)
                     {
                         Globals.Beacons.TryGetValue(beacon.IPAddress, out var globalBeacon);
@@ -1585,49 +1971,20 @@ namespace VerifiedXCore.P2P
                             }
 
                         }
-                        var beaconNodeInfo = new BeaconNodeInfo();
-                        Globals.Beacon.TryGetValue(beacon.IPAddress, out beaconNodeInfo);
-                        var url = "http://" + beacon.IPAddress + ":" + Globals.Port + "/beacon";
-
-                        if (beaconNodeInfo != null)
+                        var response = await InvokeBeacon(beacon.IPAddress, "ReceiveDownloadRequest", new object?[] { bdd });
+                        if (response != true)
                         {
-                            if (!beaconNodeInfo.IsConnected)
-                            {
-                                var connectionResult = await ConnectBeacon_New(url, beaconNodeInfo.Beacons, "n", "y");
-                            }
+                            var errorMsg = string.Format("Failed to talk to beacon.");
+                            ErrorLogUtility.LogError(errorMsg, "P2PClient.BeaconDownloadRequest() - try");
                         }
                         else
                         {
-                            Globals.Beacons.TryGetValue(beacon.IPAddress, out var beaconInfo);
-                            if (beaconInfo != null)
+                            if (Globals.Beacon.TryGetValue(beacon.IPAddress, out var beaconNodeInfo))
                             {
-                                var connectionResult = await ConnectBeacon_New(url, beaconInfo, "n", "y");
-                                if (connectionResult)
-                                {
-                                    Globals.Beacon.TryGetValue(beacon.IPAddress, out beaconNodeInfo);
-                                }
-                            }
-
-                        }
-
-                        if (beaconNodeInfo?.Connection != null)
-                        {
-                            //Remove this. Just for testing!
-                            Console.WriteLine($"Download request: {bdd.Assets} SCUID: {bdd.SmartContractUID} Signature: {bdd.Signature} Ref: {bdd.Reference}");
-                            var response = await beaconNodeInfo.Connection.InvokeCoreAsync<bool>("ReceiveDownloadRequest", args: new object?[] { bdd });
-                            if (response != true)
-                            {
-                                var errorMsg = string.Format("Failed to talk to beacon.");
-                                ErrorLogUtility.LogError(errorMsg, "P2PClient.BeaconDownloadRequest() - try");
-                            }
-                            else
-                            {
-
                                 beaconNodeInfo.Downloading = true;
                                 beaconNodeInfo.LastCallDate = DateTime.UtcNow;
-                                Globals.Beacon[beaconNodeInfo.IPAddress] = beaconNodeInfo;
-                                result = true;
                             }
+                            result = true;
                         }
                     }
                 }
@@ -1701,38 +2058,11 @@ namespace VerifiedXCore.P2P
 
                     }
 
-                    var beaconNodeInfo = new BeaconNodeInfo();
-                    Globals.Beacon.TryGetValue(beacon.IPAddress, out beaconNodeInfo);
-                    var url = "http://" + beacon.IPAddress + ":" + Globals.Port + "/beacon";
-                    if (beaconNodeInfo != null)
+                    var response = await InvokeBeacon(beacon.IPAddress, "BeaconDataIsReady", new object?[] { payloadJson });
+                    if (response != true)
                     {
-                        if (!beaconNodeInfo.IsConnected)
-                        {
-                            var connectionResult = await ConnectBeacon_New(url, beaconNodeInfo.Beacons, "n", "y");
-                        }
-                    }
-                    else
-                    {
-                        Globals.Beacons.TryGetValue(beacon.IPAddress, out var beaconInfo);
-                        if (beaconInfo != null)
-                        {
-                            var connectionResult = await ConnectBeacon_New(url, beaconInfo, "n", "y");
-                            if (connectionResult)
-                            {
-                                Globals.Beacon.TryGetValue(beacon.IPAddress, out beaconNodeInfo);
-                            }
-                        }
-
-                    }
-
-                    if (beaconNodeInfo?.Connection != null)
-                    {
-                        var response = await beaconNodeInfo.Connection.InvokeCoreAsync<bool>("BeaconDataIsReady", args: new object?[] { payloadJson });
-                        if (!response)
-                        {
-                            var errorMsg = string.Format("Failed to talk to beacon.");
-                            SCLogUtility.Log(errorMsg, "P2PClient.BeaconFileIsReady() - try");
-                        }
+                        var errorMsg = string.Format("Failed to talk to beacon.");
+                        SCLogUtility.Log(errorMsg, "P2PClient.BeaconFileIsReady() - try");
                     }
                 }
             }
@@ -1803,34 +2133,7 @@ namespace VerifiedXCore.P2P
 
                     }
 
-                    var beaconNodeInfo = new BeaconNodeInfo();
-                    Globals.Beacon.TryGetValue(beacon.IPAddress, out beaconNodeInfo);
-                    var url = "http://" + beacon.IPAddress + ":" + Globals.Port + "/beacon";
-                    if (beaconNodeInfo != null)
-                    {
-                        if (!beaconNodeInfo.IsConnected)
-                        {
-                            var connectionResult = await ConnectBeacon_New(url, beaconNodeInfo.Beacons, "n", "y");
-                        }
-                    }
-                    else
-                    {
-                        Globals.Beacons.TryGetValue(beacon.IPAddress, out var beaconInfo);
-                        if (beaconInfo != null)
-                        {
-                            var connectionResult = await ConnectBeacon_New(url, beaconInfo, "n", "y");
-                            if (connectionResult)
-                            {
-                                Globals.Beacon.TryGetValue(beacon.IPAddress, out beaconNodeInfo);
-                            }
-                        }
-
-                    }
-                    if (beaconNodeInfo?.Connection != null)
-                    {
-                        var response = await beaconNodeInfo.Connection.InvokeCoreAsync<bool>("BeaconIsFileReady", args: new object?[] { payloadJson });
-                        return response;
-                    }
+                    return await InvokeBeacon(beacon.IPAddress, "BeaconIsFileReady", new object?[] { payloadJson }) == true;
                 }
             }
             catch (Exception ex)
@@ -1902,35 +2205,10 @@ namespace VerifiedXCore.P2P
 
                     }
 
-                    var beaconNodeInfo = new BeaconNodeInfo();
-                    Globals.Beacon.TryGetValue(beacon.IPAddress, out beaconNodeInfo);
-                    var url = "http://" + beacon.IPAddress + ":" + Globals.Port + "/beacon";
-                    if (beaconNodeInfo != null)
-                    {
-                        if (!beaconNodeInfo.IsConnected)
-                        {
-                            var connectionResult = await ConnectBeacon_New(url, beaconNodeInfo.Beacons, "n", "y");
-                        }
-                    }
-                    else
-                    {
-                        Globals.Beacons.TryGetValue(beacon.IPAddress, out var beaconInfo);
-                        if (beaconInfo != null)
-                        {
-                            var connectionResult = await ConnectBeacon_New(url, beaconInfo, "n", "y");
-                            if (connectionResult)
-                            {
-                                Globals.Beacon.TryGetValue(beacon.IPAddress, out beaconNodeInfo);
-                            }
-                        }
-
-                    }
-
-                    if (beaconNodeInfo?.Connection != null)
-                    {
-                        var response = await beaconNodeInfo.Connection.InvokeCoreAsync<bool>("BeaconFileIsDownloaded", args: new object?[] { payloadJson });
-                        return response;
-                    }
+                    // Sent once, after the download is saved as done: held to the beacon's notice allowance in the pass, not
+                    // to the time its downloads took.
+                    // True when the beacon took the notice, whatever it answered.
+                    return await InvokeBeacon(beacon.IPAddress, "BeaconFileIsDownloaded", new object?[] { payloadJson }, notice: true) != null;
                 }
             }
             catch (Exception ex)
