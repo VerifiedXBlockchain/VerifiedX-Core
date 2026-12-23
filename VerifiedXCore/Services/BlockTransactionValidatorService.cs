@@ -2425,7 +2425,8 @@ namespace VerifiedXCore.Services
                                                     {
                                                         var scMainRec = AccountData.ReadForRestore(data);
                                                         if (scMainRec?.Features?.Exists(x => x.FeatureName == FeatureName.TokenizationV2) == true &&
-                                                            VBTCContractV2.GetContract(scUID) == null)
+                                                            VBTCContractV2.GetContract(scUID) == null &&
+                                                            VerifiedXCore.Bitcoin.Services.VBTCService.WalletKeepsVaultRecord(scUID, data))
                                                         {
                                                             await VBTCContractV2.SaveSmartContract(scMainRec, null, scState.OwnerAddress);
                                                         }
