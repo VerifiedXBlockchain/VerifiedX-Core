@@ -388,8 +388,10 @@ namespace VerifiedXCore.Utilities
         /// other waiting transactions, except another Recover() (beside which it is refused). A block carries a Recover() as
         /// its reserve's only transaction, so one of them waiting kept the Recover() out of the pool and of every block, and
         /// none of them is valid once it is applied. Every caller has verified the Recover() (its reserve's key and its
-        /// recovery key), so only those holding both remove anything, and only their reserve's. Node-local: whichever comes
-        /// first, a pool ends with the Recover() alone. Called under <see cref="AdmitLock"/>.
+        /// recovery key), so only those holding both remove anything, and only their reserve's. Node-local. On the routes that
+        /// take a peer's transaction, whichever comes first, a pool ends with the Recover() alone (a later send of the reserve
+        /// is refused beside it); a block takes it ahead of its reserve's others in any case (DropSameBlockOverspends). Called
+        /// under <see cref="AdmitLock"/>.
         /// </summary>
         internal static void GiveWayToRecover(Transaction tx, LiteDB.ILiteCollection<Transaction> mempool)
         {

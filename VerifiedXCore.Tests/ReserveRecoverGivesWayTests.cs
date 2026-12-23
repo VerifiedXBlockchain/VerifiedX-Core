@@ -2,12 +2,17 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Net;
 using System.Threading.Tasks;
+using Microsoft.AspNetCore.Http.Features;
+using Microsoft.AspNetCore.SignalR;
+using Moq;
 using Newtonsoft.Json;
 using VerifiedXCore.Data;
 using VerifiedXCore.EllipticCurve;
 using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
+using VerifiedXCore.P2P;
 using VerifiedXCore.Services;
 using VerifiedXCore.Utilities;
 using Xunit;
@@ -109,13 +114,21 @@ namespace VerifiedXCore.Tests
             FromAddress = _otherAddress, ToAddress = _reserve, Amount = 1M, Nonce = nonce, TransactionType = TransactionType.TX,
         }, _other);
 
-        /// <summary>What a peer does with a transaction it receives (P2PServer.SendTxToMempool): verify, the receipt check, admit.</summary>
+        private static int _peer;
+
+        /// <summary>A transaction relayed to this node by a peer, through the hub method peers call (P2PServer.SendTxToMempool).</summary>
         private static async Task<bool> PeerTakes(Transaction tx)
         {
-            var (ok, _) = await TransactionValidatorService.VerifyTX(tx);
-            if (!ok) return false;
-            if (await TransactionData.DoubleSpendReplayCheck(tx)) return false;
-            return MempoolEvictionUtility.TryAdmitAndInsert(tx, TransactionData.GetPool());
+            var context = new Mock<HubCallerContext>();
+            var features = new FeatureCollection();
+            var connection = new Mock<IHttpConnectionFeature>();
+            var n = ++_peer;
+            connection.Setup(x => x.RemoteIpAddress).Returns(IPAddress.Parse($"172.29.{n / 250}.{n % 250 + 1}"));
+            features.Set(connection.Object);
+            context.Setup(x => x.Features).Returns(features);
+            context.Setup(x => x.ConnectionId).Returns(Guid.NewGuid().ToString());
+            var answer = await new P2PServer { Context = context.Object }.SendTxToMempool(tx);
+            return answer is "ATMP" or "AIMP";
         }
 
         private static void Waiting(params Transaction[] txs)
