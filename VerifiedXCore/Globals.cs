@@ -1813,8 +1813,10 @@ namespace VerifiedXCore
         /// <summary>
         /// From this height the read work a block counts (ContractBlockReadBudgetHeight, StoredBodyReadCountHeight) includes
         /// the length of the code read: its characters, its line breaks, its syntax errors and the text its runs work through
-        /// (Trillium.ContractReadUnits). Before it only the compile work, calls and steps of code that parses were counted, so
-        /// a body padded with line breaks counted as a short one, and one with a syntax error counted nothing. A vault the
+        /// (Trillium.ContractReadUnits); what parsing it takes, for stored code as for carried code
+        /// (LedgerIntegrityRules.ParseUnits); and something for each carried string tried as code, whatever is in it. Before it
+        /// only the compile work, calls and steps of code that parses were counted, so a body padded with line breaks counted
+        /// as a short one, and one with a syntax error or that is no code counted nothing. A vault the
         /// chain watches is no longer read to tell whether it is a V1 contract (LedgerIntegrityRules.VbtcV1Frozen), so a
         /// transaction on it takes none of the block's read work. Unset (long.MaxValue) on mainnet and testnet.
         /// </summary>
