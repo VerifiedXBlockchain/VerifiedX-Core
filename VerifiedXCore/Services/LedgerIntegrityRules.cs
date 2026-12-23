@@ -370,6 +370,21 @@ namespace VerifiedXCore.Services
         public static long TokenAccountsText(IEnumerable<TokenAccount>? accounts) =>
             accounts?.Sum(t => (long)(t?.SmartContractUID?.Length ?? 0) + (t?.TokenName?.Length ?? 0) + (t?.TokenTicker?.Length ?? 0)) ?? 0;
 
+        /// <summary>
+        /// Whether two balances add up without passing the largest amount a decimal holds. It does the addition itself, so it
+        /// answers as the sum does, rounding included: a comparison with a difference, itself rounded, can let the sum throw.
+        /// </summary>
+        public static bool AddsWithoutOverflow(decimal a, decimal b)
+        {
+            // Two amounts of at most half the largest one add up within it: no exception for the balances every token holds.
+            if (Math.Abs(a) <= HalfTheLargestAmount && Math.Abs(b) <= HalfTheLargestAmount) return true;
+            try { _ = a + b; return true; }
+            catch (OverflowException) { return false; }
+        }
+
+        /// <summary>decimal.MaxValue / 2 rounded down to a whole number: twice it is decimal.MaxValue less 1.</summary>
+        private const decimal HalfTheLargestAmount = 39_614_081_257_132_168_796_771_975_167M;
+
         /// <summary>Whether <paramref name="accounts"/> may take a new token entry at <paramref name="height"/>: by count, and from Globals.TokenEntryBoundHeight by text.</summary>
         public static bool TokenAccountsHaveRoom(IReadOnlyCollection<TokenAccount>? accounts, long height) =>
             (accounts?.Count ?? 0) < MaxTokenAccounts && (height < Globals.TokenEntryBoundHeight || TokenAccountsText(accounts) < MaxTokenAccountTextChars);

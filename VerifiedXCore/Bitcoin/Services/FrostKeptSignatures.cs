@@ -69,20 +69,44 @@ namespace VerifiedXCore.Bitcoin.Services
 
         /// <summary>
         /// Keeps, under <paramref name="groupKey"/>, each of <paramref name="pairs"/> that signs its input of the transaction
-        /// over its own coin. Returns how many were kept.
+        /// over its own coin. <paramref name="pairs"/> is one source's answer: its first pair for an input is the one tried.
+        /// Returns how many were kept.
         /// </summary>
-        public static int TakeValid(string? groupKey, string? unsignedTxHex, IReadOnlyList<PinnedWithdrawalCoin>? prevouts, IEnumerable<KeptInputSignature>? pairs)
+        public static int TakeValid(string? groupKey, string? unsignedTxHex, IReadOnlyList<PinnedWithdrawalCoin>? prevouts, IEnumerable<KeptInputSignature>? pairs) =>
+            pairs == null ? 0 : TakeValidFromEach(groupKey, unsignedTxHex, prevouts, new[] { pairs });
+
+        /// <summary>
+        /// Keeps, under <paramref name="groupKey"/>, a signature for each input of the transaction from the answers of several
+        /// holders: each answer's first pair for an input is tried, one answer after another, until one signs the input over
+        /// its own coin. A wrong signature from one holder does not hide a right one from another, and the checks are at most
+        /// one per answer and input. Returns how many inputs were kept.
+        /// </summary>
+        public static int TakeValidFromEach(string? groupKey, string? unsignedTxHex, IReadOnlyList<PinnedWithdrawalCoin>? prevouts, IEnumerable<IEnumerable<KeptInputSignature>?>? answers)
         {
-            if (pairs == null || Rebuild(unsignedTxHex, prevouts) is not { } built) return 0;
+            if (answers == null || Rebuild(unsignedTxHex, prevouts) is not { } built) return 0;
             var (tx, spent) = built;
+            var candidates = new List<string>?[tx.Inputs.Count];
+            foreach (var answer in answers)
+            {
+                if (answer == null) continue;
+                var named = new HashSet<int>();
+                foreach (var pair in answer)
+                {
+                    if (pair == null || pair.InputIndex < 0 || pair.InputIndex >= tx.Inputs.Count || !named.Add(pair.InputIndex)) continue;
+                    var list = candidates[pair.InputIndex] ??= new List<string>();
+                    if (pair.Signature != null && !list.Contains(pair.Signature, StringComparer.OrdinalIgnoreCase)) list.Add(pair.Signature);
+                }
+            }
+            if (candidates.All(c => c == null)) return 0;
             var sighashes = Sighashes(tx, spent);
             var kept = 0;
-            foreach (var pair in pairs.Where(p => p != null).GroupBy(p => p.InputIndex).Select(g => g.First()).Take(tx.Inputs.Count))
+            for (var input = 0; input < candidates.Length; input++)
             {
-                if (pair.InputIndex < 0 || pair.InputIndex >= tx.Inputs.Count) continue;
-                if (FrostSignatureStore.TryGet(groupKey, sighashes[pair.InputIndex], out _)) continue; // held already
-                if (!Signs(tx, spent, pair.InputIndex, pair.Signature)) continue;
-                FrostSignatureStore.Keep(groupKey, sighashes[pair.InputIndex], pair.Signature);
+                if (candidates[input] is not { } tried) continue;
+                if (FrostSignatureStore.TryGet(groupKey, sighashes[input], out _)) continue; // held already
+                var valid = tried.FirstOrDefault(signature => Signs(tx, spent, input, signature));
+                if (valid == null) continue;
+                FrostSignatureStore.Keep(groupKey, sighashes[input], valid);
                 kept++;
             }
             return kept;

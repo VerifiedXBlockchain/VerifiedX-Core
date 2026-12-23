@@ -56,6 +56,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         internal static Func<VaultPin, Task<NBitcoin.Transaction?>> SignedCopyOnBitcoin = SignedCopyFromHostsAsync;
 
+        /// <summary>How a signed copy this node holds is sent again to the hosts. Replaceable for tests.</summary>
+        internal static Func<NBitcoin.Transaction, Task<(bool Success, string TxHash, string ErrorMessage)>> SendAgain = BitcoinTransactionService.BroadcastTransaction;
+
         /// <summary>How one host is asked for a transaction's raw hex; null when it has none or does not answer. Replaceable for tests.</summary>
         internal static Func<ClientSettings, string, Task<string?>> FetchRawTx = async (server, txid) =>
         {
@@ -160,23 +163,58 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 // Held signed (this node's own copy, or one a host shows whose every input verifies): sent again to every
                 // host, with no ceremony. A host's word that Bitcoin has the transaction is not asked for: it proves
                 // nothing, and the unsigned pinned transaction has the same txid. With no signed copy, this node leads.
-                var copy = SignedCopies.TryGetValue(pin.Txid, out var held) ? held : (await SignedCopyOnBitcoin(pin))?.ToHex();
+                // The rows are led one after another: a run that does not end would keep every row after it from being led.
+                var deadline = LeadDeadline(pin.Inputs.Count);
+                // A run is begun only within what is left of the pass's budget: the first run of the pass is cut to it (but
+                // not begun with less than one input's time, or its own if shorter), and a later run that would outlast it
+                // is not begun. A row not reached is where the next pass begins, so it comes first then.
+                bool NotLedWithin(TimeSpan left) => left <= TimeSpan.Zero || left < Min(deadline, LeadDeadline(1)) || (led.Count > 0 && deadline > left);
+                string? copy = SignedCopies.TryGetValue(pin.Txid, out var held) ? held : null;
+                // Asking the hosts for a signed copy and sending one again count toward the budget too, and each is waited
+                // for no longer than what is left of it. A row that would not be led this pass is not asked about.
+                var left = PassLeadBudget - (PassClock() - passStarted);
+                if (copy == null ? NotLedWithin(left) : left <= TimeSpan.Zero)
+                {
+                    _resumeAt ??= row.Ref;
+                    continue;
+                }
+                if (copy == null)
+                {
+                    var asked = await WithinAsync(SignedCopyOnBitcoin(pin), left);
+                    if (!asked.Ended)
+                    {
+                        _resumeAt ??= row.Ref;
+                        continue;
+                    }
+                    copy = asked.Value?.ToHex();
+                }
                 if (copy != null)
                 {
                     SignedCopies[pin.Txid] = copy;
-                    var sent = await BitcoinTransactionService.BroadcastTransaction(NBitcoin.Transaction.Parse(copy, Globals.BTCNetwork));
-                    Attempts[pin.Txid] = (DateTime.UtcNow, sent.Success);
-                    if (!sent.Success)
-                        LogUtility.Log($"Withdrawal {row.RequestHash} on {row.SmartContractUID}: the signed pinned transaction {pin.Txid} was sent again and no host took it ({sent.ErrorMessage}).", "BtcWithdrawalSigner.TickAsync()");
+                    left = PassLeadBudget - (PassClock() - passStarted);
+                    if (left <= TimeSpan.Zero)
+                    {
+                        _resumeAt ??= row.Ref; // sent first in the next pass
+                        continue;
+                    }
+                    var txid = pin.Txid;
+                    var sending = SendAgain(NBitcoin.Transaction.Parse(copy, Globals.BTCNetwork));
+                    var sent = await WithinAsync(sending, left);
+                    if (!sent.Ended)
+                    {
+                        // Its outcome is noted when it ends; the next pass begins here.
+                        _ = sending.ContinueWith(t => { if (t.IsCompletedSuccessfully) Attempts[txid] = (DateTime.UtcNow, t.Result.Success); }, TaskScheduler.Default);
+                        _resumeAt ??= row.Ref;
+                        continue;
+                    }
+                    Attempts[pin.Txid] = (DateTime.UtcNow, sent.Value.Success);
+                    if (!sent.Value.Success)
+                        LogUtility.Log($"Withdrawal {row.RequestHash} on {row.SmartContractUID}: the signed pinned transaction {pin.Txid} was sent again and no host took it ({sent.Value.ErrorMessage}).", "BtcWithdrawalSigner.TickAsync()");
                     continue;
                 }
 
-                // The rows are led one after another: a run that does not end would keep every row after it from being led.
-                var deadline = LeadDeadline(pin.Inputs.Count);
-                // A run is begun only within what is left of the pass's budget: the first run of the pass is cut to it, and
-                // a later run that would outlast it is not begun. A row not led is where the next pass begins.
                 var remaining = PassLeadBudget - (PassClock() - passStarted);
-                if (remaining <= TimeSpan.Zero || (led.Count > 0 && deadline > remaining))
+                if (NotLedWithin(remaining))
                 {
                     _resumeAt ??= row.Ref;
                     continue;
@@ -219,6 +257,21 @@ namespace VerifiedXCore.Bitcoin.Attestation
             foreach (var settled in SignedCopies.Keys.Where(txid => !pinned.Contains(txid)).ToList())
                 SignedCopies.TryRemove(settled, out _);
             return led;
+        }
+
+        private static TimeSpan Min(TimeSpan a, TimeSpan b) => a < b ? a : b;
+
+        /// <summary>The task's result when it ends within <paramref name="left"/>; else not ended, and the task is left to end on its own.</summary>
+        private static async Task<(bool Ended, T? Value)> WithinAsync<T>(Task<T> task, TimeSpan left)
+        {
+            using var waited = new CancellationTokenSource();
+            if (await Task.WhenAny(task, Task.Delay(left, waited.Token)) != task)
+            {
+                _ = task.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                return (false, default);
+            }
+            waited.Cancel();
+            return (true, await task);
         }
 
         /// <summary>Asks each distinct host for the pinned transaction and takes the first copy every input of which verifies.</summary>

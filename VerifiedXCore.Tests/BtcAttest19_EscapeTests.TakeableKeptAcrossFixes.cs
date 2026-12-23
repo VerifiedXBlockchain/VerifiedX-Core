@@ -26,19 +26,24 @@ namespace VerifiedXCore.Tests
     public partial class BtcAttest19_EscapeTests
     {
         [Theory]
-        [InlineData("mixed")]
-        [InlineData("thirty takeovers")]
-        [InlineData("two vaults")]
-        public async Task TheTakeableCoinsKeptAcrossFixes_AreWhatAReadGives_AndTheBlocksEndTheSameWithoutKeepingThem(string scenario)
+        [InlineData("mixed", false)]
+        [InlineData("thirty takeovers", false)]
+        [InlineData("two vaults", false)]
+        [InlineData("mixed", true)]
+        [InlineData("thirty takeovers", true)]
+        [InlineData("two vaults", true)]
+        public async Task TheTakeableCoinsKeptAcrossFixes_AreWhatAReadGives_AndTheBlocksEndTheSameWithoutKeepingThem(string scenario, bool inValueOrder)
         {
             var chainOfTakeovers = scenario == "thirty takeovers";
             var mixed = scenario == "mixed";
-            var prior = (Globals.VaultPinBudgetHeight, BtcWithdrawals.PinCoinReadBudgetForTests, BtcWithdrawals.CheckKeptTakeableForTests,
+            var heldBackFrom = inValueOrder ? 1_200 : 12;     // from Globals.CoinsInValueOrderHeight the budget counts more than coins
+            var prior = (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, BtcWithdrawals.PinCoinReadBudgetForTests, BtcWithdrawals.CheckKeptTakeableForTests,
                 BtcWithdrawals.KeepTakeableAcrossFixesOffForTests);
             try
             {
                 BtcAttestRules.StuckPinBlocksOverride = 40;      // stopped within the first epoch, so the blocks replay as applied
                 Globals.VaultPinBudgetHeight = 0;
+                if (inValueOrder) Globals.CoinsInValueOrderHeight = 0;
                 BtcWithdrawals.CheckKeptTakeableForTests = true;
                 BtcWithdrawals.KeptTakeableMismatchesForTests.Clear();
                 BtcWithdrawals.KeptAcrossFixChecksForTests = 0;
@@ -80,7 +85,7 @@ namespace VerifiedXCore.Tests
                 var block = asked.Select(a => a.Tx).ToArray();
                 var height = Tip + 1;
                 // A small read budget for the mixed block's tries (and every block after it), so that some are held back.
-                if (mixed) BtcWithdrawals.PinCoinReadBudgetForTests = 12;
+                if (mixed) BtcWithdrawals.PinCoinReadBudgetForTests = heldBackFrom;
                 var readsBefore = BtcWithdrawals.PinnedSetReads;
                 await VerifiedAndApplied(height, block);
                 var live = new KeptRun(BtcWithdrawals.PinnedSetReads - readsBefore, BtcWithdrawals.PinBudgetUsedForTests, BtcAttestStore.WithdrawalsHeldByPinBudget().Count);
@@ -131,7 +136,7 @@ namespace VerifiedXCore.Tests
                 var replayed = new KeptRun(0, 0, 0);
                 foreach (var b in blocks)
                 {
-                    BtcWithdrawals.PinCoinReadBudgetForTests = mixed && b.Height >= height ? 12 : null; // as it was applied
+                    BtcWithdrawals.PinCoinReadBudgetForTests = mixed && b.Height >= height ? heldBackFrom : null; // as it was applied
                     var reads = BtcWithdrawals.PinnedSetReads;
                     Assert.True(await StateData.UpdateTreis(b), $"block {b.Height} did not apply again");
                     Globals.LastBlock = b;
@@ -160,7 +165,7 @@ namespace VerifiedXCore.Tests
             }
             finally
             {
-                (Globals.VaultPinBudgetHeight, BtcWithdrawals.PinCoinReadBudgetForTests, BtcWithdrawals.CheckKeptTakeableForTests,
+                (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, BtcWithdrawals.PinCoinReadBudgetForTests, BtcWithdrawals.CheckKeptTakeableForTests,
                     BtcWithdrawals.KeepTakeableAcrossFixesOffForTests) = prior;
                 BtcWithdrawals.KeptTakeableMismatchesForTests.Clear();
             }

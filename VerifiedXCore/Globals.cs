@@ -1827,6 +1827,9 @@ namespace VerifiedXCore
         /// holds, bridge exits are held back by it too, and a vault's held-back withdrawals are tried by fee rate and as the height
         /// draws them in turn (BtcWithdrawals.HeldInTurn). Before it each try read and sorted every free coin of its vault, so a vault of many
         /// small coins spent the block's budget with one try and its other withdrawals waited, some until they expired.
+        /// What the coins of each fixed withdrawal are worth is written on its row (VaultWithdrawalRow.CoinSats), and one that may take
+        /// coins of stopped withdrawals chooses them from all of theirs by that. One held back is not closed at the end of its
+        /// window before it has been tried (BtcWithdrawals.HeldBackUntried).
         /// Unset (long.MaxValue) on mainnet and testnet.
         /// </summary>
         public static long CoinsInValueOrderHeight = long.MaxValue;
@@ -1855,6 +1858,13 @@ namespace VerifiedXCore
         /// </summary>
         public static long RecoveryTokensNamedHeight = long.MaxValue;
         public const long RecoveryTokensNamedTestnetHeight = long.MaxValue;
+        /// <summary>
+        /// From this height a recovery leaves on the reserve a token whose balance the recovery address could not take without
+        /// passing the largest amount, and moves the rest, the NFTs, token contracts and vBTC behind it as ever. Before it the
+        /// sum threw and the recovery moved nothing at all. Unset (long.MaxValue) on mainnet and testnet.
+        /// </summary>
+        public static long RecoveryOverflowStaysHeight = long.MaxValue;
+        public const long RecoveryOverflowStaysTestnetHeight = long.MaxValue;
         /// <summary>
         /// From this height an event of a Bitcoin report is proven at its transaction's own position in the block only
         /// (Bitcoin.Attestation.BtcMerkle.RootFromBranch). Bitcoin pairs the last node of an odd tree level with itself, so a
