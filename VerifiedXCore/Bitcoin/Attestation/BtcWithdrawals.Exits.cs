@@ -232,7 +232,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                             if (sats < MinExitPartSats)
                                 return $"The exit asks vault {vault} for {sats} sats; a vault's part of an exit is at least {MinExitPartSats} sats (its Bitcoin fee and an output above dust).";
                             // As for a withdrawal: a payment to the vault's own address cannot be told from its change.
-                            if (BtcAttestStore.ScriptRowsForVault(vault).Any(k => k.ScriptHex == script))
+                            if (VaultKeyCheckReads.HasScript(vault, script)) // once per vault in a check
                                 return $"The exit's Bitcoin destination is the deposit address of vault {vault}, which it would be paid from.";
                         }
                         return null;
@@ -350,7 +350,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 string? reason = "the destination is not a Bitcoin address on this network";
                 // As for a withdrawal: not on a key that cannot sign (the exit then fails by rule and its locks are
                 // restored), and leaving its share of the vault's shortfall in the vault.
-                var cannotSign = BtcVaultKeys.CannotSignRefusal(part.SmartContractUID, db);
+                var cannotSign = CannotSignRead(part.SmartContractUID, db); // once per pass
                 if (cannotSign != null) reason = cannotSign;
                 // Nor to an address of the vault itself (a re-key can give it one after the exit was recorded).
                 var ownVault = cannotSign == null ? OwnVaultDestination(part, vfxHeight, db) : null;
@@ -385,14 +385,27 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 built.Add((part, tx, reason));
             }
 
-            // An exit about to be fixed writes: nothing the pass kept is read again. One that waits on writes only why.
-            if (built.Any(b => b.Tx != null) && (committed || built.All(b => b.Tx != null))) EndRowReads();
+            // An exit about to be fixed writes: what the pass kept is not read again, but for what its fixes do not change (from
+            // Globals.CoinsInValueOrderHeight: the keys, sign checks and kept payments of every vault, and the coins of the vaults
+            // none of its parts is fixed on, KeepAcrossWrites). One that waits on writes only why.
+            var fixing = built.Any(b => b.Tx != null) && (committed || built.All(b => b.Tx != null));
+            void Fixed(Action<HashSet<string>?> write)
+            {
+                if (!fixing) { write(null); return; }
+                if (vfxHeight < Globals.CoinsInValueOrderHeight) { EndRowReads(); write(null); return; }
+                var coinsOf = new HashSet<string>(StringComparer.Ordinal); // the vaults of the coins the fixes spend, as stored on them
+                KeepAcrossWrites(built.Where(b => b.Tx != null).Select(b => b.Row.SmartContractUID).Distinct(StringComparer.Ordinal).ToList(), db,
+                    () => write(coinsOf), coinsOf);
+            }
             if (committed)
             {
                 var any = false;
-                foreach (var (row, tx, reason) in built)
-                    if (tx == null) NoteWaiting(row, reason, vfxHeight, db);
-                    else { Pin(row, tx, vfxHeight, db); any = true; }
+                Fixed(coinsOf =>
+                {
+                    foreach (var (row, tx, reason) in built)
+                        if (tx == null) NoteWaiting(row, reason, vfxHeight, db);
+                        else { Pin(row, tx, vfxHeight, db, coinsOf); any = true; }
+                });
                 return any;
             }
             if (built.Any(b => b.Tx == null))
@@ -401,8 +414,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     NoteWaiting(row, tx == null ? reason : "the exit's other vaults cannot pay their parts yet", vfxHeight, db);
                 return false;
             }
-            foreach (var (row, tx, _) in built)
-                Pin(row, tx!, vfxHeight, db);
+            Fixed(coinsOf =>
+            {
+                foreach (var (row, tx, _) in built)
+                    Pin(row, tx!, vfxHeight, db, coinsOf);
+            });
             return true;
         }
 

@@ -611,10 +611,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// its generation on this branch (<see cref="VaultDepositScriptRow.SiblingOfScriptHex"/>), so the last is always the
         /// vault's current key and the first its key of creation.
         /// </summary>
-        public static List<VaultDepositScriptRow> ScriptRowsForVault(string? scUID, LiteDatabase? db = null) =>
-            string.IsNullOrEmpty(scUID) ? new List<VaultDepositScriptRow>()
-                : (db ?? Db).GetCollection<VaultDepositScriptRow>(Scripts).Find(x => x.SmartContractUID == scUID)
-                    .OrderBy(r => r.Generation).ThenBy(r => r.SiblingOfScriptHex == null ? 1 : 0).ThenBy(r => r.ScriptHex, StringComparer.Ordinal).ToList();
+        public static List<VaultDepositScriptRow> ScriptRowsForVault(string? scUID, LiteDatabase? db = null)
+        {
+            if (string.IsNullOrEmpty(scUID)) return new List<VaultDepositScriptRow>();
+            Interlocked.Increment(ref _scriptRowsForVaultCalls);
+            return (db ?? Db).GetCollection<VaultDepositScriptRow>(Scripts).Find(x => x.SmartContractUID == scUID)
+                .OrderBy(r => r.Generation).ThenBy(r => r.SiblingOfScriptHex == null ? 1 : 0).ThenBy(r => r.ScriptHex, StringComparer.Ordinal).ToList();
+        }
+        private static long _scriptRowsForVaultCalls;
+        /// <summary>Tests only: how many times every key of a vault was read.</summary>
+        internal static long ScriptRowsForVaultCallsForTests => Interlocked.Read(ref _scriptRowsForVaultCalls);
 
         /// <summary>The key a coin is held under: the script it pays (the vault's first script for a coin recorded without one).</summary>
         public static VaultDepositScriptRow? ScriptRowOfCoin(VaultCoinRow? coin, LiteDatabase? db = null)

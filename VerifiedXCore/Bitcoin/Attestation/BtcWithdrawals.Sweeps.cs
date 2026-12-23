@@ -567,6 +567,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (keys.Count < 2) return;
             var outerPlan = _planReads;
             _planReads = new PlanReads(scUID, db); // what the plan reads, kept for all its replaced keys
+            if (PlanReadsOf(scUID, db) is { } plan) plan.Keys = keys;
             try { PlanSweepsOfKeys(scUID, keys, vfxHeight, db); }
             finally { _planReads = outerPlan; }
         }
@@ -628,21 +629,26 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </remarks>
         internal static long StalledOnKeyRate(string scUID, VaultDepositScriptRow old, long vfxHeight, LiteDatabase? db, Dictionary<string, VaultCoinRow>? coinsRead = null)
         {
-            if (PlanReadsOf(scUID, db) is not { } plan) return StalledRatesByKey(scUID, vfxHeight, db, coinsRead, BtcAttestStore.WithdrawalsOf(scUID, VaultWithdrawalState.Pinned, db)).GetValueOrDefault(old.ScriptHex);
+            if (PlanReadsOf(scUID, db) is not { } plan) return StalledRatesByKey(scUID, vfxHeight, db, coinsRead, BtcAttestStore.WithdrawalsOf(scUID, VaultWithdrawalState.Pinned, db), false, out _).GetValueOrDefault(old.ScriptHex);
             if (plan.StalledRates == null || plan.StalledHeight != vfxHeight)
             {
-                plan.StalledRates = StalledRatesByKey(scUID, vfxHeight, db, coinsRead, PinnedOfPlan(scUID, db));
+                plan.StalledRates = StalledRatesByKey(scUID, vfxHeight, db, coinsRead, PinnedOfPlan(scUID, db), true, out plan.StalledMixed);
                 plan.StalledHeight = vfxHeight;
             }
             return plan.StalledRates.GetValueOrDefault(old.ScriptHex);
         }
 
         /// <summary><see cref="StalledOnKeyRate"/> of every key a stopped withdrawal of the vault spends a coin of; a key not in it has 0.</summary>
-        private static Dictionary<string, long> StalledRatesByKey(string scUID, long vfxHeight, LiteDatabase? db, Dictionary<string, VaultCoinRow>? coinsRead, List<VaultWithdrawalRow> pinned)
+        /// <remarks><paramref name="mixedKeys"/>: whether a pinned withdrawal spends coins of more than one key (then a sweep of one key
+        /// writes coins another key's rate is worked out from).</remarks>
+        private static Dictionary<string, long> StalledRatesByKey(string scUID, long vfxHeight, LiteDatabase? db, Dictionary<string, VaultCoinRow>? coinsRead, List<VaultWithdrawalRow> pinned,
+            bool askMixed, out bool mixedKeys)
         {
             var best = new Dictionary<string, long>(StringComparer.Ordinal);
             VaultCoinRow? CoinOf(string outpoint) => !string.IsNullOrEmpty(outpoint) && coinsRead?.GetValueOrDefault(outpoint) is { } read ? read : BtcAttestStore.Coin(outpoint, db);
             var keyOf = new Dictionary<string, string?>(StringComparer.Ordinal); // each coin's key, once per script
+            mixedKeys = askMixed && pinned.Any(r => !r.IsSweep && r.Pins.LastOrDefault(p => !p.Dead) is { } live
+                && live.Inputs.Select(i => KeyScriptOf(CoinOf(i), keyOf, db)).Distinct(StringComparer.Ordinal).Skip(1).Any());
             // The rate offered to each key one of these coins is held under.
             void Offer(IEnumerable<string> inputs, long rate)
             {
@@ -692,6 +698,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public Dictionary<string, long>? StalledRates;
             public long StalledHeight = -1;
             public List<TakeableFact>? Takeable;
+            /// <summary>Whether a pinned withdrawal of the plan's vault spends coins of more than one key (<see cref="StalledRatesByKey"/>).</summary>
+            public bool StalledMixed;
+            /// <summary>The vault's keys, as the plan read them (<see cref="PlanSweeps"/>).</summary>
+            public List<VaultDepositScriptRow>? Keys;
             public long TakeableHeight = -1;
             public PlanReads(string vault, LiteDatabase? db) => (Vault, Db) = (vault, db);
         }
@@ -707,7 +717,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (plan.Version != version)
             {
                 plan.Version = version;
-                (plan.Pinned, plan.StalledRates, plan.StalledHeight, plan.Takeable, plan.TakeableHeight) = (null, null, -1, null, -1);
+                (plan.Pinned, plan.StalledRates, plan.StalledHeight, plan.Takeable, plan.TakeableHeight, plan.Keys) = (null, null, -1, null, -1, null);
             }
             return plan;
         }
@@ -736,13 +746,18 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var spent = new HashSet<string>(tx.Inputs, StringComparer.Ordinal);
             plan.Version = afterFix;
             plan.Pinned?.Add(row);
-            (plan.StalledRates, plan.StalledHeight) = (null, -1);
+            // The rates stopped withdrawals give each key: a sweep spends coins of its own replaced key only, so every other key's
+            // rate stands, unless a withdrawal spends coins of more than one key; then they are worked out again from the rows.
+            if (plan.StalledMixed) (plan.StalledRates, plan.StalledHeight) = (null, -1);
             if (plan.Takeable != null) plan.Takeable = plan.Takeable.Where(f => !spent.Contains(f.Coin.Outpoint)).ToList();
             PlanKeptAcrossSweeps++;
         }
 
         /// <summary>How many times a sweep plan kept what it read across a sweep it fixed (tests).</summary>
         internal static long PlanKeptAcrossSweeps;
+
+        /// <summary>The vault's keys as the open sweep plan read them; null outside one.</summary>
+        private static List<VaultDepositScriptRow>? KeysOfPlan(string scUID, LiteDatabase? db) => PlanReadsOf(scUID, db)?.Keys;
 
         /// <summary>The vault's pinned withdrawals, read once for the open sweep plan.</summary>
         private static List<VaultWithdrawalRow> PinnedOfPlan(string scUID, LiteDatabase? db) =>

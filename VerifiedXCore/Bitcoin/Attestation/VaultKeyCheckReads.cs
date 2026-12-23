@@ -11,42 +11,64 @@ namespace VerifiedXCore.Bitcoin.Attestation
     /// all of them again. What is kept is what a read now would return: it is read again once the vault keys may have changed
     /// (<see cref="BtcAttestStore.ScriptsVersion"/>, moved by every key written, a rollback, a wipe or a restore) or the store's
     /// writes were committed (<see cref="BtcAttestStore.Commits"/>), and only the node's own store is kept. Nothing outlives the
-    /// check: the same refusals as before. The key row given out is only read by its callers.
+    /// check: the same refusals as before. The key rows given out are only read by their callers.
     /// </summary>
     public static class VaultKeyCheckReads
     {
-        private sealed record Keys(LiteDatabase Db, long Version, long Commits, VaultDepositScriptRow? Current, HashSet<string> Scripts);
+        private sealed record Keys(LiteDatabase Db, long Version, long Commits, List<VaultDepositScriptRow> Rows, HashSet<string> Scripts)
+        {
+            public VaultDepositScriptRow? Current => Rows.LastOrDefault();
+        }
 
-        private sealed class Scope { public readonly ConcurrentDictionary<string, Keys> ByVault = new(StringComparer.Ordinal); }
+        /// <summary>One check's reads. Closed when the check that opened it ends: work it started that outlives it (a task it set
+        /// off carries the flow's values) then reads the store, or opens a check of its own.</summary>
+        private sealed class Scope
+        {
+            public readonly ConcurrentDictionary<string, Keys> ByVault = new(StringComparer.Ordinal);
+            public volatile bool Closed;
+        }
 
         private static readonly AsyncLocal<Scope?> _scope = new();
+
+        private static Scope? Current => _scope.Value is { Closed: false } open ? open : null;
 
         /// <summary>Opens a check (one inside another shares the outer one's); disposed, what it kept is dropped.</summary>
         public static IDisposable Open()
         {
-            if (_scope.Value != null) return new Close(owns: false);
-            _scope.Value = new Scope();
-            return new Close(owns: true);
+            if (Current != null) return new Close(null);
+            var scope = new Scope();
+            _scope.Value = scope;
+            return new Close(scope);
         }
 
         private sealed class Close : IDisposable
         {
-            private readonly bool _owns;
-            public Close(bool owns) => _owns = owns;
-            public void Dispose() { if (_owns) _scope.Value = null; }
+            private readonly Scope? _owned;
+            public Close(Scope? owned) => _owned = owned;
+            public void Dispose()
+            {
+                if (_owned == null) return;
+                _owned.Closed = true;
+                _owned.ByVault.Clear();
+                if (ReferenceEquals(_scope.Value, _owned)) _scope.Value = null;
+            }
         }
 
         private static Keys? Of(string? scUID)
         {
-            if (string.IsNullOrEmpty(scUID) || _scope.Value is not { } scope || BtcAttestStore.Db is not { } db) return null;
+            if (string.IsNullOrEmpty(scUID) || Current is not { } scope || BtcAttestStore.Db is not { } db) return null;
             // The numbers are read before the rows: a write or a commit after them moves one, and the rows are read again.
             var (version, commits) = (BtcAttestStore.ScriptsVersion, BtcAttestStore.Commits);
             if (scope.ByVault.TryGetValue(scUID, out var kept) && ReferenceEquals(kept.Db, db) && kept.Version == version && kept.Commits == commits) return kept;
             var rows = BtcAttestStore.ScriptRowsForVault(scUID);
-            var keys = new Keys(db, version, commits, rows.LastOrDefault(), rows.Select(k => k.ScriptHex).ToHashSet(StringComparer.Ordinal));
-            scope.ByVault[scUID] = keys;
+            var keys = new Keys(db, version, commits, rows, rows.Select(k => k.ScriptHex).ToHashSet(StringComparer.Ordinal));
+            if (!scope.Closed) scope.ByVault[scUID] = keys;
             return keys;
         }
+
+        /// <summary><see cref="BtcAttestStore.ScriptRowsForVault"/> on the node's own store, once per vault in an open check. Only read.</summary>
+        public static IReadOnlyList<VaultDepositScriptRow> Rows(string? scUID) =>
+            Of(scUID) is { } keys ? keys.Rows : BtcAttestStore.ScriptRowsForVault(scUID);
 
         /// <summary><see cref="BtcAttestStore.ScriptRowForVault"/> on the node's own store, once per vault in an open check.</summary>
         public static VaultDepositScriptRow? CurrentKey(string? scUID) =>

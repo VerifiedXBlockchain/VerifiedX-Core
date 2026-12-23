@@ -172,7 +172,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static HashSet<string> OwnScriptsOf(string? scUID, LiteDatabase? db)
         {
             static HashSet<string> Of(List<VaultDepositScriptRow> keys) => keys.Select(k => k.ScriptHex).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            if (RetryReadsOf(scUID, db) is not { } reads) return Of(BtcAttestStore.ScriptRowsForVault(scUID, db));
+            // Outside a pass, as a Bitcoin report being applied read them (no key is written meanwhile), or now.
+            if (RetryReadsOf(scUID, db) is not { } reads) return (string.IsNullOrEmpty(scUID) ? null : ReportOwnScripts(scUID, db)) ?? Of(BtcAttestStore.ScriptRowsForVault(scUID, db));
             return reads.OwnScripts ??= Of(ScriptsOf(scUID!, db));
         }
 
@@ -244,7 +245,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>Whether this is the vault's first key, under which its coins recorded without a script are held (<see cref="BtcAttestStore.ScriptRowOfCoin"/>).</summary>
         internal static bool IsFirstKey(VaultDepositScriptRow key, LiteDatabase? db) =>
-            ScriptsOf(key.SmartContractUID, db).FirstOrDefault()?.ScriptHex == key.ScriptHex;
+            (KeysOfPlan(key.SmartContractUID, db) ?? ScriptsOf(key.SmartContractUID, db)).FirstOrDefault()?.ScriptHex == key.ScriptHex; // or as a sweep plan read them
 
         // ── The block's budget for reading free coins (from Globals.VaultPinBudgetHeight) ──────────────────
 
@@ -565,50 +566,73 @@ namespace VerifiedXCore.Bitcoin.Attestation
         [ThreadStatic] private static int _lastTakeableCharge;
 
         /// <summary>
-        /// A waiting withdrawal settled in a pass by a payment Bitcoin already shows (<paramref name="settle"/>). What the pass kept is
-        /// dropped first, as for every settlement (<see cref="EndRowReads"/>), but for the other vaults it has read: a withdrawal's
+        /// A waiting withdrawal settled in a pass by a payment Bitcoin already shows (<paramref name="settle"/>). A withdrawal's
         /// settlement writes its own row, the payment kept for its vault, the coins that payment spent and the rows and coins of
         /// its own transactions, all of its own vault, and its vault's totals, ledger and figures, besides refunds outside this
-        /// store. Another vault's keys, kept payments, free coins and the coins a withdrawal may take there are read from that
-        /// vault's own rows, which it does not write, so each as read before is what a read now would give, and it is kept for
-        /// the pass's next rows. Its figures are read again (they are not read from its rows alone). Every vault's reads are counted
-        /// for the block's budget as after any settlement: the takeable coins kept are counted at their next use as the read they
-        /// save (<see cref="VaultReads.TakeableChargeDue"/>). Not kept, as before, for an exit part, when another write came in
-        /// between, or when one of the settlement's writes failed quietly. Before, each such settlement made every vault's next
-        /// row read its pinned withdrawals, the coins stopped ones hold, its free coins and its figures again.
+        /// store (<see cref="KeepAcrossWrites"/>). A row with transactions of its own (reopened by a Bitcoin rewind) can close
+        /// holders of coins those created, which may be another vault's: then nothing is kept, as before.
         /// </summary>
         private static void SettleInPass(VaultWithdrawalRow row, LiteDatabase? db, Action settle)
+        {
+            if (row.IsBridgeExit || row.IsSweep || row.Pins.Count > 0 || string.IsNullOrEmpty(row.SmartContractUID))
+            {
+                EndRowReads();
+                settle();
+                return;
+            }
+            KeepAcrossWrites(new[] { row.SmartContractUID }, db, settle);
+        }
+
+        /// <summary>
+        /// Writes of a pass that touch only the vaults <paramref name="touched"/> (a settlement, an exit's fix): what the pass kept
+        /// is dropped first, as for every write (<see cref="EndRowReads"/>), but for what those writes do not change. None of them
+        /// writes a key, whether a key can sign (its row and the vault's contract) or a kept payment of another row's: every vault's
+        /// keys, sign check and kept payments are kept (the touched vault's own payments as written, the very rows it claimed). Of
+        /// a vault they do not touch, its free coins, the coin that covers an amount and the coins a withdrawal may take there
+        /// are read from its own rows and coins, which they do not write, and are kept too; its figures are read again (they read
+        /// more than its rows). Every vault's reads are counted for the block's budget as after any such write: the takeable coins
+        /// kept are counted at their next use as the read they save (<see cref="VaultReads.TakeableChargeDue"/>). Not kept, as
+        /// before, when another write came in between, when one of these writes failed quietly, or when the coins written
+        /// (<paramref name="coinsOf"/>, filled by the writes) name a vault not touched. So each kept read is what a read now would
+        /// give, and the pass's next rows do not read every vault's pinned withdrawals, stopped coins, free coins, keys and kept
+        /// payments again after each.
+        /// </summary>
+        private static void KeepAcrossWrites(IReadOnlyCollection<string> touched, LiteDatabase? db, Action write, HashSet<string>? coinsOf = null)
         {
             var version = BtcAttestStore.WritesVersion;
             var ownWrites = BtcAttestStore.WritesOnThisThread;
             var store = db ?? BtcAttestStore.Db;
-            // A row with transactions of its own (reopened by a Bitcoin rewind) can close holders of coins those created, which
-            // may be another vault's: then nothing is kept, as before.
-            var others = _retryReads != null && _rowReadsOpen && ReferenceEquals(_retryReadsDb, db) && !row.IsBridgeExit && !row.IsSweep && store != null
-                    && row.Pins.Count == 0
-                    && !string.IsNullOrEmpty(row.SmartContractUID)
-                ? _retryReads.Where(e => e.Value.Version == version && store.Collation.Compare(e.Key, row.SmartContractUID) != 0)
-                    .Select(e => (Vault: e.Key, Reads: e.Value)).ToList()
+            var kept = _retryReads != null && _rowReadsOpen && ReferenceEquals(_retryReadsDb, db) && store != null && touched.All(t => !string.IsNullOrEmpty(t))
+                ? _retryReads.Where(e => e.Value.Version == version).Select(e => (Vault: e.Key, Reads: e.Value)).ToList()
                 : new List<(string Vault, VaultReads Reads)>();
             EndRowReads();
-            if (others.Count == 0)
+            if (kept.Count == 0)
             {
-                settle();
+                write();
                 return;
             }
             using var quietFailures = new VerifiedXCore.Extensions.DbExtensions.FailureScope(
                 BtcAttestStore.AllCollections.Concat(VerifiedXCore.Bitcoin.Services.VBTCWithdrawalStoreRebuildService.StoreCollections).ToArray());
-            settle();
-            var afterSettle = version + (BtcAttestStore.WritesOnThisThread - ownWrites);
-            if (quietFailures.Count > 0 || BtcAttestStore.WritesVersion != afterSettle || _retryReads == null) return;
-            foreach (var (vault, old) in others)
-                _retryReads[vault] = new VaultReads
+            write();
+            var afterWrites = version + (BtcAttestStore.WritesOnThisThread - ownWrites);
+            if (quietFailures.Count > 0 || BtcAttestStore.WritesVersion != afterWrites || _retryReads == null) return;
+            bool IsTouched(string vault) => touched.Any(t => store!.Collation.Compare(t, vault) == 0);
+            if (coinsOf != null && coinsOf.Any(v => !IsTouched(v))) return;
+            foreach (var (vault, old) in kept)
+            {
+                var reads = new VaultReads
                 {
-                    Version = afterSettle, Scripts = old.Scripts, OwnScripts = old.OwnScripts, SignChecked = old.SignChecked, CannotSign = old.CannotSign,
-                    Payments = old.Payments, PaymentsFrom = old.PaymentsFrom, FreeCoinsKey = old.FreeCoinsKey, FreeCoins = old.FreeCoins, Covering = old.Covering,
-                    Takeable = old.Takeable, TakeableHeight = old.TakeableHeight, TakeableByValue = old.TakeableByValue, TakeableKeptAcrossFix = old.TakeableKeptAcrossFix,
-                    TakeableCharge = old.TakeableCharge, TakeableChargeDue = old.Takeable != null,
+                    Version = afterWrites, Scripts = old.Scripts, OwnScripts = old.OwnScripts, SignChecked = old.SignChecked, CannotSign = old.CannotSign,
+                    Payments = old.Payments, PaymentsFrom = old.PaymentsFrom,
                 };
+                if (!IsTouched(vault))
+                {
+                    (reads.FreeCoinsKey, reads.FreeCoins, reads.Covering) = (old.FreeCoinsKey, old.FreeCoins, old.Covering);
+                    (reads.Takeable, reads.TakeableHeight, reads.TakeableByValue, reads.TakeableKeptAcrossFix) = (old.Takeable, old.TakeableHeight, old.TakeableByValue, old.TakeableKeptAcrossFix);
+                    (reads.TakeableCharge, reads.TakeableChargeDue) = (old.TakeableCharge, old.Takeable != null);
+                }
+                _retryReads[vault] = reads;
+            }
             KeptAcrossSettlements++;
         }
 

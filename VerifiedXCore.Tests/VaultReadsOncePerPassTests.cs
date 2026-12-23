@@ -407,6 +407,31 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task WorkACheckSetOffThatOutlivesIt_ReadsTheStore_NotWhatTheCheckKept()
+        {
+            await Start();
+            var vault = await VaultOfKeys(2);
+            var gate = new TaskCompletionSource();
+            Task<long> later;
+            using (VaultKeyCheckReads.Open())
+            {
+                Assert.NotNull(VaultKeyCheckReads.CurrentKey(vault.Uid));
+                // A task the check sets off carries the check's flow, as fork recovery's do.
+                later = Task.Run(async () =>
+                {
+                    await gate.Task;
+                    var before = BtcAttestStore.ScriptRowsForVaultCallsForTests;
+                    VaultKeyCheckReads.CurrentKey(vault.Uid);
+                    VaultKeyCheckReads.CurrentKey(vault.Uid);
+                    return BtcAttestStore.ScriptRowsForVaultCallsForTests - before;
+                });
+            }
+            gate.SetResult();
+            // The check has ended: each read goes to the store.
+            Assert.Equal(2, await later);
+        }
+
+        [Fact]
         public async Task ACheckOfRequests_ReadsTheVaultsKeysAgain_OnceANewKeyIsWritten()
         {
             await Start();
@@ -437,6 +462,7 @@ namespace VerifiedXCore.Tests
             const int pairs = 12, waiting = 40;
             await Start();
             var vault = await CreateVault(H1 + 1, keyHolders: Signers);
+            await OwnerBalanceHeld(vault.Uid, vault.Script); // the requester's vBTC, on a coin a withdrawal holds
             // A coin for each of twelve withdrawals that pay more than the requests below, each fixed on its own coin.
             await MineAndReport(Pay(null, Enumerable.Range(0, pairs).Select(_ => (vault.Script, 20_000L)).ToArray()));
             var fixedOnes = Enumerable.Range(0, pairs).Select(_ => Request(vault.Uid, 15_000, 10)).ToArray();
@@ -474,11 +500,14 @@ namespace VerifiedXCore.Tests
 
         // ── A sweep plan that fixes a sweep for each replaced key ───────────────────────────────────────────────────────
 
-        [Fact]
-        public async Task ASweepPlanThatFixesASweepForEachOfManyReplacedKeys_ReadsThePinnedWithdrawalsOncePerPlan()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ASweepPlanThatFixesASweepForEachOfManyReplacedKeys_ReadsThePinnedWithdrawalsOncePerPlan(bool coinsInValueOrder)
         {
             const int keys = 8, stuck = 3, coinsEach = 10;
             BtcAttestRules.StuckPinBlocksOverride = 40;
+            Globals.CoinsInValueOrderHeight = coinsInValueOrder ? 1 : long.MaxValue;
             await Start();
             var vault = await VaultOfKeys(keys);
             await OwnerBalanceHeld(vault.Uid, vault.Script);
@@ -496,12 +525,17 @@ namespace VerifiedXCore.Tests
             await MineAndReport(Pay(null, replaced.Select(k => (Script.FromHex(k.ScriptHex), 50_000L)).ToArray()));
             var pinnedSetReads = BtcWithdrawals.PinnedSetReads - reads;
             var withdrawalRows = counts.Documents(BtcAttestStore.Withdrawals);
+            var keyRows = counts.Documents(BtcAttestStore.Scripts);
 
             var sweeps = BtcAttestStore.WithdrawalsOf(vault.Uid, VaultWithdrawalState.Pinned).Where(w => w.IsSweep).ToList();
             Assert.Equal(replaced.Select(k => k.ScriptHex).OrderBy(x => x, StringComparer.Ordinal), sweeps.Select(w => w.SweepFromScriptHex!).OrderBy(x => x, StringComparer.Ordinal));
-            // Each sweep fixed kept what the plan had read: the stopped withdrawals and their coins read once, not again for each key.
+            // Each sweep fixed kept what the plan had read: the stopped withdrawals and their coins read once, not again for each key,
+            // and the vault's keys read once for the plan, not again for each sweep built.
             Assert.Equal(1, pinnedSetReads);
             Assert.True(withdrawalRows < (keys - 1) * (stuck + 1), $"{withdrawalRows} withdrawal rows read by the report");
+            // From the height the sweep reads only its key's coins in value order; below it, every free coin of the vault and each
+            // coin's key, as before.
+            if (coinsInValueOrder) Assert.True(keyRows <= 4 * keys, $"{keyRows} key rows read by the report");
         }
 
         // ── What a pass keeps across a settlement or a fix, budget-held requests, and a payment spending many held coins ───
@@ -550,8 +584,10 @@ namespace VerifiedXCore.Tests
                 foreach (var tx in all) Assert.True((await Verify(tx, height)).Ok);
                 var reads = BtcWithdrawals.PinnedSetReads;
                 var kept = BtcWithdrawals.KeptAcrossSettlements;
+                var counts = CountedAttestStore.Install();
                 await Apply(height, all);
                 var pinnedSetReads = BtcWithdrawals.PinnedSetReads - reads;
+                var paymentRows = counts.Documents(BtcAttestStore.Payments);
 
                 Assert.All(ofA, r => Assert.Equal(VaultWithdrawalState.Settled, Row(r, a.Uid).State));
                 Assert.All(small, r => Assert.Equal(VaultWithdrawalState.Pinned, Row(r, b.Uid).State));
@@ -561,6 +597,8 @@ namespace VerifiedXCore.Tests
                 Assert.True(BtcWithdrawals.KeptAcrossSettlements - kept >= rounds);
                 Assert.Equal(1, pinnedSetReads);
                 Assert.Empty(BtcWithdrawals.KeptTakeableMismatchesForTests);
+                // And A's kept payments were read once, not again after each settlement of its own.
+                Assert.True(paymentRows <= rounds, $"{paymentRows} payment rows read");
             }
             finally
             {
@@ -597,8 +635,9 @@ namespace VerifiedXCore.Tests
         public async Task RequestsTheBudgetHoldsBack_ReadTheVaultsKeysOnceABlock_ThoughAKeptPaymentPaysTheirAddressManyTimes()
         {
             const int outputs = 50, held = 12;
-            var prior = (Globals.VaultPinBudgetHeight, BtcWithdrawals.PinCoinReadBudgetForTests);
-            Globals.VaultPinBudgetHeight = 1;
+            var prior = (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, BtcWithdrawals.PinCoinReadBudgetForTests);
+            // Every try counts for the block's budget, so the block's first try spends it and the rest are only matched to payments.
+            (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight) = (1, 1);
             BtcWithdrawals.PinCoinReadBudgetForTests = 1;
             try
             {
@@ -618,10 +657,12 @@ namespace VerifiedXCore.Tests
                 var keyRows = counts.Documents(BtcAttestStore.Scripts);
 
                 // Each request held back was matched to the payment at the block's start, and each of the payment's fifty outputs
-                // to its address read the vault's keys. Now the block's start reads them a few times in all.
+                // to its address read the vault's keys. Now the block's start reads them a few times in all. They are still held back:
+                // the block's first try spent its budget, and the others were only matched to the payment.
+                Assert.True(BtcAttestStore.WithdrawalsHeldByPinBudget().Count >= held - 2);
                 Assert.True(keyRows < held * keys, $"{keyRows} key rows read by a block start of {held} held-back requests");
             }
-            finally { (Globals.VaultPinBudgetHeight, BtcWithdrawals.PinCoinReadBudgetForTests) = prior; }
+            finally { (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, BtcWithdrawals.PinCoinReadBudgetForTests) = prior; }
         }
 
         [Fact]
@@ -647,10 +688,13 @@ namespace VerifiedXCore.Tests
             var counts = CountedAttestStore.Install();
             await MineAndReport(tx);
             var keyRows = counts.Documents(BtcAttestStore.Scripts);
+            var withdrawalRows = counts.Documents(BtcAttestStore.Withdrawals);
 
-            // Each coin's holder asked whether the transaction pays it, reading the vault's keys for that: 30 x 4.
+            // Each coin's holder asked whether the transaction pays it, reading the vault's keys for that: 30 x 4. And each coin, its
+            // holder voided, matched the transaction again to every open row of the vault: 30 x 30.
             Assert.All(fixedOnes, r => Assert.Equal(VaultWithdrawalState.Void, Row(r, vault.Uid).State));
             Assert.True(keyRows < pinned * keys / 2, $"{keyRows} key rows read by the report");
+            Assert.True(withdrawalRows < pinned * pinned / 3, $"{withdrawalRows} withdrawal rows read by the report");
         }
 
 
@@ -660,6 +704,7 @@ namespace VerifiedXCore.Tests
             const int pinned = 6, waiting = 20;
             await Start();
             var vault = await CreateVault(H1 + 1, keyHolders: Signers);
+            await OwnerBalanceHeld(vault.Uid, vault.Script); // the requester's vBTC, on a coin a withdrawal holds
             await MineAndReport(Pay(null, Enumerable.Range(0, pinned).Select(_ => (vault.Script, 20_000L)).ToArray()));
             await ValidThenApply(Tip + 1, Enumerable.Range(0, pinned).Select(_ => Request(vault.Uid, 15_000, 10)).ToArray());
             var requests = Enumerable.Range(0, waiting).Select(_ => Request(vault.Uid, 10_000, 2)).ToArray();
@@ -670,7 +715,7 @@ namespace VerifiedXCore.Tests
             Assert.NotNull(BtcVaultView.Vault(vault.Uid));
             var rows = counts.Documents(BtcAttestStore.Withdrawals);
 
-            // Each waiting request's expiry read the vault's pinned withdrawals, twice (its summary and its field): 20 x 2 x 6.
+            // Each waiting request's expiry read the vault's pinned withdrawals, twice (its summary and its field): 20 x 2 x 7.
             Assert.True(rows < waiting * pinned, $"{rows} withdrawal rows read by the vault's view");
             Assert.All(requests, r => Assert.Equal(BtcWithdrawals.ExpiresAtVfxHeight(Row(r, vault.Uid)), Row(r, vault.Uid).RequestVfxHeight + VBTCWithdrawalRequest.EXPIRY_BLOCKS + 1));
         }

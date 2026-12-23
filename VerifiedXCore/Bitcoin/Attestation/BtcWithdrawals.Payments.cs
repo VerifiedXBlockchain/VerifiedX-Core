@@ -118,6 +118,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 OwnScripts = BtcAttestStore.ScriptRowsForVault(vault, db).Select(k => k.ScriptHex).ToHashSet(StringComparer.OrdinalIgnoreCase);
             }
 
+            /// <summary>Whether this is what the report read of <paramref name="db"/>.</summary>
+            public bool Of(LiteDatabase? db) => ReferenceEquals(db ?? BtcAttestStore.Db, _db);
+
             /// <summary>Everything kept is read again when next needed.</summary>
             public void Drop() => (_open, _byDestination) = (null, null);
 
@@ -175,7 +178,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             if (_reportOpenRows == null || string.IsNullOrEmpty(vault)) return null;
             if (!_reportOpenRows.TryGetValue(vault, out var ofVault)) _reportOpenRows[vault] = ofVault = new ReportOpenRows(vault, db);
-            return ofVault.OwnScripts;
+            return ofVault.Of(db) ? ofVault.OwnScripts : null;
         }
 
         /// <summary>The open rows of each vault the report being applied has read (<see cref="OnCoinsChanged"/>); null otherwise.</summary>

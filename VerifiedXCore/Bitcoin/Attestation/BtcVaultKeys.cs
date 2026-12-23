@@ -733,7 +733,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static long StrandedSats(string? scUID, Func<VaultCoinRow, bool>? counts, LiteDatabase? db)
         {
             if (string.IsNullOrEmpty(scUID)) return 0;
-            var stranded = BtcAttestStore.ScriptRowsForVault(scUID, db).Where(r => r.StrandedSinceVfxHeight > 0).ToList();
+            // Once per vault in a check of transactions or a block's apply (VaultKeyCheckReads), on the node's own store.
+            var stranded = (db == null ? VaultKeyCheckReads.Rows(scUID) : BtcAttestStore.ScriptRowsForVault(scUID, db)).Where(r => r.StrandedSinceVfxHeight > 0).ToList();
             return stranded.Count == 0 ? 0 : HeldByKey(scUID, stranded, db, counts).Values.Sum();
         }
 

@@ -3103,7 +3103,7 @@ namespace VerifiedXCore.Services
             var holders = new HashSet<string>(StringComparer.Ordinal);
             foreach (var (scUid, _) in VBTCService.GetVbtcV2WithdrawalOutflows(tx))
             {
-                foreach (var key in VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.ScriptRowsForVault(scUid))
+                foreach (var key in VerifiedXCore.Bitcoin.Attestation.VaultKeyCheckReads.Rows(scUid)) // once per vault in a check
                     foreach (var holder in VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.Holders(key))
                         holders.Add(holder);
                 foreach (var holder in VBTCChainView.GetVault(scUid)?.Feature.ValidatorAddressesSnapshot ?? new List<string>())
