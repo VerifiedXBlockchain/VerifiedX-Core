@@ -1022,10 +1022,13 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// that has gone fewest steps, then the newest. The turns go round the eligible validators (BtcVaultKeyService), one
         /// at a time a vault, so the room needs at most one such place for each due vault, and keeping the room full takes
         /// holding the turn. When every one of them is led in turn, the leader that holds the most gives up one, to a start
-        /// whose leader (<paramref name="leaderAddress"/>) then still holds fewer. A start's other limits (its leader's two places)
-        /// are judged before this.
+        /// whose leader (<paramref name="leaderAddress"/>) then still holds fewer. The turn of an S3C vault's move does not pass
+        /// on: it stays its owner's while the move is open, and owners holding one place each would keep another's move out for
+        /// as long as they liked. So where each holds one, a move of a vault (<paramref name="vaultUid"/>) whose owner holds none
+        /// takes the place of the move whose vault holds the least Bitcoin, if its own holds more. A start's other limits (its
+        /// leader's two places) are judged before this.
         /// </summary>
-        public static DKGSession? RekeyPlaceToTake(IEnumerable<DKGSession> sessions, long nowSeconds, string? leaderAddress = null)
+        public static DKGSession? RekeyPlaceToTake(IEnumerable<DKGSession> sessions, long nowSeconds, string? leaderAddress = null, string? vaultUid = null)
         {
             // The eligible validators are read once, and each vault's turn holder once, however many places name it.
             var tip = Globals.LastBlock?.Height ?? 0;
@@ -1045,7 +1048,12 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             if (outOfTurn != null || string.IsNullOrEmpty(leaderAddress)) return outOfTurn;
             var most = places.GroupBy(s => s.LeaderAddress ?? "", StringComparer.Ordinal).OrderByDescending(g => g.Count()).ThenBy(g => g.Key, StringComparer.Ordinal).FirstOrDefault();
             var mine = places.Count(s => string.Equals(s.LeaderAddress, leaderAddress, StringComparison.Ordinal));
-            return most != null && most.Count() > mine + 1 ? Least(most) : null;
+            if (most != null && most.Count() > mine + 1) return Least(most);
+            static long? MovesSats(string? vault) => VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.ScriptRowForVault(vault) is { MoveRequestedAtVfxHeight: > 0 }
+                ? VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Total(vault!).HeldSats : null;
+            if (mine > 0 || MovesSats(vaultUid) is not { } sats) return null;
+            var lowest = places.Select(s => (Place: s, Sats: MovesSats(s.RekeyOf))).Where(p => p.Sats < sats).GroupBy(p => p.Sats!.Value).OrderBy(g => g.Key).FirstOrDefault();
+            return lowest == null ? null : Least(lowest.Select(p => p.Place));
         }
 
         private static readonly object DkgPlaceGate = new();
@@ -1127,7 +1135,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 // has by now leaves the next lowest, chosen again, to give its place.
                 bool GiveUp(DKGSession? v) => v != null && !ReferenceEquals(v, kept) && (rekey ? AbortDkg(v) : EvictDkg(v));
                 var victim = DkgIsUnderWay(chosen, nowSeconds) ? chosen
-                    : rekey ? RekeyPlaceToTake(others, nowSeconds, kept.LeaderAddress) : DkgPlaceToTake(others, nowSeconds, kept.LeaderAddress);
+                    : rekey ? RekeyPlaceToTake(others, nowSeconds, kept.LeaderAddress, kept.RekeyOf) : DkgPlaceToTake(others, nowSeconds, kept.LeaderAddress);
                 if (GiveUp(victim)) { gaveUp = victim; return true; }
                 // A creation refused (its shares came after it was chosen): the next lowest is chosen, again and again, until
                 // one gives its place or none ranks below the kept start. Each refused one holds its shares, so is not chosen
