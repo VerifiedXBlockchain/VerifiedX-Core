@@ -726,9 +726,17 @@ namespace VerifiedXCore.Tests
                 StateData.GetAccountStateTrei().UpdateSafe(rows);
             });
 
-            var before = CheckpointAccumulator.KeysReadForTests;
+            var (before, rows) = (CheckpointAccumulator.KeysReadForTests, CheckpointAccumulator.RowsVisitedForTests);
             Checkpoint(Gate + 10);
             Assert.InRange(CheckpointAccumulator.KeysReadForTests - before, keys, keys + 50);
+            Assert.InRange(CheckpointAccumulator.RowsVisitedForTests - rows, keys, keys + 50);   // each key's rows read by its own query
+            Assert.Equal(0, CompiledQueriesNaming("xEach"));
+
+            // And a fold's reads, a block's keys.
+            At(Gate + 11, () => { foreach (var a in StateData.GetAccountStateTrei().Find(x => x.Key.StartsWith("xEach01")).ToList()) { a.Balance = 3M; StateData.GetAccountStateTrei().UpdateSafe(a); } });
+            var folded = CheckpointAccumulator.KeysFoldedForTests;
+            CheckpointCommitment.OnBlockStart(new Block { Height = Gate + 12 });
+            Assert.Equal(1_000, CheckpointAccumulator.KeysFoldedForTests - folded);
             Assert.Equal(0, CompiledQueriesNaming("xEach"));
         }
 
@@ -799,8 +807,9 @@ namespace VerifiedXCore.Tests
             var keptAtGate = Kept();
             At(Gate + 3, () =>
             {
+                // Every tenth emptied: its element is deleted as its key is read, a write made at once, not held for the batch.
                 var rows = StateData.GetAccountStateTrei().Find(x => x.Key.StartsWith("xPart")).ToList();
-                foreach (var a in rows) a.Balance = 3M;
+                foreach (var (a, i) in rows.Select((a, i) => (a, i))) a.Balance = i % 10 == 0 ? 0M : 3M;
                 StateData.GetAccountStateTrei().UpdateSafe(rows);
             });
 
@@ -812,8 +821,10 @@ namespace VerifiedXCore.Tests
             Assert.Null(CheckpointCommitment.At(Gate + 10));
             Assert.Equal(alone, CheckpointAccumulator.KeysReadAloneForTests);     // all read together, written in bulk
             Assert.Equal(others == 0, CheckpointAccumulator.SweepsForTests > sweeps); // the pass for few others, the seeks for many
-            var written = Kept().Count(e => !e.Value.AsSpan().SequenceEqual(keptAtGate[e.Key]));
-            Assert.Equal(CheckpointAccumulator.WritesPerCommit, written);   // the first batch; the 99 writes of the open one are gone
+            var now = Kept();
+            var written = keptAtGate.Count(e => !now.TryGetValue(e.Key, out var hash) || !hash.AsSpan().SequenceEqual(e.Value));
+            Assert.Equal(CheckpointAccumulator.WritesPerCommit, written);   // the first batch; the open one's writes are gone
+            Assert.True(keptAtGate.Count - now.Count < CheckpointAccumulator.WritesPerCommit / 10 + 50);    // its deletes taken back too
 
             var db = DbContext.DB_BtcAttest;
             Assert.True(db.BeginTrans());                                   // none was left open on this thread

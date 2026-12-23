@@ -57,8 +57,8 @@ namespace VerifiedXCore.Services
         /// </summary>
         internal const int WritesPerCommit = 2_000;
         /// <summary>
-        /// About how many items read in index order cost what one seek costs (measured on the account store with 180,000 keys
-        /// written: a seek about 0.013 ms at 100,000 accounts and 0.02 ms at a million, an item read in order about 0.002 ms).
+        /// About how many kept elements read in index order cost what one seek costs (measured with 180,000 keys written: a seek
+        /// about 0.013 ms at 100,000 elements and 0.02 ms at a million, an element read in order about 0.002 ms).
         /// </summary>
         internal const int ScansPerSeek = 6;
         /// <summary>Test seam: true makes every update take the pass, false the seeks; null leaves it to the rule.</summary>
@@ -180,8 +180,8 @@ namespace VerifiedXCore.Services
         /// rows and the kept element its store's collation takes as equal to it. A key that the collation takes as equal to another
         /// of the keys, by key or by element id, or that is not text, is left to those reads (Read false), in its turn, as one such
         /// key's write may be read for another. The others are read in the order of each index, so that the pages one read needs
-        /// are those the read before it needed: either by a seek a key (<see cref="RowsUnder"/>, FindById), or, when the index
-        /// holds no more than <see cref="ScansPerSeek"/> items a key, in one pass through it merged with the keys.
+        /// are those the read before it needed: the rows by a seek a key (<see cref="RowsUnder"/>), the kept elements by a seek a
+        /// key (FindById) or, when they are no more than <see cref="ScansPerSeek"/> a key, in one pass merged with the keys.
         /// </summary>
         private static (bool[] Read, byte[]?[] Old, byte[]?[] Now) ReadKeys(LiteDatabase d, LiteDatabase sdb, ILiteCollection<BsonDocument> coll, string tag, List<BsonValue> keys, BsonDocument? defaults, long kept)
         {
@@ -205,41 +205,25 @@ namespace VerifiedXCore.Services
             var now = new byte[]?[n];
             var old = new byte[]?[n];
             var elements = Elements(d);
-            var natural = CheckpointCommitment.NaturalKeyOf(tag);
 
-            // Each index is read by a seek a key, or in one pass from its start when it holds no more than ScansPerSeek items a
-            // key: so its reads cost at most about a seek a key, however many rows and elements there are.
-            var rowsInOnePass = SweepForTests ?? (kept <= (long)ScansPerSeek * byKey.Count && coll.LongCount() <= (long)ScansPerSeek * byKey.Count);
+            // The rows are read by a seek a key: how many rows a collection holds is kept nowhere, and counting them walks its
+            // index. The kept elements are read by a seek a key too, or in one pass from their start when they are no more than
+            // ScansPerSeek a key (their number is the kept value's count): so the reads cost at most about two seeks a key.
             var elementsInOnePass = SweepForTests ?? kept <= (long)ScansPerSeek * byId.Count;
-            if (rowsInOnePass || elementsInOnePass) SweepsForTests++;
+            if (elementsInOnePass) SweepsForTests++;
 
             var reading = sdb.BeginTrans();                              // the rows' reads in one read transaction, not one each
             try
             {
-                if (!rowsInOnePass)
+                var seeks = 0;
+                foreach (var i in byKey)
                 {
-                    var seeks = 0;
-                    foreach (var i in byKey)
-                    {
-                        // A read transaction keeps the pages it read until it ends: it is ended and begun again every few
-                        // thousand seeks, so what it holds stays small however many keys there are.
-                        if (reading && ++seeks % SeeksPerReadTransaction == 0) { sdb.Rollback(); reading = sdb.BeginTrans(); }
-                        var rows = RowsUnder(coll, tag, keys[i]).ToList();
-                        RowsVisitedForTests += rows.Count;
-                        now[i] = ElementOf(tag, keys[i], rows, defaults);
-                    }
-                }
-                else
-                {
-                    var p = 0;
-                    var all = HashedRows(natural != null ? coll.Find(Query.All(natural)) : coll.FindAll(), tag);
-                    foreach (var (key, alike) in Alike(all, doc => natural != null ? doc[natural] : doc["_id"], keyCollation))
-                    {
-                        if (p == byKey.Count) break;
-                        RowsVisitedForTests += alike.Count;
-                        while (p < byKey.Count && keyCollation.Compare(keys[byKey[p]], key) < 0) p++;   // no rows under it
-                        if (p < byKey.Count && keyCollation.Compare(keys[byKey[p]], key) == 0) { now[byKey[p]] = ElementOf(tag, keys[byKey[p]], alike, defaults); p++; }
-                    }
+                    // A read transaction keeps the pages it read until it ends: it is ended and begun again every few thousand
+                    // seeks, so what it holds stays small however many keys there are.
+                    if (reading && ++seeks % SeeksPerReadTransaction == 0) { sdb.Rollback(); reading = sdb.BeginTrans(); }
+                    var rows = RowsUnder(coll, tag, keys[i]).ToList();
+                    RowsVisitedForTests += rows.Count;
+                    now[i] = ElementOf(tag, keys[i], rows, defaults);
                 }
             }
             finally { if (reading) sdb.Rollback(); }
@@ -289,8 +273,7 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// The products of the widened elements now and as kept of the keys read (<see cref="ReadKeys"/>), on several threads:
-        /// the value is multiplied by the first and divided by the second. A key whose element is unchanged is in both, which
-        /// changes nothing, as the set's value is a product modulo a prime and no widened element is zero.
+        /// the value is multiplied by the first and divided by the second. A key whose element is unchanged is in neither.
         /// </summary>
         private static (BigInteger Num, BigInteger Den) Products(bool[] read, byte[]?[] old, byte[]?[] now)
         {
@@ -301,6 +284,7 @@ namespace VerifiedXCore.Services
                 var (num, den) = (BigInteger.One, BigInteger.One);
                 foreach (var i in run)
                 {
+                    if (now[i] != null && old[i] != null && now[i]!.AsSpan().SequenceEqual(old[i])) continue;   // unchanged: nothing
                     if (now[i] != null) num = MulMod(num, Widen(now[i]!));
                     if (old[i] != null) den = MulMod(den, Widen(old[i]!));
                 }
@@ -309,22 +293,6 @@ namespace VerifiedXCore.Services
             var (n, d) = (BigInteger.One, BigInteger.One);
             foreach (var (pn, pd) in parts) (n, d) = (MulMod(n, pn), MulMod(d, pd));
             return (n, d);
-        }
-
-        /// <summary>Documents in index order, in runs the collation takes as one key, one run held at a time.</summary>
-        private static IEnumerable<(BsonValue Key, List<BsonDocument> Rows)> Alike(IEnumerable<BsonDocument> docs, Func<BsonDocument, BsonValue> keyOf, Collation collation)
-        {
-            var run = new List<BsonDocument>();
-            foreach (var doc in docs)
-            {
-                if (run.Count > 0 && collation.Compare(keyOf(run[0]), keyOf(doc)) != 0)
-                {
-                    yield return (keyOf(run[0]), run);
-                    run = new List<BsonDocument>();
-                }
-                run.Add(doc);
-            }
-            if (run.Count > 0) yield return (keyOf(run[0]), run);
         }
 
         /// <summary>
