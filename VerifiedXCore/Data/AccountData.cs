@@ -320,7 +320,7 @@ namespace VerifiedXCore.Data
 
 							// vBTC V2 restoration
 							var tokenizedBitcoinV2Feature = scMain.Features.Where(x => x.FeatureName == FeatureName.TokenizationV2).FirstOrDefault();
-							if (tokenizedBitcoinV2Feature != null && VerifiedXCore.Bitcoin.Services.VBTCService.WalletKeepsVaultRecord(sc.SmartContractUID, sc.ContractData))
+							if (tokenizedBitcoinV2Feature != null && VerifiedXCore.Bitcoin.Services.VBTCService.WalletMayCreateVaultRecord(sc.SmartContractUID, sc.ContractData))
 							{
 								await VBTCContractV2.SaveSmartContract(scMain, null, address);
 							}
@@ -388,7 +388,7 @@ namespace VerifiedXCore.Data
 							// Token balances are tracked in SmartContractStateTrei.SCStateTreiTokenizationTXes,
 							// not in holder-specific VBTCContractV2 records.
 							var tokenizedBitcoinV2Feature = scMain.Features.Where(x => x.FeatureName == FeatureName.TokenizationV2).FirstOrDefault();
-							if (tokenizedBitcoinV2Feature != null && VerifiedXCore.Bitcoin.Services.VBTCService.WalletKeepsVaultRecord(sc.SmartContractUID, sc.ContractData))
+							if (tokenizedBitcoinV2Feature != null && VerifiedXCore.Bitcoin.Services.VBTCService.WalletMayCreateVaultRecord(sc.SmartContractUID, sc.ContractData))
 							{
 								await VBTCContractV2.SaveSmartContractTransfer(scMain, address, null);
 								// Note: Balance is not updated here as it's tracked in SmartContractStateTrei

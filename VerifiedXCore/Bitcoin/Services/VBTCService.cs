@@ -310,13 +310,39 @@ namespace VerifiedXCore.Bitcoin.Services
         }
 
         /// <summary>
-        /// Whether this wallet keeps a vBTC V2 vault record for a contract that carries the TokenizationV2 feature: only when the
-        /// chain reads the contract as a vault (<see cref="IsVbtcV2Contract"/>). A body whose code the chain does not take as a
-        /// vault's (it reads the clock, say) is an ordinary contract, and a record of it would only take this node's disk and
-        /// scans. A read that fails for a reason of this node keeps the record, as before.
+        /// Whether this wallet keeps a vBTC V2 vault record it already has (the backfill's clean-up): unless the chain settles that
+        /// the contract is no vault (<see cref="IsVbtcV2Contract"/>). A body whose code the chain does not take as a vault's (it
+        /// reads the clock, say) is an ordinary contract, and a record of it would only take this node's disk and scans. A read
+        /// that fails keeps the record. A new record is made only by <see cref="WalletMayCreateVaultRecord(string?, string?)"/>.
         /// </summary>
         public static bool WalletKeepsVaultRecord(string? scUID) =>
             !string.IsNullOrEmpty(scUID) && WalletKeepsVaultRecord(scUID, SmartContractStateTrei.GetSmartContractHeader(scUID)?.ContractData);
+
+        /// <summary>
+        /// Whether this wallet may create a vBTC V2 vault record for a contract: only on the definite answer that the chain reads it
+        /// as a vault (<see cref="IsVbtcV2Contract"/>), within a read budget of the wallet's own. A read that fails, or code whose
+        /// text could not be read, creates nothing: a later backfill adds the record once the code reads. An existing record is
+        /// judged by <see cref="WalletKeepsVaultRecord(string?, string?)"/>, which keeps it on a failed read.
+        /// </summary>
+        public static bool WalletMayCreateVaultRecord(string? scUID) =>
+            !string.IsNullOrEmpty(scUID) && WalletMayCreateVaultRecord(scUID, SmartContractStateTrei.GetSmartContractHeader(scUID)?.ContractData);
+
+        /// <summary><see cref="WalletMayCreateVaultRecord(string?)"/> for a contract whose stored code the caller has.</summary>
+        public static bool WalletMayCreateVaultRecord(string? scUID, string? contractData)
+        {
+            if (string.IsNullOrEmpty(scUID) || string.IsNullOrEmpty(contractData)) return false;
+            try
+            {
+                using var scope = VerifiedXCore.Trillium.ContractReadScope.IsOpen ? null : VerifiedXCore.Trillium.ContractReadScope.Begin(RuleHeight);
+                return IsVbtcV2Contract(new SmartContractStateTrei { SmartContractUID = scUID, ContractData = contractData });
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"Could not tell whether contract {scUID} is a vault; no wallet record is made for it now: {ex.Message}",
+                    "VBTCService.WalletMayCreateVaultRecord()");
+                return false;
+            }
+        }
 
         /// <summary><see cref="WalletKeepsVaultRecord(string?)"/> for a contract whose stored code the caller has.</summary>
         public static bool WalletKeepsVaultRecord(string? scUID, string? contractData)
@@ -4372,7 +4398,7 @@ namespace VerifiedXCore.Bitcoin.Services
                             continue;
                         }
 
-                        if (!WalletKeepsVaultRecord(scState.SmartContractUID, scState.ContractData))
+                        if (!WalletMayCreateVaultRecord(scState.SmartContractUID, scState.ContractData))
                         {
                             SCLogUtility.Log($"VBTC-TRACE [6-Backfill]: SKIP (not-a-vault-on-chain) — SCUID: {scState.SmartContractUID}", "VBTCService.BackfillLocalVBTCContracts()");
                             continue;

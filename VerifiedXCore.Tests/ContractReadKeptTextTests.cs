@@ -420,28 +420,6 @@ namespace VerifiedXCore.Tests
             Assert.NotNull(VBTCContractV2.GetContract(vaultUid));
         }
 
-        [Fact]
-        public async Task AReadThatFailsForAReasonOfThisNode_KeepsTheVaultRecord_AsBefore()
-        {
-            Globals.PathAuditRulesHeight = 0;
-            var uid = NewUid();
-            var body = VbtcTestContracts.VaultContractData(uid, "xSender", "tb1qfixture");
-            var to = "xReceiver" + Guid.NewGuid().ToString("N")[..8];
-            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei { SmartContractUID = uid, ContractData = body, MinterAddress = "xSender", OwnerAddress = to, IsLocked = false, Nonce = 0 });
-            HoldCopy(body);
-            var faults = 0;
-            SmartContractMain.DecompileForTests = text => { if (text == body) { faults++; throw new IOException("the disk is busy"); } };
-            try
-            {
-                Assert.True(VerifiedXCore.Bitcoin.Services.VBTCService.WalletKeepsVaultRecord(uid));
-                Assert.True(faults > 0, "the read failed on this node");
-                await BlockTransactionValidatorService.ProcessIncomingTransactions(Transfer(to, uid, body), new Account { Address = to }, 500);
-            }
-            finally { SmartContractMain.DecompileForTests = null; }
-
-            Assert.NotNull(VBTCContractV2.GetContract(uid));
-        }
-
         /// <summary>
         /// Transfers whose wallet work found no place in the queue: the wallet brings the contracts they name in line later
         /// (WalletContractWork), and keeps a vault record only for the vault.
@@ -613,33 +591,6 @@ namespace VerifiedXCore.Tests
             Assert.NotNull(VBTCContractV2.GetContract(vaultUid));
         }
 
-        /// <summary>
-        /// A vault received while reading its text fails on this node: the failed read is kept as "it cannot be read", which
-        /// says nothing of the code, so the record is still kept.
-        /// </summary>
-        [Fact]
-        public async Task AReceivedVault_KeepsItsVaultRecord_WhenReadingItsTextFailedOnThisNode()
-        {
-            Globals.PathAuditRulesHeight = 0;
-            var uid = NewUid();
-            var body = VbtcTestContracts.VaultContractData(uid, "xSender", "tb1qfixture");
-            var to = "xReceiver" + Guid.NewGuid().ToString("N")[..8];
-            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei { SmartContractUID = uid, ContractData = body, MinterAddress = "xSender", OwnerAddress = to, IsLocked = false, Nonce = 0 });
-            HoldCopy(body);
-            ForgetVaultAnswers();
-            var faults = 0;
-            LedgerIntegrityRules.ParseFactsForTests = text => { if (text == body) { faults++; throw new InsufficientMemoryException(); } };
-            try
-            {
-                Assert.Equal(LedgerIntegrityRules.CannotBeRead, LedgerIntegrityRules.NotTimelessBecause(body));
-                await BlockTransactionValidatorService.ProcessIncomingTransactions(Transfer(to, uid, body), new Account { Address = to }, 500);
-            }
-            finally { LedgerIntegrityRules.ParseFactsForTests = null; ForgetVaultAnswers(); }
-
-            Assert.True(faults > 0);
-            Assert.NotNull(VBTCContractV2.GetContract(uid));
-        }
-
         /// <summary>The older state row under an id is no vault and a newer one is vault-shaped: the chain reads the older, so the backfill keeps no record.</summary>
         [Fact]
         public async Task TheStartupBackfill_KeepsNoVaultRecord_WhenOnlyALaterStateRowUnderTheIdIsVaultShaped()
@@ -719,27 +670,154 @@ namespace VerifiedXCore.Tests
             Assert.NotNull(VBTCContractV2.GetContract(uid));
         }
 
-        /// <summary>A read that fails for a reason that is not this node's disk (out of memory, say) answers no without keeping it: the record stays.</summary>
-        [Fact]
-        public async Task AReceivedVault_KeepsItsVaultRecord_WhenItsCodeFailsToReadForAnyReason()
+        // ── A failed read creates no record, on any route ───────────────────────────────────────────────────────
+
+        /// <summary>Runs <paramref name="route"/> while reading <paramref name="body"/>'s text fails on this node (it runs out of memory).</summary>
+        private static async Task WhileItsTextFailsToRead(string body, Func<Task> route)
+        {
+            ForgetVaultAnswers();
+            var faults = 0;
+            LedgerIntegrityRules.ParseFactsForTests = text => { if (text == body) { faults++; throw new InsufficientMemoryException(); } };
+            try { await route(); }
+            finally { LedgerIntegrityRules.ParseFactsForTests = null; ForgetVaultAnswers(); }
+            Assert.True(faults > 0, "the text's read failed");
+        }
+
+        private string Vault(string uid) => VbtcTestContracts.VaultContractData(uid, "xSender", "tb1qfixture");
+
+        private void LocalOwner() =>
+            AccountData.GetAccounts().InsertSafe(new Account { Address = _owner.Address, PublicKey = _owner.Pub, PrivateKey = "0" + _owner.Key.secret.ToString("x") });
+
+        private void State(string uid, string body, string owner, decimal? creditTo = null)
+        {
+            var state = new SmartContractStateTrei { SmartContractUID = uid, ContractData = body, MinterAddress = "xSender", OwnerAddress = owner, IsLocked = false, Nonce = 0 };
+            if (creditTo != null)
+            {
+                VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Append(state, new SmartContractStateTreiTokenizationTX { FromAddress = "+", ToAddress = "xSender", Amount = 1M });
+                VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Append(state, new SmartContractStateTreiTokenizationTX { FromAddress = "xSender", ToAddress = _owner.Address, Amount = creditTo.Value });
+            }
+            SmartContractStateTrei.SaveSmartContract(state);
+        }
+
+        /// <summary>
+        /// A real vault whose code's text fails to read on this node gets no vault record, on each route that makes one: the
+        /// record is made only on the answer that it is a vault, and a later backfill adds it once the code reads.
+        /// </summary>
+        [Theory]
+        [InlineData("received transfer")]
+        [InlineData("reserve received transfer")]
+        [InlineData("reserve call-back")]
+        [InlineData("received vbtc amount")]
+        [InlineData("restore")]
+        [InlineData("restore balance pass")]
+        [InlineData("backfill")]
+        [InlineData("claims brought in line")]
+        public async Task AVaultWhoseTextFailsToRead_GetsNoNewVaultRecord_OnAnyRoute(string route)
         {
             Globals.PathAuditRulesHeight = 0;
             var uid = NewUid();
-            var body = VbtcTestContracts.VaultContractData(uid, "xSender", "tb1qfixture");
-            var to = "xReceiver" + Guid.NewGuid().ToString("N")[..8];
-            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei { SmartContractUID = uid, ContractData = body, MinterAddress = "xSender", OwnerAddress = to, IsLocked = false, Nonce = 0 });
+            var body = Vault(uid);
+            var reserve = new ReserveAccount { Address = "xRBX" + Guid.NewGuid().ToString("N")[..30] };
+            Func<Task> run;
+            switch (route)
+            {
+                case "received transfer":
+                    State(uid, body, _owner.Address); HoldCopy(body);
+                    run = () => BlockTransactionValidatorService.ProcessIncomingTransactions(Transfer(_owner.Address, uid, body), new Account { Address = _owner.Address }, 500);
+                    break;
+                case "reserve received transfer":
+                    State(uid, body, reserve.Address); HoldCopy(body);
+                    run = () => BlockTransactionValidatorService.ProcessIncomingReserveTransactions(Transfer(reserve.Address, uid, body), reserve, 500);
+                    break;
+                case "reserve call-back":
+                {
+                    State(uid, body, reserve.Address); HoldCopy(body);
+                    var sent = Transfer("xReceiver", uid, body);
+                    sent.FromAddress = reserve.Address;
+                    TransactionData.GetAll().InsertSafe(sent);
+                    var callBack = new Transaction
+                    {
+                        Hash = Guid.NewGuid().ToString("N"), FromAddress = reserve.Address, ToAddress = "Reserve_Base", Amount = 0, Fee = 0, Nonce = 0,
+                        Timestamp = TimeUtil.GetTime(), TransactionType = TransactionType.RESERVE,
+                        Data = JsonConvert.SerializeObject(new { Function = "CallBack()", Hash = sent.Hash }),
+                    };
+                    run = () => BlockTransactionValidatorService.ProcessOutgoingReserveTransaction(callBack, reserve, 500);
+                    break;
+                }
+                case "received vbtc amount":
+                    LocalOwner(); State(uid, body, "xSender", creditTo: 0.1M);
+                    run = () => BlockTransactionValidatorService.ProcessIncomingTransactions(VbtcTransfer(_owner.Address, uid), new Account { Address = _owner.Address }, 500);
+                    break;
+                case "restore":
+                    LocalOwner(); State(uid, body, _owner.Address);
+                    run = () => AccountData.RestoreSmartContractsForAddress(_owner.Address);
+                    break;
+                case "restore balance pass":
+                    LocalOwner(); State(uid, body, "xSomeoneElse", creditTo: 1.5M);
+                    run = () => AccountData.RestoreSmartContractsForAddress(_owner.Address);
+                    break;
+                case "backfill":
+                    LocalOwner(); State(uid, body, _owner.Address); HoldCopy(body);
+                    run = async () => { await VerifiedXCore.Bitcoin.Services.VBTCService.BackfillLocalVBTCContracts(); };
+                    break;
+                case "claims brought in line":
+                    LocalOwner(); State(uid, body, _owner.Address);
+                    run = async () =>
+                    {
+                        var hold = new System.Threading.SemaphoreSlim(0);
+                        var priorMost = WalletContractWork.MostWaiting;
+                        try
+                        {
+                            using (WalletContractWork.BeginBlock()) await WalletContractWork.RunAsync("x", () => hold.WaitAsync(TimeSpan.FromSeconds(60)));
+                            WalletContractWork.MostWaiting = 0;
+                            await BlockTransactionValidatorService.ProcessIncomingTransactions(Transfer(_owner.Address, uid, body), new Account { Address = _owner.Address }, 500);
+                        }
+                        finally
+                        {
+                            WalletContractWork.MostWaiting = priorMost;
+                            hold.Release();
+                            var drained = WalletContractWork.RunAsync("", () => Task.CompletedTask);
+                            await Task.WhenAny(drained, Task.Delay(TimeSpan.FromMinutes(2)));
+                        }
+                        // The left-out work is brought in line by the runner afterwards: wait for it to finish.
+                        for (var i = 0; i < 300 && WalletContractWork.RunningForTests; i++) await Task.Delay(50);
+                    };
+                    break;
+                default: throw new ArgumentOutOfRangeException(nameof(route));
+            }
+
+            await WhileItsTextFailsToRead(body, run);
+            Assert.Null(VBTCContractV2.GetContract(uid));
+
+            if (route == "backfill") // once the code reads, the next backfill adds the record
+            {
+                await VerifiedXCore.Bitcoin.Services.VBTCService.BackfillLocalVBTCContracts();
+                Assert.NotNull(VBTCContractV2.GetContract(uid));
+            }
+        }
+
+        /// <summary>A received vault whose read fails for a reason of this node (its disk) gets no record now either; an existing record is kept (the backfill tests).</summary>
+        [Fact]
+        public async Task AReceivedVault_GetsNoNewVaultRecord_WhileItsCodeFailsToRead()
+        {
+            Globals.PathAuditRulesHeight = 0;
+            var uid = NewUid();
+            var body = Vault(uid);
+            State(uid, body, _owner.Address);
             HoldCopy(body);
+            ForgetVaultAnswers();
             var faults = 0;
-            SmartContractMain.DecompileForTests = text => { if (text == body) { faults++; throw new InvalidOperationException("out of memory"); } };
+            SmartContractMain.DecompileForTests = text => { if (text == body) { faults++; throw new IOException("the disk is busy"); } };
             try
             {
-                Assert.False(VerifiedXCore.Bitcoin.Services.VBTCService.IsVbtcV2Contract(new SmartContractStateTrei { SmartContractUID = uid, ContractData = body }));
-                Assert.True(faults > 0);
-                await BlockTransactionValidatorService.ProcessIncomingTransactions(Transfer(to, uid, body), new Account { Address = to }, 500);
+                Assert.False(VerifiedXCore.Bitcoin.Services.VBTCService.WalletMayCreateVaultRecord(uid));
+                Assert.True(VerifiedXCore.Bitcoin.Services.VBTCService.WalletKeepsVaultRecord(uid));
+                await BlockTransactionValidatorService.ProcessIncomingTransactions(Transfer(_owner.Address, uid, body), new Account { Address = _owner.Address }, 500);
             }
-            finally { SmartContractMain.DecompileForTests = null; }
+            finally { SmartContractMain.DecompileForTests = null; ForgetVaultAnswers(); }
 
-            Assert.NotNull(VBTCContractV2.GetContract(uid));
+            Assert.True(faults > 0);
+            Assert.Null(VBTCContractV2.GetContract(uid));
         }
 
         [Fact]
