@@ -607,8 +607,13 @@ namespace VerifiedXCore.Services
                     // it by write height, as before.
                     var listed = checkpoint >= Globals.CheckpointFoldHeight ? coll.Find(StartOf(KeptSources.Select(x => x.Tag).ToList().IndexOf(tag), partial, through))
                         : coll.Find(WrittenAbove(through));
+                    // From the fold height every row's key in that order, a key again for each row of it (a key with one row, as nearly
+                    // all, comes once): folds take rows a part at a time and know nothing of the parts before, so keys the collation
+                    // takes as one are taken in the same order by folds and the update only if neither leaves out a later row of a key
+                    // it took before. Below the height each key once, at its first row, as before.
+                    var folding = checkpoint >= Globals.CheckpointFoldHeight;
                     var keys = listed.Select(doc => { RowsListedForTests++; return KeyOf(doc, tag); }).ToList() // the keys, not the rows
-                        .Where(key => seen.Add(CheckpointCommitment.Canonical(key))).ToList();
+                        .Where(key => folding || seen.Add(CheckpointCommitment.Canonical(key))).ToList();
                     var (read, olds, nows) = ReadKeys(d, sdb, coll, tag, keys, defaults, count);
                     var (pn, pd) = Products(read, olds, nows);
                     (num, den) = (MulMod(num, pn), MulMod(den, pd));
@@ -861,19 +866,23 @@ namespace VerifiedXCore.Services
                 var places = new string?[sources.Count];                      // the last row read of each, to read on after it
                 var done = new bool[sources.Count];
                 var written = new List<(long Height, int Source, BsonValue Key, string Place)>();
+                long work = 0;
                 // Read a part at a time, each read whole before the next, so no two reads of one store are open at once.
                 const int part = 512;
                 void Fill(int s)
                 {
                     if (done[s] || buffers[s].Count > 0) return;
                     var start = places[s] is { } place ? FromPlace(place, after: true) : StartOf(s, partial, from);
-                    var rows = colls[s].Find(start, limit: part).ToList();
+                    // No more rows than the budget has room for (each costs at least one), and every one read is counted.
+                    var room = (int)Math.Clamp(FoldBudget - work, 1, part);
+                    var rows = colls[s].Find(start, limit: room).ToList();
+                    RowsChosenFromForTests += rows.Count;
                     foreach (var row in rows)
                     {
                         if (row["LastModifiedHeight"].AsInt64 > height) { done[s] = true; break; }
                         buffers[s].Enqueue(row);
                     }
-                    if (rows.Count < part) done[s] = true;
+                    if (rows.Count < room) done[s] = true;
                     if (rows.Count > 0) places[s] = FoldOrderOf.ExecuteScalar(rows[^1]).AsString;
                 }
                 for (var s = 0; s < sources.Count; s++)
@@ -883,9 +892,9 @@ namespace VerifiedXCore.Services
                     buffers[s] = new Queue<BsonDocument>();
                 }
                 var exhausted = false;
-                long work = 0;
                 while (true)
                 {
+                    if (written.Count > 0 && work >= FoldBudget) break;      // before reading on: no row read past the budget
                     var next = -1;
                     for (var s = 0; s < sources.Count; s++)
                     {
@@ -893,11 +902,9 @@ namespace VerifiedXCore.Services
                         if (buffers[s].Count > 0 && (next < 0 || buffers[s].Peek()["LastModifiedHeight"].AsInt64 < buffers[next].Peek()["LastModifiedHeight"].AsInt64)) next = s;
                     }
                     if (next < 0) { exhausted = true; break; }
-                    if (written.Count > 0 && work >= FoldBudget) break;
                     var row = buffers[next].Dequeue();
                     written.Add((row["LastModifiedHeight"].AsInt64, next, KeyOf(row, sources[next].Tag), FoldOrderOf.ExecuteScalar(row).AsString));
                     work += WorkOf(row);
-                    RowsChosenFromForTests++;
                 }
                 if (written.Count == 0 && partial == null && from >= height) return;
 
@@ -929,13 +936,12 @@ namespace VerifiedXCore.Services
                         else elements.Delete(id);
                     }
 
-                    // The keys taken, in order; what is left the next block's fold goes on with, from the last row taken.
-                    var seen = new HashSet<string>(StringComparer.Ordinal);
+                    // The key of every row taken, in order, a key again for each row of it (as the update from the fold height): what
+                    // is left the next block's fold goes on with, from the last row taken.
                     var byTag = new Dictionary<int, (ILiteCollection<BsonDocument> Coll, BsonDocument? Defaults)>();
                     foreach (var (_, s, key, _) in written)
                     {
                         var tag = sources[s].Tag;
-                        if (!seen.Add(tag + "\u0001" + CheckpointCommitment.Canonical(key))) continue;
                         if (!byTag.TryGetValue(s, out var src))
                         {
                             var sdb = sources[s].Db()!;

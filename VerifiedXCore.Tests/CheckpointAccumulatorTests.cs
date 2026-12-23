@@ -1065,14 +1065,20 @@ namespace VerifiedXCore.Tests
             var undo = DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.UndoCollection);
             var folds = CheckpointAccumulator.FoldsForTests;
             var left = undo.Count();
-            for (var b = 2; left > 30; b++)
+            var meta = DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.MetaCollection);
+            var starts = 0;
+            do
             {
                 CheckpointCommitment.OnBlockStart(new Block { Height = Gate + 2 });                // the next block's start, again
                 var now = undo.Count();
-                Assert.InRange(left - now, 1, 30);                                               // at most the budget a start
-                Assert.Equal(folds, CheckpointAccumulator.FoldsForTests);                          // and no fold while some are left
+                Assert.InRange(left - now, 0, 30);                                               // at most the budget a start
+                if (meta.FindById(3) is { } marker && marker["Undoing"].AsBoolean)
+                    Assert.Equal(folds, CheckpointAccumulator.FoldsForTests);                      // and no fold while some are left
                 left = now;
+                starts++;
             }
+            while (meta.FindById(3) != null);
+            Assert.True(starts >= 3);                                                            // 90 entries, 30 a start
             for (var b = 2; b <= 9; b++) CheckpointCommitment.OnBlockStart(new Block { Height = Gate + b });
             Assert.True(CheckpointAccumulator.FoldsForTests > folds);
             Checkpoint(Gate + 10);
@@ -1122,6 +1128,40 @@ namespace VerifiedXCore.Tests
                 if (CheckpointCommitment.NaturalKeyOf(tag) is { } natural) Assert.Contains(natural, names);
             }
             Assert.Contains("Height", DbContext.DB.GetCollection("$indexes").Find(BsonExpression.Create("collection = @0", DbContext.RSRV_BLOCKS)).Select(i => i["name"].AsString));
+        }
+
+        /// <summary>
+        /// Rows under keys the collation takes as one, at one height, in the order A, a, A (two rows under A), with a fold that
+        /// stops after the second: the next fold, or the checkpoint, takes the third, and the commitment is the one the update
+        /// without folds gives, which takes the key of every row in the same order.
+        /// </summary>
+        [Theory]
+        [InlineData(1)]
+        [InlineData(2)]
+        [InlineData(3)]
+        public void RowsUnderKeysTheCollationTakesAsOne_AaA_SplitByAFold_GiveTheSameCommitment(int budget)
+        {
+            System.Collections.Generic.List<string> Run()
+            {
+                CheckpointAccumulator.FoldBudget = budget;
+                var commitments = new System.Collections.Generic.List<string> { Checkpoint(Gate).Commitment };
+                At(Gate + 1, () =>
+                {
+                    StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = "xAaA", Balance = 10M });
+                    StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = "xaaa", Balance = 11M });
+                    StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = "xAaA", Balance = 12M });
+                });
+                for (var b = 2; b <= 11; b++) CheckpointCommitment.OnBlockStart(new Block { Height = Gate + b });
+                commitments.Add(CheckpointCommitment.At(Gate + 10)!.Commitment);
+                return commitments;
+            }
+            var folds = CheckpointAccumulator.FoldsForTests;
+            var folded = Run();
+            Assert.True(CheckpointAccumulator.FoldsForTests > folds);
+            Fresh();
+            CheckpointAccumulator.FoldForTests = false;
+            try { Assert.Equal(Run(), folded); }
+            finally { CheckpointAccumulator.FoldForTests = null; }
         }
 
         /// <summary>A store of its own, with the rows the constructor writes.</summary>
@@ -1240,10 +1280,17 @@ namespace VerifiedXCore.Tests
                     // Now and then one height with many rows, folded over several blocks.
                     var writes = pair ? random.Next(17, 31) : random.Next(10) == 0 ? random.Next(60, 120) : random.Next(0, 25);
                     var (posA, posB) = (random.Next(writes), random.Next(writes));
+                    var posC = random.Next(2) == 0 ? random.Next(writes) : -1;         // now and then a second row under the first spelling
                     // One key, written in its two spellings at the two positions (the same position: both there).
                     var lower = pair ? $"xvar{seed}_{next++:D5}" : "";
                     for (var w = 0; w < writes; w++)
                     {
+                        if (pair && w == posC)
+                        {
+                            var again = new AccountStateTrei { Key = lower, Balance = random.Next(1, 50) };
+                            trei.InsertSafe(again);
+                            log.Add((again.Id, lower, null));
+                        }
                         if (pair && (w == posA || w == posB))
                         {
                             // Two keys the collation takes as one, in this block among many rows.
