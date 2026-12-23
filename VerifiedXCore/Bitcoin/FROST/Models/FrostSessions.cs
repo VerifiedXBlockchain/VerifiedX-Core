@@ -154,9 +154,6 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// </summary>
         internal (object? List, int Count, object? Keys, int KeyCount, long Bytes) ParticipantBytes;
 
-        /// <summary>1 while an answer with every Round 1 commitment held here is being written (GET /frost/dkg/round1): one at a time.</summary>
-        internal int WholeRound1SetAnswers;
-
         /// <summary>Ended once the ceremony is given up or no longer kept here (<see cref="EndRequests"/>).</summary>
         private readonly System.Threading.CancellationTokenSource _ended = new();
 
@@ -1202,6 +1199,9 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             lock (Globals.KnownCastersLock) casters = Globals.KnownCasters.Count;
             return validators + casters + Globals.BootstrapCasterAddresses.Count;
         }
+        /// <summary>1 while an answer with every Round 1 commitment of a ceremony is being written (GET /frost/dkg/round1): one at a time over all of them.</summary>
+        internal static int WholeRound1SetAnswers;
+
         private static readonly object DkgMemoryGate = new();
         /// <summary>Room taken for state a session is about to keep, until it keeps it (<see cref="MakeRoomForDkgState"/>).</summary>
         private static readonly Dictionary<DKGSession, long> DkgReserved = new(ReferenceEqualityComparer.Instance);

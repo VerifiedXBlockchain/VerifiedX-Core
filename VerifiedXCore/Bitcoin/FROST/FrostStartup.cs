@@ -1342,11 +1342,14 @@ namespace VerifiedXCore.Bitcoin.FROST
 
                         // Return all commitments collected so far, or, to a participant pulling its Round 2 set
                         // (FrostRound2Delivery), this node's own alone: after its Round 2 it holds every participant's.
-                        // The whole set goes to one reader of the session at a time: each answer holds the set again until it is
-                        // read, so answers asked again and again, unread, held a validator's memory outside every room. Another
-                        // reader meanwhile gets this node's own commitment, the one entry a coordinator takes from it.
+                        // The whole set goes to one reader at a time, over every ceremony held here: each answer holds the set
+                        // again until it is read, so answers asked again and again, unread, held a validator's memory outside every
+                        // room. Another reader meanwhile gets this node's own commitment, the one entry a coordinator takes from it.
                         var ownOnly = context.Request.Query.ContainsKey(FrostRound2Delivery.OwnOnlyQuery);
-                        var answersWholeSet = !ownOnly && Interlocked.CompareExchange(ref session.WholeRound1SetAnswers, 1, 0) == 0;
+                        var answersWholeSet = !ownOnly && Interlocked.CompareExchange(ref FrostSessionStorage.WholeRound1SetAnswers, 1, 0) == 0;
+                        // Given up, replaced, dropped or cleared meanwhile, the ceremony's answer ends with it: what it holds is
+                        // counted in no room from then on.
+                        using var endsWithCeremony = session.OnEnd(context.Abort);
                         try
                         {
                             var me = Globals.ValidatorAddress;
@@ -1356,7 +1359,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                             var requiredCount = (int)Math.Ceiling(session.ParticipantAddresses.Count * (session.RequiredThreshold / 100.0));
 
                             context.Response.StatusCode = StatusCodes.Status200OK;
-                            await context.Response.WriteAsync(JsonConvert.SerializeObject(new Dictionary<string, object>
+                            await WriteCeremonyAnswerAsync(context, JsonConvert.SerializeObject(new Dictionary<string, object>
                             {
                                 ["Success"] = true,
                                 ["Message"] = "Round 1 commitments retrieved",
@@ -1368,7 +1371,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 [FrostRound2Delivery.CapabilityField] = true,
                             }, Formatting.Indented));
                         }
-                        finally { if (answersWholeSet) Interlocked.Exchange(ref session.WholeRound1SetAnswers, 0); }
+                        finally { if (answersWholeSet) Interlocked.Exchange(ref FrostSessionStorage.WholeRound1SetAnswers, 0); }
                     }
                     catch (Exception ex)
                     {
@@ -1430,7 +1433,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                         if (session.GeneratedSharesJson is { Length: > 0 } madeBefore && !string.IsNullOrEmpty(session.Round2Secret))
                         {
                             context.Response.StatusCode = StatusCodes.Status200OK;
-                            await context.Response.WriteAsync(JsonConvert.SerializeObject(new
+                            await WriteCeremonyAnswerAsync(context, JsonConvert.SerializeObject(new
                             {
                                 Success = true,
                                 Message = "Round 2 shares were generated before",
@@ -1488,7 +1491,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                             {
                                 round2Hold.Dispose(); // not held while a requester reads slowly (round 14)
                                 context.Response.StatusCode = StatusCodes.Status200OK;
-                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new
+                                await WriteCeremonyAnswerAsync(context, JsonConvert.SerializeObject(new
                                 {
                                     Success = true,
                                     Message = "Round 2 shares were generated before",
@@ -1682,7 +1685,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                             LogUtility.Log($"[FROST] DKG Round 2 shares generated via native library for session {sessionId}", "FrostStartup.DKGRound2");
 
                             context.Response.StatusCode = StatusCodes.Status200OK;
-                            await context.Response.WriteAsync(JsonConvert.SerializeObject(new
+                            await WriteCeremonyAnswerAsync(context, JsonConvert.SerializeObject(new
                             {
                                 Success = true,
                                 Message = "Round 2 shares generated via FROST native library",
@@ -4062,6 +4065,23 @@ namespace VerifiedXCore.Bitcoin.FROST
         {
             if (context.Features.Get<Microsoft.AspNetCore.Server.Kestrel.Core.Features.IHttpMinResponseDataRateFeature>() is { } answerPace)
                 answerPace.MinDataRate = new Microsoft.AspNetCore.Server.Kestrel.Core.MinDataRate(FrostPeerKeyBackup.MinAnswerBytesPerSecond, FrostPeerKeyBackup.AnswerStallGrace);
+        }
+
+        /// <summary>
+        /// The longest an answer of <paramref name="bytes"/> carrying a key ceremony's data is held, however it is read: twice what
+        /// the pace asked of it gives (<see cref="PaceCeremonyAnswer"/>), and its grace. The server times a connection's writes
+        /// together, so answers sent on the same connection before this one gave it their time too; this limit is its own.
+        /// </summary>
+        internal static TimeSpan CeremonyAnswerHoldLimit(long bytes) =>
+            FrostPeerKeyBackup.AnswerStallGrace + TimeSpan.FromSeconds(2.0 * bytes / Math.Max(1, FrostPeerKeyBackup.MinAnswerBytesPerSecond));
+
+        /// <summary>Writes an answer carrying a key ceremony's data, paced, and closes the connection if it is not read within its hold limit.</summary>
+        internal static async Task WriteCeremonyAnswerAsync(HttpContext context, string answer)
+        {
+            PaceCeremonyAnswer(context);
+            using var heldTooLong = new CancellationTokenSource(CeremonyAnswerHoldLimit(System.Text.Encoding.UTF8.GetByteCount(answer)));
+            using var closeAtLimit = heldTooLong.Token.Register(() => { try { context.Abort(); } catch { } });
+            await context.Response.WriteAsync(answer);
         }
 
         /// <summary>
