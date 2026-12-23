@@ -1877,11 +1877,11 @@ namespace VerifiedXCore
         public static long BtcEventProofHeight = long.MaxValue;
         public const long BtcEventProofTestnetHeight = long.MaxValue;
         /// <summary>
-        /// From this height what contract code in a block sends with the language's send() is kept for that one read of the
-        /// code and dropped with it, as it already is outside a block (VerifiedXCore.Trillium.TrilliumRepl). Below it the
-        /// texts went into one table for the whole process that was never emptied, and a second send of a key it held threw,
-        /// so the same code read differently on a node that had read it before and on one just started. Unset (long.MaxValue)
-        /// on mainnet and testnet.
+        /// From this height what contract code sends with the language's send() is kept for that one read of the code and
+        /// dropped with it (VerifiedXCore.Trillium.TrilliumRepl): in a block from its own height, and outside one (admission,
+        /// the API, a key ceremony) from the next block's. Below it the texts went into one table for the whole process that
+        /// was never emptied, and a second send of a key it held threw, so the same code read differently on a node that had
+        /// read it before and on one just started. Unset (long.MaxValue) on mainnet and testnet.
         /// </summary>
         public static long ContractSendsPerReadHeight = long.MaxValue;
         public const long ContractSendsPerReadTestnetHeight = long.MaxValue;

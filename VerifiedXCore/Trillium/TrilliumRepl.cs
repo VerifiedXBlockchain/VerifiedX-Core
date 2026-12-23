@@ -36,14 +36,18 @@ namespace VerifiedXCore.Trillium
 		/// <summary>The texts this session's code sent, where they are kept for the session only (<see cref="SendsKeptForTheRead"/>).</summary>
 		private Dictionary<string, string[]>? _ownSends;
 
+		/// <summary>Whether this session's sends are kept for the session only, decided at its first run of code that sends.</summary>
+		private bool? _sendsKept;
+
 		/// <summary>
-		/// Whether what send() writes is kept for this one read and dropped with it: outside a block (admission, a key
-		/// ceremony, the API) at every height, and in a block from Globals.ContractSendsPerReadHeight. Every read then starts
-		/// with an empty table, as on a node that has just started. Below it a block's code writes the process's table, as
-		/// before.
+		/// Whether what send() writes is kept for this one read and dropped with it: from Globals.ContractSendsPerReadHeight,
+		/// judged at the block being validated or applied, and outside a block (admission, a key ceremony, the API, the
+		/// wallet) at the next block's height, the one a transaction admitted now is judged at. Every read then starts with
+		/// an empty table, as on a node that has just started. Below it every read writes the process's table, as before:
+		/// a read outside a block left keys there that a later block's read on the same node meets.
 		/// </summary>
 		internal static bool SendsKeptForTheRead(long? blockHeight) =>
-			!(blockHeight is long h && h < Globals.ContractSendsPerReadHeight);
+			(blockHeight ?? (Globals.LastBlock?.Height ?? -1) + 1) >= Globals.ContractSendsPerReadHeight;
 
 		private static bool CallsSend(SyntaxNode root)
 		{
@@ -106,6 +110,7 @@ namespace VerifiedXCore.Trillium
 			_variables.Clear();
 			_callsSend = false;
 			_ownSends = null;
+			_sendsKept = null;
 			ClearSubmissions();
 		}
 
@@ -228,7 +233,8 @@ namespace VerifiedXCore.Trillium
 			{
 				lock (SendTableLock)
 				{
-					if (SendsKeptForTheRead(VerifiedXCore.Services.ContractClock.BlockHeight))
+					_sendsKept ??= SendsKeptForTheRead(VerifiedXCore.Services.ContractClock.BlockHeight); // one table for the whole read
+					if (_sendsKept == true)
 						global::Trillium.ReadConstants.ReadConstants.SCReadData = _ownSends ??= new Dictionary<string, string[]>();
 					try { result = compilation.Evaluate(_variables, limits); }
 					finally { global::Trillium.ReadConstants.ReadConstants.SCReadData = ProcessSendTable; }
