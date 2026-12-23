@@ -108,8 +108,11 @@ namespace VerifiedXCore.Services
                     var block = JsonConvert.DeserializeObject<Block>(responseBody, JsonSecurityHelper.PeerObjectSettings);
                     // Served on to other casters from the round before it is staged: only the fields its height reads.
                     BlockStaging.TrimCertificate(block);
+                    // A copy this node would refuse before it reads a transaction is not taken from this caster (as from
+                    // the winner itself, ProofUtility.FetchedBlockRefusal); another caster may hold a sound one.
+                    // Nor is a block of another height than the one asked for.
                     if (block != null)
-                        return block;
+                        return Taken(block, blockHeight);
                 }
                 catch
                 {
@@ -118,6 +121,26 @@ namespace VerifiedXCore.Services
             }
 
             return null;
+        }
+
+        /// <summary>
+        /// The block a caster answered with when it is taken, else null: of the height asked for and not refused as fetched
+        /// (ProofUtility.FetchedBlockRefusal). It keeps an election record only with a certificate that holds under it
+        /// (ProofUtility.KeepOnlyACertifiedRecord). The block that starts the membership chain with a run this caster would
+        /// not certify is taken only when it is certified already, as one the casters committed is.
+        /// </summary>
+        private static Block? Taken(Block block, long blockHeight)
+        {
+            if (block.Height != blockHeight || ProofUtility.FetchedBlockRefusal(block, out _) != null)
+                return null;
+            // The certificate is read as validation reads it: under the committee the block itself is judged by.
+            using (MembershipChain.Judging(block))
+            {
+                ProofUtility.KeepOnlyACertifiedRecord(block);
+                if (MembershipChain.ActivationSigningRefusal(block) != null && !ConsensusCertificateVerifier.HasValidCertificate(block))
+                    return null;
+            }
+            return block;
         }
 
         private static async Task<Block?> GetBlockLegacyAsync(string baseUri, long blockHeight, CancellationToken cancel)
@@ -129,7 +152,7 @@ namespace VerifiedXCore.Services
                     return null;
                 var block = JsonConvert.DeserializeObject<Block>(responseBody, JsonSecurityHelper.PeerObjectSettings);
                 BlockStaging.TrimCertificate(block);
-                return block;
+                return block != null ? Taken(block, blockHeight) : null;
             }
             catch
             {
