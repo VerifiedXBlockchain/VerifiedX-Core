@@ -260,7 +260,8 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// At every step after its start a validator that holds the ceremony no more, or is too busy for the step, is told from one that
-        /// refuses it or gives nothing: the first two had no room, the others failed.
+        /// refuses it or gives nothing: the first had no room, the others failed. One whose connection breaks off is asked whether it still
+        /// holds the ceremony.
         /// </summary>
         [Theory]
         [InlineData("round2")]
@@ -268,13 +269,19 @@ namespace VerifiedXCore.Tests
         [InlineData("result")]
         public async Task AValidatorWhoseRoomWasTaken_IsToldFromOneThatFails_AtEveryStep(string step)
         {
-            var validators = Validators(5);
-            for (var i = 0; i < 5; i++) validators[i].IPAddress = $"45.33.{i}.7";
-            var answers = new[] { HttpStatusCode.NotFound, HttpStatusCode.TooManyRequests, HttpStatusCode.ServiceUnavailable, HttpStatusCode.Forbidden, HttpStatusCode.InternalServerError };
+            const int count = 8, hadNoRoom = 5;
+            var validators = Validators(count);
+            for (var i = 0; i < count; i++) validators[i].IPAddress = $"45.33.{i}.7";
+            const HttpStatusCode breaksOff = 0;
+            var answers = new[] { HttpStatusCode.NotFound, HttpStatusCode.TooManyRequests, HttpStatusCode.ServiceUnavailable, HttpStatusCode.RequestEntityTooLarge, breaksOff,
+                breaksOff, HttpStatusCode.Forbidden, HttpStatusCode.InternalServerError };
             var ids = FrostStartup.BuildAddressToIdentifierMap(validators.Select(v => v.ValidatorAddress).ToList());
             var client = new HttpClient(new Answers(request =>
             {
                 var i = int.Parse(request.RequestUri!.Host.Split('.')[2]);
+                if (request.RequestUri.AbsolutePath.Contains("/round1/")) return (i == 4 ? HttpStatusCode.NotFound : HttpStatusCode.OK, "{}"); // asked after breaking off
+                if (answers[i] == breaksOff && step == "result") return (i == 4 ? HttpStatusCode.NotFound : HttpStatusCode.Forbidden, "{}");
+                if (answers[i] == breaksOff && request.RequestUri.AbsolutePath.Contains("/" + step + "/")) throw new HttpRequestException("reset");
                 if (step == "result" || request.RequestUri.AbsolutePath.Contains("/" + step + "/")) return (answers[i], "{\"Success\":false}");
                 var others = ids.Where(kv => kv.Key != validators[i].ValidatorAddress).ToDictionary(kv => kv.Value, _ => FrostShareCrypto.Prefix + "00");
                 return (HttpStatusCode.OK, JsonConvert.SerializeObject(new { Success = true, GeneratedShares = JsonConvert.SerializeObject(others) }));
@@ -291,8 +298,8 @@ namespace VerifiedXCore.Tests
                         new PreSignedLeaderAuth { ShareDistributionSignature = "signed", ShareDistributionTimestamp = 1 }, failed, busy: busy);
             }
             finally { (FrostMPCService.CeremonyHttpForTests, FrostMPCService.SigningHttpForTests) = (priorCeremony, priorSigning); }
-            Assert.Equal(5, failed.Count);
-            Assert.Equal(validators.Take(3).Select(v => v.ValidatorAddress), busy.OrderBy(a => a, StringComparer.Ordinal));
+            Assert.Equal(count, failed.Count);
+            Assert.Equal(validators.Take(hadNoRoom).Select(v => v.ValidatorAddress), busy.OrderBy(a => a, StringComparer.Ordinal));
         }
 
         /// <summary>

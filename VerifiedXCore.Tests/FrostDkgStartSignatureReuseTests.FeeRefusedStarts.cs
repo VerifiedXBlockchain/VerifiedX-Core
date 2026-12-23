@@ -364,6 +364,28 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A set or batch for a ceremony whose place was taken is told from a refusal at any length: a long one is refused for its length
+        /// before the ceremony is looked for, and the validator was dropped as one that failed (from about 40 participants for a set).
+        /// </summary>
+        [Theory]
+        [InlineData("round2", 60_000, HttpStatusCode.NotFound)]
+        [InlineData("round2", 70_000, HttpStatusCode.RequestEntityTooLarge)]
+        [InlineData("shares", 60_000, HttpStatusCode.NotFound)]
+        [InlineData("shares", 90_000, HttpStatusCode.RequestEntityTooLarge)]
+        public async Task ABodyForACeremonyWhosePlaceWasTaken_SaysThereWasNoRoom_AtAnyLength(string route, int length, HttpStatusCode answer)
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            var id = (await StartedCeremony(server)).SessionId;
+            Assert.True(FrostSessionStorage.EvictDkg(FrostSessionStorage.DKGSessions[id])); // its place taken, as SettleDkgPlace does
+            var (status, _) = await SendRound(server, route, id, "{\"x\":\"" + new string('a', length) + "\"}");
+            Assert.Equal(answer, status);
+            Assert.True(FrostMPCService.HadNoRoom(status, started: true));
+            Assert.False(FrostMPCService.HadNoRoom(status, started: false)); // for a start it is a refusal
+        }
+
+        /// <summary>
         /// An address costs next to nothing: leaders with one refused start each, from a few networks, filled the room the refused starts are
         /// kept in, and the owner's went. They use up their own networks' part, also where one of them sent the owner's start on first.
         /// </summary>
