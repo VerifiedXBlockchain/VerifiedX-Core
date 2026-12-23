@@ -320,6 +320,88 @@ namespace VerifiedXCore.Bitcoin.Attestation
         [ThreadStatic] private static Dictionary<string, ReportMatch>? _reportMatches;
         /// <summary>The report's spends of each vault and transaction (<see cref="SpendsOf"/>), worked out once; null outside a report.</summary>
         [ThreadStatic] private static Dictionary<string, (List<string> Inputs, long Sats)>? _reportSpends;
+        /// <summary>The report's transactions (vault and transaction) kept as payments, or found kept and open, by an earlier coin; null outside a report.</summary>
+        [ThreadStatic] private static HashSet<string>? _reportKept;
+        /// <summary>
+        /// The report's transactions (vault and transaction) that settled a row which is the only one with a pin of the transaction, and
+        /// the row; null outside a report. A further coin of such a transaction held by that row alone changes nothing
+        /// (<see cref="SettledAloneEarlier"/>).
+        /// </summary>
+        [ThreadStatic] private static Dictionary<string, string>? _reportSettledAlone;
+        /// <summary><see cref="_reportSettledAlone"/> by row: its key and the transaction.</summary>
+        [ThreadStatic] private static Dictionary<string, (string Key, string Txid)>? _reportSettledAloneByRef;
+
+        /// <summary>
+        /// From Globals.WithdrawalMatchBudgetHeight: the work one Bitcoin report's coin changes may do matching transactions to the
+        /// open rows of their vaults and settling rows by transactions the chain had not fixed, as much as a block's
+        /// (<see cref="PinCoinReadBudget"/>). Matching counts <see cref="PinMatchCharge"/> and one for each open row a transaction is
+        /// tried on; a settlement counts as a fix (<see cref="PinFixCharge"/>, <see cref="PinCoinWriteCharge"/> for each coin). Once
+        /// it is spent, a transaction no row holds is kept as a payment without being matched: the passes after it match it to the
+        /// waiting rows (counted by the block's budget). A transaction that spends a held coin is still matched to the coin's
+        /// holders, which would otherwise be voided though it paid them.
+        /// </summary>
+        private sealed class ReportBudget { public LiteDatabase? Db; public long Height; public long Used; }
+        [ThreadStatic] private static ReportBudget? _reportBudget;
+        /// <summary>Tests only: a smaller report budget.</summary>
+        internal static int? ReportBudgetForTests;
+        /// <summary>Tests only: the work the last report's coin changes counted (<see cref="ReportBudget"/>), on this thread.</summary>
+        [ThreadStatic] internal static long ReportBudgetUsedForTests;
+
+        private static ReportBudget? OpenReportBudget(long vfxHeight, LiteDatabase? db) =>
+            vfxHeight >= Globals.WithdrawalMatchBudgetHeight && vfxHeight >= Globals.CoinsInValueOrderHeight && vfxHeight >= Globals.VaultPinBudgetHeight
+                ? new ReportBudget { Db = db, Height = vfxHeight } : null;
+
+        private static bool ReportBudgeted(long vfxHeight, LiteDatabase? db) =>
+            _reportBudget is { } budget && budget.Height == vfxHeight && ReferenceEquals(budget.Db, db);
+
+        private static bool ReportBudgetSpent(long vfxHeight, LiteDatabase? db) =>
+            ReportBudgeted(vfxHeight, db) && _reportBudget!.Used >= (ReportBudgetForTests ?? PinCoinReadBudget);
+
+        private static void ChargeReport(long vfxHeight, LiteDatabase? db, int units)
+        {
+            if (!ReportBudgeted(vfxHeight, db)) return;
+            _reportBudget!.Used += units;
+            ReportBudgetUsedForTests = _reportBudget.Used;
+        }
+
+        /// <summary>
+        /// From Globals.WithdrawalMatchBudgetHeight a settlement by a transaction the chain had not fixed counts as a fix does, for the
+        /// coins it writes: in a report for its budget, in a pass of a block's apply for the block's, and outside one (an exit's own
+        /// routes) for the block's too, without holding anything back.
+        /// </summary>
+        private static void ChargeSettlement(int coins, long vfxHeight, LiteDatabase? db)
+        {
+            var units = PinFixCharge + PinCoinWriteCharge * coins;
+            if (ReportBudgeted(vfxHeight, db)) ChargeReport(vfxHeight, db, units);
+            else if (MatchBudgeted(vfxHeight, db)) ChargePinWork(vfxHeight, units);
+            else if (MatchCountedOutsidePass(vfxHeight, db)) _pinBudget!.Used += units;
+        }
+
+        /// <summary>
+        /// A further coin of a transaction of the report being applied that settled a row, the only one with a pin of the
+        /// transaction, held by that row alone: as it is not a holder any more (settled), and the transaction settled it, nothing
+        /// is written for the coin, so the row is not read again for it (once as its holder, and once for each state a row can be
+        /// in, all the coins and the whole transaction with it).
+        /// </summary>
+        private static bool SettledAloneEarlier(VaultCoinRow coin, BtcCoinEffect spend)
+        {
+            if (SettledAloneOffForTests || _reportSettledAlone == null || coin.PinnedToRef == null || coin.AlsoPinnedTo is { Count: > 0 } also && also.Any(r => r != coin.PinnedToRef)) return false;
+            return _reportSettledAlone.TryGetValue(SpendKey(coin.SmartContractUID, spend.Txid), out var settled) && settled == coin.PinnedToRef;
+        }
+
+        /// <summary>Tests only: every coin is looked at as before (<see cref="SettledAloneEarlier"/> never answers).</summary>
+        internal static bool SettledAloneOffForTests;
+
+        /// <summary>After a row was settled by <paramref name="txid"/> in the report being applied: noted when it is the only row with a pin of it.</summary>
+        private static void NoteSettledInReport(VaultWithdrawalRow row, string? vault, string txid, LiteDatabase? db)
+        {
+            if (_reportSettledAlone == null || row.State != VaultWithdrawalState.Settled || row.SettledTxid != txid) return;
+            var pinnedBy = BtcAttestStore.WithdrawalsPinnedBy(vault ?? "", txid, db);
+            if (pinnedBy.Count != 1 || pinnedBy[0].Ref != row.Ref) return;
+            var key = SpendKey(vault, txid);
+            _reportSettledAlone[key] = row.Ref;
+            if (_reportSettledAloneByRef != null) _reportSettledAloneByRef[row.Ref] = (key, txid);
+        }
 
         private static void MarkKeptOpen(string key)
         {
@@ -354,6 +436,21 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>A withdrawal row was saved whole (<see cref="BtcAttestStore.SaveWithdrawal(VaultWithdrawalRow, LiteDatabase?, bool)"/>): the open rows the report being applied keeps take it as saved.</summary>
         internal static void NoteRowSaved(VaultWithdrawalRow row, LiteDatabase? db)
         {
+            // A row noted as settled alone and saved otherwise is not (SettledAloneEarlier).
+            if (_reportSettledAloneByRef is { Count: > 0 } byRef && byRef.TryGetValue(row.Ref, out var noted)
+                && !(row.State == VaultWithdrawalState.Settled && row.SettledTxid == noted.Txid))
+            {
+                byRef.Remove(row.Ref);
+                _reportSettledAlone?.Remove(noted.Key);
+            }
+            // Nor is a row alone with a pin of a transaction once another row saved has one.
+            if (_reportSettledAlone is { Count: > 0 } alone)
+                foreach (var pin in row.Pins)
+                    if (alone.TryGetValue(SpendKey(row.SmartContractUID, pin.Txid), out var settledRef) && settledRef != row.Ref)
+                    {
+                        alone.Remove(SpendKey(row.SmartContractUID, pin.Txid));
+                        _reportSettledAloneByRef?.Remove(settledRef);
+                    }
             if (_reportOpenRows == null || _reportOpenRowsByVault == null || _reportOpenRows.Count == 0) return;
             // Only to the vault the row is of, as the store matches vaults (its collation): offered to every vault read so far, each
             // save of a report spending coins of many vaults cost every one of them. A row of another vault is in none of its rows
@@ -387,6 +484,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>Withdrawal rows were written some other way (<see cref="BtcAttestStore.SaveWaitingReasons"/>): the open rows the report being applied keeps are read again.</summary>
         internal static void NoteRowsWritten()
         {
+            _reportSettledAlone?.Clear();
+            _reportSettledAloneByRef?.Clear();
             if (_reportOpenRows == null) return;
             foreach (var open in _reportOpenRows.Values) open.Drop();
         }
@@ -415,7 +514,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
             ReportOpenRows? rowsOfVault = null;
             ReportMatch? before = null;
             VaultShortfall? figureNow = null;
-            if (_reportOpenRows == null)
+            // From Globals.WithdrawalMatchBudgetHeight, once the report's budget is spent the transaction is not matched: it is kept
+            // (or found kept) as a payment, for the passes after it to match to the waiting rows (ReportBudget).
+            var unmatchedForBudget = ReportBudgetSpent(vfxHeight, db);
+            if (unmatchedForBudget) open = Array.Empty<VaultWithdrawalRow>();
+            else if (_reportOpenRows == null)
                 open = BtcAttestStore.WithdrawalsOf(vault, VaultWithdrawalState.Waiting, db).Concat(BtcAttestStore.WithdrawalsOf(vault, VaultWithdrawalState.Pinned, db))
                     .OrderBy(r => r.RequestVfxHeight).ThenBy(r => r.Ref, StringComparer.Ordinal);
             else
@@ -433,8 +536,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
             long? leftTheVault = null; // read for the first row the transaction could pay
             VaultShortfall? figure = null; // read once: nothing is written until a row takes the payment
             var figures = PaymentIndexOffForTests ? null : PaymentOutputs.Of(spend.Outputs, inputSats); // worked out once for the transaction
+            if (!unmatchedForBudget) ChargeReport(vfxHeight, db, PinMatchCharge);
             foreach (var row in open)
             {
+                ChargeReport(vfxHeight, db, 1); // each open row it is tried on
                 // A row whose destination the transaction does not pay is never matched: its share is not worked out (the
                 // row is not saved, so the share it would have had is nowhere).
                 if (!(figures?.CouldPay(row) ?? CouldPay(row, spend.Outputs))) continue;
@@ -445,11 +550,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (paid == null) continue;
                 _reportMatches?.Remove(key);
                 SettleByPayment(row, spend.Txid, spend.TxHex ?? "", inputs.ToList(), inputSats, spend.Outputs, paid, report, vfxHeight, db);
+                NoteSettledInReport(row, vault, spend.Txid, db);
                 return true;
             }
             // No row took it: what it was matched against, for a later coin of it in this report.
             var keptAlready = before?.KeptOpen == true;
-            if (rowsOfVault is { Read: true } && _reportMatches != null)
+            if (!unmatchedForBudget && rowsOfVault is { Read: true } && _reportMatches != null)
                 _reportMatches[key] = new ReportMatch(rowsOfVault.Generation, rowsOfVault.Stamp, figureNow ?? ShortfallOf(vault, vfxHeight, db), keptAlready);
             if (keptAlready)
             {
@@ -458,6 +564,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 return false;
             }
 
+            // Kept, or found kept and open, by an earlier coin of it in this report: reading it again (the whole transaction) would find
+            // it so. With the vault's figures changed since (a void on a short vault) the match memo above does not answer.
+            if (_reportKept != null && _reportKept.Contains(key))
+            {
+                MarkKeptOpen(key);
+                if (unmatched != null) unmatched[key] = BtcAttestStore.WritesVersion;
+                return false;
+            }
+            _reportKept?.Add(key); // kept below, or found kept and open
             var kept = BtcAttestStore.Payment(spend.Txid, vault, db);
             if (kept != null)
             {
@@ -533,13 +648,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (budgeted)
             {
                 // The vault's kept payments read (and put by destination), once until the next fix, as its figures are counted.
-                if ((_chargedVaults ??= new HashSet<string>(StringComparer.Ordinal)).Add("payments|" + row.SmartContractUID)) ChargePinWork(vfxHeight, kept.Count);
+                if ((_chargedVaults ??= new HashSet<string>(StringComparer.Ordinal)).Add("payments|" + row.SmartContractUID)) ChargePinWork(vfxHeight, SizeOf(kept));
                 ChargePinWork(vfxHeight, PinMatchCharge + OpenPaymentsTo(row, kept, db));
             }
             else if (MatchCountedOutsidePass(vfxHeight, db))
                 // An exit recorded, failed or refunded at the block's start or by its transaction: counted the same, read and all, but
                 // never held back (its exit is tried in full there).
-                _pinBudget!.Used += kept.Count + PinMatchCharge + OpenPaymentsTo(row, kept, db);
+                _pinBudget!.Used += SizeOf(kept) + PinMatchCharge + OpenPaymentsTo(row, kept, db);
             if (!PaymentIndexOffForTests) return ClaimRememberedPaymentIndexed(row, kept, vfxHeight, db, ref figure);
             VaultPaymentRow? lastPassedOver = null;
             foreach (var payment in kept
@@ -591,6 +706,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static bool MatchHeldBack(VaultWithdrawalRow row, long vfxHeight, LiteDatabase? db) =>
             MatchBudgeted(vfxHeight, db) && PinBudgetSpent(vfxHeight, db) && BtcAttestRules.PaysByDestination(vfxHeight)
             && row.State == VaultWithdrawalState.Waiting && !row.IsSweep && !string.IsNullOrEmpty(row.DestinationScriptHex);
+
+        /// <summary>
+        /// What reading a vault's kept payments counts for the block's budget: one for each payment, each of its outputs and each coin it
+        /// spent, as all of them are read (a payment counted as one, thousands of outputs that pay nothing read with it counted nothing).
+        /// </summary>
+        private static int SizeOf(List<VaultPaymentRow> kept)
+        {
+            long size = 0;
+            foreach (var payment in kept) size += 1 + (payment.Outputs?.Count ?? 0) + (payment.Inputs?.Count ?? 0);
+            return (int)Math.Min(size, int.MaxValue);
+        }
 
         /// <summary>The open kept payments that pay the row's destination at least dust: what the budget counts for matching it.</summary>
         private static int OpenPaymentsTo(VaultWithdrawalRow row, List<VaultPaymentRow> kept, LiteDatabase? db)
@@ -925,6 +1051,30 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>
+        /// What a transaction paid back to its vault, besides the output that paid the row: the outputs whose script is a key of the
+        /// vault (its key row is the vault's). Each script is looked up once, however many outputs pay it, and only one among the
+        /// vault's key scripts when a pass or the report being applied has them (no key is written meanwhile): each output was
+        /// looked up one by one. The same sum.
+        /// </summary>
+        private static long ChangeToItsVault(string vault, IReadOnlyList<BtcTxOutput> outputs, BtcTxOutput paid, LiteDatabase? db)
+        {
+            var known = string.IsNullOrEmpty(vault) ? null
+                : SettlingScripts(vault, db) ?? ReportOwnScripts(vault, db) ?? (RetryReadsOf(vault, db) is { } reads ? reads.OwnScripts : null);
+            var ofVault = new Dictionary<string, bool>(StringComparer.Ordinal);
+            long change = 0;
+            foreach (var output in outputs)
+            {
+                if (output == paid) continue;
+                var script = output.ScriptHex ?? "";
+                if (!ofVault.TryGetValue(script, out var isOfVault))
+                    ofVault[script] = isOfVault = (known == null || known.Contains(script))
+                        && BtcAttestStore.ScriptRow(output.ScriptHex, db)?.SmartContractUID == vault;
+                if (isOfVault) change += output.Sats;
+            }
+            return change;
+        }
+
+        /// <summary>
         /// Settles a row by a transaction state had not fixed for it. The transaction goes on the row as a pin and the row is
         /// written as a holder of the coins it spent (Spent already), so that <see cref="TakeBack"/> reopens the row should
         /// Bitcoin drop the transaction's block, exactly as for a fixed transaction.
@@ -932,7 +1082,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static void SettleByPayment(VaultWithdrawalRow row, string txid, string txHex, List<string> inputs, long inputSats, IReadOnlyList<BtcTxOutput> outputs, BtcTxOutput paid,
             Transaction? report, long vfxHeight, LiteDatabase? db)
         {
-            var change = outputs.Where(o => o != paid && BtcAttestStore.ScriptRow(o.ScriptHex, db)?.SmartContractUID == row.SmartContractUID).Sum(o => o.Sats);
+            ChargeSettlement(inputs.Count, vfxHeight, db); // from Globals.WithdrawalMatchBudgetHeight
+            var change = ChangeToItsVault(row.SmartContractUID, outputs, paid, db);
             row.Pins.Add(new VaultPin
             {
                 Txid = txid, TxHex = txHex, Inputs = inputs, DestinationSats = paid.Sats, ChangeSats = change, FeeSats = inputSats - outputs.Sum(o => o.Sats),

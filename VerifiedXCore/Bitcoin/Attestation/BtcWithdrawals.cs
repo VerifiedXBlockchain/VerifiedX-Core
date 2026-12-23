@@ -374,6 +374,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var vaults = new SortedSet<string>(effects.Select(e => e.SmartContractUID), StringComparer.Ordinal);
                 var unmatched = new Dictionary<string, long>(StringComparer.Ordinal); // AttributeSpend: transactions an earlier coin matched to nothing
                 var (outerOpenRows, outerByVault, outerMatches, outerSpends) = (_reportOpenRows, _reportOpenRowsByVault, _reportMatches, _reportSpends);
+                var (outerKept, outerSettledAlone, outerSettledAloneByRef, outerBudget) = (_reportKept, _reportSettledAlone, _reportSettledAloneByRef, _reportBudget);
+                _reportKept = new HashSet<string>(StringComparer.Ordinal);
+                _reportSettledAlone = new Dictionary<string, string>(StringComparer.Ordinal);
+                _reportSettledAloneByRef = new Dictionary<string, (string, string)>(StringComparer.Ordinal);
+                _reportBudget = OpenReportBudget(vfxHeight, db); // from Globals.WithdrawalMatchBudgetHeight
+                ReportBudgetUsedForTests = 0;
                 _reportOpenRows = new Dictionary<string, ReportOpenRows>(StringComparer.Ordinal); // AttributeSpend: each vault's open rows, read once
                 _reportOpenRowsByVault = new Dictionary<string, List<ReportOpenRows>>(StringComparer.Ordinal);
                 _reportMatches = new Dictionary<string, ReportMatch>(StringComparer.Ordinal);
@@ -384,6 +390,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     {
                         var coin = BtcAttestStore.Coin(spend.Outpoint, db);
                         if (coin == null) continue;
+                        // A further coin of a transaction that settled the row holding it, alone: nothing to write (SettledAloneEarlier).
+                        if (SettledAloneEarlier(coin, spend)) continue;
                         if (coin.PinnedToRef == null)
                         {
                             // Not pinned: the Bitcoin left, nothing was owed for it (plan 5.7). Unless it is a transaction of a
@@ -408,7 +416,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
                             {
                                 answered = true;
                                 if (shown.IsRelease) CloseReleased(row, shown, report, vfxHeight, db);
-                                else Settle(row, spend.Txid, report, vfxHeight, db, byUnfixedPayment: shown.ByUnfixedPayment == true);
+                                else
+                                {
+                                    Settle(row, spend.Txid, report, vfxHeight, db, byUnfixedPayment: shown.ByUnfixedPayment == true);
+                                    NoteSettledInReport(row, coin.SmartContractUID, spend.Txid, db);
+                                }
                                 continue;
                             }
                             // Not one of its transactions, but it pays this holder what it is owed: the transaction its signers
@@ -417,11 +429,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
                             if (!answered && BtcAttestRules.PaysByDestination(vfxHeight) && spend.Outputs != null && !PaidAlready(coin.SmartContractUID, spend.Txid, db))
                             {
                                 var (inputs, inputSats) = ReportSpendsOf(spend.Txid, coin.SmartContractUID, effects);
+                                // Counted for the report's budget, and matched even once it is spent: the holder is voided otherwise.
+                                ChargeReport(vfxHeight, db, PinMatchCharge);
                                 var paid = PaidOutput(row, spend.Outputs, inputSats, vfxHeight, db, ReportOwnScripts(coin.SmartContractUID, db)); // the vault's scripts once for the report
                                 if (paid != null)
                                 {
                                     answered = true;
                                     SettleByPayment(row, spend.Txid, spend.TxHex ?? "", inputs.ToList(), inputSats, spend.Outputs, paid, report, vfxHeight, db);
+                                    NoteSettledInReport(row, coin.SmartContractUID, spend.Txid, db);
                                     continue;
                                 }
                             }
@@ -437,7 +452,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
                             ShownWithoutAHolder(coin, spend, effects, report, vfxHeight, db, unmatched);
                     }
                 }
-                finally { (_reportOpenRows, _reportOpenRowsByVault, _reportMatches, _reportSpends) = (outerOpenRows, outerByVault, outerMatches, outerSpends); }
+                finally
+                {
+                    (_reportOpenRows, _reportOpenRowsByVault, _reportMatches, _reportSpends) = (outerOpenRows, outerByVault, outerMatches, outerSpends);
+                    (_reportKept, _reportSettledAlone, _reportSettledAloneByRef, _reportBudget) = (outerKept, outerSettledAlone, outerSettledAloneByRef, outerBudget);
+                }
 
                 RetryWaiting(vaults, vfxHeight, db);
                 // What a replaced key of these vaults now holds free (change of an earlier withdrawal, a late deposit) moves on.

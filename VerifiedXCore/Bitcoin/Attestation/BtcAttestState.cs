@@ -623,8 +623,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         // ── Vault scripts ───────────────────────────────────────────────────────────────────────────────────
 
-        public static VaultDepositScriptRow? ScriptRow(string? scriptHex, LiteDatabase? db = null) =>
-            string.IsNullOrEmpty(scriptHex) ? null : (db ?? Db).GetCollection<VaultDepositScriptRow>(Scripts).FindById(scriptHex.ToLowerInvariant());
+        public static VaultDepositScriptRow? ScriptRow(string? scriptHex, LiteDatabase? db = null)
+        {
+            if (string.IsNullOrEmpty(scriptHex)) return null;
+            Interlocked.Increment(ref _scriptRowCalls);
+            return (db ?? Db).GetCollection<VaultDepositScriptRow>(Scripts).FindById(scriptHex.ToLowerInvariant());
+        }
+        private static long _scriptRowCalls;
+        /// <summary>Tests only: how many times a script's key row was looked up.</summary>
+        internal static long ScriptRowCallsForTests => Interlocked.Read(ref _scriptRowCalls);
 
         /// <summary>The vault's current key: its newest generation. Null when the chain does not watch the vault.</summary>
         public static VaultDepositScriptRow? ScriptRowForVault(string? scUID, LiteDatabase? db = null) =>
@@ -1017,8 +1024,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         // ── Withdrawals ─────────────────────────────────────────────────────────────────────────────────────
 
-        public static VaultWithdrawalRow? Withdrawal(string? reference, LiteDatabase? db = null) =>
-            string.IsNullOrEmpty(reference) ? null : (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals).FindById(reference);
+        public static VaultWithdrawalRow? Withdrawal(string? reference, LiteDatabase? db = null)
+        {
+            if (string.IsNullOrEmpty(reference)) return null;
+            Interlocked.Increment(ref _withdrawalReads);
+            return (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals).FindById(reference);
+        }
+        private static long _withdrawalReads;
+        /// <summary>Tests only: how many withdrawal rows were read, one by one or through the pin index (<see cref="WithdrawalsPinnedBy"/>).</summary>
+        internal static long WithdrawalReadsForTests => Interlocked.Read(ref _withdrawalReads);
 
         public static void SaveWithdrawal(VaultWithdrawalRow row, LiteDatabase? db = null) => SaveWithdrawal(row, db, reasonOnly: false);
 
@@ -1167,13 +1181,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             var d = db ?? Db;
             var collation = d.Collation;
-            return d.GetCollection<VaultWithdrawalRow>(Withdrawals)
+            var found = d.GetCollection<VaultWithdrawalRow>(Withdrawals)
                 .Find(BsonExpression.Create(PinTxidIndexExpression + " ANY = @0", new BsonValue(txid)))
                 .Where(x => x.Pins.Any(p => p.Txid == txid)
                     && (string.IsNullOrEmpty(scUID) ? string.IsNullOrEmpty(x.SmartContractUID) && scUID == x.SmartContractUID
                         : !string.IsNullOrEmpty(x.SmartContractUID) && collation.Compare(x.SmartContractUID, scUID) == 0))
                 .GroupBy(x => x.Ref, StringComparer.Ordinal).Select(g => g.First())
                 .ToList();
+            Interlocked.Add(ref _withdrawalReads, found.Count);
+            return found;
         }
 
         public static List<VaultWithdrawalRow> WithdrawalsInState(VaultWithdrawalState state, LiteDatabase? db = null) =>
@@ -1181,8 +1197,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         // ── Payments nothing was open for ───────────────────────────────────────────────────────────────────
 
-        public static VaultPaymentRow? Payment(string txid, string scUID, LiteDatabase? db = null) =>
-            (db ?? Db).GetCollection<VaultPaymentRow>(Payments).FindById(VaultPaymentRow.IdOf(txid, scUID));
+        public static VaultPaymentRow? Payment(string txid, string scUID, LiteDatabase? db = null)
+        {
+            Interlocked.Increment(ref _paymentReads);
+            return (db ?? Db).GetCollection<VaultPaymentRow>(Payments).FindById(VaultPaymentRow.IdOf(txid, scUID));
+        }
+        private static long _paymentReads;
+        /// <summary>Tests only: how many kept payments were read one by one.</summary>
+        internal static long PaymentReadsForTests => Interlocked.Read(ref _paymentReads);
 
         public static void SavePayment(VaultPaymentRow row, LiteDatabase? db = null)
         {
