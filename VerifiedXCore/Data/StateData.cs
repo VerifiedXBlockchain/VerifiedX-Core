@@ -1944,7 +1944,7 @@ namespace VerifiedXCore.Data
                         // From RecoveryOverflowStaysHeight a sum past the largest amount, or one that rounds, leaves the token on
                         // the reserve: the throw stopped the whole recovery, the NFTs, token contracts and vBTC after it included,
                         // and a rounded sum dropped the reserve's balance.
-                        if (height >= Globals.RecoveryOverflowStaysHeight && !FitsWith(held.Balance, token.Balance)) continue;
+                        if (height >= Globals.RecoveryOverflowStaysHeight && !LedgerIntegrityRules.AddsExactly(held.Balance, token.Balance)) continue;
                         held.Balance += token.Balance;
                     }
                     else if (LedgerIntegrityRules.TokenAccountsHaveRoom(tokens, height))
@@ -1975,16 +1975,6 @@ namespace VerifiedXCore.Data
             if (left.Count == 0) return;
             RecoveryTokens.PutOnReserve(rsrv, left, height);
             await Written(stDb.UpdateSafeAsync(rsrv), "rsrvAccount");
-        }
-
-        /// <summary>
-        /// Whether two balances add up exactly: without passing the largest amount a decimal holds, and without rounding, which
-        /// near that amount drops the digits of the smaller one.
-        /// </summary>
-        private static bool FitsWith(decimal a, decimal b)
-        {
-            try { var sum = a + b; return sum - a == b && sum - b == a; }
-            catch (OverflowException) { return false; }
         }
 
         /// <summary>
@@ -2021,335 +2011,357 @@ namespace VerifiedXCore.Data
         {
             try
             {
-                var stDb = GetAccountStateTrei();
-                var rTXList = ReserveTransactions.GetTransactionList(_fromAddress);
-
-                if(rTXList?.Count() > 0)
+                // From RecoveryOverflowStaysHeight each part of a recovery has its own try: a throw that a transaction's data
+                // causes, the same on every node, skipped every part after it without a word.
+                try
                 {
-                    // HAL-070 Fix: Filter to only Pending transactions for recovery
-                    var pendingTXList = rTXList.Where(x => x.ReserveTransactionStatus == ReserveTransactionStatus.Pending)
-                        .OrderBy(x => x.ConfirmTimestamp).ThenBy(x => x.Height).ThenBy(x => x.Hash, StringComparer.Ordinal).ToList(); // one order on every node (round 7)
-                    // From the path-audit rules a payment whose unlock time had passed by the block's time (with the margin)
-                    // is left to settle, as a call-back of it is refused: Recover() took it back a block late, or across a
-                    // halt, from a payee that had waited for it (fifth review, round 29).
-                    if (height >= Globals.PathAuditRulesHeight && blockTimestamp > 0)
-                        // Left only when its settlement is judged by the same rules (still covered, still stands): a row that
-                        // fell due just before the activation block, settling under the older rules, was paid to its payee
-                        // after the sweep below had moved the vBTC behind it (round 30).
-                        pendingTXList = pendingTXList.Where(x => x.ConfirmTimestamp > LedgerIntegrityRules.NowForAgeRules(blockTimestamp)
-                            || !PathAuditRulesAtTime(x.ConfirmTimestamp)).ToList();
-                    
-                    foreach(var rTX in pendingTXList) 
+                    var stDb = GetAccountStateTrei();
+                    var rTXList = ReserveTransactions.GetTransactionList(_fromAddress);
+
+                    if(rTXList?.Count() > 0)
                     {
-                        var rtxDb = ReserveTransactions.GetReserveTransactionsDb();
-                        var stateTreiFrom = GetSpecificAccountStateTrei(rTX.FromAddress);
-                        if (rTX.TransactionType == TransactionType.TX)
+                        // HAL-070 Fix: Filter to only Pending transactions for recovery
+                        var pendingTXList = rTXList.Where(x => x.ReserveTransactionStatus == ReserveTransactionStatus.Pending)
+                            .OrderBy(x => x.ConfirmTimestamp).ThenBy(x => x.Height).ThenBy(x => x.Hash, StringComparer.Ordinal).ToList(); // one order on every node (round 7)
+                        // From the path-audit rules a payment whose unlock time had passed by the block's time (with the margin)
+                        // is left to settle, as a call-back of it is refused: Recover() took it back a block late, or across a
+                        // halt, from a payee that had waited for it (fifth review, round 29).
+                        if (height >= Globals.PathAuditRulesHeight && blockTimestamp > 0)
+                            // Left only when its settlement is judged by the same rules (still covered, still stands): a row that
+                            // fell due just before the activation block, settling under the older rules, was paid to its payee
+                            // after the sweep below had moved the vBTC behind it (round 30).
+                            pendingTXList = pendingTXList.Where(x => x.ConfirmTimestamp > LedgerIntegrityRules.NowForAgeRules(blockTimestamp)
+                                || !PathAuditRulesAtTime(x.ConfirmTimestamp)).ToList();
+                    
+                        foreach(var rTX in pendingTXList) 
                         {
-                            var stateTreiTo = GetSpecificAccountStateTrei(rTX.ToAddress);
-
-                            if (stateTreiFrom != null)
+                            var rtxDb = ReserveTransactions.GetReserveTransactionsDb();
+                            var stateTreiFrom = GetSpecificAccountStateTrei(rTX.FromAddress);
+                            if (rTX.TransactionType == TransactionType.TX)
                             {
-                                var recoveryAddress = stateTreiFrom.RecoveryAccount;
-                                if (recoveryAddress != null)
-                                {
-                                    // HAL-070 Fix: Lower-bound check on LockedBalance
-                                    if (stateTreiFrom.LockedBalance >= rTX.Amount)
-                                    {
-                                        stateTreiFrom.LockedBalance -= rTX.Amount;
-                                    }
-                                    else
-                                    {
-                                        ErrorLogUtility.LogError($"Recover clamping LockedBalance to 0 for {stateTreiFrom.Key} - attempted to subtract {rTX.Amount} from {stateTreiFrom.LockedBalance}", "StateData.RecoverReserveAccountTx()");
-                                        stateTreiFrom.LockedBalance = 0;
-                                    }
-                                    if (stDb != null)
-                                        await Written(stDb.UpdateSafeAsync(stateTreiFrom), "stateTreiFrom");
+                                var stateTreiTo = GetSpecificAccountStateTrei(rTX.ToAddress);
 
-                                    var rLocalAccount = ReserveAccount.GetReserveAccountSingle(stateTreiFrom.Key);
-                                    if (rLocalAccount != null)
+                                if (stateTreiFrom != null)
+                                {
+                                    var recoveryAddress = stateTreiFrom.RecoveryAccount;
+                                    if (recoveryAddress != null)
                                     {
-                                        var rDb = ReserveAccount.GetReserveAccountsDb();
                                         // HAL-070 Fix: Lower-bound check on LockedBalance
-                                        if (rLocalAccount.LockedBalance >= rTX.Amount)
+                                        if (stateTreiFrom.LockedBalance >= rTX.Amount)
                                         {
-                                            rLocalAccount.LockedBalance -= rTX.Amount;
+                                            stateTreiFrom.LockedBalance -= rTX.Amount;
                                         }
                                         else
                                         {
-                                            ErrorLogUtility.LogError($"Recover clamping ReserveAccount LockedBalance to 0 for {rLocalAccount.Address} - attempted to subtract {rTX.Amount} from {rLocalAccount.LockedBalance}", "StateData.RecoverReserveAccountTx()");
-                                            rLocalAccount.LockedBalance = 0;
+                                            ErrorLogUtility.LogError($"Recover clamping LockedBalance to 0 for {stateTreiFrom.Key} - attempted to subtract {rTX.Amount} from {stateTreiFrom.LockedBalance}", "StateData.RecoverReserveAccountTx()");
+                                            stateTreiFrom.LockedBalance = 0;
                                         }
-                                        if (rDb != null)
-                                            await rDb.UpdateSafeAsync(rLocalAccount);
-                                    }
-
-                                    var stateTreiRecovery = GetSpecificAccountStateTrei(recoveryAddress);
-                                    if (stateTreiRecovery != null)
-                                    {
-                                        stateTreiRecovery.Balance += rTX.Amount;
                                         if (stDb != null)
-                                            await Written(stDb.UpdateSafeAsync(stateTreiRecovery), "stateTreiRecovery");
+                                            await Written(stDb.UpdateSafeAsync(stateTreiFrom), "stateTreiFrom");
+
+                                        var rLocalAccount = ReserveAccount.GetReserveAccountSingle(stateTreiFrom.Key);
+                                        if (rLocalAccount != null)
+                                        {
+                                            var rDb = ReserveAccount.GetReserveAccountsDb();
+                                            // HAL-070 Fix: Lower-bound check on LockedBalance
+                                            if (rLocalAccount.LockedBalance >= rTX.Amount)
+                                            {
+                                                rLocalAccount.LockedBalance -= rTX.Amount;
+                                            }
+                                            else
+                                            {
+                                                ErrorLogUtility.LogError($"Recover clamping ReserveAccount LockedBalance to 0 for {rLocalAccount.Address} - attempted to subtract {rTX.Amount} from {rLocalAccount.LockedBalance}", "StateData.RecoverReserveAccountTx()");
+                                                rLocalAccount.LockedBalance = 0;
+                                            }
+                                            if (rDb != null)
+                                                await rDb.UpdateSafeAsync(rLocalAccount);
+                                        }
+
+                                        var stateTreiRecovery = GetSpecificAccountStateTrei(recoveryAddress);
+                                        if (stateTreiRecovery != null)
+                                        {
+                                            stateTreiRecovery.Balance += rTX.Amount;
+                                            if (stDb != null)
+                                                await Written(stDb.UpdateSafeAsync(stateTreiRecovery), "stateTreiRecovery");
+                                        }
+                                        else
+                                        {
+                                            var acctStateTreiTo = new AccountStateTrei
+                                            {
+                                                Key = recoveryAddress,
+                                                Nonce = 0,
+                                                Balance = rTX.Amount, //subtract from the address
+                                                StateRoot = stateRoot
+                                            };
+
+                                            if (stDb != null)
+                                                await Written(stDb.InsertSafeAsync(acctStateTreiTo), "acctStateTreiTo");
+
+                                        }
+
+                                        var localAccount = AccountData.GetSingleAccount(recoveryAddress);
+                                        if (localAccount != null)
+                                        {
+                                            var accountDB = AccountData.GetAccounts();
+                                            localAccount.Balance += rTX.Amount;
+                                            if (accountDB != null)
+                                                await accountDB.UpdateSafeAsync(localAccount);
+                                        }
+                                    }
+                                }
+
+                                // Read again from the path-audit rules: a payment to the reserve's own recovery address was
+                                // credited to it just above, and the copy read before that overwrote the credit - the payment left
+                                // the supply (fifth review, round 28).
+                                if (stateTreiTo != null && height >= Globals.PathAuditRulesHeight)
+                                    stateTreiTo = GetSpecificAccountStateTrei(rTX.ToAddress) ?? stateTreiTo;
+                                if (stateTreiTo != null)
+                                {
+                                    // HAL-070 Fix: Lower-bound check on LockedBalance
+                                    if (stateTreiTo.LockedBalance >= rTX.Amount)
+                                    {
+                                        stateTreiTo.LockedBalance -= rTX.Amount;
                                     }
                                     else
                                     {
-                                        var acctStateTreiTo = new AccountStateTrei
-                                        {
-                                            Key = recoveryAddress,
-                                            Nonce = 0,
-                                            Balance = rTX.Amount, //subtract from the address
-                                            StateRoot = stateRoot
-                                        };
-
-                                        if (stDb != null)
-                                            await Written(stDb.InsertSafeAsync(acctStateTreiTo), "acctStateTreiTo");
-
+                                        ErrorLogUtility.LogError($"Recover clamping LockedBalance to 0 for {stateTreiTo.Key} - attempted to subtract {rTX.Amount} from {stateTreiTo.LockedBalance}", "StateData.RecoverReserveAccountTx()");
+                                        stateTreiTo.LockedBalance = 0;
                                     }
-
-                                    var localAccount = AccountData.GetSingleAccount(recoveryAddress);
-                                    if (localAccount != null)
-                                    {
-                                        var accountDB = AccountData.GetAccounts();
-                                        localAccount.Balance += rTX.Amount;
-                                        if (accountDB != null)
-                                            await accountDB.UpdateSafeAsync(localAccount);
-                                    }
+                                    if (stDb != null)
+                                        await Written(stDb.UpdateSafeAsync(stateTreiTo), "stateTreiTo");
                                 }
                             }
 
-                            // Read again from the path-audit rules: a payment to the reserve's own recovery address was
-                            // credited to it just above, and the copy read before that overwrote the credit - the payment left
-                            // the supply (fifth review, round 28).
-                            if (stateTreiTo != null && height >= Globals.PathAuditRulesHeight)
-                                stateTreiTo = GetSpecificAccountStateTrei(rTX.ToAddress) ?? stateTreiTo;
-                            if (stateTreiTo != null)
+                            // From ReserveRecoverReadsEveryRowHeight a pending transfer is taken back under every type a contract
+                            // call travels in, read as the dispatcher reads it, not only an NFT_TX in the array shape.
+                            if (rTX.TransactionType == TransactionType.NFT_TX
+                                || (height >= Globals.ReserveRecoverReadsEveryRowHeight && LedgerIntegrityRules.ContractCallTypes.Contains(rTX.TransactionType)))
                             {
-                                // HAL-070 Fix: Lower-bound check on LockedBalance
-                                if (stateTreiTo.LockedBalance >= rTX.Amount)
+                                string? scUID;
+                                if (height >= Globals.ReserveRecoverReadsEveryRowHeight)
                                 {
-                                    stateTreiTo.LockedBalance -= rTX.Amount;
+                                    // A row whose call cannot be read names no contract to take back (the sweep below still
+                                    // takes back what the reserve owns), and no longer stops the recovery of everything after it.
+                                    scUID = rTX.TransactionType == TransactionType.NFT_TX
+                                        ? ReserveRowCall(rTX.Data).ContractUID
+                                        : LedgerIntegrityRules.DispatchedCall(rTX.Data).ContractUID;
                                 }
                                 else
                                 {
-                                    ErrorLogUtility.LogError($"Recover clamping LockedBalance to 0 for {stateTreiTo.Key} - attempted to subtract {rTX.Amount} from {stateTreiTo.LockedBalance}", "StateData.RecoverReserveAccountTx()");
-                                    stateTreiTo.LockedBalance = 0;
+                                    var scDataArray = ConsensusData.ParseArrayNoDates(rTX.Data, StateWriteContext.StampHeight);
+                                    var scData = scDataArray[0];
+                                    var function = (string?)scData["Function"];
+                                    scUID = (string?)scData["ContractUID"];
                                 }
-                                if (stDb != null)
-                                    await Written(stDb.UpdateSafeAsync(stateTreiTo), "stateTreiTo");
-                            }
-                        }
-
-                        // From ReserveRecoverReadsEveryRowHeight a pending transfer is taken back under every type a contract
-                        // call travels in, read as the dispatcher reads it, not only an NFT_TX in the array shape.
-                        if (rTX.TransactionType == TransactionType.NFT_TX
-                            || (height >= Globals.ReserveRecoverReadsEveryRowHeight && LedgerIntegrityRules.ContractCallTypes.Contains(rTX.TransactionType)))
-                        {
-                            string? scUID;
-                            if (height >= Globals.ReserveRecoverReadsEveryRowHeight)
-                            {
-                                // A row whose call cannot be read names no contract to take back (the sweep below still
-                                // takes back what the reserve owns), and no longer stops the recovery of everything after it.
-                                scUID = rTX.TransactionType == TransactionType.NFT_TX
-                                    ? ReserveRowCall(rTX.Data).ContractUID
-                                    : LedgerIntegrityRules.DispatchedCall(rTX.Data).ContractUID;
-                            }
-                            else
-                            {
-                                var scDataArray = ConsensusData.ParseArrayNoDates(rTX.Data, StateWriteContext.StampHeight);
-                                var scData = scDataArray[0];
-                                var function = (string?)scData["Function"];
-                                scUID = (string?)scData["ContractUID"];
-                            }
-                            var recoveryAddress = stateTreiFrom?.RecoveryAccount;
-
-                            if (scUID != null)
-                            {
-                                var scStateTrei = SmartContractStateTrei.GetSmartContractState(scUID);
-                                if (scStateTrei != null)
-                                {
-                                    var scDb = SmartContractStateTrei.GetSCST();
-                                    // Only a contract the recovered account still owns goes to its recovery address: a
-                                    // leftover row of a transfer long since made must not take the contract back.
-                                    if (scDb != null && (height < Globals.PathAuditRulesHeight || scStateTrei.OwnerAddress == rTX.FromAddress))
-                                    {
-                                        if (recoveryAddress != null
-                                            && !await LockedForHandoverWhileYoung(scStateTrei, scDb, rTX.FromAddress, recoveryAddress, height, blockTimestamp))
-                                        {
-                                            CarryOwnerPosition(scStateTrei, recoveryAddress);
-                                            scStateTrei.OwnerAddress = recoveryAddress;
-                                            scStateTrei.NextOwner = null;
-                                            scStateTrei.IsLocked = false;
-                                            await WriteContractStateAsync(scDb, scStateTrei);
-                                        }
-
-                                    }
-                                }
-                            }
-                        }
-
-                        if (rTX.TransactionType == TransactionType.VBTC_V2_TRANSFER)
-                        {
-                            // In-flight reserve vBTC send: the ledger never moved, so redirect the
-                            // amount to the recovery address instead of the original recipient.
-                            try
-                            {
                                 var recoveryAddress = stateTreiFrom?.RecoveryAccount;
-                                if (recoveryAddress != null && rTX.Data != null)
+
+                                if (scUID != null)
                                 {
-                                    var vbtcData = ConsensusData.ParseObjectNoDates(rTX.Data, StateWriteContext.StampHeight);
-                                    var vbtcScUID = vbtcData["ContractUID"]?.ToObject<string?>();
-                                    var vbtcAmount = vbtcData["Amount"]?.ToObject<decimal?>();
-                                    if (!string.IsNullOrEmpty(vbtcScUID) && vbtcAmount.HasValue && vbtcAmount.Value > 0
-                                        && (height < Globals.PathAuditRulesHeight || DeferredVbtcTransferStillCovered(vbtcScUID, rTX.FromAddress, vbtcAmount.Value, height)))
+                                    var scStateTrei = SmartContractStateTrei.GetSmartContractState(scUID);
+                                    if (scStateTrei != null)
                                     {
-                                        ApplyVBTCV2LedgerPair(vbtcScUID, rTX.FromAddress, recoveryAddress, vbtcAmount.Value, rTX.Hash);
+                                        var scDb = SmartContractStateTrei.GetSCST();
+                                        // Only a contract the recovered account still owns goes to its recovery address: a
+                                        // leftover row of a transfer long since made must not take the contract back.
+                                        if (scDb != null && (height < Globals.PathAuditRulesHeight || scStateTrei.OwnerAddress == rTX.FromAddress))
+                                        {
+                                            if (recoveryAddress != null
+                                                && !await LockedForHandoverWhileYoung(scStateTrei, scDb, rTX.FromAddress, recoveryAddress, height, blockTimestamp))
+                                            {
+                                                CarryOwnerPosition(scStateTrei, recoveryAddress);
+                                                scStateTrei.OwnerAddress = recoveryAddress;
+                                                scStateTrei.NextOwner = null;
+                                                scStateTrei.IsLocked = false;
+                                                await WriteContractStateAsync(scDb, scStateTrei);
+                                            }
+
+                                        }
                                     }
                                 }
                             }
-                            catch (Exception ex)
+
+                            if (rTX.TransactionType == TransactionType.VBTC_V2_TRANSFER)
                             {
-                                NoteApplyStepFailed(height, ex); // a fault of this node's storage is flagged (fourth review, round 7)
-                                ErrorLogUtility.LogError($"Recover failed to redirect pending vBTC transfer {rTX.Hash}: {ex.Message}", "StateData.RecoverReserveAccountTx()");
+                                // In-flight reserve vBTC send: the ledger never moved, so redirect the
+                                // amount to the recovery address instead of the original recipient.
+                                try
+                                {
+                                    var recoveryAddress = stateTreiFrom?.RecoveryAccount;
+                                    if (recoveryAddress != null && rTX.Data != null)
+                                    {
+                                        var vbtcData = ConsensusData.ParseObjectNoDates(rTX.Data, StateWriteContext.StampHeight);
+                                        var vbtcScUID = vbtcData["ContractUID"]?.ToObject<string?>();
+                                        var vbtcAmount = vbtcData["Amount"]?.ToObject<decimal?>();
+                                        if (!string.IsNullOrEmpty(vbtcScUID) && vbtcAmount.HasValue && vbtcAmount.Value > 0
+                                            && (height < Globals.PathAuditRulesHeight || DeferredVbtcTransferStillCovered(vbtcScUID, rTX.FromAddress, vbtcAmount.Value, height)))
+                                        {
+                                            ApplyVBTCV2LedgerPair(vbtcScUID, rTX.FromAddress, recoveryAddress, vbtcAmount.Value, rTX.Hash);
+                                        }
+                                    }
+                                }
+                                catch (Exception ex)
+                                {
+                                    NoteApplyStepFailed(height, ex); // a fault of this node's storage is flagged (fourth review, round 7)
+                                    ErrorLogUtility.LogError($"Recover failed to redirect pending vBTC transfer {rTX.Hash}: {ex.Message}", "StateData.RecoverReserveAccountTx()");
+                                }
                             }
+
+                            // Flip the reserve row UNCONDITIONALLY (see CallBack note above) —
+                            // on non-wallet nodes a Pending row would otherwise be finalized later,
+                            // applying the ORIGINAL transfer on top of the recovery redirect.
+                            if (!keepTransfersPending)
+                            {
+                                rTX.ReserveTransactionStatus = ReserveTransactionStatus.Recovered;
+                                if (rtxDb != null)
+                                    await Written(rtxDb.UpdateSafeAsync(rTX), "rTX");
+                            }
+
+                            await TransactionData.UpdateTxStatusForAllByHash(rTX.Hash, TransactionStatus.Recovered);
                         }
-
-                        // Flip the reserve row UNCONDITIONALLY (see CallBack note above) —
-                        // on non-wallet nodes a Pending row would otherwise be finalized later,
-                        // applying the ORIGINAL transfer on top of the recovery redirect.
-                        if (!keepTransfersPending)
-                        {
-                            rTX.ReserveTransactionStatus = ReserveTransactionStatus.Recovered;
-                            if (rtxDb != null)
-                                await Written(rtxDb.UpdateSafeAsync(rTX), "rTX");
-                        }
-
-                        await TransactionData.UpdateTxStatusForAllByHash(rTX.Hash, TransactionStatus.Recovered);
                     }
-                }
 
-                //find current NFTs from the from address reserve and send to recovery
-                //find balance for from address reserve and send to recovery
-                var rsrvAccount = GetSpecificAccountStateTrei(_fromAddress);
-                var _stateTreiRecovery = GetSpecificAccountStateTrei(_recoveryAddress);
+                    //find current NFTs from the from address reserve and send to recovery
+                    //find balance for from address reserve and send to recovery
+                    var rsrvAccount = GetSpecificAccountStateTrei(_fromAddress);
+                    var _stateTreiRecovery = GetSpecificAccountStateTrei(_recoveryAddress);
 
-                if (height >= Globals.CsReportV3RulesHeight)
-                    await MoveReserveBalancesDebitFirst(rsrvAccount, _stateTreiRecovery, _recoveryAddress!, stateRoot, height, stDb, named);
-                else
-                {
-
-                    if (_stateTreiRecovery != null)
-                    {
-                        _stateTreiRecovery.Balance += rsrvAccount.Balance;
-                        if (stDb != null)
-                            await Written(stDb.UpdateSafeAsync(_stateTreiRecovery), "_stateTreiRecovery");
-                    }
+                    if (height >= Globals.CsReportV3RulesHeight)
+                        await MoveReserveBalancesDebitFirst(rsrvAccount, _stateTreiRecovery, _recoveryAddress!, stateRoot, height, stDb, named);
                     else
                     {
-                        var acctStateTreiTo = new AccountStateTrei
-                        {
-                            Key = _recoveryAddress,
-                            Nonce = 0,
-                            Balance = rsrvAccount.Balance, //subtract from the address
-                            StateRoot = stateRoot
-                        };
 
-                        if (stDb != null)
-                            await Written(stDb.InsertSafeAsync(acctStateTreiTo), "acctStateTreiTo");
-                    }
-
-                    // From the path-audit rules a reserve moves no token (round 9's rule), so its token balances go with the
-                    // recovery too, or they were frozen for good (fifth review, round 28).
-                    if (height >= Globals.PathAuditRulesHeight && rsrvAccount.TokenAccounts?.Count > 0)
-                    {
-                        var recoveryRow = GetSpecificAccountStateTrei(_recoveryAddress);
-                        if (recoveryRow != null)
+                        if (_stateTreiRecovery != null)
                         {
-                            recoveryRow.TokenAccounts ??= new List<TokenAccount>();
-                            foreach (var token in rsrvAccount.TokenAccounts.Where(t => t != null && t.Balance > 0M))
-                            {
-                                var held = recoveryRow.TokenAccounts.FirstOrDefault(t => t.SmartContractUID == token.SmartContractUID);
-                                if (held == null)
-                                    recoveryRow.TokenAccounts.Add(TokenAccount.CreateTokenAccount(token.SmartContractUID, token.TokenName, token.TokenTicker, token.Balance, token.DecimalPlaces, height));
-                                else
-                                    held.Balance += token.Balance;
-                                token.Balance = 0M;
-                            }
-                            await Written(stDb.UpdateSafeAsync(recoveryRow), "recoveryRow tokens");
+                            _stateTreiRecovery.Balance += rsrvAccount.Balance;
+                            if (stDb != null)
+                                await Written(stDb.UpdateSafeAsync(_stateTreiRecovery), "_stateTreiRecovery");
                         }
+                        else
+                        {
+                            var acctStateTreiTo = new AccountStateTrei
+                            {
+                                Key = _recoveryAddress,
+                                Nonce = 0,
+                                Balance = rsrvAccount.Balance, //subtract from the address
+                                StateRoot = stateRoot
+                            };
+
+                            if (stDb != null)
+                                await Written(stDb.InsertSafeAsync(acctStateTreiTo), "acctStateTreiTo");
+                        }
+
+                        // From the path-audit rules a reserve moves no token (round 9's rule), so its token balances go with the
+                        // recovery too, or they were frozen for good (fifth review, round 28).
+                        if (height >= Globals.PathAuditRulesHeight && rsrvAccount.TokenAccounts?.Count > 0)
+                        {
+                            var recoveryRow = GetSpecificAccountStateTrei(_recoveryAddress);
+                            if (recoveryRow != null)
+                            {
+                                recoveryRow.TokenAccounts ??= new List<TokenAccount>();
+                                foreach (var token in rsrvAccount.TokenAccounts.Where(t => t != null && t.Balance > 0M))
+                                {
+                                    var held = recoveryRow.TokenAccounts.FirstOrDefault(t => t.SmartContractUID == token.SmartContractUID);
+                                    if (held == null)
+                                        recoveryRow.TokenAccounts.Add(TokenAccount.CreateTokenAccount(token.SmartContractUID, token.TokenName, token.TokenTicker, token.Balance, token.DecimalPlaces, height));
+                                    else
+                                        held.Balance += token.Balance;
+                                    token.Balance = 0M;
+                                }
+                                await Written(stDb.UpdateSafeAsync(recoveryRow), "recoveryRow tokens");
+                            }
+                        }
+
+                        rsrvAccount.Balance = 0.0M;
+                        rsrvAccount.LockedBalance = 0.0M;
+
+                        await Written(stDb.UpdateSafeAsync(rsrvAccount), "rsrvAccount");
                     }
-
-                    rsrvAccount.Balance = 0.0M;
-                    rsrvAccount.LockedBalance = 0.0M;
-
-                    await Written(stDb.UpdateSafeAsync(rsrvAccount), "rsrvAccount");
                 }
+                catch (Exception ex) when (height >= Globals.RecoveryOverflowStaysHeight && IsTransactionDataFault(ex)) { RecoverPartFailed(_fromAddress, "balances", ex); }
 
                 var _scDb = SmartContractStateTrei.GetSCST();
 
                 if(_scDb != null)
                 {
-                    var scList = _scDb.Query().Where(x => x.OwnerAddress == _fromAddress).ToList().OrderBy(x => x.Id).ToList(); // in the scan's order (not indexed: owners are free text, round 34)
-                    if(scList?.Count > 0 )
+                    try
                     {
-                        foreach(var sc in scList)
+                        var scList = _scDb.Query().Where(x => x.OwnerAddress == _fromAddress).ToList().OrderBy(x => x.Id).ToList(); // in the scan's order (not indexed: owners are free text, round 34)
+                        if(scList?.Count > 0 )
                         {
-                            if (await LockedForHandoverWhileYoung(sc, _scDb, _fromAddress, _recoveryAddress, height, blockTimestamp)) continue;
-                            CarryOwnerPosition(sc, _recoveryAddress);
-                            sc.OwnerAddress = _recoveryAddress;
-                            sc.NextOwner = null;
-                            sc.IsLocked = false;
-                            await WriteContractStateAsync(_scDb, sc);
+                            foreach(var sc in scList)
+                            {
+                                if (await LockedForHandoverWhileYoung(sc, _scDb, _fromAddress, _recoveryAddress, height, blockTimestamp)) continue;
+                                CarryOwnerPosition(sc, _recoveryAddress);
+                                sc.OwnerAddress = _recoveryAddress;
+                                sc.NextOwner = null;
+                                sc.IsLocked = false;
+                                await WriteContractStateAsync(_scDb, sc);
+                            }
                         }
                     }
+                    catch (Exception ex) when (height >= Globals.RecoveryOverflowStaysHeight && IsTransactionDataFault(ex)) { RecoverPartFailed(_fromAddress, "NFTs", ex); }
 
                     // ... and a token contract it owns: from the path-audit rules a reserve cannot pause, mint or hand it
                     // on, and its owner powers (a pause in force) were stuck for good (round 28).
-                    if (height >= Globals.PathAuditRulesHeight && _recoveryAddress != null)
+                    try
                     {
-                        foreach (var token in _scDb.Query().Where(x => x.TokenDetails.ContractOwner == _fromAddress).ToList().Where(x => x.TokenDetails != null).OrderBy(x => x.Id).ToList())
+                        if (height >= Globals.PathAuditRulesHeight && _recoveryAddress != null)
                         {
-                            token.TokenDetails!.ContractOwner = _recoveryAddress;
-                            await WriteContractStateAsync(_scDb, token);
+                            foreach (var token in _scDb.Query().Where(x => x.TokenDetails.ContractOwner == _fromAddress).ToList().Where(x => x.TokenDetails != null).OrderBy(x => x.Id).ToList())
+                            {
+                                token.TokenDetails!.ContractOwner = _recoveryAddress;
+                                await WriteContractStateAsync(_scDb, token);
+                            }
                         }
                     }
+                    catch (Exception ex) when (height >= Globals.RecoveryOverflowStaysHeight && IsTransactionDataFault(ex)) { RecoverPartFailed(_fromAddress, "token contracts", ex); }
 
                     // Seize vBTC balances: contract ownership alone does not move tokenization
                     // ledger balances, so sweep every contract where the seized reserve address
                     // nets positive and move the full balance to the recovery address. Runs after
                     // the per-pending-TX redirects above so only the remainder moves.
-                    if (_recoveryAddress != null)
+                    try
                     {
-                        // FindAll + in-memory filter: a LiteDB BsonExpression over a list property
-                        // is unverified territory, and a throw here is swallowed by the outer catch,
-                        // silently skipping the entire seizure. Recovery is rare; perf is fine.
-                        // Re-run idempotence is implicit: the sweep's own debit row drives the
-                        // address's net to 0, so a second pass writes nothing.
-                        var vbtcHoldings = _scDb.FindAll()
-                            .Where(x => VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Names(x, _fromAddress))
-                            .ToList();
-
-                        foreach (var sc in vbtcHoldings)
+                        if (_recoveryAddress != null)
                         {
-                            try
-                            {
-                                var net = VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Balance(sc, _fromAddress);
+                            // FindAll + in-memory filter: a LiteDB BsonExpression over a list property
+                            // is unverified territory, and a throw here is swallowed by the outer catch,
+                            // silently skipping the entire seizure. Recovery is rare; perf is fine.
+                            // Re-run idempotence is implicit: the sweep's own debit row drives the
+                            // address's net to 0, so a second pass writes nothing.
+                            var vbtcHoldings = _scDb.FindAll()
+                                .Where(x => VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Names(x, _fromAddress))
+                                .ToList();
 
-                                if (net > 0)
-                                {
-                                    ApplyVBTCV2LedgerPair(sc.SmartContractUID, _fromAddress, _recoveryAddress, net, $"RECOVERY:{_fromAddress}");
-                                }
-                            }
-                            catch (Exception ex)
+                            foreach (var sc in vbtcHoldings)
                             {
-                                NoteApplyStepFailed(height, ex);
-                                ErrorLogUtility.LogError($"Recover failed to sweep vBTC balance on {sc.SmartContractUID}: {ex.Message}", "StateData.RecoverReserveAccountTx()");
+                                try
+                                {
+                                    var net = VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Balance(sc, _fromAddress);
+
+                                    if (net > 0)
+                                    {
+                                        ApplyVBTCV2LedgerPair(sc.SmartContractUID, _fromAddress, _recoveryAddress, net, $"RECOVERY:{_fromAddress}");
+                                    }
+                                }
+                                catch (Exception ex)
+                                {
+                                    NoteApplyStepFailed(height, ex);
+                                    ErrorLogUtility.LogError($"Recover failed to sweep vBTC balance on {sc.SmartContractUID}: {ex.Message}", "StateData.RecoverReserveAccountTx()");
+                                }
                             }
                         }
                     }
+                    catch (Exception ex) when (height >= Globals.RecoveryOverflowStaysHeight && IsTransactionDataFault(ex)) { RecoverPartFailed(_fromAddress, "vBTC", ex); }
                 }
 
             }
             catch (Exception ex) { NoteApplyStepFailed(height, ex); } // a fault of this node's storage is flagged (fourth review, round 6)
         }
+        /// <summary>A part of a recovery that did not happen: logged, and the parts after it still run.</summary>
+        private static void RecoverPartFailed(string reserve, string part, Exception ex) =>
+            ErrorLogUtility.LogError($"Recover() of {reserve}: its {part} did not move ({ex.GetType().Name}: {ex.Message}); the other parts went on.", "StateData.RecoverReserveAccountTx()");
+
         private static void AddNewDecShop(Transaction tx)
         {
             try

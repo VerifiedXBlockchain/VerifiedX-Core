@@ -370,6 +370,16 @@ namespace VerifiedXCore.Services
         public static long TokenAccountsText(IEnumerable<TokenAccount>? accounts) =>
             accounts?.Sum(t => (long)(t?.SmartContractUID?.Length ?? 0) + (t?.TokenName?.Length ?? 0) + (t?.TokenTicker?.Length ?? 0)) ?? 0;
 
+        /// <summary>
+        /// Whether two balances add up exactly: without passing the largest amount a decimal holds, and without rounding, which
+        /// near that amount drops the digits of the smaller one. It does the addition itself, so it answers as the sum does.
+        /// </summary>
+        public static bool AddsExactly(decimal a, decimal b)
+        {
+            try { var sum = a + b; return sum - a == b && sum - b == a; }
+            catch (OverflowException) { return false; }
+        }
+
         /// <summary>Whether <paramref name="accounts"/> may take a new token entry at <paramref name="height"/>: by count, and from Globals.TokenEntryBoundHeight by text.</summary>
         public static bool TokenAccountsHaveRoom(IReadOnlyCollection<TokenAccount>? accounts, long height) =>
             (accounts?.Count ?? 0) < MaxTokenAccounts && (height < Globals.TokenEntryBoundHeight || TokenAccountsText(accounts) < MaxTokenAccountTextChars);

@@ -8,6 +8,8 @@ using VerifiedXCore.Data;
 using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
 using VerifiedXCore.Models.SmartContracts;
+using VerifiedXCore.Services;
+using Newtonsoft.Json.Linq;
 using Xunit;
 
 namespace VerifiedXCore.Tests
@@ -37,36 +39,48 @@ namespace VerifiedXCore.Tests
                 Key = _recoveryAddress, Balance = 7M, Nonce = 0,
                 TokenAccounts = new List<TokenAccount> { Entry("big:1", decimal.MaxValue), Entry("a2:1", 3M) },
             });
+            OwnedByTheReserve(_reserve);
+        }
+
+        /// <summary>An NFT and a token contract <paramref name="reserve"/> owns, and 0.01 vBTC it holds of a vault someone else owns.</summary>
+        private static void OwnedByTheReserve(string reserve)
+        {
             var contracts = SmartContractStateTrei.GetSCST()!;
-            contracts.InsertSafe(new SmartContractStateTrei { SmartContractUID = Nft, OwnerAddress = _reserve, ContractData = "x", Nonce = 0 });
+            contracts.InsertSafe(new SmartContractStateTrei { SmartContractUID = Nft, OwnerAddress = reserve, ContractData = "x", Nonce = 0 });
             contracts.InsertSafe(new SmartContractStateTrei
             {
                 SmartContractUID = OwnedToken, OwnerAddress = "someoneelse", ContractData = "x", Nonce = 0,
-                TokenDetails = new TokenDetails { TokenName = "T", TokenTicker = "T", ContractOwner = _reserve },
+                TokenDetails = new TokenDetails { TokenName = "T", TokenTicker = "T", ContractOwner = reserve },
             });
             contracts.InsertSafe(new SmartContractStateTrei { SmartContractUID = Vault, OwnerAddress = "someoneelse", ContractData = "x", Nonce = 0 });
             var vault = SmartContractStateTrei.GetSmartContractState(Vault)!;
-            VaultLedgerStore.Append(vault, new[] { new SmartContractStateTreiTokenizationTX { FromAddress = "+", ToAddress = _reserve, Amount = 0.01M } });
+            VaultLedgerStore.Append(vault, new[] { new SmartContractStateTreiTokenizationTX { FromAddress = "+", ToAddress = reserve, Amount = 0.01M } });
             SmartContractStateTrei.UpdateSmartContract(vault);
         }
 
-        private decimal[] VbtcOfBoth()
+        private decimal[] VbtcOfBoth() => VbtcOf(_recoveryAddress, _reserve);
+
+        private static decimal[] VbtcOf(params string[] addresses)
         {
             var vault = SmartContractStateTrei.GetSmartContractState(Vault)!;
-            return new[] { VaultLedgerStore.Balance(vault, _recoveryAddress), VaultLedgerStore.Balance(vault, _reserve) };
+            return addresses.Select(a => VaultLedgerStore.Balance(vault, a)).ToArray();
         }
+
+        /// <summary>Who owns the NFT and the token contract, and the vBTC of the two addresses.</summary>
+        private static (string Nft, string Contract, decimal[] Vbtc) WhatTheReserveOwned(string recovery, string reserve) =>
+            (SmartContractStateTrei.GetSmartContractState(Nft)!.OwnerAddress, SmartContractStateTrei.GetSmartContractState(OwnedToken)!.TokenDetails!.ContractOwner, VbtcOf(recovery, reserve));
 
         /// <summary>The recovery rules of a chain past its earlier ones, with the overflow rule in force from the height returned or, without it, the block after.</summary>
         private static async Task AtTheOverflowHeight(bool rule, Func<long, Task> run)
         {
-            var prior = (Globals.CsReportV3RulesHeight, Globals.ValidatorBondHeight, Globals.TokenEntryBoundHeight, Globals.RecoveryOverflowStaysHeight);
+            var prior = (Globals.CsReportV3RulesHeight, Globals.ValidatorBondHeight, Globals.TokenEntryBoundHeight, Globals.RecoveryOverflowStaysHeight, Globals.RecoveryTokensNamedHeight);
             var height = Math.Max(Globals.PathAuditRulesHeight, Gate) + 10;
             Globals.ValidatorBondHeight = long.MaxValue;                                // no bonds in this state: the block is applied in full
-            Globals.CsReportV3RulesHeight = Globals.TokenEntryBoundHeight = height;
+            Globals.CsReportV3RulesHeight = Globals.TokenEntryBoundHeight = Globals.RecoveryTokensNamedHeight = height;
             Globals.RecoveryOverflowStaysHeight = rule ? height : height + 1;
             Globals.LastBlock = new Block { Height = height - 1 };
             try { await run(height); }
-            finally { (Globals.CsReportV3RulesHeight, Globals.ValidatorBondHeight, Globals.TokenEntryBoundHeight, Globals.RecoveryOverflowStaysHeight) = prior; }
+            finally { (Globals.CsReportV3RulesHeight, Globals.ValidatorBondHeight, Globals.TokenEntryBoundHeight, Globals.RecoveryOverflowStaysHeight, Globals.RecoveryTokensNamedHeight) = prior; }
         }
 
         /// <summary>
@@ -140,6 +154,122 @@ namespace VerifiedXCore.Tests
             Fund(_reserve);
             await Apply(RecoverNaming(), height + 1);
             Assert.Equal((100.8M, 0M), (Of(Row(_recoveryAddress), "big:1"), Of(Row(_reserve), "big:1")));
+        });
+            /// <summary>
+        /// A reserve whose recovery address is full: 999 entries someone else made, the newest of them paused, then, newest of all,
+        /// a paused token of which the address holds the largest amount less 1 and the reserve 1.5, a sum past the largest amount by
+        /// rounding. The reserve holds 5 of "a1:1" too, and owns an NFT, a token contract and vBTC. Returns the reserve and its recovery
+        /// address, as the wallet made them.
+        /// </summary>
+        private static (string Reserve, string Recovery, string RestoreCode) APlantedPairOnAFullRecoveryAddress(string password)
+        {
+            var info = ReserveAccount.CreateNewReserveAccount(password);
+            StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = info.Address, Balance = 50M, Nonce = 0, RecoveryAccount = info.RecoveryAddress });
+            Fill(LedgerIntegrityRules.MaxTokenAccounts - 1, info.Address, info.RecoveryAddress, "a1:1");
+            Contract(Dust(998), paused: true);
+            Contract("p:1", paused: true);
+            var accounts = StateData.GetAccountStateTrei();
+            var (reserve, recovery) = (Row(info.Address), Row(info.RecoveryAddress));
+            reserve.TokenAccounts!.Add(Entry("p:1", 1.5M));
+            recovery.TokenAccounts!.Add(Entry("p:1", decimal.MaxValue - 1M));
+            accounts.UpdateSafe(reserve);
+            accounts.UpdateSafe(recovery);
+            OwnedByTheReserve(info.Address);
+            return (info.Address, info.RecoveryAddress, info.RestoreCode);
+        }
+
+        /// <summary>Every token's sum over the rows, but the planted one's, which passes the largest amount (it is checked on each row).</summary>
+        private static Dictionary<string, decimal> SumsBesideThePair(params string[] addresses) =>
+            addresses.SelectMany(a => Row(a).TokenAccounts!).Where(t => t.SmartContractUID != "p:1").GroupBy(t => t.SmartContractUID).ToDictionary(g => g.Key, g => g.Sum(t => t.Balance));
+
+        private static async Task<Transaction> TheWalletsRecover(string restoreCode, string reserve, string password, string? take = null, string? leave = null)
+        {
+            var answer = JObject.Parse(await new VerifiedXCore.Controllers.RSV1Controller().RecoverReserveAccountTx(restoreCode, reserve, password, take, leave));
+            Assert.True((bool)answer["Success"]!, (string?)answer["Message"]);
+            return TransactionData.GetPool().FindOne(t => t.TransactionType == TransactionType.RESERVE && t.FromAddress == reserve);
+        }
+
+        /// <summary>
+        /// The wallet's own Recover() with no names, on that pair. From the height its plan passes over the planted entry for the next
+        /// paused one, which goes onto the reserve's row in the place of "a1:1"; the planted token stays where it was on both rows, and
+        /// the NFT, the token contract and the vBTC move. No token's sum over the two rows changes. Below the height the plan named the
+        /// planted entry, its sum threw, and the NFT, the token contract and the vBTC stayed.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task TheWalletsRecover_PassesOverAnEntryThatWouldNotAddUp_AndEverythingElseMoves(bool rule) => await AtTheOverflowHeight(rule, async height =>
+        {
+            const string password = "a password for this";
+            var (reserve, recovery, restoreCode) = APlantedPairOnAFullRecoveryAddress(password);
+            var before = SumsBesideThePair(recovery, reserve);
+            var tx = await TheWalletsRecover(restoreCode, reserve, password);
+            Assert.Equal(rule ? Dust(998) : "p:1", JObject.Parse(tx.Data)["Tokens"]!["Leave"]![0]!.ToObject<string>());
+            await Apply(tx, height);
+
+            var (to, from) = (Row(recovery), Row(reserve));
+            var owned = WhatTheReserveOwned(recovery, reserve);
+            if (!rule)
+            {
+                Assert.Equal((reserve, reserve, 0.01M), (owned.Nft, owned.Contract, owned.Vbtc[1]));
+                return;
+            }
+            Assert.Equal((recovery, recovery), (owned.Nft, owned.Contract));
+            Assert.Equal(new[] { 0.01M, 0M }, owned.Vbtc);
+            Assert.Equal((5M, 0M), (Of(to, "a1:1"), Of(from, "a1:1")));
+            Assert.Equal((0M, 999M), (Of(to, Dust(998)), Of(from, Dust(998))));
+            Assert.Equal((decimal.MaxValue - 1M, 1.5M), (Of(to, "p:1"), Of(from, "p:1")));
+            var after = SumsBesideThePair(recovery, reserve);
+            Assert.All(before, b => Assert.Equal(b.Value, after[b.Key]));                       // nothing on neither row
+        });
+
+        /// <summary>
+        /// The owner names the planted entry to leave, and nothing else: from the height it stays, "a1:1" has no room and waits on the
+        /// reserve, and the NFT, the token contract and the vBTC move. No token's sum over the two rows changes.
+        /// </summary>
+        [Fact]
+        public async Task AnEntryNamedToLeave_ThatWouldNotAddUp_StaysOnTheRecoveryAddress() => await AtTheOverflowHeight(true, async height =>
+        {
+            const string password = "a password for this";
+            var (reserve, recovery, restoreCode) = APlantedPairOnAFullRecoveryAddress(password);
+            var before = SumsBesideThePair(recovery, reserve);
+            await Apply(await TheWalletsRecover(restoreCode, reserve, password, "a1:1", "p:1"), height);
+
+            var (to, from) = (Row(recovery), Row(reserve));
+            Assert.Equal((0M, 5M), (Of(to, "a1:1"), Of(from, "a1:1")));
+            Assert.Equal((decimal.MaxValue - 1M, 1.5M), (Of(to, "p:1"), Of(from, "p:1")));
+            var owned = WhatTheReserveOwned(recovery, reserve);
+            Assert.Equal((recovery, recovery, 0.01M), (owned.Nft, owned.Contract, owned.Vbtc[0]));
+            var after = SumsBesideThePair(recovery, reserve);
+            Assert.All(before, b => Assert.Equal(b.Value, after[b.Key]));
+        });
+
+        /// <summary>
+        /// A throw while the balances move, of the kind a transaction's data causes on every node: from the height the NFT, the token
+        /// contract and the vBTC move all the same, and the block is applied with no fault of the node. Below it they stayed.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task AThrowInTheBalances_StillMovesTheNftTheTokenContractAndTheVbtc(bool rule) => await AtTheOverflowHeight(rule, async height =>
+        {
+            HoldingTheLargestAmount();
+            var priorFailedAt = StateData.BlockStartFailedAtHeight;
+            StateData.BeforeRecoveryCreditForTests = () => throw new InvalidOperationException("a balance that does not convert");
+            try
+            {
+                await Apply(RecoverNaming(), height);
+                Assert.False(StateData.LastApplyHadNodeLocalFault);
+                var owned = WhatTheReserveOwned(_recoveryAddress, _reserve);
+                var expected = rule ? _recoveryAddress : _reserve;
+                Assert.Equal((expected, expected), (owned.Nft, owned.Contract));
+                Assert.Equal(rule ? new[] { 0.01M, 0M } : new[] { 0M, 0.01M }, owned.Vbtc);
+            }
+            finally
+            {
+                StateData.BeforeRecoveryCreditForTests = null;
+                StateData.BlockStartFailedAtHeight = priorFailedAt;
+            }
         });
     }
 }
