@@ -358,67 +358,6 @@ namespace VerifiedXCore.Tests
             finally { RestoreBudgetHeights(prior); }
         }
 
-        /// <summary>
-        /// Kept payments of a vault's key with many outputs of less than dust (elsewhere and to the vault itself) beside outputs of
-        /// dust and more to the requests' address, some paying a request, and then requests: what became of each request (its share,
-        /// the payment that settled it, the change and fee its settlement counts) and each payment, and the outputs kept of each.
-        /// </summary>
-        private async Task<(string Outcome, int MostKept)> KeptPaymentsWithOutputsUnderDust(int payments, int underDust)
-        {
-            var random = new Random(7);
-            var vault = await CreateVault(Tip + 1, keyHolders: Signers);
-            await OwnerBalanceHeld(vault.Uid, vault.Script);
-            await MineAndReport(Pay(null, Enumerable.Range(0, payments).Select(_ => (vault.Script, 300_000L)).ToArray()));
-            var txids = new List<string>();
-            foreach (var coin in BtcAttestStore.FreeCoinsOf(vault.Uid).OrderBy(c => c.Outpoint, StringComparer.Ordinal).ToList())
-            {
-                const long fee = 600;
-                var outputs = new List<(Script, long)>();
-                for (var i = 0; i < underDust; i++) outputs.Add(i % 3 == 0 ? (vault.Script, random.Next(0, 545)) : (Elsewhere(), random.Next(0, 545)));
-                for (var i = 0; i < 4; i++) outputs.Add((Destination, 546L + random.Next(0, 40)));
-                if (txids.Count % 2 == 0) outputs.Add((Destination, 10_000L - fee - random.Next(0, 300)));
-                outputs = outputs.OrderBy(_ => random.Next()).ToList();
-                outputs.Add((vault.Script, coin.ValueSats - fee - outputs.Sum(o => o.Item2)));
-                var tx = Spending(coin, outputs.ToArray());
-                txids.Add(tx.GetHash().ToString());
-                await MineAndReport(tx);
-            }
-            var kept = BtcAttestStore.PaymentsOf(vault.Uid);
-            Assert.Equal(payments, kept.Count);
-            var txs = Enumerable.Range(0, payments).Select(i => Request(vault.Uid, 10_000, 2 + i)).ToArray();
-            await ValidThenApply(Next(retry: false), txs);
-            var byTxid = BtcAttestStore.PaymentsOf(vault.Uid).ToDictionary(p => p.Txid, StringComparer.Ordinal);
-            var refs = txs.Select(t => Row(t, vault.Uid).Ref).ToList();
-            var outcome = string.Join("\n", txs.Select(t => Row(t, vault.Uid)).Select(r =>
-            {
-                var pin = r.SettledTxid == null ? null : r.Pins.Single(p => p.Txid == r.SettledTxid);
-                return $"{r.State}|{r.ShortfallShareSats}|{(r.SettledTxid is { } settled ? txids.IndexOf(settled) : -1)}|{pin?.ChangeSats}|{pin?.FeeSats}|{pin?.DestinationSats}";
-            }).Concat(txids.Select(t => $"payment {txids.IndexOf(t)}: {(byTxid[t].ClaimedByRef is { } by ? refs.IndexOf(by) : -1)}")));
-            return (outcome, kept.Max(p => p.Outputs.Count));
-        }
-
-        [Fact]
-        public async Task FromTheHeight_AKeptPaymentKeepsItsOutputsOfDustAndMore_AndMatchesAsKeptWhole()
-        {
-            const int payments = 6, underDust = 300;
-            var prior = BudgetHeights();
-            try
-            {
-                await Start();
-                BudgetFrom(true);
-                var compact = await KeptPaymentsWithOutputsUnderDust(payments, underDust);
-                BtcWithdrawals.KeptOutputsWholeForTests = true;
-                var whole = await KeptPaymentsWithOutputsUnderDust(payments, underDust);
-                BtcWithdrawals.KeptOutputsWholeForTests = false;
-                Assert.Equal(whole.Outcome, compact.Outcome);
-                Assert.Contains("Settled|", compact.Outcome);
-                // Kept whole, each payment kept its 300 outputs under dust; from the height its outputs of dust and more, one for the rest.
-                Assert.True(whole.MostKept > underDust, $"{whole.MostKept} outputs kept whole");
-                Assert.True(compact.MostKept <= 4 + 1 + 1 + 1, $"{compact.MostKept} outputs kept");
-            }
-            finally { BtcWithdrawals.KeptOutputsWholeForTests = false; RestoreBudgetHeights(prior); }
-        }
-
         [Fact]
         public async Task FromTheHeight_OneVaultsKeptPaymentsCountNoMoreThanTheirCap_AndAnotherVaultsRequestIsStillTried()
         {
