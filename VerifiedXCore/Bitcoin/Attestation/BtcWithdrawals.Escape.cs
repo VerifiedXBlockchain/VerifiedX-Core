@@ -297,6 +297,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             if (vfxHeight < Globals.CoinsInValueOrderHeight) return;
             var (noted, most) = (0, NotedPerBlockForTests ?? NotedPerBlock);
+            var keyOf = new Dictionary<string, string?>(StringComparer.Ordinal); // each coin's key, once per script
             foreach (var row in BtcAttestStore.WithdrawalsWithCoinsToNote(most / NotedRowCharge + 1, db)) // no more rows than that fit in a block's share
             {
                 if (noted >= most) return;
@@ -304,7 +305,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var coins = BtcAttestStore.CoinsAt(live, db);
                 row.CoinSats = live.Select(o => coins.GetValueOrDefault(o)?.ValueSats ?? 0).ToList();
                 row.CoinHeights = live.Select(o => coins.GetValueOrDefault(o)?.CreatedInHeight ?? 0).ToList();
-                row.CoinsKeyScriptHex = live.Select(o => coins.GetValueOrDefault(o)).FirstOrDefault(c => c != null) is { } one ? BtcAttestStore.ScriptRowOfCoin(one, db)?.ScriptHex : null;
+                // None for an exit part with transactions on the coins of two keys (ReviveVoidedExitParts): its coins are read (CoinsOfFixed).
+                var keys = coins.Values.Select(c => KeyScriptOf(c, keyOf, db)).Distinct(StringComparer.Ordinal).ToList();
+                row.CoinsKeyScriptHex = keys.Count == 1 ? keys[0] : null;
                 BtcAttestStore.SaveWithdrawal(row, db);
                 noted += NotedRowCharge + live.Count;
             }

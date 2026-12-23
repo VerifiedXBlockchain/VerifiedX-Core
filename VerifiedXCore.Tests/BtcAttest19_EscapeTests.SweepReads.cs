@@ -70,6 +70,49 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// An exit part can be left, by a Bitcoin reorganisation, with transactions on the coins of two keys. Its row then names no one
+        /// key for them, and the fees kept back are those worked out from the coins themselves.
+        /// </summary>
+        [Fact]
+        public async Task TheSweepFeesKeptBack_AreTheSame_ForAnExitPartOnTheCoinsOfTwoKeys()
+        {
+            var prior = (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.VaultFeesBookedHeight, Globals.VaultAccountingV3Height, Globals.SweepAndStepAgreeHeight);
+            try
+            {
+                await Start();
+                (Globals.VaultPinBudgetHeight, Globals.VaultFeesBookedHeight, Globals.VaultAccountingV3Height, Globals.SweepAndStepAgreeHeight) = (0, 0, 0, 0);
+                Globals.CoinsInValueOrderHeight = long.MaxValue;
+                var vault = await CreateVault(H1 + 1, keyHolders: Signers);
+                await Deposit(vault.Script, 50_000_000);
+                while (Tip % BtcAttestRules.TakeRetryBlocks is > 10 or < 1) await Apply(Tip + 1);
+                StoppedWithdrawals(vault.Uid, 1, sats: 5_000, pinnedAt: Tip, tag: "part", coins: 5);
+                ReplaceTheKey(vault.Uid);
+                var part = BtcAttestStore.Withdrawal($"part-0|{vault.Uid}")!;
+                var again = new List<string>();
+                SeedCoins(vault.Uid, BtcAttestStore.ScriptRowForVault(vault.Uid)!.ScriptHex, 5, _ => 6_000, (c, _) =>
+                {
+                    (c.Status, c.FreeOf, c.PinnedToRef) = (VaultCoinStatus.Pinned, null, part.Ref);
+                    again.Add(c.Outpoint);
+                }, "again");
+                part.IsBridgeExit = true;
+                part.Pins.Add(new VaultPin { Txid = new string('a', 64), Inputs = again, FeeRate = 2, FeeSats = 400, DestinationSats = 29_600, PinnedAtVfxHeight = Tip });
+                BtcAttestStore.SaveWithdrawal(part);
+                var fees = BtcWithdrawals.SweepFeesAhead(vault.Uid, null, Tip + 1);
+
+                Globals.CoinsInValueOrderHeight = 0;
+                await Apply(Tip + 1);
+                part = BtcAttestStore.Withdrawal(part.Ref)!;
+                Assert.Equal(new long[] { 5_000, 5_000, 5_000, 5_000, 5_000, 6_000, 6_000, 6_000, 6_000, 6_000 }, part.CoinSats);
+                Assert.Null(part.CoinsKeyScriptHex);
+                Assert.Equal(fees, BtcWithdrawals.SweepFeesAhead(vault.Uid, null, Tip + 1));
+            }
+            finally
+            {
+                (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.VaultFeesBookedHeight, Globals.VaultAccountingV3Height, Globals.SweepAndStepAgreeHeight) = prior;
+            }
+        }
+
+        /// <summary>
         /// A stuck exit part left with transactions on the coins of two keys: a sweep of the replaced key outbids it when its newest one
         /// is on that key's coins, and not for an earlier one, whatever the rows say of their coins.
         /// </summary>

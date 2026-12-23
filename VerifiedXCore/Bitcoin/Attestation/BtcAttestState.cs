@@ -421,7 +421,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// (in the order of <see cref="LiveCoins"/>), the Bitcoin height each was made at, and the key they are held under. A
         /// withdrawal that may take coins of stopped ones chooses from these, and reads only the coins it chooses
         /// (BtcWithdrawals.TakeableCoinsFor); what a vault's sweeps move and will cost is worked out from them too
-        /// (BtcWithdrawals.CoinsOfFixed). A transaction spends the coins of one key. Written at a block's start (BtcWithdrawals.NoteCoins); null before that, on any
+        /// (BtcWithdrawals.CoinsOfFixed). The key is null when they are under more than one. Written at a block's start (BtcWithdrawals.NoteCoins); null before that, on any
         /// other row and before the height, so such a row reads, and commits, as it did.
         /// </summary>
         public List<long>? CoinSats { get; set; }
