@@ -1342,25 +1342,33 @@ namespace VerifiedXCore.Bitcoin.FROST
 
                         // Return all commitments collected so far, or, to a participant pulling its Round 2 set
                         // (FrostRound2Delivery), this node's own alone: after its Round 2 it holds every participant's.
+                        // The whole set goes to one reader of the session at a time: each answer holds the set again until it is
+                        // read, so answers asked again and again, unread, held a validator's memory outside every room. Another
+                        // reader meanwhile gets this node's own commitment, the one entry a coordinator takes from it.
                         var ownOnly = context.Request.Query.ContainsKey(FrostRound2Delivery.OwnOnlyQuery);
-                        var me = Globals.ValidatorAddress;
-                        var commitments = ownOnly
-                            ? session.Round1Commitments.Where(kvp => kvp.Key == me).ToDictionary(kvp => kvp.Key, kvp => kvp.Value)
-                            : session.Round1Commitments.ToDictionary(kvp => kvp.Key, kvp => kvp.Value);
-                        var requiredCount = (int)Math.Ceiling(session.ParticipantAddresses.Count * (session.RequiredThreshold / 100.0));
-
-                        context.Response.StatusCode = StatusCodes.Status200OK;
-                        await context.Response.WriteAsync(JsonConvert.SerializeObject(new Dictionary<string, object>
+                        var answersWholeSet = !ownOnly && Interlocked.CompareExchange(ref session.WholeRound1SetAnswers, 1, 0) == 0;
+                        try
                         {
-                            ["Success"] = true,
-                            ["Message"] = "Round 1 commitments retrieved",
-                            ["SessionId"] = sessionId,
-                            ["Commitments"] = commitments,
-                            ["CommitmentCount"] = commitments.Count,
-                            ["RequiredCount"] = requiredCount,
-                            ["ThresholdReached"] = commitments.Count >= requiredCount,
-                            [FrostRound2Delivery.CapabilityField] = true,
-                        }, Formatting.Indented));
+                            var me = Globals.ValidatorAddress;
+                            var commitments = !answersWholeSet
+                                ? session.Round1Commitments.Where(kvp => kvp.Key == me).ToDictionary(kvp => kvp.Key, kvp => kvp.Value)
+                                : session.Round1Commitments.ToDictionary(kvp => kvp.Key, kvp => kvp.Value);
+                            var requiredCount = (int)Math.Ceiling(session.ParticipantAddresses.Count * (session.RequiredThreshold / 100.0));
+
+                            context.Response.StatusCode = StatusCodes.Status200OK;
+                            await context.Response.WriteAsync(JsonConvert.SerializeObject(new Dictionary<string, object>
+                            {
+                                ["Success"] = true,
+                                ["Message"] = "Round 1 commitments retrieved",
+                                ["SessionId"] = sessionId,
+                                ["Commitments"] = commitments,
+                                ["CommitmentCount"] = commitments.Count,
+                                ["RequiredCount"] = requiredCount,
+                                ["ThresholdReached"] = commitments.Count >= requiredCount,
+                                [FrostRound2Delivery.CapabilityField] = true,
+                            }, Formatting.Indented));
+                        }
+                        finally { if (answersWholeSet) Interlocked.Exchange(ref session.WholeRound1SetAnswers, 0); }
                     }
                     catch (Exception ex)
                     {

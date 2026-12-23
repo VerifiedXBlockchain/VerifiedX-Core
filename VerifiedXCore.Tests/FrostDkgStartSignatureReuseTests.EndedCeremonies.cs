@@ -215,5 +215,129 @@ namespace VerifiedXCore.Tests
             }
             finally { await host.StopAsync(TimeSpan.FromSeconds(2)); }
         }
+
+        /// <summary>The leader's signed read of the Round 1 commitments, as its node reads it, at once: the commitments answered.</summary>
+        private async Task<Dictionary<string, string>> ReadCommitmentsAsync(int port, DKGSession session)
+        {
+            using var http = new HttpClient();
+            using var request = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{port}/frost/dkg/round1/{session.SessionId}");
+            FrostReadAuth.Sign(request, FrostReadAuth.DkgRound1, session.SessionId, Leader.Address, m => SignedBy(Leader, m));
+            using var answer = await http.SendAsync(request);
+            var text = await answer.Content.ReadAsStringAsync();
+            Assert.True(answer.StatusCode == HttpStatusCode.OK, text);
+            return Newtonsoft.Json.Linq.JObject.Parse(text)["Commitments"]!.ToObject<Dictionary<string, string>>()!;
+        }
+
+        /// <summary>
+        /// While one reader is sent every Round 1 commitment held here and does not read it, another reader of the session gets
+        /// this validator's own commitment, the entry a coordinator takes from it; once that answer ends, the whole set again.
+        /// </summary>
+        [Fact]
+        public async Task WhileOneReaderIsSentTheWholeRound1Set_AnotherGetsThisValidatorsOwnCommitment()
+        {
+            await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            var session = WithCommitments(8);
+            session.Round1Commitments[Globals.ValidatorAddress] = "this validator's own";
+            var port = FrostConnectionLimitsTests.FreePortPair();
+            using var host = RealServer(port);
+            await host.StartAsync();
+            try
+            {
+                var unread = await AskForCommitmentsAsync(port, session);
+                Assert.True(SpinWait.SpinUntil(() => session.WholeRound1SetAnswers == 1, TimeSpan.FromSeconds(10)), "the whole set was never being sent");
+
+                var meanwhile = await ReadCommitmentsAsync(port, session);
+                Assert.Equal(new[] { Globals.ValidatorAddress }, meanwhile.Keys);
+                Assert.Equal("this validator's own", meanwhile[Globals.ValidatorAddress]);
+
+                unread.Dispose();
+                Assert.True(SpinWait.SpinUntil(() => session.WholeRound1SetAnswers == 0, TimeSpan.FromSeconds(20)), "the unread answer never ended");
+                Assert.Equal(9, (await ReadCommitmentsAsync(port, session)).Count);
+            }
+            finally { await host.StopAsync(TimeSpan.FromSeconds(2)); }
+        }
+
+        /// <summary>A Round 2 waiting for its ceremony (another Round 2 of it is under way) ends when the leader gives the ceremony up.</summary>
+        [Fact]
+        public async Task ARound2Request_EndsWhenItsCeremonyIsGivenUp()
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            var session = HeldCeremony(4);
+            await session.Gate.WaitAsync(); // another Round 2 of the ceremony is under way
+            try
+            {
+                var request = SendRound(server, "round2", session.SessionId, "{}");
+                Assert.False(await Ends(request, TimeSpan.FromSeconds(1)));
+
+                var t = TimeUtil.GetTime();
+                var abort = new FrostDKGAbortRequest
+                {
+                    SessionId = session.SessionId, LeaderAddress = Leader.Address, Timestamp = t,
+                    LeaderSignature = SignedBy(Leader, FrostDKGAbortRequest.Message(session.SessionId, Leader.Address, t)),
+                };
+                var (status, body) = await SendFrom(server, StartedFrom, "POST", "/frost/dkg/abort", body: JsonConvert.SerializeObject(abort));
+                Assert.True(status == HttpStatusCode.OK, body);
+                Assert.True(await Ends(request, TimeSpan.FromSeconds(5)), "a Round 2 request goes on for a ceremony that was given up");
+            }
+            finally { session.Gate.Release(); }
+        }
+
+        /// <summary>The Round 2 answer, every share made here, that is not read has its connection closed.</summary>
+        [Fact]
+        public async Task ARound2AnswerThatIsNotRead_HasItsConnectionClosed()
+        {
+            await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            var priorPace = FrostPeerKeyBackup.MinAnswerBytesPerSecond;
+            FrostPeerKeyBackup.MinAnswerBytesPerSecond = 1024 * 1024; // closes within seconds; the server's own minimum gives hours
+            var session = HeldCeremony(4);
+            session.GeneratedSharesJson = new string('s', 8 * 1024 * 1024);
+            session.Round2Secret = "made";
+            var port = FrostConnectionLimitsTests.FreePortPair();
+            using var host = RealServer(port);
+            await host.StartAsync();
+            try
+            {
+                using var client = new TcpClient { ReceiveBufferSize = 8 * 1024 };
+                await client.ConnectAsync(IPAddress.Loopback, port);
+                await client.GetStream().WriteAsync(Encoding.ASCII.GetBytes(
+                    $"POST /frost/dkg/round2/{session.SessionId} HTTP/1.1\r\nHost: frost\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"));
+                await Task.Delay(TimeSpan.FromSeconds(30)); // nothing read meanwhile
+                var (bytes, whole) = await DrainAsync(client);
+                Assert.True(bytes > 0, "no answer was sent");
+                Assert.False(whole, $"an answer nobody read for 30 seconds was still being sent ({bytes} bytes)");
+            }
+            finally
+            {
+                FrostPeerKeyBackup.MinAnswerBytesPerSecond = priorPace;
+                await host.StopAsync(TimeSpan.FromSeconds(2));
+            }
+        }
+
+        /// <summary>A body being read for a ceremony that the hourly clean-up removes ends with it.</summary>
+        [Fact]
+        public async Task ABodyBeingRead_EndsWhenTheCleanUpRemovesItsCeremony()
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            var limits = OneValidator();
+            var old = HeldCeremony(160);
+            try
+            {
+                var read = await BeingRead(server, limits, old);
+                old.StartTimestamp = TimeUtil.GetTime() - 3700;
+                FrostSessionStorage.CleanupOldSessions();
+                Assert.False(FrostSessionStorage.DKGSessions.ContainsKey(old.SessionId));
+                Assert.True(await Ends(read, TimeSpan.FromSeconds(10)), "a body is still read for a ceremony that was removed");
+                Assert.True(SpinWait.SpinUntil(() => FrostSessionStorage.DkgReservedCount == 0, TimeSpan.FromSeconds(5)));
+            }
+            finally { ServePosts(); }
+        }
     }
 }
