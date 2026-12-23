@@ -515,11 +515,12 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// <summary>
         /// Session ids of the starts this validator has accepted, with when and under which leader, kept twice as long as a
         /// start stays fresh. An aborted or replaced ceremony keeps its entry: its start is still in date, and sent again it
-        /// would open the ceremony anew.
+        /// would open the ceremony anew. A start refused for want of the priority fee is kept too, apart from the accepted ones and
+        /// under its leader (AskedForFee), with the key that signed it in full: see <see cref="NoteDkgStartAskedForFee"/>.
         /// </summary>
-        private static readonly Dictionary<string, (long At, string Leader)> SeenDkgStarts = new(StringComparer.Ordinal);
+        private static readonly Dictionary<(string SessionId, string? AskedForFee), (long At, string Leader, string? Signer, bool GivenUp)> SeenDkgStarts = new();
         /// <summary>The same starts in the order they were accepted: the ones past their time are dropped from the oldest end, never by reading them all.</summary>
-        private static readonly Queue<(long At, string SessionId)> SeenDkgStartsInOrder = new();
+        private static readonly Queue<(long At, (string SessionId, string? AskedForFee) Start)> SeenDkgStartsInOrder = new();
         /// <summary>How many of the kept starts each leader made.</summary>
         private static readonly Dictionary<string, int> SeenDkgStartsByLeader = new(StringComparer.Ordinal);
         private static readonly object SeenDkgStartsGate = new();
@@ -538,8 +539,8 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         {
             while (SeenDkgStartsInOrder.Count > 0 && SeenDkgStartsInOrder.Peek().At < nowSeconds - 2 * DKG_START_MAX_AGE_SECONDS)
             {
-                var (_, id) = SeenDkgStartsInOrder.Dequeue();
-                if (!SeenDkgStarts.Remove(id, out var seen)) continue;
+                var (_, start) = SeenDkgStartsInOrder.Dequeue();
+                if (!SeenDkgStarts.Remove(start, out var seen)) continue;
                 if (SeenDkgStartsByLeader.TryGetValue(seen.Leader, out var count) && count > 1) SeenDkgStartsByLeader[seen.Leader] = count - 1;
                 else SeenDkgStartsByLeader.Remove(seen.Leader);
             }
@@ -561,17 +562,62 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             {
                 DropExpiredDkgStarts(nowSeconds);
                 var leader = leaderAddress ?? "";
-                if (SeenDkgStarts.ContainsKey(sessionId)) return false;
+                if (SeenDkgStarts.ContainsKey((sessionId, null))) return false;
                 if (SeenDkgStartsByLeader.TryGetValue(leader, out var held) && held >= MaxSeenDkgStartsPerLeader)
                 {
                     refusal = DkgStartsOfLeaderFullReason;
                     return false;
                 }
-                SeenDkgStarts.Add(sessionId, (nowSeconds, leader));
-                SeenDkgStartsInOrder.Enqueue((nowSeconds, sessionId));
-                SeenDkgStartsByLeader[leader] = SeenDkgStartsByLeader.TryGetValue(leader, out var count) ? count + 1 : 1;
+                KeepDkgStartRecord((sessionId, null), nowSeconds, leader);
                 return true;
             }
+        }
+
+        /// <summary>Keeps a start not kept yet. Called with <see cref="SeenDkgStartsGate"/> held.</summary>
+        private static void KeepDkgStartRecord((string SessionId, string? AskedForFee) start, long nowSeconds, string leader, string? signer = null)
+        {
+            SeenDkgStarts.Add(start, (nowSeconds, leader, signer, GivenUp: false));
+            SeenDkgStartsInOrder.Enqueue((nowSeconds, start));
+            SeenDkgStartsByLeader[leader] = SeenDkgStartsByLeader.TryGetValue(leader, out var count) ? count + 1 : 1;
+        }
+
+        /// <summary>
+        /// How long a start refused for want of the priority fee may still be taken when its coordinator asks again, in seconds: a
+        /// coordinator's tries of one start share its limit for a single request (FrostMPCService.SendRetryingBusy).
+        /// </summary>
+        public const int DKG_FEE_ASKED_SECONDS = 30;
+
+        /// <summary>
+        /// Records a start refused here for want of the priority fee (<see cref="DkgPriorityFee"/>). Its coordinator gives that attempt
+        /// up, pays, and comes back with a new start; with nothing kept of the first, a copy of it sent on by a participant
+        /// once the fee was mined took the place the fee was paid for, and the new start was asked for a second fee. The start may
+        /// be asked again for <see cref="DKG_FEE_ASKED_SECONDS"/>, and is used after that, or once its coordinator gives it up
+        /// (<see cref="GiveUpDkgStartAskedForFee"/>). Used for its own leader alone: an id without a leader's tag can be put on a
+        /// start of another's, whose refusal must not use up, or give up, the first leader's.
+        /// </summary>
+        public static void NoteDkgStartAskedForFee(string sessionId, long nowSeconds, string leaderAddress, string contentSigner)
+        {
+            lock (SeenDkgStartsGate)
+                if (DkgStartRecordRefusal(leaderAddress, nowSeconds) == null && !SeenDkgStarts.ContainsKey((sessionId, leaderAddress)))
+                    KeepDkgStartRecord((sessionId, leaderAddress), nowSeconds, leaderAddress, contentSigner);
+        }
+
+        /// <summary>The key that signed in full a start of <paramref name="leaderAddress"/> this validator refused for want of the fee, or null.</summary>
+        public static string? SignerOfDkgStartAskedForFee(string sessionId, string leaderAddress)
+        {
+            lock (SeenDkgStartsGate) return SeenDkgStarts.TryGetValue((sessionId, leaderAddress), out var asked) ? asked.Signer : null;
+        }
+
+        /// <summary>
+        /// A start of <paramref name="leaderAddress"/> refused here for want of the fee is given up by its coordinator: used from now
+        /// on. Gives the session a copy of it opened meanwhile, if any, for the caller to give up.
+        /// </summary>
+        public static DKGSession? GiveUpDkgStartAskedForFee(string sessionId, string leaderAddress)
+        {
+            lock (SeenDkgStartsGate)
+                if (SeenDkgStarts.TryGetValue((sessionId, leaderAddress), out var asked)) SeenDkgStarts[(sessionId, leaderAddress)] = asked with { GivenUp = true };
+            // A copy being settled now is waited for; one settled later finds the start used.
+            return HeldDkg(sessionId) is { } held && string.Equals(held.LeaderAddress, leaderAddress, StringComparison.Ordinal) ? held : null;
         }
 
         /// <summary>Why a new start of <paramref name="leaderAddress"/> cannot be recorded now (<see cref="MaxSeenDkgStartsPerLeader"/>), or null.</summary>
@@ -584,10 +630,17 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             }
         }
 
-        public static bool DkgStartWasSeen(string? sessionId)
+        /// <summary>
+        /// Whether a start of this session id is used: accepted before, or, of <paramref name="leaderAddress"/>, refused for the fee and
+        /// no longer to be asked again (<see cref="NoteDkgStartAskedForFee"/>).
+        /// </summary>
+        public static bool DkgStartWasSeen(string? sessionId, string? leaderAddress = null, long? nowSeconds = null)
         {
             if (string.IsNullOrEmpty(sessionId)) return false;
-            lock (SeenDkgStartsGate) return SeenDkgStarts.ContainsKey(sessionId);
+            lock (SeenDkgStartsGate)
+                return SeenDkgStarts.ContainsKey((sessionId, null))
+                    || (!string.IsNullOrEmpty(leaderAddress) && SeenDkgStarts.TryGetValue((sessionId, leaderAddress), out var asked)
+                        && (asked.GivenUp || (nowSeconds ?? TimeUtil.GetTime()) - asked.At > DKG_FEE_ASKED_SECONDS));
         }
 
         /// <summary>
@@ -688,7 +741,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             lock (DkgPlaceGate)
             {
                 if (DKGSessions.ContainsKey(kept.SessionId)) return DkgKeep.HeldAlready;
-                if (DkgStartWasSeen(kept.SessionId)) return DkgKeep.UsedBefore;
+                if (DkgStartWasSeen(kept.SessionId, kept.LeaderAddress, nowSeconds)) return DkgKeep.UsedBefore;
                 if (DkgStartRecordRefusal(kept.LeaderAddress, nowSeconds) != null) return DkgKeep.LeaderRecordFull;
                 if (!DKGSessions.TryAdd(kept.SessionId, kept)) return DkgKeep.HeldAlready;
                 var outcome = SettleKept(kept, settle, nowSeconds, out superseded);
@@ -778,7 +831,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             if (countRoom && underWay.Count >= DkgPlaces(rekey))
                 return rekey ? RekeyRoomFullReason : DkgRoomFullReason;
             if (string.IsNullOrEmpty(leaderAddress)) return null;
-            if (!replacesHeld && DkgStartWasSeen(sessionId))
+            if (!replacesHeld && DkgStartWasSeen(sessionId, leaderAddress, nowSeconds))
                 return DkgStartUsedReason;
             if (!replacesHeld && DkgStartRecordRefusal(leaderAddress, nowSeconds) is { } recordFull)
                 return recordFull;
