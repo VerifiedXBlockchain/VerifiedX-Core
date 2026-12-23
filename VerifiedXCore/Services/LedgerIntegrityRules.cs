@@ -1363,6 +1363,12 @@ namespace VerifiedXCore.Services
         /// <summary><see cref="ContractCodeIsTimeless(string?)"/> for a body whose digest (<see cref="BodyDigest"/>) the caller has.</summary>
         public static bool ContractCodeIsTimeless(string? body, string digest) => !string.IsNullOrEmpty(body) && FactsOf(body, digest).NotTimeless == null;
 
+        /// <summary>
+        /// The reason <see cref="NotTimelessBecause"/> gives when reading the text itself failed (it does not unpack, or the
+        /// parse threw): unlike the others it says nothing of what the code is, and may come of a fault of this node.
+        /// </summary>
+        internal const string CannotBeRead = "it cannot be read";
+
         /// <summary>Why a body's code is not timeless; null when it is.</summary>
         public static string? NotTimelessBecause(string? body) => string.IsNullOrEmpty(body) ? "it is empty" : FactsOf(body).NotTimeless;
 
@@ -1455,6 +1461,9 @@ namespace VerifiedXCore.Services
             return facts;
         }
 
+        /// <summary>Tests only: runs as a body's text is read for its facts (a fault of this node while reading it).</summary>
+        internal static Action<string>? ParseFactsForTests;
+
         private static BodyFacts ParseFacts(string body)
         {
             TimelessParses++;
@@ -1463,6 +1472,7 @@ namespace VerifiedXCore.Services
                 new(why, why, why, textUnits ?? VerifiedXCore.Trillium.ContractReadWork.UnpackUnits(body, SmartContractUtility.MaxDecompressedContractBytes), neverRuns);
             try
             {
+                ParseFactsForTests?.Invoke(body);
                 var text = System.Text.Encoding.Unicode.GetString(SmartContractUtility.Decompress(Convert.FromBase64String(body)));
                 textUnits = VerifiedXCore.Trillium.ContractReadWork.TextUnits(text);
                 if (text.TrimStart().StartsWith("#", StringComparison.Ordinal)) return All("it is a console command, not code");
@@ -1491,7 +1501,7 @@ namespace VerifiedXCore.Services
                     Outside(calls.FirstOrDefault(name => !TypeConversions.Contains(name) && name != "dateProc")),
                     textUnits.Value, TakesHeight: declared.Contains("DynamicEvolve"));
             }
-            catch { return All("it cannot be read"); }
+            catch { return All(CannotBeRead); }
         }
 
         /// <summary>

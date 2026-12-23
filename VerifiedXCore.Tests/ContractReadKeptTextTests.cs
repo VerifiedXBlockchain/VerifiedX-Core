@@ -518,6 +518,65 @@ namespace VerifiedXCore.Tests
             Assert.NotNull(VBTCContractV2.GetContract(vaultUid));
         }
 
+        private static void ForgetVaultAnswers()
+        {
+            LedgerIntegrityRules.ForgetStoredFeatureReads();
+            var cache = typeof(VerifiedXCore.Bitcoin.Services.VBTCService).GetField("_vbtcV2ContractCache", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!;
+            cache.GetType().GetMethod("Clear")!.Invoke(cache, null);
+        }
+
+        /// <summary>
+        /// Reading a vault's text fails on this node (it runs out of memory, say): the check then keeps "not a vault" for it,
+        /// and the backfill must not take that as what the code is.
+        /// </summary>
+        [Fact]
+        public async Task TheStartupBackfill_KeepsAVaultsRecord_WhenReadingItsTextFailedOnThisNode()
+        {
+            Globals.PathAuditRulesHeight = 0;
+            var uid = NewUid();
+            var body = VbtcTestContracts.VaultContractData(uid, "xSender", "tb1qfixture");
+            OwnedHere(body, uid);
+            HoldCopy(body);
+            await VBTCContractV2.SaveSmartContract(SmartContractMain.GenerateSmartContractInMemory(body)!, null, _owner.Address);
+            ForgetVaultAnswers();
+            var faults = 0;
+            LedgerIntegrityRules.ParseFactsForTests = text => { if (text == body) { faults++; throw new InsufficientMemoryException(); } };
+            try { await VerifiedXCore.Bitcoin.Services.VBTCService.BackfillLocalVBTCContracts(); }
+            finally { LedgerIntegrityRules.ParseFactsForTests = null; ForgetVaultAnswers(); }
+
+            Assert.True(faults > 0, "the text's read failed");
+            Assert.NotNull(VBTCContractV2.GetContract(uid));
+        }
+
+        /// <summary>A record of a contract that is no vault, but that holds what only this node has: kept.</summary>
+        [Theory]
+        [InlineData("history")]
+        [InlineData("open withdrawal")]
+        [InlineData("frost package")]
+        [InlineData("create tx")]
+        public async Task TheStartupBackfill_KeepsARecordOfANonVault_ThatHoldsThisNodesOwnData(string held)
+        {
+            Globals.PathAuditRulesHeight = 0;
+            var uid = NewUid();
+            var body = VaultBodyWithAConversion(uid);
+            OwnedHere(body, uid);
+            HoldCopy(body);
+            await VBTCContractV2.SaveSmartContract(SmartContractMain.GenerateSmartContractInMemory(body)!, null, _owner.Address);
+            var record = VBTCContractV2.GetContract(uid)!;
+            switch (held)
+            {
+                case "history": record.WithdrawalHistory = new List<VBTCWithdrawalHistory> { new VBTCWithdrawalHistory { RequestHash = "r", Amount = 0.1M, BTCDestination = "tb1qdest" } }; break;
+                case "open withdrawal": record.WithdrawalStatus = VBTCWithdrawalStatus.Requested; record.ActiveWithdrawalRequestHash = "r"; break;
+                case "frost package": record.FrostPubkeyPackage = "package"; break;
+                case "create tx": record.CreateTxHash = "create"; break;
+            }
+            VBTCContractV2.GetDb().Update(record);
+
+            await VerifiedXCore.Bitcoin.Services.VBTCService.BackfillLocalVBTCContracts();
+
+            Assert.NotNull(VBTCContractV2.GetContract(uid));
+        }
+
         [Fact]
         public async Task TheStartupBackfill_KeepsAVaultsRecord_WhenItsCodeCannotBeReadNow()
         {
