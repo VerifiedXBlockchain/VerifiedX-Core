@@ -4318,12 +4318,18 @@ namespace VerifiedXCore.Bitcoin.Services
                         {
                             // A record kept before the wallet asked the chain (see WalletKeepsVaultRecord): one for a contract that
                             // is no vault goes; the contract itself stays in the wallet.
-                            if (!WalletKeepsVaultRecord(scState.SmartContractUID, scState.ContractData))
+                            // Judged by the contract's code as the chain reads it (the header: the first state row of its UID), not
+                            // by this row's, which a later row under the same UID may be.
+                            var chainCode = SmartContractStateTrei.GetSmartContractHeader(scState.SmartContractUID)?.ContractData;
+                            if (!string.IsNullOrEmpty(chainCode) && !WalletKeepsVaultRecord(scState.SmartContractUID, chainCode))
                             {
-                                if (RecordMayBeRemoved(VBTCContractV2.GetContract(scState.SmartContractUID), scState.ContractData))
+                                if (RecordMayBeRemoved(VBTCContractV2.GetContract(scState.SmartContractUID), chainCode))
                                 {
                                     VBTCContractV2.DeleteContract(scState.SmartContractUID);
-                                    SCLogUtility.Log($"VBTC-TRACE [6-Backfill]: REMOVED (not-a-vault-on-chain) — SCUID: {scState.SmartContractUID}", "VBTCService.BackfillLocalVBTCContracts()");
+                                    if (VBTCContractV2.GetContract(scState.SmartContractUID) == null)
+                                        SCLogUtility.Log($"VBTC-TRACE [6-Backfill]: REMOVED (not-a-vault-on-chain) — SCUID: {scState.SmartContractUID}", "VBTCService.BackfillLocalVBTCContracts()");
+                                    else
+                                        ErrorLogUtility.LogError($"The vault record of {scState.SmartContractUID} (not a vault on chain) could not be removed.", "VBTCService.BackfillLocalVBTCContracts()");
                                 }
                                 else
                                     SCLogUtility.Log($"VBTC-TRACE [6-Backfill]: KEPT (not-a-vault-on-chain, but the answer is not certain or the record holds this node's own data) — SCUID: {scState.SmartContractUID}", "VBTCService.BackfillLocalVBTCContracts()");

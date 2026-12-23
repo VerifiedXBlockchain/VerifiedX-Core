@@ -548,6 +548,28 @@ namespace VerifiedXCore.Tests
             Assert.NotNull(VBTCContractV2.GetContract(uid));
         }
 
+        /// <summary>
+        /// Two state rows under one contract id, the older a vault's, the newer an ordinary contract's: the chain reads the
+        /// first, so the backfill keeps the vault's record whichever row it meets.
+        /// </summary>
+        [Fact]
+        public async Task TheStartupBackfill_KeepsAVaultsRecord_WhenALaterStateRowUnderItsIdIsNoVault()
+        {
+            Globals.PathAuditRulesHeight = 0;
+            AccountData.GetAccounts().InsertSafe(new Account { Address = _owner.Address, PublicKey = _owner.Pub, PrivateKey = "0" + _owner.Key.secret.ToString("x") });
+            var uid = NewUid();
+            var vaultBody = VbtcTestContracts.VaultContractData(uid, "xSender", "tb1qfixture");
+            var states = SmartContractStateTrei.GetSCST();
+            states.Insert(new SmartContractStateTrei { SmartContractUID = uid, ContractData = vaultBody, MinterAddress = "xSender", OwnerAddress = _owner.Address, IsLocked = false, Nonce = 0 });
+            states.Insert(new SmartContractStateTrei { SmartContractUID = uid, ContractData = VaultBodyWithAConversion(uid), MinterAddress = "xSender", OwnerAddress = _owner.Address, IsLocked = false, Nonce = 0 });
+            HoldCopy(vaultBody);
+            await VBTCContractV2.SaveSmartContract(SmartContractMain.GenerateSmartContractInMemory(vaultBody)!, null, _owner.Address);
+
+            await VerifiedXCore.Bitcoin.Services.VBTCService.BackfillLocalVBTCContracts();
+
+            Assert.NotNull(VBTCContractV2.GetContract(uid));
+        }
+
         /// <summary>A record of a contract that is no vault, but that holds what only this node has: kept.</summary>
         [Theory]
         [InlineData("history")]
