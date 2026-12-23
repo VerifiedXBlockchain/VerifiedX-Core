@@ -19,8 +19,8 @@ using Xunit;
 namespace VerifiedXCore.Tests
 {
     /// <summary>
-    /// Which beacon this node's own upload connects to: a beacon saved because an NFT sent to this node named it is tried
-    /// only after every default beacon, while a beacon the owner added is still tried first. Driven through
+    /// Which beacon this node's own upload connects to: a beacon saved because an NFT sent to this node named it is never
+    /// tried for an upload, while a beacon the owner added is still tried first. Driven through
     /// <see cref="BeaconUtility.EstablishBeaconConnection"/> against a beacon hub on this machine; the addresses each
     /// connection is opened to are recorded in the order they are tried.
     /// </summary>
@@ -95,7 +95,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public async Task A_beacon_saved_for_an_nft_before_the_flag_existed_is_tried_after_the_defaults_too()
+        public async Task A_beacon_saved_for_an_nft_before_the_flag_existed_is_not_tried_either()
         {
             AddDefault(Here);
             // The values the download path has always given a beacon it saves; no Learned flag.
@@ -109,13 +109,15 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public async Task A_beacon_saved_for_an_nft_is_still_used_when_no_default_answers()
+        public async Task A_beacon_saved_for_an_nft_is_not_used_for_an_upload_even_when_no_default_answers()
         {
             AddDefault(Away);
             Assert.True(await P2PClient.BeaconFileReadyCheck("sc:1", "art.png", FakeBeacon.LocatorOf(Here)));
 
-            Assert.Equal(new[] { Away, Here }, await Upload());
-            Assert.Equal(Here, Connected());
+            _tried.Clear();
+            Assert.False(await BeaconUtility.EstablishBeaconConnection(true, false));
+            Assert.Equal(new[] { Away }, _tried.ToArray());
+            Assert.Null(Connected());
         }
 
         [Fact]

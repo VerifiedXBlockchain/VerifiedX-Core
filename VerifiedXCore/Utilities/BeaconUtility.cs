@@ -68,20 +68,9 @@ namespace VerifiedXCore.Utilities
                     }
                 }
 
-                if (conResult)
-                    return true;
-
-                // Beacons saved because an NFT sent to this node named them come last, after every default.
-                var learned = Globals.Beacons.Values.Where(x => !x.SelfBeacon && x.DefaultBeacon == false && Learned(x)).ToList();
-                learned.Shuffle();
-                foreach (var beacon in learned)
-                {
-                    var url = "http://" + beacon.IPAddress + ":" + Globals.Port + "/beacon";
-                    if (await P2PClient.ConnectBeacon_New(url, beacon, upload ? "y" : "n", download ? "y" : "n"))
-                        return true;
-                }
-
-                return false;
+                // A beacon saved because an NFT sent to this node named it is never used for an upload: the
+                // connection made here is kept and taken by every later upload while it stays open.
+                return conResult;
             }
 
             ErrorLogUtility.LogError("Failed to connect to every beacon stored in wallet. Please ensure you are not blocking outside connections to 3338, 13338, 23338, or 33338.", "BeaconUtility.EstablishBeaconConnection()");
@@ -92,7 +81,7 @@ namespace VerifiedXCore.Utilities
         /// Whether a beacon was saved because an NFT sent to this node named it (<see cref="Beacons.Learned"/>), not
         /// chosen by this node's owner. A row saved that way before the flag existed is known by the values that save
         /// gives it (not a default, region 0, deleted after download, cached two days); the commands that add a beacon
-        /// never give that set, and a line of beacons.txt that does is ranked the same way.
+        /// never give that set, and a line of beacons.txt that does is treated the same way.
         /// </summary>
         internal static bool Learned(Beacons beacon) =>
             beacon.Learned

@@ -22,7 +22,7 @@ namespace VerifiedXCore.Models
         public int Region { get; set; }
         /// <summary>
         /// Saved because an NFT this node was sent names it, not chosen by this node's owner: kept for that NFT's asset
-        /// download and never preferred for this node's own uploads (BeaconUtility.EstablishBeaconConnection).
+        /// download and never used for this node's own uploads (BeaconUtility.EstablishBeaconConnection).
         /// </summary>
         public bool Learned { get; set; }
 
