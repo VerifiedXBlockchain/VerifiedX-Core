@@ -49,6 +49,35 @@ namespace VerifiedXCore.Trillium
 		internal static bool SendsKeptForTheRead(long? blockHeight) =>
 			(blockHeight ?? (Globals.LastBlock?.Height ?? -1) + 1) >= Globals.ContractSendsPerReadHeight;
 
+		/// <summary>
+		/// Held around a run of code that calls send(): takes <see cref="SendTableLock"/>, points the language's table at this
+		/// session's own when its sends are kept for the read, and points it back at the process's table when the run ends.
+		/// </summary>
+		private sealed class SendTableHold : IDisposable
+		{
+			public SendTableHold(TrilliumRepl session)
+			{
+				Monitor.Enter(SendTableLock);
+				try
+				{
+					session._sendsKept ??= SendsKeptForTheRead(VerifiedXCore.Services.ContractClock.BlockHeight); // one table for the whole read
+					if (session._sendsKept == true)
+						global::Trillium.ReadConstants.ReadConstants.SCReadData = session._ownSends ??= new Dictionary<string, string[]>();
+				}
+				catch
+				{
+					Dispose(); // never left holding the lock or another session's table
+					throw;
+				}
+			}
+
+			public void Dispose()
+			{
+				global::Trillium.ReadConstants.ReadConstants.SCReadData = ProcessSendTable;
+				Monitor.Exit(SendTableLock);
+			}
+		}
+
 		private static bool CallsSend(SyntaxNode root)
 		{
 			var pending = new Stack<SyntaxNode>();
@@ -224,22 +253,10 @@ namespace VerifiedXCore.Trillium
 			var budget = ContractReadBudget.Active;
 			var compileWork = budget == null ? 0L : VerifiedXCore.Services.LedgerIntegrityRules.ContractCompileCost(syntaxTree.Root).Work
 				+ (_previous == null ? budget.TakeBodyCompileWork() : 0); // the body is the first submission
-			var limits = ContractRunLimits.For(VerifiedXCore.Services.ContractClock.BlockHeight, budget, _compiledWork + compileWork);
 			_callsSend |= CallsSend(syntaxTree.Root);
 			EvaluationResult result;
-			if (!_callsSend)
-				result = compilation.Evaluate(_variables, limits);
-			else
-			{
-				lock (SendTableLock)
-				{
-					_sendsKept ??= SendsKeptForTheRead(VerifiedXCore.Services.ContractClock.BlockHeight); // one table for the whole read
-					if (_sendsKept == true)
-						global::Trillium.ReadConstants.ReadConstants.SCReadData = _ownSends ??= new Dictionary<string, string[]>();
-					try { result = compilation.Evaluate(_variables, limits); }
-					finally { global::Trillium.ReadConstants.ReadConstants.SCReadData = ProcessSendTable; }
-				}
-			}
+			using (_callsSend ? new SendTableHold(this) : null)
+				result = compilation.Evaluate(_variables, ContractRunLimits.For(VerifiedXCore.Services.ContractClock.BlockHeight, budget, _compiledWork + compileWork));
 			budget?.AfterRun(result);
 
 			if (!result.Diagnostics.Any())
