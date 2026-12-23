@@ -51,14 +51,23 @@ namespace VerifiedXCore.Tests
             return outcome;
         }
 
+        private static FrostCeremonyOutcome GaveABadShare(params string[] by)
+        {
+            var outcome = FrostCeremonyOutcome.Fail(FrostCeremonyFailureCode.Round2InvalidShares, "s", "does not verify");
+            outcome.InvalidShareHolders = by.ToList();
+            return outcome;
+        }
+
         /// <summary>
         /// Six of sixteen holders withhold their shares, one a session, which is more than one run names, and eight withdrawals are
         /// open on two vaults the sixteen hold. The run that meets them first ends with four of them named; the next names the
         /// other two and signs; every run after that signs at its first session. Before, each run began with all sixteen again and
-        /// none of the eight was signed.
+        /// none of the eight was signed. The same holds for holders whose shares do not verify.
         /// </summary>
-        [Fact]
-        public async Task HoldersThatWithholdTheirShares_AreLeftOutOfEveryOpenWithdrawal_OnEveryVaultTheyHold()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task HoldersThatWithholdTheirShares_AreLeftOutOfEveryOpenWithdrawal_OnEveryVaultTheyHold(bool badShares)
         {
             await Start();
             var holders = Signers.Concat(Enumerable.Range(0, 12).Select(_ => NewKey())).ToList();
@@ -77,7 +86,7 @@ namespace VerifiedXCore.Tests
             {
                 var one = withhold.FirstOrDefault(w => asked.Any(v => v.ValidatorAddress == w));
                 sessions.Add((sighash, one == null));
-                return Task.FromResult(one != null ? Withheld(one)
+                return Task.FromResult(one != null ? badShares ? GaveABadShare(one) : Withheld(one)
                     : FrostCeremonyOutcome.Ok(new FrostSigningResult { SchnorrSignature = signature, MessageHash = sighash, SignatureValid = true }, "s", input));
             };
             BitcoinTransactionService.BroadcastHexForTests = hex =>
@@ -93,6 +102,54 @@ namespace VerifiedXCore.Tests
                     Assert.Equal(7, signed.Distinct().Count());
                     Assert.Equal(6, sessions.Count(s => !s.Signed));                                // each of the six cost one session, once
                     Assert.Equal(13, sessions.Count);
+                });
+            }
+            finally { BitcoinTransactionService.CeremonyForTests = null; FrostSignatureStore.Clear(); }
+        }
+
+        /// <summary>
+        /// One withdrawal alone, and six of sixteen holders that fail its sessions one at a time: 'w' gives no share, 'b' gives one
+        /// that does not verify. Whichever they do, the first run names four and the second the other two, and signs.
+        /// </summary>
+        [Theory]
+        [InlineData("wwwwww")]
+        [InlineData("bbbbbb")]
+        [InlineData("bwbwbw")]
+        public async Task OneWithdrawal_IsSignedInTheSecondRun_HoweverSixHoldersFailTheirShare(string does)
+        {
+            await Start();
+            var holders = Signers.Concat(Enumerable.Range(0, 12).Select(_ => NewKey())).ToList();
+            var vault = await CreateVault(Tip + 1, keyHolders: holders);
+            await Report(_btc.Mine(Pay(vault.Script, 150_000)));
+            await Request(vault.Uid, 0.001M);
+            var me = holders[0].Address;
+            var failing = holders.Skip(1).Take(6).Select((h, i) => (h.Address, Does: does[i])).ToList();
+            var sessions = new List<string>();
+            var signed = 0;
+            var signature = Convert.ToHexString(new Key().SignTaprootKeySpend(uint256.One, TaprootSigHash.Default).ToBytes()).ToLowerInvariant();
+            BitcoinTransactionService.CeremonyForTests = (sighash, asked, input) =>
+            {
+                var one = failing.FirstOrDefault(f => asked.Any(v => v.ValidatorAddress == f.Address));
+                sessions.Add(one.Address ?? "");
+                return Task.FromResult(one.Address == null
+                    ? FrostCeremonyOutcome.Ok(new FrostSigningResult { SchnorrSignature = signature, MessageHash = sighash, SignatureValid = true }, "s", input)
+                    : one.Does == 'b' ? GaveABadShare(one.Address) : Withheld(one.Address));
+            };
+            BitcoinTransactionService.BroadcastHexForTests = hex =>
+            {
+                signed++;
+                return Task.FromResult<(string?, string?)>((NBitcoin.Transaction.Parse(hex, Network.Main).GetHash().ToString(), null));
+            };
+            try
+            {
+                await AsLeader(me, holders, async () =>
+                {
+                    Assert.Single(await Pass(me));
+                    Assert.Equal(failing.Take(4).Select(f => f.Address), sessions);                 // no more sessions than one run opens
+                    Assert.Equal(0, signed);
+                    Assert.Single(await Pass(me));
+                    Assert.Equal(failing.Select(f => f.Address).Append(""), sessions);              // each of the six cost one session, once
+                    Assert.Equal(1, signed);
                 });
             }
             finally { BitcoinTransactionService.CeremonyForTests = null; FrostSignatureStore.Clear(); }

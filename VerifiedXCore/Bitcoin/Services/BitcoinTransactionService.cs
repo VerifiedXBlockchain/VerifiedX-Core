@@ -511,7 +511,7 @@ namespace VerifiedXCore.Bitcoin.Services
         /// input, while the rest are as many as the key signs with (asked again, a slow holder costs every input the same
         /// wait). The list is left as it is for a key the chain holds no row for: how many it signs with is not known here.
         /// </summary>
-        /// <summary>New sessions a signing run opens for one input when holders withhold Round 2, each without them.</summary>
+        /// <summary>New sessions a signing run opens for one input when holders give no Round 2 share, or one that does not verify, each without them.</summary>
         internal const int MaxWithheldRetries = 3;
 
         /// <summary>Tests only: stands in for one input's signing ceremony (sighash, holders asked, input).</summary>
@@ -688,10 +688,12 @@ namespace VerifiedXCore.Bitcoin.Services
                     }
 
                     // Coordinate FROST signing ceremony for this input's sighash. A holder that committed in Round 1 and
-                    // gave no share fails the session; a new session goes on at once without it while the rest are still as
-                    // many as the key signs with (a start the wallet signed in advance cannot open a new session).
+                    // gave no share, or one that does not verify, fails the session; a new session goes on at once without it
+                    // while the rest are still as many as the key signs with (a start the wallet signed in advance cannot open
+                    // a new session).
                     FrostCeremonyOutcome ceremonyOutcome;
                     var withheldSoFar = new HashSet<string>(StringComparer.Ordinal);
+                    var invalidSoFar = new HashSet<string>(StringComparer.Ordinal);
                     for (var attempt = 0; ; attempt++)
                     {
                         ceremonyOutcome = CeremonyForTests != null ? await CeremonyForTests(sighashHex, validators, i) : await FrostMPCService.CoordinateSigningCeremony(
@@ -713,18 +715,22 @@ namespace VerifiedXCore.Bitcoin.Services
                         slowSoFar.UnionWith(ceremonyOutcome.SlowHolders);
                         ceremonyOutcome.SlowHolders = slowSoFar.ToList();
 
-                        if (ceremonyOutcome.Success || ceremonyOutcome.FailureCode != FrostCeremonyFailureCode.Round2SharesWithheld
+                        if (ceremonyOutcome.Success
+                            || ceremonyOutcome.FailureCode is not (FrostCeremonyFailureCode.Round2SharesWithheld or FrostCeremonyFailureCode.Round2InvalidShares)
                             || inputAuth != null || attempt >= MaxWithheldRetries || FrostMPCService.RunDeadline.Value.IsCancellationRequested)
                             break;
                         withheldSoFar.UnionWith(ceremonyOutcome.Withholders ?? new List<string>());
-                        var without = WithoutSlowHolders(validators, withheldSoFar, scUID);
+                        invalidSoFar.UnionWith(ceremonyOutcome.InvalidShareHolders ?? new List<string>());
+                        var without = WithoutSlowHolders(validators, withheldSoFar.Union(invalidSoFar, StringComparer.Ordinal).ToList(), scUID);
                         if (without.Count == validators.Count) break;           // nobody can be left out: the run ends as before
                         validators = without;
-                        LogUtility.Log($"[FROST] Input {i}: Round 2 withheld by {string.Join(",", ceremonyOutcome.Withholders ?? new List<string>())}; a new session goes on without them ({validators.Count} holders).",
+                        LogUtility.Log($"[FROST] Input {i}: {ceremonyOutcome.FailureCode} by {string.Join(",", (ceremonyOutcome.FailureCode == FrostCeremonyFailureCode.Round2InvalidShares ? ceremonyOutcome.InvalidShareHolders : ceremonyOutcome.Withholders) ?? new List<string>())}; a new session goes on without them ({validators.Count} holders).",
                             "BitcoinTransactionService.SignTransactionWithFROST()");
                     }
                     if (withheldSoFar.Count > 0)
                         ceremonyOutcome.Withholders = withheldSoFar.Union(ceremonyOutcome.Withholders ?? new List<string>(), StringComparer.Ordinal).ToList();
+                    if (invalidSoFar.Count > 0)
+                        ceremonyOutcome.InvalidShareHolders = invalidSoFar.Union(ceremonyOutcome.InvalidShareHolders ?? new List<string>(), StringComparer.Ordinal).ToList();
                     foreach (var holder in ceremonyOutcome.LateHolders)
                         if ((lateCounts[holder] = lateCounts.GetValueOrDefault(holder) + 1) >= 2 && lateLeftOut.Add(holder))
                             LogUtility.Log($"[FROST] Input {i}: {holder} answered late on two inputs; the inputs still to sign go on without it while the rest are as many as the key signs with.",
