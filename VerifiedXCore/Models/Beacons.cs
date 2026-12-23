@@ -20,6 +20,11 @@ namespace VerifiedXCore.Models
         public bool SelfBeacon { get; set; }
         public bool SelfBeaconActive { get; set; }
         public int Region { get; set; }
+        /// <summary>
+        /// Saved because an NFT this node was sent names it, not chosen by this node's owner: kept for that NFT's asset
+        /// download and never preferred for this node's own uploads (BeaconUtility.EstablishBeaconConnection).
+        /// </summary>
+        public bool Learned { get; set; }
 
         public static LiteDB.ILiteCollection<Beacons>? GetBeacons()
         {
@@ -154,6 +159,7 @@ namespace VerifiedXCore.Models
                         existingBeaconInfo.IsPrivateBeacon = beacon.IsPrivateBeacon;
                         existingBeaconInfo.BeaconUID = beacon.BeaconUID;
                         existingBeaconInfo.Region = beacon.Region;
+                        existingBeaconInfo.Learned = beacon.Learned;
 
                         beacons.UpdateSafe(existingBeaconInfo); //update existing record
                         return true;
@@ -196,6 +202,7 @@ namespace VerifiedXCore.Models
                             existingBeaconInfo.BeaconUID = beacon.BeaconUID;
                             existingBeaconInfo.DefaultBeacon = beacon.DefaultBeacon;
                             existingBeaconInfo.Region = beacon.Region;
+                            existingBeaconInfo.Learned = beacon.Learned;
 
                             beacons.UpdateSafe(existingBeaconInfo); //update existing record
                         }

@@ -352,16 +352,14 @@ namespace VerifiedXCore.Beacon
                             // Add the file content to the form data
                             formData.Add(fileContent, "file", Path.GetFileName(Selected_file));
                             string url = $"http://{serverIpAddress}:{serverPort}/upload/{scUID}";
-                            // Send the POST request to the API endpoint
-                            var response = await client.PostAsync(url, formData);
+                            // Only the answer's status is used: none of its body is read, so what the beacon sends
+                            // after its headers takes no memory here.
+                            using var request = new HttpRequestMessage(HttpMethod.Post, url) { Content = formData };
+                            using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
 
                             // Check if the request was successful (status code 200)
                             if (response.IsSuccessStatusCode)
                             {
-                                var responseContent = await response.Content.ReadAsStringAsync();
-                                Console.WriteLine("File uploaded successfully!");
-                                Console.WriteLine("Server response: " + responseContent);
-                               
                                 return new BeaconResponse { Status = 1, Description = "Success" };
                             }
                             else
