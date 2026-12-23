@@ -212,6 +212,37 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task ARecoverThisNodesMempoolDoesNotTake_IsNotSaidToWaitThere_AndNothingIsSentOrRecorded()
+        {
+            await ConnectPeer();
+            var recover = new Transaction
+            {
+                Timestamp = TimeUtil.GetTime(), FromAddress = _address, ToAddress = "Reserve_Base", Amount = 0M, Nonce = 0,
+                TransactionType = TransactionType.RESERVE, Data = "{\"Function\":\"Recover()\"}",
+            };
+            recover.Fee = FeeCalcService.CalculateTXFee(recover);
+            recover.Build();
+            recover.Signature = SignatureService.CreateSignature(recover.Hash, _vault.Key, _vault.Pub);
+            Assert.True(TransactionData.GetPool().InsertSafe(recover) != null); // its row is taken: a second insert of it fails
+
+            var why = await TransactionData.SubmitOwnRecover(recover);
+
+            Assert.Equal("this node's mempool did not take it", why);
+            Assert.Empty(PeerHub.Got);
+            Assert.Null(TransactionData.GetAll().FindOne(x => x.Hash == recover.Hash));
+        }
+
+        [Fact]
+        public async Task ARecoverNoPeerTook_IsSaidToWaitInThisNodesMempool_WhereItIs()
+        {
+            var answer = await Endpoint();
+
+            var message = (string)answer["Message"]!;
+            Assert.EndsWith("It waits in this node's mempool only.", message);
+            Assert.Single(TransactionData.GetPool().Find(x => x.FromAddress == _address && x.TransactionType == TransactionType.RESERVE));
+        }
+
+        [Fact]
         public async Task NoPeerIsConnected_TheEndpointSaysTheRecoverWentNowhere()
         {
             var answer = await Endpoint();

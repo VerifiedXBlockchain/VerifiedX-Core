@@ -1339,7 +1339,7 @@ namespace VerifiedXCore.Models
                     if (await TransactionData.SubmitOwnRecover(tx) is { } noneTook)
                     {
                         ErrorLogUtility.LogError($"Recover() {tx.Hash} of {account.Address}: {noneTook}.", "ReserveAccount.CreateReserveRecoverTx()");
-                        return (null, $"Recover() {tx.Hash} was not sent: {noneTook}. It waits in this node's mempool only.");
+                        return (null, $"Recover() {tx.Hash} was not sent: {noneTook}.");
                     }
 
                     return (tx, "");
