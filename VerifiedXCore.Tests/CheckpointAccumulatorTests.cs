@@ -1001,12 +1001,13 @@ namespace VerifiedXCore.Tests
                 {
                     var writes = pair ? random.Next(17, 31) : random.Next(0, 25);
                     var (posA, posB) = (random.Next(writes), random.Next(writes));
+                    // One key, written in its two spellings at the two positions (the same position: both there).
+                    var lower = pair ? $"xvar{seed}_{next++:D5}" : "";
                     for (var w = 0; w < writes; w++)
                     {
                         if (pair && (w == posA || w == posB))
                         {
                             // Two keys the collation takes as one, in this block among many rows.
-                            var lower = $"xvar{seed}_{next++:D5}";
                             foreach (var key in w == posA && w == posB ? new[] { lower, lower.ToUpperInvariant() } : new[] { w == posA ? lower : lower.ToUpperInvariant() })
                             {
                                 var added = new AccountStateTrei { Key = key, Balance = random.Next(1, 50) };
