@@ -350,7 +350,9 @@ namespace VerifiedXCore.Bitcoin.Models
         /// <summary>
         /// Writes what a vault says of itself (deposit address, validators, FROST group key, threshold, proof, S3C setting, linked
         /// contract) over those fields of its record, in place: nothing else of the record changes, so a withdrawal saved
-        /// meanwhile stays. Whether a record was written.
+        /// meanwhile stays. Never over a record of a vault this node made or expects (its creating transaction or its FROST
+        /// package is there): its key is what this node expects the chain's to be, and is compared with it. The condition and
+        /// the write are one update of the store. Whether a record was written.
         /// </summary>
         public static bool SetVaultFieldsFrom(string smartContractUID, TokenizationV2Feature vault)
         {
@@ -368,7 +370,9 @@ namespace VerifiedXCore.Bitcoin.Models
                     TotalRegisteredValidators = snapshot.Count,
                     IsS3C = vault.IsS3C,
                     LinkedContractUID = vault.LinkedContractUID,
-                }, x => x.SmartContractUID == smartContractUID) > 0;
+                }, x => x.SmartContractUID == smartContractUID
+                    && (x.CreateTxHash == null || x.CreateTxHash == "")
+                    && (x.FrostPubkeyPackage == null || x.FrostPubkeyPackage == "")) > 0;
             }
             catch (Exception ex)
             {

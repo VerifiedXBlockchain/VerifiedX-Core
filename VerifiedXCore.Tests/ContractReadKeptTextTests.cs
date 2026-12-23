@@ -966,6 +966,45 @@ namespace VerifiedXCore.Tests
             Assert.Single(VBTCContractV2.GetDb().Find(x => x.SmartContractUID == uid));
         }
 
+        /// <summary>
+        /// A record of a vault this node made or expects (its creating transaction or its FROST package is there) holds the key
+        /// this node expects. A vault with another key under that id on the chain does not overwrite it: the record stays as it
+        /// was, so what compares the chain's key with the expected one still finds them different. Also when the creating
+        /// transaction is saved between the backfill's look and its write.
+        /// </summary>
+        [Theory]
+        [InlineData("create tx")]
+        [InlineData("frost package")]
+        [InlineData("create tx saved meanwhile")]
+        public async Task TheStartupBackfill_NeverOverwritesTheKeyOfAVaultThisNodeMadeOrExpects(string held)
+        {
+            Globals.PathAuditRulesHeight = 0;
+            var uid = NewUid();
+            var body = Vault(uid); // the chain's vault: key 02aa…
+            var expectedKey = "02" + new string('b', 64);
+            LocalOwner(); State(uid, body, _owner.Address); HoldCopy(body);
+            await VBTCContractV2.SaveSmartContract(SmartContractMain.GenerateSmartContractInMemory(body)!, null, _owner.Address);
+            var record = VBTCContractV2.GetContract(uid)!;
+            record.FrostGroupPublicKey = expectedKey; // the pending companion's key this node expects
+            if (held == "create tx") record.CreateTxHash = "create";
+            if (held == "frost package") record.FrostPubkeyPackage = "package";
+            VBTCContractV2.GetDb().Update(record);
+            if (held == "create tx saved meanwhile")
+                VerifiedXCore.Bitcoin.Services.VBTCService.BeforeRecordWriteForTests = id =>
+                {
+                    if (id != uid) return;
+                    var now = VBTCContractV2.GetContract(uid)!;
+                    now.CreateTxHash = "create";
+                    VBTCContractV2.GetDb().Update(now);
+                };
+            try { await VerifiedXCore.Bitcoin.Services.VBTCService.BackfillLocalVBTCContracts(); }
+            finally { VerifiedXCore.Bitcoin.Services.VBTCService.BeforeRecordWriteForTests = null; }
+
+            var after = VBTCContractV2.GetContract(uid)!;
+            Assert.Equal(expectedKey, after.FrostGroupPublicKey);
+            Assert.NotEqual(SmartContractStateTrei.GetSmartContractHeader(uid)!.ContractData, ""); // the chain's vault is still there
+        }
+
         [Fact]
         public async Task AReceivedVault_StillKeepsItsVaultRecord()
         {

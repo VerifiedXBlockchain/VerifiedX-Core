@@ -4416,13 +4416,14 @@ namespace VerifiedXCore.Bitcoin.Services
                             if (!string.IsNullOrEmpty(chainCode) && ChainVaultForRecord(scState.SmartContractUID, chainCode) is { } heldVault
                                 && VBTCContractV2.GetContract(scState.SmartContractUID) is { } held && !RecordMatchesVault(held, heldVault))
                             {
-                                // In place, the vault's own fields only: what this node keeps in the record (withdrawals, its FROST
-                                // package) stays, also one saved meanwhile by another request.
+                                // In place, the vault's own fields only: what this node keeps in the record (withdrawals) stays, also
+                                // one saved meanwhile by another request. A record of a vault this node made or expects (its creating
+                                // transaction or FROST package is there) is never written: its key is what this node expects.
                                 BeforeRecordWriteForTests?.Invoke(scState.SmartContractUID);
                                 if (VaultFeature(heldVault) is { } chainFeature && VBTCContractV2.SetVaultFieldsFrom(scState.SmartContractUID, chainFeature))
                                     SCLogUtility.Log($"VBTC-TRACE [6-Backfill]: REFILLED (record differed from the chain's vault) — SCUID: {scState.SmartContractUID}", "VBTCService.BackfillLocalVBTCContracts()");
                                 else
-                                    ErrorLogUtility.LogError($"The vault record of {scState.SmartContractUID} could not be filled again from the chain's vault.", "VBTCService.BackfillLocalVBTCContracts()");
+                                    ErrorLogUtility.LogError($"The vault record of {scState.SmartContractUID} differs from the chain's vault and was kept as it is (this node made or expects it, or the write failed).", "VBTCService.BackfillLocalVBTCContracts()");
                                 continue;
                             }
                             skippedExisting++;
