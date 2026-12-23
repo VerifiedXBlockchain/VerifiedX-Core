@@ -36,6 +36,7 @@ namespace VerifiedXCore.Tests
              Globals.VbtcV1RetirementHeight, Globals.ContractBlockReadBudgetHeight, Globals.MaxBlockContractReadWork, Globals.ContractReadLimitsHeight,
              Globals.ContractRunLimitsHeight, Globals.RewriteRuleTypesHeight, Globals.RoyaltyRewriteRulesHeight);
         private readonly (int, long, long, int) _limits = (ContractAdmissionReads.PlaceWaitMs, ContractAdmissionReads.MostUnitsPerSender, Globals.VbtcVaultTxSizeHeight, ContractAdmissionReads.MostWaiting);
+        private readonly (long, long, long) _vaultHeights = (Globals.V2TransferMultiHeight, Globals.PathAuditRulesHeight, ContractAdmissionReads.MostUnitsPerTurn);
 
         public ContractAdmissionReadsTests()
         {
@@ -50,6 +51,7 @@ namespace VerifiedXCore.Tests
         {
             SmartContractMain.DecompileForTests = null;
             (ContractAdmissionReads.PlaceWaitMs, ContractAdmissionReads.MostUnitsPerSender, Globals.VbtcVaultTxSizeHeight, ContractAdmissionReads.MostWaiting) = _limits;
+            (Globals.V2TransferMultiHeight, Globals.PathAuditRulesHeight, ContractAdmissionReads.MostUnitsPerTurn) = _vaultHeights;
             (Globals.ContractTextReadCountHeight, Globals.StoredReadOncePerBlockHeight, Globals.StoredBodyReadCountHeight, Globals.StoredReadBudgetHeight,
              Globals.VbtcV1RetirementHeight, Globals.ContractBlockReadBudgetHeight, Globals.MaxBlockContractReadWork, Globals.ContractReadLimitsHeight,
              Globals.ContractRunLimitsHeight, Globals.RewriteRuleTypesHeight, Globals.RoyaltyRewriteRulesHeight) = _prior;
@@ -638,6 +640,152 @@ namespace VerifiedXCore.Tests
             Assert.Contains("is not a vBTC V2 contract", (await TransactionValidatorService.VerifyTX(Lock(nft, stranger, "counted"))).Item2);
             Assert.Equal(2, reads.Values.Sum());
             Assert.True(ContractAdmissionReads.UnitsOf(stranger.Address) > 2 * 400_000, $"{ContractAdmissionReads.UnitsOf(stranger.Address)}");
+        }
+
+        // ── A transaction that names many contracts ─────────────────────────────────────────────────────────────
+
+        /// <summary>One transfer that draws on each of <paramref name="contracts"/>, as a wallet writes it.</summary>
+        private static VfxTx TransferFromEach(V by, V to, IReadOnlyList<string> contracts) => Signed(new VfxTx
+        {
+            ToAddress = to.Address, TransactionType = TransactionType.VBTC_V2_TRANSFER,
+            Data = JsonConvert.SerializeObject(new
+            {
+                Function = "TransferVBTCMultiV2()", FromAddress = by.Address, ToAddress = to.Address, TotalAmount = 0.001M * contracts.Count,
+                Inputs = contracts.Select(uid => new { SCUID = uid, Amount = 0.001M }),
+            }),
+        }, by);
+
+        private static List<string> FailingContracts(int count, V owner, int lineBreaks) =>
+            Enumerable.Range(0, count).Select(_ => { var uid = NewUid(); return Stored(uid, FailingBody(uid, owner, lineBreaks), owner); }).ToList();
+
+        private async Task StartWithManyInputs(bool frozen)
+        {
+            await Start();
+            Globals.V2TransferMultiHeight = Globals.PathAuditRulesHeight = 1;
+            if (frozen) Globals.BitcoinAttestationHeight = 1; // the first rule that asks whether a contract is a vault is then another
+        }
+
+        /// <summary>
+        /// A transfer that names many contracts has their code read a turn at a time, so another's transaction waits for one turn
+        /// and not for them all; and each is read once, however many rules ask about it.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ATransferThatNamesManyContracts_GivesItsPlaceUpBetweenThem(bool frozen)
+        {
+            await StartWithManyInputs(frozen);
+            V honest = Casters[0], to = Casters[1];
+            const int each = 12, readTakesMs = 200;
+            ContractAdmissionReads.MostUnitsPerTurn = 1; // these bodies are short, and the reads slow
+            var many = Enumerable.Range(0, ContractAdmissionReads.Places).Select(_ => NewKey()).ToList();
+            foreach (var by in many) StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = by.Address, Balance = 10M, Nonce = 0 });
+            var transfers = many.Select(by => TransferFromEach(by, to, FailingContracts(each, honest, 10))).ToList();
+            var uid = NewUid();
+            var mintBody = Plain(uid, honest);
+            var mint = Mint(uid, mintBody, honest);
+            var reads = new System.Collections.Concurrent.ConcurrentDictionary<string, int>();
+            SmartContractMain.DecompileForTests = body => { if (body == mintBody) return; reads.AddOrUpdate(body, 1, (_, n) => n + 1); Thread.Sleep(readTakesMs); };
+            ContractAdmissionReads.PlaceWaitMs = each * readTakesMs / 2;
+            var judged = transfers.Select(t => Task.Run(() => TransactionValidatorService.VerifyTX(t))).ToList();
+            for (var i = 0; i < 500 && reads.Count < many.Count; i++) await Task.Delay(5);
+            Assert.Equal((true, "Transaction has been verified."), await TransactionValidatorService.VerifyTX(mint));
+            Assert.Contains(judged, j => !j.IsCompleted);                                                           // judged while they were
+            Assert.All(await Task.WhenAll(judged), v => Assert.Contains("is not a vBTC V2 contract", v.Item2));
+            Assert.Equal(many.Count * each, reads.Count);
+            Assert.All(reads.Values, times => Assert.Equal(1, times));
+        }
+
+        /// <summary>Between two of the contracts a transfer names, its sender's allowance is asked again: once it is used up, no more of them are read.</summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ATransferThatNamesManyContracts_IsNotReadPastItsSendersAllowance(bool frozen)
+        {
+            await StartWithManyInputs(frozen);
+            V sender = Casters[0], to = Casters[1];
+            var transfer = TransferFromEach(sender, to, FailingContracts(20, sender, 100_000));
+            (ContractAdmissionReads.MostUnitsPerTurn, ContractAdmissionReads.MostUnitsPerSender) = (100_000, 500_000);
+            var reads = CountReads();
+            var stopped = await Assert.ThrowsAsync<NodeStateFaultException>(() => TransactionValidatorService.VerifyTX(transfer));
+            Assert.Contains("send the transaction again later", stopped.Message);
+            Assert.InRange(reads.Values.Sum(), 2, 5);
+            Assert.True(ContractAdmissionReads.UnitsOf(sender.Address) >= 500_000);
+        }
+
+        /// <summary>An honest transfer from many vaults is judged on a node that has read none of them, and their code is not read again after.</summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ATransferFromManyVaults_IsJudged_AndTheirCodeReadOnce(bool frozen)
+        {
+            await StartWithManyInputs(frozen);
+            V holder = Casters[0], to = Casters[1];
+            var vaults = Enumerable.Range(0, VerifiedXCore.Bitcoin.Services.VBTCService.MaxMultiTransferInputs).Select(i =>
+            {
+                var uid = NewUid();
+                SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
+                {
+                    SmartContractUID = uid, OwnerAddress = Minter.Address, ContractData = VbtcTestContracts.VaultContractData(uid, Minter.Address, "bcrt1p" + uid[..34]),
+                    SCStateTreiTokenizationTXes = new List<SmartContractStateTreiTokenizationTX> { new() { FromAddress = "+", ToAddress = holder.Address, Amount = 1.0M } },
+                });
+                return uid;
+            }).ToList();
+            var transfer = TransferFromEach(holder, to, vaults);
+            var reads = CountReads();
+            var (ok, why) = await TransactionValidatorService.VerifyTX(transfer);
+            if (frozen) Assert.Contains("has been frozen since block", why);
+            else Assert.True(ok, why);
+            Assert.Equal(vaults.Count, reads.Values.Sum());
+            Assert.Equal((ok, why), await TransactionValidatorService.VerifyTX(transfer));
+            Assert.Equal(vaults.Count, reads.Values.Sum());
+        }
+
+        /// <summary>
+        /// A bridge caster's transaction names the vault of every lock it draws on: it is judged to its end, whatever that takes
+        /// of its sender's allowance. One that names no more than anybody's may is not, and one of a retired kind has none read.
+        /// </summary>
+        [Fact]
+        public async Task ABridgeCastersTransactionThatNamesManyVaults_IsJudgedToItsEnd()
+        {
+            await StartWithManyInputs(frozen: true);
+            V caster = Casters[0], other = Casters[4];
+            Hold(Record(3, 1, "prev", Casters.Take(4), "Promotion", Casters[3].Address)); // the bridge's committee
+            VfxTx Of(TransactionType type, V by, List<string> contracts) => Signed(new VfxTx
+            {
+                ToAddress = by.Address, TransactionType = type,
+                Data = JsonConvert.SerializeObject(new { Function = "Any()", LockId = "none", Allocations = contracts.Select((uid, i) => new { LockId = $"none{i}", SmartContractUID = uid, Amount = 0.001M }) }),
+            }, by);
+            (ContractAdmissionReads.MostUnitsPerTurn, ContractAdmissionReads.MostUnitsPerSender) = (1, 10);
+            var reads = CountReads();
+            Assert.Contains("no longer accepted", (await TransactionValidatorService.VerifyTX(Of(TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_COMPLETE, other, FailingContracts(3, other, 1_000)))).Item2);
+            Assert.Empty(reads);
+
+            await Assert.ThrowsAsync<NodeStateFaultException>(() => TransactionValidatorService.VerifyTX(Of(TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK, other, FailingContracts(4, other, 1_000))));
+            Assert.Equal(1, reads.Values.Sum());
+
+            reads.Clear();
+            var (ok, why) = await TransactionValidatorService.VerifyTX(Of(TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK, caster, FailingContracts(8, other, 1_000)));
+            Assert.False(ok);
+            Assert.True(reads.Values.Sum() == 8, $"{reads.Values.Sum()}: {why}");
+        }
+
+        /// <summary>A body refused once it is parsed, for what it costs to compile or for a fault of the parser on it, has that work counted for its sender, whether the code parses or not.</summary>
+        [Theory]
+        [InlineData("function last(){}", "costs more to compile than a contract may")]
+        [InlineData("function last(){} = = (", "costs more to compile than a contract may")]
+        [InlineData("", "cannot be read")] // a call after the last function
+        public async Task ABodyRefusedOnceItIsParsed_UsesUpWhatParsingItTook(string end, string refusal)
+        {
+            await Start();
+            var sender = Casters[0];
+            var names = Enumerable.Range(0, 2_600).Select(i => $"f{(char)('a' + i / 676)}{(char)('a' + i / 26 % 26)}{(char)('a' + i % 26)}").ToList();
+            var body = Pack(string.Concat(names.Select(n => $"function {n}(){{}}")) + string.Concat(names.Select(n => $"{n}()")) + end);
+            var payment = Signed(new VfxTx { ToAddress = Casters[1].Address, Amount = 0.1M, TransactionType = TransactionType.TX, Data = JsonConvert.SerializeObject(new { Data = body }) }, sender);
+            var (ok, why) = await TransactionValidatorService.VerifyTX(payment);
+            Assert.False(ok);
+            Assert.Contains(refusal, why);
+            Assert.True(ContractAdmissionReads.UnitsOf(sender.Address) >= LedgerIntegrityRules.CarriedBodyReads * LedgerIntegrityRules.MaxContractCompileWork, $"{ContractAdmissionReads.UnitsOf(sender.Address)}");
         }
 
         /// <summary>

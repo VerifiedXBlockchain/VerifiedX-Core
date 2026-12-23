@@ -27,9 +27,9 @@ namespace VerifiedXCore.Utilities
                     return false;
                 }
             }
-            else if(Globals.Beacons.Values.Where(x => x.DefaultBeacon == false && !x.SelfBeacon).Any())
+            else if(Globals.Beacons.Values.Where(x => x.DefaultBeacon == false && !x.SelfBeacon && !Learned(x)).Any())
             {
-                var nonDefaultBeacon = Globals.Beacons.Values.Where(x => x.DefaultBeacon == false && !x.SelfBeacon).ToList();
+                var nonDefaultBeacon = Globals.Beacons.Values.Where(x => x.DefaultBeacon == false && !x.SelfBeacon && !Learned(x)).ToList();
                 nonDefaultBeacon.Shuffle();
                 var cResult = false;
                 foreach(var beacon in nonDefaultBeacon)
@@ -68,12 +68,25 @@ namespace VerifiedXCore.Utilities
                     }
                 }
 
+                // A beacon saved because an NFT sent to this node named it is never used for an upload: the
+                // connection made here is kept and taken by every later upload while it stays open.
                 return conResult;
             }
 
             ErrorLogUtility.LogError("Failed to connect to every beacon stored in wallet. Please ensure you are not blocking outside connections to 3338, 13338, 23338, or 33338.", "BeaconUtility.EstablishBeaconConnection()");
             return false; //something failed if we reach here. This means ZERO connections were made to beacon
         }
+
+        /// <summary>
+        /// Whether a beacon was saved because an NFT sent to this node named it (<see cref="Beacons.Learned"/>), not
+        /// chosen by this node's owner. A row saved that way before the flag existed is known by the values that save
+        /// gives it (not a default, region 0, deleted after download, cached two days); the commands that add a beacon
+        /// never give that set, and a line of beacons.txt that does is treated the same way.
+        /// </summary>
+        internal static bool Learned(Beacons beacon) =>
+            beacon.Learned
+            || (!beacon.DefaultBeacon && !beacon.SelfBeacon && !beacon.SelfBeaconActive && !beacon.IsPrivateBeacon && beacon.Region == 0
+                && beacon.AutoDeleteAfterDownload && beacon.FileCachePeriodDays == 2);
 
         public static async Task SendAssets(string scUID, List<string> assets, BeaconNodeInfo connectedBeacon)
         {

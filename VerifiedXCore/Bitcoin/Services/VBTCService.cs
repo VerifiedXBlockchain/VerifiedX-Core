@@ -326,9 +326,13 @@ namespace VerifiedXCore.Bitcoin.Services
                 return cached.IsV2;
             // From Globals.StoredReadOncePerBlockHeight a body is read once in a block for this check too, whichever contract
             // names it: a later check there takes the first answer (a failure's too, which is not cached), and runs nothing.
-            var onceKey = VerifiedXCore.Services.LedgerIntegrityRules.StoredReadOnce() ? $"v2|{plain}|{digest}" : null;
+            var checkKey = V2CheckKey(plain, digest);
+            var onceKey = VerifiedXCore.Services.LedgerIntegrityRules.StoredReadOnce() ? checkKey : null;
             if (onceKey != null && VerifiedXCore.Trillium.ContractReadWork.TryAnswered(onceKey, out var answered) && answered is bool knownV2)
                 return knownV2;
+            // At admission a failure is this judgement's answer to its end, so no later rule reads the code again.
+            if (VerifiedXCore.Trillium.ContractReadWork.CheckFailed(checkKey))
+                return false;
 
             bool isV2;
             SmartContractMain? scMain;
@@ -354,6 +358,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     "VBTCService.IsVbtcV2Contract()");
                 DecompileFailureSettled(FailureKey("v2", scState.SmartContractUID, digest, ex));
                 if (onceKey != null) VerifiedXCore.Trillium.ContractReadWork.NoteFirstRead(onceKey, 0, false);
+                VerifiedXCore.Trillium.ContractReadWork.NoteCheckFailed(checkKey);
                 return false; // not cached: asked again next time, or once a settled failure's hold lapses
             }
 
@@ -364,10 +369,18 @@ namespace VerifiedXCore.Bitcoin.Services
             return isV2;
         }
 
+        /// <summary>The key a V2 check of the code with this digest is kept under, in a block or a judgement at admission.</summary>
+        private static string V2CheckKey(bool plain, string digest) => $"v2|{plain}|{digest}";
+
         /// <summary>Whether <see cref="IsVbtcV2Contract"/> has an answer for the contract that it can give on this flow without running its code.</summary>
-        internal static bool VaultAnswerKept(SmartContractHeader header) =>
-            _vbtcV2ContractCache.TryGetValue(header.SmartContractUID, out var kept) && kept.Plain == RuleHeight >= Globals.PathAuditRulesHeight
-            && kept.DataDigest == Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(header.ContractData))) && (kept.Budgeted || !VerifiedXCore.Trillium.ContractReadScope.IsOpen) && (kept.RunLimited || !ReadIsRunLimited);
+        internal static bool VaultAnswerKept(SmartContractHeader header)
+        {
+            var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(header.ContractData)));
+            var plain = RuleHeight >= Globals.PathAuditRulesHeight;
+            return (_vbtcV2ContractCache.TryGetValue(header.SmartContractUID, out var kept) && kept.Plain == plain && kept.DataDigest == digest
+                    && (kept.Budgeted || !VerifiedXCore.Trillium.ContractReadScope.IsOpen) && (kept.RunLimited || !ReadIsRunLimited))
+                || VerifiedXCore.Trillium.ContractReadWork.CheckFailed(V2CheckKey(plain, digest));
+        }
 
         /// <summary>What a vault's code says of the vault, from the read that found it to be one.</summary>
         private sealed record VaultFacts(bool Budgeted, bool RunLimited, bool IsS3C, string? DepositAddress, string[]? Holders);

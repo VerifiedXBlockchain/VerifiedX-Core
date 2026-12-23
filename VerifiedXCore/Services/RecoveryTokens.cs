@@ -65,9 +65,10 @@ namespace VerifiedXCore.Services
             : $"{signatureTime}{recoveryAddress}{reserve}{Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(new { named.Take, named.Leave })))).ToLowerInvariant()}";
 
         /// <summary>
-        /// The entries a Recover() may take off its recovery address (none for any other transaction). A debit of one does not
-        /// share the block (SameBlockDebitGuard): judged against the balance before the block and applied after the entry has
-        /// left, a transfer of it would pay out what is no longer there.
+        /// The entries a Recover() may take off a row (none for any other transaction): those named to leave, off its recovery
+        /// address, and those named to come, off the reserve. Neither a debit nor a credit of one shares the block
+        /// (SameBlockDebitGuard), as both are judged on the rows before the block and may be applied after the entry has left: a debit
+        /// needs the balance it held, and a credit the place it had on a row that may be full.
         /// </summary>
         internal static List<SameBlockDebitGuard.DebitKey> Leaving(Transaction tx, long height)
         {
@@ -76,7 +77,8 @@ namespace VerifiedXCore.Services
             {
                 var data = ConsensusData.ParseObjectNoDates(tx.Data, height);
                 return (string?)data["Function"] == "Recover()" && Read(data, height).Named is { } named && (string?)data["RecoveryAddress"] is { Length: > 0 } holder
-                    ? named.Leave.Select(id => new SameBlockDebitGuard.DebitKey(SameBlockDebitGuard.LedgerKind.Token, id, holder)).ToList() : new();
+                    ? named.Leave.Select(id => new SameBlockDebitGuard.DebitKey(SameBlockDebitGuard.LedgerKind.Token, id, holder))
+                        .Concat(named.Take.Select(id => new SameBlockDebitGuard.DebitKey(SameBlockDebitGuard.LedgerKind.Token, id, tx.FromAddress))).ToList() : new();
             }
             catch (Exception ex) when (ex is JsonException or ArgumentException or FormatException or InvalidCastException) { return new(); }   // refused by VerifyTX
         }

@@ -1813,8 +1813,10 @@ namespace VerifiedXCore
         /// <summary>
         /// From this height the read work a block counts (ContractBlockReadBudgetHeight, StoredBodyReadCountHeight) includes
         /// the length of the code read: its characters, its line breaks, its syntax errors and the text its runs work through
-        /// (Trillium.ContractReadUnits). Before it only the compile work, calls and steps of code that parses were counted, so
-        /// a body padded with line breaks counted as a short one, and one with a syntax error counted nothing. A vault the
+        /// (Trillium.ContractReadUnits); what parsing it takes, for stored code as for carried code
+        /// (LedgerIntegrityRules.ParseUnits); and something for each carried string tried as code, whatever is in it. Before it
+        /// only the compile work, calls and steps of code that parses were counted, so a body padded with line breaks counted
+        /// as a short one, and one with a syntax error or that is no code counted nothing. A vault the
         /// chain watches is no longer read to tell whether it is a V1 contract (LedgerIntegrityRules.VbtcV1Frozen), so a
         /// transaction on it takes none of the block's read work. Unset (long.MaxValue) on mainnet and testnet.
         /// </summary>
@@ -1853,8 +1855,8 @@ namespace VerifiedXCore
         public const long SeatReturnsUnpacedTestnetHeight = long.MaxValue;
         /// <summary>
         /// From this height a reserve's Recover() may name the tokens to bring first and the entries of a full recovery address
-        /// that go onto the reserve's row to make room for them, signed by the recovery key (Services.RecoveryTokens).
-        /// Unset (long.MaxValue) on mainnet and testnet.
+        /// that go onto the reserve's row to make room for them, signed by the recovery key (Services.RecoveryTokens). No debit
+        /// or credit of an entry it names shares its block (SameBlockDebitGuard). Unset (long.MaxValue) on mainnet and testnet.
         /// </summary>
         public static long RecoveryTokensNamedHeight = long.MaxValue;
         public const long RecoveryTokensNamedTestnetHeight = long.MaxValue;
