@@ -38,6 +38,11 @@ namespace VerifiedXCore.Services
         public const string RemovedCollection = "finality_commit_removed";
         /// <summary>The kept elements are read again in this many buckets, one a checkpoint.</summary>
         public const int Buckets = 1024;
+        /// <summary>
+        /// The writes to the kept elements an update makes in one transaction of the store, rather than one each: few enough that
+        /// what the store holds until a commit stays small, however many rows changed.
+        /// </summary>
+        internal const int WritesPerCommit = 2_000;
         /// <summary>Raised when the canonical form of a row changes: a value of another format is built whole again.</summary>
         private const int Format = 1;
         private const string ElementDomain = "VFX_CHECKPOINT_ELEMENT_V1";
@@ -107,11 +112,15 @@ namespace VerifiedXCore.Services
         internal static int BucketOf(string elementId) =>
             BitConverter.ToUInt16(SHA256.HashData(Encoding.UTF8.GetBytes(elementId)), 0) % Buckets;
 
-        /// <summary>The rows of a collection under one key: by the key field for accounts and contracts, by id otherwise.</summary>
+        /// <summary>
+        /// The rows of a collection under one key: by the key field for accounts and contracts, by id otherwise. The key is passed
+        /// as a parameter, not written into the query's text: a text of its own for each key is parsed and compiled anew and kept
+        /// by the store for good, which made each key read slow and the memory grow with every key ever read.
+        /// </summary>
         private static IEnumerable<BsonDocument> RowsUnder(ILiteCollection<BsonDocument> coll, string tag, BsonValue key)
         {
             var natural = CheckpointCommitment.NaturalKeyOf(tag);
-            if (natural != null) return coll.Find(Query.EQ(natural, key)).ToList();
+            if (natural != null) return coll.Find(BsonExpression.Create(natural + " = @0", key)).ToList();
             var row = coll.FindById(key);
             return row == null ? Array.Empty<BsonDocument>() : new[] { row };
         }
@@ -251,10 +260,21 @@ namespace VerifiedXCore.Services
             var den = BigInteger.One;
             var count = meta["Count"].AsInt64;
             var elements = Elements(d);
+            // Written in transactions of WritesPerCommit: a stop between them leaves the value marked as updating, so it is built
+            // whole at the next checkpoint, as before.
+            var inTransaction = d.BeginTrans();
+            var writes = 0;
+            void Wrote()
+            {
+                if (!inTransaction || ++writes % WritesPerCommit != 0) return;
+                d.Commit();
+                inTransaction = d.BeginTrans();
+            }
 
             void Refresh(string tag, ILiteCollection<BsonDocument> coll, BsonValue key, BsonDocument? defaults, bool healing)
             {
                 KeysReadForTests++;
+                KeyReadStepForTests?.Invoke();
                 var id = ElementId(tag, key);
                 var kept = elements.FindById(id);
                 var now = ElementOf(tag, key, RowsUnder(coll, tag, key), defaults);
@@ -271,37 +291,48 @@ namespace VerifiedXCore.Services
                     elements.Upsert(new BsonDocument { ["_id"] = id, ["Hash"] = now, ["Bucket"] = BucketOf(id), ["Tag"] = tag, ["Key"] = key });
                 }
                 else elements.Delete(id);
+                Wrote();
             }
 
-            var sources = KeptSources.ToDictionary(s => s.Tag, s => s, StringComparer.Ordinal);
-            foreach (var (tag, sourceDb, collName) in sources.Values)
+            try
             {
-                var sdb = sourceDb() ?? throw new NodeStateFaultException($"the state database of '{tag}' is not open, so checkpoint {checkpoint}'s commitment cannot be computed");
-                var coll = sdb.GetCollection(collName);
-                var defaults = CheckpointCommitment.DefaultFields(tag, sdb);
-                var seen = new HashSet<string>(StringComparer.Ordinal);
-                foreach (var key in coll.Find(Query.GT("LastModifiedHeight", through)).Select(doc => KeyOf(doc, tag)).ToList()) // the keys, not the rows
+                var sources = KeptSources.ToDictionary(s => s.Tag, s => s, StringComparer.Ordinal);
+                foreach (var (tag, sourceDb, collName) in sources.Values)
                 {
-                    if (seen.Add(CheckpointCommitment.Canonical(key))) Refresh(tag, coll, key, defaults, healing: false);
+                    var sdb = sourceDb() ?? throw new NodeStateFaultException($"the state database of '{tag}' is not open, so checkpoint {checkpoint}'s commitment cannot be computed");
+                    var coll = sdb.GetCollection(collName);
+                    var defaults = CheckpointCommitment.DefaultFields(tag, sdb);
+                    var seen = new HashSet<string>(StringComparer.Ordinal);
+                    foreach (var key in coll.Find(Query.GT("LastModifiedHeight", through)).Select(doc => KeyOf(doc, tag)).ToList()) // the keys, not the rows
+                    {
+                        if (seen.Add(CheckpointCommitment.Canonical(key))) Refresh(tag, coll, key, defaults, healing: false);
+                    }
                 }
-            }
 
-            // The keys whose rows were removed (a contract's), each checked against the state now.
-            var removed = Removed(d);
-            foreach (var r in removed.FindAll().ToList())
-            {
-                if (sources.TryGetValue(r["Tag"].AsString, out var s) && s.Db() is { } sdb)
-                    Refresh(s.Tag, sdb.GetCollection(s.Coll), r["Key"], CheckpointCommitment.DefaultFields(s.Tag, sdb), healing: false);
-                removed.Delete(r["_id"]);
-            }
+                // The keys whose rows were removed (a contract's), each checked against the state now.
+                var removed = Removed(d);
+                foreach (var r in removed.FindAll().ToList())
+                {
+                    if (sources.TryGetValue(r["Tag"].AsString, out var s) && s.Db() is { } sdb)
+                        Refresh(s.Tag, sdb.GetCollection(s.Coll), r["Key"], CheckpointCommitment.DefaultFields(s.Tag, sdb), healing: false);
+                    removed.Delete(r["_id"]);
+                    Wrote();
+                }
 
-            // One bucket of the kept elements read again against the state: a row changed or removed without a write height
-            // is taken in on every node at this checkpoint.
-            var bucket = (int)((checkpoint / Math.Max(1, Globals.FinalityEpochBlocks)) % Buckets);
-            foreach (var e in elements.Find(Query.EQ("Bucket", bucket)).ToList())
+                // One bucket of the kept elements read again against the state: a row changed or removed without a write height
+                // is taken in on every node at this checkpoint.
+                var bucket = (int)((checkpoint / Math.Max(1, Globals.FinalityEpochBlocks)) % Buckets);
+                foreach (var e in elements.Find(Query.EQ("Bucket", bucket)).ToList())
+                {
+                    if (!sources.TryGetValue(e["Tag"].AsString, out var s) || s.Db() is not { } sdb) continue;
+                    Refresh(s.Tag, sdb.GetCollection(s.Coll), e["Key"], CheckpointCommitment.DefaultFields(s.Tag, sdb), healing: true);
+                }
+                if (inTransaction) d.Commit();
+            }
+            catch
             {
-                if (!sources.TryGetValue(e["Tag"].AsString, out var s) || s.Db() is not { } sdb) continue;
-                Refresh(s.Tag, sdb.GetCollection(s.Coll), e["Key"], CheckpointCommitment.DefaultFields(s.Tag, sdb), healing: true);
+                if (inTransaction) d.Rollback();
+                throw;
             }
 
             meta["Count"] = count;
@@ -323,6 +354,8 @@ namespace VerifiedXCore.Services
 
         /// <summary>Test seam: the keys a kept value's update has read again.</summary>
         internal static long KeysReadForTests;
+        /// <summary>Test seam: runs as an update reads each key again.</summary>
+        internal static Action? KeyReadStepForTests;
         /// <summary>Test seam: the times the kept value was built whole.</summary>
         internal static long BuiltWholeForTests;
 

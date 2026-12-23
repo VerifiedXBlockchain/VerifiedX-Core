@@ -304,6 +304,147 @@ namespace VerifiedXCore.Tests
             Assert.Equal(built + 1, CheckpointAccumulator.BuiltWholeForTests);
         }
 
+        /// <summary>
+        /// The kept value an update brings to each checkpoint is the one it gave before its writes went in transactions and its
+        /// key reads took the key as a parameter: the commitments of a run of checkpoints over many shapes of change (rows
+        /// added, changed, emptied and filled again, a contract held twice and removed, keys of every sort of character, more
+        /// keys than one transaction takes, a row changed without a write height and taken in at its bucket, a checkpoint with
+        /// nothing written) are those the earlier update gave, and each is the one built whole.
+        /// </summary>
+        [Fact]
+        public void TheValueBroughtToEachCheckpoint_IsTheOneTheEarlierUpdateGave_OverManyShapesOfChange()
+        {
+            const int bulk = CheckpointAccumulator.WritesPerCommit + 500;
+            var healBucket = (int)((Gate + 40) / 10 % CheckpointAccumulator.Buckets);
+            var healKey = Enumerable.Range(0, 100_000).Select(i => $"xHeal{i}").First(k => CheckpointAccumulator.BucketOf(CheckpointAccumulator.ElementId("astate", k)) == healBucket);
+            var odd = new[] { "x\"quoted\"", "x\\back\\slash", "x\u00dcn\u00efc\u00f8d\u00e9", "x\u65e5\u672c", "x\U0001F600", "x tab\there", "x{\"a\":1}" };
+            At(Gate - 40, () =>
+            {
+                StateData.GetAccountStateTrei().InsertBulkSafe(Enumerable.Range(0, bulk).Select(i => new AccountStateTrei { Key = $"xBulk{i:D5}", Balance = 1M + i }).ToList());
+                StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = healKey, Balance = 4M });
+            });
+            void Update(string key, Action<AccountStateTrei> change) { var a = Account(key); change(a); StateData.GetAccountStateTrei().UpdateSafe(a); }
+
+            var commitments = new System.Collections.Generic.List<string> { Checkpoint(Gate).Commitment };
+
+            At(Gate + 3, () =>
+            {
+                Update("xA002", a => a.Balance = 99M);
+                Update("xA005", a => (a.Balance, a.Nonce) = (0M, 0));
+                StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = "xNew", Balance = 3M });
+                foreach (var (key, i) in odd.Select((k, i) => (k, i)))
+                    StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = key, Balance = 7M + i, Nonce = i });
+            });
+            commitments.Add(Checkpoint(Gate + 10).Commitment);
+
+            At(Gate + 13, () =>
+            {
+                var rows = StateData.GetAccountStateTrei().Find(x => x.Key.StartsWith("xBulk")).ToList();
+                foreach (var a in rows) a.Balance += 0.5M;
+                StateData.GetAccountStateTrei().UpdateSafe(rows);
+                Update("xA005", a => a.Balance = 1M);
+                Update(odd[2], a => a.Nonce = 40);
+                SmartContractStateTrei.GetSCST().InsertSafe(new SmartContractStateTrei { SmartContractUID = "uid-1", OwnerAddress = "xA009", MinterAddress = "xA001" });
+                SmartContractStateTrei.GetSCST().InsertSafe(new SmartContractStateTrei { SmartContractUID = "uid-2", OwnerAddress = "xA003", MinterAddress = "xA003" });
+            });
+            commitments.Add(Checkpoint(Gate + 20).Commitment);
+
+            At(Gate + 24, () =>
+            {
+                SmartContractStateTrei.DeleteSmartContract(new SmartContractStateTrei { SmartContractUID = "uid-1" });
+                StateData.GetAccountStateTrei().InsertBulkSafe(Enumerable.Range(0, 3_000).Select(i => new AccountStateTrei { Key = $"xLate{i:D5}", Balance = 2M }).ToList());
+                var emptied = StateData.GetAccountStateTrei().Find(x => x.Key.StartsWith("xBulk0")).Take(100).ToList();
+                foreach (var a in emptied) a.Balance = 0M;
+                StateData.GetAccountStateTrei().UpdateSafe(emptied);
+                Update(odd[0], a => (a.Balance, a.Nonce) = (0M, 0));
+            });
+            commitments.Add(Checkpoint(Gate + 30).Commitment);
+
+            var unstamped = Account(healKey);
+            unstamped.Balance = 444M;
+            StateData.GetAccountStateTrei().Update(unstamped);                // no stamp: taken in at its bucket's checkpoint
+            At(Gate + 35, () => Update("xA007", a => a.Nonce = 70));
+            commitments.Add(Checkpoint(Gate + 40).Commitment);
+            commitments.Add(Checkpoint(Gate + 50).Commitment);              // nothing written
+
+            Assert.Equal(new[]
+            {
+                "2ced22c024d3b65db64d4345388898a0bdd73421fbd2eb6b01ca7c5df682aa54",
+                "4391c5e1966cba2e7aabcc7f16e3aef25285a600a1e8fd3ce69d1758935d53e9",
+                "c1770d059b1a05bc8fbe2f907daf6c83bde32e50fa936efb47e4f105bce6f9a6",
+                "a19616f8c7f557305a0c78140d43636105cb538e4cd53f94c0a11befe9e9bc16",
+                "90db9a67f17725de7d30e5df87f7a968a3cd04de3c94dc6f4351fca2c6d9e746",
+                "0ec1c8b37e1e2609944916b0a7d150c9139b2d99b143e9ed692c08c58829fd04",
+            }, commitments);
+        }
+
+        /// <summary>
+        /// An update reads each key written since the checkpoint before with one query text for every key, the key passed as a
+        /// parameter: the store compiles no query of its own for each key, which took most of an update's time and stayed in
+        /// its memory for good.
+        /// </summary>
+        [Fact]
+        public void AnUpdateOverManyKeys_CompilesNoQueryOfItsOwnForEachKey()
+        {
+            const int keys = 3_000;
+            At(Gate - 40, () => StateData.GetAccountStateTrei().InsertBulkSafe(Enumerable.Range(0, keys)
+                .Select(i => new AccountStateTrei { Key = $"xEach{i:D5}", Balance = 1M }).ToList()));
+            Checkpoint(Gate);
+            At(Gate + 3, () =>
+            {
+                var rows = StateData.GetAccountStateTrei().Find(x => x.Key.StartsWith("xEach")).ToList();
+                foreach (var a in rows) a.Balance = 2M;
+                StateData.GetAccountStateTrei().UpdateSafe(rows);
+            });
+
+            var before = CheckpointAccumulator.KeysReadForTests;
+            Checkpoint(Gate + 10);
+            Assert.InRange(CheckpointAccumulator.KeysReadForTests - before, keys, keys + 50);
+            Assert.Equal(0, CompiledQueriesNaming("xEach"));
+        }
+
+        /// <summary>The query texts the store has compiled and keeps (LiteDB's cache of compiled expressions) that name <paramref name="text"/>.</summary>
+        private static int CompiledQueriesNaming(string text)
+        {
+            var cache = typeof(BsonExpression).GetField("_cacheScalar", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)?.GetValue(null) as System.Collections.IDictionary;
+            Assert.True(cache != null, "LiteDB's cache of compiled expressions is no longer where this test reads it");
+            return cache!.Keys.Cast<object>().Count(k => k.ToString()!.Contains(text, StringComparison.Ordinal));
+        }
+
+        /// <summary>
+        /// An update that fails after some of its writes were committed leaves no transaction open and the value marked as
+        /// updating: the next try builds it whole, and it is the one built from the state.
+        /// </summary>
+        [Fact]
+        public void AnUpdateThatFailsPartWay_LeavesNoTransactionOpen_AndTheNextTryBuildsTheValueWhole()
+        {
+            const int keys = CheckpointAccumulator.WritesPerCommit + 500;
+            At(Gate - 40, () => StateData.GetAccountStateTrei().InsertBulkSafe(Enumerable.Range(0, keys)
+                .Select(i => new AccountStateTrei { Key = $"xPart{i:D5}", Balance = 1M }).ToList()));
+            Checkpoint(Gate);
+            At(Gate + 3, () =>
+            {
+                var rows = StateData.GetAccountStateTrei().Find(x => x.Key.StartsWith("xPart")).ToList();
+                foreach (var a in rows) a.Balance = 3M;
+                StateData.GetAccountStateTrei().UpdateSafe(rows);
+            });
+
+            var read = 0;
+            CheckpointAccumulator.KeyReadStepForTests = () => { if (++read == CheckpointAccumulator.WritesPerCommit + 100) throw new InvalidOperationException("stopped"); };
+            try { Assert.Throws<InvalidOperationException>(() => CheckpointCommitment.OnBlockStart(new Block { Height = Gate + 11 })); }
+            finally { CheckpointAccumulator.KeyReadStepForTests = null; }
+            Assert.Null(CheckpointCommitment.At(Gate + 10));
+
+            var db = DbContext.DB_BtcAttest;
+            Assert.True(db.BeginTrans());                                   // none was left open on this thread
+            db.Rollback();
+            Assert.True(db.GetCollection(CheckpointAccumulator.MetaCollection).FindById(1)["Updating"].AsBoolean);
+
+            var built = CheckpointAccumulator.BuiltWholeForTests;
+            Checkpoint(Gate + 10);
+            Assert.Equal(built + 1, CheckpointAccumulator.BuiltWholeForTests);
+        }
+
         /// <summary>The work of a checkpoint is the rows written since the one before and one bucket of the kept ones, not every row.</summary>
         [Fact]
         public void ACheckpointsWork_IsTheRowsWrittenSince_NotEveryRowThereIs()
