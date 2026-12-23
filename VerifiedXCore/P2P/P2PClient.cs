@@ -1234,8 +1234,18 @@ namespace VerifiedXCore.P2P
             host != null && host.Split('.').Length == 4 && IPAddress.TryParse(host, out var address)
             && address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork;
 
-        private static void CloseLater(HubConnection connection) =>
-            VerifiedXCore.Utilities.SafeTask.Forget(connection.DisposeAsync().AsTask(), "P2PClient.CloseBeaconConnection");
+        /// <summary>How long closing a beacon connection is waited for; the close goes on after it if the beacon is slow.</summary>
+        internal static TimeSpan BeaconCloseWait = TimeSpan.FromSeconds(1);
+
+        /// <summary>
+        /// Closes a beacon connection, waiting for it at most <see cref="BeaconCloseWait"/>. One still opening is closed once
+        /// its opening ends. Touches no store.
+        /// </summary>
+        private static async Task CloseBeaconConnection(HubConnection connection)
+        {
+            try { await connection.DisposeAsync().AsTask().WaitAsync(BeaconCloseWait); }
+            catch { }
+        }
 
         /// <summary>
         /// Opens a connection to a beacon's hub, or returns null. It does not reconnect once lost, takes no more than
@@ -1291,14 +1301,14 @@ namespace VerifiedXCore.P2P
             {
                 cancel.Cancel();
                 // Closed once the attempt has ended, so a beacon that answers late leaves nothing open.
-                CloseLater(connection);
+                await CloseBeaconConnection(connection);
                 LogUtility.Log("Failed! Connecting to Beacon: Reason - " + ex.Message, "ConnectBeacon()");
                 return null;
             }
 
             if (connection.State != HubConnectionState.Connected || string.IsNullOrEmpty(connection.ConnectionId))
             {
-                CloseLater(connection);
+                await CloseBeaconConnection(connection);
                 return null;
             }
             return connection;
@@ -1334,7 +1344,7 @@ namespace VerifiedXCore.P2P
                 BeaconNodeInfo? replaced = null;
                 Globals.Beacon.AddOrUpdate(beacon.IPAddress, nBeacon, (_, prior) => { replaced = prior; return nBeacon; });
                 if (replaced?.Connection != null && !ReferenceEquals(replaced.Connection, beaconHubConnection))
-                    CloseLater(replaced.Connection);
+                    await CloseBeaconConnection(replaced.Connection);
 
                 if (beaconHubConnection.State != HubConnectionState.Connected)
                 {
@@ -1404,12 +1414,12 @@ namespace VerifiedXCore.P2P
             }
             finally
             {
+                if (own != null)
+                    await CloseBeaconConnection(own);
                 if (!notice)
                     ChargeBeacon(ipAddress, clock.Elapsed);
                 else
                     pass?.NoticeTicks.AddOrUpdate(BeaconKey(ipAddress), clock.Elapsed.Ticks, (_, spent) => spent + clock.Elapsed.Ticks);
-                if (own != null)
-                    CloseLater(own);
             }
         }
 
