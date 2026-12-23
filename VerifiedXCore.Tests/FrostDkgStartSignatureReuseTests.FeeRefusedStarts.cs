@@ -362,5 +362,60 @@ namespace VerifiedXCore.Tests
             Assert.Equal(new[] { HttpStatusCode.OK, HttpStatusCode.TooManyRequests, HttpStatusCode.OK }, byStart.Select(s => s.Status));
             Assert.Contains(DkgPriorityFee.Marker, byStart[1].Answer);
         }
+
+        /// <summary>
+        /// A refused start costs its sender no place and no fee, and each was kept for an hour, for as many leaders as asked. One leader's
+        /// are kept to its last few and all of them to a limit, and neither its own nor others' use up what another leader needs: the
+        /// owner's refused start is still known after the flood, its copy is not taken, and its next start is.
+        /// </summary>
+        [Fact]
+        public async Task RefusedStarts_AreKeptToALimit_AndAFloodOfThemLeavesTheOwnersKnown()
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            var (owner, asksOften) = (Signers[3], FundedKey());
+            using var room = new FewPlaces(owner.Address) { Paid = 0M };
+            EveryPlaceTaken();
+            var (perLeader, prior) = (FrostSessionStorage.MaxDkgStartsAskedForFeePerLeader, FrostSessionStorage.MaxDkgStartsAskedForFee);
+            FrostSessionStorage.MaxDkgStartsAskedForFee = 300;
+            try
+            {
+                var (refused, sign) = NextStart(false, owner);
+                Assert.Contains(DkgPriorityFee.Marker, (await TryStart(server, StartedFrom, refused)).Body);
+                Assert.Equal(1, FrostSessionStorage.DkgStartsAskedForFeeCount);
+
+                var asked = new List<FrostDKGStartRequest>();
+                for (var i = 0; i < perLeader + 3; i++)
+                {
+                    asked.Add(NextStart(false, asksOften).Start);
+                    var (status, body) = await TryStart(server, ForwardedFrom, asked[^1]);
+                    Assert.True(status == HttpStatusCode.TooManyRequests && body.Contains(DkgPriorityFee.Marker), body); // the same answer each time
+                }
+                Assert.Equal(1 + perLeader, FrostSessionStorage.DkgStartsAskedForFeeCount);
+                Assert.Null(FrostSessionStorage.SignerOfDkgStartAskedForFee(asked[2].SessionId, asksOften.Address));
+                Assert.NotNull(FrostSessionStorage.SignerOfDkgStartAskedForFee(asked[3].SessionId, asksOften.Address));
+                Assert.Equal(0, FrostSessionStorage.SeenDkgStartCount);                                  // none of them a start it made here
+
+                var now = TimeUtil.GetTime();
+                for (var i = 0; i < 5_000; i++) FrostSessionStorage.NoteDkgStartAskedForFee(Guid.NewGuid().ToString(), now, "xFlood" + i % 100, "xFlood");
+                Assert.Equal(300, FrostSessionStorage.DkgStartsAskedForFeeCount);
+
+                Assert.Equal(HttpStatusCode.OK, (await Abort(server, AbortOf(refused, sign))).Status);
+                room.Paid = FrostSessionStorage.DkgPriorityFeePerPlace;
+                Assert.Contains(FrostSessionStorage.DkgStartUsedReason, (await TryStart(server, ForwardedFrom, refused)).Body);
+                var (taken, why) = await TryStart(server, StartedFrom, NextStart(false, owner).Start);
+                Assert.True(taken == HttpStatusCode.OK, why);
+
+                // Past their time they go as the next is refused.
+                FrostSessionStorage.NoteDkgStartAskedForFee("later", now + 2 * FrostSessionStorage.DKG_START_MAX_AGE_SECONDS + 5, "xLater", "xLater");
+                Assert.Equal(1, FrostSessionStorage.DkgStartsAskedForFeeCount);
+            }
+            finally
+            {
+                FrostSessionStorage.MaxDkgStartsAskedForFee = prior;
+                FrostSessionStorage.ForgetDkgStarts();
+            }
+        }
     }
 }
