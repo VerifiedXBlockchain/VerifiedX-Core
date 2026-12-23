@@ -160,6 +160,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             LiteDatabase? db, VaultDepositScriptRow under, bool ofExits)
         {
             var byValue = held.Under(under.ScriptHex);
+            held.MarkTaken();
             var looked = 0;
             // The first of those between the two that can be taken, in order.
             List<TakeableFact> First(int want, int from, int to)
@@ -169,9 +170,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 while (from < to && found.Count < want)
                 {
                     some.Clear();
-                    for (; from < to && some.Count < want - found.Count; from++, looked++)
-                        if (byValue[from].MaxHolderPays < feeRate && !held.TakenSince.Contains(byValue[from].Outpoint))
-                            some.Add(byValue[from].Outpoint);
+                    for (; from < to && some.Count < want - found.Count; from++)
+                    {
+                        if (byValue[from].Taken) continue; // not counted: read again since the fix that took it, the list is without it
+                        looked++;
+                        if (byValue[from].MaxHolderPays < feeRate) some.Add(byValue[from].Outpoint);
+                    }
                     found.AddRange(TakeableAmong(held, some, vfxHeight, db).Where(f => f.MaxHolderPays < feeRate
                         && string.Equals(f.KeyScriptHex, under.ScriptHex, StringComparison.Ordinal) && (ofExits || !f.Holders.Any(h => h.IsBridgeExit))));
                 }
@@ -196,7 +200,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>A coin held by withdrawals past the time they are given to move, as their rows say (<see cref="VaultWithdrawalRow.CoinSats"/>), and the highest fee rate they pay.</summary>
-        private readonly record struct HeldCoin(string Outpoint, long Sats, long MadeAtBitcoinHeight, string? KeyScriptHex, long MaxHolderPays);
+        private sealed record HeldCoin(string Outpoint, long Sats, long MadeAtBitcoinHeight, string? KeyScriptHex, long MaxHolderPays)
+        {
+            /// <summary>One of <see cref="HeldCoins.TakenSince"/> (<see cref="HeldCoins.MarkTaken"/>).</summary>
+            public bool Taken;
+        }
 
         /// <summary>What the coins of a vault's stopped withdrawals are chosen from (<see cref="TakeableCoinsFor"/>): once for a retry pass, whatever the amounts and rates.</summary>
         private sealed class HeldCoins
@@ -211,6 +219,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     .GetValueOrDefault(keyScriptHex) ?? Array.Empty<HeldCoin>();
             /// <summary>Those the pass's fixes have taken since.</summary>
             public readonly HashSet<string> TakenSince = new(StringComparer.Ordinal);
+            private Dictionary<string, HeldCoin>? _byOutpoint;
+            private int _marked;
+            /// <summary>Marks the coins of <see cref="TakenSince"/>: each found by its outpoint after the fix that took it, not every coin a try looks at.</summary>
+            public void MarkTaken()
+            {
+                if (_marked == TakenSince.Count) return;
+                _byOutpoint ??= ByValue.ToDictionary(c => c.Outpoint, StringComparer.Ordinal);
+                foreach (var outpoint in TakenSince)
+                    if (_byOutpoint.TryGetValue(outpoint, out var coin)) coin.Taken = true;
+                _marked = TakenSince.Count;
+            }
             /// <summary>The vault's fixed withdrawals.</summary>
             public Dictionary<string, VaultWithdrawalRow> Rows = new(StringComparer.Ordinal);
             public readonly Dictionary<string, bool> Stopped = new(StringComparer.Ordinal);
