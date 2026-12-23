@@ -1,7 +1,12 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
+using Newtonsoft.Json;
 using VerifiedXCore.Bitcoin.FROST;
 using VerifiedXCore.Bitcoin.FROST.Models;
 using VerifiedXCore.Bitcoin.Models;
@@ -234,6 +239,54 @@ namespace VerifiedXCore.Tests
             };
             return await FrostMPCService.CoordinateDKGCeremony("c", "xOwner", network.All, 51,
                 participantShortfall: k => k >= Needed(network.N) ? null : $"Only {k} validator(s) are reachable", payPriorityFee: network.Pay);
+        }
+
+        private sealed class Answers : HttpMessageHandler
+        {
+            private readonly Func<HttpRequestMessage, (HttpStatusCode, string)> _answer;
+            public Answers(Func<HttpRequestMessage, (HttpStatusCode, string)> answer) => _answer = answer;
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancel)
+            {
+                var (status, body) = _answer(request);
+                return Task.FromResult(new HttpResponseMessage(status) { Content = new StringContent(body, Encoding.UTF8, "application/json") });
+            }
+        }
+
+        /// <summary>
+        /// At every step after its start a validator that holds the ceremony no more, or is too busy for the step, is told from one that
+        /// refuses it or gives nothing: the first two had no room, the others failed.
+        /// </summary>
+        [Theory]
+        [InlineData("round2")]
+        [InlineData("shares")]
+        [InlineData("result")]
+        public async Task AValidatorWhoseRoomWasTaken_IsToldFromOneThatFails_AtEveryStep(string step)
+        {
+            var validators = Validators(5);
+            for (var i = 0; i < 5; i++) validators[i].IPAddress = $"45.33.{i}.7";
+            var answers = new[] { HttpStatusCode.NotFound, HttpStatusCode.TooManyRequests, HttpStatusCode.ServiceUnavailable, HttpStatusCode.Forbidden, HttpStatusCode.InternalServerError };
+            var ids = FrostStartup.BuildAddressToIdentifierMap(validators.Select(v => v.ValidatorAddress).ToList());
+            var client = new HttpClient(new Answers(request =>
+            {
+                var i = int.Parse(request.RequestUri!.Host.Split('.')[2]);
+                if (step == "result" || request.RequestUri.AbsolutePath.Contains("/" + step + "/")) return (answers[i], "{\"Success\":false}");
+                var others = ids.Where(kv => kv.Key != validators[i].ValidatorAddress).ToDictionary(kv => kv.Value, _ => FrostShareCrypto.Prefix + "00");
+                return (HttpStatusCode.OK, JsonConvert.SerializeObject(new { Success = true, GeneratedShares = JsonConvert.SerializeObject(others) }));
+            }));
+            var (failed, busy) = (new Dictionary<string, string>(), new HashSet<string>());
+            var (priorCeremony, priorSigning) = (FrostMPCService.CeremonyHttpForTests, FrostMPCService.SigningHttpForTests);
+            try
+            {
+                FrostMPCService.CeremonyHttpForTests = FrostMPCService.SigningHttpForTests = client;
+                if (step == "result")
+                    Assert.Null(await FrostMPCService.AggregateDKGResult("sid", "uid", validators, 51, "xLeader", failed, reader: ("xLeader", _ => null), busy: busy));
+                else
+                    await FrostMPCService.CoordinateShareDistribution("sid", validators, validators.ToDictionary(v => v.ValidatorAddress, _ => "{}"), "xLeader",
+                        new PreSignedLeaderAuth { ShareDistributionSignature = "signed", ShareDistributionTimestamp = 1 }, failed, busy: busy);
+            }
+            finally { (FrostMPCService.CeremonyHttpForTests, FrostMPCService.SigningHttpForTests) = (priorCeremony, priorSigning); }
+            Assert.Equal(5, failed.Count);
+            Assert.Equal(validators.Take(3).Select(v => v.ValidatorAddress), busy.OrderBy(a => a, StringComparer.Ordinal));
         }
     }
 }

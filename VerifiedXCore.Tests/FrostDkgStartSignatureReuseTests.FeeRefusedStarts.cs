@@ -294,5 +294,73 @@ namespace VerifiedXCore.Tests
             Assert.NotEqual(starts[0].Body, last.Body);
             Assert.Equal(HttpStatusCode.OK, last.Status);
         }
+
+        /// <summary>
+        /// A creation that paid nothing has a validator's last free place, and a leader that paid takes it. The coordinator, answered "no
+        /// such session", dropped that validator as one that gave no commitment, and the creation ended with its fee never sent. It asks
+        /// the validator again now, is told of the fee, pays it once, and has its place.
+        /// </summary>
+        [Fact]
+        public async Task ACreationWhosePlaceWentToALeaderThatPaid_IsAskedForTheFee_AndTakenOnceItPaid()
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            var (owner, rival) = (Signers[3], FundedKey());
+            AccountData.GetAccounts().InsertSafe(new Account { Address = owner.Address, PublicKey = owner.Pub, PrivateKey = owner.Key.secret.ToString("x") });
+            using var room = new FewPlaces(owner.Address) { Paid = 0M };
+            var paidBy = new Dictionary<string, decimal> { [rival.Address] = FrostSessionStorage.DkgPriorityFeePerPlace };
+            FrostSessionStorage.TicketFeesForTests = a => paidBy.TryGetValue(a, out var fee) ? fee : 0M;
+            var others = EveryPlaceTaken();
+            var holdsMore = FundedKey(10_000_000M).Address;
+            foreach (var s in others) s.LeaderAddress = holdsMore;                       // the owner's place ranks lowest here
+            Assert.True(FrostSessionStorage.AbortDkg(others[0]));                        // one place is free
+            var full = Globals.ValidatorAddress;
+            var validators = Signers.Select((s, i) => new VBTCValidator { ValidatorAddress = s.Address, IPAddress = $"45.33.{i}.7", FrostPublicKey = s.Pub }).ToList();
+            var byHost = validators.ToDictionary(v => v.IPAddress, v => v.ValidatorAddress);
+            var starts = new List<(string Body, HttpStatusCode Status, string Answer)>();
+            var reads = new List<HttpStatusCode>();
+
+            var prior = FrostMPCService.SigningHttpForTests;
+            FrostMPCService.SigningHttpForTests = new HttpClient(new Handler(async request =>
+            {
+                HttpResponseMessage Answer(HttpStatusCode status, string text) => new(status) { Content = new StringContent(text, Encoding.UTF8, "application/json") };
+                var path = request.RequestUri!.AbsolutePath;
+                var validator = byHost[request.RequestUri.Host];
+                if (validator != full)
+                    return Answer(HttpStatusCode.OK, path.StartsWith("/frost/dkg/round1/")
+                        ? JsonConvert.SerializeObject(new { Success = true, SessionId = path.Split('/').Last(), Commitments = new Dictionary<string, string> { [validator] = "given" } }) : "{\"Success\":true}");
+                var sent = request.Content == null ? null : await request.Content.ReadAsStringAsync();
+                if (path.StartsWith("/frost/dkg/round1/") && reads.Count == 0)
+                {
+                    var (taken, why) = await TryStart(server, ForwardedFrom, NextStart(false, rival).Start);
+                    Assert.True(taken == HttpStatusCode.OK, why);
+                }
+                var (status, body) = await SendFrom(server, StartedFrom, request.Method.Method, path,
+                    headers => { foreach (var h in request.Headers) headers[h.Key] = h.Value.ToArray(); }, sent);
+                if (path == "/frost/dkg/start") starts.Add((sent!, status, body));
+                if (path.StartsWith("/frost/dkg/round1/")) reads.Add(status);
+                return Answer(status, body);
+            })) { Timeout = TimeSpan.FromSeconds(30) };
+            var paid = 0;
+            try
+            {
+                await FrostMPCService.CoordinateDKGCeremony(FrostDkgAttestation.NewContractUid(owner.Address), owner.Address, validators, 51,
+                    participantShortfall: n => n >= validators.Count ? null : $"Only {n} validator(s) are reachable",
+                    payPriorityFee: () => { paid++; paidBy[owner.Address] = FrostSessionStorage.DkgPriorityFeePerPlace; return Task.FromResult(true); },
+                    stillWanted: () => reads.Count < 2);
+            }
+            finally
+            {
+                FrostMPCService.SigningHttpForTests = prior;
+                FrostMPCService.RecentDkgFailures.Clear();
+            }
+
+            Assert.Equal(1, paid);
+            Assert.Equal(new[] { HttpStatusCode.NotFound, HttpStatusCode.OK }, reads);           // its place taken, and then its own
+            var byStart = starts.GroupBy(s => s.Body).Select(g => g.Last()).ToList();
+            Assert.Equal(new[] { HttpStatusCode.OK, HttpStatusCode.TooManyRequests, HttpStatusCode.OK }, byStart.Select(s => s.Status));
+            Assert.Contains(DkgPriorityFee.Marker, byStart[1].Answer);
+        }
     }
 }
