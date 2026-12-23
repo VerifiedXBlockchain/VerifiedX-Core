@@ -84,6 +84,28 @@ namespace VerifiedXCore.Services
         private static ILiteCollection<BsonDocument> Meta(LiteDatabase db) => db.GetCollection(MetaCollection);
         private static ILiteCollection<BsonDocument> Removed(LiteDatabase db) => db.GetCollection(RemovedCollection);
         private static ILiteCollection<BsonDocument> Folded(LiteDatabase db) => db.GetCollection(FoldedCollection);
+        /// <summary>
+        /// A kept collection, with the indexes the set hash reads it by made sure of once a store: its write height, and its key
+        /// field for accounts and contracts. Every route that opens the stores declares them too, but one that did not would leave
+        /// each of these reads to go through the collection whole; making sure of an index that is there changes nothing.
+        /// </summary>
+        private static ILiteCollection<BsonDocument> Source(LiteDatabase db, string coll, string tag)
+        {
+            var collection = db.GetCollection(coll);
+            var done = IndexedSources.GetOrCreateValue(db);
+            lock (done)
+            {
+                if (done.Add(coll))
+                {
+                    collection.EnsureIndex("LastModifiedHeight");
+                    if (CheckpointCommitment.NaturalKeyOf(tag) is { } natural) collection.EnsureIndex(natural);
+                }
+            }
+            return collection;
+        }
+
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<LiteDatabase, HashSet<string>> IndexedSources = new();
+
         /// <summary>The keys of a collection with a row written above block <paramref name="height"/>, the key as a parameter.</summary>
         private static BsonExpression WrittenAbove(long height) => BsonExpression.Create("LastModifiedHeight > @0", height);
 
@@ -352,7 +374,7 @@ namespace VerifiedXCore.Services
             {
                 var db = sourceDb() ?? throw new NodeStateFaultException($"the state database of '{tag}' is not open, so the checkpoint commitment cannot be built");
                 var defaults = CheckpointCommitment.DefaultFields(tag, db);
-                var coll = db.GetCollection(collName);
+                var coll = Source(db, collName, tag);
                 IEnumerable<(BsonValue Key, List<BsonDocument> Rows)> groups;
                 if (CheckpointCommitment.NaturalKeyOf(tag) is { } natural)
                     groups = RowsByKey(db, coll, tag, natural);
@@ -519,7 +541,7 @@ namespace VerifiedXCore.Services
                 foreach (var (tag, sourceDb, collName) in sources.Values)
                 {
                     var sdb = sourceDb() ?? throw new NodeStateFaultException($"the state database of '{tag}' is not open, so checkpoint {checkpoint}'s commitment cannot be computed");
-                    var coll = sdb.GetCollection(collName);
+                    var coll = Source(sdb, collName, tag);
                     var defaults = CheckpointCommitment.DefaultFields(tag, sdb);
                     var seen = new HashSet<string>(StringComparer.Ordinal);
                     var keys = coll.Find(WrittenAbove(through)).Select(doc => KeyOf(doc, tag)).ToList() // the keys, not the rows
@@ -548,7 +570,7 @@ namespace VerifiedXCore.Services
                 foreach (var r in removed.FindAll().ToList())
                 {
                     if (sources.TryGetValue(r["Tag"].AsString, out var s) && s.Db() is { } sdb)
-                        Refresh(s.Tag, sdb.GetCollection(s.Coll), r["Key"], CheckpointCommitment.DefaultFields(s.Tag, sdb), healing: false);
+                        Refresh(s.Tag, Source(sdb, s.Coll, s.Tag), r["Key"], CheckpointCommitment.DefaultFields(s.Tag, sdb), healing: false);
                     removed.Delete(r["_id"]);
                     Wrote();
                 }
@@ -559,7 +581,7 @@ namespace VerifiedXCore.Services
                 foreach (var e in elements.Find(Query.EQ("Bucket", bucket)).ToList())
                 {
                     if (!sources.TryGetValue(e["Tag"].AsString, out var s) || s.Db() is not { } sdb) continue;
-                    Refresh(s.Tag, sdb.GetCollection(s.Coll), e["Key"], CheckpointCommitment.DefaultFields(s.Tag, sdb), healing: true);
+                    Refresh(s.Tag, Source(sdb, s.Coll, s.Tag), e["Key"], CheckpointCommitment.DefaultFields(s.Tag, sdb), healing: true);
                 }
                 Flush();
                 if (inTransaction) d.Commit();
@@ -648,7 +670,7 @@ namespace VerifiedXCore.Services
                     var sdb = sources[s].Db() ?? throw new NodeStateFaultException($"the state database of '{sources[s].Tag}' is not open");
                     var taken = 0;
                     var last = from;
-                    foreach (var doc in sdb.GetCollection(sources[s].Coll).Find(WrittenAbove(from)))
+                    foreach (var doc in Source(sdb, sources[s].Coll, sources[s].Tag).Find(WrittenAbove(from)))
                     {
                         var at = doc["LastModifiedHeight"].AsInt64;
                         if (at > height) break;
@@ -706,7 +728,7 @@ namespace VerifiedXCore.Services
                         if (!byTag.TryGetValue(s, out var src))
                         {
                             var sdb = sources[s].Db()!;
-                            byTag[s] = src = (sdb.GetCollection(sources[s].Coll), CheckpointCommitment.DefaultFields(tag, sdb));
+                            byTag[s] = src = (Source(sdb, sources[s].Coll, tag), CheckpointCommitment.DefaultFields(tag, sdb));
                         }
                         Fold(tag, src.Coll, key, src.Defaults);
                     }

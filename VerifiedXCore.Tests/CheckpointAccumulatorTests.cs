@@ -565,25 +565,35 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// The store answers every query an update or a fold makes from an index, never by reading the collection through: for
         /// each kept collection, the rows written above a height by the index on the write height, a key's rows by the index on
-        /// the key (or the id), and a kept or folded element by its id. So the reads counted per key are the store's reads.
+        /// the key (or the id), and a kept or folded element by its id. So the reads counted per key are the store's reads. Also
+        /// on stores made anew by a change of chain reference, which declares none of the collections' indexes: the set hash makes
+        /// sure of the ones it reads by.
         /// </summary>
-        [Fact]
-        public void EveryQueryOfAnUpdateOrAFold_IsAnsweredFromAnIndex()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void EveryQueryOfAnUpdateOrAFold_IsAnsweredFromAnIndex(bool migrated)
         {
+            if (migrated)
+            {
+                DbContext.MigrateDbNewChainRef();
+                At(Gate - 50, () => StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = "xA003", Balance = 1M }));
+            }
             Checkpoint(Gate);
             At(Gate + 1, () => { var a = Account("xA003"); a.Nonce = 9; StateData.GetAccountStateTrei().UpdateSafe(a); });
             CheckpointCommitment.OnBlockStart(new Block { Height = Gate + 2 });       // a fold, so its collection is there
-            string Plan(LiteDatabase db, string coll, string where) =>
-                db.Execute($"EXPLAIN SELECT $ FROM {coll} WHERE {where}").ToList().Single()["index"]["mode"].AsString;
+            // The texts the update and the fold run, with their parameters.
+            string Plan(LiteDatabase db, string coll, string where, BsonValue value) =>
+                db.Execute($"EXPLAIN SELECT $ FROM {coll} WHERE {where}", new BsonDocument { ["0"] = value }).ToList().Single()["index"]["mode"].AsString;
             foreach (var (tag, source, coll) in StateSnapshotService.CommittedSources.Where(x => !CheckpointAccumulator.WholeTags.Contains(x.Tag)))
             {
                 var db = source()!;
                 var key = CheckpointCommitment.NaturalKeyOf(tag) ?? "_id";
-                Assert.StartsWith("INDEX SCAN(LastModifiedHeight >", Plan(db, coll, "LastModifiedHeight > 5"));
-                Assert.StartsWith($"INDEX SEEK({key} =", Plan(db, coll, $"{key} = 'x'"));
+                Assert.StartsWith("INDEX SCAN(LastModifiedHeight >", Plan(db, coll, "LastModifiedHeight > @0", 5));
+                Assert.StartsWith($"INDEX SEEK({key} =", Plan(db, coll, $"{key} = @0", "x"));
             }
             foreach (var coll in new[] { CheckpointAccumulator.ElementsCollection, CheckpointAccumulator.FoldedCollection })
-                Assert.StartsWith("INDEX SEEK(_id =", Plan(DbContext.DB_BtcAttest, coll, "_id = 'x'"));
+                Assert.StartsWith("INDEX SEEK(_id =", Plan(DbContext.DB_BtcAttest, coll, "_id = @0", "x"));
         }
 
         /// <summary>
@@ -855,6 +865,25 @@ namespace VerifiedXCore.Tests
             var built = CheckpointAccumulator.BuiltWholeForTests;
             Checkpoint(Gate + 10);
             Assert.Equal(built + 1, CheckpointAccumulator.BuiltWholeForTests);
+        }
+
+        /// <summary>
+        /// A catch-up fold that meets exactly the budget at its first height, or one more or one less, and rows above it: the
+        /// rows above are folded later or read by the checkpoint, never skipped, and the commitment is the one built whole.
+        /// </summary>
+        [Theory]
+        [InlineData(0)]
+        [InlineData(1)]
+        [InlineData(-1)]
+        public void ExactlyTheBudgetAtTheFirstHeight_TheRowsAboveAreNotSkipped(int off)
+        {
+            Checkpoint(Gate);
+            var trei = StateData.GetAccountStateTrei();
+            At(Gate + 1, () => trei.InsertBulkSafe(Enumerable.Range(0, CheckpointAccumulator.FoldBudget + off).Select(i => new AccountStateTrei { Key = $"xE{i:D5}", Balance = 1M }).ToList()));
+            At(Gate + 2, () => trei.InsertBulkSafe(Enumerable.Range(0, 5).Select(i => new AccountStateTrei { Key = $"xAbove{i}", Balance = 1M }).ToList()));
+            for (var b = 3; b <= 9; b++) CheckpointCommitment.OnBlockStart(new Block { Height = Gate + b });   // the start of Gate + 2 never folded: a catch-up
+            Assert.True(DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.MetaCollection).FindById(2)["Folded"].AsInt64 >= Gate + 1);
+            Checkpoint(Gate + 10);
         }
 
         /// <summary>A store of its own, with the rows the constructor writes.</summary>
