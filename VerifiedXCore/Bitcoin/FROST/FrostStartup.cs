@@ -1917,7 +1917,14 @@ namespace VerifiedXCore.Bitcoin.FROST
                         // The answer is made with the gate held and written once it is given back: a caller that does not read
                         // its answer would otherwise keep the gate, and the leader's request for this session's result would time out.
                         (int Status, string Answer) batchAnswer;
-                        try { batchAnswer = ShareBatchAnswer(session, sessionId, body, FrostSignatureChecks.OfHeldSession(context, session.StartRemoteIp, session)); }
+                        try
+                        {
+                            // The batch may settle the ceremony, which it does only with no other body being read for it.
+                            using var reading = FrostCeremonyPostAuth.TakeReading(context, session);
+                            batchAnswer = reading == null
+                                ? (StatusCodes.Status503ServiceUnavailable, JsonConvert.SerializeObject(new { Success = false, Message = FrostCeremonyPostAuth.BeingRead }))
+                                : ShareBatchAnswer(session, sessionId, body, FrostSignatureChecks.OfHeldSession(context, session.StartRemoteIp, session));
+                        }
                         finally { session.Gate.Release(); }
                         context.Response.StatusCode = batchAnswer.Status;
                         await context.Response.WriteAsync(batchAnswer.Answer);

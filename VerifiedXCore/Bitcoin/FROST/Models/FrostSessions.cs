@@ -143,6 +143,10 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         [Newtonsoft.Json.JsonIgnore]
         public bool CouldNotFinish { get; set; }
 
+        /// <summary>It has finished here, or reported a share and will not: it takes no body more (<see cref="FrostCeremonyPostAuth.TakeReading"/>).</summary>
+        [Newtonsoft.Json.JsonIgnore]
+        internal bool IsSettled => IsCompleted || Reported;
+
         /// <summary>How many requests hold memory room taken for this ceremony (<see cref="FrostSessionStorage.MakeRoomForDkgState"/>): a body read or answered for it.</summary>
         [Newtonsoft.Json.JsonIgnore]
         internal volatile int RoomsTaken;
@@ -479,11 +483,12 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// <summary>
         /// Whether a creation has received its shares here: marked so, or holding a share from every other participant (the
         /// share handlers' own test) though not yet marked. Such a ceremony is never given up for a newcomer, nor chosen to be:
-        /// it finishes at once. One that could not finish is given up like any other.
+        /// it finishes at once. One that will not finish, because it could not or because it reported a share, is given up
+        /// like any other: a report may come with every share taken.
         /// </summary>
         public static bool HoldsItsShares(DKGSession s)
         {
-            if (s.CouldNotFinish) return false;
+            if (s.CouldNotFinish || s.Reported) return false;
             if (s.Stage >= DkgStage.SharesIn) return true;
             var others = (s.ParticipantAddresses?.Count ?? 0) - 1;
             return others > 0 && s.ReceivedSharesJson.Count >= others; // a session with no other participant holds nothing
@@ -747,11 +752,12 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
 
         /// <summary>
         /// Whether a ceremony holds a place: not finished or given up, started within the window, and gone a step further
-        /// (or started) within the last <see cref="DKG_UNPROGRESSED_SECONDS"/>; and in any case while a body is read or answered
-        /// for it (<see cref="MakeRoomForDkgState"/>), whose memory it holds.
+        /// (or started) within the last <see cref="DKG_UNPROGRESSED_SECONDS"/>; and, while not finished, for as long as a body is read
+        /// or answered for it (<see cref="MakeRoomForDkgState"/>), whose memory it holds. A finished one holds none, whatever is
+        /// still being served for it: it finishes only with no other body being read for it (<see cref="FrostCeremonyPostAuth.TakeReading"/>).
         /// </summary>
-        public static bool DkgIsUnderWay(DKGSession s, long nowSeconds) => !s.IsAborted && (s.RoomsTaken > 0
-            || (!s.IsCompleted && s.StartTimestamp >= nowSeconds - DKG_LEADER_CAP_WINDOW_SECONDS
+        public static bool DkgIsUnderWay(DKGSession s, long nowSeconds) => !s.IsAborted && !s.IsCompleted && (s.RoomsTaken > 0
+            || (s.StartTimestamp >= nowSeconds - DKG_LEADER_CAP_WINDOW_SECONDS
                 && Math.Max(s.StartTimestamp, s.LastProgressTimestamp) >= nowSeconds - DKG_UNPROGRESSED_SECONDS));
 
         /// <summary>
