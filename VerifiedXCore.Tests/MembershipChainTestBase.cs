@@ -71,6 +71,9 @@ namespace VerifiedXCore.Tests
             ValidatorMembershipPull.ResetForTests();
             // No peer answers a pull: what this node holds is what it judges by.
             CasterDiscoveryService.FetchMembershipResponse = (_, _) => Task.FromResult<MembershipRecordResponse?>(null);
+            // Nor has any been observed: heads a pull of an earlier class left (one may finish after its class ended) would
+            // make this node wait for a record its peers hold, and refuse every block (ValidateBlock()-noRecord).
+            CasterDiscoveryService.SetObservedPeerHeadsForTests();
             SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei { SmartContractUID = Vault, ContractData = VbtcTestContracts.VbtcV2ContractData, MinterAddress = Minter.Address, OwnerAddress = Minter.Address });
             foreach (var caster in Casters)
                 StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = caster.Address, Balance = 10M, Nonce = 0 });
