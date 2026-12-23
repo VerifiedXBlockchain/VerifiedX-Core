@@ -435,6 +435,11 @@ namespace VerifiedXCore.Tests
                     "9a7b2084f1dbe824925ff8bdeae6f837d9b93021609a0714983dc5db3e4372c3",
                     "327efe6c3d63f8777081c6a5ace4fd8659d511f358806c7d5e23f7965ec14b4a",
                 }, commitments);
+                // The whole build takes keys apart by their exact spelling, the update as the collation does: on these keys they
+                // differ, in value and in the number of elements, until the collation is made exact.
+                var last = CheckpointCommitment.At(Gate + 40)!;
+                Assert.NotEqual(CheckpointCommitment.Compute(Gate + 40, last.Previous).Commitment, last.Commitment);
+                Assert.NotEqual(CheckpointAccumulator.FromScratch().Count, DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.MetaCollection).FindById(1)["Count"].AsInt64);
             }
             finally { CheckpointAccumulator.SweepForTests = null; }
         }
@@ -736,6 +741,120 @@ namespace VerifiedXCore.Tests
             var takenIn = CheckpointAccumulator.FoldsTakenInForTests;
             Checkpoint(Gate + 10);
             Assert.Equal(takenIn + 1, CheckpointAccumulator.FoldsTakenInForTests);
+        }
+
+        /// <summary>
+        /// The finding's workload, scaled down: a 50-block epoch whose every block writes 150 accounts already there and 150 new.
+        /// Through the blocks' starts, each fold reads to choose, and folds, exactly its block's 300 keys, and the checkpoint
+        /// block only the last block's and a bucket's share; without folds the checkpoint reads all 15,000. Both give the
+        /// commitment built whole.
+        /// </summary>
+        [Fact]
+        public void ABusyEpoch_FoldsEachBlocksKeys_AndLeavesTheCheckpointOnlyTheLastBlocks()
+        {
+            Globals.FinalityEpochBlocks = 50;
+            const int perBlock = 150;
+            (long Read, string Commitment) Run(bool fold)
+            {
+                At(Gate - 40, () => StateData.GetAccountStateTrei().InsertBulkSafe(Enumerable.Range(0, 50 * perBlock).Select(i => new AccountStateTrei { Key = $"xBusy{i:D5}", Balance = 1M }).ToList()));
+                Checkpoint(650);
+                for (long h = 651; h <= 700; h++)
+                {
+                    var (keys, chosen) = (CheckpointAccumulator.KeysFoldedForTests, CheckpointAccumulator.RowsChosenFromForTests);
+                    CheckpointCommitment.OnBlockStart(new Block { Height = h });
+                    if (fold && h > 651)
+                    {
+                        Assert.Equal(2 * perBlock, CheckpointAccumulator.KeysFoldedForTests - keys);
+                        Assert.Equal(2 * perBlock, CheckpointAccumulator.RowsChosenFromForTests - chosen);
+                    }
+                    var block = h - 651;
+                    At(h, () =>
+                    {
+                        var rows = Enumerable.Range((int)block * perBlock, perBlock).Select(i => Account($"xBusy{i:D5}")).ToList();
+                        foreach (var a in rows) a.Balance += 1M;
+                        StateData.GetAccountStateTrei().UpdateSafe(rows);
+                        StateData.GetAccountStateTrei().InsertBulkSafe(Enumerable.Range(0, perBlock).Select(i => new AccountStateTrei { Key = $"xBusyNew{h}_{i:D3}", Balance = 1M }).ToList());
+                    });
+                }
+                var read = CheckpointAccumulator.KeysReadForTests;
+                var row = Checkpoint(700);
+                return (CheckpointAccumulator.KeysReadForTests - read, row.Commitment);
+            }
+            var folded = Run(fold: true);
+            Assert.InRange(folded.Read, 2 * perBlock, 2 * perBlock + 50);
+            Fresh();
+            Globals.FinalityEpochBlocks = 50;
+            CheckpointAccumulator.FoldForTests = false;
+            try
+            {
+                var plain = Run(fold: false);
+                Assert.InRange(plain.Read, 100 * perBlock, 100 * perBlock + 50);
+                Assert.Equal(plain.Commitment, folded.Commitment);
+            }
+            finally { CheckpointAccumulator.FoldForTests = null; }
+        }
+
+        /// <summary>
+        /// A fold reads, to choose its keys, at most the budget and one height's rows from each collection, whatever the backlog
+        /// (blocks the fold did not run for): it folds the first height whole, and the next folds take the rest a part at a time.
+        /// </summary>
+        [Fact]
+        public void AFoldReadsABoundedNumberOfRowsToChoose_WhateverTheBacklog()
+        {
+            Checkpoint(Gate);
+            const int perBlock = 5_000;
+            CheckpointAccumulator.FoldForTests = false;
+            try
+            {
+                for (var b = 1; b <= 3; b++)
+                {
+                    CheckpointCommitment.OnBlockStart(new Block { Height = Gate + b });
+                    var height = Gate + b;
+                    At(height, () => StateData.GetAccountStateTrei().InsertBulkSafe(Enumerable.Range(0, perBlock).Select(i => new AccountStateTrei { Key = $"xBack{height}_{i:D5}", Balance = 1M }).ToList()));
+                }
+            }
+            finally { CheckpointAccumulator.FoldForTests = null; }
+            var (keys, chosen) = (CheckpointAccumulator.KeysFoldedForTests, CheckpointAccumulator.RowsChosenFromForTests);
+            CheckpointCommitment.OnBlockStart(new Block { Height = Gate + 4 });
+            Assert.InRange(CheckpointAccumulator.RowsChosenFromForTests - chosen, 0, CheckpointAccumulator.FoldBudget + perBlock);
+            Assert.Equal(perBlock, CheckpointAccumulator.KeysFoldedForTests - keys);                 // the first height whole
+            Assert.Equal(Gate + 1, DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.MetaCollection).FindById(2)["Folded"].AsInt64);
+            for (var b = 5; b <= 9; b++) CheckpointCommitment.OnBlockStart(new Block { Height = Gate + b });
+            var takenIn = CheckpointAccumulator.FoldsTakenInForTests;
+            Checkpoint(Gate + 10);
+            Assert.Equal(takenIn + 1, CheckpointAccumulator.FoldsTakenInForTests);
+        }
+
+        /// <summary>
+        /// Taking the folded elements in at the checkpoint goes in the update's transactions of WritesPerCommit: one stopped part
+        /// way keeps the batches it committed, every one of them whole, and the next try builds the value whole.
+        /// </summary>
+        [Fact]
+        public void TakingFoldedElementsIn_KeepsToTheUpdatesBatches()
+        {
+            const int keys = CheckpointAccumulator.WritesPerCommit + 500;
+            At(Gate - 40, () => StateData.GetAccountStateTrei().InsertBulkSafe(Enumerable.Range(0, keys).Select(i => new AccountStateTrei { Key = $"xIn{i:D5}", Balance = 1M }).ToList()));
+            Checkpoint(Gate);
+            System.Collections.Generic.Dictionary<string, byte[]> Kept() => DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.ElementsCollection)
+                .FindAll().Where(e => e["Key"].AsString.StartsWith("xIn")).ToDictionary(e => e["_id"].AsString, e => e["Hash"].AsBinary);
+            var keptAtGate = Kept();
+            At(Gate + 1, () =>
+            {
+                var rows = StateData.GetAccountStateTrei().Find(x => x.Key.StartsWith("xIn")).ToList();
+                foreach (var a in rows) a.Balance = 2M;
+                StateData.GetAccountStateTrei().UpdateSafe(rows);
+            });
+            for (var b = 2; b <= 10; b++) CheckpointCommitment.OnBlockStart(new Block { Height = Gate + b });   // folded at Gate + 2
+
+            var step = 0;
+            CheckpointAccumulator.TakeInStepForTests = () => { if (++step == CheckpointAccumulator.WritesPerCommit + 100) throw new InvalidOperationException("stopped"); };
+            try { Assert.Throws<InvalidOperationException>(() => CheckpointCommitment.OnBlockStart(new Block { Height = Gate + 11 })); }
+            finally { CheckpointAccumulator.TakeInStepForTests = null; }
+            var now = Kept();
+            Assert.Equal(CheckpointAccumulator.WritesPerCommit, keptAtGate.Count(e => !now[e.Key].AsSpan().SequenceEqual(e.Value)));
+            var built = CheckpointAccumulator.BuiltWholeForTests;
+            Checkpoint(Gate + 10);
+            Assert.Equal(built + 1, CheckpointAccumulator.BuiltWholeForTests);
         }
 
         /// <summary>A store of its own, with the rows the constructor writes.</summary>

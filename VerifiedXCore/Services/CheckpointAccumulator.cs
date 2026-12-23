@@ -48,6 +48,9 @@ namespace VerifiedXCore.Services
         internal static long FoldsForTests;
         internal static long KeysFoldedForTests;
         internal static long FoldsTakenInForTests;
+        /// <summary>Test seams: the rows a fold read to choose its keys; a step a folded element taken in at the checkpoint.</summary>
+        internal static long RowsChosenFromForTests;
+        internal static Action? TakeInStepForTests;
         internal static Action? FoldStepForTests;
         /// <summary>The kept elements are read again in this many buckets, one a checkpoint.</summary>
         public const int Buckets = 1024;
@@ -435,8 +438,10 @@ namespace VerifiedXCore.Services
             // can see them (ReadKeys leaves every key that shares a collation class with another to the reads a key).
             var updates = new List<BsonDocument>();
             var inserts = new List<BsonDocument>();
+            var upserts = new List<BsonDocument>();                         // the folded elements taken in, one a collation class
             void Flush()
             {
+                if (upserts.Count > 0) { elements.Upsert(upserts); upserts.Clear(); }
                 if (updates.Count > 0)
                 {
                     if (elements.Update(updates) != updates.Count)
@@ -493,16 +498,14 @@ namespace VerifiedXCore.Services
                 if (FoldedUsable(d, meta, checkpoint) is { } folded)
                 {
                     // In bulk, a batch at a time: the folded elements are one a collation class, as they are kept by id.
-                    var upserts = new List<BsonDocument>();
                     foreach (var e in Folded(d).FindAll().ToList())
                     {
+                        TakeInStepForTests?.Invoke();
                         var id = e["_id"];
                         if (e["Hash"].IsNull) elements.Delete(id);
                         else upserts.Add(new BsonDocument { ["_id"] = id, ["Hash"] = e["Hash"], ["Bucket"] = BucketOf(id.AsString), ["Tag"] = e["Tag"], ["Key"] = e["Key"] });
-                        if (upserts.Count >= WritesPerCommit - 1) { elements.Upsert(upserts); upserts.Clear(); }
                         Wrote();
                     }
-                    if (upserts.Count > 0) elements.Upsert(upserts);
                     Flush();
                     num = new BigInteger(folded["Num"].AsBinary, isUnsigned: true, isBigEndian: false);
                     den = new BigInteger(folded["Den"].AsBinary, isUnsigned: true, isBigEndian: false);
@@ -635,15 +638,25 @@ namespace VerifiedXCore.Services
 
                 // The keys written above the last fold, by write height, and the highest block whose keys all fit the budget.
                 var sources = KeptSources.ToList();
+                // What is read to choose is bounded too: each source's rows come by write height (the index's order), and a
+                // source stops after the budget at the end of a height, so no more than the budget and one height's rows are read
+                // from it; the fold then goes no higher than the last height every source was read through.
                 var written = new List<(long Height, int Source, BsonValue Key)>();
+                var readThrough = height;
                 for (var s = 0; s < sources.Count; s++)
                 {
                     var sdb = sources[s].Db() ?? throw new NodeStateFaultException($"the state database of '{sources[s].Tag}' is not open");
+                    var taken = 0;
+                    var last = from;
                     foreach (var doc in sdb.GetCollection(sources[s].Coll).Find(WrittenAbove(from)))
                     {
                         var at = doc["LastModifiedHeight"].AsInt64;
-                        if (at <= height) written.Add((at, s, KeyOf(doc, sources[s].Tag)));
+                        if (at > height) break;
+                        if (taken >= FoldBudget && at != last) { readThrough = Math.Min(readThrough, last); break; }
+                        written.Add((at, s, KeyOf(doc, sources[s].Tag)));
+                        (taken, last) = (taken + 1, at);
                     }
+                    RowsChosenFromForTests += taken;
                 }
                 // In order of write height, and within one height in the order the store gives them, source by source: the order
                 // the checkpoint's update reads them in, which decides the element of keys the collation takes as one (a stable
@@ -651,7 +664,8 @@ namespace VerifiedXCore.Services
                 written = written.OrderBy(w => w.Height).ToList();
                 // The first height is folded whatever its number of keys (the checkpoint would read them anyway); later ones only
                 // while the keys stay within the budget.
-                var to = written.Count <= FoldBudget ? height : from;
+                written = written.Where(w => w.Height <= readThrough).ToList();
+                var to = written.Count <= FoldBudget ? readThrough : from;
                 for (var i = 0; i < written.Count && written.Count > FoldBudget; i++)
                 {
                     if (i + 1 < written.Count && written[i + 1].Height == written[i].Height) continue;
