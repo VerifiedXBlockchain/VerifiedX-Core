@@ -613,6 +613,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 NoteWaiting(row, PinBudgetWaitingReason, vfxHeight, db);
                 return false;
             }
+            // From the height a row whose matching the budget had room for is tried in full, though its own matching spent the rest
+            // (its charge alone can be more than a block's budget): otherwise it is matched in every block and never tried.
+            var triedInFull = MatchBudgeted(vfxHeight, db) && !PinBudgetSpent(vfxHeight, db);
             if (ClaimRememberedPayment(row, vfxHeight, db, ref figure)) return true; // paid already, by a transaction the chain had not seen a request for
             // Not fixed on a key that cannot sign any more (plan 8.8): pinned, it could be neither paid nor given up; waiting,
             // it expires and its requester is refunded.
@@ -629,7 +632,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // The block's tries have read their share of vault coins (from Globals.VaultPinBudgetHeight): fixed on coins later.
             // Only choosing coins is held back: a payment Bitcoin already shows for it is claimed above, so a row it paid is
             // never left waiting, where its requester could cancel it and be refunded as well.
-            if (PinBudgetSpent(vfxHeight, db))
+            if (PinBudgetSpent(vfxHeight, db) && !triedInFull)
             {
                 NoteWaiting(row, PinBudgetWaitingReason, vfxHeight, db);
                 return false;

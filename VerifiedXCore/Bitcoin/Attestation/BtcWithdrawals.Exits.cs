@@ -325,6 +325,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 foreach (var part in parts.Where(p => p.State == VaultWithdrawalState.Waiting)) NoteWaiting(part, PinBudgetWaitingReason, vfxHeight, db);
                 return false;
             }
+            // From the height an exit whose matching the budget had room for is tried in full, though its matching spent the rest.
+            var triedInFull = MatchBudgeted(vfxHeight, db) && !PinBudgetSpent(vfxHeight, db);
             if (parts.Where(p => p.State == VaultWithdrawalState.Waiting).Count(p => { VaultShortfall? figure = null; return ClaimRememberedPayment(p, vfxHeight, db, ref figure); }) > 0)
                 parts = BtcAttestStore.ExitParts(anyPart.RequestHash, anyPart.RequestVfxHeight, db).OrderBy(p => p.Ref, StringComparer.Ordinal).ToList();
             // A part refunded by rule (Globals.ExitPartRefundHeight) has paid too: the exit is paying.
@@ -334,7 +336,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // again at the next block's start: read outside the budget, the exits waiting on a vault cost every node its coins
             // each. In a retry pass only: an exit just recorded, failed at the end of its window or refunded is tried whatever
             // the block has spent.
-            if (vfxHeight >= Globals.CoinsInValueOrderHeight && _retryReads != null && PinBudgetSpent(vfxHeight, db))
+            if (vfxHeight >= Globals.CoinsInValueOrderHeight && _retryReads != null && PinBudgetSpent(vfxHeight, db) && !triedInFull)
             {
                 foreach (var part in parts.Where(p => p.State == VaultWithdrawalState.Waiting)) NoteWaiting(part, PinBudgetWaitingReason, vfxHeight, db);
                 return false;

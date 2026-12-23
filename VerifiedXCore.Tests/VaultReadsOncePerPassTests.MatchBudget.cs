@@ -302,5 +302,42 @@ namespace VerifiedXCore.Tests
             }
             finally { RestoreMatchHeights(prior); }
         }
+
+        /// <summary>
+        /// Greptile's shape, scaled: so many kept payments to one address that matching one request to them costs more than the
+        /// block's whole budget. A request whose matching the budget had room for is tried in full: fixed on the vault's coins,
+        /// not held back again by its own matching in every block. The next one, held back by the first's, is tried first at the
+        /// next block's start the same way.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ARequestWhoseMatchingCostsMoreThanTheBudget_IsStillTried_NotHeldForGood(bool fromTheHeight)
+        {
+            const int payments = 400, budget = 300;
+            var prior = DevnetMatchHeights();
+            try
+            {
+                await Start();
+                var vault = await CreateVault(Tip + 1, keyHolders: Signers);
+                await MineAndReport(Pay(null, Enumerable.Range(0, payments).Select(_ => (vault.Script, 5_000L)).ToArray()));
+                // One Bitcoin block of payments of the vault's key, each sending dust to the requests' address and the rest back.
+                await MineAndReport(BtcAttestStore.FreeCoinsOf(vault.Uid).Select(c => Spending(c, (Destination, 546L), (vault.Script, c.ValueSats - 546 - 300))).ToArray());
+                Assert.Equal(payments, BtcAttestStore.PaymentsOf(vault.Uid).Count);
+                await MineAndReport(Pay(vault.Script, 1_000_000)); // a coin for the requests, and the requester's vBTC
+                (Globals.CoinsInValueOrderHeight, Globals.VaultPinBudgetHeight) = (1, 1);
+                Globals.WithdrawalMatchBudgetHeight = fromTheHeight ? 1 : long.MaxValue;
+                BtcWithdrawals.PinCoinReadBudgetForTests = budget;
+
+                var requests = new[] { Request(vault.Uid, 10_000, 3), Request(vault.Uid, 10_000, 2) };
+                await ValidThenApply(Next(retry: false), requests);
+                var first = Row(requests[0], vault.Uid);
+                Assert.Equal(VaultWithdrawalState.Pinned, first.State);
+                await Apply(Next(retry: false));
+                Assert.Equal(VaultWithdrawalState.Pinned, Row(requests[1], vault.Uid).State);
+                if (fromTheHeight) Assert.True(BtcWithdrawals.PinBudgetUsedForTests > budget, "the matching was not counted");
+            }
+            finally { RestoreMatchHeights(prior); }
+        }
     }
 }
