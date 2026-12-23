@@ -266,6 +266,34 @@ namespace VerifiedXCore.Tests
             Assert.Equal(Sorted(newer), Pooled());
         }
 
+        [Theory]
+        [InlineData(120)] // signed earlier, still valid
+        [InlineData(700)] // past its time
+        public void InAFullPoolOfProtectedEntries_ANewerRecover_TakesTheWaitingOnesPlace(int waitingSignedSecondsAgo)
+        {
+            var pool = TransactionData.GetPool();
+            var waiting = Recover(0, signedAt: TimeUtil.GetTime() - waitingSignedSecondsAgo, timestamp: 100);
+            waiting.TransactionRating = TransactionRating.A;
+            pool.InsertBulk(new[] { waiting });
+            // The rest of the pool: other reserves' CallBack()s, each within its own protected places, so none may be displaced.
+            pool.InsertBulk(Enumerable.Range(0, Globals.MaxMempoolEntries - 1).Select(i => new Transaction
+            {
+                Hash = $"fill{i}", FromAddress = $"xRBXfiller{i / MempoolEvictionUtility.ProtectedPerSender}", ToAddress = "Reserve_Base",
+                Amount = 0M, Fee = 1M, Timestamp = 200 + i, TransactionType = TransactionType.RESERVE, TransactionRating = TransactionRating.A,
+                Data = JsonConvert.SerializeObject(new { Function = "CallBack()", Hash = $"p{i}" }),
+            }));
+            MempoolEvictionUtility.InvalidateAdmissionStats();
+
+            var newer = Recover(1);
+            newer.TransactionRating = TransactionRating.A;
+            Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(newer, pool, out var why), why);
+
+            var (waitingHash, newerHash) = (waiting.Hash, newer.Hash);
+            Assert.Null(pool.FindOne(x => x.Hash == waitingHash));
+            Assert.NotNull(pool.FindOne(x => x.Hash == newerHash));
+            Assert.Equal(Globals.MaxMempoolEntries, pool.Count());
+        }
+
         [Fact]
         public void InAFullPool_AReservesRecover_IsKeptAheadOfItsOwnEarlierCallBacks()
         {

@@ -118,7 +118,9 @@ namespace VerifiedXCore.Utilities
                 .Select(x => x.Hash)
                 .ToHashSet();
 
-        private static (bool admit, string reason, List<Transaction> victims) PlanAdmission(Transaction tx)
+        /// <param name="replacing">Entries the transaction takes the place of once it is in (a reserve's Recover() it outranks,
+        /// OutrankedWaitingRecovers): their room counts as free for it, and they are among the entries removed after the insert.</param>
+        private static (bool admit, string reason, List<Transaction> victims) PlanAdmission(Transaction tx, List<Transaction>? replacing = null)
         {
             var none = new List<Transaction>();
             var feeValidation = ValidateMinimumFee(tx);
@@ -130,6 +132,12 @@ namespace VerifiedXCore.Utilities
             var canAdd = CanAddToMempool(tx, stats.count, stats.sizeBytes);
             if (canAdd.canAdd)
                 return (true, canAdd.reason, none);
+            if (replacing is { Count: > 0 })
+            {
+                var withTheirRoom = CanAddToMempool(tx, stats.count - replacing.Count, stats.sizeBytes - replacing.Sum(SizeOf));
+                if (withTheirRoom.canAdd)
+                    return (true, withTheirRoom.reason, replacing);
+            }
 
             // A transaction valid only until a deadline may also displace same-rated ordinary entries: otherwise a pool
             // kept full of same-rated transfers holds it out until the deadline passes.
@@ -379,7 +387,8 @@ namespace VerifiedXCore.Utilities
                     return false;
                 }
 
-                var plan = PlanAdmission(tx);
+                // A waiting Recover() this one outranks makes room for it: it stays until this one is in, then goes.
+                var plan = PlanAdmission(tx, OutrankedWaitingRecovers(tx, mempool));
                 reason = plan.reason;
                 if (!plan.admit)
                     return false;
@@ -466,6 +475,18 @@ namespace VerifiedXCore.Utilities
             return null;
         }
 
+        /// <summary>The waiting Recover()s of <paramref name="tx"/>'s reserve that it outranks (SameBlockDebitGuard.ReplacesWaitingRecover); none unless <paramref name="tx"/> is a Recover().</summary>
+        private static List<Transaction> OutrankedWaitingRecovers(Transaction tx, LiteDB.ILiteCollection<Transaction> mempool)
+        {
+            if (string.IsNullOrEmpty(tx.FromAddress) || !VerifiedXCore.Services.SameBlockDebitGuard.IsReserveRecover(tx))
+                return new List<Transaction>();
+            return WaitingRecoverHashes(tx.FromAddress, tx.Hash, mempool)
+                .Select(hash => mempool.FindOne(x => x.Hash == hash))
+                .Where(waiting => waiting != null && VerifiedXCore.Services.SameBlockDebitGuard.ReplacesWaitingRecover(tx, waiting))
+                .Select(waiting => waiting!)
+                .ToList();
+        }
+
         /// <summary>The hashes of <paramref name="address"/>'s Recover()s still in <paramref name="mempool"/>, other than <paramref name="except"/>.</summary>
         private static List<string> WaitingRecoverHashes(string address, string? except, LiteDB.ILiteCollection<Transaction> mempool)
         {
@@ -493,16 +514,13 @@ namespace VerifiedXCore.Utilities
                 return;
             SeedWaitingRecovers(mempool);
             // A waiting Recover() of the reserve it outranks (one signed earlier, or one past its time) goes too.
-            var outranked = WaitingRecoverHashes(tx.FromAddress, tx.Hash, mempool)
-                .Select(hash => mempool.FindOne(x => x.Hash == hash))
-                .Where(waiting => waiting != null && VerifiedXCore.Services.SameBlockDebitGuard.ReplacesWaitingRecover(tx, waiting))
-                .ToList();
+            var outranked = OutrankedWaitingRecovers(tx, mempool);
             NoteRecover(tx);
             // Read without their Data: what goes is told by its type alone.
             var replaced = TransactionData.WaitingRows(mempool, x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash && x.TransactionType != TransactionType.RESERVE)
                 .Where(x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash && x.TransactionType != TransactionType.RESERVE)
                 .Select(x => x.WithoutData())
-                .Concat(outranked!)
+                .Concat(outranked)
                 .ToList();
             if (replaced.Count == 0)
                 return;
