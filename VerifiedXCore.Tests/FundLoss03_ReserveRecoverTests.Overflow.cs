@@ -104,6 +104,29 @@ namespace VerifiedXCore.Tests
             }
         });
 
+        /// <summary>
+        /// A sum that does not pass the largest amount but rounds (just below it, the reserve's 0.4 has no digits left) leaves the
+        /// token on the reserve too: added, the 0.4 was gone. Below the height it was added and lost.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task FromTheHeight_ATokenWhoseSumWouldRound_StaysOnTheReserve(bool rule) => await AtTheOverflowHeight(rule, async height =>
+        {
+            var nearTheTop = decimal.MaxValue - 1M;
+            var accounts = StateData.GetAccountStateTrei();
+            var reserve = Row(_reserve);
+            reserve.TokenAccounts = new List<TokenAccount> { Entry("big:1", 0.4M), Entry("a1:1", 5M) };
+            accounts.UpdateSafe(reserve);
+            accounts.InsertSafe(new AccountStateTrei { Key = _recoveryAddress, Balance = 7M, Nonce = 0, TokenAccounts = new List<TokenAccount> { Entry("big:1", nearTheTop) } });
+
+            await Apply(RecoverNaming(), height);
+
+            var (to, from) = (Row(_recoveryAddress), Row(_reserve));
+            Assert.Equal((nearTheTop, rule ? 0.4M : 0M), (Of(to, "big:1"), Of(from, "big:1")));
+            Assert.Equal((5M, 0M), (Of(to, "a1:1"), Of(from, "a1:1")));
+        });
+
         /// <summary>Once the recovery address has sent some of the token on, a later Recover() brings what stayed; it pays its fee as any Recover() does.</summary>
         [Fact]
         public async Task WhatStayed_ComesWithALaterRecover_OnceTheSumFits() => await AtTheOverflowHeight(true, async height =>

@@ -1941,8 +1941,9 @@ namespace VerifiedXCore.Data
                         tokens.RemoveAll(h => h != null && h.Balance == 0M && h.LockedBalance == 0M);
                     if (held != null)
                     {
-                        // From RecoveryOverflowStaysHeight a sum past the largest amount leaves the token on the reserve:
-                        // the throw stopped the whole recovery, the NFTs, token contracts and vBTC after it included.
+                        // From RecoveryOverflowStaysHeight a sum past the largest amount, or one that rounds, leaves the token on
+                        // the reserve: the throw stopped the whole recovery, the NFTs, token contracts and vBTC after it included,
+                        // and a rounded sum dropped the reserve's balance.
                         if (height >= Globals.RecoveryOverflowStaysHeight && !FitsWith(held.Balance, token.Balance)) continue;
                         held.Balance += token.Balance;
                     }
@@ -1976,10 +1977,13 @@ namespace VerifiedXCore.Data
             await Written(stDb.UpdateSafeAsync(rsrv), "rsrvAccount");
         }
 
-        /// <summary>Whether two balances add up without passing the largest amount a decimal holds.</summary>
+        /// <summary>
+        /// Whether two balances add up exactly: without passing the largest amount a decimal holds, and without rounding, which
+        /// near that amount drops the digits of the smaller one.
+        /// </summary>
         private static bool FitsWith(decimal a, decimal b)
         {
-            try { _ = a + b; return true; }
+            try { var sum = a + b; return sum - a == b && sum - b == a; }
             catch (OverflowException) { return false; }
         }
 
