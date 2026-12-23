@@ -1104,6 +1104,26 @@ namespace VerifiedXCore.Tests
             Checkpoint(Gate + 10);
         }
 
+        /// <summary>
+        /// The indexes the set hash reads by are there once the stores are opened, before any block is applied, on a store made the
+        /// usual way and on one made anew by a change of chain reference: no block's apply builds them.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void TheSetHashsIndexes_AreMadeWhenTheStoresAreOpened(bool migrated)
+        {
+            if (migrated) DbContext.MigrateDbNewChainRef();
+            foreach (var (tag, source, coll) in StateSnapshotService.CommittedSources.Where(x => !CheckpointAccumulator.WholeTags.Contains(x.Tag)))
+            {
+                var names = source()!.GetCollection("$indexes").Find(BsonExpression.Create("collection = @0", coll)).Select(i => i["name"].AsString).ToList();
+                Assert.Contains("FoldOrder", names);
+                Assert.Contains("LastModifiedHeight", names);
+                if (CheckpointCommitment.NaturalKeyOf(tag) is { } natural) Assert.Contains(natural, names);
+            }
+            Assert.Contains("Height", DbContext.DB.GetCollection("$indexes").Find(BsonExpression.Create("collection = @0", DbContext.RSRV_BLOCKS)).Select(i => i["name"].AsString));
+        }
+
         /// <summary>A store of its own, with the rows the constructor writes.</summary>
         private void Fresh()
         {

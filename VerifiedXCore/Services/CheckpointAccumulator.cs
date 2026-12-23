@@ -467,15 +467,18 @@ namespace VerifiedXCore.Services
         /// <summary>The hash of the block stored at a height, the index on the height made sure of once a store (see Source).</summary>
         private static string BlockHashAt(long height)
         {
-            if (DbContext.DB is { } db)
-            {
-                var done = IndexedSources.GetOrCreateValue(db);
-                lock (done)
-                {
-                    if (!done.Contains(DbContext.RSRV_BLOCKS)) { db.GetCollection<Models.Block>(DbContext.RSRV_BLOCKS).EnsureIndex(x => x.Height); done.Add(DbContext.RSRV_BLOCKS); }
-                }
-            }
+            EnsureBlockIndex();
             return BlockchainData.GetBlockByHeight(height)?.Hash ?? "";
+        }
+
+        private static void EnsureBlockIndex()
+        {
+            if (DbContext.DB is not { } db) return;
+            var done = IndexedSources.GetOrCreateValue(db);
+            lock (done)
+            {
+                if (!done.Contains(DbContext.RSRV_BLOCKS)) { db.GetCollection<Models.Block>(DbContext.RSRV_BLOCKS).EnsureIndex(x => x.Height); done.Add(DbContext.RSRV_BLOCKS); }
+            }
         }
 
         /// <summary>Why the kept value cannot be brought to <paramref name="checkpoint"/> from where it is, or null.</summary>
@@ -1061,6 +1064,26 @@ namespace VerifiedXCore.Services
             _through = (d, -1);
         }
 
-        public static void EnsureIndexes(LiteDatabase db) => Elements(db).EnsureIndex("Bucket");
+        /// <summary>
+        /// When the stores are opened (at start, and after a change of chain reference): the indexes the set hash reads by are made
+        /// here, on the kept collections (write height, the folds' order, the key) and on the blocks (height), so that no block's
+        /// apply builds one, which on a large state takes a while on every node at once. In a block's path each is then only
+        /// checked (<see cref="Source"/>). A store not open yet, or a build that fails, is made at first use instead.
+        /// </summary>
+        public static void EnsureIndexes(LiteDatabase db)
+        {
+            Elements(db).EnsureIndex("Bucket");
+            try
+            {
+                UndoEntries(db);
+                foreach (var (tag, source, coll) in KeptSources)
+                    if (source() is { } sdb) Source(sdb, coll, tag);
+                EnsureBlockIndex();
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"The checkpoint set hash's indexes could not all be made when the stores were opened; they are made at first use: {ex.Message}", "CheckpointAccumulator.EnsureIndexes()");
+            }
+        }
     }
 }
