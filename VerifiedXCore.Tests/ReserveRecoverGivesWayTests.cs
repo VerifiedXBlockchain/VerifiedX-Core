@@ -241,9 +241,8 @@ namespace VerifiedXCore.Tests
         public async Task AWaitingRecoverPastItsTime_GivesWayToTheOwnersNewOne()
         {
             // A Recover() around a recovery signature 700 s old, waiting in the pool (one that aged there, or an older node's
-            // admission: this node's admission refuses it, MempoolEvictionUtility.RecoverNearExpiryRefusal).
+            // admission).
             var dead = Recover(0, signedAt: TimeUtil.GetTime() - 700);
-            Assert.False(MempoolEvictionUtility.TryAdmitAndInsert(dead, TransactionData.GetPool()));
             Assert.NotNull(TransactionData.GetPool().InsertSafe(dead));
 
             var fresh = Recover(1);

@@ -199,6 +199,21 @@ namespace VerifiedXCore.Utilities
         /// </summary>
         internal const long ExpiryAdmissionMarginSeconds = 120;
 
+        /// <summary>
+        /// Why <paramref name="tx"/> is too near the time it stops being valid to enter the pool (<see cref="AgeLimitNearRefusal"/>,
+        /// <see cref="RecoverNearExpiryRefusal"/>, <see cref="CallBackNearExpiryRefusal"/>), or null. Asked on every way into the
+        /// pool, a peer's and this node's own alike, and only while the pool, with it, would be more than one block's cut
+        /// (MempoolSizeUtility.PriorityLaneBytes): below that the producer checks the whole pool for its next block, so one that
+        /// dies first holds nobody's place, and an honest transaction near its time is taken as before.
+        /// </summary>
+        internal static string? ExpiryRefusal(Transaction tx)
+        {
+            var refusal = AgeLimitNearRefusal(tx) ?? RecoverNearExpiryRefusal(tx) ?? CallBackNearExpiryRefusal(tx);
+            if (refusal == null || GetAdmissionStats().sizeBytes + SizeOf(tx) <= MempoolSizeUtility.PriorityLaneBytes)
+                return null;
+            return refusal;
+        }
+
         /// <summary>Why a reserve's Recover() is too near the end of its recovery signature's ten minutes to enter the pool, or null.</summary>
         internal static string? RecoverNearExpiryRefusal(Transaction tx)
         {
@@ -446,7 +461,7 @@ namespace VerifiedXCore.Utilities
                     return false;
                 }
 
-                if ((AgeLimitNearRefusal(tx) ?? RecoverNearExpiryRefusal(tx) ?? CallBackNearExpiryRefusal(tx)) is { } nearExpiry)
+                if (ExpiryRefusal(tx) is { } nearExpiry)
                 {
                     reason = nearExpiry;
                     return false;

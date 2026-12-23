@@ -946,8 +946,8 @@ namespace VerifiedXCore.Services
                     if ((SameBlockDebitGuard.IsReserveRecover(tx) && SameBlockDebitGuard.RecoverSignatureTime(tx) is { } signed && currentTime - 600 > signed)
                         || MempoolEvictionUtility.CallBackDeadline(tx) is { } settles && settles <= currentTime)
                     {
+                        // A reserve's transaction: no ordinary account's wallet balance counted it, so none is reset for it.
                         pool.DeleteManySafe(x => x.Hash == tx.Hash);
-                        memTxDeleted = true;
                     }
 
                     if(tx.TransactionRating == TransactionRating.F)

@@ -397,9 +397,9 @@ namespace VerifiedXCore.Data
             // a per-sender limit before any of them is in the pool.
             lock (MempoolEvictionUtility.AdmitLock)
             {
-                if (MempoolEvictionUtility.SenderLimitRefusal(transaction) is { } overLimit)
+                if ((MempoolEvictionUtility.SenderLimitRefusal(transaction) ?? MempoolEvictionUtility.ExpiryRefusal(transaction)) is { } refused)
                 {
-                    LogUtility.Log($"[Mempool] Not adding {transaction.Hash}: {overLimit}", "TransactionData.AddToPool()");
+                    LogUtility.Log($"[Mempool] Not adding {transaction.Hash}: {refused}", "TransactionData.AddToPool()");
                     return false;
                 }
                 if (oneWaitingPerSender && AccountStateTrei.NonceForOwnTransaction(transaction.FromAddress).Waits is { } waits)

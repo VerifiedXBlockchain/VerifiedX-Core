@@ -145,6 +145,19 @@ namespace VerifiedXCore.Tests
 
         private static bool InPool(Transaction tx) => TransactionData.GetPool().Exists(x => x.Hash == tx.Hash);
 
+        /// <summary>Fills the pool past one block's cut (MempoolSizeUtility.PriorityLaneBytes) with others' waiting payments.</summary>
+        private static void PoolOverOneCut()
+        {
+            var now = TimeUtil.GetTime();
+            TransactionData.GetPool().InsertBulk(Enumerable.Range(0, 40).Select(i => new Transaction
+            {
+                Hash = $"fill{i:x60}", FromAddress = $"xFill{i}", ToAddress = "xSomeone", Amount = 1M, Fee = 0.0001M, Nonce = 0, Timestamp = now,
+                TransactionType = TransactionType.TX, TransactionRating = TransactionRating.A, Data = new string('d', 27_000), Signature = "s",
+            }));
+            MempoolEvictionUtility.InvalidateAdmissionStats();
+            Assert.True(MempoolEvictionUtility.GetAdmissionStats().sizeBytes > MempoolSizeUtility.PriorityLaneBytes);
+        }
+
         /// <summary>
         /// Recover()s of other reserves past their time fill the producer's whole 1 MB cut, and sort ahead of the owner's
         /// (older timestamps, the same priority place). Checked, they fail and leave the pool; the room they held is filled
@@ -202,23 +215,24 @@ namespace VerifiedXCore.Tests
         [Fact]
         public void TheRefillTakesNoEvidence_NoSecondPriorityPlaceForASender_AndNothingOfferedBefore()
         {
-            var owners = Recover(_owner, 0, timestamp: TimeUtil.GetTime() - 10);
-            owners.TransactionRating = TransactionRating.A;
-            var second = Recover(_owner, 1, timestamp: TimeUtil.GetTime());
-            second.TransactionRating = TransactionRating.A;
-            var big = OtherSend(0);
-            big.TransactionRating = TransactionRating.A;
-            var evidence = new Transaction { FromAddress = "x", TransactionType = TransactionType.VALIDATOR_EVIDENCE, TransactionRating = TransactionRating.A, Hash = "e", Timestamp = 1 };
+            var now = TimeUtil.GetTime();
+            Transaction Rated(Transaction tx) { tx.TransactionRating = TransactionRating.A; return tx; }
+            var owners = Rated(Recover(_owner, 0, timestamp: now - 10));
+            var second = Rated(Recover(_owner, 1, timestamp: now));   // the same sender's, later
+            var payment = Rated(OtherSend(0));
+            payment.Timestamp = now - 5;                               // ordinary, between the two
+            // Evidence the lane would rank (rank 4) if a refill offered evidence at all.
+            var evidence = new Transaction { FromAddress = "xEvidence", TransactionType = TransactionType.VALIDATOR_EVIDENCE, TransactionRating = TransactionRating.A, Hash = "e", Timestamp = 1 };
 
-            var cut = new MempoolSizeUtility.BlockCut(new List<Transaction> { evidence, second, owners, big });
-            var first = cut.First(); // evidence is only ever offered here (none is read without its offence), the owner's first Recover() in the lane
-            Assert.Equal(owners.Hash, first.First().Hash);
+            var cut = new MempoolSizeUtility.BlockCut(new List<Transaction> { evidence, second, owners, payment });
+            Assert.Equal(new[] { owners.Hash }, cut.Refill(1000, 1).Select(x => x.Hash)); // at most the rows asked for: the lane's first
+            // The next refill: no evidence, and the sender who had its priority place gets none again (it would come first).
+            Assert.Equal(new[] { payment.Hash, second.Hash }, cut.Refill(1000, 10).Select(x => x.Hash));
             Assert.Empty(cut.Refill(0, 10)); // each is offered once
 
-            var fresh = new MempoolSizeUtility.BlockCut(new List<Transaction> { evidence, second, owners });
-            Assert.Equal(new[] { owners.Hash, second.Hash }, fresh.Refill(1000, 10).Select(x => x.Hash)); // the second with the rest, not the lane; no evidence
+            var first = new MempoolSizeUtility.BlockCut(new List<Transaction> { evidence, second, owners, payment }).First();
+            Assert.Equal(new[] { owners.Hash, payment.Hash, second.Hash }, first.Select(x => x.Hash)); // the first cut alike
             Assert.Empty(new MempoolSizeUtility.BlockCut(new List<Transaction> { second }).Refill(MempoolSizeUtility.PriorityLaneBytes + 10_000, 10));
-            Assert.Single(new MempoolSizeUtility.BlockCut(new List<Transaction> { second, owners }).Refill(0, 1)); // at most the rows asked for
         }
 
         [Theory]
@@ -228,6 +242,7 @@ namespace VerifiedXCore.Tests
         [InlineData(700, false)]  // past its time
         public async Task ARecoverEntersThePool_OnlyWithTimeLeftForTheNextBlocks(long signedSecondsAgo, bool taken)
         {
+            PoolOverOneCut();
             var recover = Recover(_owner, 0, signedAt: TimeUtil.GetTime() - signedSecondsAgo);
 
             Assert.Equal(taken, await PeerTakes(recover));
@@ -242,6 +257,7 @@ namespace VerifiedXCore.Tests
         [InlineData(3700, false)]  // past its hour
         public async Task ATransactionEntersThePool_OnlyWithTimeLeftOfItsHour(long stampedSecondsAgo, bool taken)
         {
+            PoolOverOneCut();
             var now = TimeUtil.GetTime();
             var payment = Sign(new Transaction
             {
@@ -290,10 +306,67 @@ namespace VerifiedXCore.Tests
         [InlineData(100, false)]  // the next blocks could miss it
         public async Task ACallBackEntersThePool_OnlyWithTimeLeftBeforeItsPaymentSettles(long secondsLeft, bool taken)
         {
+            PoolOverOneCut();
             var callBack = CallBackOfAPaymentSettlingAt(TimeUtil.GetTime() + secondsLeft);
 
             Assert.Equal(taken, await PeerTakes(callBack));
             Assert.Equal(taken, InPool(callBack));
+        }
+
+        /// <summary>
+        /// A pool within one block's cut: the producer checks all of it for its next block, so a transaction near its time
+        /// holds nobody's place and is taken as before.
+        /// </summary>
+        [Fact]
+        public async Task InAPoolWithinOneCut_TransactionsNearTheirTime_AreTakenAsBefore()
+        {
+            var now = TimeUtil.GetTime();
+            var payment = Sign(new Transaction
+            {
+                FromAddress = _otherAddress, ToAddress = AccountData.GetHumanAddress(NewKey().Pub), Amount = (1M).ToNormalizeDecimal(), Nonce = 0, TransactionType = TransactionType.TX,
+            }, _other, now - 3500);
+            var recover = Recover(_owner, 0, signedAt: now - 500);
+            var callBack = CallBackOfAPaymentSettlingAt(now + 100);
+
+            Assert.True(await PeerTakes(payment));
+            Assert.True(await PeerTakes(recover));
+            Assert.Null(MempoolEvictionUtility.ExpiryRefusal(callBack));
+        }
+
+        /// <summary>This node's own submissions (TransactionData.AddToPool) meet the same margins as a peer's.</summary>
+        [Fact]
+        public async Task ThisNodesOwnSubmissions_MeetTheSameMargins()
+        {
+            PoolOverOneCut();
+            var now = TimeUtil.GetTime();
+            Transaction Payment(long nonce, long stamped) => Sign(new Transaction
+            {
+                FromAddress = _otherAddress, ToAddress = AccountData.GetHumanAddress(NewKey().Pub), Amount = (1M).ToNormalizeDecimal(), Nonce = nonce, TransactionType = TransactionType.TX,
+            }, _other, stamped);
+
+            Assert.False(await TransactionData.AddToPool(Payment(0, now - 3500)));
+            Assert.False(await TransactionData.AddToPool(Recover(_owner, 0, signedAt: now - 500)));
+            Assert.True(await TransactionData.AddToPool(Payment(1, now)));
+            Assert.True(await TransactionData.AddToPool(Recover(_owner, 1)));
+        }
+
+        /// <summary>
+        /// The upkeep's removal of a dead Recover() leaves this node's wallet balances alone: an account's balance less its
+        /// payments still waiting is not reset to its confirmed balance for it.
+        /// </summary>
+        [Fact]
+        public async Task ThePoolsUpkeep_RemovingADeadRecover_LeavesWalletBalancesAlone()
+        {
+            var mine = NewKey();
+            var myAddress = AccountData.GetHumanAddress(mine.Pub);
+            StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = myAddress, Balance = 1000M, Nonce = 0 });
+            AccountData.GetAccounts().InsertSafe(new Account { Address = myAddress, PublicKey = mine.Pub, PrivateKey = "unused", Balance = 990M }); // 10 VFX sent, not yet in a block
+            Pooled(Recover(NewReserve(), 0, signedAt: TimeUtil.GetTime() - 700));
+
+            await StartupService.ClearStaleMempool();
+
+            Assert.Equal(0, TransactionData.GetPool().Count());
+            Assert.Equal(990M, AccountData.GetAccounts().FindOne(x => x.Address == myAddress).Balance);
         }
 
         [Fact]
@@ -352,41 +425,49 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        /// <summary>A RESERVE transaction of the owner's whose data names Mint(): as a wallet signs one, it passes validation (it moves nothing).</summary>
         private Transaction ReserveCreationRow(long nonce, string uid) => Sign(new Transaction
         {
             FromAddress = _owner.Address, ToAddress = "Reserve_Base", Amount = 0M, Nonce = nonce, TransactionType = TransactionType.RESERVE,
-            Data = JsonConvert.SerializeObject(new { Function = "Mint()", ContractUID = uid }),
+            UnlockTime = TimeUtil.GetReserveTime(), Data = JsonConvert.SerializeObject(new { Function = "Mint()", ContractUID = uid }),
         }, _owner.Vault);
 
         /// <summary>
         /// Below Globals.TypeDefinedFieldsHeight a RESERVE transaction whose data names Mint() counts as a contract creation,
-        /// and the pass that keeps one creation per contract drops a sender's later transactions with the second. The
-        /// reserve's own two such rows before its Recover() no longer take the Recover() out of the proposal.
+        /// and the pass that keeps one creation per contract drops a sender's later transactions with the second. Two such
+        /// rows of the reserve, taken by a peer before its Recover(), no longer keep the Recover() out of the producer's block.
         /// </summary>
         [Theory]
         [InlineData(true)]
         [InlineData(false)]
-        public void ARecoversReserve_ItsOtherTransactionsLeaveTheProposalFirst(bool belowTypeDefinedFields)
+        public async Task ARecoversReserve_ItsOtherTransactionsLeaveTheProposalFirst(bool belowTypeDefinedFields)
         {
             Globals.TypeDefinedFieldsHeight = belowTypeDefinedFields ? long.MaxValue : Gate;
             var first = ReserveCreationRow(0, "abc:1");
             var second = ReserveCreationRow(1, "abc:1");
+            Assert.True(await PeerTakes(first));
+            Assert.True(await PeerTakes(second));
             var recover = Recover(_owner, 2);
+            Assert.True(await PeerTakes(recover));
             var payment = OtherSend(0);
+            Assert.True(await PeerTakes(payment));
 
-            var chosen = TransactionData.ClosingPasses(new List<Transaction> { first, second, recover, payment });
+            var chosen = await TransactionData.ProcessTxPool();
 
             Assert.Equal(new[] { recover.Hash, payment.Hash }.OrderBy(h => h, StringComparer.Ordinal), chosen.Select(x => x.Hash).OrderBy(h => h, StringComparer.Ordinal));
         }
 
         [Fact]
-        public void WithoutARecover_TheSecondCreationOfAContract_StillWaits()
+        public async Task WithoutARecover_TheSecondCreationOfAContract_StillWaits()
         {
             Globals.TypeDefinedFieldsHeight = long.MaxValue;
             var first = ReserveCreationRow(0, "abc:1");
             var second = ReserveCreationRow(1, "abc:1");
+            Assert.True(await PeerTakes(first));
+            Assert.True(await PeerTakes(second));
 
-            Assert.Equal(new[] { first.Hash }, TransactionData.ClosingPasses(new List<Transaction> { first, second }).Select(x => x.Hash));
+            Assert.Equal(new[] { first.Hash }, (await TransactionData.ProcessTxPool()).Select(x => x.Hash));
+            Assert.True(InPool(second));
         }
     }
 }
