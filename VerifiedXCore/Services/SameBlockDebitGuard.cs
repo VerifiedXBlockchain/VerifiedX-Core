@@ -721,6 +721,28 @@ namespace VerifiedXCore.Services
             catch { return false; }
         }
 
+        /// <summary>
+        /// Whether <paramref name="incoming"/>, a reserve's verified Recover(), takes the place of <paramref name="waiting"/>, a
+        /// Recover() of the same reserve already in the pool: when the waiting one can no longer be valid (its recovery
+        /// signature is more than ten minutes old, as VerifyTX judges it) or the incoming one's recovery signature is newer.
+        /// A copy signed at the same time does not displace the one waiting. Node-local (the pool's).
+        /// </summary>
+        public static bool ReplacesWaitingRecover(Transaction incoming, Transaction waiting)
+        {
+            var waitingSigned = RecoverSignatureTime(waiting);
+            if (waitingSigned == null || TimeUtil.GetTime(-600) > waitingSigned.Value)
+                return true;
+            return RecoverSignatureTime(incoming) is { } incomingSigned && incomingSigned > waitingSigned.Value;
+        }
+
+        /// <summary>A Recover()'s SignatureTime, null when it has none it can be read as.</summary>
+        internal static long? RecoverSignatureTime(Transaction tx)
+        {
+            if (string.IsNullOrEmpty(tx?.Data)) return null;
+            try { return JObject.Parse(tx.Data)["SignatureTime"]?.ToObject<long?>(); }
+            catch (Exception) { return null; }
+        }
+
         public static bool IsReserveRecover(Transaction tx)
         {
             if (tx?.TransactionType != TransactionType.RESERVE || string.IsNullOrEmpty(tx.Data))
@@ -743,6 +765,10 @@ namespace VerifiedXCore.Services
             foreach (var tx in approved)
                 state.AddLeaving(RecoveryTokens.Leaving(tx, judgedAt));
             var blockedSenders = new HashSet<string>(StringComparer.Ordinal);
+            // A reserve with a Recover() among them: the Recover() is taken and the reserve's other transactions wait (a
+            // block carries a Recover() as its reserve's only transaction, and the ones taken before it, by nonce, kept it
+            // out of every block). They are not valid after it and leave the pool then.
+            var recovering = new HashSet<string>(approved.Where(IsReserveRecover).Select(t => t.FromAddress ?? ""), StringComparer.Ordinal);
             var result = new List<Transaction>();
             foreach (var tx in approved)
             {
@@ -750,6 +776,11 @@ namespace VerifiedXCore.Services
                 var sender = Privacy.PrivateTransactionTypes.CutSender(tx);
                 if (sender != null && blockedSenders.Contains(sender))
                     continue;
+                if (sender != null && recovering.Contains(sender) && !IsReserveRecover(tx))
+                {
+                    Utilities.LogUtility.Log($"[ProcessTxPool] Skipping {tx.Hash} for this block: {sender} has a Recover() in it.", "TransactionData.ProcessTxPool()");
+                    continue;
+                }
                 var (ok, reason) = TryRegister(tx, state);
                 if (!ok)
                 {
@@ -814,13 +845,20 @@ namespace VerifiedXCore.Services
             var state = State.ForPolicy();
             var keys = new HashSet<DebitKey>(debits.Select(d => Canonical(d.Key, state.CanonicalUids)));
             var vfxOnly = keys.All(k => k.Kind == LedgerKind.Native);
+            // A reserve's Recover() takes the place of its reserve's other waiting transactions when it enters the pool
+            // (MempoolEvictionUtility.GiveWayToRecover): it is judged beside a waiting Recover() of its reserve alone.
+            var recovering = IsReserveRecover(tx);
             foreach (var listed in pendingFromSameSender.OrderBy(p => p.Nonce))
             {
                 if (listed.Hash == tx.Hash)
                     continue;
+                if (recovering && listed.TransactionType != TransactionType.RESERVE)
+                    continue;
                 bool Shares(List<(DebitKey Key, decimal Amount)> d) => d.Any(x => keys.Contains(Canonical(x.Key, state.CanonicalUids)));
                 if (whole == null)
                 {
+                    if (recovering && (!IsReserveRecover(listed) || ReplacesWaitingRecover(tx, listed)))
+                        continue;
                     if (!Shares(GetDebits(listed, state.BlockHeight)))
                         continue;
                     // A pending transaction that itself no longer fits is left for the proposal to drop.
@@ -846,6 +884,11 @@ namespace VerifiedXCore.Services
                         WaitingFacts.Put(listed.Hash, facts, readAt);
                     }
                 }
+                if (recovering && !facts.IsSweep)
+                    continue;
+                // A waiting Recover() this one outranks gives way to it at insertion (MempoolEvictionUtility.GiveWayToRecover).
+                if (recovering && whole(listed) is { } waitingRecover && ReplacesWaitingRecover(tx, waitingRecover))
+                    continue;
                 if (!Shares(facts.Debits))
                     continue;
                 // A pending transaction that itself no longer fits is left for the proposal to drop.

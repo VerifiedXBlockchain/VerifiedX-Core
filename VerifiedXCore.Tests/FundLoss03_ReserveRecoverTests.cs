@@ -1,4 +1,5 @@
 using System.Linq;
+using Newtonsoft.Json.Linq;
 using System;
 using System.IO;
 using System.Threading.Tasks;
@@ -63,6 +64,16 @@ namespace VerifiedXCore.Tests
             Globals.ReserveRecoverRulesHeight = _priorGate;
             Globals.CustomPath = _priorCustomPath;
             try { Directory.Delete(_tempRoot, recursive: true); } catch { }
+        }
+
+        /// <summary>
+        /// The wallet's Recover endpoint built and pooled its Recover(); with no peer connected in these tests it says it went to
+        /// nobody (ReserveRecoverWalletAnswerTests covers what it reports).
+        /// </summary>
+        private static void BuiltWithNoPeer(JObject answer)
+        {
+            var message = (string?)answer["Message"] ?? "";
+            Assert.True(!(bool)answer["Success"]! && message.Contains("no peer is connected"), message);
         }
 
         private static (PrivateKey Key, string Pub) NewKey()
