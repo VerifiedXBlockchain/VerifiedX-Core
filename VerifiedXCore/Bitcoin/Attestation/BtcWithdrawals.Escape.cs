@@ -229,26 +229,24 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 PinnedSetReads++;
                 rows = BtcAttestStore.WithdrawalsOf(scUID, VaultWithdrawalState.Pinned, db);
             }
-            var coins = new Dictionary<string, (HeldCoin Coin, bool Moving)>(StringComparer.Ordinal);
-            var listed = 0;
-            foreach (var row in rows)
+            var coins = new Dictionary<string, (long MaxHolderPays, bool Moving)>(StringComparer.Ordinal);
+            // In one order on every node (the store gives them in none), whatever two rows say of a coin both hold.
+            var paying = rows.Where(r => PaysOf(r) != null).OrderBy(r => r.Ref, StringComparer.Ordinal)
+                .Select(r => (Row: r, Live: r.LiveCoins(), Moving: !PastItsMoving(r, vfxHeight))).ToList();
+            // A stopped one's not on its row yet (one fixed before the height, in the first blocks from it on) are read from the store.
+            var known = CoinsOfFixed(paying.Where(p => !p.Moving).Select(p => (p.Row, (IEnumerable<string>)p.Live)), db, out var read);
+            foreach (var (row, live, moving) in paying)
             {
-                if (PaysOf(row) is not long pays) continue;
-                var moving = !PastItsMoving(row, vfxHeight);
-                var live = row.LiveCoins();
-                var noted = row.CoinSats?.Count == live.Count && row.CoinHeights?.Count == live.Count;
-                listed += live.Count;
-                for (var i = 0; i < live.Count; i++)
+                var pays = PaysOf(row)!.Value;
+                foreach (var outpoint in live)
                 {
-                    ref var held = ref System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrAddDefault(coins, live[i], out var known);
-                    if (!known) held.Coin = new HeldCoin(live[i], 0, 0, null, 0);
-                    if (noted) held.Coin = held.Coin with { Sats = row.CoinSats![i], MadeAtBitcoinHeight = row.CoinHeights![i], KeyScriptHex = row.CoinsKeyScriptHex };
-                    held.Coin = held.Coin with { MaxHolderPays = Math.Max(held.Coin.MaxHolderPays, pays) };
-                    held.Moving |= moving;
+                    ref var held = ref System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrAddDefault(coins, outpoint, out _);
+                    held = (Math.Max(held.MaxHolderPays, pays), held.Moving || moving);
                 }
             }
-            ChargeTakeableRead(scUID, vfxHeight, rows.Count + listed / HeldCoinsPerUnit);
-            var byValue = coins.Values.Where(c => !c.Moving && c.Coin.Sats > 0).Select(c => c.Coin).ToArray();
+            ChargeTakeableRead(scUID, vfxHeight, rows.Count + paying.Sum(p => p.Live.Count) / HeldCoinsPerUnit + read);
+            var byValue = coins.Where(c => !c.Value.Moving && known.TryGetValue(c.Key, out var coin) && coin.Sats > 0)
+                .Select(c => new HeldCoin(c.Key, known[c.Key].Sats, known[c.Key].MadeAtBitcoinHeight, known[c.Key].KeyScriptHex, c.Value.MaxHolderPays)).ToArray();
             Array.Sort(byValue, (a, b) => a.Sats != b.Sats ? b.Sats.CompareTo(a.Sats)
                 : a.MadeAtBitcoinHeight != b.MadeAtBitcoinHeight ? a.MadeAtBitcoinHeight.CompareTo(b.MadeAtBitcoinHeight) : string.CompareOrdinal(a.Outpoint, b.Outpoint));
             return new HeldCoins { Vault = scUID, ByValue = byValue, Rows = rows.ToDictionary(r => r.Ref, StringComparer.Ordinal) };
@@ -289,7 +287,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// At a block's start, from Globals.CoinsInValueOrderHeight: what the coins of each fixed withdrawal, exit part and sweep are worth is
         /// written on its row (<see cref="VaultWithdrawalRow.CoinSats"/>), once for as long as it is fixed on them. The oldest
         /// first, <see cref="NotedPerBlock"/> a block: long before any fixed from the height on stops moving, and those fixed before it
-        /// in the blocks after it. Until then none is taken from. What a coin is worth, and the script it pays, never change; the
+        /// in the blocks after it, their coins read from the store until then (<see cref="CoinsOfFixed"/>). What a coin is worth, and the script it pays, never change; the
         /// Bitcoin height it was made at can, and is written again with the coin (BtcAttestStore.SaveCoin).
         /// </summary>
         private static void NoteCoins(long vfxHeight, LiteDatabase? db)

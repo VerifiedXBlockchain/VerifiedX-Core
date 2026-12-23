@@ -259,10 +259,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var fixedRows = BtcAttestStore.WithdrawalsOf(scUID, VaultWithdrawalState.Pinned, db)
                 .Select(r => (Row: r, Live: r.Pins.LastOrDefault(p => !p.Dead))).Where(r => r.Live != null).ToList();
             // What the coins they spend are worth, from their rows where it is noted: every one read, a vault of many took seconds.
-            var coinsOfFixed = CoinsOfFixed(fixedRows.Select(r => (r.Row, atCeiling ? r.Live!.Inputs : r.Live!.Inputs.Take(1))), db);
+            var coinsOfFixed = CoinsOfFixed(fixedRows.Select(r => (r.Row, atCeiling ? r.Live!.Inputs : r.Live!.Inputs.Take(1))), db, out _);
             (long Sats, VaultDepositScriptRow? Key) CoinOfFixed(string outpoint)
             {
-                var (sats, script) = string.IsNullOrEmpty(outpoint) ? default : coinsOfFixed.GetValueOrDefault(outpoint);
+                var (sats, _, script) = string.IsNullOrEmpty(outpoint) ? default : coinsOfFixed.GetValueOrDefault(outpoint);
                 if (script == null) return (sats, null);
                 if (!keyOfScript.TryGetValue(script, out var key)) keyOfScript[script] = key = BtcAttestStore.ScriptRow(script, db);
                 return (sats, key);
@@ -338,23 +338,28 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>
-        /// What these coins of fixed withdrawals are worth and the script of the key each is held under: from the withdrawals' rows
-        /// where a block's start has written it (<see cref="VaultWithdrawalRow.CoinSats"/>), and read from the store for the others,
-        /// those fixed in this very block and every one below Globals.CoinsInValueOrderHeight. The same either way: neither changes.
+        /// What these coins of fixed withdrawals are worth, the Bitcoin height each was made at and the script of the key it is held
+        /// under: from the withdrawals' rows where a block's start has written it (<see cref="VaultWithdrawalRow.CoinSats"/>), and
+        /// read from the store for the others, those fixed in this very block and every one below Globals.CoinsInValueOrderHeight.
+        /// The same either way. <paramref name="read"/>: how many were looked up in the store.
         /// </summary>
-        private static Dictionary<string, (long Sats, string? KeyScriptHex)> CoinsOfFixed(IEnumerable<(VaultWithdrawalRow Row, IEnumerable<string> Coins)> fixedRows, LiteDatabase? db)
+        private static Dictionary<string, (long Sats, long MadeAtBitcoinHeight, string? KeyScriptHex)> CoinsOfFixed(
+            IEnumerable<(VaultWithdrawalRow Row, IEnumerable<string> Coins)> fixedRows, LiteDatabase? db, out int read)
         {
-            var known = new Dictionary<string, (long Sats, string? KeyScriptHex)>(StringComparer.Ordinal);
+            var known = new Dictionary<string, (long Sats, long MadeAtBitcoinHeight, string? KeyScriptHex)>(StringComparer.Ordinal);
             var unread = new List<string>();
             foreach (var (row, wanted) in fixedRows)
             {
-                var live = row.CoinSats == null || row.CoinsKeyScriptHex == null ? null : row.LiveCoins();
-                if (live == null || live.Count != row.CoinSats!.Count) { unread.AddRange(wanted); continue; }
-                for (var i = 0; i < live.Count; i++) known[live[i]] = (row.CoinSats[i], row.CoinsKeyScriptHex);
+                var live = row.CoinSats == null || row.CoinHeights == null || row.CoinsKeyScriptHex == null ? null : row.LiveCoins();
+                if (live == null || live.Count != row.CoinSats!.Count || live.Count != row.CoinHeights!.Count) { unread.AddRange(wanted); continue; }
+                for (var i = 0; i < live.Count; i++) known[live[i]] = (row.CoinSats[i], row.CoinHeights[i], row.CoinsKeyScriptHex);
             }
+            var toRead = unread.Where(o => !string.IsNullOrEmpty(o) && !known.ContainsKey(o)).Distinct(StringComparer.Ordinal).ToList();
+            read = toRead.Count;
+            if (read == 0) return known;
             var keyOf = new Dictionary<string, string?>(StringComparer.Ordinal); // each coin's key, once per script
-            foreach (var (outpoint, coin) in BtcAttestStore.CoinsAt(unread.Where(o => !known.ContainsKey(o)), db))
-                known[outpoint] = (coin.ValueSats, KeyScriptOf(coin, keyOf, db));
+            foreach (var (outpoint, coin) in BtcAttestStore.CoinsAt(toRead, db))
+                known[outpoint] = (coin.ValueSats, coin.CreatedInHeight, KeyScriptOf(coin, keyOf, db));
             return known;
         }
 
@@ -601,7 +606,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // key's coins, and changes nothing of another's. Read again for each key, a vault of many keys took them all each time.
             var fixedRows = BtcAttestStore.WithdrawalsOf(scUID, VaultWithdrawalState.Pinned, db);
             var payments = fixedRows.Where(r => !r.IsSweep).Select(r => (Row: r, Coins: r.LiveCoins())).ToList();
-            var coinsOfFixed = CoinsOfFixed(payments.Select(p => (p.Row, (IEnumerable<string>)p.Coins)), db);
+            var coinsOfFixed = CoinsOfFixed(payments.Select(p => (p.Row, (IEnumerable<string>)p.Coins)), db, out _);
             var onKey = payments.SelectMany(p => p.Coins.Select(o => coinsOfFixed.GetValueOrDefault(o).KeyScriptHex).Where(k => k != null).Distinct(StringComparer.Ordinal).Select(k => (Key: k!, p.Row)))
                 .ToLookup(x => x.Key, x => x.Row, StringComparer.Ordinal);
             HeldCoins? held = null;

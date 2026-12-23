@@ -223,7 +223,7 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// Many withdrawals fixed before the height: a block writes what the coins of a share of them are worth, the oldest first, and
         /// the blocks after it go on until each row has it. It reads about as many of them as it writes, not all that are left. A
-        /// request is fixed on their coins from then on.
+        /// request is fixed on their coins from the first of those blocks on, written yet or not.
         /// </summary>
         [Fact]
         public async Task ManyWithdrawalsFixedBeforeTheHeight_AreNotedByTheBlocksAfterIt_TheOldestFirst()
@@ -256,7 +256,13 @@ namespace VerifiedXCore.Tests
                 await Apply(Tip + 1);
                 Assert.InRange(counts.Documents(BtcAttestStore.Withdrawals), 2, 20);
                 Assert.Equal(new[] { 57, 58 }, Noted());                                                     // two of fifty coins, and what each row counts; of one block's by reference
-                await Apply(Tip + 1);
+                var early = Request(vault.Uid, 0.00025M, feeRate: 5);
+                Globals.CoinsInValueOrderHeight = long.MaxValue;
+                var fromAll = BtcCanonicalWithdrawal.BuildTaking(vault.Uid, ScriptOf(BtcDest).ToHex(), 25_000, 5, Tip + 1, out _, out var why);
+                Assert.True(fromAll != null, why);
+                Globals.CoinsInValueOrderHeight = 0;
+                await Mine(early);
+                Assert.Equal(fromAll!.Txid, Row(early, vault.Uid).Pins.Single().Txid);
                 Assert.Equal(new[] { 54, 57, 58, 59 }, Noted());
                 for (var block = 0; block < many / 2; block++) await Apply(Tip + 1);
                 Assert.Equal(many, Noted().Length);
