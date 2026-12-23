@@ -468,6 +468,9 @@ namespace VerifiedXCore.Bitcoin.Services
                 }
 
                 run.Attempts = attempt;
+                // Each attempt's start is progress too: one that fails at its start reaches no round, and the time limits
+                // around the ceremony count from its last progress.
+                if (attempt > 1) progressCallback?.Invoke(0, 5);
                 var auth = preSignedAuths is { Count: > 0 } ? preSignedAuths[attempt - 1] : null;
                 // A rerun runs under a fresh UID: the one a web wallet's owner delegated for it (TM-K1), else a new one.
                 // A creation's rerun UID is made from its owner (FrostDkgAttestation.UidBoundTo); a re-key's names the vault it re-keys.

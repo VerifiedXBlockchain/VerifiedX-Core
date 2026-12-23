@@ -867,6 +867,14 @@ namespace VerifiedXCore.Bitcoin.FROST
                             // A delegated start (its content signed by the coordinator, checked below) names the time the owner
                             // signed the session at beside its own; any other start is signed at its own time.
                             var ownerTime = !string.IsNullOrEmpty(request.CoordinatorAddress) && request.OwnerTimestamp.HasValue ? request.OwnerTimestamp.Value : request.Timestamp;
+                            // The owner's time is aged too: the coordinator's own signature, timed by itself, said nothing of when
+                            // the owner signed, so the starts kept from one creation could be sent at any later time.
+                            if (!string.IsNullOrEmpty(request.CoordinatorAddress) && request.OwnerTimestamp.HasValue && FrostSessionStorage.DelegatedOwnerTimeRefusal(ownerTime, TimeUtil.GetTime()) is { } ownerTimeRefusal)
+                            {
+                                context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = ownerTimeRefusal }));
+                                return;
+                            }
                             var leaderMessage = $"{request.SessionId}.{request.LeaderAddress}.{ownerTime}";
                             var leaderSigValid = CountedStartCheck(request.LeaderAddress, leaderMessage, request.LeaderSignature, ownerTime);
                             if (startChecksBusy)
