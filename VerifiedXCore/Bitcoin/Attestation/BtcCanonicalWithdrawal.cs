@@ -379,7 +379,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // withdrawal paying more takes it on the current key: on a replaced key no withdrawal can, and the sweep is its
             // only way out. When the sweep confirms the part is void and fixed again on the vault's coins, as for any taker.
             var exitsToo = vfxHeight >= Globals.ReplacedKeyCoinsHeight;
-            var takeable = BtcWithdrawals.TakeableCoins(from.SmartContractUID, feeRate, vfxHeight, db, under: from)
+            var takeable = (vfxHeight >= Globals.CoinsInValueOrderHeight
+                    ? BtcWithdrawals.TakeableCoinsFor(from.SmartContractUID, long.MaxValue, feeRate, vfxHeight, db, under: from, ofExits: exitsToo) // no one coin covers it: the largest
+                    : BtcWithdrawals.TakeableCoins(from.SmartContractUID, feeRate, vfxHeight, db, under: from))
                 .Where(t => t.Holders.All(h => !h.IsSweep && (!h.IsBridgeExit || exitsToo))).ToList();
             BtcCanonicalTx? Try(List<VaultCoinRow> coins, out string? why)
             {
