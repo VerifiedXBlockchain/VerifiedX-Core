@@ -39,6 +39,9 @@ namespace VerifiedXCore.Trillium
         /// </summary>
         public long Spent => Interlocked.Read(ref _spent);
 
+        /// <summary>The checks whose read failed in one judgement at admission (<see cref="BeginAdmission"/>): that is their answer for the rest of it.</summary>
+        private HashSet<string>? _failedChecks;
+
         private ContractReadWork(ContractReadWork? outer, bool block)
         {
             _outer = outer;
@@ -69,6 +72,37 @@ namespace VerifiedXCore.Trillium
         /// (<see cref="NoteFirstRead"/>): block validation, and the producer's choice of the block's transactions.
         /// </summary>
         public static ContractReadWork BeginBlock() => Open(block: true);
+
+        /// <summary>
+        /// Sums the read work of one judgement at admission on this flow until disposed. A check of a contract whose read failed
+        /// (nothing else keeps that) is answered alike for the rest of it: every rule that asks would read the code again.
+        /// </summary>
+        internal static ContractReadWork BeginAdmission()
+        {
+            var work = Open(block: false);
+            work._failedChecks = new HashSet<string>(StringComparer.Ordinal);
+            return work;
+        }
+
+        private static ContractReadWork? AdmissionScope()
+        {
+            for (var work = Live; work != null; work = work._outer)
+                if (!work._disposed && work._failedChecks != null) return work;
+            return null;
+        }
+
+        /// <summary>The read for the check <paramref name="key"/> failed: kept for the judgement at admission open on this flow, if there is one.</summary>
+        internal static void NoteCheckFailed(string key)
+        {
+            if (AdmissionScope()?._failedChecks is { } failed) lock (failed) failed.Add(key);
+        }
+
+        /// <summary>Whether the read for the check <paramref name="key"/> failed before in the judgement at admission open on this flow.</summary>
+        internal static bool CheckFailed(string key)
+        {
+            if (AdmissionScope()?._failedChecks is not { } failed) return false;
+            lock (failed) return failed.Contains(key);
+        }
 
         private static ContractReadWork Open(bool block)
         {
