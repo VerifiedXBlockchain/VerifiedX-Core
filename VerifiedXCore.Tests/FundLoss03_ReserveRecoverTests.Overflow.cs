@@ -222,21 +222,34 @@ namespace VerifiedXCore.Tests
         });
 
         /// <summary>
-        /// A throw while the balances move, of the kind a transaction's data causes on every node: from the height the NFT, the token
-        /// contract and the vBTC move all the same, and the block is applied with no fault of the node. Below it they stayed.
+        /// A throw while the balances move, of the kind a transaction's data causes on every node, between the reserve's debit and the
+        /// recovery address's credit (a seam: no input reaches that point). From the height the NFT, the token contract and the vBTC
+        /// move all the same, and the block counts as applied with no fault of the node; below it they stayed. Either way what the
+        /// throw cuts off is lost: the reserve's row was written without its VFX and its token, and the recovery address's row was
+        /// never credited.
         /// </summary>
         [Theory]
         [InlineData(true)]
         [InlineData(false)]
         public async Task AThrowInTheBalances_StillMovesTheNftTheTokenContractAndTheVbtc(bool rule) => await AtTheOverflowHeight(rule, async height =>
         {
-            HoldingTheLargestAmount();
+            var accounts = StateData.GetAccountStateTrei();
+            var reserve = Row(_reserve);
+            reserve.TokenAccounts = new List<TokenAccount> { Entry("a1:1", 5M) };
+            accounts.UpdateSafe(reserve);
+            accounts.InsertSafe(new AccountStateTrei { Key = _recoveryAddress, Balance = 7M, Nonce = 0 });
+            OwnedByTheReserve(_reserve);
             var priorFailedAt = StateData.BlockStartFailedAtHeight;
-            StateData.BeforeRecoveryCreditForTests = () => throw new InvalidOperationException("a balance that does not convert");
+            var ran = 0;
+            StateData.BeforeRecoveryCreditForTests = () => { ran++; throw new InvalidOperationException("a balance that does not convert"); };
             try
             {
-                await Apply(RecoverNaming(), height);
+                await Apply(RecoverNaming(), height);                                          // asserts the block counts as applied
+                Assert.Equal(1, ran);
                 Assert.False(StateData.LastApplyHadNodeLocalFault);
+                var (to, from) = (Row(_recoveryAddress), Row(_reserve));
+                Assert.Equal((7M, 0M, 0M), (to.Balance, from.Balance, from.LockedBalance));    // the VFX the throw cut off is gone
+                Assert.Equal((0M, 0M), (to.TokenAccounts?.Sum(t => t.Balance) ?? 0M, Of(from, "a1:1")));   // and the token
                 var owned = WhatTheReserveOwned(_recoveryAddress, _reserve);
                 var expected = rule ? _recoveryAddress : _reserve;
                 Assert.Equal((expected, expected), (owned.Nft, owned.Contract));
@@ -247,6 +260,54 @@ namespace VerifiedXCore.Tests
                 StateData.BeforeRecoveryCreditForTests = null;
                 StateData.BlockStartFailedAtHeight = priorFailedAt;
             }
+        });
+
+        /// <summary>
+        /// The owner names two entries to leave, the planted one first and then an honest one of which the reserve holds 2 already:
+        /// "a1:1" takes the honest entry's place and that entry's 999 are added to the reserve's 2; the planted one stays on both rows,
+        /// "a2:1" has no room and waits. No entry is on neither row, and no token's sum over the two rows changes.
+        /// </summary>
+        [Fact]
+        public async Task AnHonestEntryNamedAfterAPlantedOne_GoesOntoTheReserve_AndNoEntryIsLost() => await AtTheOverflowHeight(true, async height =>
+        {
+            const string password = "a password for this";
+            var (reserve, recovery, restoreCode) = APlantedPairOnAFullRecoveryAddress(password);
+            var row = Row(reserve);
+            row.TokenAccounts!.Add(Entry("a2:1", 5M));
+            row.TokenAccounts!.Add(Entry(Dust(998), 2M));
+            StateData.GetAccountStateTrei().UpdateSafe(row);
+            var before = SumsBesideThePair(recovery, reserve);
+            var ids = (Row(recovery).TokenAccounts!.Select(t => t.SmartContractUID).ToHashSet(), Row(reserve).TokenAccounts!.Select(t => t.SmartContractUID).ToHashSet());
+
+            await Apply(await TheWalletsRecover(restoreCode, reserve, password, "a1:1, a2:1", $"p:1, {Dust(998)}"), height);
+
+            var (to, from) = (Row(recovery), Row(reserve));
+            Assert.Equal((5M, 0M), (Of(to, "a1:1"), Of(from, "a1:1")));
+            Assert.Equal((0M, 5M), (Of(to, "a2:1"), Of(from, "a2:1")));
+            Assert.Equal((0M, 1001M), (Of(to, Dust(998)), Of(from, Dust(998))));
+            Assert.Equal((decimal.MaxValue - 1M, 1.5M), (Of(to, "p:1"), Of(from, "p:1")));
+            var after = SumsBesideThePair(recovery, reserve);
+            Assert.All(before, b => Assert.Equal(b.Value, after[b.Key]));
+            var held = to.TokenAccounts!.Concat(from.TokenAccounts!).Where(t => t.Balance > 0M).Select(t => t.SmartContractUID).ToHashSet();
+            Assert.All(ids.Item1.Concat(ids.Item2), id => Assert.Contains(id, held));             // every entry is on a row
+        });
+
+        /// <summary>
+        /// From the height an entry that leaves for a token named to come, where the reserve holds some of it already, is added to
+        /// the reserve's balance when the sum fits.
+        /// </summary>
+        [Fact]
+        public async Task FromTheHeight_AnEntryThatLeaves_IsAddedToWhatTheReserveHolds() => await AtTheOverflowHeight(true, async height =>
+        {
+            Fill(_reserve, _recoveryAddress, "a1:1");
+            var row = Row(_reserve);
+            row.TokenAccounts!.Add(Entry(Dust(7), 2M));
+            StateData.GetAccountStateTrei().UpdateSafe(row);
+            await Apply(RecoverNaming((new[] { "a1:1" }, new[] { Dust(7) })), height);
+            var (to, from) = (Row(_recoveryAddress), Row(_reserve));
+            Assert.Equal((5M, 0M), (Of(to, "a1:1"), Of(from, "a1:1")));
+            Assert.Equal((0M, 10M), (Of(to, Dust(7)), Of(from, Dust(7))));                     // 8 from the address, 2 already there
+            Assert.Single(from.TokenAccounts!, t => t.SmartContractUID == Dust(7));
         });
     }
 }
