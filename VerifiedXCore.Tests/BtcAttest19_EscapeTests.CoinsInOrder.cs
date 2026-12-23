@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
 using VerifiedXCore.Bitcoin.Attestation;
+using VerifiedXCore.Bitcoin.Models;
 using VerifiedXCore.Bitcoin.Services;
 using VerifiedXCore.Models;
 using Xunit;
@@ -663,6 +664,47 @@ namespace VerifiedXCore.Tests
                              + 3 + 2 + 1, BtcWithdrawals.PinBudgetUsedForTests);
             }
             finally { (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight) = prior; }
+        }
+
+        /// <summary>
+        /// A withdrawal the block's budget holds back in the last block of its window has not been tried on the coins that came for
+        /// it: it is not closed until it has been. Then it is fixed on them, or closed and refunded when they cannot pay it.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task FromTheHeight_AWithdrawalTheBudgetHeldBack_IsNotClosedAtItsExpiry_BeforeItIsTried(bool payable)
+        {
+            var prior = (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, BtcWithdrawals.PinCoinReadBudgetForTests);
+            try
+            {
+                await Start();
+                Globals.VaultPinBudgetHeight = Globals.CoinsInValueOrderHeight = 0;
+                var vault = await CreateVault(H1 + 1, keyHolders: Signers);
+                await Deposit(vault.Script, 50_000_000);
+                await Mine(Request(vault.Uid, 0.001M, feeRate: 100));                                        // holds the only coin, at a rate the next one cannot outbid
+                var request = await Mine(Request(vault.Uid, 0.001M, feeRate: 5));
+                var last = Row(request, vault.Uid).RequestVfxHeight + VBTCWithdrawalRequest.EXPIRY_BLOCKS;
+                await AdvanceTo(last - 1);
+                BtcWithdrawals.PinCoinReadBudgetForTests = 0;                                                // spent before the first try
+                await Deposit(vault.Script, payable ? 200_000 : 1_000);
+                Assert.Equal(last, Tip);
+                Assert.Equal(BtcWithdrawals.PinBudgetWaitingReason, Row(request, vault.Uid).WaitingReason);
+
+                for (var block = 0; block < 2; block++)
+                {
+                    await Apply(Tip + 1);
+                    Assert.Equal(VaultWithdrawalState.Waiting, Row(request, vault.Uid).State);
+                    Assert.Equal(Tip + 2, BtcWithdrawals.ExpiresAtVfxHeight(Row(request, vault.Uid)));        // the next block tries it first
+                }
+                BtcWithdrawals.PinCoinReadBudgetForTests = null;
+                await Apply(Tip + 1);
+                Assert.Equal(payable ? VaultWithdrawalState.Pinned : VaultWithdrawalState.Waiting, Row(request, vault.Uid).State);
+                await Apply(Tip + 1);
+                Assert.Equal(payable ? VaultWithdrawalState.Pinned : VaultWithdrawalState.Expired, Row(request, vault.Uid).State);
+                Assert.Equal(!payable, VBTCWithdrawalRequest.GetByTransactionHash(request.Hash, vault.Uid)!.IsCompleted);
+            }
+            finally { (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, BtcWithdrawals.PinCoinReadBudgetForTests) = prior; }
         }
 
         /// <summary>

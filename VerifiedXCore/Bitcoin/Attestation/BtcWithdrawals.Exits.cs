@@ -491,6 +491,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (parts.Count == 0 || parts.Any(p => p.State != VaultWithdrawalState.Waiting)) return;
             }
 
+            if (parts.Any(p => HeldBackUntried(p, vfxHeight))) return; // tried this block, before the one that would fail it
+
             var why = $"it could not be pinned within {VBTCWithdrawalRequest.EXPIRY_BLOCKS} blocks ({string.Join("; ", parts.Select(p => $"{p.SmartContractUID}: {p.WaitingReason}"))})";
             foreach (var part in parts)
             {

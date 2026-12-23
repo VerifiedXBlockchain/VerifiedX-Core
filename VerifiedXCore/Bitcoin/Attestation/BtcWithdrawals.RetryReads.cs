@@ -225,7 +225,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <see cref="PinSearchCharge"/> for each search for one that covers it, <see cref="PinFixCharge"/> for each one fixed and
         /// <see cref="PinCoinWriteCharge"/> for each coin a fix holds: over two hundred fixes on one coin each, or forty on fifty
         /// coins, or twelve thousand tries of one vault that nothing can pay. A first try no longer spends it whatever its
-        /// vault holds. Exits are held back too, and tried again as withdrawals are (<see cref="TryPinExit"/>). A vault's fixed withdrawals, read to find coins of
+        /// vault holds. Exits are held back too, and tried again as withdrawals are (<see cref="TryPinExit"/>). Neither is closed at
+        /// the end of its window while held back (<see cref="HeldBackUntried"/>). A vault's fixed withdrawals, read to find coins of
         /// stopped ones, are counted apart (<see cref="HeldRowsBudget"/>).
         /// </remarks>
         public const int PinCoinReadBudget = 50_000;
@@ -337,6 +338,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // With the vaults counted, and dropped with them; no contract's id begins so.
             if ((_chargedTakeable ??= new HashSet<string>(StringComparer.Ordinal)).Add("held|" + outpointOrRef)) ChargePinWork(vfxHeight, coins);
         }
+
+        /// <summary>
+        /// Whether a waiting withdrawal or exit part was held back when it was last its turn (<see cref="PinBudgetWaitingReason"/>):
+        /// what its vault can pay it with has not been looked at since, so from Globals.CoinsInValueOrderHeight it is not closed at
+        /// the end of its window. Held rows are tried at every block's start, in an order the height draws
+        /// (<see cref="RetryHeldByPinBudget"/>), and one that was tried has another reason, or is fixed.
+        /// </summary>
+        private static bool HeldBackUntried(VaultWithdrawalRow waiting, long vfxHeight) =>
+            vfxHeight >= Globals.CoinsInValueOrderHeight && waiting.State == VaultWithdrawalState.Waiting && waiting.WaitingReason == PinBudgetWaitingReason;
 
         /// <summary>
         /// Whether the block has read its share of fixed withdrawals (<see cref="HeldRowsBudget"/>) and this vault's are not

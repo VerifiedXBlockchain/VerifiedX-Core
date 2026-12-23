@@ -1828,7 +1828,8 @@ namespace VerifiedXCore
         /// draws them in turn (BtcWithdrawals.HeldInTurn). Before it each try read and sorted every free coin of its vault, so a vault of many
         /// small coins spent the block's budget with one try and its other withdrawals waited, some until they expired.
         /// What the coins of each fixed withdrawal are worth is written on its row (VaultWithdrawalRow.CoinSats), and one that may take
-        /// coins of stopped withdrawals chooses them from all of theirs by that.
+        /// coins of stopped withdrawals chooses them from all of theirs by that. One held back is not closed at the end of its
+        /// window before it has been tried (BtcWithdrawals.HeldBackUntried).
         /// Unset (long.MaxValue) on mainnet and testnet.
         /// </summary>
         public static long CoinsInValueOrderHeight = long.MaxValue;
