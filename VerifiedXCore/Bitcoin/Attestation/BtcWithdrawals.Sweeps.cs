@@ -565,10 +565,18 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (string.IsNullOrEmpty(scUID)) return;
             var keys = BtcAttestStore.ScriptRowsForVault(scUID, db);
             if (keys.Count < 2) return;
+            var outerPlan = _planReads;
+            _planReads = new PlanReads(scUID, db); // what the plan reads, kept for all its replaced keys
+            try { PlanSweepsOfKeys(scUID, keys, vfxHeight, db); }
+            finally { _planReads = outerPlan; }
+        }
+
+        private static void PlanSweepsOfKeys(string scUID, List<VaultDepositScriptRow> keys, long vfxHeight, LiteDatabase? db)
+        {
             var current = keys[^1];
             long? market = null;
             // What withdrawals hold, read once for all its replaced keys (fourth review, round 3: once per key).
-            var coinsHeld = BtcAttestStore.CoinsAt(BtcAttestStore.WithdrawalsOf(scUID, VaultWithdrawalState.Pinned, db).Where(r => !r.IsSweep)
+            var coinsHeld = BtcAttestStore.CoinsAt(PinnedOfPlan(scUID, db).Where(r => !r.IsSweep)
                 .SelectMany(r => r.Pins.Where(p => !p.Dead).SelectMany(p => p.Inputs)), db);
             var heldCoins = coinsHeld.Values.Where(c => c.Status == VaultCoinStatus.Pinned).ToList();
             var keyOf = new Dictionary<string, string?>(StringComparer.Ordinal); // each coin's key, once per script
@@ -600,7 +608,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     DestinationScriptHex = current.ScriptHex, FeeRate = rate, RequestVfxHeight = vfxHeight,
                     State = VaultWithdrawalState.Waiting, IsSweep = true, SweepFromScriptHex = old.ScriptHex,
                 };
-                Pin(row, tx, vfxHeight, db);
+                PinInPlan(scUID, row, tx, vfxHeight, db); // what the plan keeps stays, as the sweep's fix leaves it
                 SCLogUtility.Log($"Vault {scUID}: {tx.Inputs.Count} coin(s) of key generation {old.Generation} ({tx.InputSats} sats) fixed on Bitcoin transaction {tx.Txid} to the current key (generation {current.Generation}), {tx.FeeSats} sats of fee"
                     + (takenFrom.Count > 0 ? $"; taken from {string.Join(", ", takenFrom)}, which had stopped moving." : "."), "BtcWithdrawals.PlanSweeps()");
             }
@@ -613,12 +621,35 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// its rate would pass the ceiling (it pays enough to be confirmed). <paramref name="coinsRead"/>: coins the caller has read
         /// already; a coin's key does not change.
         /// </summary>
+        /// <remarks>
+        /// In a sweep plan (<see cref="PlanReads"/>) it is worked out for every key of the vault at once, the pinned withdrawals gone
+        /// through once, and kept until the store is written: worked out for one key at a time, every pinned withdrawal was read and
+        /// gone through again for each replaced key that holds a coin. Each key gets the rate it got alone.
+        /// </remarks>
         internal static long StalledOnKeyRate(string scUID, VaultDepositScriptRow old, long vfxHeight, LiteDatabase? db, Dictionary<string, VaultCoinRow>? coinsRead = null)
         {
-            long best = 0;
+            if (PlanReadsOf(scUID, db) is not { } plan) return StalledRatesByKey(scUID, vfxHeight, db, coinsRead, BtcAttestStore.WithdrawalsOf(scUID, VaultWithdrawalState.Pinned, db)).GetValueOrDefault(old.ScriptHex);
+            if (plan.StalledRates == null || plan.StalledHeight != vfxHeight)
+            {
+                plan.StalledRates = StalledRatesByKey(scUID, vfxHeight, db, coinsRead, PinnedOfPlan(scUID, db));
+                plan.StalledHeight = vfxHeight;
+            }
+            return plan.StalledRates.GetValueOrDefault(old.ScriptHex);
+        }
+
+        /// <summary><see cref="StalledOnKeyRate"/> of every key a stopped withdrawal of the vault spends a coin of; a key not in it has 0.</summary>
+        private static Dictionary<string, long> StalledRatesByKey(string scUID, long vfxHeight, LiteDatabase? db, Dictionary<string, VaultCoinRow>? coinsRead, List<VaultWithdrawalRow> pinned)
+        {
+            var best = new Dictionary<string, long>(StringComparer.Ordinal);
             VaultCoinRow? CoinOf(string outpoint) => !string.IsNullOrEmpty(outpoint) && coinsRead?.GetValueOrDefault(outpoint) is { } read ? read : BtcAttestStore.Coin(outpoint, db);
             var keyOf = new Dictionary<string, string?>(StringComparer.Ordinal); // each coin's key, once per script
-            foreach (var row in BtcAttestStore.WithdrawalsOf(scUID, VaultWithdrawalState.Pinned, db))
+            // The rate offered to each key one of these coins is held under.
+            void Offer(IEnumerable<string> inputs, long rate)
+            {
+                foreach (var key in inputs.Select(i => KeyScriptOf(CoinOf(i), keyOf, db)).Distinct(StringComparer.Ordinal))
+                    if (key != null) best[key] = Math.Max(best.GetValueOrDefault(key), rate);
+            }
+            foreach (var row in pinned)
             {
                 if (row.IsSweep) continue;
                 if (row.IsBridgeExit)
@@ -629,19 +660,106 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     // figure, as every sweep's does; the coin otherwise paid nobody.
                     if (vfxHeight < Globals.ReplacedKeyCoinsHeight || !IsStuck(row, long.MaxValue, vfxHeight, db)) continue;
                     var live = row.Pins.LastOrDefault(p => !p.Dead);
-                    if (live == null || !live.Inputs.Any(i => KeyScriptOf(CoinOf(i), keyOf, db) == old.ScriptHex)) continue;
+                    if (live == null) continue;
                     var pays = live.FeeRate > 0 ? live.FeeRate : row.FeeRate;
                     var outbid = Math.Min(2 * pays, BtcCanonicalWithdrawal.MaxFeeRate);
-                    if (outbid > pays) best = Math.Max(best, outbid);
+                    if (outbid > pays) Offer(live.Inputs, outbid);
                     continue;
                 }
                 var newest = row.Pins.LastOrDefault(p => !p.Dead);
                 if (newest == null || vfxHeight < MovingSince(row) + BtcAttestRules.StuckPinBlocks) continue;
-                if (!newest.Inputs.Any(i => KeyScriptOf(CoinOf(i), keyOf, db) == old.ScriptHex)) continue;
                 var doubled = 2 * (newest.FeeRate > 0 ? newest.FeeRate : row.FeeRate);
-                if (doubled <= SweepMaxFeeRate) best = Math.Max(best, doubled);
+                if (doubled <= SweepMaxFeeRate) Offer(newest.Inputs, doubled);
             }
             return best;
+        }
+
+        /// <summary>
+        /// What a vault's sweep plan (<see cref="PlanSweeps"/>) reads, kept for all its replaced keys while the store is not written:
+        /// the vault's pinned withdrawals, the rate at which a sweep of each key takes the coins of stopped ones
+        /// (<see cref="StalledOnKeyRate"/>) and the coins a sweep may take (<see cref="TakeableCoins"/>). Read for each replaced key
+        /// that holds a coin, a vault of many keys and stopped withdrawals read them all again for each key, in every plan. What
+        /// is kept is what a read now would return: all of it is read again once the store has been written
+        /// (<see cref="BtcAttestStore.WritesVersion"/>; a sweep fixed for one key, for instance), and it is dropped when the plan
+        /// ends. It lives only in memory, on the thread running the plan.
+        /// </summary>
+        private sealed class PlanReads
+        {
+            public readonly string Vault;
+            public readonly LiteDatabase? Db;
+            public long Version = -1;
+            public List<VaultWithdrawalRow>? Pinned;
+            public Dictionary<string, long>? StalledRates;
+            public long StalledHeight = -1;
+            public List<TakeableFact>? Takeable;
+            public long TakeableHeight = -1;
+            public PlanReads(string vault, LiteDatabase? db) => (Vault, Db) = (vault, db);
+        }
+
+        [ThreadStatic] private static PlanReads? _planReads;
+
+        /// <summary>What the open sweep plan keeps of this vault, current with the store; null outside a plan, or for another vault or database.</summary>
+        private static PlanReads? PlanReadsOf(string scUID, LiteDatabase? db)
+        {
+            var plan = _planReads;
+            if (plan == null || !string.Equals(plan.Vault, scUID, StringComparison.Ordinal) || !ReferenceEquals(plan.Db, db)) return null;
+            var version = BtcAttestStore.WritesVersion;
+            if (plan.Version != version)
+            {
+                plan.Version = version;
+                (plan.Pinned, plan.StalledRates, plan.StalledHeight, plan.Takeable, plan.TakeableHeight) = (null, null, -1, null, -1);
+            }
+            return plan;
+        }
+
+        /// <summary>
+        /// A sweep fixed in the open plan (<see cref="Pin"/>). Of what the plan keeps, the fix writes only the coins its transaction
+        /// spends (each now held by the sweep too, or by it alone) and the sweep's own row, now pinned. So, unless something else
+        /// was written meanwhile or one of its writes failed quietly, a read now gives: the pinned withdrawals as kept, with the
+        /// sweep's row added; the coins a sweep may take as kept, less those it spends (a coin a sweep holds is never one to take,
+        /// as a sweep never stops moving); and the rates stopped withdrawals give each key, worked out again from those pinned
+        /// rows (they depend only on those rows and their coins' keys, which the fix does not change). Kept so, and the plan's
+        /// next replaced keys do not read the vault's pinned withdrawals and the stopped ones' coins again; otherwise all of it
+        /// is read again, as before. The same sweeps are fixed on the same coins.
+        /// </summary>
+        private static void PinInPlan(string scUID, VaultWithdrawalRow row, BtcCanonicalTx tx, long vfxHeight, LiteDatabase? db)
+        {
+            var plan = PlanReadsOf(scUID, db);
+            var version = BtcAttestStore.WritesVersion;
+            var ownWrites = BtcAttestStore.WritesOnThisThread;
+            using var quietFailures = new VerifiedXCore.Extensions.DbExtensions.FailureScope(
+                BtcAttestStore.AllCollections.Concat(VerifiedXCore.Bitcoin.Services.VBTCWithdrawalStoreRebuildService.StoreCollections).ToArray());
+            Pin(row, tx, vfxHeight, db);
+            var afterFix = version + (BtcAttestStore.WritesOnThisThread - ownWrites);
+            if (plan == null || plan.Version != version || quietFailures.Count > 0 || BtcAttestStore.WritesVersion != afterFix
+                || !row.IsSweep || row.State != VaultWithdrawalState.Pinned) return;
+            var spent = new HashSet<string>(tx.Inputs, StringComparer.Ordinal);
+            plan.Version = afterFix;
+            plan.Pinned?.Add(row);
+            (plan.StalledRates, plan.StalledHeight) = (null, -1);
+            if (plan.Takeable != null) plan.Takeable = plan.Takeable.Where(f => !spent.Contains(f.Coin.Outpoint)).ToList();
+            PlanKeptAcrossSweeps++;
+        }
+
+        /// <summary>How many times a sweep plan kept what it read across a sweep it fixed (tests).</summary>
+        internal static long PlanKeptAcrossSweeps;
+
+        /// <summary>The vault's pinned withdrawals, read once for the open sweep plan.</summary>
+        private static List<VaultWithdrawalRow> PinnedOfPlan(string scUID, LiteDatabase? db) =>
+            PlanReadsOf(scUID, db) is { } plan
+                ? plan.Pinned ??= BtcAttestStore.WithdrawalsOf(scUID, VaultWithdrawalState.Pinned, db)
+                : BtcAttestStore.WithdrawalsOf(scUID, VaultWithdrawalState.Pinned, db);
+
+        /// <summary>The coins a sweep may take (<see cref="TakeableCoins"/> outside a retry pass), read once for the open sweep plan.</summary>
+        private static List<TakeableFact> TakeableOfPlan(string scUID, long vfxHeight, LiteDatabase? db, Func<List<TakeableFact>> read)
+        {
+            if (PlanReadsOf(scUID, db) is not { } plan) return read();
+            if (plan.Takeable == null || plan.TakeableHeight != vfxHeight)
+            {
+                plan.Takeable = read();
+                plan.TakeableHeight = vfxHeight;
+            }
+            return plan.Takeable;
         }
 
         /// <summary>

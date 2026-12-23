@@ -105,7 +105,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         // A payment to the vault's own address cannot be told from its change: the vault's signers
                         // would refuse the transaction and the withdrawal would hold its coins without ever being paid.
                         foreach (var vault in watched)
-                            if (BtcAttestStore.ScriptRowsForVault(Stored(vault)).Any(k => k.ScriptHex == script))
+                            if (VaultKeyCheckReads.HasScript(Stored(vault), script)) // once per vault in a check
                                 return $"The withdrawal's Bitcoin address is the deposit address of vault {vault}, which it withdraws from. Bitcoin that is to stay in the vault is not withdrawn.";
                         return null;
                     }
@@ -367,62 +367,68 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 var vaults = new SortedSet<string>(effects.Select(e => e.SmartContractUID), StringComparer.Ordinal);
                 var unmatched = new Dictionary<string, long>(StringComparer.Ordinal); // AttributeSpend: transactions an earlier coin matched to nothing
-                foreach (var spend in effects.Where(e => e.IsSpend))
+                var outerOpenRows = _reportOpenRows;
+                _reportOpenRows = new Dictionary<string, ReportOpenRows>(StringComparer.Ordinal); // AttributeSpend: each vault's open rows, read once
+                try
                 {
-                    var coin = BtcAttestStore.Coin(spend.Outpoint, db);
-                    if (coin == null) continue;
-                    if (coin.PinnedToRef == null)
+                    foreach (var spend in effects.Where(e => e.IsSpend))
                     {
-                        // Not pinned: the Bitcoin left, nothing was owed for it (plan 5.7). Unless it is a transaction of a
-                        // withdrawal that had stopped holding the coin (#262), or it pays an open one (payment attribution).
-                        ShownWithoutAHolder(coin, spend, effects, report, vfxHeight, db, unmatched);
-                        continue;
-                    }
-
-                    // Nearly always one withdrawal holds the coin. After a takeover several do, and Bitcoin has now
-                    // confirmed the transaction of one of them (or of none).
-                    var answered = false;
-                    foreach (var row in HoldersOf(coin, db))
-                    {
-                        // Two withdrawals to the same address for the same amount, on the same coins at the same fee,
-                        // are the same Bitcoin transaction. It paid once: it answers the first, and is a foreign spend
-                        // to the other.
-                        // A transaction of its own that was voided pays it as well: a Bitcoin reorganisation dropped the spend
-                        // that voided it (#262).
-                        var shown = answered ? null : row.Pins.FirstOrDefault(p => !p.Dead && p.Txid == spend.Txid)
-                            ?? row.Pins.FirstOrDefault(p => p.Dead && !p.IsRelease && p.Txid == spend.Txid);
-                        if (shown != null)
+                        var coin = BtcAttestStore.Coin(spend.Outpoint, db);
+                        if (coin == null) continue;
+                        if (coin.PinnedToRef == null)
                         {
-                            answered = true;
-                            if (shown.IsRelease) CloseReleased(row, shown, report, vfxHeight, db);
-                            else Settle(row, spend.Txid, report, vfxHeight, db, byUnfixedPayment: shown.ByUnfixedPayment == true);
+                            // Not pinned: the Bitcoin left, nothing was owed for it (plan 5.7). Unless it is a transaction of a
+                            // withdrawal that had stopped holding the coin (#262), or it pays an open one (payment attribution).
+                            ShownWithoutAHolder(coin, spend, effects, report, vfxHeight, db, unmatched);
                             continue;
                         }
-                        // Not one of its transactions, but it pays this holder what it is owed: the transaction its signers
-                        // signed on a chain this node has left, confirming in place of the one fixed here (payment attribution).
-                        // One transaction pays one: not a second holder, of another coin it spends, owed the same.
-                        if (!answered && BtcAttestRules.PaysByDestination(vfxHeight) && spend.Outputs != null && !PaidAlready(coin.SmartContractUID, spend.Txid, db))
+
+                        // Nearly always one withdrawal holds the coin. After a takeover several do, and Bitcoin has now
+                        // confirmed the transaction of one of them (or of none).
+                        var answered = false;
+                        foreach (var row in HoldersOf(coin, db))
                         {
-                            var (inputs, inputSats) = SpendsOf(spend.Txid, coin.SmartContractUID, effects);
-                            var paid = PaidOutput(row, spend.Outputs, inputSats, vfxHeight, db);
-                            if (paid != null)
+                            // Two withdrawals to the same address for the same amount, on the same coins at the same fee,
+                            // are the same Bitcoin transaction. It paid once: it answers the first, and is a foreign spend
+                            // to the other.
+                            // A transaction of its own that was voided pays it as well: a Bitcoin reorganisation dropped the spend
+                            // that voided it (#262).
+                            var shown = answered ? null : row.Pins.FirstOrDefault(p => !p.Dead && p.Txid == spend.Txid)
+                                ?? row.Pins.FirstOrDefault(p => p.Dead && !p.IsRelease && p.Txid == spend.Txid);
+                            if (shown != null)
                             {
                                 answered = true;
-                                SettleByPayment(row, spend.Txid, spend.TxHex ?? "", inputs, inputSats, spend.Outputs, paid, report, vfxHeight, db);
+                                if (shown.IsRelease) CloseReleased(row, shown, report, vfxHeight, db);
+                                else Settle(row, spend.Txid, report, vfxHeight, db, byUnfixedPayment: shown.ByUnfixedPayment == true);
                                 continue;
                             }
+                            // Not one of its transactions, but it pays this holder what it is owed: the transaction its signers
+                            // signed on a chain this node has left, confirming in place of the one fixed here (payment attribution).
+                            // One transaction pays one: not a second holder, of another coin it spends, owed the same.
+                            if (!answered && BtcAttestRules.PaysByDestination(vfxHeight) && spend.Outputs != null && !PaidAlready(coin.SmartContractUID, spend.Txid, db))
+                            {
+                                var (inputs, inputSats) = SpendsOf(spend.Txid, coin.SmartContractUID, effects);
+                                var paid = PaidOutput(row, spend.Outputs, inputSats, vfxHeight, db, ReportOwnScripts(coin.SmartContractUID, db)); // the vault's scripts once for the report
+                                if (paid != null)
+                                {
+                                    answered = true;
+                                    SettleByPayment(row, spend.Txid, spend.TxHex ?? "", inputs, inputSats, spend.Outputs, paid, report, vfxHeight, db);
+                                    continue;
+                                }
+                            }
+                            foreach (var pin in row.Pins.Where(p => !p.Dead && p.Inputs.Contains(spend.Outpoint)))
+                                pin.Dead = true;
+                            if (row.Pins.All(p => p.Dead))
+                                Close(row, VaultWithdrawalState.Void, vfxHeight, db,
+                                    $"its coin {spend.Outpoint} was spent by another Bitcoin transaction ({spend.Txid})");
+                            else
+                                BtcAttestStore.SaveWithdrawal(row, db);
                         }
-                        foreach (var pin in row.Pins.Where(p => !p.Dead && p.Inputs.Contains(spend.Outpoint)))
-                            pin.Dead = true;
-                        if (row.Pins.All(p => p.Dead))
-                            Close(row, VaultWithdrawalState.Void, vfxHeight, db,
-                                $"its coin {spend.Outpoint} was spent by another Bitcoin transaction ({spend.Txid})");
-                        else
-                            BtcAttestStore.SaveWithdrawal(row, db);
+                        if (!answered)
+                            ShownWithoutAHolder(coin, spend, effects, report, vfxHeight, db, unmatched);
                     }
-                    if (!answered)
-                        ShownWithoutAHolder(coin, spend, effects, report, vfxHeight, db, unmatched);
                 }
+                finally { _reportOpenRows = outerOpenRows; }
 
                 RetryWaiting(vaults, vfxHeight, db);
                 // What a replaced key of these vaults now holds free (change of an earlier withdrawal, a late deposit) moves on.
@@ -519,6 +525,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 // Worked out once for all the waiting rows of a vault: closing one below changes coins' holders and status, never
                 // a fixed row, the script a coin pays nor a vault's keys.
                 var waitedForByVault = new Dictionary<string, long>(StringComparer.Ordinal);
+                // And each vault's key scripts, read once for all its waiting rows (each row read every key row of its vault).
+                var ownScriptsByVault = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
                 foreach (var row in BtcAttestStore.WaitingWithdrawalsRequestedBefore(vfxHeight - VBTCWithdrawalRequest.EXPIRY_BLOCKS, db)
                              .OrderBy(w => w.RequestVfxHeight).ThenBy(w => w.Ref, StringComparer.Ordinal))
                 {
@@ -529,7 +537,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         if (!waitedForByVault.TryGetValue(row.SmartContractUID, out var waitedFor))
                             waitedForByVault[row.SmartContractUID] = waitedFor =
                                 LowestRateWaitedFor(row.SmartContractUID, BtcAttestStore.WithdrawalsOf(row.SmartContractUID, VaultWithdrawalState.Pinned, db), vfxHeight);
-                        if (waitedFor < row.FeeRate && CanWaitForTakeover(row, vfxHeight)) continue;
+                        if (waitedFor < row.FeeRate && CanWaitForTakeover(row, vfxHeight, ownScriptsByVault)) continue;
                         Close(row, VaultWithdrawalState.Expired, vfxHeight, db, $"it could not be pinned within {VBTCWithdrawalRequest.EXPIRY_BLOCKS} blocks ({row.WaitingReason})");
                     }
                     else if (exits.Add($"{row.RequestHash}@{row.RequestVfxHeight}"))
@@ -591,7 +599,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (ClaimRememberedPayment(row, vfxHeight, db, ref figure)) return true; // paid already, by a transaction the chain had not seen a request for
             // Not fixed on a key that cannot sign any more (plan 8.8): pinned, it could be neither paid nor given up; waiting,
             // it expires and its requester is refunded.
-            if (BtcVaultKeys.CannotSignRefusal(row.SmartContractUID, db) is { } cannotSign)
+            if (CannotSignRead(row.SmartContractUID, db) is { } cannotSign) // once per pass
             {
                 NoteWaiting(row, cannotSign, vfxHeight, db);
                 return false;

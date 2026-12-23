@@ -403,6 +403,8 @@ namespace VerifiedXCore.Data
                 bool applied;
                 // A vault's figures, read once per vault for the block's apply while the store is not written (VaultFigureReads).
                 using var vaultFigures = Bitcoin.Attestation.VaultFigureReads.Open();
+                // And each vault's keys, read once per vault while none is written (VaultKeyCheckReads).
+                using var vaultKeys = Bitcoin.Attestation.VaultKeyCheckReads.Open();
                 try { applied = await UpdateTreisCore(block); }
                 finally
                 {

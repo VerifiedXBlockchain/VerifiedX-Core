@@ -643,6 +643,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static long ScriptsVersion => Interlocked.Read(ref _scriptsVersion);
         private static long _scriptsVersion;
 
+        /// <summary>
+        /// Moves on after every commit of the store's writes (DbContext.Commit). Another thread's writes are counted in
+        /// <see cref="ScriptsVersion"/> when made, before they are committed; a reader that read the rows in between read the
+        /// committed ones, so it reads them again once this has moved too (VaultKeyCheckReads). Node-local; never stored.
+        /// </summary>
+        public static long Commits => Interlocked.Read(ref _commits);
+        private static long _commits;
+
+        internal static void NoteCommitted() => Interlocked.Increment(ref _commits);
+
         /// <summary>The vault key rows may have changed: read after the write, so a reader that saw the old number reads the rows again.</summary>
         internal static void NoteScriptsWritten()
         {
@@ -941,6 +951,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var before = VaultFigures.Built(db) ? col.FindById(row.Ref) : null; // what it claimed, for the holder count (VaultClaims)
             col.Upsert(row);
             VaultClaims.OnWithdrawalSaved(before, row);
+            BtcWithdrawals.NoteRowSaved(row, db); // the open rows a report being applied keeps take it as saved
             if (!(reasonOnly && row.State == VaultWithdrawalState.Waiting)) NoteWritten(keepsHeldCoins: true); // and after, as for a coin
         }
 
@@ -953,6 +964,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             foreach (var row in rows) row.LastModifiedHeight = StateWriteContext.StampHeight;
             (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals).Update(rows);
+            BtcWithdrawals.NoteRowsWritten(); // the open rows a report being applied keeps are read again
         }
 
         /// <summary>

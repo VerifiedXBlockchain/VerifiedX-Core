@@ -831,6 +831,8 @@ namespace VerifiedXCore.Data
             using var electrumScope = VerifiedXCore.Bitcoin.Services.ElectrumCheckScope.Enter(VerifiedXCore.Bitcoin.Services.ElectrumCheckMode.BlockProposal);
             // A vault's figures, read once per vault for the pool's transactions (VaultFigureReads), not once per transaction.
             using var vaultFigures = VerifiedXCore.Bitcoin.Attestation.VaultFigureReads.Open();
+            // And each vault's keys, read once per vault for the same (VaultKeyCheckReads).
+            using var vaultKeys = VerifiedXCore.Bitcoin.Attestation.VaultKeyCheckReads.Open();
 
             var collection = DbContext.DB_Mempool.GetCollection<Transaction>(DbContext.RSRV_TRANSACTION_POOL);
 

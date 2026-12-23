@@ -169,7 +169,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             reason = null;
             if (amountSats <= 0 || feeRate <= 0) { reason = "the amount and the fee rate must be positive"; return null; }
             if (vfxHeight >= Globals.CoinsInValueOrderHeight && !BearsItsFee(amountSats, feeRate, 1, out _, out reason)) return null;
-            var vault = BtcAttestStore.ScriptRowForVault(scUID, db);
+            var vault = BtcWithdrawals.CurrentKeyRead(scUID, db); // once per pass
             if (vault == null) { reason = "the vault is not watched"; return null; }
             var meta = BtcAttestStore.GetMeta(db);
             if (meta == null) { reason = "the Bitcoin view has not started"; return null; }
@@ -290,7 +290,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             takenFrom = new List<string>();
             if (amountSats <= 0 || feeRate <= 0) { reason = "the amount and the fee rate must be positive"; return null; }
             if (vfxHeight >= Globals.CoinsInValueOrderHeight && !BearsItsFee(amountSats, feeRate, 1, out _, out reason)) return null;
-            var vault = BtcAttestStore.ScriptRowForVault(scUID, db);
+            var vault = BtcWithdrawals.CurrentKeyRead(scUID, db); // once per pass
             if (vault == null) { reason = "the vault is not watched"; return null; }
             var meta = BtcAttestStore.GetMeta(db);
             if (meta == null) { reason = "the Bitcoin view has not started"; return null; }

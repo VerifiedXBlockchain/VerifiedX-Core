@@ -461,6 +461,7 @@ namespace VerifiedXCore.Data
             DB_Shares.Commit();
             DB_Privacy.Commit();
             DB_BtcAttest.Commit();
+            VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.NoteCommitted(); // what a check of transactions kept of vault keys is read again
         }
 
         public static void Rollback(string location = "", string message = "")
@@ -554,6 +555,7 @@ namespace VerifiedXCore.Data
             DB_Shares.Commit();
             DB_Privacy.Commit();
             DB_BtcAttest.Commit();
+            VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.NoteCommitted(); // what a check of transactions kept of vault keys is read again
 
             //dispose connection to DB
             CloseDB();

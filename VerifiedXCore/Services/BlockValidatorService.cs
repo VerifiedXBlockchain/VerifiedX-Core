@@ -840,6 +840,8 @@ namespace VerifiedXCore.Services
             using var nodeFaults = NodeStateFaultException.Watching();
             // A vault's figures, read once per vault for the block's transactions (VaultFigureReads), not once per transaction.
             using var vaultFigures = VerifiedXCore.Bitcoin.Attestation.VaultFigureReads.Open();
+            // And each vault's keys, read once per vault for the same (VaultKeyCheckReads).
+            using var vaultKeys = VerifiedXCore.Bitcoin.Attestation.VaultKeyCheckReads.Open();
             // The read work of the contract bodies the block's transactions carry, summed as each is judged (from
             // ContractBlockReadBudgetHeight a block holds at most Globals.MaxBlockContractReadWork).
             using var blockReadWork = VerifiedXCore.Trillium.ContractReadWork.BeginBlock();
@@ -2391,6 +2393,8 @@ namespace VerifiedXCore.Services
             using var nodeFaults = NodeStateFaultException.Watching();
             // A vault's figures, read once per vault for the block's transactions (VaultFigureReads), not once per transaction.
             using var vaultFigures = VerifiedXCore.Bitcoin.Attestation.VaultFigureReads.Open();
+            // And each vault's keys, read once per vault for the same (VaultKeyCheckReads).
+            using var vaultKeys = VerifiedXCore.Bitcoin.Attestation.VaultKeyCheckReads.Open();
             // The read work of the contract bodies the block's transactions carry, summed as each is judged (from
             // ContractBlockReadBudgetHeight a block holds at most Globals.MaxBlockContractReadWork).
             using var blockReadWork = VerifiedXCore.Trillium.ContractReadWork.BeginBlock();
