@@ -221,10 +221,11 @@ namespace VerifiedXCore.Tests
         /// and the largest amount less 1 on the address (<paramref name="pairs"/> of them), beside <paramref name="own"/> entries of
         /// tokens the owner can send on. The reserve holds <paramref name="honest"/> tokens of its own, 5 of each.
         /// </summary>
+        private static string Pair(int i) => $"q{i:x4}:1";
+
         private static (string Reserve, string Recovery, string RestoreCode, string[] Honest) AFullRecoveryAddressOfPairs(string password, int pairs, int own, int honest)
         {
             var info = ReserveAccount.CreateNewReserveAccount(password);
-            string Pair(int i) => $"q{i:x4}:1";
             var tokens = Enumerable.Range(0, honest).Select(i => $"h{i:x4}:1").ToArray();
             for (var i = 0; i < pairs; i++) Contract(Pair(i), paused: true);
             var accounts = StateData.GetAccountStateTrei();
@@ -269,6 +270,15 @@ namespace VerifiedXCore.Tests
             var (to, from) = (Row(recovery), Row(reserve));
             Assert.All(honest, uid => Assert.Equal((5M, 0M), (Of(to, uid), Of(from, uid))));
             Assert.All(Enumerable.Range(0, LedgerIntegrityRules.MaxTokenAccounts - 10), i => Assert.Equal(i + 1M, Of(to, Dust(i))));   // the owner's own stay
+            // The ten pairs left for them: each one entry on the reserve, its 1.5 and the address's largest amount less 1 together
+            // the largest amount (the 0.5 past it is what the cap cuts off), and none on the address.
+            Assert.All(Enumerable.Range(0, 10), i =>
+            {
+                Assert.Equal((0M, decimal.MaxValue), (Of(to, Pair(i)), Of(from, Pair(i))));
+                Assert.Single(from.TokenAccounts!, t => t.SmartContractUID == Pair(i));
+                Assert.DoesNotContain(to.TokenAccounts!, t => t.SmartContractUID == Pair(i));
+            });
+            Assert.Equal(LedgerIntegrityRules.MaxTokenAccounts, to.TokenAccounts!.Count);
         });
 
         /// <summary>
@@ -373,6 +383,79 @@ namespace VerifiedXCore.Tests
                     try { _ = a + b; adds = true; } catch (OverflowException) { adds = false; }
                     Assert.True(adds == LedgerIntegrityRules.AddsWithoutOverflow(a, b), $"{a} + {b}");
                 }
+        }
+
+        /// <summary>
+        /// The vault's ledger kept in its own collection (from VaultLedgerHeight, as on a chain whose ledgers have moved): from the
+        /// height the token that would pass the largest amount stays on the reserve, and the reserve's vBTC moves to the recovery
+        /// address all the same; below it nothing moved.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task WithTheLedgerMoved_ATokenThatWouldPassTheLargestAmountStays_AndTheVbtcMoves(bool rule) => await AtTheOverflowHeight(rule, async height =>
+        {
+            var prior = Globals.VaultLedgerHeight;
+            Globals.VaultLedgerHeight = height - 5;
+            try
+            {
+                HoldingTheLargestAmount();
+                VaultLedgerStore.MoveAll(height - 5);
+                Assert.True(SmartContractStateTrei.GetSmartContractState(Vault)!.LedgerMoved);
+                Assert.Equal(new[] { 0M, 0.01M }, VbtcOfBoth());
+
+                await Apply(RecoverNaming(), height);
+
+                var (to, from) = (Row(_recoveryAddress), Row(_reserve));
+                Assert.Equal((decimal.MaxValue, 0.8M), (Of(to, "big:1"), Of(from, "big:1")));
+                Assert.Equal(rule ? new[] { 0.01M, 0M } : new[] { 0M, 0.01M }, VbtcOfBoth());
+                Assert.True(SmartContractStateTrei.GetSmartContractState(Vault)!.LedgerMoved);
+                Assert.Equal(rule ? (5M, 0M) : (0M, 5M), (Of(to, "a1:1"), Of(from, "a1:1")));
+            }
+            finally { Globals.VaultLedgerHeight = prior; }
+        });
+
+        /// <summary>
+        /// The heights as Marigold has them: tokens named in a Recover() and the overflow rule from the same height. The block before
+        /// it the wallet names nothing, the planted pair's sum throws and nothing moves but what came before it; from the height the
+        /// wallet names the planted entry, it leaves capped on the reserve, "a1:1" comes, and the NFT, the token contract and the vBTC move.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task AtMarigoldsHeights_TheBlockBeforeAndTheBlockOfActivation(bool atActivation)
+        {
+            var prior = (Globals.CsReportV3RulesHeight, Globals.ValidatorBondHeight, Globals.TokenEntryBoundHeight, Globals.RecoveryOverflowStaysHeight, Globals.RecoveryTokensNamedHeight);
+            var activation = Math.Max(Globals.PathAuditRulesHeight, Gate) + 20;
+            var height = atActivation ? activation : activation - 1;
+            Globals.ValidatorBondHeight = long.MaxValue;
+            Globals.CsReportV3RulesHeight = Globals.TokenEntryBoundHeight = activation - 10;
+            Globals.RecoveryTokensNamedHeight = Globals.RecoveryOverflowStaysHeight = activation;
+            Globals.LastBlock = new Block { Height = height - 1 };
+            try
+            {
+                const string password = "a password for this";
+                var (reserve, recovery, restoreCode) = APlantedPairOnAFullRecoveryAddress(password);
+                var tx = await TheWalletsRecover(restoreCode, reserve, password);
+                Assert.Equal(atActivation, JObject.Parse(tx.Data)["Tokens"] != null);
+                await Apply(tx, height);
+
+                var (to, from) = (Row(recovery), Row(reserve));
+                var owned = WhatTheReserveOwned(recovery, reserve);
+                if (atActivation)
+                {
+                    Assert.Equal((recovery, recovery, 0.01M), (owned.Nft, owned.Contract, owned.Vbtc[0]));
+                    Assert.Equal((5M, 0M), (Of(to, "a1:1"), Of(from, "a1:1")));
+                    Assert.Equal((0M, decimal.MaxValue), (Of(to, "p:1"), Of(from, "p:1")));
+                }
+                else
+                {
+                    Assert.Equal((reserve, reserve, 0.01M), (owned.Nft, owned.Contract, owned.Vbtc[1]));
+                    Assert.Equal((0M, 5M), (Of(to, "a1:1"), Of(from, "a1:1")));
+                    Assert.Equal((decimal.MaxValue - 1M, 1.5M), (Of(to, "p:1"), Of(from, "p:1")));
+                }
+            }
+            finally { (Globals.CsReportV3RulesHeight, Globals.ValidatorBondHeight, Globals.TokenEntryBoundHeight, Globals.RecoveryOverflowStaysHeight, Globals.RecoveryTokensNamedHeight) = prior; }
         }
     }
 }
