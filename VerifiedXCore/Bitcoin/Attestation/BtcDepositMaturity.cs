@@ -144,6 +144,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         private static bool Mature(VaultCoinRow coin, AttestationMetaRow? meta, Reading reading) =>
             coin.CreditedAtVfxHeight == 0 || meta == null
+            // No coin waits past its own block plus MostRequired, so an older one is, whatever its transaction spent (not read then).
+            || meta.EventsThroughHeight + BtcAttestRules.Depth >= coin.CreatedInHeight + MostRequired
             || meta.EventsThroughHeight + BtcAttestRules.Depth >= SpendableFrom(coin, reading);
 
         /// <summary>

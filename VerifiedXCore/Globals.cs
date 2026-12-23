@@ -1821,6 +1821,17 @@ namespace VerifiedXCore
         public static long ContractTextReadCountHeight = long.MaxValue;
         public const long ContractTextReadCountTestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this height fixing a withdrawal, an exit part or a sweep on coins reads a vault's free coins in value order, and
+        /// only those it can choose (BtcCanonicalWithdrawal.FreeCoinsFor): it chooses the coins it would from all of them. A
+        /// block's budget for fixing withdrawals (VaultPinBudgetHeight) counts each try, the coins it looks at and the coins a fix
+        /// holds, bridge exits are held back by it too, and a vault's held-back withdrawals are tried by fee rate and as the height
+        /// draws them in turn (BtcWithdrawals.HeldInTurn). Before it each try read and sorted every free coin of its vault, so a vault of many
+        /// small coins spent the block's budget with one try and its other withdrawals waited, some until they expired.
+        /// Unset (long.MaxValue) on mainnet and testnet.
+        /// </summary>
+        public static long CoinsInValueOrderHeight = long.MaxValue;
+        public const long CoinsInValueOrderTestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this height a stalled Bitcoin report that a later one shows leaving out a vault event still counts for its signers
         /// for BtcReportOutage.MarkedCountsOnBlocks from the block that shows it, so that they can file the corrected one before the
         /// next change point of the seats judges them. Unset (long.MaxValue) on mainnet and testnet.

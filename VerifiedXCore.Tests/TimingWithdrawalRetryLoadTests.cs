@@ -332,10 +332,11 @@ namespace VerifiedXCore.Tests
             // A plain block start is handed no waiting row: the expiry's query returns only the rows falling due (none here). The retry block
             // reads every waiting row twice (the retry of every waiting request, and the search for bridge exit parts to
             // refund among every waiting row, BtcWithdrawals.RefundUnpaidExitParts) and every pinned row twice (the fee
-            // raise of stuck exits and sweeps reads every pinned row; the retry reads each vault's pinned rows once).
+            // raise of stuck exits and sweeps reads every pinned row; the retry reads each vault's pinned rows once, the holder
+            // of the vault's coin among them, not read again as its holder).
             Assert.Equal(rows, Waiting());
             Assert.Equal(0, plainRows);
-            Assert.Equal(2L * rows + 3L * vaults, retryRows);
+            Assert.Equal(2L * rows + 2L * vaults, retryRows);
         }
 
         /// <summary>
@@ -394,11 +395,11 @@ namespace VerifiedXCore.Tests
             // ahead of it in that order are tried in full and wait for coins; every other held request stays held.
             Assert.Equal(held + budgetRequests, Waiting());
             // Every held row is read. Each request tried in full but the budget vault's stops being held, and its vault's pinned
-            // row and that row's holder are read for the coins it might take (the budget vault has none); each request tried in
-            // full, the budget vault's too, is saved with why it waits now, which reads its stored copy first.
+            // row, which is also its coin's holder (read once), is read for the coins it might take (the budget vault has none);
+            // each request tried in full, the budget vault's too, is saved with why it waits now, which reads its stored copy first.
             var triedInFull = heldAfter - heldNow - 1;
             Assert.InRange(triedInFull, 0, vaults);
-            Assert.Equal(heldAfter + 2L * triedInFull + (triedInFull + 1), rowsRead);
+            Assert.Equal(heldAfter + triedInFull + (triedInFull + 1), rowsRead);
         }
 
         /// <summary>
@@ -444,9 +445,10 @@ namespace VerifiedXCore.Tests
             Note($"withdrawal rows read by the counted report: {rowsRead:N0}; {Reads(counts)}");
             NoteMachine();
 
-            // Every waiting row of the vault, and its pinned row and that row's holder (the coins a fee rate may take).
+            // Every waiting row of the vault, and its pinned row (the coins a fee rate may take), which is also the coin's holder
+            // and is not read again as that.
             Assert.Equal(rows, Waiting());
-            Assert.Equal(rows + 2L, rowsRead);
+            Assert.Equal(rows + 1L, rowsRead);
         }
     }
 }

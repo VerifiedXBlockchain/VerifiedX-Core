@@ -152,7 +152,7 @@ namespace VerifiedXCore.Tests
             var one = UidOfVault(vaults / 2);
             Timed("one vault's attested deposit (the owner's balance term)", () => BtcAttestBalance.DepositBtc(one));
             var destination = BitcoinAddress.Create("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4", Network.Main).ScriptPubKey.ToHex();
-            var built = Timed("the canonical withdrawal transaction for one vault", () => BtcCanonicalWithdrawal.Build(one, destination, 150_000, 10, out _));
+            var built = Timed("the canonical withdrawal transaction for one vault", () => BtcCanonicalWithdrawal.Build(one, destination, 150_000, 10, 0, out _));
             Assert.NotNull(built);
             Timed("is a vault watched (script row by vault)", () => BtcAttestBalance.IsAttestedVault(one));
             Timed("did the layer write above a height (rollback guard)", () => BtcAttestStore.ChangedAbove(Tip - 1));

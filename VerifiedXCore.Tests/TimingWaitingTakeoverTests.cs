@@ -107,11 +107,48 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// The coin and key lookups one block start makes. The pins that pay more than the waiting requests are passed over on
         /// their fee rate alone, with no lookup; the one low-fee pin's key is read once for the vault (one coin lookup and one
-        /// key lookup for its one input), not once per request; and the vault's current key is read once per request.
+        /// key lookup for its one input), and so is the vault's current key, not once per request.
         /// Before, every input of every pin was looked up for every request: requests x pins of each.
         /// </summary>
         private static long ExpectedCoinLookups(int requests, int pins) => 1;
-        private static long ExpectedKeyLookups(int requests, int pins) => 1 + requests;
+        private static long ExpectedKeyLookups(int requests, int pins) => 2;
+
+        /// <summary>
+        /// Every fixed withdrawal of the vault keeps the waiting requests (all are moving and pay less), each on several coins: a
+        /// block start reads the coins of one of them, whatever their number, and every request stays.
+        /// </summary>
+        [Theory]
+        [InlineData(5)]
+        [InlineData(60)]
+        public void OneBlockStart_ReadsTheCoinsOfOneFixedWithdrawal_HoweverManyKeepARequest(int pins)
+        {
+            const int CoinsEach = 7, Requests = 4;
+            var uid = Seed(Requests, 1);
+            var vaultScript = BtcAttestStore.ScriptRowForVault(uid)!.ScriptHex;
+            for (var i = 0; i < pins; i++)
+            {
+                var reference = $"{Hex("many-" + i)}|{uid}";
+                var inputs = Enumerable.Range(0, CoinsEach).Select(n => BtcAttestStore.OutpointKey(Hex($"many-coin-{i}-{n}"), 0)).ToList();
+                foreach (var outpoint in inputs)
+                    BtcAttestStore.SaveCoin(new VaultCoinRow
+                    {
+                        Outpoint = outpoint, SmartContractUID = uid, ValueSats = 10_000, Status = VaultCoinStatus.Pinned, PinnedToRef = reference,
+                        CreatedInHeight = 100, ScriptHex = vaultScript,
+                    }, null);
+                BtcAttestStore.SaveWithdrawal(new VaultWithdrawalRow
+                {
+                    Ref = reference, SmartContractUID = uid, RequestHash = Hex("many-" + i), Requester = "xPinner", AmountSats = 5_000,
+                    DestinationScriptHex = "0014" + Hex("destination")[..40], FeeRate = 1, RequestVfxHeight = VfxHeight - 20, State = VaultWithdrawalState.Pinned,
+                    Pins = new List<VaultPin> { new() { Txid = Hex("many-pin-" + i), Inputs = inputs, FeeRate = 1, FeeSats = 1_000, DestinationSats = 5_000, PinnedAtVfxHeight = VfxHeight - 20 } },
+                });
+            }
+
+            var counts = CountedAttestStore.Install();
+            BtcWithdrawals.OnBlockStart(VfxHeight);
+
+            Assert.Equal(CoinsEach, counts.Queries(BtcAttestStore.Coins));
+            Assert.Equal(Requests, BtcAttestStore.WithdrawalsOf(uid, VaultWithdrawalState.Waiting).Count);
+        }
 
         [Theory]
         [InlineData(30, 100)]

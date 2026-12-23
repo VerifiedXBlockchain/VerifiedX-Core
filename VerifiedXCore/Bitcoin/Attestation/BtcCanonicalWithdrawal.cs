@@ -67,6 +67,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public static long SignedVSize(string? txHex, int inputs)
         {
+            Interlocked.Increment(ref _signedSizes);
             try
             {
                 if (string.IsNullOrEmpty(txHex)) return VSize(inputs);
@@ -77,6 +78,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
             catch { return VSize(inputs); }
         }
+
+        private static long _signedSizes;
+        /// <summary>Tests only: how many times a transaction's signed size was worked out.</summary>
+        internal static long SignedSizesForTests => Interlocked.Read(ref _signedSizes);
 
         /// <summary>
         /// Whether Bitcoin nodes take <paramref name="replacement"/> in place of <paramref name="replaced"/>, which spends
@@ -92,8 +97,30 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// The first of <paramref name="replaced"/> that <paramref name="replacement"/> does not outbid (<see cref="Outbids"/>),
         /// or null; always null below <see cref="Globals.ReplacementRealSizeHeight"/>, where named rates were compared.
         /// </summary>
-        public static VaultPin? NotOutbid(BtcCanonicalTx replacement, IEnumerable<VaultPin> replaced, long vfxHeight) =>
-            vfxHeight < Globals.ReplacementRealSizeHeight ? null : replaced.FirstOrDefault(p => !Outbids(replacement, p));
+        /// <remarks>
+        /// The same answer as <see cref="Outbids"/> pin by pin, with the replacement's own size worked out once and each held
+        /// pin's once for as long as its row is held in memory (<see cref="SignedVSizeOf"/>): every request a pass tries on the
+        /// same stopped withdrawals checked the same pins, each parsed again, for each request.
+        /// </remarks>
+        public static VaultPin? NotOutbid(BtcCanonicalTx replacement, IEnumerable<VaultPin> replaced, long vfxHeight)
+        {
+            if (vfxHeight < Globals.ReplacementRealSizeHeight) return null;
+            long? ownSize = null;
+            foreach (var pin in replaced)
+            {
+                ownSize ??= SignedVSize(replacement.TxHex, replacement.Inputs.Count);
+                if (!(replacement.FeeSats * SignedVSizeOf(pin) > pin.FeeSats * ownSize.Value)) return pin;
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// <see cref="SignedVSize"/> of a pinned transaction, worked out once per pin object. A pin's bytes and inputs are fixed
+        /// when it is made and never written again; a row read again from the store is new objects, and works it out again.
+        /// </summary>
+        private static long SignedVSizeOf(VaultPin pin) =>
+            SignedSizes.GetValue(pin, p => new System.Runtime.CompilerServices.StrongBox<long>(SignedVSize(p.TxHex, p.Inputs.Count))).Value;
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<VaultPin, System.Runtime.CompilerServices.StrongBox<long>> SignedSizes = new();
 
         /// <summary>
         /// The lowest rate, sat/vB, at which a transaction built like <paramref name="replacement"/> (its fee the rate times
@@ -137,16 +164,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// The transaction for a withdrawal of <paramref name="amountSats"/> from this vault as its coins stand now, or
         /// null with the reason when none can be built (not enough free coins, or the fee leaves too little to pay).
         /// </summary>
-        public static BtcCanonicalTx? Build(string scUID, string destinationScriptHex, long amountSats, long feeRate, out string? reason, LiteDatabase? db = null)
+        public static BtcCanonicalTx? Build(string scUID, string destinationScriptHex, long amountSats, long feeRate, long vfxHeight, out string? reason, LiteDatabase? db = null)
         {
             reason = null;
             if (amountSats <= 0 || feeRate <= 0) { reason = "the amount and the fee rate must be positive"; return null; }
+            if (vfxHeight >= Globals.CoinsInValueOrderHeight && !BearsItsFee(amountSats, feeRate, 1, out _, out reason)) return null;
             var vault = BtcAttestStore.ScriptRowForVault(scUID, db);
             if (vault == null) { reason = "the vault is not watched"; return null; }
             var meta = BtcAttestStore.GetMeta(db);
             if (meta == null) { reason = "the Bitcoin view has not started"; return null; }
 
-            var chosen = Choose(FreeCoins(vault, meta, db), amountSats, out reason);
+            var chosen = Choose(FreeCoinsFor(vault, meta, amountSats, vfxHeight, db), amountSats, out reason);
             return chosen == null ? null : Assemble(vault, destinationScriptHex, amountSats, feeRate, chosen, out reason);
         }
 
@@ -179,12 +207,47 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     .Where(c => !c.IsCoinbase || meta.TipHeight >= c.CreatedInHeight + BtcAttestRules.CoinbaseMaturity)
                     .Where(Under)
                     .Where(c => c.RequiredDepthAtCredit == 0 || BtcDepositMaturity.Mature(c, meta, db, credits))
-                    .ToList(), all.Count);
-            });
+                    .ToList(), all.Count, false);
+            }).Coins;
 
-        /// <summary>Whether a coin is held under this key (script) of its vault.</summary>
-        internal static bool IsUnder(VaultCoinRow coin, VaultDepositScriptRow key, LiteDatabase? db) =>
-            string.Equals(BtcAttestStore.ScriptRowOfCoin(coin, db)?.ScriptHex, key.ScriptHex, StringComparison.Ordinal);
+        /// <summary>
+        /// The most coins of a key one search looks at (<see cref="BtcAttestStore.FreeCoinsInValueOrder"/>). Coins too young to be
+        /// spent are passed over as it goes; past this many it makes do with what it has, and a withdrawal that needs more waits.
+        /// </summary>
+        public const int MostCoinsLookedAt = 2_000;
+
+        /// <summary>
+        /// The coins the coin rule (<see cref="Choose"/>) could choose for <paramref name="amountSats"/> out of the vault's free
+        /// coins (<see cref="FreeCoins"/>). From Globals.CoinsInValueOrderHeight only those are read, in value order: the largest
+        /// <see cref="MaxInputs"/>, and when even the last of them covers the amount, the smallest coin that does. The rule
+        /// chooses the same coins from them as from all of the vault's, with coins a withdrawal may take added or not: one coin
+        /// that covers the amount is the smallest that does, and several are the largest. Reading and sorting them all, a vault
+        /// of many small coins made each of its withdrawals cost every node all of them.
+        /// </summary>
+        private static List<VaultCoinRow> FreeCoinsFor(VaultDepositScriptRow vault, AttestationMetaRow meta, long amountSats, long vfxHeight, LiteDatabase? db)
+        {
+            if (vfxHeight < Globals.CoinsInValueOrderHeight) return FreeCoins(vault, meta, db);
+            var largest = LargestFreeCoins(vault, meta, db);
+            // Every usable coin, or every one that covers the amount, is among them.
+            if (!largest.StoppedEarly && (largest.Coins.Count < MaxInputs || largest.Coins[^1].ValueSats < amountSats)) return largest.Coins;
+            var covering = BtcWithdrawals.CoveringCoinRead(vault.SmartContractUID, vault.ScriptHex, amountSats, vfxHeight, db, () => InValueOrder(vault, meta, largestFirst: false, amountSats, 1, db));
+            return covering.Coins.Count > 0 ? covering.Coins : largest.Coins;
+        }
+
+        /// <summary>The key's largest free coins that can be spent now, up to <see cref="MaxInputs"/>.</summary>
+        /// <remarks>Read once per vault and key in a withdrawal retry pass (BtcWithdrawals.FreeCoinsRead).</remarks>
+        private static (List<VaultCoinRow> Coins, int Read, bool StoppedEarly) LargestFreeCoins(VaultDepositScriptRow key, AttestationMetaRow meta, LiteDatabase? db) =>
+            BtcWithdrawals.FreeCoinsRead(key.SmartContractUID, key.ScriptHex, db, () => InValueOrder(key, meta, largestFirst: true, 0, MaxInputs, db));
+
+        /// <summary>The key's free coins <see cref="FreeCoins"/> would return, in value order, the first <paramref name="want"/>.</summary>
+        private static (List<VaultCoinRow> Coins, int Read, bool StoppedEarly) InValueOrder(VaultDepositScriptRow key, AttestationMetaRow meta, bool largestFirst,
+            long fromSats, int want, LiteDatabase? db)
+        {
+            var credits = new Dictionary<long, long>();
+            return BtcAttestStore.FreeCoinsInValueOrder(key.SmartContractUID, key.ScriptHex, BtcWithdrawals.IsFirstKey(key, db), largestFirst, fromSats, want, MostCoinsLookedAt,
+                c => (!c.IsCoinbase || meta.TipHeight >= c.CreatedInHeight + BtcAttestRules.CoinbaseMaturity)
+                     && (c.RequiredDepthAtCredit == 0 || BtcDepositMaturity.Mature(c, meta, db, credits)), db);
+        }
 
         /// <summary>The coin rule: the smallest single coin that covers the amount, otherwise the largest coins first.</summary>
         private static List<VaultCoinRow>? Choose(List<VaultCoinRow> coins, long amountSats, out string? reason)
@@ -226,21 +289,28 @@ namespace VerifiedXCore.Bitcoin.Attestation
             reason = null;
             takenFrom = new List<string>();
             if (amountSats <= 0 || feeRate <= 0) { reason = "the amount and the fee rate must be positive"; return null; }
+            if (vfxHeight >= Globals.CoinsInValueOrderHeight && !BearsItsFee(amountSats, feeRate, 1, out _, out reason)) return null;
             var vault = BtcAttestStore.ScriptRowForVault(scUID, db);
             if (vault == null) { reason = "the vault is not watched"; return null; }
             var meta = BtcAttestStore.GetMeta(db);
             if (meta == null) { reason = "the Bitcoin view has not started"; return null; }
 
-            var takeable = BtcWithdrawals.TakeableCoins(scUID, feeRate, vfxHeight, db).Where(t => IsUnder(t.Coin, vault, db)).ToList();
+            // Under the vault's current key only: each coin's key is looked up once per script when the coins are read, not
+            // again for every request.
+            var takeable = vfxHeight >= Globals.CoinsInValueOrderHeight
+                ? BtcWithdrawals.TakeableCoinsFor(scUID, amountSats, feeRate, vfxHeight, db, under: vault)
+                : BtcWithdrawals.TakeableCoins(scUID, feeRate, vfxHeight, db, under: vault);
             if (takeable.Count == 0) { reason = "no coin of the vault is held by a withdrawal that has stopped moving and pays a lower fee rate"; return null; }
 
-            var chosen = Choose(FreeCoins(vault, meta, db).Concat(takeable.Select(t => t.Coin)).ToList(), amountSats, out reason);
+            var chosen = Choose(FreeCoinsFor(vault, meta, amountSats, vfxHeight, db).Concat(takeable.Select(t => t.Coin)).ToList(), amountSats, out reason);
             if (chosen == null) return null;
             var tx = Assemble(vault, destinationScriptHex, amountSats, feeRate, chosen, out reason);
             if (tx == null) return null;
 
+            // The takeable coins it spends, each found by its outpoint once (not compared with every coin it spends).
+            var spends = new HashSet<string>(chosen.Select(c => c.Outpoint), StringComparer.Ordinal);
             var replaced = new SortedDictionary<string, long>(StringComparer.Ordinal);
-            foreach (var (coin, holders) in takeable.Where(t => chosen.Any(c => c.Outpoint == t.Coin.Outpoint)))
+            foreach (var (coin, holders) in takeable.Where(t => spends.Contains(t.Coin.Outpoint)))
                 foreach (var holder in holders)
                     replaced[holder.Ref] = holder.Pins.Last(p => !p.Dead).FeeSats;
             if (replaced.Count == 0) { reason = "the vault's free coins cover it"; return null; } // the caller builds from free coins first
@@ -250,8 +320,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 reason = $"its Bitcoin fee of {tx.FeeSats} sats could not replace the transaction(s) holding the coins ({needed} sats needed)";
                 return null;
             }
-            // And a higher rate than each of them by real sizes: otherwise Bitcoin keeps whichever of them it has.
-            if (NotOutbid(tx, takeable.Where(t => chosen.Any(c => c.Outpoint == t.Coin.Outpoint)).SelectMany(t => t.Holders).SelectMany(h => h.Pins.Where(p => !p.Dead)), vfxHeight) is { } holding)
+            // And a higher rate than each of them by real sizes: otherwise Bitcoin keeps whichever of them it has. Each holder's
+            // transactions once, at its first coin (a holder of many of the coins was checked again for each of them).
+            if (NotOutbid(tx, takeable.Where(t => spends.Contains(t.Coin.Outpoint)).SelectMany(t => t.Holders).DistinctBy(h => h.Ref, StringComparer.Ordinal)
+                    .SelectMany(h => h.Pins.Where(p => !p.Dead)), vfxHeight) is { } holding)
             {
                 reason = $"at {feeRate} sat/vB it pays less per byte on Bitcoin than transaction {holding.Txid}, which holds the coins";
                 return null;
@@ -300,13 +372,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
             // A coin worth no more than the fee its input adds is left where it is: anyone could send a vault dust and have
             // every sweep spend more on it than it holds (fourth review, round 3). It goes with a later sweep when fees fall.
-            var free = FreeCoins(from, meta, db).Where(c => WorthItsInput(c.ValueSats, feeRate)).ToList();
+            // A sweep takes the largest, so from Globals.CoinsInValueOrderHeight only those are read.
+            var free = (vfxHeight >= Globals.CoinsInValueOrderHeight ? LargestFreeCoins(from, meta, db).Coins : FreeCoins(from, meta, db))
+                .Where(c => WorthItsInput(c.ValueSats, feeRate)).ToList();
             // From Globals.ReplacedKeyCoinsHeight the coin of an exit part that can be raised no further is taken too, as a
             // withdrawal paying more takes it on the current key: on a replaced key no withdrawal can, and the sweep is its
             // only way out. When the sweep confirms the part is void and fixed again on the vault's coins, as for any taker.
             var exitsToo = vfxHeight >= Globals.ReplacedKeyCoinsHeight;
-            var takeable = BtcWithdrawals.TakeableCoins(from.SmartContractUID, feeRate, vfxHeight, db)
-                .Where(t => IsUnder(t.Coin, from, db) && t.Holders.All(h => !h.IsSweep && (!h.IsBridgeExit || exitsToo))).ToList();
+            var takeable = BtcWithdrawals.TakeableCoins(from.SmartContractUID, feeRate, vfxHeight, db, under: from)
+                .Where(t => t.Holders.All(h => !h.IsSweep && (!h.IsBridgeExit || exitsToo))).ToList();
             BtcCanonicalTx? Try(List<VaultCoinRow> coins, out string? why)
             {
                 var chosen = coins.OrderByDescending(c => c.ValueSats).ThenBy(c => c.CreatedInHeight).ThenBy(c => c.Outpoint, StringComparer.Ordinal).Take(MaxInputs).ToList();
@@ -398,18 +472,24 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return Serialize(chosen, new[] { (vault.ScriptHex, inputSats - feeSats) }, inputSats, 0, inputSats - feeSats, feeSats, out reason);
         }
 
+        /// <summary>
+        /// Whether an amount pays the Bitcoin fee of a transaction of <paramref name="inputs"/> coins at this rate and leaves an
+        /// output. One that does not for one coin does not for any: from Globals.CoinsInValueOrderHeight no coin is looked for.
+        /// </summary>
+        private static bool BearsItsFee(long amountSats, long feeRate, int inputs, out long feeSats, out string? reason)
+        {
+            (feeSats, reason) = (0, null);
+            try { feeSats = checked(VSize(inputs) * feeRate); }
+            catch (OverflowException) { reason = "the fee rate is out of range"; return false; }
+            if (feeSats <= amountSats - DustSats) return true;
+            reason = $"a fee of {feeSats} sats ({inputs} input(s) at {feeRate} sat/vB) leaves less than {DustSats} sats to pay out of {amountSats}";
+            return false;
+        }
+
         private static BtcCanonicalTx? Assemble(VaultDepositScriptRow vault, string destinationScriptHex, long amountSats, long feeRate, List<VaultCoinRow> chosen, out string? reason)
         {
-            reason = null;
             var inputSats = chosen.Sum(c => c.ValueSats);
-            long feeSats;
-            try { feeSats = checked(VSize(chosen.Count) * feeRate); }
-            catch (OverflowException) { reason = "the fee rate is out of range"; return null; }
-            if (feeSats > amountSats - DustSats)
-            {
-                reason = $"a fee of {feeSats} sats ({chosen.Count} input(s) at {feeRate} sat/vB) leaves less than {DustSats} sats to pay out of {amountSats}";
-                return null;
-            }
+            if (!BearsItsFee(amountSats, feeRate, chosen.Count, out var feeSats, out reason)) return null;
 
             var destinationSats = amountSats - feeSats;
             var changeSats = inputSats - amountSats;
