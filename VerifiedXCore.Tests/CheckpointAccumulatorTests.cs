@@ -26,6 +26,7 @@ namespace VerifiedXCore.Tests
             (Globals.FinalityVoteHeight, Globals.FinalityEpochBlocks, Globals.CommitmentDefaultFieldsHeight, Globals.CommitmentFormatV3Height, Globals.CommitmentAccumulatorHeight);
         private readonly long _priorFold = Globals.CheckpointFoldHeight;
         private readonly int _priorBudget = CheckpointAccumulator.FoldBudget;
+        private readonly TimeSpan _priorFoldTime = CheckpointAccumulator.FoldTime;
         private readonly long _priorApplied = StateData.StateAppliedThrough;
 
         public CheckpointAccumulatorTests()
@@ -40,6 +41,7 @@ namespace VerifiedXCore.Tests
             Globals.CommitmentFormatV3Height = 620;
             Globals.CommitmentAccumulatorHeight = Gate;
             Globals.CheckpointFoldHeight = Gate;
+            CheckpointAccumulator.FoldTime = TimeSpan.FromHours(1);         // folds bounded by their keys only, whatever the machine's load
             StateData.NoteStateAppliedThrough(1_000_000);                   // blocks fold only on a state applied through them
             At(Gate - 50, () =>
             {
@@ -57,6 +59,7 @@ namespace VerifiedXCore.Tests
             (Globals.FinalityVoteHeight, Globals.FinalityEpochBlocks, Globals.CommitmentDefaultFieldsHeight, Globals.CommitmentFormatV3Height, Globals.CommitmentAccumulatorHeight) = _prior;
             Globals.CheckpointFoldHeight = _priorFold;
             CheckpointAccumulator.FoldBudget = _priorBudget;
+            CheckpointAccumulator.FoldTime = _priorFoldTime;
             Globals.CustomPath = _priorCustomPath;
             try { Directory.Delete(_tempRoot, recursive: true); } catch { }
         }
@@ -563,11 +566,8 @@ namespace VerifiedXCore.Tests
             Write(Gate + 22, 0, 10);
             var after = CheckpointAccumulator.KeysFoldedForTests;
             CheckpointCommitment.OnBlockStart(new Block { Height = Gate + 23 });
-            Assert.Equal(10, CheckpointAccumulator.KeysFoldedForTests - after);                         // the height's rest (its rows fill the read)
-            Assert.Equal((Gate + 21, -1L), (CheckpointAccumulator.FoldedToForTests()!.Value.To, CheckpointAccumulator.FoldedToForTests()!.Value.PartialHeight));
-            var next = CheckpointAccumulator.KeysFoldedForTests;
-            CheckpointCommitment.OnBlockStart(new Block { Height = Gate + 24 });
-            Assert.Equal(10, CheckpointAccumulator.KeysFoldedForTests - next);                          // then Gate + 22's
+            Assert.Equal(10 + 10, CheckpointAccumulator.KeysFoldedForTests - after);                    // the height's rest, and Gate + 22's
+            Assert.Equal((Gate + 22, -1L), (CheckpointAccumulator.FoldedToForTests()!.Value.To, CheckpointAccumulator.FoldedToForTests()!.Value.PartialHeight));
             Checkpoint(Gate + 30);
             Assert.Equal(takenIn + 2, CheckpointAccumulator.FoldsTakenInForTests);
         }
@@ -835,6 +835,7 @@ namespace VerifiedXCore.Tests
         [Fact]
         public void AFoldReadsABoundedNumberOfRowsToChoose_WhateverTheBacklog()
         {
+            CheckpointAccumulator.FoldBudget = 8_192;
             Checkpoint(Gate);
             const int perBlock = 5_000;
             CheckpointAccumulator.FoldForTests = false;
@@ -921,6 +922,7 @@ namespace VerifiedXCore.Tests
         [InlineData(-1)]
         public void ExactlyTheBudgetAtTheFirstHeight_TheRowsAboveAreNotSkipped(int off)
         {
+            CheckpointAccumulator.FoldBudget = 1_000;
             Checkpoint(Gate);
             var trei = StateData.GetAccountStateTrei();
             At(Gate + 1, () => trei.InsertBulkSafe(Enumerable.Range(0, CheckpointAccumulator.FoldBudget + off).Select(i => new AccountStateTrei { Key = $"xE{i:D5}", Balance = 1M }).ToList()));
@@ -986,6 +988,69 @@ namespace VerifiedXCore.Tests
             }
             Assert.Equal(0, undo.Count());                                        // the next epoch's blocks wrote nothing
             Assert.All(DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.FoldsCollection).FindAll(), f => Assert.Equal(Gate + 10, f["Base"].AsInt64));
+        }
+
+        /// <summary>
+        /// A taking back of folds that stops part way (a fault, a stop), and then a deeper rollback before the next block's start:
+        /// the folds above the deeper height are taken back too, not only those the first taking back set out to, and the
+        /// commitment is the one built whole. (The rows of the blocks taken back go; other blocks follow.)
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void ADeeperRollbackDuringAnInterruptedUndo_TakesBackTheFoldsAboveIt(bool interrupt)
+        {
+            void TakenBackTo(long height) { StateData.NoteStateAppliedThrough(height); StateData.NoteStateAppliedThrough(1_000_000); }
+            var trei = StateData.GetAccountStateTrei();
+            At(Gate - 40, () => trei.InsertBulkSafe(Enumerable.Range(0, 50).Select(i => new AccountStateTrei { Key = $"xS{i:D3}", Balance = 1M }).ToList()));
+            Checkpoint(Gate);
+            for (var b = 1; b <= 5; b++)
+            {
+                if (b > 1) CheckpointCommitment.OnBlockStart(new Block { Height = Gate + b });     // folds made at 641 to 644
+                var h = Gate + b;
+                At(h, () => trei.InsertBulkSafe(Enumerable.Range(0, 5).Select(i => new AccountStateTrei { Key = $"xA{h}_{i}", Balance = 1M }).ToList()));
+            }
+            TakenBackTo(Gate + 3);                                                                   // 645 and 644 taken back
+            foreach (var h in new[] { Gate + 5, Gate + 4 }) trei.DeleteManySafe(x => x.LastModifiedHeight == h);
+            if (interrupt) CheckpointAccumulator.UndoStepForTests = () => throw new IOException("stopped in an undo");
+            try { CheckpointCommitment.OnBlockStart(new Block { Height = Gate + 4 }); }             // its fold settles first
+            finally { CheckpointAccumulator.UndoStepForTests = null; }
+
+            DbContext.CloseDB(); DbContext.Initialize(); trei = StateData.GetAccountStateTrei();    // a restart, and a deeper rollback
+            TakenBackTo(Gate + 1);
+            foreach (var h in new[] { Gate + 3, Gate + 2 }) trei.DeleteManySafe(x => x.LastModifiedHeight == h);
+            for (var b = 2; b <= 10; b++)
+            {
+                CheckpointCommitment.OnBlockStart(new Block { Height = Gate + b });
+                var h = Gate + b;
+                At(h, () => trei.InsertBulkSafe(Enumerable.Range(0, 5).Select(i => new AccountStateTrei { Key = $"xB{h}_{i}", Balance = 2M }).ToList()));
+            }
+            Checkpoint(Gate + 10);                                                                   // the one built whole
+        }
+
+        /// <summary>
+        /// A block start's fold goes on taking keys only while its time lasts: with no time it takes one set of keys, and the next
+        /// block's fold goes on from there; the commitment is the one built whole.
+        /// </summary>
+        [Fact]
+        public void AFoldStopsWhenItsTimeIsUp_AndTheNextOneGoesOn()
+        {
+            var prior = CheckpointAccumulator.FoldTime;
+            CheckpointAccumulator.FoldTime = TimeSpan.Zero;
+            try
+            {
+                Checkpoint(Gate);
+                At(Gate + 1, () => StateData.GetAccountStateTrei().InsertBulkSafe(Enumerable.Range(0, 5).Select(i => new AccountStateTrei { Key = $"xT{i}", Balance = 1M }).ToList()));
+                for (var b = 2; b <= 6; b++)
+                {
+                    var folded = CheckpointAccumulator.KeysFoldedForTests;
+                    CheckpointCommitment.OnBlockStart(new Block { Height = Gate + b });
+                    Assert.Equal(1, CheckpointAccumulator.KeysFoldedForTests - folded);
+                }
+                Assert.Equal((Gate + 5, -1L), (CheckpointAccumulator.FoldedToForTests()!.Value.To, CheckpointAccumulator.FoldedToForTests()!.Value.PartialHeight));   // the height done
+                Checkpoint(Gate + 10);
+            }
+            finally { CheckpointAccumulator.FoldTime = prior; }
         }
 
         /// <summary>A store of its own, with the rows the constructor writes.</summary>

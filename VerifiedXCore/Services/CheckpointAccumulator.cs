@@ -40,8 +40,16 @@ namespace VerifiedXCore.Services
         public const string FoldsCollection = "finality_commit_folds";
         /// <summary>Each kept element as it was before a fold wrote it, by fold: what taking the fold back puts back.</summary>
         public const string UndoCollection = "finality_commit_undo";
-        /// <summary>The most keys one fold reads (<see cref="FoldTo"/>), unless one set of keys the collation takes as one is more.</summary>
-        internal static int FoldBudget = 8_192;
+        /// <summary>
+        /// The most keys one fold reads (<see cref="FoldTo"/>), unless one set of keys the collation takes as one is more: more
+        /// than the largest block writes, so the folds keep up with the writes and drain what is behind.
+        /// </summary>
+        internal static int FoldBudget = 32_768;
+        /// <summary>
+        /// The time a block start's fold goes on taking keys for (it stops after the set it is in): well under a block's time, so
+        /// that on a slow node too a busy block's start stays short; what is left the next block's fold goes on with.
+        /// </summary>
+        internal static TimeSpan FoldTime = TimeSpan.FromSeconds(2);
         /// <summary>The seeks one read transaction of the rows' store serves (<see cref="ReadKeys"/>).</summary>
         internal const int SeeksPerReadTransaction = 2_000;
         /// <summary>Test seam: false turns the fold off (each checkpoint then reads all its epoch's keys, as before).</summary>
@@ -486,10 +494,8 @@ namespace VerifiedXCore.Services
             // can see them (ReadKeys leaves every key that shares a collation class with another to the reads a key).
             var updates = new List<BsonDocument>();
             var inserts = new List<BsonDocument>();
-            var upserts = new List<BsonDocument>();                         // the folded elements taken in, one a collation class
             void Flush()
             {
-                if (upserts.Count > 0) { elements.Upsert(upserts); upserts.Clear(); }
                 if (updates.Count > 0)
                 {
                     if (elements.Update(updates) != updates.Count)
@@ -649,12 +655,14 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// The folds of an earlier epoch, which its checkpoint took in, and the elements they kept, are deleted a part at a time:
-        /// at most twice the fold budget's entries at each fold, oldest first, so that the checkpoint's block does not walk them.
-        /// Each fold makes at most the budget's entries, so the parts keep up with them. The folds stay until their entries are
-        /// gone; none of them is read again (they were made from another kept value).
+        /// at each fold at most twice the fold budget's entries and for at most a quarter of <see cref="FoldTime"/>, oldest first,
+        /// so that the checkpoint's block does not walk them. A delete costs a fraction of a fold's key, so the parts keep up
+        /// with what the folds make. The folds stay until their entries are gone; none of them is read again (they were made
+        /// from another kept value).
         /// </summary>
         private static void DeleteStaleFolds(LiteDatabase d, long through, string throughHash)
         {
+            var clock = System.Diagnostics.Stopwatch.StartNew();
             var stale = Folds(d).FindAll().Where(f => f["Base"].AsInt64 != through || f["BaseHash"].AsString != throughHash)
                 .Select(f => f["_id"].AsInt32).OrderBy(x => x).ToList();
             if (stale.Count == 0) return;
@@ -667,11 +675,17 @@ namespace VerifiedXCore.Services
                 {
                     var asked = left;
                     var entries = undo.Find(BsonExpression.Create("Fold = @0", seq), limit: asked).Select(e => e["_id"]).ToList();
-                    foreach (var id in entries) undo.Delete(id);
-                    StaleEntriesDeletedForTests += entries.Count;
-                    left -= entries.Count;
-                    if (entries.Count < asked || !undo.Exists(BsonExpression.Create("Fold = @0", seq))) Folds(d).Delete(seq);   // its entries all gone
-                    if (left <= 0) break;
+                    var gone = 0;
+                    foreach (var id in entries)
+                    {
+                        if (gone > 0 && clock.Elapsed > FoldTime / 4) break;
+                        undo.Delete(id);
+                        gone++;
+                    }
+                    StaleEntriesDeletedForTests += gone;
+                    left -= gone;
+                    if (gone == entries.Count && (entries.Count < asked || !undo.Exists(BsonExpression.Create("Fold = @0", seq)))) Folds(d).Delete(seq);   // its entries all gone
+                    if (left <= 0 || clock.Elapsed > FoldTime / 4) break;
                 }
                 if (began) d.Commit();
             }
@@ -707,24 +721,22 @@ namespace VerifiedXCore.Services
             var marker = Meta(d).FindById(3);
             if (folds.Count == 0) { if (marker != null) Meta(d).Delete(3); return; }
             int keep;
-            if (marker != null && marker["Undoing"].AsBoolean) keep = marker["Keep"].AsInt32;
-            else
+            // A fold stands when the block whose start made it was not taken back, and is still on the chain: it read rows
+            // only blocks below that one wrote. (Its own heights are not enough: a fold that stopped inside a height runs
+            // again at later blocks' starts, after their writes, which a rollback can put back into that height.)
+            // From the latest back: when one stands, every fold before it does (its block is below on the same chain), so
+            // a fold that stands is looked up once.
+            var undoTo = marker?["UndoTo"].AsInt64 ?? long.MaxValue;
+            keep = 0;
+            for (var i = folds.Count - 1; i >= 0; i--)
             {
-                // A fold stands when the block whose start made it was not taken back, and is still on the chain: it read rows
-                // only blocks below that one wrote. (Its own heights are not enough: a fold that stopped inside a height runs
-                // again at later blocks' starts, after their writes, which a rollback can put back into that height.)
-                // From the latest back: when one stands, every fold before it does (its block is below on the same chain), so
-                // a fold that stands is looked up once.
-                var undoTo = marker?["UndoTo"].AsInt64 ?? long.MaxValue;
-                keep = 0;
-                for (var i = folds.Count - 1; i >= 0; i--)
-                {
-                    var f = folds[i];
-                    if (f["At"].AsInt64 <= undoTo && f["AtHash"].AsString == BlockHashAt(f["At"].AsInt64)) { keep = f["_id"].AsInt32; break; }
-                }
-                if (keep == folds[^1]["_id"].AsInt32) { if (marker != null) Meta(d).Delete(3); return; }
-                Meta(d).Upsert(new BsonDocument { ["_id"] = 3, ["Undoing"] = true, ["Keep"] = keep, ["UndoTo"] = undoTo });
+                var f = folds[i];
+                if (f["At"].AsInt64 <= undoTo && f["AtHash"].AsString == BlockHashAt(f["At"].AsInt64)) { keep = f["_id"].AsInt32; break; }
             }
+            // A taking back under way goes on at least as far as it set out to (its folds above Keep are partly put back).
+            if (marker != null && marker["Undoing"].AsBoolean) keep = Math.Min(keep, marker["Keep"].AsInt32);
+            if (keep == folds[^1]["_id"].AsInt32) { if (marker != null) Meta(d).Delete(3); return; }
+            Meta(d).Upsert(new BsonDocument { ["_id"] = 3, ["Undoing"] = true, ["Keep"] = keep, ["UndoTo"] = undoTo });
 
             var elements = Elements(d);
             var undo = UndoEntries(d);
@@ -735,7 +747,7 @@ namespace VerifiedXCore.Services
                 {
                     // Latest written first: two keys the collation takes as one share an element, and the earlier entry holds
                     // what was there before both.
-                    var batch = undo.Find(BsonExpression.Create("Fold = @0", seq)).OrderByDescending(e => e["_id"].AsObjectId).Take(WritesPerCommit).ToList();
+                    var batch = undo.Find(BsonExpression.Create("Fold = @0", seq)).OrderByDescending(e => e["N"].AsInt32).Take(WritesPerCommit).ToList();
                     var began = d.BeginTrans();
                     try
                     {
@@ -811,6 +823,8 @@ namespace VerifiedXCore.Services
                     var sdb = sources[s].Db() ?? throw new NodeStateFaultException($"the state database of '{sources[s].Tag}' is not open");
                     var collation = collations[s] = sdb.Collation;
                     var folded = partial is { } stopped ? FoldedAt(stopped, sources[s].Tag, collation) : (_ => false);
+                    // Only rows not folded yet count towards the budget: the rows of the height a fold stopped in that it took
+                    // already are read again (there is no index to start after them) but do not stop the fold at that height's end.
                     var taken = 0;
                     var lastHeight = from;
                     foreach (var doc in Source(sdb, sources[s].Coll, sources[s].Tag).Find(WrittenAbove(from)))
@@ -818,10 +832,12 @@ namespace VerifiedXCore.Services
                         var at = doc["LastModifiedHeight"].AsInt64;
                         if (at > height) break;
                         if (taken >= FoldBudget && at != lastHeight) { readThrough = Math.Min(readThrough, lastHeight); break; }
-                        (taken, lastHeight) = (taken + 1, at);
-                        if (!folded(doc)) written.Add((at, s, KeyOf(doc, sources[s].Tag), written.Count));
+                        RowsChosenFromForTests++;
+                        lastHeight = at;
+                        if (folded(doc)) continue;
+                        taken++;
+                        written.Add((at, s, KeyOf(doc, sources[s].Tag), written.Count));
                     }
-                    RowsChosenFromForTests += taken;
                 }
                 written = written.Where(w => w.Height <= readThrough).ToList();
                 // By height, then collection, then key in its collation's order, then as the store gave them.
@@ -834,30 +850,21 @@ namespace VerifiedXCore.Services
                 });
 
                 // The sets of keys the collation takes as one, taken whole while the keys stay within the budget (at least one).
-                var take = 0;
+                var ends = new List<int>();
                 var keys = 0;
                 var seenToChoose = new HashSet<string>(StringComparer.Ordinal);
-                while (take < written.Count)
+                for (var start = 0; start < written.Count;)
                 {
-                    var end = take + 1;
-                    while (end < written.Count && written[end].Height == written[take].Height && written[end].Source == written[take].Source
-                        && collations[written[take].Source]!.Compare(written[end].Key, written[take].Key) == 0) end++;
-                    var more = written.Skip(take).Take(end - take).Count(w => !seenToChoose.Contains(sources[w.Source].Tag + "\u0001" + CheckpointCommitment.Canonical(w.Key)));
+                    var end = start + 1;
+                    while (end < written.Count && written[end].Height == written[start].Height && written[end].Source == written[start].Source
+                        && collations[written[start].Source]!.Compare(written[end].Key, written[start].Key) == 0) end++;
+                    var more = written.Skip(start).Take(end - start).Count(w => !seenToChoose.Contains(sources[w.Source].Tag + "\u0001" + CheckpointCommitment.Canonical(w.Key)));
                     if (keys > 0 && keys + more > FoldBudget) break;
-                    for (var i = take; i < end; i++) seenToChoose.Add(sources[written[i].Source].Tag + "\u0001" + CheckpointCommitment.Canonical(written[i].Key));
-                    (keys, take) = (keys + more, end);
+                    for (var i = start; i < end; i++) seenToChoose.Add(sources[written[i].Source].Tag + "\u0001" + CheckpointCommitment.Canonical(written[i].Key));
+                    (keys, start) = (keys + more, end);
+                    ends.Add(end);
                 }
-                long to;
-                (long Height, string Tag, BsonValue Key)? stop = null;
-                if (take == written.Count) to = readThrough;
-                else if (take > 0 && written[take].Height == written[take - 1].Height)
-                {
-                    var lastTaken = written[take - 1];
-                    stop = (lastTaken.Height, sources[lastTaken.Source].Tag, lastTaken.Key);
-                    to = lastTaken.Height - 1;
-                }
-                else to = written[take].Height - 1;
-                if (take == 0 && to == from && Equals(stop, partial)) return;
+                if (ends.Count == 0 && partial == null && readThrough == from) return;
 
                 var num = last == null ? BigInteger.One : new BigInteger(last["Num"].AsBinary, isUnsigned: true, isBigEndian: false);
                 var den = last == null ? BigInteger.One : new BigInteger(last["Den"].AsBinary, isUnsigned: true, isBigEndian: false);
@@ -865,6 +872,8 @@ namespace VerifiedXCore.Services
                 var seq = Folds(d).FindAll().Select(f => f["_id"].AsInt32).DefaultIfEmpty(0).Max() + 1;   // above an earlier epoch's being deleted too
                 var elements = Elements(d);
                 var undo = UndoEntries(d);
+                var entries = 0;
+                var clock = System.Diagnostics.Stopwatch.StartNew();
                 var began = d.BeginTrans();
                 try
                 {
@@ -880,25 +889,44 @@ namespace VerifiedXCore.Services
                         if (old == null && now == null) return;
                         if (old != null) { den = MulMod(den, Widen(old)); delta--; }
                         if (now != null) { num = MulMod(num, Widen(now)); delta++; }
-                        undo.Insert(new BsonDocument { ["Fold"] = seq, ["Id"] = id, ["Old"] = kept == null ? BsonValue.Null : kept });
+                        // Numbered within the fold: taken back latest first (two keys the collation takes as one share an element).
+                        undo.Insert(new BsonDocument { ["Fold"] = seq, ["N"] = entries++, ["Id"] = id, ["Old"] = kept == null ? BsonValue.Null : kept });
                         if (now != null) elements.Upsert(new BsonDocument { ["_id"] = id, ["Hash"] = now, ["Bucket"] = BucketOf(id), ["Tag"] = tag, ["Key"] = key });
                         else elements.Delete(id);
                     }
 
+                    // The sets chosen, in order, while the block start's time lasts (at least one): what is left the next block's
+                    // fold goes on with.
                     var seen = new HashSet<string>(StringComparer.Ordinal);
                     var byTag = new Dictionary<int, (ILiteCollection<BsonDocument> Coll, BsonDocument? Defaults)>();
-                    for (var i = 0; i < take; i++)
+                    var take = 0;
+                    foreach (var end in ends)
                     {
-                        var (_, s, key, _) = written[i];
-                        var tag = sources[s].Tag;
-                        if (!seen.Add(tag + "\u0001" + CheckpointCommitment.Canonical(key))) continue;
-                        if (!byTag.TryGetValue(s, out var src))
+                        if (take > 0 && clock.Elapsed > FoldTime) break;
+                        for (var i = take; i < end; i++)
                         {
-                            var sdb = sources[s].Db()!;
-                            byTag[s] = src = (Source(sdb, sources[s].Coll, tag), CheckpointCommitment.DefaultFields(tag, sdb));
+                            var (_, s, key, _) = written[i];
+                            var tag = sources[s].Tag;
+                            if (!seen.Add(tag + "\u0001" + CheckpointCommitment.Canonical(key))) continue;
+                            if (!byTag.TryGetValue(s, out var src))
+                            {
+                                var sdb = sources[s].Db()!;
+                                byTag[s] = src = (Source(sdb, sources[s].Coll, tag), CheckpointCommitment.DefaultFields(tag, sdb));
+                            }
+                            Fold(tag, src.Coll, key, src.Defaults);
                         }
-                        Fold(tag, src.Coll, key, src.Defaults);
+                        take = end;
                     }
+                    long to;
+                    (long Height, string Tag, BsonValue Key)? stop = null;
+                    if (take == written.Count) to = readThrough;
+                    else if (take > 0 && written[take].Height == written[take - 1].Height)
+                    {
+                        var lastTaken = written[take - 1];
+                        stop = (lastTaken.Height, sources[lastTaken.Source].Tag, lastTaken.Key);
+                        to = lastTaken.Height - 1;
+                    }
+                    else to = written[take].Height - 1;
                     // The removal notes are left to the checkpoint: it reads each against the kept elements, which hold the element
                     // the removed key was last folded to, so that element is divided out there.
 
@@ -969,9 +997,12 @@ namespace VerifiedXCore.Services
                 // Folds above the height are taken back before the next fold or the checkpoint (SettleFolds); the ones below stay.
                 if (LastFold(d) is { } fold && fold["At"].AsInt64 > height)
                 {
+                    // Lowered, also while a taking back is under way: a deeper rollback then takes back more than it set out to.
                     var marker = Meta(d).FindById(3);
-                    if (marker == null || !marker["Undoing"].AsBoolean)
-                        Meta(d).Upsert(new BsonDocument { ["_id"] = 3, ["Undoing"] = false, ["Keep"] = 0, ["UndoTo"] = Math.Min(height, marker?["UndoTo"].AsInt64 ?? long.MaxValue) });
+                    var undoTo = Math.Min(height, marker?["UndoTo"].AsInt64 ?? long.MaxValue);
+                    if (marker == null) marker = new BsonDocument { ["_id"] = 3, ["Undoing"] = false, ["Keep"] = 0 };
+                    marker["UndoTo"] = undoTo;
+                    Meta(d).Upsert(marker);
                 }
                 if (through <= height) return;
                 Meta(d).Delete(1);
