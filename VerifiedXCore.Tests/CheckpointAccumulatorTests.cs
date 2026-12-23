@@ -1123,7 +1123,7 @@ namespace VerifiedXCore.Tests
             foreach (var (tag, source, coll) in StateSnapshotService.CommittedSources.Where(x => !CheckpointAccumulator.WholeTags.Contains(x.Tag)))
             {
                 var names = source()!.GetCollection("$indexes").Find(BsonExpression.Create("collection = @0", coll)).Select(i => i["name"].AsString).ToList();
-                Assert.Contains("FoldOrder", names);
+                Assert.Contains("FoldPlace", names);
                 Assert.Contains("LastModifiedHeight", names);
                 if (CheckpointCommitment.NaturalKeyOf(tag) is { } natural) Assert.Contains(natural, names);
             }

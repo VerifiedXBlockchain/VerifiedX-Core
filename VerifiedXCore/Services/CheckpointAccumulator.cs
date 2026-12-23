@@ -124,7 +124,7 @@ namespace VerifiedXCore.Services
                 if (!done.Contains(coll))
                 {
                     collection.EnsureIndex("LastModifiedHeight");
-                    collection.EnsureIndex("FoldOrder", FoldOrder);
+                    collection.EnsureIndex("FoldPlace", FoldOrder);
                     if (CheckpointCommitment.NaturalKeyOf(tag) is { } natural) collection.EnsureIndex(natural);
                     done.Add(coll);                                       // only once made: a failure is tried again
                 }
@@ -138,8 +138,10 @@ namespace VerifiedXCore.Services
         /// The order folds read a kept collection's rows in, from <see cref="Globals.CheckpointFoldHeight"/>: by write height, then by
         /// id, in an index of its own, so that a fold that stopped inside a height goes on from the row after the last it took
         /// without reading again those before. A row's place is its write height in twenty digits, then its id as the store spells it.
+        /// The store reads every index's definition again at each query of a collection, so the expression is kept short: each
+        /// part of it costs every query (about 8 KB here, against 2 KB for an index on one field).
         /// </summary>
-        internal const string FoldOrder = "FORMAT($.LastModifiedHeight, 'D20') + '/' + STRING($._id)";
+        internal const string FoldOrder = "FORMAT($.LastModifiedHeight, 'D20') + STRING($._id)";
         private static readonly BsonExpression FoldOrderOf = BsonExpression.Create(FoldOrder);
         private static string HeightPlace(long height) => height.ToString("D20", CultureInfo.InvariantCulture);
         private static BsonExpression FromPlace(string place, bool after) => BsonExpression.Create(FoldOrder + (after ? " > @0" : " >= @0"), place);
