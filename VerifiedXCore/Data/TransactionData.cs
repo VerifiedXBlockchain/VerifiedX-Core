@@ -394,6 +394,7 @@ namespace VerifiedXCore.Data
                     return false;
                 VerifiedXCore.Trillium.ContractAdmissionReads.NotePooled(transaction);
                 VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.DropCopiesReplacedBy(transaction);
+                MempoolEvictionUtility.GiveWayToRecover(transaction, TransactionPool);
                 return true;
             }
         }
@@ -1850,7 +1851,10 @@ namespace VerifiedXCore.Data
             // reads a row's Data.
             var txs = WaitingRows(mempool, x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash);
 
-            if(txs.Count() > 0)
+            // A reserve's Recover() takes the place of its reserve's other waiting transactions when it enters the pool
+            // (MempoolEvictionUtility.GiveWayToRecover): what they spend is not added to it. The debit guard below still
+            // judges it beside a waiting Recover() of its reserve.
+            if(txs.Count() > 0 && !SameBlockDebitGuard.IsReserveRecover(tx))
             {
                 var amount = txs.Sum(x => x.Amount + x.Fee);
                 stateTreiAcct = StateData.GetSpecificAccountStateTrei(tx.FromAddress);

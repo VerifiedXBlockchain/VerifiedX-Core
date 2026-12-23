@@ -378,8 +378,35 @@ namespace VerifiedXCore.Utilities
                 VerifiedXCore.Trillium.ContractAdmissionReads.NotePooled(tx);
                 VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.DropCopiesReplacedBy(tx);
                 Evict(plan.victims);
+                GiveWayToRecover(tx, mempool);
                 return true;
             }
+        }
+
+        /// <summary>
+        /// When <paramref name="tx"/>, just put in <paramref name="mempool"/>, is a reserve's Recover(): removes its reserve's
+        /// other waiting transactions, except another Recover() (beside which it is refused). A block carries a Recover() as
+        /// its reserve's only transaction, so one of them waiting kept the Recover() out of the pool and of every block, and
+        /// none of them is valid once it is applied. Every caller has verified the Recover() (its reserve's key and its
+        /// recovery key), so only those holding both remove anything, and only their reserve's. Node-local: whichever comes
+        /// first, a pool ends with the Recover() alone. Called under <see cref="AdmitLock"/>.
+        /// </summary>
+        internal static void GiveWayToRecover(Transaction tx, LiteDB.ILiteCollection<Transaction> mempool)
+        {
+            if (string.IsNullOrEmpty(tx.FromAddress) || !VerifiedXCore.Services.SameBlockDebitGuard.IsReserveRecover(tx))
+                return;
+            // Read without their Data: only a reserve transaction's is read, to tell a Recover().
+            var replaced = TransactionData.WaitingRows(mempool, x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash)
+                .Where(x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash
+                    && !(x.TransactionType == TransactionType.RESERVE && mempool.FindById(x.Id) is { } reserve
+                         && VerifiedXCore.Services.SameBlockDebitGuard.IsReserveRecover(reserve)))
+                .Select(x => x.WithoutData())
+                .ToList();
+            if (replaced.Count == 0)
+                return;
+            ExecuteEviction(mempool, replaced, out var freed);
+            lock (AdmissionStatsLock) _cachedSizeBytes = Math.Max(0, _cachedSizeBytes - freed);
+            LogUtility.Log($"Recover() {tx.Hash} of {tx.FromAddress} takes the place of its {replaced.Count} other waiting transactions.", "MempoolEvictionUtility.GiveWayToRecover()");
         }
 
         /// <summary>Counts a transaction just inserted into the mempool toward the byte total and records when it arrived.</summary>
