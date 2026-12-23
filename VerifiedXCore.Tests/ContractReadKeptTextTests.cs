@@ -1,0 +1,305 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.IO;
+using System.Reflection;
+using System.Threading.Tasks;
+using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
+using VerifiedXCore.Bitcoin.Models;
+using VerifiedXCore.Data;
+using VerifiedXCore.Extensions;
+using VerifiedXCore.EllipticCurve;
+using VerifiedXCore.Models;
+using VerifiedXCore.Models.SmartContracts;
+using VerifiedXCore.Services;
+using VerifiedXCore.Utilities;
+using Xunit;
+
+namespace VerifiedXCore.Tests
+{
+    /// <summary>
+    /// What the node keeps of a contract's own text after reading it: the reason a body's code is not timeless names the
+    /// function it calls cut to a short length; the Royalty feature kept for a stored body holds a digest of its pay-to
+    /// address and a short cut of it, not the address itself, and a rewrite is judged the same whether that answer was kept
+    /// or is read afresh. A refusal shows the addresses cut. A received Transfer() keeps a vault record only for a contract
+    /// the chain reads as a vault.
+    /// </summary>
+    [Collection("DbContextSequential")]
+    public class ContractReadKeptTextTests : IDisposable
+    {
+        private const long Gate = 1000;
+        private const string Refused = "A contract's Royalty feature cannot be changed after creation";
+        private const int LongPayToChars = 200_000;
+        private readonly string _tempRoot;
+        private readonly string? _priorCustomPath = Globals.CustomPath;
+        private readonly Block _priorLastBlock = Globals.LastBlock;
+        private readonly long _priorRoyaltyGate = Globals.RoyaltyRewriteRulesHeight;
+        private readonly long _priorPathAudit = Globals.PathAuditRulesHeight;
+        private readonly int _priorTimeout = Globals.NFTTimeout;
+        private readonly bool _priorIgnoreNfts = Globals.IgnoreIncomingNFTs;
+        private readonly (PrivateKey Key, string Pub, string Address) _minter;
+        private readonly (PrivateKey Key, string Pub, string Address) _owner;
+
+        public ContractReadKeptTextTests()
+        {
+            _tempRoot = Path.Combine(Path.GetTempPath(), $"keptText_{Guid.NewGuid():N}") + Path.DirectorySeparatorChar;
+            Directory.CreateDirectory(_tempRoot);
+            Globals.CustomPath = _tempRoot;
+            Globals.RoyaltyRewriteRulesHeight = Gate;
+            Globals.NFTTimeout = 15;
+            Globals.IgnoreIncomingNFTs = false;
+            DbContext.Initialize();
+            LedgerIntegrityRules.ForgetStoredFeatureReads();
+            _minter = NewKey();
+            _owner = NewKey();
+            StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = _minter.Address, Balance = 1000M, Nonce = 0 });
+            StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = _owner.Address, Balance = 1000M, Nonce = 0 });
+            Globals.LastBlock = new Block { Height = Gate - 1 };
+        }
+
+        public void Dispose()
+        {
+            LedgerIntegrityRules.ForgetStoredFeatureReads();
+            try { DbContext.CloseDB(); } catch { }
+            Globals.LastBlock = _priorLastBlock;
+            Globals.RoyaltyRewriteRulesHeight = _priorRoyaltyGate;
+            Globals.PathAuditRulesHeight = _priorPathAudit;
+            Globals.NFTTimeout = _priorTimeout;
+            Globals.IgnoreIncomingNFTs = _priorIgnoreNfts;
+            Globals.CustomPath = _priorCustomPath;
+            try { Directory.Delete(_tempRoot, recursive: true); } catch { }
+        }
+
+        private static (PrivateKey Key, string Pub, string Address) NewKey()
+        {
+            var key = new PrivateKey("secp256k1");
+            var pub = "04" + Convert.ToHexString(key.publicKey().toString()).ToLowerInvariant();
+            return (key, pub, AccountData.GetHumanAddress(pub));
+        }
+
+        private static string NewUid() => Guid.NewGuid().ToString("N") + ":" + TimeUtil.GetTime();
+
+        private string RoyaltyBody(string uid, string payTo, string description = "fixture") =>
+            VbtcTestContracts.BuildContractData(uid, _minter.Address, new List<SmartContractFeatures>
+            {
+                new SmartContractFeatures
+                {
+                    FeatureName = FeatureName.Royalty,
+                    FeatureFeatures = JObject.FromObject(new RoyaltyFeature { RoyaltyType = RoyaltyType.Percent, RoyaltyAmount = 0.05M, RoyaltyPayToAddress = payTo }),
+                },
+            }, description: description);
+
+        private string StoredNft(string payTo)
+        {
+            var uid = NewUid();
+            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
+            {
+                SmartContractUID = uid, ContractData = RoyaltyBody(uid, payTo), MinterAddress = _minter.Address, OwnerAddress = _owner.Address, IsLocked = false, Nonce = 0,
+            });
+            return uid;
+        }
+
+        private Transaction Update(string uid, string body)
+        {
+            var tx = new Transaction
+            {
+                FromAddress = _owner.Address, ToAddress = _owner.Address, Amount = 0M, Fee = 0.00000100M, Nonce = 0,
+                Timestamp = TimeUtil.GetTime(), TransactionType = TransactionType.NFT_TX,
+                Data = JsonConvert.SerializeObject(new[] { new { Function = "Update()", ContractUID = uid, Data = body, MD5List = "NA", ToAddress = _owner.Address } }),
+            };
+            tx.Build();
+            tx.Signature = SignatureService.CreateSignature(tx.Hash, _owner.Key, _owner.Pub);
+            return tx;
+        }
+
+        /// <summary>The characters every stored body's kept features hold, as written out.</summary>
+        private static long KeptFeatureChars()
+        {
+            var cache = typeof(LedgerIntegrityRules).GetField("_storedFeatureReads", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!;
+            long chars = 0;
+            foreach (var generation in new[] { "_current", "_old" })
+            {
+                var entries = (IDictionary)cache.GetType().GetField(generation, BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(cache)!;
+                foreach (var value in entries.Values) chars += value?.ToString()?.Length ?? 0;
+            }
+            return chars;
+        }
+
+        private static string LongAddress(char last = 'x') => "x" + new string('a', LongPayToChars - 2) + last;
+
+        [Fact]
+        public void TheReasonCodeIsNotTimeless_NamesTheFunctionItCalls_CutShort()
+        {
+            var longName = "Outside" + new string('q', 100_000);
+            var body = NEW29_ContractCodeTests.WithCode(VbtcTestContracts.BuildContractData(NewUid(), _minter.Address, null), $"var x = {longName}()");
+            var why = LedgerIntegrityRules.NotTimelessBecause(body);
+            Assert.NotNull(why);
+            Assert.StartsWith("it calls Outside", why);
+            Assert.True(why!.Length <= 100, $"the reason holds {why.Length} characters");
+
+            var shortName = NEW29_ContractCodeTests.WithCode(VbtcTestContracts.BuildContractData(NewUid(), _minter.Address, null), "var x = Elsewhere()");
+            Assert.Equal("it calls Elsewhere()", LedgerIntegrityRules.NotTimelessBecause(shortName));
+        }
+
+        [Fact]
+        public async Task AStoredBodysKeptRoyalty_HoldsNoLongPayToAddress_AndAKeepingRewriteStillPasses()
+        {
+            var payTo = LongAddress();
+            var uid = StoredNft(payTo);
+            var keeping = Update(uid, RoyaltyBody(uid, payTo, description: "changed"));
+
+            var (ok, msg) = await TransactionValidatorService.VerifyTX(keeping);
+            Assert.True(ok, msg);
+            var kept = KeptFeatureChars();
+            Assert.True(kept > 0, "the stored body's features were kept");
+            Assert.True(kept < 1_000, $"the kept features hold {kept} characters");
+
+            var (okAgain, msgAgain) = await TransactionValidatorService.VerifyTX(keeping); // from what was kept
+            Assert.True(okAgain, msgAgain);
+            Assert.Null(LedgerIntegrityRules.RoyaltyUnchangedByRewrite(keeping, Gate));
+        }
+
+        [Fact]
+        public async Task ARewriteChangingTheLastCharacterOfALongPayToAddress_IsRefused_KeptOrReadAfresh()
+        {
+            var payTo = LongAddress('x');
+            var uid = StoredNft(payTo);
+            var changed = Update(uid, RoyaltyBody(uid, LongAddress('y')));
+
+            var (okFresh, msgFresh) = await TransactionValidatorService.VerifyTX(changed);
+            Assert.False(okFresh);
+            Assert.StartsWith(Refused, msgFresh);
+            Assert.True(msgFresh.Length < 400, $"the refusal holds {msgFresh.Length} characters");
+
+            var (okKept, msgKept) = await TransactionValidatorService.VerifyTX(changed);       // from what was kept
+            Assert.False(okKept);
+            Assert.Equal(msgFresh, msgKept);
+
+            LedgerIntegrityRules.ForgetStoredFeatureReads();
+            var readAfresh = LedgerIntegrityRules.RoyaltyUnchangedByRewrite(changed, Gate);
+            var fromKept = LedgerIntegrityRules.RoyaltyUnchangedByRewrite(changed, Gate);
+            Assert.StartsWith(Refused, readAfresh);
+            Assert.Equal(readAfresh, fromKept);
+        }
+
+        [Fact]
+        public async Task ARewriteWhosePayToIsTheShownCutOfTheStoredOne_IsRefused()
+        {
+            var payTo = LongAddress();
+            var uid = StoredNft(payTo);
+            await TransactionValidatorService.VerifyTX(Update(uid, RoyaltyBody(uid, payTo, description: "warm"))); // keep the stored features
+            var shown = payTo[..64] + "...";
+
+            var (ok, msg) = await TransactionValidatorService.VerifyTX(Update(uid, RoyaltyBody(uid, shown)));
+            Assert.False(ok);
+            Assert.StartsWith(Refused, msg);
+        }
+
+        [Fact]
+        public async Task AnOrdinaryPayToAddress_IsShownWhole_InARefusal()
+        {
+            var uid = StoredNft(_minter.Address);
+            var (ok, msg) = await TransactionValidatorService.VerifyTX(Update(uid, RoyaltyBody(uid, _owner.Address)));
+            Assert.False(ok);
+            Assert.Equal($"{Refused} (stored: 0.05 to {_minter.Address}; carried: 0.05 to {_owner.Address}).", msg);
+        }
+
+        // ── A received Transfer() and the wallet's vault records ─────────────────────────────────────────────────
+
+        private static Transaction Transfer(string to, string uid, string body) => new Transaction
+        {
+            Hash = Guid.NewGuid().ToString("N"), FromAddress = "xSender", ToAddress = to, Amount = 0, Fee = 0, Nonce = 0,
+            Timestamp = TimeUtil.GetTime(), TransactionType = TransactionType.NFT_TX,
+            Data = JsonConvert.SerializeObject(new[] { new { Function = "Transfer()", ContractUID = uid, Locators = "NA", MD5List = "", Data = body } }),
+        };
+
+        /// <summary>A contract this wallet already has, received in a block.</summary>
+        private static async Task ReceiveHeld(string uid, string body, string to)
+        {
+            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
+            {
+                SmartContractUID = uid, ContractData = body, MinterAddress = "xSender", OwnerAddress = to, IsLocked = false, Nonce = 0,
+            });
+            SmartContractMain.SmartContractData.SaveSmartContract(SmartContractMain.GenerateSmartContractInMemory(body)!, null);
+            await BlockTransactionValidatorService.ProcessIncomingTransactions(Transfer(to, uid, body), new Account { Address = to }, 500);
+        }
+
+        [Fact]
+        public async Task AReceivedContractWhoseFeatureNamesAVault_ButWhoseCodeReadsTheClock_KeepsNoVaultRecord()
+        {
+            Globals.PathAuditRulesHeight = 0;
+            var uid = NewUid();
+            var body = ClockReadingVault(uid);
+            Assert.True(SmartContractMain.GenerateSmartContractInMemory(body)?.Features?.Exists(f => f.FeatureName == FeatureName.TokenizationV2));
+
+            await ReceiveHeld(uid, body, "xReceiver" + Guid.NewGuid().ToString("N")[..8]);
+
+            Assert.Null(VBTCContractV2.GetContract(uid));
+        }
+
+        /// <summary>A contract owned by a local account here, with no wallet copy or record yet.</summary>
+        private string OwnedHere(string body, string uid)
+        {
+            AccountData.GetAccounts().InsertSafe(new Account { Address = _owner.Address, PublicKey = _owner.Pub, PrivateKey = "0" + _owner.Key.secret.ToString("x") });
+            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
+            {
+                SmartContractUID = uid, ContractData = body, MinterAddress = "xSender", OwnerAddress = _owner.Address, IsLocked = false, Nonce = 0,
+            });
+            return uid;
+        }
+
+        private static string ClockReadingVault(string uid) =>
+            NEW29_ContractCodeTests.WithCode(VbtcTestContracts.VaultContractData(uid, "xSender", "tb1qfixture"), "var passed = dateProc(\"5\")");
+
+        [Fact]
+        public async Task TheStartupBackfillAndARestore_KeepNoVaultRecord_ForAContractTheChainDoesNotReadAsAVault()
+        {
+            Globals.PathAuditRulesHeight = 0;
+            var clockUid = NewUid();
+            OwnedHere(ClockReadingVault(clockUid), clockUid);
+            var vaultUid = NewUid();
+            OwnedHere(VbtcTestContracts.VaultContractData(vaultUid, "xSender", "tb1qfixture"), vaultUid);
+
+            await VerifiedXCore.Bitcoin.Services.VBTCService.BackfillLocalVBTCContracts();
+            Assert.Null(VBTCContractV2.GetContract(clockUid));
+            Assert.NotNull(VBTCContractV2.GetContract(vaultUid));
+
+            await AccountData.RestoreSmartContractsForAddress(_owner.Address);
+            Assert.Null(VBTCContractV2.GetContract(clockUid));
+            Assert.NotNull(VBTCContractV2.GetContract(vaultUid));
+        }
+
+        [Fact]
+        public async Task ARestoreFromTheWalletsOwnCopies_KeepsNoVaultRecord_ForAContractTheChainDoesNotReadAsAVault_AndStillKeepsAVaults()
+        {
+            Globals.PathAuditRulesHeight = 0;
+            var clockUid = NewUid();
+            var clockBody = ClockReadingVault(clockUid);
+            OwnedHere(clockBody, clockUid);
+            var vaultUid = NewUid();
+            var vaultBody = VbtcTestContracts.VaultContractData(vaultUid, "xSender", "tb1qfixture");
+            OwnedHere(vaultBody, vaultUid);
+            // The wallet already holds its copies (a contract received before), as when it brings its records in line.
+            SmartContractMain.SmartContractData.SaveSmartContract(SmartContractMain.GenerateSmartContractInMemory(clockBody)!, null);
+            SmartContractMain.SmartContractData.SaveSmartContract(SmartContractMain.GenerateSmartContractInMemory(vaultBody)!, null);
+
+            await AccountData.RestoreSmartContractsForAddress(_owner.Address, onlyMissing: true);
+
+            Assert.Null(VBTCContractV2.GetContract(clockUid));
+            Assert.NotNull(VBTCContractV2.GetContract(vaultUid));
+        }
+
+        [Fact]
+        public async Task AReceivedVault_StillKeepsItsVaultRecord()
+        {
+            Globals.PathAuditRulesHeight = 0;
+            var uid = NewUid();
+            var body = VbtcTestContracts.VaultContractData(uid, "xSender", "tb1qfixture");
+
+            await ReceiveHeld(uid, body, "xReceiver" + Guid.NewGuid().ToString("N")[..8]);
+
+            Assert.NotNull(VBTCContractV2.GetContract(uid));
+        }
+    }
+}

@@ -303,6 +303,31 @@ namespace VerifiedXCore.Bitcoin.Services
             return false;
         }
 
+        /// <summary>
+        /// Whether this wallet keeps a vBTC V2 vault record for a contract that carries the TokenizationV2 feature: only when the
+        /// chain reads the contract as a vault (<see cref="IsVbtcV2Contract"/>). A body whose code the chain does not take as a
+        /// vault's (it reads the clock, say) is an ordinary contract, and a record of it would only take this node's disk and
+        /// scans. A read that fails for a reason of this node keeps the record, as before.
+        /// </summary>
+        public static bool WalletKeepsVaultRecord(string? scUID) =>
+            !string.IsNullOrEmpty(scUID) && WalletKeepsVaultRecord(scUID, SmartContractStateTrei.GetSmartContractHeader(scUID)?.ContractData);
+
+        /// <summary><see cref="WalletKeepsVaultRecord(string?)"/> for a contract whose stored code the caller has.</summary>
+        public static bool WalletKeepsVaultRecord(string? scUID, string? contractData)
+        {
+            if (string.IsNullOrEmpty(scUID) || string.IsNullOrEmpty(contractData)) return false;
+            try
+            {
+                return IsVbtcV2Contract(new SmartContractStateTrei { SmartContractUID = scUID, ContractData = contractData });
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"Could not tell whether contract {scUID} is a vault; its wallet record is kept: {ex.Message}",
+                    "VBTCService.WalletKeepsVaultRecord()");
+                return true;
+            }
+        }
+
         /// <summary>The same check from a contract's header (it reads only the UID and the code).</summary>
         public static bool IsVbtcV2ContractHeader(SmartContractHeader? header) => header != null && IsVbtcV2Contract(header.CodeOnly());
 
@@ -4272,6 +4297,12 @@ namespace VerifiedXCore.Bitcoin.Services
                         if (scMain.Features?.Exists(x => x.FeatureName == FeatureName.TokenizationV2) != true)
                         {
                             SCLogUtility.Log($"VBTC-TRACE [6-Backfill]: SKIP (no-V2-feature) — SCUID: {scState.SmartContractUID}", "VBTCService.BackfillLocalVBTCContracts()");
+                            continue;
+                        }
+
+                        if (!WalletKeepsVaultRecord(scState.SmartContractUID, scState.ContractData))
+                        {
+                            SCLogUtility.Log($"VBTC-TRACE [6-Backfill]: SKIP (not-a-vault-on-chain) — SCUID: {scState.SmartContractUID}", "VBTCService.BackfillLocalVBTCContracts()");
                             continue;
                         }
 

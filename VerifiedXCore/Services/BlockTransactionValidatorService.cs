@@ -365,7 +365,7 @@ namespace VerifiedXCore.Services
                                             }
                                         }
 
-                                        if (sc?.Features?.Exists(x => x.FeatureName == FeatureName.TokenizationV2) == true)
+                                        if (sc?.Features?.Exists(x => x.FeatureName == FeatureName.TokenizationV2) == true && VerifiedXCore.Bitcoin.Services.VBTCService.WalletKeepsVaultRecord(scUID))
                                         {
                                             // Ensure the local vBTC V2 record exists for the recipient (insert-only;
                                             // existing rows get owner-synced by StateData.TransferSmartContract).
@@ -1982,7 +1982,7 @@ namespace VerifiedXCore.Services
                                             }
                                         }
 
-                                        if (sc?.Features?.Exists(x => x.FeatureName == FeatureName.TokenizationV2) == true)
+                                        if (sc?.Features?.Exists(x => x.FeatureName == FeatureName.TokenizationV2) == true && VerifiedXCore.Bitcoin.Services.VBTCService.WalletKeepsVaultRecord(scUID))
                                         {
                                             // Ensure the local vBTC V2 record exists for the recipient (insert-only;
                                             // existing rows get owner-synced by StateData.TransferSmartContract).

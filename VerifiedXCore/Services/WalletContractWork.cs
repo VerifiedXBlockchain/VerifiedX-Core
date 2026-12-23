@@ -229,6 +229,7 @@ namespace VerifiedXCore.Services
                 var contract = held ?? AccountData.ReadForRestore(state.ContractData);
                 if (contract?.Features?.Exists(f => f.FeatureName == FeatureName.TokenizationV2) == true)
                 {
+                    if (!VerifiedXCore.Bitcoin.Services.VBTCService.WalletKeepsVaultRecord(uid, state.ContractData)) return;
                     if (held == null) SmartContractMain.SmartContractData.SaveSmartContract(contract, null);
                     await VBTCContractV2.SaveSmartContract(contract, null, state.OwnerAddress).ConfigureAwait(false);
                 }
