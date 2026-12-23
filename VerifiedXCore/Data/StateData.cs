@@ -2276,7 +2276,7 @@ namespace VerifiedXCore.Data
                         await Written(stDb.UpdateSafeAsync(rsrvAccount), "rsrvAccount");
                     }
                 }
-                catch (Exception ex) when (height >= Globals.RecoveryOverflowStaysHeight && IsTransactionDataFault(ex)) { RecoverPartFailed(_fromAddress, "balances", ex); }
+                catch (Exception ex) when (height >= Globals.RecoveryOverflowStaysHeight && IsTransactionDataFault(ex)) { NoteApplyStepFailed(height, ex); RecoverPartFailed(_fromAddress, "balances", ex); }
 
                 var _scDb = SmartContractStateTrei.GetSCST();
 
@@ -2298,7 +2298,7 @@ namespace VerifiedXCore.Data
                             }
                         }
                     }
-                    catch (Exception ex) when (height >= Globals.RecoveryOverflowStaysHeight && IsTransactionDataFault(ex)) { RecoverPartFailed(_fromAddress, "NFTs", ex); }
+                    catch (Exception ex) when (height >= Globals.RecoveryOverflowStaysHeight && IsTransactionDataFault(ex)) { NoteApplyStepFailed(height, ex); RecoverPartFailed(_fromAddress, "NFTs", ex); }
 
                     // ... and a token contract it owns: from the path-audit rules a reserve cannot pause, mint or hand it
                     // on, and its owner powers (a pause in force) were stuck for good (round 28).
@@ -2313,7 +2313,7 @@ namespace VerifiedXCore.Data
                             }
                         }
                     }
-                    catch (Exception ex) when (height >= Globals.RecoveryOverflowStaysHeight && IsTransactionDataFault(ex)) { RecoverPartFailed(_fromAddress, "token contracts", ex); }
+                    catch (Exception ex) when (height >= Globals.RecoveryOverflowStaysHeight && IsTransactionDataFault(ex)) { NoteApplyStepFailed(height, ex); RecoverPartFailed(_fromAddress, "token contracts", ex); }
 
                     // Seize vBTC balances: contract ownership alone does not move tokenization
                     // ledger balances, so sweep every contract where the seized reserve address
@@ -2351,7 +2351,7 @@ namespace VerifiedXCore.Data
                             }
                         }
                     }
-                    catch (Exception ex) when (height >= Globals.RecoveryOverflowStaysHeight && IsTransactionDataFault(ex)) { RecoverPartFailed(_fromAddress, "vBTC", ex); }
+                    catch (Exception ex) when (height >= Globals.RecoveryOverflowStaysHeight && IsTransactionDataFault(ex)) { NoteApplyStepFailed(height, ex); RecoverPartFailed(_fromAddress, "vBTC", ex); }
                 }
 
             }
