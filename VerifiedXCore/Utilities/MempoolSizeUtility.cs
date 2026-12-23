@@ -89,7 +89,29 @@ namespace VerifiedXCore.Utilities
             catch (JsonException) { return false; }
         }
 
-        public static List<Transaction> SizeMempoolDown(List<Transaction> mempoolTxs)
+        /// <summary>
+        /// How many times a producer refills one block's cut (<see cref="Refill"/>) after candidates failed when checked and
+        /// left the pool: at most 1 MB of candidates each, so the work of one proposal stays within four cuts. Node-local: a
+        /// block is judged as before.
+        /// </summary>
+        public const int MaxRefillsPerBlock = 3;
+
+        /// <summary>The size a candidate counts for, as the cut measures it.</summary>
+        public static long CandidateBytes(Transaction tx) => JsonConvert.SerializeObject(tx).Length;
+
+        public static List<Transaction> SizeMempoolDown(List<Transaction> mempoolTxs) => SizeMempoolDown(mempoolTxs, 0, null);
+
+        /// <summary>
+        /// More candidates for a block whose earlier candidates left room when checked: the pool's transactions not yet
+        /// offered (<paramref name="notOffered"/>), cut as <see cref="SizeMempoolDown(List{Transaction})"/> cuts, into the
+        /// room <paramref name="bytesTaken"/> leaves of the 1 MB. No evidence (a block takes at most
+        /// <see cref="MaxEvidencePerBlock"/>, from the first cut), and no second priority place for a sender of
+        /// <paramref name="laneSendersTaken"/>.
+        /// </summary>
+        public static List<Transaction> Refill(List<Transaction> notOffered, long bytesTaken, ISet<string> laneSendersTaken) =>
+            SizeMempoolDown(notOffered.Where(x => x.TransactionType != TransactionType.VALIDATOR_EVIDENCE).ToList(), bytesTaken, laneSendersTaken);
+
+        private static List<Transaction> SizeMempoolDown(List<Transaction> mempoolTxs, long bytesTaken, ISet<string>? laneSendersTaken)
         {
             var txList = new List<Transaction>();
             long sizeCount = 0;
@@ -102,9 +124,10 @@ namespace VerifiedXCore.Utilities
             // what the lane has no room for joins the rest of the pool.
             // Evidence first and bounded (TakeEvidence); evidence it does not take waits for the next block, never joins the
             // rest of the pool.
-            var lane = TakeEvidence(eligible, PriorityLaneBytes, out var laneBytes);
+            var lane = TakeEvidence(eligible, PriorityLaneBytes - bytesTaken, out var laneBytes);
+            laneBytes += bytesTaken;
             eligible = eligible.Where(x => x.TransactionType != TransactionType.VALIDATOR_EVIDENCE).ToList();
-            var laneSenders = new HashSet<string>(StringComparer.Ordinal);
+            var laneSenders = new HashSet<string>(laneSendersTaken ?? new HashSet<string>(), StringComparer.Ordinal);
             var next = (Globals.LastBlock?.Height ?? 0) + 1;
             // Stalled reports among themselves: most signers with no credit yet first, then by report hash, never by the
             // timestamp their sender chose.

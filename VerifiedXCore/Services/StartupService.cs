@@ -941,6 +941,13 @@ namespace VerifiedXCore.Services
                         memTxDeleted = true;
                     }
 
+                    // A reserve's Recover() whose recovery signature is past its ten minutes can be in no block.
+                    if (SameBlockDebitGuard.IsReserveRecover(tx) && SameBlockDebitGuard.RecoverSignatureTime(tx) is { } signed && currentTime - 600 > signed)
+                    {
+                        pool.DeleteManySafe(x => x.Hash == tx.Hash);
+                        memTxDeleted = true;
+                    }
+
                     if(tx.TransactionRating == TransactionRating.F)
                     {
                         pool.DeleteManySafe(x => x.Hash == tx.Hash);

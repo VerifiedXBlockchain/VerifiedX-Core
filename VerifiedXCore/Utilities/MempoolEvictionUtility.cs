@@ -190,6 +190,40 @@ namespace VerifiedXCore.Utilities
             lock (AdmissionStatsLock) _cachedSizeBytes = Math.Max(0, _cachedSizeBytes - freed);
         }
 
+        /// <summary>
+        /// The least time a transaction must have left before it stops being valid, to enter the pool: of the hour its
+        /// timestamp is valid for (Globals.MaxTxAgeSeconds), and for a reserve's Recover() of the ten minutes its recovery
+        /// signature is valid for (TransactionValidatorService). One that runs out before the producers' next blocks can take
+        /// it only holds a place in their cuts, and the oldest sort first there. Wallets sign as they send. Node-local: a block
+        /// is judged as before.
+        /// </summary>
+        internal const long ExpiryAdmissionMarginSeconds = 120;
+
+        /// <summary>Why a reserve's Recover() is too near the end of its recovery signature's ten minutes to enter the pool, or null.</summary>
+        internal static string? RecoverNearExpiryRefusal(Transaction tx)
+        {
+            if (!VerifiedXCore.Services.SameBlockDebitGuard.IsReserveRecover(tx)
+                || VerifiedXCore.Services.SameBlockDebitGuard.RecoverSignatureTime(tx) is not { } signed)
+                return null; // validation judges a Recover() without a readable SignatureTime
+            return TimeUtil.GetTime() - signed > 600 - ExpiryAdmissionMarginSeconds
+                ? $"Recover() signed at {signed} has less than {ExpiryAdmissionMarginSeconds} seconds of its ten minutes left."
+                : null;
+        }
+
+        /// <summary>
+        /// Why a transaction is too near the end of the hour its timestamp is valid for to enter the pool, or null. One past
+        /// the hour is refused by validation before it gets here (TransactionData.IsTxTimestampStale), except a withdrawal
+        /// request this validator signed for and holds past it (SignedRequestCarry.KeepsPastTheAgeLimit), which this leaves alone too.
+        /// </summary>
+        internal static string? AgeLimitNearRefusal(Transaction tx)
+        {
+            var age = TimeUtil.GetTime() - tx.Timestamp;
+            if (age <= Globals.MaxTxAgeSeconds - ExpiryAdmissionMarginSeconds || age > Globals.MaxTxAgeSeconds
+                || VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.KeepsPastTheAgeLimit(tx))
+                return null;
+            return $"The transaction's timestamp {tx.Timestamp} has less than {ExpiryAdmissionMarginSeconds} seconds of its hour left.";
+        }
+
         /// <summary>Serialises admissions, so a capacity decision and the insert it allows cannot interleave with another.</summary>
         internal static readonly object AdmitLock = new();
 
@@ -376,6 +410,12 @@ namespace VerifiedXCore.Utilities
                 if (!fee.isValid)
                 {
                     reason = fee.reason;
+                    return false;
+                }
+
+                if ((AgeLimitNearRefusal(tx) ?? RecoverNearExpiryRefusal(tx)) is { } nearExpiry)
+                {
+                    reason = nearExpiry;
                     return false;
                 }
 

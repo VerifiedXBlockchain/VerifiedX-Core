@@ -885,7 +885,8 @@ namespace VerifiedXCore.Data
             //Size the pool to 1mb
             // Earliest registration per name first, over the whole pool: the size cut below keeps the pool's first 1 MB in
             // Timestamp order, so a backdated registration could fit while the earlier one for its name was cut.
-            var sizedMempoolList = RegistrationsInArrivalOrder(MempoolSizeUtility.SizeMempoolDown(EarliestRegistrationPerName(memPoolTxList)));
+            var candidates = EarliestRegistrationPerName(memPoolTxList);
+            var sizedMempoolList = RegistrationsInArrivalOrder(MempoolSizeUtility.SizeMempoolDown(candidates));
             sizedMempoolList = BestPaidReadsFirst(sizedMempoolList, (Globals.LastBlock?.Height ?? 0) + 1);
 
             var approvedMemPoolList = new List<Transaction>();
@@ -930,9 +931,42 @@ namespace VerifiedXCore.Data
             // cost every producer the reading of all of them, on every block.
             using var contractReads = new PoolContractReads(approvedMemPoolList, (Globals.LastBlock?.Height ?? 0) + 1);
 
+            // The cut is made before its transactions are checked, and those that fail leave the pool: the room they held is
+            // filled from the rest of the pool (CutWithRefills), so transactions that fail when checked do not leave the block empty.
+            IEnumerable<Transaction> CutWithRefills()
+            {
+                var offered = new HashSet<string>(StringComparer.Ordinal);
+                var laneSenders = new HashSet<string>(StringComparer.Ordinal);
+                for (var (batch, refills) = (sizedMempoolList, 0); batch.Count > 0; refills++)
+                {
+                    foreach (var tx in batch)
+                    {
+                        offered.Add(tx.Hash);
+                        if (MempoolSizeUtility.InPriorityLane(tx) && tx.FromAddress != null) laneSenders.Add(tx.FromAddress);
+                    }
+                    foreach (var tx in batch)
+                        yield return tx;
+                    var approvedHashes = new HashSet<string>(approvedMemPoolList.Select(x => x.Hash), StringComparer.Ordinal);
+                    if (refills >= MempoolSizeUtility.MaxRefillsPerBlock || batch.All(x => approvedHashes.Contains(x.Hash)))
+                        yield break; // the work of one proposal is bounded; a batch taken whole left no room a refill could use
+                    try
+                    {
+                        var taken = approvedMemPoolList.Concat(leftOutForClaims).Sum(MempoolSizeUtility.CandidateBytes);
+                        var notOffered = candidates.Where(x => !offered.Contains(x.Hash)).ToList();
+                        batch = BestPaidReadsFirst(RegistrationsInArrivalOrder(MempoolSizeUtility.Refill(notOffered, taken, laneSenders)), (Globals.LastBlock?.Height ?? 0) + 1);
+                    }
+                    catch (Exception ex)
+                    {
+                        // The block keeps what it has: a refill that cannot be made does not cost the proposal.
+                        ErrorLogUtility.LogError($"Refilling the block's cut failed: {ex.Message}", "TransactionData.ProcessTxPool()");
+                        yield break;
+                    }
+                }
+            }
+
             if(sizedMempoolList.Count() > 0)
             {
-                foreach (var tx in sizedMempoolList)
+                foreach (var tx in CutWithRefills())
                 {
                     try
                     {
@@ -1649,8 +1683,21 @@ namespace VerifiedXCore.Data
         /// </summary>
         public static List<Transaction> ClosingPasses(List<Transaction> approved)
         {
-            var inValidationOrder = BlockValidatorService.InValidationOrder(approved);
+            var inValidationOrder = RecoverAloneForItsReserve(BlockValidatorService.InValidationOrder(approved));
             return DropContractSiblingConflicts(VerifiedXCore.Bitcoin.Attestation.BtcAttestBlockRules.KeepOnePerBlock(SameBlockDebitGuard.DropSameBlockOverspends(DropDuplicateContractCreations(DropAgedRequestsOfOtherKeys(inValidationOrder)))));
+        }
+
+        /// <summary>
+        /// A reserve with a Recover() among the proposal's transactions: its other transactions wait for a later block (a block
+        /// carries a Recover() as its reserve's only transaction; SameBlockDebitGuard.DropSameBlockOverspends leaves them out
+        /// too). Taken out before the other closing passes, so that none of them can drop the Recover() for what one of those
+        /// transactions carries (a pass that drops a transaction drops its sender's later ones with it).
+        /// </summary>
+        internal static List<Transaction> RecoverAloneForItsReserve(List<Transaction> approved)
+        {
+            var recovering = new HashSet<string>(approved.Where(SameBlockDebitGuard.IsReserveRecover).Select(t => t.FromAddress ?? ""), StringComparer.Ordinal);
+            return recovering.Count == 0 ? approved
+                : approved.Where(t => t.FromAddress == null || !recovering.Contains(t.FromAddress) || SameBlockDebitGuard.IsReserveRecover(t)).ToList();
         }
 
         /// <summary>
