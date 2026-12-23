@@ -58,6 +58,18 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// <summary>How long a request is held before this validator stops trying to put it back and reports it.</summary>
         internal const long GiveUpSeconds = 3 * 24 * 60 * 60;
 
+        /// <summary>Whether a withdrawal request is one held here, whatever its age and at any height.</summary>
+        public static bool Holds(Transaction tx)
+        {
+            if (tx?.TransactionType != TransactionType.VBTC_V2_WITHDRAWAL_REQUEST || string.IsNullOrEmpty(tx.Hash)) return false;
+            try { return Coll()?.Exists(x => x.TxHash == tx.Hash) == true; }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"Held withdrawal requests could not be read for {tx.Hash}: {ex.Message}", "SignedRequestCarry.Holds()");
+                return false;
+            }
+        }
+
         /// <summary>
         /// Whether a transaction past the age limit stays in this node's mempool: a withdrawal request held here, once a key
         /// holder's block may carry it at any age (Globals.VreeActivationHeight). Before that height nothing is kept.

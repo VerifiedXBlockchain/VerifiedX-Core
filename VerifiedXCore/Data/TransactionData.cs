@@ -885,8 +885,8 @@ namespace VerifiedXCore.Data
             //Size the pool to 1mb
             // Earliest registration per name first, over the whole pool: the size cut below keeps the pool's first 1 MB in
             // Timestamp order, so a backdated registration could fit while the earlier one for its name was cut.
-            var candidates = EarliestRegistrationPerName(memPoolTxList);
-            var sizedMempoolList = RegistrationsInArrivalOrder(MempoolSizeUtility.SizeMempoolDown(candidates));
+            var cut = new MempoolSizeUtility.BlockCut(EarliestRegistrationPerName(memPoolTxList));
+            var sizedMempoolList = RegistrationsInArrivalOrder(cut.First());
             sizedMempoolList = BestPaidReadsFirst(sizedMempoolList, (Globals.LastBlock?.Height ?? 0) + 1);
 
             var approvedMemPoolList = new List<Transaction>();
@@ -932,28 +932,30 @@ namespace VerifiedXCore.Data
             using var contractReads = new PoolContractReads(approvedMemPoolList, (Globals.LastBlock?.Height ?? 0) + 1);
 
             // The cut is made before its transactions are checked, and those that fail leave the pool: the room they held is
-            // filled from the rest of the pool (CutWithRefills), so transactions that fail when checked do not leave the block empty.
+            // filled from the rest of the cut's order (CutWithRefills), so transactions that fail when checked do not leave the
+            // block empty. Each transaction is checked at most once, and at most MaxCandidatesCheckedPerBlock in all.
             IEnumerable<Transaction> CutWithRefills()
             {
-                var offered = new HashSet<string>(StringComparer.Ordinal);
-                var laneSenders = new HashSet<string>(StringComparer.Ordinal);
-                for (var (batch, refills) = (sizedMempoolList, 0); batch.Count > 0; refills++)
+                var checkedCount = 0;
+                for (var batch = sizedMempoolList; batch.Count > 0;)
                 {
                     foreach (var tx in batch)
                     {
-                        offered.Add(tx.Hash);
-                        if (MempoolSizeUtility.InPriorityLane(tx) && tx.FromAddress != null) laneSenders.Add(tx.FromAddress);
-                    }
-                    foreach (var tx in batch)
+                        checkedCount++;
                         yield return tx;
-                    var approvedHashes = new HashSet<string>(approvedMemPoolList.Select(x => x.Hash), StringComparer.Ordinal);
-                    if (refills >= MempoolSizeUtility.MaxRefillsPerBlock || batch.All(x => approvedHashes.Contains(x.Hash)))
-                        yield break; // the work of one proposal is bounded; a batch taken whole left no room a refill could use
+                    }
+                    if (checkedCount >= MempoolSizeUtility.MaxCandidatesCheckedPerBlock)
+                        yield break;
                     try
                     {
-                        var taken = approvedMemPoolList.Concat(leftOutForClaims).Sum(MempoolSizeUtility.CandidateBytes);
-                        var notOffered = candidates.Where(x => !offered.Contains(x.Hash)).ToList();
-                        batch = BestPaidReadsFirst(RegistrationsInArrivalOrder(MempoolSizeUtility.Refill(notOffered, taken, laneSenders)), (Globals.LastBlock?.Height ?? 0) + 1);
+                        // The room of the candidates that failed: neither taken nor kept for later, and gone from the pool.
+                        var kept = new HashSet<string>(approvedMemPoolList.Concat(leftOutForClaims).Select(x => x.Hash), StringComparer.Ordinal);
+                        var freed = batch.Where(x => !kept.Contains(x.Hash) && !collection.Exists(t => t.Hash == x.Hash)).Sum(cut.SizeOf);
+                        if (freed == 0)
+                            yield break;
+                        var taken = approvedMemPoolList.Concat(leftOutForClaims).Sum(cut.SizeOf);
+                        var refill = cut.Refill(Math.Max(taken, MempoolSizeUtility.PriorityLaneBytes - freed), MempoolSizeUtility.MaxCandidatesCheckedPerBlock - checkedCount);
+                        batch = BestPaidReadsFirst(RegistrationsInArrivalOrder(refill), (Globals.LastBlock?.Height ?? 0) + 1);
                     }
                     catch (Exception ex)
                     {

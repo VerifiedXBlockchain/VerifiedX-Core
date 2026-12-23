@@ -90,94 +90,106 @@ namespace VerifiedXCore.Utilities
         }
 
         /// <summary>
-        /// How many times a producer refills one block's cut (<see cref="Refill"/>) after candidates failed when checked and
-        /// left the pool: at most 1 MB of candidates each, so the work of one proposal stays within four cuts. Node-local: a
-        /// block is judged as before.
+        /// The most candidates a producer checks for one block, the first cut and its refills together (<see cref="BlockCut"/>):
+        /// what one 1 MB cut of the smallest transactions holds, so that refilling the room of candidates that failed adds no
+        /// more checking work than one cut of small transactions already costs. Node-local: a block is judged as before.
+        /// Replaceable for tests.
         /// </summary>
-        public const int MaxRefillsPerBlock = 3;
+        internal static int MaxCandidatesCheckedPerBlock = 2_000;
 
         /// <summary>The size a candidate counts for, as the cut measures it.</summary>
         public static long CandidateBytes(Transaction tx) => JsonConvert.SerializeObject(tx).Length;
 
-        public static List<Transaction> SizeMempoolDown(List<Transaction> mempoolTxs) => SizeMempoolDown(mempoolTxs, 0, null);
+        public static List<Transaction> SizeMempoolDown(List<Transaction> mempoolTxs) => new BlockCut(mempoolTxs).First();
 
         /// <summary>
-        /// More candidates for a block whose earlier candidates left room when checked: the pool's transactions not yet
-        /// offered (<paramref name="notOffered"/>), cut as <see cref="SizeMempoolDown(List{Transaction})"/> cuts, into the
-        /// room <paramref name="bytesTaken"/> leaves of the 1 MB. No evidence (a block takes at most
-        /// <see cref="MaxEvidencePerBlock"/>, from the first cut), and no second priority place for a sender of
-        /// <paramref name="laneSendersTaken"/>.
+        /// One block's cut of the pool, ordered and measured once. <see cref="First"/> is the 1 MB the block is built from;
+        /// <see cref="Refill"/> gives, from the transactions not yet offered and in the same order, more candidates for the
+        /// room left once those offered were checked. Each transaction is offered at most once, evidence only in the first
+        /// cut (a block takes at most <see cref="MaxEvidencePerBlock"/>), and a sender at most one priority place.
         /// </summary>
-        public static List<Transaction> Refill(List<Transaction> notOffered, long bytesTaken, ISet<string> laneSendersTaken) =>
-            SizeMempoolDown(notOffered.Where(x => x.TransactionType != TransactionType.VALIDATOR_EVIDENCE).ToList(), bytesTaken, laneSendersTaken);
-
-        private static List<Transaction> SizeMempoolDown(List<Transaction> mempoolTxs, long bytesTaken, ISet<string>? laneSendersTaken)
+        public sealed class BlockCut
         {
-            var txList = new List<Transaction>();
-            long sizeCount = 0;
+            private readonly List<Transaction> _eligible;
+            private readonly List<Transaction> _laneOrder;
+            private readonly List<Transaction> _restOrder;
+            private readonly Dictionary<Transaction, long> _sizes = new(ReferenceEqualityComparer.Instance);
+            private readonly HashSet<Transaction> _offered = new(ReferenceEqualityComparer.Instance);
+            private readonly HashSet<string> _laneSenders = new(StringComparer.Ordinal);
 
-            var eligible = mempoolTxs.Where(x => x.TransactionRating != null && x.TransactionRating != TransactionRating.F).ToList();
-
-            // The priority lane first, from the same space: within a rating the pool is taken oldest first, and a sender
-            // chooses its timestamp, so these could otherwise be kept out of blocks. One per sender (the Bitcoin
-            // attestation's sender-less transactions are bounded by their one-per-block rules and validator signatures);
-            // what the lane has no room for joins the rest of the pool.
-            // Evidence first and bounded (TakeEvidence); evidence it does not take waits for the next block, never joins the
-            // rest of the pool.
-            var lane = TakeEvidence(eligible, PriorityLaneBytes - bytesTaken, out var laneBytes);
-            laneBytes += bytesTaken;
-            eligible = eligible.Where(x => x.TransactionType != TransactionType.VALIDATOR_EVIDENCE).ToList();
-            var laneSenders = new HashSet<string>(laneSendersTaken ?? new HashSet<string>(), StringComparer.Ordinal);
-            var next = (Globals.LastBlock?.Height ?? 0) + 1;
-            // Stalled reports among themselves: most signers with no credit yet first, then by report hash, never by the
-            // timestamp their sender chose.
-            var stalledOrder = eligible.Where(x => x.TransactionType == TransactionType.VBTC_V2_BTC_STALLED_REPORT)
-                .ToDictionary(x => x, x => StalledOrder(x, next), ReferenceEqualityComparer.Instance);
-            foreach (var tx in eligible.Where(InPriorityLane).OrderBy(x => PriorityLaneRank(x))
-                         .ThenByDescending(x => stalledOrder.TryGetValue(x, out var o) ? o.Fresh : 0)
-                         .ThenBy(x => stalledOrder.TryGetValue(x, out var o) ? o.Hash : "", StringComparer.Ordinal)
-                         .ThenBy(x => x.Timestamp))
+            public BlockCut(List<Transaction> mempoolTxs)
             {
-                if (!VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType) && !laneSenders.Add(tx.FromAddress ?? ""))
-                    continue;
-                var size = JsonConvert.SerializeObject(tx).Length;
-                if (laneBytes + size > PriorityLaneBytes)
-                    continue;
-                lane.Add(tx);
-                laneBytes += size;
+                _eligible = mempoolTxs.Where(x => x.TransactionRating != null && x.TransactionRating != TransactionRating.F).ToList();
+                var rest = _eligible.Where(x => x.TransactionType != TransactionType.VALIDATOR_EVIDENCE).ToList();
+                var next = (Globals.LastBlock?.Height ?? 0) + 1;
+                // Stalled reports among themselves: most signers with no credit yet first, then by report hash, never by the
+                // timestamp their sender chose.
+                var stalledOrder = rest.Where(x => x.TransactionType == TransactionType.VBTC_V2_BTC_STALLED_REPORT)
+                    .ToDictionary(x => x, x => StalledOrder(x, next), ReferenceEqualityComparer.Instance);
+                _laneOrder = rest.Where(InPriorityLane).OrderBy(x => PriorityLaneRank(x))
+                    .ThenByDescending(x => stalledOrder.TryGetValue(x, out var o) ? o.Fresh : 0)
+                    .ThenBy(x => stalledOrder.TryGetValue(x, out var o) ? o.Hash : "", StringComparer.Ordinal)
+                    .ThenBy(x => x.Timestamp).ToList();
+                //Sorts the rest of the mempool by rating and then by date received
+                _restOrder = rest.OrderBy(x => x.TransactionRating).ThenBy(x => x.Timestamp).ToList();
             }
-            var inLane = new HashSet<Transaction>(lane, ReferenceEqualityComparer.Instance);
-            sizeCount = laneBytes; // the rest of the pool fills what the lane left of the 1 MB
 
-            //Sorts the rest of the mempool by rating and then by date received
-            var mempoolSorted = eligible.Where(x => !inLane.Contains(x)).OrderBy(x => x.TransactionRating).ThenBy(x => x.Timestamp);
-
-            foreach (var mempoolTx in mempoolSorted)
+            /// <summary>A transaction's size as the cut measures it, measured once.</summary>
+            public long SizeOf(Transaction tx)
             {
-                var result = VerifyTXSize(mempoolTx, sizeCount);
-                if(result.Item1 == true)
+                if (!_sizes.TryGetValue(tx, out var size))
+                    _sizes[tx] = size = CandidateBytes(tx);
+                return size;
+            }
+
+            public List<Transaction> First() => Cut(0, int.MaxValue, withEvidence: true);
+
+            /// <summary>Candidates not yet offered for the room <paramref name="bytesTaken"/> leaves of the 1 MB, at most <paramref name="maxRows"/>.</summary>
+            public List<Transaction> Refill(long bytesTaken, int maxRows) => maxRows <= 0 ? new List<Transaction>() : Cut(bytesTaken, maxRows, withEvidence: false);
+
+            private List<Transaction> Cut(long bytesTaken, int maxRows, bool withEvidence)
+            {
+                // The priority lane first, from the same space: within a rating the pool is taken oldest first, and a sender
+                // chooses its timestamp, so these could otherwise be kept out of blocks. One per sender (the Bitcoin
+                // attestation's sender-less transactions are bounded by their one-per-block rules and validator signatures);
+                // what the lane has no room for joins the rest of the pool.
+                // Evidence first and bounded (TakeEvidence); evidence it does not take waits for the next block, never joins the
+                // rest of the pool.
+                long laneBytes = 0;
+                var lane = withEvidence ? TakeEvidence(_eligible, PriorityLaneBytes, out laneBytes) : new List<Transaction>();
+                laneBytes += bytesTaken;
+                foreach (var tx in _laneOrder)
                 {
-                    txList.Add(mempoolTx);
-                    sizeCount += result.Item2;
+                    if (lane.Count >= maxRows) break;
+                    if (_offered.Contains(tx)) continue;
+                    if (!VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType) && !_laneSenders.Add(tx.FromAddress ?? ""))
+                        continue;
+                    var size = SizeOf(tx);
+                    if (laneBytes + size > PriorityLaneBytes)
+                        continue;
+                    lane.Add(tx);
+                    _offered.Add(tx);
+                    laneBytes += size;
                 }
+                var sizeCount = laneBytes; // the rest of the pool fills what the lane left of the 1 MB
+                var txList = new List<Transaction>();
+                foreach (var tx in _restOrder)
+                {
+                    if (lane.Count + txList.Count >= maxRows) break;
+                    if (_offered.Contains(tx)) continue;
+                    var size = SizeOf(tx);
+                    if (!FitsTheCut(sizeCount, size)) continue;
+                    txList.Add(tx);
+                    _offered.Add(tx);
+                    sizeCount += size;
+                }
+                foreach (var tx in lane) _offered.Add(tx); // evidence taken
+                return lane.Concat(txList).ToList();
             }
-
-            return lane.Concat(txList).ToList();
         }
 
-        private static (bool, long) VerifyTXSize(Transaction tx, long currentSize)
-        {
-            var txJsonSize = JsonConvert.SerializeObject(tx);
-            var size = Convert.ToInt64(txJsonSize.Length);
-
-            var mempoolSize = Convert.ToInt64(currentSize + size).ToSize(GenericExtensions.SizeUnits.MB);
-            
-            if (mempoolSize > 1.00M)
-            {
-                return (false, 0);
-            }
-
-            return (true, size);
-        }
+        /// <summary>Whether a transaction of <paramref name="size"/> bytes fits after <paramref name="currentSize"/>, as the cut rounds (to 1.00 MB).</summary>
+        private static bool FitsTheCut(long currentSize, long size) =>
+            Convert.ToInt64(currentSize + size).ToSize(GenericExtensions.SizeUnits.MB) <= 1.00M;
     }
 }

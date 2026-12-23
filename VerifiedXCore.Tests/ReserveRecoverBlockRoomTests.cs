@@ -200,20 +200,25 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public void TheRefillTakesNoEvidence_AndNoSecondPriorityPlaceForASender()
+        public void TheRefillTakesNoEvidence_NoSecondPriorityPlaceForASender_AndNothingOfferedBefore()
         {
             var owners = Recover(_owner, 0, timestamp: TimeUtil.GetTime() - 10);
             owners.TransactionRating = TransactionRating.A;
             var second = Recover(_owner, 1, timestamp: TimeUtil.GetTime());
             second.TransactionRating = TransactionRating.A;
+            var big = OtherSend(0);
+            big.TransactionRating = TransactionRating.A;
             var evidence = new Transaction { FromAddress = "x", TransactionType = TransactionType.VALIDATOR_EVIDENCE, TransactionRating = TransactionRating.A, Hash = "e", Timestamp = 1 };
 
-            var refill = MempoolSizeUtility.Refill(new List<Transaction> { evidence, second, owners }, 1000, new HashSet<string> { "someone else" });
-            Assert.Equal(new[] { owners.Hash, second.Hash }, refill.Select(x => x.Hash)); // the first in the lane, the second with the rest
+            var cut = new MempoolSizeUtility.BlockCut(new List<Transaction> { evidence, second, owners, big });
+            var first = cut.First(); // evidence is only ever offered here (none is read without its offence), the owner's first Recover() in the lane
+            Assert.Equal(owners.Hash, first.First().Hash);
+            Assert.Empty(cut.Refill(0, 10)); // each is offered once
 
-            var taken = MempoolSizeUtility.Refill(new List<Transaction> { second }, 1000, new HashSet<string> { _owner.Address });
-            Assert.Single(taken); // with the rest of the pool, not ahead of it
-            Assert.Empty(MempoolSizeUtility.Refill(new List<Transaction> { second }, MempoolSizeUtility.PriorityLaneBytes + 10_000, new HashSet<string>()));
+            var fresh = new MempoolSizeUtility.BlockCut(new List<Transaction> { evidence, second, owners });
+            Assert.Equal(new[] { owners.Hash, second.Hash }, fresh.Refill(1000, 10).Select(x => x.Hash)); // the second with the rest, not the lane; no evidence
+            Assert.Empty(new MempoolSizeUtility.BlockCut(new List<Transaction> { second }).Refill(MempoolSizeUtility.PriorityLaneBytes + 10_000, 10));
+            Assert.Single(new MempoolSizeUtility.BlockCut(new List<Transaction> { second, owners }).Refill(0, 1)); // at most the rows asked for
         }
 
         [Theory]
@@ -260,6 +265,91 @@ namespace VerifiedXCore.Tests
 
             Assert.False(InPool(dead));
             Assert.True(InPool(live));
+        }
+
+        /// <summary>A pending reserve payment of the owner's that settles at <paramref name="settles"/>, and a CallBack() of it.</summary>
+        private Transaction CallBackOfAPaymentSettlingAt(long settles, long nonce = 0)
+        {
+            var paymentHash = Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N");
+            Assert.True(ReserveTransactions.SaveReserveTx(new ReserveTransactions
+            {
+                Hash = paymentHash, FromAddress = _owner.Address, ToAddress = _otherAddress, Amount = 1M, Fee = 0.00001M, Nonce = 0,
+                ConfirmTimestamp = settles, UnlockTime = settles, Timestamp = TimeUtil.GetTime() - 100, TransactionType = TransactionType.TX,
+                ReserveTransactionStatus = ReserveTransactionStatus.Pending,
+            }));
+            return Sign(new Transaction
+            {
+                FromAddress = _owner.Address, ToAddress = "Reserve_Base", Amount = 0M, Nonce = nonce, TransactionType = TransactionType.RESERVE,
+                Data = JsonConvert.SerializeObject(new { Function = "CallBack()", Hash = paymentHash }),
+            }, _owner.Vault);
+        }
+
+        [Theory]
+        [InlineData(600, true)]   // ten minutes before its payment settles
+        [InlineData(130, true)]
+        [InlineData(100, false)]  // the next blocks could miss it
+        public async Task ACallBackEntersThePool_OnlyWithTimeLeftBeforeItsPaymentSettles(long secondsLeft, bool taken)
+        {
+            var callBack = CallBackOfAPaymentSettlingAt(TimeUtil.GetTime() + secondsLeft);
+
+            Assert.Equal(taken, await PeerTakes(callBack));
+            Assert.Equal(taken, InPool(callBack));
+        }
+
+        [Fact]
+        public async Task ThePoolsUpkeep_RemovesACallBackOfASettledPayment_AndKeepsALiveOne()
+        {
+            var settled = CallBackOfAPaymentSettlingAt(TimeUtil.GetTime() - 5);
+            Pooled(settled);
+            var live = CallBackOfAPaymentSettlingAt(TimeUtil.GetTime() + 600, nonce: 1);
+            Assert.True(await PeerTakes(live));
+
+            await StartupService.ClearStaleMempool();
+
+            Assert.False(InPool(settled));
+            Assert.True(InPool(live));
+        }
+
+        [Fact]
+        public void AWithdrawalRequestThisNodeHolds_KeepsTheLastMinutesOfItsHour()
+        {
+            var request = new Transaction { Hash = "held-request", FromAddress = _otherAddress, TransactionType = TransactionType.VBTC_V2_WITHDRAWAL_REQUEST, Timestamp = TimeUtil.GetTime() - 3500 };
+            var other = new Transaction { Hash = "other-request", FromAddress = _otherAddress, TransactionType = TransactionType.VBTC_V2_WITHDRAWAL_REQUEST, Timestamp = TimeUtil.GetTime() - 3500 };
+            DbContext.DB_vBTC.GetCollection<VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.Carried>(VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.CollectionName)
+                .Insert(new VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.Carried { TxHash = request.Hash, TxJson = "{}" });
+
+            Assert.Null(MempoolEvictionUtility.AgeLimitNearRefusal(request));
+            Assert.NotNull(MempoolEvictionUtility.AgeLimitNearRefusal(other));
+        }
+
+        /// <summary>
+        /// More failing candidates than one proposal checks: the producer stops at MaxCandidatesCheckedPerBlock, checks none
+        /// twice, and the rest wait for the next proposal.
+        /// </summary>
+        [Fact]
+        public async Task TheCandidatesCheckedForOneBlock_AreBounded()
+        {
+            var prior = MempoolSizeUtility.MaxCandidatesCheckedPerBlock;
+            MempoolSizeUtility.MaxCandidatesCheckedPerBlock = 50;
+            try
+            {
+                // 30 KB each: about 34 in the first cut, the rest of the 50 in refills.
+                var now = TimeUtil.GetTime();
+                var reserve = NewReserve();
+                var dead = Enumerable.Range(0, 80).Select(i => Recover(reserve, i, signedAt: now - 700, timestamp: now - 3000 + i, padding: 30_000)).ToList();
+                foreach (var tx in dead) tx.TransactionRating = TransactionRating.A;
+                TransactionData.GetPool().InsertBulk(dead);
+                Assert.InRange(MempoolSizeUtility.SizeMempoolDown(dead).Count, 30, 40);
+
+                var chosen = await TransactionData.ProcessTxPool();
+
+                Assert.Empty(chosen);
+                Assert.Equal(80 - 50, TransactionData.GetPool().Count());
+            }
+            finally
+            {
+                MempoolSizeUtility.MaxCandidatesCheckedPerBlock = prior;
+            }
         }
 
         private Transaction ReserveCreationRow(long nonce, string uid) => Sign(new Transaction

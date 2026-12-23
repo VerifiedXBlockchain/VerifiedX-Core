@@ -211,15 +211,48 @@ namespace VerifiedXCore.Utilities
         }
 
         /// <summary>
+        /// Why a reserve's CallBack() is too near the time its payment settles (after which it can no longer be called back)
+        /// to enter the pool, or null.
+        /// </summary>
+        internal static string? CallBackNearExpiryRefusal(Transaction tx) =>
+            CallBackDeadline(tx) is { } settles && settles - TimeUtil.GetTime() < ExpiryAdmissionMarginSeconds
+                ? $"CallBack() of a payment that settles at {settles} has less than {ExpiryAdmissionMarginSeconds} seconds left."
+                : null;
+
+        /// <summary>
+        /// When the payment a reserve's CallBack() names settles (its pending reserve row's ConfirmTimestamp), after which the
+        /// CallBack() can no longer be valid; null for any other transaction, or one validation refuses for want of such a row.
+        /// </summary>
+        internal static long? CallBackDeadline(Transaction tx)
+        {
+            if (tx?.TransactionType != TransactionType.RESERVE || string.IsNullOrEmpty(tx.Data)) return null;
+            string? hash;
+            try
+            {
+                var data = ConsensusData.ParseObjectNoDates(tx.Data);
+                if (data["Function"]?.Type != Newtonsoft.Json.Linq.JTokenType.String || (string?)data["Function"] != "CallBack()") return null;
+                hash = data["Hash"]?.Type == Newtonsoft.Json.Linq.JTokenType.String ? (string?)data["Hash"] : null;
+            }
+            catch (Newtonsoft.Json.JsonException)
+            {
+                return null; // validation refuses Data it cannot read
+            }
+            if (string.IsNullOrEmpty(hash)) return null;
+            var row = ReserveTransactions.GetTransactions(hash);
+            return row?.ReserveTransactionStatus == ReserveTransactionStatus.Pending ? row.ConfirmTimestamp : null;
+        }
+
+        /// <summary>
         /// Why a transaction is too near the end of the hour its timestamp is valid for to enter the pool, or null. One past
-        /// the hour is refused by validation before it gets here (TransactionData.IsTxTimestampStale), except a withdrawal
-        /// request this validator signed for and holds past it (SignedRequestCarry.KeepsPastTheAgeLimit), which this leaves alone too.
+        /// the hour is refused by validation before it gets here (TransactionData.IsTxTimestampStale). A withdrawal request
+        /// this validator signed for and holds (SignedRequestCarry.Holds) is left alone at any age: it is this node's own,
+        /// put back while a key holder's block may still carry it.
         /// </summary>
         internal static string? AgeLimitNearRefusal(Transaction tx)
         {
             var age = TimeUtil.GetTime() - tx.Timestamp;
             if (age <= Globals.MaxTxAgeSeconds - ExpiryAdmissionMarginSeconds || age > Globals.MaxTxAgeSeconds
-                || VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.KeepsPastTheAgeLimit(tx))
+                || VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.Holds(tx))
                 return null;
             return $"The transaction's timestamp {tx.Timestamp} has less than {ExpiryAdmissionMarginSeconds} seconds of its hour left.";
         }
@@ -413,7 +446,7 @@ namespace VerifiedXCore.Utilities
                     return false;
                 }
 
-                if ((AgeLimitNearRefusal(tx) ?? RecoverNearExpiryRefusal(tx)) is { } nearExpiry)
+                if ((AgeLimitNearRefusal(tx) ?? RecoverNearExpiryRefusal(tx) ?? CallBackNearExpiryRefusal(tx)) is { } nearExpiry)
                 {
                     reason = nearExpiry;
                     return false;
