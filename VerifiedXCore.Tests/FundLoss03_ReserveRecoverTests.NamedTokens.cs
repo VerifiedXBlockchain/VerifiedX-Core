@@ -294,7 +294,9 @@ namespace VerifiedXCore.Tests
             Assert.True(Together(recover, Transfer(Dust(2))));
             Assert.True(Together(RecoverNaming(), Transfer(Dust(1))));
             var kept = SameBlockDebitGuard.DropSameBlockOverspends(new List<Transaction> { recover, Transfer(Dust(1)), Transfer(Dust(2)) }, new SameBlockDebitGuard.State { BlockHeight = height });
-            Assert.Equal(rule ? 1 : 3, kept.Count);                                                // a producer keeps the first, and drops the rest of that sender's
+            Assert.Equal(rule ? 1 : 3, kept.Count);                                                // a producer keeps the recovery, and drops the rest of that sender's
+            var after = SameBlockDebitGuard.DropSameBlockOverspends(new List<Transaction> { Transfer(Dust(1)), recover }, new SameBlockDebitGuard.State { BlockHeight = height });
+            Assert.Equal(rule ? new[] { recover.Hash } : new[] { $"transfer-{Dust(1)}", recover.Hash }, after.Select(t => t.Hash));   // where the transfer comes first too
             return Task.CompletedTask;
         });
 

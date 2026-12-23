@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using VerifiedXCore.Bitcoin.Services;
 using VerifiedXCore.Data;
 using VerifiedXCore.Models;
 using VerifiedXCore.Services;
@@ -28,8 +29,14 @@ namespace VerifiedXCore.Trillium
         /// <summary>How many transactions have contract code read for them at once.</summary>
         internal static readonly int Places = Math.Clamp(Environment.ProcessorCount / 4, 1, 4);
 
-        /// <summary>How long one waits for a place: a peer's other transactions wait behind it. (Tests lower it.)</summary>
+        /// <summary>How long one waits for a place, each time it does: a peer's other transactions wait behind it. (Tests lower it.)</summary>
         internal static int PlaceWaitMs = 3_000;
+
+        /// <summary>
+        /// The read work (ContractReadWork units) after which one that names more contracts gives its place up before the next
+        /// (<see cref="ReadVaultChecksAsync"/>): about a third of a second, six or more vaults. (Tests lower it.)
+        /// </summary>
+        internal static long MostUnitsPerTurn = 1_000_000;
 
         /// <summary>
         /// The read work (ContractReadWork units) one sender's transactions that did not reach the pool may take in
@@ -115,7 +122,7 @@ namespace VerifiedXCore.Trillium
         private ContractAdmissionReads(Transaction tx)
         {
             _tx = tx;
-            _work = ContractReadWork.Begin();
+            _work = ContractReadWork.BeginAdmission();
         }
 
         /// <summary>
@@ -138,12 +145,12 @@ namespace VerifiedXCore.Trillium
         public async Task EnterAsync()
         {
             if (_holdsPlace) return;
-            // Once its reading has begun its own reads are charged already, and it is judged to its end.
+            // Once its reading has begun its own reads are charged already, and it is judged to its end (all but ReadVaultChecksAsync).
             void WithinAllowance()
             {
-                if (!_entered && UnitsOf(_tx.FromAddress) >= MostUnitsPerSender)
-                    throw new NodeStateFaultException($"This node has read as much contract code for transactions of {_tx.FromAddress} that were not taken as it does in {SenderWindowSeconds / 60} minutes: send the transaction again later.");
-                if (!_entered && ReadAsOftenAsItIs(_tx.Hash, _state = CacheTip.Current().AppliedCount))
+                if (_entered) return;
+                WithinSendersAllowance();
+                if (ReadAsOftenAsItIs(_tx.Hash, _state = CacheTip.Current().AppliedCount))
                     throw new NodeStateFaultException($"This node has read contract code for transaction {_tx.Hash} as often as it does for now: send the transaction again later.");
             }
             WithinAllowance();
@@ -153,6 +160,41 @@ namespace VerifiedXCore.Trillium
             try { WithinAllowance(); }
             catch { Leave(); throw; }
             _entered = true;
+        }
+
+        /// <summary>
+        /// Reads, where a rule asks it of them (LedgerIntegrityRules.DispatchAsksWhetherVaults), whether the contracts the transaction
+        /// names are vaults, a turn at a time (<see cref="MostUnitsPerTurn"/>): then the place goes to whoever is next in line, and
+        /// what was read counts for the sender, which is read no more for once its allowance is used up. A transaction may name 25,
+        /// and each may take a second. The rules find the answers kept. Nothing to read: nothing is done, and no place is taken.
+        /// </summary>
+        public async Task ReadVaultChecksAsync(long height)
+        {
+            if (!LedgerIntegrityRules.DispatchAsksWhetherVaults(_tx, height)) return;
+            foreach (var named in LedgerIntegrityRules.VaultChecksToRead(_tx))
+            {
+                if (VBTCService.VaultAnswerKept(named)) continue; // the same code as one just read
+                if (_holdsPlace && Math.Max(_work.Units, _work.Spent) - _charged >= MostUnitsPerTurn)
+                {
+                    Leave();
+                    if (!FromABridgeCaster) WithinSendersAllowance();
+                }
+                await EnterAsync();
+                VBTCService.IsVbtcV2ContractHeader(named);
+            }
+        }
+
+        /// <summary>
+        /// Whether the transaction names the vault of each lock it draws on, a few hundred at most: one that names more than a few
+        /// had its sender found in the bridge's committee before any read (TransactionValidatorService.ContractsNamedRefusal).
+        /// </summary>
+        private bool FromABridgeCaster => TransactionValidatorService.NamesAVaultForEachLock(_tx.TransactionType)
+            && LedgerIntegrityRules.ReferencedContractUids(_tx).Count > VerifiedXCore.Privacy.PrivateTransactionValidatorService.MaxContractsNamed;
+
+        private void WithinSendersAllowance()
+        {
+            if (UnitsOf(_tx.FromAddress) >= MostUnitsPerSender)
+                throw new NodeStateFaultException($"This node has read as much contract code for transactions of {_tx.FromAddress} that were not taken as it does in {SenderWindowSeconds / 60} minutes: send the transaction again later.");
         }
 
         /// <summary>Gives the place back, with what was read in it counted for the sender; <see cref="EnterAsync"/> may take one again.</summary>

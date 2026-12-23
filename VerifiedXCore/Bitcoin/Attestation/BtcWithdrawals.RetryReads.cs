@@ -554,7 +554,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var (held, fresh) = (reads.Held!, ReadHeldCoins(scUID, vfxHeight, db));
                 var readSoFar = held.Read.Keys.Where(o => !held.TakenSince.Contains(o)).ToList();
                 CheckKept(reads, string.Join("\n", held.ByValue.Where(c => !held.TakenSince.Contains(c.Outpoint))) + Text(TakeableAmong(held, readSoFar, vfxHeight, db)),
-                    string.Join("\n", fresh.ByValue) + Text(TakeableAmong(fresh, readSoFar, vfxHeight, db)));
+                    string.Join<HeldCoin>("\n", fresh.ByValue) + Text(TakeableAmong(fresh, readSoFar, vfxHeight, db)));
             }
             finally { (PinnedSetReads, _pinBudget, _chargedTakeable) = (pinnedSetReads, budget, counted); }
         }
