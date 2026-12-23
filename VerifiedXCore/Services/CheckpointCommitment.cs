@@ -66,6 +66,9 @@ namespace VerifiedXCore.Services
         public static void OnBlockStart(Block block, LiteDatabase? db = null)
         {
             var checkpoint = (block?.Height ?? 0) - 1;
+            // Between checkpoints, the keys the block before wrote are folded into the set hash's next value (never throws).
+            if (block != null && checkpoint > 0 && !IsCheckpoint(checkpoint) && CheckpointAccumulator.Active(checkpoint))
+                CheckpointAccumulator.FoldTo(checkpoint, db);
             if (block == null || !Active(checkpoint) || !IsCheckpoint(checkpoint)) return;
             if (Rows(db).FindById(checkpoint) != null) return;
             // No catch: these rows are consensus state, read by every vote. A failure fails the block's application.

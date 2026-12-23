@@ -36,6 +36,19 @@ namespace VerifiedXCore.Services
         public const string ElementsCollection = "finality_commit_elements";
         public const string MetaCollection = "finality_commit_meta";
         public const string RemovedCollection = "finality_commit_removed";
+        /// <summary>The elements folded in since the checkpoint the kept value was brought to (<see cref="FoldTo"/>).</summary>
+        public const string FoldedCollection = "finality_commit_folded";
+        /// <summary>The most keys one block's fold reads (<see cref="FoldTo"/>): more than one block can write.</summary>
+        internal const int FoldBudget = 8_192;
+        /// <summary>The seeks one read transaction of the rows' store serves (<see cref="ReadKeys"/>).</summary>
+        internal const int SeeksPerReadTransaction = 2_000;
+        /// <summary>Test seam: false turns the fold off (each checkpoint then reads all its epoch's keys, as before).</summary>
+        internal static bool? FoldForTests;
+        /// <summary>Test seams: the folds made, the keys they read, the checkpoints that took folded elements in; a step a key.</summary>
+        internal static long FoldsForTests;
+        internal static long KeysFoldedForTests;
+        internal static long FoldsTakenInForTests;
+        internal static Action? FoldStepForTests;
         /// <summary>The kept elements are read again in this many buckets, one a checkpoint.</summary>
         public const int Buckets = 1024;
         /// <summary>
@@ -67,6 +80,9 @@ namespace VerifiedXCore.Services
         private static ILiteCollection<BsonDocument> Elements(LiteDatabase db) => db.GetCollection(ElementsCollection);
         private static ILiteCollection<BsonDocument> Meta(LiteDatabase db) => db.GetCollection(MetaCollection);
         private static ILiteCollection<BsonDocument> Removed(LiteDatabase db) => db.GetCollection(RemovedCollection);
+        private static ILiteCollection<BsonDocument> Folded(LiteDatabase db) => db.GetCollection(FoldedCollection);
+        /// <summary>The keys of a collection with a row written above block <paramref name="height"/>, the key as a parameter.</summary>
+        private static BsonExpression WrittenAbove(long height) => BsonExpression.Create("LastModifiedHeight > @0", height);
 
         /// <summary>Whether the commitment of <paramref name="checkpoint"/> takes its state from the set hash.</summary>
         public static bool Active(long checkpoint) =>
@@ -202,8 +218,12 @@ namespace VerifiedXCore.Services
             {
                 if (!rowsInOnePass)
                 {
+                    var seeks = 0;
                     foreach (var i in byKey)
                     {
+                        // A read transaction keeps the pages it read until it ends: it is ended and begun again every few
+                        // thousand seeks, so what it holds stays small however many keys there are.
+                        if (reading && ++seeks % SeeksPerReadTransaction == 0) { sdb.Rollback(); reading = sdb.BeginTrans(); }
                         var rows = RowsUnder(coll, tag, keys[i]).ToList();
                         RowsVisitedForTests += rows.Count;
                         now[i] = ElementOf(tag, keys[i], rows, defaults);
@@ -500,6 +520,30 @@ namespace VerifiedXCore.Services
 
             try
             {
+                // The elements folded in through the epoch's blocks go into the kept ones first; the value is then that of the block
+                // they were folded to, and the rest of this update is the one it was from there (see FoldTo).
+                if (FoldedUsable(d, meta, checkpoint) is { } folded)
+                {
+                    // In bulk, a batch at a time: the folded elements are one a collation class, as they are kept by id.
+                    var upserts = new List<BsonDocument>();
+                    foreach (var e in Folded(d).FindAll().ToList())
+                    {
+                        var id = e["_id"];
+                        if (e["Hash"].IsNull) elements.Delete(id);
+                        else upserts.Add(new BsonDocument { ["_id"] = id, ["Hash"] = e["Hash"], ["Bucket"] = BucketOf(id.AsString), ["Tag"] = e["Tag"], ["Key"] = e["Key"] });
+                        if (upserts.Count >= WritesPerCommit - 1) { elements.Upsert(upserts); upserts.Clear(); }
+                        Wrote();
+                    }
+                    if (upserts.Count > 0) elements.Upsert(upserts);
+                    Flush();
+                    num = new BigInteger(folded["Num"].AsBinary, isUnsigned: true, isBigEndian: false);
+                    den = new BigInteger(folded["Den"].AsBinary, isUnsigned: true, isBigEndian: false);
+                    count += folded["Delta"].AsInt64;
+                    through = folded["Folded"].AsInt64;
+                    FoldsTakenInForTests++;
+                }
+                Meta(d).Delete(2);                                           // used, or of no use: the next epoch folds anew
+
                 var sources = KeptSources.ToDictionary(s => s.Tag, s => s, StringComparer.Ordinal);
                 foreach (var (tag, sourceDb, collName) in sources.Values)
                 {
@@ -507,7 +551,7 @@ namespace VerifiedXCore.Services
                     var coll = sdb.GetCollection(collName);
                     var defaults = CheckpointCommitment.DefaultFields(tag, sdb);
                     var seen = new HashSet<string>(StringComparer.Ordinal);
-                    var keys = coll.Find(Query.GT("LastModifiedHeight", through)).Select(doc => KeyOf(doc, tag)).ToList() // the keys, not the rows
+                    var keys = coll.Find(WrittenAbove(through)).Select(doc => KeyOf(doc, tag)).ToList() // the keys, not the rows
                         .Where(key => seen.Add(CheckpointCommitment.Canonical(key))).ToList();
                     var (read, olds, nows) = ReadKeys(d, sdb, coll, tag, keys, defaults, count);
                     var (pn, pd) = Products(read, olds, nows);
@@ -559,6 +603,152 @@ namespace VerifiedXCore.Services
             return Finish(d, meta, num, den, checkpoint);
         }
 
+        // ── Folded through the epoch ─────────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// The record of the elements folded in since the kept value's checkpoint, when it can be used to bring that value to
+        /// <paramref name="height"/>: made from that very value (its checkpoint and block), folded to a block still on the chain
+        /// and not above <paramref name="height"/>. Else null: the folded elements are then of no use.
+        /// </summary>
+        private static BsonDocument? FoldedUsable(LiteDatabase d, BsonDocument meta, long height)
+        {
+            var folded = Meta(d).FindById(2);
+            if (folded == null) return null;
+            var at = folded["Folded"].AsInt64;
+            if (folded["Base"].AsInt64 != meta["Through"].AsInt64 || folded["BaseHash"].AsString != meta["ThroughHash"].AsString) return null;
+            if (at < meta["Through"].AsInt64 || at > height || folded["FoldedHash"].AsString != BlockHashAt(at)) return null;
+            return folded;
+        }
+
+        /// <summary>
+        /// At the start of the block after <paramref name="height"/>, when that is not a checkpoint: the keys written since the
+        /// last fold are folded into the set hash's next value apart from the kept one, so that the checkpoint has only the last
+        /// blocks' keys left to read. Each key's element now is kept in <see cref="FoldedCollection"/> beside the kept elements,
+        /// which stay those of the checkpoint, and the products of the elements folded in and out, and the change in their
+        /// number, in the record beside the kept value (_id 2). A key folded twice divides out the element it folded in before
+        /// and multiplies in its new one, so the products are those of its element at the checkpoint before and its last one:
+        /// the value at the checkpoint is the one the checkpoint's update alone gives (the value is a product modulo a prime, in
+        /// any order). Each fold is one transaction of the store, so a stop leaves the one before. At most <see cref="FoldBudget"/>
+        /// keys a block, the earliest written first. Anything that makes the record of no use (the state taken back below the
+        /// block it was folded to, that block replaced, the kept value built whole or dropped) leaves the checkpoint to read
+        /// every key of its epoch, as without folds. Never throws: a fold that fails is dropped the same way.
+        /// </summary>
+        public static void FoldTo(long height, LiteDatabase? db = null)
+        {
+            if (FoldForTests == false) return;
+            LiteDatabase? d = null;
+            try
+            {
+                d = db ?? BtcAttestStore.Db;
+                if (d == null) return;
+                var meta = Meta(d).FindById(1);
+                if (_rebuildNext || NotUsable(meta, height) != null) return;     // the checkpoint builds it whole
+                var through = meta!["Through"].AsInt64;
+                if (height <= through) return;
+                var folded = FoldedUsable(d, meta, height);
+                if (folded == null)
+                {
+                    d.DropCollection(FoldedCollection);
+                    folded = new BsonDocument
+                    {
+                        ["_id"] = 2, ["Base"] = through, ["BaseHash"] = meta["ThroughHash"].AsString, ["Folded"] = through,
+                        ["FoldedHash"] = meta["ThroughHash"].AsString, ["Num"] = BigInteger.One.ToByteArray(isUnsigned: true, isBigEndian: false),
+                        ["Den"] = BigInteger.One.ToByteArray(isUnsigned: true, isBigEndian: false), ["Delta"] = 0L,
+                    };
+                }
+                var from = folded["Folded"].AsInt64;
+                if (from >= height) return;
+
+                // The keys written above the last fold, by write height, and the highest block whose keys all fit the budget.
+                var sources = KeptSources.ToList();
+                var written = new List<(long Height, int Source, BsonValue Key)>();
+                for (var s = 0; s < sources.Count; s++)
+                {
+                    var sdb = sources[s].Db() ?? throw new NodeStateFaultException($"the state database of '{sources[s].Tag}' is not open");
+                    foreach (var doc in sdb.GetCollection(sources[s].Coll).Find(WrittenAbove(from)))
+                    {
+                        var at = doc["LastModifiedHeight"].AsInt64;
+                        if (at <= height) written.Add((at, s, KeyOf(doc, sources[s].Tag)));
+                    }
+                }
+                written.Sort((a, b) => a.Height.CompareTo(b.Height));
+                var to = written.Count <= FoldBudget ? height : from;
+                for (var i = 0; i < written.Count && written.Count > FoldBudget; i++)
+                {
+                    if (i + 1 < written.Count && written[i + 1].Height == written[i].Height) continue;
+                    if (i + 1 > FoldBudget) break;
+                    to = written[i].Height;
+                }
+                if (to == from) return;                                      // one block wrote more than the budget: the checkpoint reads it
+
+                var num = new BigInteger(folded["Num"].AsBinary, isUnsigned: true, isBigEndian: false);
+                var den = new BigInteger(folded["Den"].AsBinary, isUnsigned: true, isBigEndian: false);
+                var delta = folded["Delta"].AsInt64;
+                var elements = Elements(d);
+                var kept = Folded(d);
+                var began = d.BeginTrans();
+                try
+                {
+                    void Fold(string tag, ILiteCollection<BsonDocument> coll, BsonValue key, BsonDocument? defaults)
+                    {
+                        KeysFoldedForTests++;
+                        FoldStepForTests?.Invoke();
+                        var id = ElementId(tag, key);
+                        var mine = kept.FindById(id);
+                        var old = mine != null ? (mine["Hash"].IsNull ? null : mine["Hash"].AsBinary) : elements.FindById(id)?["Hash"].AsBinary;
+                        var now = ElementOf(tag, key, RowsUnder(coll, tag, key), defaults);
+                        if (old != null && now != null && old.AsSpan().SequenceEqual(now)) return;
+                        if (old == null && now == null) return;
+                        if (old != null) { den = MulMod(den, Widen(old)); delta--; }
+                        if (now != null) { num = MulMod(num, Widen(now)); delta++; }
+                        kept.Upsert(new BsonDocument { ["_id"] = id, ["Hash"] = now == null ? BsonValue.Null : new BsonValue(now), ["Tag"] = tag, ["Key"] = key });
+                    }
+
+                    var seen = new HashSet<string>(StringComparer.Ordinal);
+                    var byTag = new Dictionary<int, (ILiteCollection<BsonDocument> Coll, BsonDocument? Defaults)>();
+                    foreach (var (at, s, key) in written)
+                    {
+                        if (at > to) break;
+                        var tag = sources[s].Tag;
+                        if (!seen.Add(tag + "\u0001" + CheckpointCommitment.Canonical(key))) continue;
+                        if (!byTag.TryGetValue(s, out var src))
+                        {
+                            var sdb = sources[s].Db()!;
+                            byTag[s] = src = (sdb.GetCollection(sources[s].Coll), CheckpointCommitment.DefaultFields(tag, sdb));
+                        }
+                        Fold(tag, src.Coll, key, src.Defaults);
+                    }
+                    // The keys whose rows were removed, as they are now; the notes stay for the checkpoint, which reads them again.
+                    foreach (var r in Removed(d).FindAll().ToList())
+                    {
+                        var s = sources.FindIndex(x => x.Tag == r["Tag"].AsString);
+                        if (s < 0 || sources[s].Db() is not { } sdb) continue;
+                        Fold(sources[s].Tag, sdb.GetCollection(sources[s].Coll), r["Key"], CheckpointCommitment.DefaultFields(sources[s].Tag, sdb));
+                    }
+
+                    folded["Folded"] = to;
+                    folded["FoldedHash"] = BlockHashAt(to);
+                    folded["Num"] = num.ToByteArray(isUnsigned: true, isBigEndian: false);
+                    folded["Den"] = den.ToByteArray(isUnsigned: true, isBigEndian: false);
+                    folded["Delta"] = delta;
+                    Meta(d).Upsert(folded);
+                    if (began) d.Commit();
+                    FoldsForTests++;
+                }
+                catch
+                {
+                    if (began) d.Rollback();
+                    throw;
+                }
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"Block {height + 1}: the checkpoint set hash could not be folded to block {height}, so the next checkpoint reads all its epoch's keys: {ex.Message}", "CheckpointAccumulator.FoldTo()");
+                try { d?.GetCollection(MetaCollection).Delete(2); }
+                catch (Exception dropFailed) { ErrorLogUtility.LogError($"The fold's record could not be dropped either: {dropFailed.Message}", "CheckpointAccumulator.FoldTo()"); }
+            }
+        }
+
         private static (string Digest, long Count) Finish(LiteDatabase d, BsonDocument meta, BigInteger num, BigInteger den, long checkpoint)
         {
             var value = new BigInteger(meta["Value"].AsBinary, isUnsigned: true, isBigEndian: false);
@@ -599,6 +789,8 @@ namespace VerifiedXCore.Services
                     through = Meta(d).FindById(1)?["Through"].AsInt64 ?? -1;
                     _through = (d, through);
                 }
+                // Folds above the height are of no use: the checkpoint reads every key of its epoch again.
+                if (Meta(d).FindById(2) is { } folded && folded["Folded"].AsInt64 > height) Meta(d).Delete(2);
                 if (through <= height) return;
                 Meta(d).Delete(1);
                 _through = (d, -1);
@@ -627,6 +819,7 @@ namespace VerifiedXCore.Services
         {
             Meta(d).DeleteAll();
             d.DropCollection(ElementsCollection);
+            d.DropCollection(FoldedCollection);
             Elements(d).EnsureIndex("Bucket");
             Removed(d).DeleteAll();
             _through = (d, -1);
