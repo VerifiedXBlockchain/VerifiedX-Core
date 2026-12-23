@@ -371,6 +371,7 @@ namespace VerifiedXCore.Services
                     var noRoom = new HashSet<string>(StringComparer.Ordinal);
                     //attempt to get file again. call out to beacon
                     var assetList = aq.MediaListJson != null ? JsonConvert.DeserializeObject<List<string>>(aq.MediaListJson) : null;
+                    var missingBefore = (assetList ?? new List<string>()).Count(a => !System.IO.File.Exists(NFTAssetFileUtility.NFTAssetPath(a, aq.SmartContractUID)));
                     foreach (string asset in assetList ?? new List<string>())
                     {
                         var path = NFTAssetFileUtility.NFTAssetPath(asset, aq.SmartContractUID);
@@ -437,6 +438,14 @@ namespace VerifiedXCore.Services
                     }
                     else if (refused)
                         aq.Attempts = AssetQueue.MaxDownloadAttempts;
+                    else if (missing.Count < missingBefore)
+                    {
+                        // At least one more of its assets was saved in this pass: not counted, and due again in the next one.
+                        // Each such pass saves one asset at least, so no download goes uncounted this way more often than it
+                        // names assets.
+                        aq.Attempts = Math.Max(0, aq.Attempts - 1);
+                        aq.NextAttempt = DateTime.UtcNow;
+                    }
                     else if (aq.Attempts >= AssetQueue.MaxDownloadAttempts)
                         SCLogUtility.Log($"Asset download of {aq.SmartContractUID} parked after {aq.Attempts} attempts.", "ClientCallService.DownloadAcceptedAssetsAsync()");
                     aqDB.UpdateSafe(aq);

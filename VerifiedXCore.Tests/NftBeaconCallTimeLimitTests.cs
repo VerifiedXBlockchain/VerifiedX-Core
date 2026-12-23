@@ -222,7 +222,8 @@ namespace VerifiedXCore.Tests
                 Assert.True(_beacon.CallsOf("BeaconIsFileReady") < 7, $"asked {_beacon.CallsOf("BeaconIsFileReady")} times");
                 Assert.False(Row(slow).IsDownloaded);
                 Assert.True(File.Exists(NFTAssetFileUtility.NFTAssetPath("a.png", slowContract)));
-                Assert.Equal(1, Row(slow).Attempts);
+                // An asset of it was saved in this pass: not counted.
+                Assert.Equal(0, Row(slow).Attempts);
                 // Not asked about in this pass: not counted.
                 Assert.Equal(0, Row(slowSecond).Attempts);
                 // The other sender's download went ahead.
@@ -294,6 +295,25 @@ namespace VerifiedXCore.Tests
             await ClientCallService.DoAssetPassAsync().WaitAsync(TimeSpan.FromSeconds(30));
             Assert.Contains(second, sent);
             Assert.Equal(1, Row(second).Attempts);
+        }
+
+        [Fact]
+        public async Task ADownloadOfManyAssets_OneSavedAPassWithinTheBeaconsTime_Finishes()
+        {
+            // Seven assets; the beacon answers slowly enough that its time in a pass covers one asset, and the call about
+            // the next one is cut off when that time runs out. One asset is saved a pass: more passes than a download has
+            // attempts.
+            P2PClient.BeaconPassBudget = TimeSpan.FromSeconds(1.5);
+            P2PClient.BeaconCallTimeout = TimeSpan.FromSeconds(3);
+            _beacon.Delay = (method, _) => method == "BeaconIsFileReady" ? TimeSpan.FromSeconds(1) : TimeSpan.Zero;
+            _files.Delay = _ => TimeSpan.FromSeconds(0.2);
+            var (id, _) = Queued("127.0.0.1", accepted: true, "a.png", "b.png", "c.png", "d.png", "e.png", "f.png", "g.png");
+
+            for (var pass = 0; pass < 12 && !Row(id).IsDownloaded; pass++)
+                await ClientCallService.DownloadAcceptedAssetsAsync(Queue(), DateTime.UtcNow.AddDays(1)).WaitAsync(TimeSpan.FromSeconds(30));
+
+            Assert.True(Row(id).IsDownloaded, $"parked at {Row(id).Attempts} attempts after {_files.Requests} files");
+            Assert.Equal(7, _files.Requests);
         }
 
         [Fact]
