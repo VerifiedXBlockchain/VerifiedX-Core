@@ -1940,7 +1940,12 @@ namespace VerifiedXCore.Data
                     if (held == null && !LedgerIntegrityRules.TokenAccountsHaveRoom(tokens, height))
                         tokens.RemoveAll(h => h != null && h.Balance == 0M && h.LockedBalance == 0M);
                     if (held != null)
+                    {
+                        // From RecoveryOverflowStaysHeight a sum past the largest amount leaves the token on the reserve:
+                        // the throw stopped the whole recovery, the NFTs, token contracts and vBTC after it included.
+                        if (height >= Globals.RecoveryOverflowStaysHeight && !FitsWith(held.Balance, token.Balance)) continue;
                         held.Balance += token.Balance;
+                    }
                     else if (LedgerIntegrityRules.TokenAccountsHaveRoom(tokens, height))
                         tokens.Add(TokenAccount.CreateTokenAccount(token.SmartContractUID, token.TokenName, token.TokenTicker, token.Balance, token.DecimalPlaces, height));
                     else
@@ -1969,6 +1974,13 @@ namespace VerifiedXCore.Data
             if (left.Count == 0) return;
             RecoveryTokens.PutOnReserve(rsrv, left, height);
             await Written(stDb.UpdateSafeAsync(rsrv), "rsrvAccount");
+        }
+
+        /// <summary>Whether two balances add up without passing the largest amount a decimal holds.</summary>
+        private static bool FitsWith(decimal a, decimal b)
+        {
+            try { _ = a + b; return true; }
+            catch (OverflowException) { return false; }
         }
 
         /// <summary>

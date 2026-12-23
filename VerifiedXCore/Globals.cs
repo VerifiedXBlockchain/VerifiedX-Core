@@ -1856,6 +1856,13 @@ namespace VerifiedXCore
         public static long RecoveryTokensNamedHeight = long.MaxValue;
         public const long RecoveryTokensNamedTestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this height a recovery leaves on the reserve a token whose balance the recovery address could not take without
+        /// passing the largest amount, and moves the rest, the NFTs, token contracts and vBTC behind it as ever. Before it the
+        /// sum threw and the recovery moved nothing at all. Unset (long.MaxValue) on mainnet and testnet.
+        /// </summary>
+        public static long RecoveryOverflowStaysHeight = long.MaxValue;
+        public const long RecoveryOverflowStaysTestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this height an event of a Bitcoin report is proven at its transaction's own position in the block only
         /// (Bitcoin.Attestation.BtcMerkle.RootFromBranch). Bitcoin pairs the last node of an odd tree level with itself, so a
         /// transaction under one also proved at a later position the block does not have. And no seat is suspended for a Bitcoin
