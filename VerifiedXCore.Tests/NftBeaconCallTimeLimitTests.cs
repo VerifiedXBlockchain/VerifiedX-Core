@@ -52,12 +52,16 @@ namespace VerifiedXCore.Tests
             public int Requests;
             /// <summary>How long a request is answered after, by the host it went to.</summary>
             public Func<string, TimeSpan> Delay = _ => TimeSpan.Zero;
+            /// <summary>Whether a request, by the host it went to, is answered with a server error.</summary>
+            public Func<string, bool> Fails = _ => false;
             protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
             {
                 Interlocked.Increment(ref Requests);
                 var delay = Delay(request.RequestUri!.Host);
                 if (delay > TimeSpan.Zero)
                     await Task.Delay(delay, cancellationToken);
+                if (Fails(request.RequestUri!.Host))
+                    return new HttpResponseMessage(HttpStatusCode.InternalServerError);
                 return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(new byte[] { 1, 2, 3 }) };
             }
         }
@@ -367,6 +371,57 @@ namespace VerifiedXCore.Tests
             finally
             {
                 P2PClient.BeaconNoticeAllowance = priorAllowance;
+            }
+        }
+
+        [Fact]
+        public async Task ManySlowBeacons_DoNotHoldAPassPastItsTime_AndEveryDownloadIsReachedInTurn()
+        {
+            // Six NFTs, each from a beacon of its own that answers slowly and never serves the file; then another sender's,
+            // from a beacon that answers at once. Each beacon is reached over an open connection to the same local hub.
+            var priorTotal = P2PClient.BeaconPassTotal;
+            P2PClient.BeaconPassTotal = TimeSpan.FromSeconds(1.5);
+            P2PClient.BeaconCallTimeout = TimeSpan.FromSeconds(3);
+            var hosts = Enumerable.Range(1, 7).Select(i => $"203.0.113.{20 + i}").ToList();
+            var connections = new List<HubConnection>();
+            try
+            {
+                foreach (var host in hosts)
+                {
+                    var connection = new HubConnectionBuilder().WithBoundedReplies()
+                        .WithUrl($"http://127.0.0.1:{_beacon.Port}/beacon", options => options.StayAtItsHost()).Build();
+                    await connection.StartAsync();
+                    connections.Add(connection);
+                    Globals.Beacon[host] = new BeaconNodeInfo { Connection = connection, IPAddress = host, Beacons = FakeBeacon.BeaconAt(host) };
+                    Globals.Beacons[host] = FakeBeacon.BeaconAt(host);
+                }
+                var slow = hosts.Take(6).Select(h => Queued(h, accepted: true, "art.png")).ToList();
+                var (honest, honestContract) = Queued(hosts[6], accepted: true, "art.png");
+                _beacon.Delay = (method, data) => method == "BeaconIsFileReady" && !data.Contains(honestContract) ? TimeSpan.FromSeconds(0.6) : TimeSpan.Zero;
+                _files.Fails = host => host != hosts[6];
+
+                var passes = 0;
+                var clock = new Stopwatch();
+                while (!Row(honest).IsDownloaded && passes < 8)
+                {
+                    clock.Restart();
+                    await ClientCallService.DownloadAcceptedAssetsAsync(Queue(), DateTime.UtcNow.AddDays(1)).WaitAsync(TimeSpan.FromSeconds(30));
+                    passes++;
+                    // Six slow beacons take 3.6 s at least; the pass stops at its time, with the call under way.
+                    Assert.True(clock.Elapsed < TimeSpan.FromSeconds(2.8), $"pass {passes} took {clock.Elapsed}");
+                    if (passes == 1)
+                        Assert.Contains(slow, s => Row(s.Id).Attempts == 0); // not reached, not counted
+                }
+
+                // Each pass starts where the last stopped: the other sender's download is reached in turn, not starved.
+                Assert.True(Row(honest).IsDownloaded, $"not downloaded after {passes} passes");
+                Assert.True(passes <= 4, $"took {passes} passes");
+            }
+            finally
+            {
+                P2PClient.BeaconPassTotal = priorTotal;
+                foreach (var host in hosts) { Globals.Beacon.TryRemove(host, out _); Globals.Beacons.TryRemove(host, out _); }
+                foreach (var connection in connections) await connection.DisposeAsync();
             }
         }
 

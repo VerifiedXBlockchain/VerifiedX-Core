@@ -1175,8 +1175,19 @@ namespace VerifiedXCore.P2P
         internal static TimeSpan BeaconPassBudget = TimeSpan.FromSeconds(60);
 
         /// <summary>What the beacons have used of the current pass, by address: the time taken, and whether one failed.</summary>
+        /// <summary>
+        /// The time one pass of the asset timer may take with all beacons together. Once it is used up no beacon is asked again
+        /// until the next pass, which starts where this one stopped (<see cref="ClientCallService"/>), so the downloads still
+        /// due wait their turn, uncounted.
+        /// </summary>
+        internal static TimeSpan BeaconPassTotal = TimeSpan.FromMinutes(3);
+
+        /// <summary>The most beacon addresses one download request tries: an honest transfer names one or two.</summary>
+        internal const int MaxBeaconsPerRequest = 3;
+
         private sealed class BeaconPassState
         {
+            public readonly System.Diagnostics.Stopwatch Clock = System.Diagnostics.Stopwatch.StartNew();
             public readonly ConcurrentDictionary<string, long> SpentTicks = new(StringComparer.OrdinalIgnoreCase);
             public readonly ConcurrentDictionary<string, long> NoticeTicks = new(StringComparer.OrdinalIgnoreCase);
             public readonly ConcurrentDictionary<string, byte> Failed = new(StringComparer.OrdinalIgnoreCase);
@@ -1195,9 +1206,17 @@ namespace VerifiedXCore.P2P
                 BeaconPass.Value = new BeaconPassState();
         }
 
-        /// <summary>Whether the beacon at the address is not asked again in the current pass: it failed to answer, or used up its time.</summary>
+        /// <summary>
+        /// Whether the beacon at the address is not asked again in the current pass: it failed to answer, used up its time,
+        /// or the pass used up its own (<see cref="BeaconPassTotal"/>).
+        /// </summary>
         internal static bool BeaconFailedThisPass(string ipAddress) => BeaconPass.Value is { } pass
-            && (pass.Failed.ContainsKey(BeaconKey(ipAddress)) || BeaconTimeLeft(pass, ipAddress) <= TimeSpan.Zero);
+            && (pass.Failed.ContainsKey(BeaconKey(ipAddress)) || BeaconTimeLeft(pass, ipAddress) <= TimeSpan.Zero || PassTimeLeft(pass) <= TimeSpan.Zero);
+
+        /// <summary>Whether the current pass of the asset timer has used up its time (<see cref="BeaconPassTotal"/>).</summary>
+        internal static bool BeaconPassOver => BeaconPass.Value is { } pass && PassTimeLeft(pass) <= TimeSpan.Zero;
+
+        private static TimeSpan PassTimeLeft(BeaconPassState pass) => BeaconPassTotal - pass.Clock.Elapsed;
 
         /// <summary>Notes that the beacon at the address failed to answer in the current pass, if one is running.</summary>
         internal static void NoteBeaconFailed(string ipAddress) => BeaconPass.Value?.Failed.TryAdd(BeaconKey(ipAddress), 0);
@@ -1215,7 +1234,7 @@ namespace VerifiedXCore.P2P
 
         /// <summary>Whether a notice to the beacon at the address is not sent in the current pass: it failed, or used up its notice allowance.</summary>
         internal static bool BeaconNoticeSkippedThisPass(string ipAddress) => BeaconPass.Value is { } pass
-            && (pass.Failed.ContainsKey(BeaconKey(ipAddress)) || BeaconNoticeTimeLeft(pass, ipAddress) <= TimeSpan.Zero);
+            && (pass.Failed.ContainsKey(BeaconKey(ipAddress)) || BeaconNoticeTimeLeft(pass, ipAddress) <= TimeSpan.Zero || PassTimeLeft(pass) <= TimeSpan.Zero);
 
         private static TimeSpan BeaconNoticeTimeLeft(BeaconPassState pass, string ipAddress) =>
             BeaconNoticeAllowance - TimeSpan.FromTicks(pass.NoticeTicks.TryGetValue(BeaconKey(ipAddress), out var spent) ? spent : 0);
@@ -1502,6 +1521,8 @@ namespace VerifiedXCore.P2P
             if (pass != null)
             {
                 var left = notice ? BeaconNoticeTimeLeft(pass, ipAddress) : BeaconTimeLeft(pass, ipAddress);
+                if (PassTimeLeft(pass) < left)
+                    left = PassTimeLeft(pass);
                 if (left <= TimeSpan.Zero)
                     return null;
                 if (left < limit)
@@ -1834,12 +1855,18 @@ namespace VerifiedXCore.P2P
                     throw new ArgumentException($"Unsafe NFT asset path refused. File: '{asset}', Contract: '{bdd.SmartContractUID}'");
             }
 
+            // At most MaxBeaconsPerRequest addresses are tried; the locators past them are left alone.
+            var tried = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var locator in locators)
             {
                 try
                 {
                     var beaconString = locator.ToStringFromBase64();
                     var beacon = JsonConvert.DeserializeObject<BeaconInfo.BeaconInfoJson>(beaconString);
+                    if (beacon != null && !tried.Contains(BeaconKey(beacon.IPAddress ?? "")) && tried.Count >= MaxBeaconsPerRequest)
+                        continue;
+                    if (beacon != null)
+                        tried.Add(BeaconKey(beacon.IPAddress ?? ""));
                     if (beacon != null)
                     {
                         Globals.Beacons.TryGetValue(beacon.IPAddress, out var globalBeacon);

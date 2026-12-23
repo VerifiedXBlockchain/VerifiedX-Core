@@ -253,8 +253,12 @@ namespace VerifiedXCore.Services
                             if(!Globals.IsWalletEncrypted || (Globals.IsWalletEncrypted && Globals.EncryptPassword.Length > 0))
                             {
                                 Globals.NFTsDownloading = true;
-                                foreach (var aq in aqList)
+                                foreach (var aq in InTurn(aqList, ref RequestTurn))
                                 {
+                                    // The pass used up its time: this request and the rest wait for the next pass, which
+                                    // starts here.
+                                    if (PassOverAt(aq, ref RequestTurn))
+                                        continue;
                                     // Every beacon it names failed or used up its time earlier in this pass: not asked, not
                                     // counted, and due again in the next pass.
                                     if (AllBeaconsSkippedThisPass(aq.Locator))
@@ -333,6 +337,32 @@ namespace VerifiedXCore.Services
             }
         }
 
+        /// <summary>
+        /// Where each stage of the asset timer starts its next pass: the first queue entry a pass did not reach because it used
+        /// up its time (<see cref="P2PClient.BeaconPassTotal"/>), or 0 to start from the first. Entries are taken in the
+        /// order of their ids from there, then from the first, so every due entry is reached in turn.
+        /// </summary>
+        private static int RequestTurn, DownloadTurn, NoticeTurn;
+
+        /// <summary>The entries in the order of their ids, starting from the first at or after <paramref name="turn"/>.</summary>
+        private static List<AssetQueue> InTurn(List<AssetQueue> entries, ref int turn)
+        {
+            var start = turn;
+            turn = 0;
+            var ordered = entries.OrderBy(x => x.Id).ToList();
+            return ordered.Where(x => x.Id >= start).Concat(ordered.Where(x => x.Id < start)).ToList();
+        }
+
+        /// <summary>Whether the pass used up its time; the first entry it does not reach is where the next pass starts.</summary>
+        private static bool PassOverAt(AssetQueue aq, ref int turn)
+        {
+            if (!P2PClient.BeaconPassOver)
+                return false;
+            if (turn == 0)
+                turn = aq.Id;
+            return true;
+        }
+
         /// <summary>The beacon a locator names.</summary>
         private static BeaconInfo.BeaconInfoJson? BeaconAt(string locator) =>
             JsonConvert.DeserializeObject<BeaconInfo.BeaconInfoJson>(locator.ToStringFromBase64());
@@ -395,8 +425,11 @@ namespace VerifiedXCore.Services
                 x.AssetTransferType == AssetQueue.TransferType.Download && x.NextAttempt <= now &&
                 x.Attempts < AssetQueue.MaxDownloadAttempts).ToList();
 
-            foreach (var aq in aqCompleteList)
+            foreach (var aq in InTurn(aqCompleteList, ref DownloadTurn))
             {
+                // The pass used up its time: this download and the rest wait for the next pass, uncounted.
+                if (PassOverAt(aq, ref DownloadTurn))
+                    continue;
                 try
                 {
                     await NFTAssetFileUtility.CheckForAssets(aq);
@@ -499,8 +532,10 @@ namespace VerifiedXCore.Services
             }
 
             // Notices a beacon did not take in an earlier pass (it failed, or used up its notice allowance) are sent again.
-            foreach (var aq in aqDB.Find(x => x.IsDownloaded == true && x.NoticesPendingJson != null).ToList())
+            foreach (var aq in InTurn(aqDB.Find(x => x.IsDownloaded == true && x.NoticesPendingJson != null).ToList(), ref NoticeTurn))
             {
+                if (PassOverAt(aq, ref NoticeTurn))
+                    continue;
                 try { await SendDownloadNotices(aq, aqDB); }
                 catch (Exception ex)
                 {
