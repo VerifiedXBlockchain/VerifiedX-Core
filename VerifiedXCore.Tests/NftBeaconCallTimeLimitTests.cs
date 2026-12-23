@@ -78,6 +78,7 @@ namespace VerifiedXCore.Tests
             BeaconClient.MaxStoredAssetBytes = long.MaxValue / 4;
             BeaconClient.MinFreeDiskBytes = 0;
             AssetStorage.ForgetCount();
+            ClientCallService.ForgetTurns();
             ClientCallService.BeaconFileReady = P2PClient.BeaconFileReadyCheck;
             foreach (var host in new[] { "127.0.0.1", "203.0.113.9", "203.0.113.7" })
                 Globals.Beacons[host] = FakeBeacon.BeaconAt(host);
@@ -520,6 +521,46 @@ namespace VerifiedXCore.Tests
                 P2PClient.BeaconPassTotal = priorTotal;
                 foreach (var host in new[] { senderHost, honestHost }) { Globals.Beacon.TryRemove(host, out _); Globals.Beacons.TryRemove(host, out _); }
                 foreach (var connection in connections) await connection.DisposeAsync();
+            }
+        }
+
+        [Fact]
+        public async Task ADownloadFromABeaconWhoseTimeAnotherNftUsedUp_IsNotCounted_AndIsReachedInTheNextPass()
+        {
+            // Another sender's NFT names the same beacon and forty assets the beacon answers "not ready" for, each in
+            // 45 ms: together they use nearly all of the beacon's 2 s in the pass. The honest download's beacon answers in
+            // 0.3 s.
+            P2PClient.BeaconPassBudget = TimeSpan.FromSeconds(2);
+            P2PClient.BeaconCallTimeout = TimeSpan.FromSeconds(3);
+            const string host = "203.0.113.60";
+            var connection = new HubConnectionBuilder().WithBoundedReplies()
+                .WithUrl($"http://127.0.0.1:{_beacon.Port}/beacon", options => options.StayAtItsHost()).Build();
+            await connection.StartAsync();
+            Globals.Beacon[host] = new BeaconNodeInfo { Connection = connection, IPAddress = host, Beacons = FakeBeacon.BeaconAt(host) };
+            Globals.Beacons[host] = FakeBeacon.BeaconAt(host);
+            try
+            {
+                var (sender, senderContract) = Queued(host, accepted: true, Enumerable.Range(0, 40).Select(i => $"a{i}.png").ToArray());
+                var (honest, honestContract) = Queued(host, accepted: true, "art.png");
+                _beacon.Delay = (method, data) => method != "BeaconIsFileReady" ? TimeSpan.Zero
+                    : data.Contains(honestContract) ? TimeSpan.FromSeconds(0.3) : TimeSpan.FromMilliseconds(45);
+                _beacon.Answers = (method, data) => !(method == "BeaconIsFileReady" && data.Contains(senderContract));
+
+                await ClientCallService.DownloadAcceptedAssetsAsync(Queue(), DateTime.UtcNow.AddDays(1)).WaitAsync(TimeSpan.FromSeconds(30));
+
+                Assert.Equal(1, Row(sender).Attempts);
+                Assert.Equal(0, Row(honest).Attempts);
+                Assert.False(Row(honest).IsDownloaded);
+
+                await ClientCallService.DownloadAcceptedAssetsAsync(Queue(), DateTime.UtcNow.AddDays(1)).WaitAsync(TimeSpan.FromSeconds(30));
+
+                Assert.True(Row(honest).IsDownloaded);
+            }
+            finally
+            {
+                Globals.Beacon.TryRemove(host, out _);
+                Globals.Beacons.TryRemove(host, out _);
+                await connection.DisposeAsync();
             }
         }
 

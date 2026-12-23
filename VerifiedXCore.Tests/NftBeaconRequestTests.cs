@@ -42,6 +42,7 @@ namespace VerifiedXCore.Tests
             BeaconReference.SaveBeaconReference(new BeaconReference { Reference = "test-beacon-reference", CreateDate = DateTime.UtcNow });
             SmartContractStateTrei.GetSCST().Insert(new SmartContractStateTrei { SmartContractUID = _contract, OwnerAddress = "xOwner" });
             _beacon = new FakeBeacon();
+            ClientCallService.ForgetTurns();
             P2PClient.BeaconConnectTimeout = TimeSpan.FromSeconds(0.5);
         }
 

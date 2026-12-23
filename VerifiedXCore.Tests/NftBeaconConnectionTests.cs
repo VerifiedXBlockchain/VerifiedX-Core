@@ -40,6 +40,8 @@ namespace VerifiedXCore.Tests
         public Func<string, string, bool> Hold = (_, _) => false;
         /// <summary>How long a call, by its method and its payload, is answered after.</summary>
         public Func<string, string, TimeSpan> Delay = (_, _) => TimeSpan.Zero;
+        /// <summary>What a call is answered with, by its method and its payload.</summary>
+        public Func<string, string, bool> Answers = (_, _) => true;
         public int PushMessages;
         public int PushMessageLength;
         public TimeSpan NegotiateDelay = TimeSpan.Zero;
@@ -154,7 +156,7 @@ namespace VerifiedXCore.Tests
             var delay = B.Delay(method, data);
             if (delay > TimeSpan.Zero)
                 await Task.Delay(delay, Context.ConnectionAborted);
-            return true;
+            return B.Answers(method, data);
         }
 
         public Task<bool> ReceiveDownloadRequest(BeaconData.BeaconDownloadData bdd) => Answer(nameof(ReceiveDownloadRequest));

@@ -263,7 +263,10 @@ namespace VerifiedXCore.Services
                                     // Every beacon it names failed or used up its time earlier in this pass: not asked, not
                                     // counted, and due again in the next pass.
                                     if (AllBeaconsSkippedThisPass(aq.Locator))
+                                    {
+                                        RequestTurn.Restore(aq, requestPrior);
                                         continue;
+                                    }
                                     var attemptsBefore = aq.Attempts;
                                     var nextBefore = aq.NextAttempt;
                                     var cutBefore = P2PClient.BeaconCallsCutThisPass;
@@ -386,7 +389,15 @@ namespace VerifiedXCore.Services
             public void Restore(AssetQueue aq, long prior) => _last[aq.Id] = prior;
         }
 
-        private static readonly Turns RequestTurn = new(), DownloadTurn = new(), NoticeTurn = new();
+        private static Turns RequestTurn = new(), DownloadTurn = new(), NoticeTurn = new();
+
+        /// <summary>Forgets every stage's turn, as a restart does. Tests use it between queues of their own, whose ids repeat.</summary>
+        internal static void ForgetTurns()
+        {
+            RequestTurn = new();
+            DownloadTurn = new();
+            NoticeTurn = new();
+        }
 
         private static List<AssetQueue> InTurn(List<AssetQueue> entries, Turns turns) => turns.Order(entries);
 
@@ -558,10 +569,11 @@ namespace VerifiedXCore.Services
                     else if (!refused && missing.Count > 0 && missing.All(skipped.Contains))
                     {
                         // Its beacon was skipped for every asset still missing (it failed or used up its time earlier in this
-                        // pass): this pass is not counted, and the download is due again in the next one. Any other outcome,
-                        // a locator that does not read included, counts.
+                        // pass): this pass is not counted, the download keeps its place, and it is due again in the next
+                        // one. Any other outcome, a locator that does not read included, counts.
                         aq.Attempts = Math.Max(0, aq.Attempts - 1);
                         aq.NextAttempt = DateTime.UtcNow;
+                        DownloadTurn.Restore(aq, downloadPrior);
                     }
                     else if (!refused && missing.Count > 0 && missing.All(noRoom.Contains))
                     {
@@ -594,9 +606,16 @@ namespace VerifiedXCore.Services
             P2PClient.BeginBeaconStage(3);
             foreach (var aq in InTurn(aqDB.Find(x => x.IsDownloaded == true && x.NoticesPendingJson != null).ToList(), NoticeTurn))
             {
-                if (PassOverAt(aq, NoticeTurn))
+                if (PassOverAt(aq, NoticeTurn, out var noticePrior))
                     continue;
-                try { await SendDownloadNotices(aq, aqDB); }
+                var noticesMadeBefore = P2PClient.BeaconCallsMadeThisPass;
+                try
+                {
+                    await SendDownloadNotices(aq, aqDB);
+                    // None was sent (its beacon skipped, or no time left): it keeps its place for the next pass.
+                    if (P2PClient.BeaconCallsMadeThisPass == noticesMadeBefore)
+                        NoticeTurn.Restore(aq, noticePrior);
+                }
                 catch (Exception ex)
                 {
                     SCLogUtility.Log($"Error telling the beacon of {aq.SmartContractUID} it was downloaded. Error: {ex.Message}", "ClientCallService.DownloadAcceptedAssetsAsync()");

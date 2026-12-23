@@ -1218,7 +1218,17 @@ namespace VerifiedXCore.P2P
         /// or the pass used up its own (<see cref="BeaconPassTotal"/>).
         /// </summary>
         internal static bool BeaconFailedThisPass(string ipAddress) => BeaconPass.Value is { } pass
-            && (pass.Failed.ContainsKey(BeaconKey(ipAddress)) || BeaconTimeLeft(pass, ipAddress) <= TimeSpan.Zero || PassTimeLeft(pass) <= TimeSpan.Zero);
+            && (pass.Failed.ContainsKey(BeaconKey(ipAddress)) || BeaconTimeLeft(pass, ipAddress) < BeaconOwnFloor || PassTimeLeft(pass) <= TimeSpan.Zero);
+
+        /// <summary>
+        /// The least of its own time in the pass a beacon must have left to be asked (<see cref="BeaconStageFloor"/>, at most a
+        /// quarter of <see cref="BeaconPassBudget"/>): with less, a call to it would be cut before it had a fair time to answer,
+        /// so it is skipped for the rest of the pass instead, uncounted and not marked failed.
+        /// </summary>
+        internal static TimeSpan BeaconOwnFloor => BeaconStageFloor < BeaconPassBudget / 4 ? BeaconStageFloor : BeaconPassBudget / 4;
+
+        /// <summary>The same floor for a beacon's notice allowance (at most a quarter of <see cref="BeaconNoticeAllowance"/>).</summary>
+        internal static TimeSpan BeaconNoticeFloor => BeaconStageFloor < BeaconNoticeAllowance / 4 ? BeaconStageFloor : BeaconNoticeAllowance / 4;
 
         /// <summary>Whether the current pass of the asset timer has used up its time (<see cref="BeaconPassTotal"/>).</summary>
         internal static bool BeaconPassOver => BeaconPass.Value is { } pass && PassTimeLeft(pass) <= TimeSpan.Zero;
@@ -1265,7 +1275,7 @@ namespace VerifiedXCore.P2P
 
         /// <summary>Whether a notice to the beacon at the address is not sent in the current pass: it failed, or used up its notice allowance.</summary>
         internal static bool BeaconNoticeSkippedThisPass(string ipAddress) => BeaconPass.Value is { } pass
-            && (pass.Failed.ContainsKey(BeaconKey(ipAddress)) || BeaconNoticeTimeLeft(pass, ipAddress) <= TimeSpan.Zero || PassTimeLeft(pass) <= TimeSpan.Zero);
+            && (pass.Failed.ContainsKey(BeaconKey(ipAddress)) || BeaconNoticeTimeLeft(pass, ipAddress) < BeaconNoticeFloor || PassTimeLeft(pass) <= TimeSpan.Zero);
 
         private static TimeSpan BeaconNoticeTimeLeft(BeaconPassState pass, string ipAddress) =>
             BeaconNoticeAllowance - TimeSpan.FromTicks(pass.NoticeTicks.TryGetValue(BeaconKey(ipAddress), out var spent) ? spent : 0);
@@ -1553,7 +1563,9 @@ namespace VerifiedXCore.P2P
             {
                 // Not made with less than the floor left in its stage: it would be cut before the beacon had a fair time to
                 // answer. Not the beacon's failure; the entry is not counted for it (BeaconCallsCutThisPass).
-                if (PassTimeLeft(pass) < BeaconStageFloor)
+                // Likewise with less than the floor left of the beacon's own time in the pass (or of its notice allowance).
+                if (PassTimeLeft(pass) < BeaconStageFloor
+                    || (notice ? BeaconNoticeTimeLeft(pass, ipAddress) < BeaconNoticeFloor : BeaconTimeLeft(pass, ipAddress) < BeaconOwnFloor))
                 {
                     Interlocked.Increment(ref pass.CutShort);
                     return null;
