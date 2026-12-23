@@ -53,6 +53,38 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The owner's time is judged before any signature is checked: an out-of-date delegated start whose owner delegation
+        /// and coordinator signature are both bad is refused for its age, not for its signatures, and costs no check.
+        /// </summary>
+        [Fact]
+        public async Task AnOutOfDateDelegatedStart_IsRefusedBeforeItsSignaturesAreChecked()
+        {
+            var client = await Participant();
+            using var gate = new SignedStartsFrom(Globals.LastBlock.Height + 1);
+            var priorLiveness = Globals.CeremonyLivenessHeight;
+            Globals.CeremonyLivenessHeight = Globals.LastBlock.Height + 1;
+            try
+            {
+                var now = TimeUtil.GetTime();
+                var start = DelegatedStartSignedAt(Holder, now - FrostSessionStorage.DKG_DELEGATED_OWNER_SIGNATURE_MAX_AGE_SECONDS - 60);
+                start.DelegationSignature = SignedBy(Leader, "not the delegation");
+                start.BodySignature = SignedBy(Leader, "not the start");
+                var (status, body) = await Post(client, start);
+                Assert.Equal(HttpStatusCode.Forbidden, status);
+                Assert.Contains("out of date", body);
+
+                // In date, the same bad signatures are what it is refused for.
+                var inDate = DelegatedStartSignedAt(Holder, now);
+                inDate.DelegationSignature = SignedBy(Leader, "not the delegation");
+                inDate.BodySignature = SignedBy(Leader, "not the start");
+                (status, body) = await Post(client, inDate);
+                Assert.NotEqual(HttpStatusCode.OK, status);
+                Assert.DoesNotContain("out of date", body);
+            }
+            finally { Globals.CeremonyLivenessHeight = priorLiveness; }
+        }
+
+        /// <summary>
         /// The last attempt of a slow honest creation: its owner signed every attempt when the creation was prepared, the
         /// coordinating node waited up to an hour for the signatures, and every attempt before it ran its longest. Its start
         /// is taken, as is one the owner signed a moment ago.
