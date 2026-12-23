@@ -945,14 +945,14 @@ namespace VerifiedXCore.Tests
                 var (folded, chosen) = (CheckpointAccumulator.KeysFoldedForTests, CheckpointAccumulator.RowsChosenFromForTests);
                 CheckpointCommitment.OnBlockStart(new Block { Height = Gate + b });
                 Assert.Equal(100, CheckpointAccumulator.KeysFoldedForTests - folded);
-                // To choose, each fold reads the height's rows again (there is no index to start inside it): one height's rows.
-                Assert.Equal(350, CheckpointAccumulator.RowsChosenFromForTests - chosen);
+                // Each fold reads only the rows it takes: it goes on from the last row the fold before took, in the folds' order.
+                Assert.Equal(100, CheckpointAccumulator.RowsChosenFromForTests - chosen);
                 Assert.Equal((Gate + 6, Gate + 7), (CheckpointAccumulator.FoldedToForTests()!.Value.To, CheckpointAccumulator.FoldedToForTests()!.Value.PartialHeight));
             }
             var (read, listed) = (CheckpointAccumulator.KeysReadForTests, CheckpointAccumulator.RowsListedForTests);
             Checkpoint(Gate + 10);
             Assert.InRange(CheckpointAccumulator.KeysReadForTests - read, 150, 150 + 20);       // the 150 left, and a bucket's share
-            Assert.Equal(350, CheckpointAccumulator.RowsListedForTests - listed);                 // the height's rows listed once
+            Assert.Equal(150, CheckpointAccumulator.RowsListedForTests - listed);                 // only the rows the folds left
         }
 
         /// <summary>
@@ -1075,6 +1075,32 @@ namespace VerifiedXCore.Tests
             }
             for (var b = 2; b <= 9; b++) CheckpointCommitment.OnBlockStart(new Block { Height = Gate + b });
             Assert.True(CheckpointAccumulator.FoldsForTests > folds);
+            Checkpoint(Gate + 10);
+        }
+
+        /// <summary>
+        /// A fold's budget counts the work of the rows it takes, not their number: rows holding many values (an account with many
+        /// token entries) take the budget's room of many small ones, so a block start's work is bounded whatever the rows hold.
+        /// The rest goes on at the next block's start, and the commitment is the one built whole.
+        /// </summary>
+        [Fact]
+        public void AFoldsBudget_CountsTheWorkOfItsRows_NotTheirNumber()
+        {
+            CheckpointAccumulator.FoldBudget = 1_000;
+            Checkpoint(Gate);
+            At(Gate + 1, () => StateData.GetAccountStateTrei().InsertBulkSafe(Enumerable.Range(0, 40).Select(i => new AccountStateTrei
+            {
+                Key = $"xTok{i:D2}", Balance = 1M,
+                TokenAccounts = Enumerable.Range(0, 300).Select(t => TokenAccount.CreateTokenAccount($"uid-{t}", $"T{t}", $"T{t}", 1M, 0, Gate + 1)).ToList(),
+            }).ToList()));
+            var row = DbContext.DB_AccountStateTrei.GetCollection(DbContext.RSRV_ASTATE_TREI).FindOne(BsonExpression.Create("Key = @0", "xTok00"));
+            var each = CheckpointAccumulator.WorkOf(row);
+            Assert.True(each > 30);                                                              // many small rows' work
+            var folded = CheckpointAccumulator.KeysFoldedForTests;
+            CheckpointCommitment.OnBlockStart(new Block { Height = Gate + 2 });
+            var first = CheckpointAccumulator.KeysFoldedForTests - folded;
+            Assert.InRange(first, 1, 1_000 / each + 1);                                         // what the budget's work takes, not 40
+            for (var b = 3; b <= 9; b++) CheckpointCommitment.OnBlockStart(new Block { Height = Gate + b });
             Checkpoint(Gate + 10);
         }
 

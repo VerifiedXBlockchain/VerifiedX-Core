@@ -124,6 +124,7 @@ namespace VerifiedXCore.Services
                 if (!done.Contains(coll))
                 {
                     collection.EnsureIndex("LastModifiedHeight");
+                    collection.EnsureIndex("FoldOrder", FoldOrder);
                     if (CheckpointCommitment.NaturalKeyOf(tag) is { } natural) collection.EnsureIndex(natural);
                     done.Add(coll);                                       // only once made: a failure is tried again
                 }
@@ -132,6 +133,32 @@ namespace VerifiedXCore.Services
         }
 
         private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<LiteDatabase, HashSet<string>> IndexedSources = new();
+
+        /// <summary>
+        /// The order folds read a kept collection's rows in, from <see cref="Globals.CheckpointFoldHeight"/>: by write height, then by
+        /// id, in an index of its own, so that a fold that stopped inside a height goes on from the row after the last it took
+        /// without reading again those before. A row's place is its write height in twenty digits, then its id as the store spells it.
+        /// </summary>
+        internal const string FoldOrder = "FORMAT($.LastModifiedHeight, 'D20') + '/' + STRING($._id)";
+        private static readonly BsonExpression FoldOrderOf = BsonExpression.Create(FoldOrder);
+        private static string HeightPlace(long height) => height.ToString("D20", CultureInfo.InvariantCulture);
+        private static BsonExpression FromPlace(string place, bool after) => BsonExpression.Create(FoldOrder + (after ? " > @0" : " >= @0"), place);
+
+        /// <summary>
+        /// The work a row costs a fold, in units the budget counts (<see cref="FoldBudget"/>): one, and one more for every 64 values
+        /// it holds and every kilobyte of its text, so that a row holding a thousand token entries costs about as much as the
+        /// hundred and fifty small rows it takes as long to read and hash. From the row alone, the same on every node.
+        /// </summary>
+        internal static long WorkOf(BsonDocument row) => 1 + Values(row) / 64;
+
+        private static long Values(BsonValue value) => value.Type switch
+        {
+            BsonType.Document => value.AsDocument.Sum(f => 1 + Values(f.Value)),
+            BsonType.Array => value.AsArray.Sum(v => 1 + Values(v)),
+            BsonType.String => value.AsString.Length / 16,
+            BsonType.Binary => value.AsBinary.Length / 16,
+            _ => 1,
+        };
 
         /// <summary>The keys of a collection with a row written above block <paramref name="height"/>, the key as a parameter.</summary>
         private static BsonExpression WrittenAbove(long height) => BsonExpression.Create("LastModifiedHeight > @0", height);
@@ -573,9 +600,11 @@ namespace VerifiedXCore.Services
                     var coll = Source(sdb, collName, tag);
                     var defaults = CheckpointCommitment.DefaultFields(tag, sdb);
                     var seen = new HashSet<string>(StringComparer.Ordinal);
-                    var collation = sdb.Collation;
-                    var folded = partial is { } at ? FoldedAt(at, tag, collation) : (_ => false);
-                    var keys = coll.Find(WrittenAbove(through)).Where(doc => { RowsListedForTests++; return !folded(doc); }).Select(doc => KeyOf(doc, tag)).ToList() // the keys, not the rows
+                    // From the fold height in the folds' order (by write height, then id), from where the last fold stopped; below
+                    // it by write height, as before.
+                    var listed = checkpoint >= Globals.CheckpointFoldHeight ? coll.Find(StartOf(KeptSources.Select(x => x.Tag).ToList().IndexOf(tag), partial, through))
+                        : coll.Find(WrittenAbove(through));
+                    var keys = listed.Select(doc => { RowsListedForTests++; return KeyOf(doc, tag); }).ToList() // the keys, not the rows
                         .Where(key => seen.Add(CheckpointCommitment.Canonical(key))).ToList();
                     var (read, olds, nows) = ReadKeys(d, sdb, coll, tag, keys, defaults, count);
                     var (pn, pd) = Products(read, olds, nows);
@@ -645,15 +674,17 @@ namespace VerifiedXCore.Services
             fold["PartialHeight"].AsInt64 < 0 ? null : (fold["PartialHeight"].AsInt64, fold["PartialTag"].AsString, fold["PartialKey"]);
 
         /// <summary>
-        /// Whether a row was folded already by a fold that stopped inside its height: a row of that height in a collection before
-        /// the one it stopped in, or in that one under a key the collation does not put after the key it stopped at.
+        /// Where a collection's rows not yet folded start, in the folds' order: after the row a fold stopped at, in the collection it
+        /// stopped in; from the next height in the collections before it; from that height in those after; and from the height
+        /// after <paramref name="through"/> when no fold stopped inside a height.
         /// </summary>
-        private static Func<BsonDocument, bool> FoldedAt((long Height, string Tag, BsonValue Key) at, string tag, Collation collation)
+        private static BsonExpression StartOf(int source, (long Height, string Tag, BsonValue Key)? partial, long through)
         {
-            var order = KeptSources.Select(x => x.Tag).ToList();
-            var (mine, theirs) = (order.IndexOf(tag), order.IndexOf(at.Tag));
-            return doc => doc["LastModifiedHeight"].AsInt64 == at.Height
-                && (mine < theirs || (mine == theirs && collation.Compare(KeyOf(doc, tag), at.Key) <= 0));
+            if (partial is not { } p) return FromPlace(HeightPlace(through + 1), after: false);
+            var theirs = KeptSources.Select(x => x.Tag).ToList().IndexOf(p.Tag);
+            return source < theirs ? FromPlace(HeightPlace(p.Height + 1), after: false)
+                : source == theirs ? FromPlace(p.Key.AsString, after: true)
+                : FromPlace(HeightPlace(p.Height), after: false);
         }
 
         /// <summary>Test seam: the entries of earlier epochs' folds deleted.</summary>
@@ -818,57 +849,54 @@ namespace VerifiedXCore.Services
                 var partial = last == null ? null : PartialOf(last);
                 if (from >= height && partial == null) return;
 
+                // The rows not yet folded, of all kept collections merged in the folds' order (by write height, then collection,
+                // then id), taken while their work stays within the budget (at least one): every row is read once, by the fold
+                // that takes it, whatever the size of its height.
                 var sources = KeptSources.ToList();
-                var collations = new Collation?[sources.Count];
-                var written = new List<(long Height, int Source, BsonValue Key, int Position)>();
-                var readThrough = height;
+                var colls = new ILiteCollection<BsonDocument>[sources.Count];
+                var buffers = new Queue<BsonDocument>[sources.Count];
+                var places = new string?[sources.Count];                      // the last row read of each, to read on after it
+                var done = new bool[sources.Count];
+                var written = new List<(long Height, int Source, BsonValue Key, string Place)>();
+                // Read a part at a time, each read whole before the next, so no two reads of one store are open at once.
+                const int part = 512;
+                void Fill(int s)
+                {
+                    if (done[s] || buffers[s].Count > 0) return;
+                    var start = places[s] is { } place ? FromPlace(place, after: true) : StartOf(s, partial, from);
+                    var rows = colls[s].Find(start, limit: part).ToList();
+                    foreach (var row in rows)
+                    {
+                        if (row["LastModifiedHeight"].AsInt64 > height) { done[s] = true; break; }
+                        buffers[s].Enqueue(row);
+                    }
+                    if (rows.Count < part) done[s] = true;
+                    if (rows.Count > 0) places[s] = FoldOrderOf.ExecuteScalar(rows[^1]).AsString;
+                }
                 for (var s = 0; s < sources.Count; s++)
                 {
                     var sdb = sources[s].Db() ?? throw new NodeStateFaultException($"the state database of '{sources[s].Tag}' is not open");
-                    var collation = collations[s] = sdb.Collation;
-                    var folded = partial is { } stopped ? FoldedAt(stopped, sources[s].Tag, collation) : (_ => false);
-                    // Only rows not folded yet count towards the budget: the rows of the height a fold stopped in that it took
-                    // already are read again (there is no index to start after them) but do not stop the fold at that height's end.
-                    var taken = 0;
-                    var lastHeight = from;
-                    foreach (var doc in Source(sdb, sources[s].Coll, sources[s].Tag).Find(WrittenAbove(from)))
+                    colls[s] = Source(sdb, sources[s].Coll, sources[s].Tag);
+                    buffers[s] = new Queue<BsonDocument>();
+                }
+                var exhausted = false;
+                long work = 0;
+                while (true)
+                {
+                    var next = -1;
+                    for (var s = 0; s < sources.Count; s++)
                     {
-                        var at = doc["LastModifiedHeight"].AsInt64;
-                        if (at > height) break;
-                        if (taken >= FoldBudget && at != lastHeight) { readThrough = Math.Min(readThrough, lastHeight); break; }
-                        RowsChosenFromForTests++;
-                        lastHeight = at;
-                        if (folded(doc)) continue;
-                        taken++;
-                        written.Add((at, s, KeyOf(doc, sources[s].Tag), written.Count));
+                        Fill(s);
+                        if (buffers[s].Count > 0 && (next < 0 || buffers[s].Peek()["LastModifiedHeight"].AsInt64 < buffers[next].Peek()["LastModifiedHeight"].AsInt64)) next = s;
                     }
+                    if (next < 0) { exhausted = true; break; }
+                    if (written.Count > 0 && work >= FoldBudget) break;
+                    var row = buffers[next].Dequeue();
+                    written.Add((row["LastModifiedHeight"].AsInt64, next, KeyOf(row, sources[next].Tag), FoldOrderOf.ExecuteScalar(row).AsString));
+                    work += WorkOf(row);
+                    RowsChosenFromForTests++;
                 }
-                written = written.Where(w => w.Height <= readThrough).ToList();
-                // By height, then collection, then key in its collation's order, then as the store gave them.
-                written.Sort((a, b) =>
-                {
-                    var c = a.Height.CompareTo(b.Height);
-                    if (c == 0) c = a.Source.CompareTo(b.Source);
-                    if (c == 0) c = collations[a.Source]!.Compare(a.Key, b.Key);
-                    return c != 0 ? c : a.Position.CompareTo(b.Position);
-                });
-
-                // The sets of keys the collation takes as one, taken whole while the keys stay within the budget (at least one).
-                var ends = new List<int>();
-                var keys = 0;
-                var seenToChoose = new HashSet<string>(StringComparer.Ordinal);
-                for (var start = 0; start < written.Count;)
-                {
-                    var end = start + 1;
-                    while (end < written.Count && written[end].Height == written[start].Height && written[end].Source == written[start].Source
-                        && collations[written[start].Source]!.Compare(written[end].Key, written[start].Key) == 0) end++;
-                    var more = written.Skip(start).Take(end - start).Count(w => !seenToChoose.Contains(sources[w.Source].Tag + "\u0001" + CheckpointCommitment.Canonical(w.Key)));
-                    if (keys > 0 && keys + more > FoldBudget) break;
-                    for (var i = start; i < end; i++) seenToChoose.Add(sources[written[i].Source].Tag + "\u0001" + CheckpointCommitment.Canonical(written[i].Key));
-                    (keys, start) = (keys + more, end);
-                    ends.Add(end);
-                }
-                if (ends.Count == 0 && partial == null && readThrough == from) return;
+                if (written.Count == 0 && partial == null && from >= height) return;
 
                 var num = last == null ? BigInteger.One : new BigInteger(last["Num"].AsBinary, isUnsigned: true, isBigEndian: false);
                 var den = last == null ? BigInteger.One : new BigInteger(last["Den"].AsBinary, isUnsigned: true, isBigEndian: false);
@@ -898,36 +926,29 @@ namespace VerifiedXCore.Services
                         else elements.Delete(id);
                     }
 
-                    // The sets chosen, in order: what is left the next block's fold goes on with.
+                    // The keys taken, in order; what is left the next block's fold goes on with, from the last row taken.
                     var seen = new HashSet<string>(StringComparer.Ordinal);
                     var byTag = new Dictionary<int, (ILiteCollection<BsonDocument> Coll, BsonDocument? Defaults)>();
-                    var take = 0;
-                    foreach (var end in ends)
+                    foreach (var (_, s, key, _) in written)
                     {
-                        for (var i = take; i < end; i++)
+                        var tag = sources[s].Tag;
+                        if (!seen.Add(tag + "\u0001" + CheckpointCommitment.Canonical(key))) continue;
+                        if (!byTag.TryGetValue(s, out var src))
                         {
-                            var (_, s, key, _) = written[i];
-                            var tag = sources[s].Tag;
-                            if (!seen.Add(tag + "\u0001" + CheckpointCommitment.Canonical(key))) continue;
-                            if (!byTag.TryGetValue(s, out var src))
-                            {
-                                var sdb = sources[s].Db()!;
-                                byTag[s] = src = (Source(sdb, sources[s].Coll, tag), CheckpointCommitment.DefaultFields(tag, sdb));
-                            }
-                            Fold(tag, src.Coll, key, src.Defaults);
+                            var sdb = sources[s].Db()!;
+                            byTag[s] = src = (Source(sdb, sources[s].Coll, tag), CheckpointCommitment.DefaultFields(tag, sdb));
                         }
-                        take = end;
+                        Fold(tag, src.Coll, key, src.Defaults);
                     }
                     long to;
                     (long Height, string Tag, BsonValue Key)? stop = null;
-                    if (take == written.Count) to = readThrough;
-                    else if (take > 0 && written[take].Height == written[take - 1].Height)
+                    if (exhausted) to = height;
+                    else
                     {
-                        var lastTaken = written[take - 1];
-                        stop = (lastTaken.Height, sources[lastTaken.Source].Tag, lastTaken.Key);
+                        var lastTaken = written[^1];
+                        stop = (lastTaken.Height, sources[lastTaken.Source].Tag, lastTaken.Place);
                         to = lastTaken.Height - 1;
                     }
-                    else to = written[take].Height - 1;
                     // The removal notes are left to the checkpoint: it reads each against the kept elements, which hold the element
                     // the removed key was last folded to, so that element is divided out there.
 
