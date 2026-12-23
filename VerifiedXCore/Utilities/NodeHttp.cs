@@ -221,6 +221,13 @@ namespace VerifiedXCore.Utilities
         /// With <paramref name="refuseLocalOnly"/> the connection is also never made to a local-only address
         /// (<see cref="BeaconClient.NewBeaconHandler"/>).
         /// </summary>
+        public static void StayAtItsHost(this HttpConnectionOptions options, bool refuseLocalOnly = false)
+        {
+            var hub = options.Url ?? throw new InvalidOperationException("The hub's URL is set before its connection is kept there.");
+            options.HttpMessageHandlerFactory = inner => new HubHostOnly(hub, refuseLocalOnly ? BeaconClient.NewBeaconHandler() : WithoutRedirects(inner));
+            options.WebSocketFactory = (context, cancel) => OpenSocketAsync(context.Uri, hub, context.Options.Headers, refuseLocalOnly, cancel);
+        }
+
         /// <summary>
         /// Wraps the handler and the socket a hub connection's host rule (<see cref="StayAtItsHost"/>) set, which still
         /// decide where the connection goes. Call it after the host rule. Without a socket of the rule's own, the
@@ -234,13 +241,6 @@ namespace VerifiedXCore.Utilities
             options.WebSocketFactory = openSocket != null
                 ? async (context, cancel) => socket(await openSocket(context, cancel))
                 : (_, _) => ValueTask.FromException<WebSocket>(new InvalidOperationException("A hub connection opens its socket through its host rule only."));
-        }
-
-        public static void StayAtItsHost(this HttpConnectionOptions options, bool refuseLocalOnly = false)
-        {
-            var hub = options.Url ?? throw new InvalidOperationException("The hub's URL is set before its connection is kept there.");
-            options.HttpMessageHandlerFactory = inner => new HubHostOnly(hub, refuseLocalOnly ? BeaconClient.NewBeaconHandler() : WithoutRedirects(inner));
-            options.WebSocketFactory = (context, cancel) => OpenSocketAsync(context.Uri, hub, context.Options.Headers, refuseLocalOnly, cancel);
         }
 
         private static HttpMessageHandler WithoutRedirects(HttpMessageHandler handler)
