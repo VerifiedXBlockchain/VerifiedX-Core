@@ -767,9 +767,10 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (attempt.Failed.Count > 0)
                 {
                     attempt.Error = $"{attempt.Failed.Count} of {validators.Count} validators did not join the key ceremony.";
-                    // Those that asked for the priority fee too: they may be asked again under a new start once it is paid, and by
+                    // Those that asked for the priority fee or had no room too: they may be asked again under a new start, and by
                     // then no copy of this one is taken there.
-                    await AbortDkgAttempt(sessionId, leaderAddress, validators.Where(v => !attempt.Failed.TryGetValue(v.ValidatorAddress, out var why) || why == PriorityFeeNeededFailure), preSignedAuth);
+                    await AbortDkgAttempt(sessionId, leaderAddress, validators.Where(v => !attempt.Failed.TryGetValue(v.ValidatorAddress, out var why) || why == PriorityFeeNeededFailure
+                        || attempt.Busy.Contains(v.ValidatorAddress)), preSignedAuth);
                     return attempt;
                 }
                 attempt.Started = true;

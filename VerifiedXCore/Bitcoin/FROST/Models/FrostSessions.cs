@@ -597,58 +597,85 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// </summary>
         public const int DKG_FEE_ASKED_SECONDS = 30;
 
-        /// <summary>A start refused for want of the priority fee: when, the key that signed it in full, and whether its coordinator gave it up.</summary>
-        private sealed record StartAskedForFee(string SessionId, long At, string Signer)
+        /// <summary>A start refused for want of the priority fee or of a place: when, the key that signed it in full, the network it is counted with, and whether its coordinator gave it up.</summary>
+        private sealed record StartAskedForFee(string SessionId, string Leader, long At, string Signer)
         {
+            public string Source { get; set; } = "";
             public bool GivenUp { get; set; }
         }
 
-        /// <summary>The starts refused for want of the fee, by leader, each leader's oldest first. Under <see cref="SeenDkgStartsGate"/>.</summary>
+        /// <summary>The refused starts, by leader and by the network they came from, each oldest first. Under <see cref="SeenDkgStartsGate"/>.</summary>
         private static readonly Dictionary<string, List<StartAskedForFee>> DkgStartsAskedForFee = new(StringComparer.Ordinal);
+        /// <summary>See <see cref="DkgStartsAskedForFee"/>.</summary>
+        private static readonly Dictionary<string, List<StartAskedForFee>> DkgStartsAskedForFeeBySource = new(StringComparer.Ordinal);
         private static int _dkgStartsAskedForFee;
 
         /// <summary>
         /// Most refused starts kept of one leader, and of all. A refusal costs its sender no place and no fee, and each was kept for an
         /// hour, a thousand a leader, for as many leaders as asked. A coordinator needs its last few only: past its own limit a leader's
-        /// oldest goes, and past the limit of all the oldest of the leader that has most, so one with a few keeps them whoever else asks.
+        /// oldest goes, and past the limit of all the oldest from the network that sent most. A leader's address costs next to nothing,
+        /// so leaders with one refused start each, from a few networks, use up their own networks' part and nobody else's.
         /// </summary>
         internal const int MaxDkgStartsAskedForFeePerLeader = 64;
         /// <summary>See <see cref="MaxDkgStartsAskedForFeePerLeader"/>. Settable for tests only.</summary>
         internal static int MaxDkgStartsAskedForFee = 10_000;
 
         /// <summary>
-        /// Records a start refused here for want of the priority fee (<see cref="DkgPriorityFee"/>). Its coordinator gives that attempt
+        /// Records a start refused here for want of the priority fee (<see cref="DkgPriorityFee"/>), or of a place its leader or its
+        /// network may still hold. Its coordinator gives that attempt
         /// up, pays, and comes back with a new start; with nothing kept of the first, a copy of it sent on by a participant
         /// once the fee was mined took the place the fee was paid for, and the new start was asked for a second fee. The start may
         /// be asked again for <see cref="DKG_FEE_ASKED_SECONDS"/>, and is used after that, or once its coordinator gives it up
         /// (<see cref="GiveUpDkgStartAskedForFee"/>). Used for its own leader alone: an id without a leader's tag can be put on a
-        /// start of another's, whose refusal must not use up, or give up, the first leader's.
+        /// start of another's, whose refusal must not use up, or give up, the first leader's. Counted with <paramref name="source"/>, the
+        /// network it came from; asked again from one that sent fewer (its coordinator's, when a copy came first), with that one.
         /// </summary>
-        public static void NoteDkgStartAskedForFee(string sessionId, long nowSeconds, string leaderAddress, string contentSigner)
+        public static void NoteDkgStartAskedForFee(string sessionId, long nowSeconds, string leaderAddress, string contentSigner, string? source = null)
         {
+            source ??= "";
+            static int From(string network) => DkgStartsAskedForFeeBySource.TryGetValue(network, out var sent) ? sent.Count : 0;
             lock (SeenDkgStartsGate)
             {
-                if (AskedForFee(sessionId, leaderAddress) != null) return;
-                foreach (var (leader, kept) in DkgStartsAskedForFee.ToList())
-                    while (kept.Count > 0 && kept[0].At < nowSeconds - 2 * DKG_START_MAX_AGE_SECONDS) DropOldestAskedForFee(leader, kept);
-                if (DkgStartsAskedForFee.TryGetValue(leaderAddress, out var own) && own.Count >= MaxDkgStartsAskedForFeePerLeader)
-                    DropOldestAskedForFee(leaderAddress, own);
-                else if (_dkgStartsAskedForFee >= MaxDkgStartsAskedForFee)
+                if (AskedForFee(sessionId, leaderAddress) is { } known)
                 {
-                    var most = DkgStartsAskedForFee.MaxBy(l => (l.Value.Count, -l.Value[0].At));
-                    DropOldestAskedForFee(most.Key, most.Value);
+                    if (known.Source == source || From(source) + 1 >= From(known.Source)) return;
+                    Uncount(DkgStartsAskedForFeeBySource, known.Source, known);
+                    known.Source = source;
+                    Count(DkgStartsAskedForFeeBySource, source, known);
+                    return;
                 }
-                if (!DkgStartsAskedForFee.TryGetValue(leaderAddress, out own)) DkgStartsAskedForFee[leaderAddress] = own = new List<StartAskedForFee>(1);
-                own.Add(new StartAskedForFee(sessionId, nowSeconds, contentSigner));
+                // Those past their time are of no use to anybody (a start that old is refused for its age): dropped when the room is needed.
+                bool Expired(StartAskedForFee s) => s.At < nowSeconds - 2 * DKG_START_MAX_AGE_SECONDS;
+                if (_dkgStartsAskedForFee >= MaxDkgStartsAskedForFee)
+                    foreach (var sent in DkgStartsAskedForFeeBySource.Values.Where(sent => Expired(sent[0])).ToList())
+                        while (sent.Count > 0 && Expired(sent[0])) DropAskedForFee(sent[0]);
+                if (DkgStartsAskedForFee.TryGetValue(leaderAddress, out var own) && own.Count >= MaxDkgStartsAskedForFeePerLeader)
+                    DropAskedForFee(own[0]);
+                if (_dkgStartsAskedForFee >= MaxDkgStartsAskedForFee)
+                    DropAskedForFee(DkgStartsAskedForFeeBySource.MaxBy(network => network.Value.Count).Value[0]);
+                var start = new StartAskedForFee(sessionId, leaderAddress, nowSeconds, contentSigner) { Source = source };
+                Count(DkgStartsAskedForFee, leaderAddress, start);
+                Count(DkgStartsAskedForFeeBySource, source, start);
                 _dkgStartsAskedForFee++;
             }
         }
 
-        private static void DropOldestAskedForFee(string leader, List<StartAskedForFee> kept)
+        private static void Count(Dictionary<string, List<StartAskedForFee>> kept, string by, StartAskedForFee start)
         {
-            kept.RemoveAt(0);
+            if (!kept.TryGetValue(by, out var of)) kept[by] = of = new List<StartAskedForFee>(1);
+            of.Add(start);
+        }
+
+        private static void Uncount(Dictionary<string, List<StartAskedForFee>> kept, string by, StartAskedForFee start)
+        {
+            if (kept.TryGetValue(by, out var of) && of.Remove(start) && of.Count == 0) kept.Remove(by);
+        }
+
+        private static void DropAskedForFee(StartAskedForFee start)
+        {
+            Uncount(DkgStartsAskedForFee, start.Leader, start);
+            Uncount(DkgStartsAskedForFeeBySource, start.Source, start);
             _dkgStartsAskedForFee--;
-            if (kept.Count == 0) DkgStartsAskedForFee.Remove(leader);
         }
 
         /// <summary>The refused start kept of this leader under this id, or null. Called with <see cref="SeenDkgStartsGate"/> held.</summary>
@@ -846,7 +873,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// <summary>Tests only.</summary>
         internal static void ForgetDkgStarts()
         {
-            lock (SeenDkgStartsGate) { SeenDkgStarts.Clear(); SeenDkgStartsInOrder.Clear(); SeenDkgStartsByLeader.Clear(); DkgStartsAskedForFee.Clear(); _dkgStartsAskedForFee = 0; }
+            lock (SeenDkgStartsGate) { SeenDkgStarts.Clear(); SeenDkgStartsInOrder.Clear(); SeenDkgStartsByLeader.Clear(); DkgStartsAskedForFee.Clear(); DkgStartsAskedForFeeBySource.Clear(); _dkgStartsAskedForFee = 0; }
         }
 
         /// <summary>Tests only: how many starts are kept.</summary>

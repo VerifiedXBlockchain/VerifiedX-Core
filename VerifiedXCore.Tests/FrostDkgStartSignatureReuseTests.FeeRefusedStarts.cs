@@ -364,6 +364,69 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// An address costs next to nothing: leaders with one refused start each, from a few networks, filled the room the refused starts are
+        /// kept in, and the owner's went. They use up their own networks' part, also where one of them sent the owner's start on first.
+        /// </summary>
+        [Theory]
+        [InlineData(false, 2)]
+        [InlineData(true, 1)]
+        public async Task LeadersWithOneRefusedStartEach_LeaveTheOwnersKnown(bool sentOnFirst, int ownersRefused)
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            var (owner, anybody) = (Signers[3], FundedKey());
+            using var room = new FewPlaces(owner.Address) { Paid = 0M };
+            EveryPlaceTaken();
+            var now = TimeUtil.GetTime();
+            var flood = 0;
+            void Flood(int more) { for (var i = 0; i < more; i++, flood++) FrostSessionStorage.NoteDkgStartAskedForFee(Guid.NewGuid().ToString(), now, "xOne" + flood, "xOne", flood % 20 == 0 ? NetworkOf(ForwardedFrom) : $"198.51.{flood % 20}.0/24"); }
+            Flood(FrostSessionStorage.MaxDkgStartsAskedForFee);
+
+            var refused = new List<FrostDKGStartRequest>();
+            for (var i = 0; i < ownersRefused; i++)
+            {
+                var (start, sign) = NextStart(false, owner);
+                refused.Add(start);
+                if (sentOnFirst) Assert.Contains(DkgPriorityFee.Marker, (await TryStart(server, ForwardedFrom, start)).Body);
+                Assert.Contains(DkgPriorityFee.Marker, (await TryStart(server, StartedFrom, start)).Body);
+                Assert.Equal(HttpStatusCode.OK, (await Abort(server, AbortOf(start, sign))).Status);
+            }
+            Assert.Contains(DkgPriorityFee.Marker, (await TryStart(server, ForwardedFrom, NextStart(false, anybody).Start)).Body);
+            Flood(FrostSessionStorage.MaxDkgStartsAskedForFee + 1);
+            Assert.Equal(FrostSessionStorage.MaxDkgStartsAskedForFee, FrostSessionStorage.DkgStartsAskedForFeeCount);
+
+            room.Paid = FrostSessionStorage.DkgPriorityFeePerPlace;
+            foreach (var start in refused) Assert.Contains(FrostSessionStorage.DkgStartUsedReason, (await TryStart(server, ForwardedFrom, start)).Body);
+            var (taken, why) = await TryStart(server, StartedFrom, NextStart(false, owner).Start);
+            Assert.True(taken == HttpStatusCode.OK, why);
+        }
+
+        /// <summary>
+        /// A start refused because its network has as many ceremonies here as it may is remembered as one refused for the fee is: the
+        /// coordinator comes back with a new one, and a copy of the first, sent on from elsewhere, had the place its fee was paid for.
+        /// </summary>
+        [Fact]
+        public async Task AStartRefusedForItsNetworksPlaces_IsNotTakenFromAnother_OnceGivenUp()
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            var owner = Signers[3];
+            using var room = new FewPlaces(owner.Address);                                   // paid for one place
+            var held = EveryPlaceTaken();
+            for (var i = 0; i < FrostSessionStorage.MAX_DKG_SESSIONS_PER_SOURCE; i++) held[i].SourceIp = NetworkOf(StartedFrom);
+            var (first, sign) = NextStart(false, owner);
+            var (status, body) = await TryStart(server, StartedFrom, first);
+            Assert.True(status == HttpStatusCode.TooManyRequests && body.Contains("from this network"), body);
+            Assert.Equal(HttpStatusCode.OK, (await Abort(server, AbortOf(first, sign))).Status);
+            Assert.Contains(FrostSessionStorage.DkgStartUsedReason, (await TryStart(server, ForwardedFrom, first)).Body);
+            foreach (var s in held) s.SourceIp = "203.0.99.0/24";                             // the network's places come free
+            var (next, why) = await TryStart(server, StartedFrom, NextStart(false, owner).Start);
+            Assert.True(next == HttpStatusCode.OK, why);
+        }
+
+        /// <summary>
         /// A refused start costs its sender no place and no fee, and each was kept for an hour, for as many leaders as asked. One leader's
         /// are kept to its last few and all of them to a limit, and neither its own nor others' use up what another leader needs: the
         /// owner's refused start is still known after the flood, its copy is not taken, and its next start is.
