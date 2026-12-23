@@ -280,6 +280,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var effects = new List<BtcCoinEffect>();
             var overlay = new Dictionary<string, VaultCoinStatus>(StringComparer.Ordinal); // coins touched earlier in this report
             var lastPosition = afterPosition;
+            var onePosition = vfxHeight >= Globals.BtcEventProofHeight;
             foreach (var ev in report.Events)
             {
                 if (ev == null) return BtcReportOutcome.Fail("an event is empty");
@@ -298,7 +299,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 }
                 if (ev.Txid != null || ev.Spends != null)
                     return BtcReportOutcome.Fail("an event with its transaction names no txid or coins: they are read from the transaction");
-                var inclusion = BtcTxInclusion.Verify(blockHeader, ev.TxHex, ev.Position, ev.Branch, depth, out var tx, out var id);
+                var inclusion = BtcTxInclusion.Verify(blockHeader, ev.TxHex, ev.Position, ev.Branch, depth, out var tx, out var id, onePosition);
                 if (inclusion != null) return BtcReportOutcome.Fail($"event at position {ev.Position}: {inclusion}");
                 var txid = id!;
                 // A transaction Bitcoin refuses on its own sits only in a block Bitcoin refuses, however much work is on it.
@@ -490,7 +491,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             if (ev.Txid == null || ev.Spends == null || ev.Spends.Count == 0) return "it names its txid and the vault coins it spends";
             if (ev.Spends.Count > BtcAttestRules.MaxSpendsPerEvent) return $"it names at most {BtcAttestRules.MaxSpendsPerEvent} coins";
-            var inclusion = BtcTxInclusion.VerifyTxid(header, ev.Txid, ev.Position, ev.Branch, depth);
+            var inclusion = BtcTxInclusion.VerifyTxid(header, ev.Txid, ev.Position, ev.Branch, depth, vfxHeight >= Globals.BtcEventProofHeight);
             if (inclusion != null) return inclusion;
             for (var i = 0; i < ev.Spends.Count; i++)
             {

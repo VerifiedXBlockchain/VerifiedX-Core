@@ -64,15 +64,6 @@ namespace VerifiedXCore.Bitcoin.Attestation
         };
 
         /// <summary>
-        /// Holders that, in a ceremony this node led for a pinned transaction, committed in Round 1 and gave no share:
-        /// pinned txid to holder to when. Asked again they would stall every attempt, so the next ones leave them out
-        /// for <see cref="WithheldFor"/>, never below the key's own threshold and never leaving out this node.
-        /// </summary>
-        private static readonly ConcurrentDictionary<string, ConcurrentDictionary<string, DateTime>> Withheld = new(StringComparer.Ordinal);
-        internal static TimeSpan WithheldFor => WithheldForOverride ?? TimeSpan.FromMinutes(60);
-        /// <summary>Tests only.</summary>
-        internal static TimeSpan? WithheldForOverride;
-        /// <summary>
         /// How long this node leads the signing of one pinned transaction before it gives the attempt up: 60 seconds and 30
         /// more per input, but never more than <see cref="LeadSliceSeconds"/>. The rows are led one after another, so a run
         /// with slow holders held every row after it for up to 26 minutes. The inputs a run signed are kept
@@ -100,24 +91,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>Tests only: runs the ceremony instead of ExecuteFROSTWithdrawal, given the holders asked and the threshold.</summary>
         internal static Func<List<VBTCValidator>, int, Task<(bool Success, string TxHash, string SignedTxHex, string ErrorMessage, FrostCeremonyOutcome? Ceremony)>>? CeremonyForTests;
 
-        /// <summary>The holders to ask for a pinned transaction: the reachable ones less those that withheld their share lately.</summary>
-        internal static List<VBTCValidator> SignersToAsk(string txid, List<VBTCValidator> reachable, int minSigners, string me)
-        {
-            if (!Withheld.TryGetValue(txid, out var held)) return reachable;
-            var now = DateTime.UtcNow;
-            var left = reachable.Where(v => v.ValidatorAddress == me
-                || !held.TryGetValue(v.ValidatorAddress, out var at) || now - at >= WithheldFor).ToList();
-            return left.Count >= Math.Max(1, minSigners) ? left : reachable;
-        }
-
-        private static void NoteWithheld(string txid, IEnumerable<string> holders, List<VBTCValidator> asked)
-        {
-            var held = Withheld.GetOrAdd(txid, _ => new ConcurrentDictionary<string, DateTime>(StringComparer.Ordinal));
-            foreach (var holder in holders.Where(h => asked.Any(a => a.ValidatorAddress == h)))
-                held[holder] = DateTime.UtcNow;
-        }
-
-        internal static void ForgetWithheld() => Withheld.Clear();
+        internal static void ForgetWithheld() => HoldersLeftOut.Clear();
 
         public static async Task RunLoop(CancellationToken ct)
         {
@@ -242,8 +216,6 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
             foreach (var old in Attempts.Where(a => DateTime.UtcNow - a.Value.At > TimeSpan.FromHours(6)).ToList())
                 Attempts.TryRemove(old.Key, out _);
-            foreach (var old in Withheld.Where(w => w.Value.Values.All(at => DateTime.UtcNow - at >= WithheldFor)).ToList())
-                Withheld.TryRemove(old.Key, out _);
             foreach (var settled in SignedCopies.Keys.Where(txid => !pinned.Contains(txid)).ToList())
                 SignedCopies.TryRemove(settled, out _);
             return led;
@@ -414,10 +386,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
             registered.AddRange(VerifiedXCore.Bitcoin.FROST.FrostHolderEndpoints.OfInactive(snapshot, registered));
             var reachable = await Reachable(registered);
             if (reachable.Count == 0) return (false, $"none of the key's {snapshot.Count} signers is reachable");
-            // Holders that withheld their share in this node's last ceremonies for this transaction are left out while
-            // the rest still meet the key's threshold: asked again, one such holder failed every attempt.
+            // Holders that kept this node's last ceremonies from ending, for whatever transaction, are left out while the
+            // rest still meet the key's threshold: asked again, one such holder failed every attempt.
             var needed = BtcVaultKeys.MinSigners(script);
-            var signers = SignersToAsk(pin.Txid, reachable, needed, VerifiedXCore.Bitcoin.FROST.FrostHolderIdentity.Current);
+            var me = VerifiedXCore.Bitcoin.FROST.FrostHolderIdentity.Current;
+            var keyUid = BtcVaultKeys.KeyUidOf(script);
+            var signers = HoldersLeftOut.ToAsk(keyUid, reachable, needed, me);
             // A key signs with a number of its holders fixed when it was made, however long ago it last signed: with
             // fewer reachable nothing can be signed, and no ceremony is led.
             if (signers.Count < needed) return (false, $"{signers.Count} of the key's {snapshot.Count} signers are reachable, and it signs with {needed}");
@@ -425,31 +399,29 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var tip = Globals.LastBlock?.Height ?? 0;
             var threshold = VBTCThresholdCalculator.CalculateAdjustedThreshold(snapshot.Count, signers.Count, tip, tip);
 
+            // The holders that committed and gave no share, gave one that does not verify, or gave no commitment: named as
+            // each of the run's sessions ends. A run that goes on without them and signs, or that is given up at its
+            // deadline, names them too: the next transaction's run would lose a session to each of them again.
+            void NoteSession(FrostCeremonyOutcome session) => HoldersLeftOut.Note(
+                session.Withholders.Concat(session.InvalidShareHolders).Concat(session.UnreadableCommitmentHolders), reachable, needed, me);
+
             var result = CeremonyForTests != null
                 ? await CeremonyForTests(signers, threshold)
                 : await BitcoinTransactionService.ExecuteFROSTWithdrawal(
-                    script.DepositAddress, destination, amount, feeRate, BtcVaultKeys.KeyUidOf(script), signers, threshold,
-                    broadcast: true, coordinatorAddress: VerifiedXCore.Bitcoin.FROST.FrostHolderIdentity.Current, withdrawalRequestHash: reference,
-                    pinnedUnsignedTxHex: pin.TxHex, pinnedCoins: coins);
-            if (result.Ceremony?.FailureCode == FrostCeremonyFailureCode.Round2SharesWithheld)
-                NoteWithheld(pin.Txid, result.Ceremony.Withholders, signers);
-            // A holder whose share does not verify stalls every attempt the same way: it is left out the same way.
-            if (result.Ceremony?.FailureCode == FrostCeremonyFailureCode.Round2InvalidShares)
-                NoteWithheld(pin.Txid, result.Ceremony.InvalidShareHolders, signers);
-            // So is one that had not answered when the ceremony went on without it, in an attempt that then failed for
-            // another reason. When a holder is named for its share, the slow ones are asked again: left out with it, they
-            // could leave fewer than the key signs with, and then every holder is asked again, the named one too.
+                    script.DepositAddress, destination, amount, feeRate, keyUid, signers, threshold,
+                    broadcast: true, coordinatorAddress: me, withdrawalRequestHash: reference,
+                    pinnedUnsignedTxHex: pin.TxHex, pinnedCoins: coins, onSession: NoteSession);
+            if (CeremonyForTests != null && result.Ceremony != null) NoteSession(result.Ceremony);
+            // One that had not answered when the ceremony went on without it, in an attempt that then failed for another
+            // reason, is left out of this key's next attempts. When a holder is named for its share, the slow ones are
+            // asked again: left out with it, they could leave fewer than the key signs with.
             if (!result.Success && result.Ceremony?.SlowHolders.Count > 0
                 && result.Ceremony.FailureCode != FrostCeremonyFailureCode.Round2SharesWithheld
                 && result.Ceremony.FailureCode != FrostCeremonyFailureCode.Round2InvalidShares)
-                NoteWithheld(pin.Txid, result.Ceremony.SlowHolders, signers);
-            // And one that answered with something that is not a commitment.
-            if (!result.Success && result.Ceremony?.UnreadableCommitmentHolders.Count > 0)
-                NoteWithheld(pin.Txid, result.Ceremony.UnreadableCommitmentHolders, signers);
-            // And one that answered late on two of the run's inputs (FrostCeremonyOutcome.LateHolders).
+                HoldersLeftOut.NoteSlow(keyUid, result.Ceremony.SlowHolders, reachable, needed, me);
+            // So is one that answered late on two of the run's inputs (FrostCeremonyOutcome.LateHolders).
             if (!result.Success && result.Ceremony?.LateHolders.Count > 0)
-                NoteWithheld(pin.Txid, result.Ceremony.LateHolders, signers);
-            if (result.Success) Withheld.TryRemove(pin.Txid, out _);
+                HoldersLeftOut.NoteSlow(keyUid, result.Ceremony.LateHolders, reachable, needed, me);
             // Signed, whether or not its broadcast went through: kept, so that it is sent again with no new ceremony.
             var spent = string.IsNullOrEmpty(result.SignedTxHex) ? null : SpentByPin(pin);
             if (spent != null && ValidlySigned(result.SignedTxHex, pin.Txid, spent) != null)

@@ -1821,6 +1821,24 @@ namespace VerifiedXCore
         public static long ContractTextReadCountHeight = long.MaxValue;
         public const long ContractTextReadCountTestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this height fixing a withdrawal, an exit part or a sweep on coins reads a vault's free coins in value order, and
+        /// only those it can choose (BtcCanonicalWithdrawal.FreeCoinsFor): it chooses the coins it would from all of them. A
+        /// block's budget for fixing withdrawals (VaultPinBudgetHeight) counts each try, the coins it looks at and the coins a fix
+        /// holds, bridge exits are held back by it too, and a vault's held-back withdrawals are tried by fee rate and as the height
+        /// draws them in turn (BtcWithdrawals.HeldInTurn). Before it each try read and sorted every free coin of its vault, so a vault of many
+        /// small coins spent the block's budget with one try and its other withdrawals waited, some until they expired.
+        /// Unset (long.MaxValue) on mainnet and testnet.
+        /// </summary>
+        public static long CoinsInValueOrderHeight = long.MaxValue;
+        public const long CoinsInValueOrderTestnetHeight = long.MaxValue;
+        /// <summary>
+        /// From this height a stalled Bitcoin report that a later one shows leaving out a vault event still counts for its signers
+        /// for BtcReportOutage.MarkedCountsOnBlocks from the block that shows it, so that they can file the corrected one before the
+        /// next change point of the seats judges them. Unset (long.MaxValue) on mainnet and testnet.
+        /// </summary>
+        public static long MarkedReportCountsOnHeight = long.MaxValue;
+        public const long MarkedReportCountsOnTestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this height a seat that comes back from a suspension, of whatever kind, is a seat again at the next change
         /// point, outside the pace new seats enter at (ValidatorSeats): the reference counts it all along, so its return lets no
         /// new stake into P. Before it a returning seat took a new seat's place in the pace, so four seats that fell silent and
@@ -1830,6 +1848,22 @@ namespace VerifiedXCore
         /// </summary>
         public static long SeatReturnsUnpacedHeight = long.MaxValue;
         public const long SeatReturnsUnpacedTestnetHeight = long.MaxValue;
+        /// <summary>
+        /// From this height a reserve's Recover() may name the tokens to bring first and the entries of a full recovery address
+        /// that go onto the reserve's row to make room for them, signed by the recovery key (Services.RecoveryTokens).
+        /// Unset (long.MaxValue) on mainnet and testnet.
+        /// </summary>
+        public static long RecoveryTokensNamedHeight = long.MaxValue;
+        public const long RecoveryTokensNamedTestnetHeight = long.MaxValue;
+        /// <summary>
+        /// From this height an event of a Bitcoin report is proven at its transaction's own position in the block only
+        /// (Bitcoin.Attestation.BtcMerkle.RootFromBranch). Bitcoin pairs the last node of an odd tree level with itself, so a
+        /// transaction under one also proved at a later position the block does not have. And no seat is suspended for a Bitcoin
+        /// attestation outage any more (Bitcoin.Attestation.BtcReportOutage.Active): stalled reports are not recorded, and a seat
+        /// suspended for one comes back on a heartbeat. Unset (long.MaxValue) on mainnet and testnet.
+        /// </summary>
+        public static long BtcEventProofHeight = long.MaxValue;
+        public const long BtcEventProofTestnetHeight = long.MaxValue;
         /// <summary>
         /// From this height a seat's attestation-outage record (Bitcoin.Attestation.BtcReportOutage) speaks only for the
         /// suspension it was written at. It goes when its seat leaves that suspension (out, or a request to leave served), as

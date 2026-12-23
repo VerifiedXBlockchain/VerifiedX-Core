@@ -15,12 +15,12 @@ namespace VerifiedXCore.Tests
 {
     /// <summary>
     /// How long a waiting withdrawal is kept past its window for a pinned one that pays less (BtcWithdrawals.KeptForTakeoverUntil)
-    /// tests the fee rate before it reads the pin's coins, and keeps each pin's key for the other waiting rows of the vault in a
-    /// block start. These tests hold it to the answer of the earlier order (key first, read again for every waiting row), kept
+    /// tests the fee rate before it reads the pin's coins, and a block start asks one figure of the vault for all its waiting rows
+    /// (LowestRateWaitedFor). These tests hold both to the answer of the earlier order (key first, for every waiting row), kept
     /// here as <see cref="KeptUntilKeyFirst"/>: for every waiting row and height, and at every block start over a run of blocks.
     /// </summary>
     [Collection("DbContextSequential")]
-    public class WaitingTakeoverKeptUntilTests : IDisposable
+    public partial class WaitingTakeoverKeptUntilTests : IDisposable
     {
         private const long Base = 20_000;
         private const int StuckBlocks = 200;
@@ -206,7 +206,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public void EveryWaitingRow_AtEveryHeight_IsKeptUntilTheSameBlock_WithOrWithoutTheKeysKept()
+        public void EveryWaitingRow_AtEveryHeight_IsKeptUntilTheSameBlock_AndTheVaultsFigureSaysTheSame()
         {
             var vaults = Seed();
             var answers = 0;
@@ -215,16 +215,19 @@ namespace VerifiedXCore.Tests
             {
                 var pinned = BtcAttestStore.WithdrawalsOf(v.Uid, VaultWithdrawalState.Pinned);
                 var waiting = BtcAttestStore.WithdrawalsOf(v.Uid, VaultWithdrawalState.Waiting);
-                var keys = new Dictionary<VaultPin, string?>();  // one for the vault, across every row and height
                 foreach (var h in Heights().Where(h => h % 5 == 0 || Math.Abs(h - Globals.ExitPartTakeoverHeight) <= 1))
+                {
+                    var waitedFor = BtcWithdrawals.LowestRateWaitedFor(v.Uid, pinned, h);
                     foreach (var row in waiting)
                     {
                         var before = KeptUntilKeyFirst(row, pinned, h);
                         Assert.Equal(before, BtcWithdrawals.KeptForTakeoverUntil(row, pinned, h));
-                        Assert.Equal(before, BtcWithdrawals.KeptForTakeoverUntil(row, pinned, h, keys));
+                        var ownAddress = row.DestinationScriptHex == v.Current || string.IsNullOrEmpty(row.DestinationScriptHex); // waits for no other's coins
+                        Assert.Equal(h <= before, waitedFor < row.FeeRate && !ownAddress);
                         answers++;
                         if (before > 0) kept++;
                     }
+                }
             }
             // The cases are not all one answer: rows are kept until different blocks, and some are not kept at all.
             Assert.True(answers > 5_000, $"{answers} answers");

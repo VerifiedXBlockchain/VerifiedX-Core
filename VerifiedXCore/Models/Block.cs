@@ -221,6 +221,31 @@ namespace VerifiedXCore.Models
 				return "";
 			}
 		}
+		/// <summary>
+		/// Sets <see cref="StateRoot"/> to the value of the block's own fields (<see cref="GetStateRoot"/>, as Build sets it),
+		/// whatever the copy it was read from carries: the block's hash does not cover the field. Called before a block is
+		/// stored and before its state is applied, so the block store and the rows a block writes hold only that value.
+		/// </summary>
+		public void SetOwnStateRoot() => StateRoot = GetStateRoot();
+
+		/// <summary>
+		/// Before a block is stored: each text its hash does not cover and no rule reads is set to what a producer puts there,
+		/// so the store keeps none of a longer one a copy carried. The state root is the block's own; no rule reads the
+		/// adjudicator signature from version 4; the VRF fields are the block's from Globals.VrfMixHeight and empty below it; a
+		/// reward or genesis transaction is not signed, and holds no signature or the fixed text it was built with.
+		/// </summary>
+		public void SetTextsOutsideTheHash()
+		{
+			SetOwnStateRoot();
+			if (Version >= 4) AdjudicatorSignature = null!;
+			if (!BlockVrf.Active(Height)) { VrfProof = null; VrfMix = null; }
+			foreach (var tx in Transactions)
+			{
+				if ((LedgerIntegrityRules.IsCoinbase(tx) || tx.FromAddress == "rbx_genesis_transaction") && tx.Signature != "COINBASE_TX")
+					tx.Signature = null!;
+			}
+		}
+
 		/// <summary>NEW-25: the merkle root of this block's transactions (as Build computes it).</summary>
 		public string MerkleRootOf() => GetMerkleRoot();
 

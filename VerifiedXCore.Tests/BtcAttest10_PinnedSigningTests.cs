@@ -730,8 +730,8 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// C-197: a holder that commits in Round 1 and withholds its share makes every ceremony fail, and every retry asked
-        /// the same holders. The leader now leaves out those its last ceremonies for the transaction named, while the rest
-        /// still meet the key's threshold; never itself.
+        /// the same holders. The leader now leaves out those its last ceremonies named, while the rest still meet the key's
+        /// threshold; never itself. When they do not, as many as are missing are asked again, the one named longest ago first.
         /// </summary>
         [Fact]
         public async Task AHolderThatWithheldItsShare_IsLeftOutOfTheNextCeremony_WhileTheRestMeetTheThreshold()
@@ -772,7 +772,7 @@ namespace VerifiedXCore.Tests
                 Assert.DoesNotContain(order[1], asked[1]);                                        // the one that withheld is left out
                 Assert.Contains(me, asked[1]);
                 await Tick();
-                Assert.Equal(addresses.OrderBy(a => a, StringComparer.Ordinal), asked[2]);         // two left out would go below the threshold
+                Assert.Equal(addresses.Where(a => a != order[2]).OrderBy(a => a, StringComparer.Ordinal), asked[2]); // two left out would go below the threshold: one is back
             }
             finally
             {

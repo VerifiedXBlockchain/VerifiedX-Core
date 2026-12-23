@@ -324,6 +324,8 @@ namespace VerifiedXCore.Services
             internal HashSet<string> Swept { get; } = new(StringComparer.Ordinal);
             /// <summary>Reserves with a Register() already in this block (from PathAuditRulesHeight).</summary>
             internal HashSet<string> Registered { get; } = new(StringComparer.Ordinal);
+            /// <summary>The token entries this block's recoveries may take off their recovery addresses (RecoveryTokens.Leaving).</summary>
+            internal HashSet<DebitKey> Leaving { get; } = new();
             /// <summary>What the block's pool unlocks credit each vBTC V2 holder so far (from Globals.VaultRemainderMinimumHeight).</summary>
             internal Dictionary<DebitKey, decimal> Credited { get; } = new();
             private readonly Dictionary<DebitKey, decimal?> _balances = new();
@@ -406,7 +408,7 @@ namespace VerifiedXCore.Services
         /// it, at <c>height</c> (the tip + 1 when not given), so it holds for one tip of the chain.
         /// </summary>
         internal sealed record DataFacts(List<(DebitKey Key, decimal Amount)> Debits, bool IsSweep, bool IsReserveRegister,
-            List<(string ContractUid, string Holder, decimal Share)> PoolUnlockShares, bool IsVbtcTransfer)
+            List<(string ContractUid, string Holder, decimal Share)> PoolUnlockShares, bool IsVbtcTransfer, List<DebitKey> Leaving)
         {
             internal static DataFacts Of(Transaction tx, long? height)
             {
@@ -414,7 +416,7 @@ namespace VerifiedXCore.Services
                 var shares = judgedAt < Globals.VaultRemainderMinimumHeight || tx.TransactionType != TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK
                     ? new List<(string, string, decimal)>()
                     : Bitcoin.Attestation.BtcVaultLedger.PoolUnlockShares(tx, judgedAt);
-                return new DataFacts(GetDebits(tx, height), IsReserveRecover(tx), SameBlockDebitGuard.IsReserveRegister(tx), shares, SameBlockDebitGuard.IsVbtcTransfer(tx));
+                return new DataFacts(GetDebits(tx, height), IsReserveRecover(tx), SameBlockDebitGuard.IsReserveRegister(tx), shares, SameBlockDebitGuard.IsVbtcTransfer(tx), RecoveryTokens.Leaving(tx, judgedAt));
             }
         }
 
@@ -450,6 +452,13 @@ namespace VerifiedXCore.Services
                 return (false, $"{ReasonPrefix}: {sender} is swept by Recover() in this block; no other transaction from it may share the block.");
             if (isSweep && state.Senders.Contains(sender))
                 return (false, $"{ReasonPrefix}: Recover() must be the only transaction from {sender} in its block.");
+
+            // A token entry a Recover() may take off its recovery address, and a debit of that entry, do not share a block,
+            // whichever comes first (RecoveryTokens.Leaving). Not among this transaction's debits: they are not its sender's, and
+            // each would count as a contract it names. The ids are exact, as those of the debits are (NEW-10).
+            var leaving = facts?.Leaving ?? RecoveryTokens.Leaving(tx, state.BlockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1));
+            if (leaving.FirstOrDefault(state.Spent.ContainsKey) is { ContractUid: not null } spentHere)
+                return (false, $"{ReasonPrefix}: {spentHere.Holder} debits token {spentHere.ContractUid} in this block, which Recover() names to leave it.");
 
             // A reserve registers its recovery account once: the check reads committed state, so two Register() of one
             // reserve in a block both passed and the last applied replaced the first's recovery account. From the
@@ -488,6 +497,7 @@ namespace VerifiedXCore.Services
             if (debits.Count == 0)
             {
                 AddCredits(state, credits);
+                state.Leaving.UnionWith(leaving);
                 state.Senders.Add(sender);
                 if (isSweep) state.Swept.Add(sender);
                 if (isRegister) state.Registered.Add(sender);
@@ -499,6 +509,8 @@ namespace VerifiedXCore.Services
 
             foreach (var (key, sum, n) in byKey)
             {
+                if (state.Leaving.Contains(key))
+                    return (false, $"{ReasonPrefix}: a Recover() in this block names token {key.ContractUid} to leave {key.Holder}; no debit of it may share the block.");
                 state.Spent.TryGetValue(key, out var spent);
                 state.Count.TryGetValue(key, out var count);
                 if (count + n < 2 && !(key.Kind == LedgerKind.Native && state.BondStarting.Contains(key.Holder)))
@@ -542,6 +554,7 @@ namespace VerifiedXCore.Services
                 state.Count[key] = count;
             }
             AddCredits(state, credits);
+            state.Leaving.UnionWith(leaving);
             state.Senders.Add(sender);
             if (isSweep) state.Swept.Add(sender);
             if (isRegister) state.Registered.Add(sender);

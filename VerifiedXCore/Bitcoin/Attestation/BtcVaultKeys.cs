@@ -115,14 +115,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static string? GroupKey(VaultDepositScriptRow key) =>
             !string.IsNullOrEmpty(key.GroupKeyHex) ? key.GroupKeyHex : VBTCChainView.GetVault(key.SmartContractUID)?.Feature.FrostGroupPublicKey;
 
-        /// <summary>The one key the given coins are all held under; null when they are not (or there are none).</summary>
-        public static VaultDepositScriptRow? KeyOfCoins(IEnumerable<string> outpoints, LiteDatabase? db = null)
+        /// <summary>
+        /// The one key the given coins are all held under; null when they are not (or there are none). With <paramref name="under"/>
+        /// (a key's script), null too when that is another key: found at the first coin, without reading the rest.
+        /// </summary>
+        public static VaultDepositScriptRow? KeyOfCoins(IEnumerable<string> outpoints, LiteDatabase? db = null, string? under = null)
         {
             VaultDepositScriptRow? key = null;
             foreach (var outpoint in outpoints)
             {
                 var row = BtcAttestStore.ScriptRowOfCoin(BtcAttestStore.Coin(outpoint, db), db);
-                if (row == null) return null;
+                if (row == null || (under != null && !string.Equals(under, row.ScriptHex, StringComparison.Ordinal))) return null;
                 if (key == null) key = row;
                 else if (!string.Equals(key.ScriptHex, row.ScriptHex, StringComparison.Ordinal)) return null;
             }
@@ -741,8 +744,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         /// <remarks>Less, from <see cref="Globals.CoinBacksHeight"/>, the coins credited as backing nothing (<see cref="UnbackedSats"/>).</remarks>
         public static long BackingSats(string scUID, LiteDatabase? db = null) =>
-            VaultFigureReads.Read("backing", scUID, 0, db, () => // once per vault in an operation
-                BtcAttestStore.Total(scUID, db).HeldSats - StrandedSats(scUID, db) - UnbackedSats(scUID, db));
+            VaultFigureReads.Read("backing", scUID, 0, db, () => // once per vault in an operation,
+                BtcAttestStore.Total(scUID, db).HeldSats - StrandedSats(scUID, db) - UnbackedSats(scUID, db),
+                () => VaultFigureReads.InAdmission ? BtcAttestStore.WritesVersion // read beside a block's writes: any of them reads it again
+                    : BtcAttestStore.HeldCoinsVersion);              // a block's pins do not read it again: a pinned coin is still held
 
         /// <summary>
         /// Whether a coin, as it is credited, is one its vault can count on. A coin the vault made from coins that all backed
