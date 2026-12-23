@@ -1385,17 +1385,12 @@ namespace VerifiedXCore.P2P
                 BeaconHostRule(options);
                 // What the beacon answers over HTTP before the socket opens (the negotiate request) is held to
                 // BeaconAnswerBytes and stops being read when the opening is cancelled.
-                var hostOnly = options.HttpMessageHandlerFactory;
-                options.HttpMessageHandlerFactory = inner => new BoundedBeaconAnswers(hostOnly != null ? hostOnly(inner) : inner, opening);
                 // What waits unread from the socket, the handshake's answer included, before the hub protocol reads it.
                 options.TransportMaxBufferSize = BeaconTransportBufferBytes;
                 // Everything the socket takes from the beacon, counted as it arrives: the transport holds a message until its
-                // end, so a message that does not end is cut here, before any parser sees it.
-                // With no socket of its own to wrap, none is opened: a beacon socket is never left unbounded.
-                var openSocket = options.WebSocketFactory;
-                options.WebSocketFactory = openSocket != null
-                    ? async (context, cancel) => new BoundedBeaconSocket(await openSocket(context, cancel), BeaconSocketBytes)
-                    : (_, _) => ValueTask.FromException<System.Net.WebSockets.WebSocket>(new InvalidOperationException("A beacon connection opens its socket through the host rule only."));
+                // end, so a message that does not end is cut here, before any parser sees it. With no socket of the host
+                // rule's own to wrap, none is opened: a beacon socket is never left unbounded.
+                options.WrapHostRule(inner => new BoundedBeaconAnswers(inner, opening), socket => new BoundedBeaconSocket(socket, BeaconSocketBytes));
             })
             .Build();
 
