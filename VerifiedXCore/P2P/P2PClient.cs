@@ -1247,8 +1247,15 @@ namespace VerifiedXCore.P2P
         /// <summary>How many calls of the current pass were not made because their stage had too little time left.</summary>
         internal static int BeaconCallsCutThisPass => BeaconPass.Value?.CutShort ?? 0;
 
-        /// <summary>How many calls of the current pass were made.</summary>
+        /// <summary>How many calls of the current pass were made (hub calls and file downloads).</summary>
         internal static int BeaconCallsMadeThisPass => BeaconPass.Value?.CallsMade ?? 0;
+
+        /// <summary>Notes a call to a beacon made outside <see cref="InvokeBeacon"/> (a file download), if a pass is running.</summary>
+        internal static void NoteBeaconCallMade()
+        {
+            if (BeaconPass.Value is { } pass)
+                Interlocked.Increment(ref pass.CallsMade);
+        }
 
         private static TimeSpan PassTimeLeft(BeaconPassState pass) => BeaconPassTotal * pass.Stage / 3 - pass.Clock.Elapsed;
 

@@ -565,6 +565,50 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task AnNftWhoseOwnAssetsUseUpItsBeaconsTime_DoesNotKeepALaterDownloadFromBeingReached()
+        {
+            // A pass of 3 s gives downloads 2 s. The first NFT names twenty assets, each read in 0.3 s from its beacon, which
+            // has 2 s of the pass: its own reads use the download stage up. Another sender's download, from a beacon of its
+            // own, is queued after it.
+            var priorTotal = P2PClient.BeaconPassTotal;
+            P2PClient.BeaconPassTotal = TimeSpan.FromSeconds(3);
+            P2PClient.BeaconPassBudget = TimeSpan.FromSeconds(2);
+            P2PClient.BeaconCallTimeout = TimeSpan.FromSeconds(3);
+            const string bigHost = "203.0.113.70", otherHost = "203.0.113.71";
+            var connections = new List<HubConnection>();
+            try
+            {
+                foreach (var host in new[] { bigHost, otherHost })
+                {
+                    var connection = new HubConnectionBuilder().WithBoundedReplies()
+                        .WithUrl($"http://127.0.0.1:{_beacon.Port}/beacon", options => options.StayAtItsHost()).Build();
+                    await connection.StartAsync();
+                    connections.Add(connection);
+                    Globals.Beacon[host] = new BeaconNodeInfo { Connection = connection, IPAddress = host, Beacons = FakeBeacon.BeaconAt(host) };
+                    Globals.Beacons[host] = FakeBeacon.BeaconAt(host);
+                }
+                var (big, _) = Queued(bigHost, accepted: true, Enumerable.Range(0, 20).Select(i => $"a{i}.png").ToArray());
+                var (other, _) = Queued(otherHost, accepted: true, "art.png");
+                _files.Delay = host => host == bigHost ? TimeSpan.FromSeconds(0.3) : TimeSpan.Zero;
+
+                await ClientCallService.DownloadAcceptedAssetsAsync(Queue(), DateTime.UtcNow.AddDays(1)).WaitAsync(TimeSpan.FromSeconds(30));
+                Assert.False(Row(big).IsDownloaded);
+                var otherFirstPass = Row(other).IsDownloaded;
+
+                await ClientCallService.DownloadAcceptedAssetsAsync(Queue(), DateTime.UtcNow.AddDays(1)).WaitAsync(TimeSpan.FromSeconds(30));
+
+                // Reached in the first pass or, at the latest, ahead of the first NFT in the next.
+                Assert.True(otherFirstPass || Row(other).IsDownloaded, "the later download was not reached in two passes");
+            }
+            finally
+            {
+                P2PClient.BeaconPassTotal = priorTotal;
+                foreach (var host in new[] { bigHost, otherHost }) { Globals.Beacon.TryRemove(host, out _); Globals.Beacons.TryRemove(host, out _); }
+                foreach (var connection in connections) await connection.DisposeAsync();
+            }
+        }
+
+        [Fact]
         public async Task ABeaconThatDidNotAnswer_IsAskedAgainInTheNextPass()
         {
             _beacon.Hold = (_, _) => true;

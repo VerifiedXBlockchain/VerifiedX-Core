@@ -529,6 +529,7 @@ namespace VerifiedXCore.Services
                             if (beacon == null)
                                 continue;
                             var clock = System.Diagnostics.Stopwatch.StartNew();
+                            P2PClient.NoteBeaconCallMade();
                             BeaconResponse rsp;
                             try { rsp = await BeaconClient.Receive_New(asset, beacon.IPAddress, beacon.Port, aq.SmartContractUID); }
                             finally { P2PClient.ChargeBeacon(beacon.IPAddress, clock.Elapsed); }
@@ -566,11 +567,13 @@ namespace VerifiedXCore.Services
                         aq.NextAttempt = DateTime.UtcNow;
                         DownloadTurn.Restore(aq, downloadPrior);
                     }
-                    else if (!refused && missing.Count > 0 && missing.All(skipped.Contains))
+                    else if (!refused && missing.Count > 0 && missing.All(skipped.Contains) && P2PClient.BeaconCallsMadeThisPass == madeBefore)
                     {
-                        // Its beacon was skipped for every asset still missing (it failed or used up its time earlier in this
-                        // pass): this pass is not counted, the download keeps its place, and it is due again in the next
-                        // one. Any other outcome, a locator that does not read included, counts.
+                        // Its beacon was skipped for every asset still missing, and this download made no call of its own:
+                        // other entries used the beacon's time (or it failed) earlier in this pass. This pass is not counted,
+                        // the download keeps its place, and it is due again in the next one. A download that made calls
+                        // itself goes to the back of the turn: counted, or not only when it saved an asset (below). Any other
+                        // outcome, a locator that does not read included, counts.
                         aq.Attempts = Math.Max(0, aq.Attempts - 1);
                         aq.NextAttempt = DateTime.UtcNow;
                         DownloadTurn.Restore(aq, downloadPrior);
