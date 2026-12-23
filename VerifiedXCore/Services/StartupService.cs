@@ -1742,15 +1742,8 @@ namespace VerifiedXCore.Services
 
         internal static async Task UpdateSCOwnership()
         {
-            // One copy read at a time, keeping only its id and the names of its features (all this pass looks at): every copy
-            // held at once could be more memory than the node has.
-            var scList = SmartContractMain.SmartContractData.GetSCs().FindAll()
-                .Select(sc => new SmartContractMain
-                {
-                    SmartContractUID = sc.SmartContractUID,
-                    Features = sc.Features?.Where(f => f != null).Select(f => new SmartContractFeatures { FeatureName = f.FeatureName }).ToList(),
-                })
-                .ToList();
+            // One copy read at a time, keeping only its id and the names of its features (all this pass looks at).
+            var scList = SmartContractMain.SmartContractData.GetCopySummaries();
             var vBTCList = await TokenizedBitcoin.GetTokenizedList();
             if(scList != null)
             {

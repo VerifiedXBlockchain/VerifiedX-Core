@@ -84,13 +84,13 @@ namespace VerifiedXCore.Tests
             return code.Append($"let {name} = {name}Part\r\n").ToString();
         }
 
-        /// <summary>An ordinary contract whose code computes its description: 256 K characters, past what a copy may take.</summary>
+        /// <summary>An ordinary contract whose code computes its description: 512 K characters, past what a copy of its code may take.</summary>
         private static string ComputedDescription(string uid, List<SmartContractFeatures>? features = null)
         {
             var source = Source(VbtcTestContracts.BuildContractData(uid, Minter, features, description: "PLACEHOLDER"));
             const string written = "let Description = \"PLACEHOLDER\"";
             Assert.Contains(written, source);
-            return Pack(source.Replace(written, Computed("Description", 8)));
+            return Pack(source.Replace(written, Computed("Description", 9)));
         }
 
         private static SmartContractFeatures V1Feature() => new()
@@ -170,7 +170,8 @@ namespace VerifiedXCore.Tests
         {
             var uid = NewUid();
             var body = ComputedDescription(uid);
-            Assert.Equal(262_144, SmartContractMain.GenerateSmartContractInMemory(body).Description.Length);
+            Assert.Equal(524_288, SmartContractMain.GenerateSmartContractInMemory(body).Description.Length);
+            Assert.True(524_288 > SmartContractMain.SmartContractData.ReadCopyLimit(body));
             State(uid, body);
 
             await Receive(Transfer(_owner, uid, body));
@@ -275,12 +276,13 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A copy the wallet holds of a contract that evolves takes the evolve states the chain's code gives when the catch-up
-        /// brings it in line, within the size of a copy: past it the copy keeps the states it has.
+        /// brings it in line, within the size of a copy of that code; past it the copy goes, rather than keep states the chain
+        /// no longer has (the wallet's transfer rebuilds the code from its copy).
         /// </summary>
         [Theory]
         [InlineData(false)]
         [InlineData(true)]
-        public async Task ACatchUp_GivesAHeldCopyTheChainsEvolveStates_WithinTheSizeOfACopy(bool computed)
+        public async Task ACatchUp_GivesAHeldCopyTheChainsEvolveStates_OrRemovesACopyThatWouldGrowPastItsSize(bool computed)
         {
             LocalOwner();
             var uid = NewUid();
@@ -291,19 +293,108 @@ namespace VerifiedXCore.Tests
                 var source = Source(chain);
                 const string written = "  var description = \"second, evolved\"";
                 Assert.Contains(written, source);
-                var grown = $"  var description = \"{new string('a', 1_024)}\"" + string.Concat(Enumerable.Repeat("\r\n  description = description + description", 8));
+                var grown = $"  var description = \"{new string('a', 1_024)}\"" + string.Concat(Enumerable.Repeat("\r\n  description = description + description", 9));
                 chain = Pack(source.Replace(written, grown));
-                Assert.True(SmartContractMain.SmartContractData.StoredLength(SmartContractMain.GenerateSmartContractInMemory(chain)) > SmartContractMain.SmartContractData.MaxReadCopyBytes);
+                Assert.True(SmartContractMain.SmartContractData.StoredLength(SmartContractMain.GenerateSmartContractInMemory(chain)) > SmartContractMain.SmartContractData.ReadCopyLimit(chain));
             }
             State(uid, chain);
 
             await BringInLine(_owner, uid);
 
+            if (computed)
+            {
+                Assert.Empty(Copies());
+                return;
+            }
             var copy = Assert.Single(Copies());
-            var states = JsonConvert.SerializeObject(copy.Features);
-            Assert.True(SmartContractMain.SmartContractData.StoredLength(copy) <= SmartContractMain.SmartContractData.MaxReadCopyBytes);
-            Assert.Equal(!computed, states.Contains("second, evolved"));
-            Assert.Equal(computed, states.Contains("\"second\""));
+            Assert.Contains("second, evolved", JsonConvert.SerializeObject(copy.Features));
+        }
+
+        private static readonly string[] Words = "amber river silent copper meadow lantern harbor violet canyon ember falcon glacier hollow juniper marble orchid prairie quartz saffron thistle velvet willow zephyr cobalt drift fable garnet heron ivory jasper kestrel lilac mosaic nectar opal pebble quill raven sable tundra umber vesper wren yarrow".Split(' ');
+
+        /// <summary>Prose of <paramref name="chars"/> characters, the same for the same seed.</summary>
+        private static string Prose(int chars, int seed)
+        {
+            var random = new Random(seed);
+            var text = new StringBuilder();
+            while (text.Length < chars) text.Append(Words[random.Next(Words.Length)]).Append(random.Next(10) == 0 ? ". " : " ");
+            return text.ToString(0, chars);
+        }
+
+        /// <summary>
+        /// A collection the node writes itself: 25 evolve states, each with a text they share of <paramref name="shared"/>
+        /// characters and a line of its own, in the state <paramref name="current"/> (none when null).
+        /// </summary>
+        private static string Collection(string uid, int shared, int? current = null)
+        {
+            var body = VbtcTestContracts.BuildContractData(uid, Minter, new List<SmartContractFeatures>
+            {
+                new()
+                {
+                    FeatureName = FeatureName.Evolving,
+                    FeatureFeatures = JArray.FromObject(Enumerable.Range(1, 25).Select(i => new EvolvingFeature
+                    {
+                        EvolutionState = i, Name = $"Stage {i}", Description = Prose(shared, 7) + " " + Prose(80, 100 + i),
+                        Properties = new Dictionary<string, string> { ["level"] = i.ToString(), ["element"] = Words[i % Words.Length] },
+                        SmartContractAsset = new SmartContractAsset { Name = $"stage{i}.png", Location = "", AssetAuthorName = "artist", FileSize = 1000 + i, Extension = ".png" },
+                    }).ToList()),
+                },
+            }, name: "Collection", description: "An evolving collectible");
+            if (current == null) return body;
+            var source = Source(body);
+            var line = source.Split('\n').First(l => l.StartsWith("var EvolutionaryState =", StringComparison.Ordinal)).TrimEnd('\r');
+            return Pack(source.Replace(line, $"var EvolutionaryState = \"{{*{current}}}\""));
+        }
+
+        /// <summary>Whether the node's mint route takes a mint of <paramref name="body"/> (its size check, 30 KiB).</summary>
+        private static bool MintFits(string uid, string body) => TransactionValidatorService.VerifyTXSize(new Transaction
+        {
+            Timestamp = TimeUtil.GetTime(), FromAddress = Minter, ToAddress = Minter, Amount = 0, Fee = 0.0001M, Nonce = 1,
+            TransactionType = TransactionType.NFT_MINT, Hash = new string('a', 64), Signature = new string('s', 200),
+            Data = JsonConvert.SerializeObject(new[] { new { Function = "Mint()", ContractUID = uid, Data = body } }),
+        }, LedgerIntegrityRules.DefaultMaxTxSizeBytes);
+
+        /// <summary>
+        /// A collection whose 25 states share one long text packs into a small mint, and its copy is larger than
+        /// MaxReadCopyBytes: it is kept at the receiver and at a restore, as a copy may take more for more code.
+        /// </summary>
+        [Theory]
+        [InlineData(5_000)]
+        [InlineData(12_000)]
+        public async Task ACollectionSharingALongTextInEachState_IsKept_PastTheLeastLimit(int shared)
+        {
+            var uid = NewUid();
+            var body = Collection(uid, shared);
+            Assert.True(MintFits(uid, body));
+            var stored = SmartContractMain.SmartContractData.StoredLength(SmartContractMain.GenerateSmartContractInMemory(body));
+            _out.WriteLine($"code {body.Length:N0} characters, copy {stored:N0} bytes ({(double)stored / body.Length:N1} a character)");
+            Assert.True(stored > SmartContractMain.SmartContractData.MaxReadCopyBytes);
+            State(uid, body);
+
+            await Receive(Transfer(_owner, uid, body));
+            Assert.Equal(uid, Assert.Single(Copies()).SmartContractUID);
+
+            SmartContractMain.SmartContractData.DeleteSmartContract(uid);
+            await AccountData.RestoreSmartContractsForAddress(_owner);
+            Assert.Equal(uid, Assert.Single(Copies()).SmartContractUID);
+        }
+
+        /// <summary>A large honest copy (kept by an earlier build, or the minter's own) still takes the chain's evolve state at a catch-up.</summary>
+        [Fact]
+        public async Task ACatchUp_GivesALargeHeldCopyTheChainsEvolveState()
+        {
+            LocalOwner();
+            var uid = NewUid();
+            var held = SmartContractMain.GenerateSmartContractInMemory(Collection(uid, 5_000, current: 0));
+            Assert.True(SmartContractMain.SmartContractData.StoredLength(held) > SmartContractMain.SmartContractData.MaxReadCopyBytes);
+            SmartContractMain.SmartContractData.SaveSmartContract(held, null);
+            State(uid, Collection(uid, 5_000, current: 3));
+
+            await BringInLine(_owner, uid);
+
+            var copy = Assert.Single(Copies());
+            var states = JArray.Parse(JsonConvert.SerializeObject(copy.Features))[0]["FeatureFeatures"]!;
+            Assert.Equal(3, (int?)states.FirstOrDefault(x => (bool?)x["IsCurrentState"] == true)?["EvolutionState"]);
         }
 
         // ── The id a copy is kept under ─────────────────────────────────────────────────────────────────────────
@@ -367,6 +458,165 @@ namespace VerifiedXCore.Tests
             Assert.Equal(Minter, copy.MinterAddress);
         }
 
+        // ── Routes that answer about copies ─────────────────────────────────────────────────────────────────────
+
+        [Fact]
+        public async Task AddingAnNftFromTheNetwork_SaysWhetherItsCopyWasKept()
+        {
+            LocalOwner();
+            var controller = new VerifiedXCore.Controllers.SCV1Controller();
+            var computed = NewUid();
+            State(computed, ComputedDescription(computed));
+            var plain = NewUid();
+            State(plain, Plain(plain, "kept"));
+
+            var refused = JObject.Parse(await controller.AddNFTDataFromNetwork(computed));
+            var created = JObject.Parse(await controller.AddNFTDataFromNetwork(plain));
+
+            Assert.False((bool)refused["Success"]!);
+            Assert.True((bool)created["Success"]!, created.ToString());
+            Assert.Equal(plain, Assert.Single(Copies()).SmartContractUID);
+        }
+
+        /// <summary>Copies an earlier build kept large, owned here: what the wallet's list routes hold at once while they answer.</summary>
+        private (List<string> Uids, int Chars) LargeCopiesOwnedHere(int copies)
+        {
+            LocalOwner();
+            const int chars = 4 << 20;
+            var uids = new List<string>();
+            for (var i = 0; i < copies; i++)
+            {
+                var uid = NewUid();
+                State(uid, Plain(uid, name: "Large" + i));
+                var copy = SmartContractMain.GenerateSmartContractInMemory(Plain(uid, name: "Large" + i));
+                copy.Description = new string((char)('a' + i % 26), chars);
+                SmartContractMain.SmartContractData.GetSCs().Insert(copy); // as an earlier build kept it
+                uids.Add(uid);
+            }
+            Assert.Equal(copies, SmartContractMain.SmartContractData.GetSCs().FindAll().Count()); // read once: the store's own page cache is warm
+            return (uids, chars);
+        }
+
+        /// <summary>The most memory (after a full collection each time it is sampled) held while <paramref name="run"/> runs.</summary>
+        private static async Task<(long Held, T Result)> HeldWhile<T>(Func<Task<T>> run)
+        {
+            var baseline = GC.GetTotalMemory(true);
+            long peak = baseline;
+            using var stop = new CancellationTokenSource();
+            var sampler = Task.Run(() => { while (!stop.IsCancellationRequested) peak = Math.Max(peak, GC.GetTotalMemory(true)); });
+            var result = await run();
+            stop.Cancel();
+            await sampler;
+            return (peak - baseline, result);
+        }
+
+        [Theory]
+        [InlineData("all")]
+        [InlineData("not tokens")]
+        [InlineData("search")]
+        public async Task TheListRoutes_HoldOneCopyAtATime_AndStillListEveryContractOwnedHere(string route)
+        {
+            const int copies = 24;
+            var (uids, chars) = LargeCopiesOwnedHere(copies);
+            var controller = new VerifiedXCore.Controllers.SCV1Controller();
+
+            var (held, json) = await HeldWhile(() => route switch
+            {
+                "all" => controller.GetAllSmartContracts(1, ""),
+                "not tokens" => controller.GetAllSmartContracts(pageNumber: 1, excludeToken: false, tokensOnly: false, search: ""),
+                _ => controller.GetAllSmartContracts(1, "large"),
+            });
+
+            _out.WriteLine($"held at most {held / 1e6:N0} MB over {copies} copies of {2.0 * chars / 1e6:N0} MB each");
+            Assert.True(held < 6L * 2 * chars, $"{held}");
+            var answer = JObject.Parse(json);
+            Assert.Equal(copies, (int)answer["Count"]!);
+            var listed = ((JArray)answer["Results"]!).Select(r => (string)r["SmartContractUID"]!).ToList();
+            Assert.Equal(9, listed.Count);
+            Assert.All(listed, uid => Assert.Contains(uid, uids));
+        }
+
+        [Fact]
+        public async Task SearchingTheWalletsCopies_FindsThemByIdNameDescriptionAndWord()
+        {
+            var a = NewUid();
+            var b = NewUid();
+            foreach (var (uid, name, description) in new[] { (a, "Amber Fox", "a red animal"), (b, "Blue Whale", "a large amber sea animal") })
+            {
+                State(uid, Plain(uid, description, name));
+                SmartContractMain.SmartContractData.SaveSmartContract(SmartContractMain.GenerateSmartContractInMemory(Plain(uid, description, name)), null);
+            }
+
+            Assert.Equal(new[] { b }, (await NFTSearchUtility.Search(b.Split(':')[0])).Select(x => x.SmartContractUID));
+            Assert.Equal(new[] { a, b }, (await NFTSearchUtility.Search("amber")).Select(x => x.SmartContractUID));
+            Assert.Equal(new[] { b, b }, (await NFTSearchUtility.Search("whale sea")).Select(x => x.SmartContractUID));
+            Assert.Empty(await NFTSearchUtility.Search("zebra"));
+        }
+
+        [Fact]
+        public async Task TheBalancesRoute_StillShowsATokenOfACopyHeldHere()
+        {
+            LocalOwner();
+            StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = _owner, Balance = 1M, Nonce = 0 });
+            var uid = NewUid();
+            var body = VbtcTestContracts.TokenContractData(uid, Minter, 1_000, decimals: 3, tokenName: "Fixture Token");
+            State(uid, body);
+            SmartContractMain.SmartContractData.SaveSmartContract(SmartContractMain.GenerateSmartContractInMemory(body), null);
+
+            var answer = JObject.Parse(await new VerifiedXCore.Controllers.V2Controller().GetBalances());
+
+            var token = answer.SelectTokens("$..TokenAccounts[*]").Single(t => (string)t["SmartContractUID"]! == uid);
+            Assert.Equal("Fixture Token", (string)token["TokenName"]!);
+            Assert.Equal("FXT", (string)token["TokenTicker"]!);
+            Assert.Equal(3, (int)token["DecimalPlaces"]!);
+        }
+
+        // ── More routes that read chain code into a copy ────────────────────────────────────────────────────────
+
+        [Theory]
+        [InlineData("reserve received transfer")]
+        [InlineData("owner change")]
+        [InlineData("balance pass")]
+        public async Task AContractWhoseCodeGivesAnotherId_IsKeptUnderTheChainsId_OnMoreRoutes(string route)
+        {
+            var uid = NewUid();
+            var body = IdFromTheClock(uid, Array.Empty<DateTime>());
+            switch (route)
+            {
+                case "reserve received transfer":
+                {
+                    var reserve = new ReserveAccount { Address = "xRBX" + Guid.NewGuid().ToString("N")[..30] };
+                    State(uid, body, reserve.Address);
+                    await BlockTransactionValidatorService.ProcessIncomingReserveTransactions(Transfer(reserve.Address, uid, body), reserve, 500);
+                    break;
+                }
+                case "owner change":
+                    State(uid, body);
+                    await BlockTransactionValidatorService.ProcessIncomingTransactions(new Transaction
+                    {
+                        Hash = Guid.NewGuid().ToString("N"), FromAddress = "xSender", ToAddress = _owner, Amount = 0, Fee = 0, Nonce = 0,
+                        Timestamp = TimeUtil.GetTime(), TransactionType = TransactionType.NFT_TX,
+                        Data = JsonConvert.SerializeObject(new { Function = "TokenContractOwnerChange()", ContractUID = uid }),
+                    }, new Account { Address = _owner }, 500);
+                    break;
+                case "balance pass":
+                {
+                    var state = new SmartContractStateTrei { SmartContractUID = uid, ContractData = body, MinterAddress = Minter, OwnerAddress = "xSomeoneElse", IsLocked = false, Nonce = 0 };
+                    VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Append(state, new SmartContractStateTreiTokenizationTX { FromAddress = "+", ToAddress = "xSomeoneElse", Amount = 1M });
+                    VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Append(state, new SmartContractStateTreiTokenizationTX { FromAddress = "xSomeoneElse", ToAddress = _owner, Amount = 0.5M });
+                    SmartContractStateTrei.SaveSmartContract(state);
+                    await AccountData.RestoreSmartContractsForAddress(_owner);
+                    break;
+                }
+                default: throw new ArgumentOutOfRangeException(nameof(route));
+            }
+            var until = DateTime.UtcNow.AddSeconds(20);
+            while (Copies().Count == 0 && DateTime.UtcNow < until) await Task.Delay(50);
+            WaitForBackgroundSaves();
+
+            Assert.Equal(uid, Assert.Single(Copies()).SmartContractUID);
+        }
+
         // ── The pass every start makes ──────────────────────────────────────────────────────────────────────────
 
         [Fact]
@@ -400,9 +650,9 @@ namespace VerifiedXCore.Tests
                 State(uid, Plain(uid));
                 var copy = SmartContractMain.GenerateSmartContractInMemory(Plain(uid));
                 copy.Description = new string((char)('a' + i), chars);
-                SmartContractMain.SmartContractData.SaveSmartContract(copy, null);
+                SmartContractMain.SmartContractData.GetSCs().Insert(copy); // as an earlier build kept it
             }
-            Assert.Equal(copies, SmartContractMain.SmartContractData.GetSCs().Count());
+            Assert.Equal(copies, SmartContractMain.SmartContractData.GetSCs().FindAll().Count()); // read once: the store's own page cache is warm
 
             var baseline = GC.GetTotalMemory(true);
             long peak = baseline;

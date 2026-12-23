@@ -4478,7 +4478,7 @@ namespace VerifiedXCore.Bitcoin.Services
                             continue;
                         }
 
-                        SmartContractMain.SmartContractData.SaveReadCopy(scMain, scState.SmartContractUID);
+                        SmartContractMain.SmartContractData.SaveReadCopy(scMain, scState.SmartContractUID, scState.ContractData);
 
                         if (isLocalOwner)
                         {

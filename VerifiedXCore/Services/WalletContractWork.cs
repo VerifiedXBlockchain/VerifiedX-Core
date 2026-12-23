@@ -193,21 +193,22 @@ namespace VerifiedXCore.Services
                         missing.Add(uid);
                         // Sent here by a reserve account and not final yet: the state's owner is still the sender.
                         if (state.NextOwner == address)
-                            SmartContractMain.SmartContractData.SaveReadCopy(AccountData.ReadForRestore(state.ContractData), uid);
+                            SmartContractMain.SmartContractData.SaveReadCopy(AccountData.ReadForRestore(state.ContractData), uid, state.ContractData);
                     }
                     else if (held.Features?.Exists(f => f.FeatureName == FeatureName.Evolving) == true)
                     {
-                        var evolved = AccountData.ReadForRestore(state.ContractData).Features;
-                        var before = held.Features;
-                        held.Features = evolved;
-                        // Within the size of a copy, as when it was saved: past that the copy keeps the state it has.
-                        if (SmartContractMain.SmartContractData.ReadCopyRefusal(held, uid) is { } why)
-                        {
-                            held.Features = before;
-                            SCLogUtility.Log($"The wallet's copy of contract {uid} keeps its evolve state: {why}.", "WalletContractWork.BringInLineAsync()");
-                        }
-                        else
+                        var sizeBefore = SmartContractMain.SmartContractData.StoredLength(held);
+                        held.Features = AccountData.ReadForRestore(state.ContractData).Features;
+                        // Within the size of a copy of this code, or no larger than the copy was. Past that the copy goes rather
+                        // than keep states the chain no longer has: the wallet's transfer rebuilds the code from its copy.
+                        if (SmartContractMain.SmartContractData.StoredLength(held) <= sizeBefore
+                            || SmartContractMain.SmartContractData.ReadCopyRefusal(held, uid, state.ContractData) is not { } why)
                             SmartContractMain.SmartContractData.UpdateSmartContract(held);
+                        else
+                        {
+                            SmartContractMain.SmartContractData.DeleteSmartContract(uid);
+                            SCLogUtility.Log($"The wallet's copy of contract {uid} is removed, its new evolve states are past its size: {why}.", "WalletContractWork.BringInLineAsync()");
+                        }
                     }
                 }
                 catch (Exception ex)
@@ -241,7 +242,7 @@ namespace VerifiedXCore.Services
                     // Filled from the vault as the chain has it, not from this wallet's copy (held), which can be of another
                     // contract whose code gave this id.
                     if (VerifiedXCore.Bitcoin.Services.VBTCService.ChainVaultForRecord(uid, state.ContractData) is not { } chainVault) return;
-                    if (held == null) SmartContractMain.SmartContractData.SaveReadCopy(contract, uid);
+                    if (held == null) SmartContractMain.SmartContractData.SaveReadCopy(contract, uid, state.ContractData);
                     await VBTCContractV2.SaveSmartContract(chainVault, null, state.OwnerAddress).ConfigureAwait(false);
                 }
                 else if (state.NextOwner == address && contract?.Features?.Exists(f => f.FeatureName == FeatureName.Tokenization) == true)

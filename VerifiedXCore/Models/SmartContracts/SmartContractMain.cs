@@ -51,6 +51,25 @@ namespace VerifiedXCore.Models.SmartContracts
                 return null;
             }
 
+            /// <summary>
+            /// A summary of each copy that <paramref name="keep"/> takes (all when null), read one copy at a time: what the list
+            /// routes and the start pass look at, without every copy's texts held at once, which could be more memory than the
+            /// node has. See <see cref="Summary"/>.
+            /// </summary>
+            public static List<SmartContractMain> GetCopySummaries(Func<SmartContractMain, bool>? keep = null) =>
+                GetSCs().FindAll().Where(sc => keep == null || keep(sc)).Select(Summary).ToList();
+
+            /// <summary>A copy's record id, id, flags and the names of its features, without their texts.</summary>
+            public static SmartContractMain Summary(SmartContractMain sc) => new SmartContractMain
+            {
+                Id = sc.Id,
+                SmartContractUID = sc.SmartContractUID,
+                IsMinter = sc.IsMinter,
+                IsPublished = sc.IsPublished,
+                IsToken = sc.IsToken,
+                Features = sc.Features?.Where(f => f != null).Select(f => new SmartContractFeatures { FeatureName = f.FeatureName }).ToList(),
+            };
+
             public static SmartContractMain? GetSmartContract(string smartContractUID)
             {
                 var scs = GetSCs();
@@ -150,22 +169,41 @@ namespace VerifiedXCore.Models.SmartContracts
             }
 
             /// <summary>
-            /// The most a wallet's copy of a contract read from code the chain holds takes as stored, in bytes: six times the largest
-            /// kind of contract the node writes itself (a royalty, 25 evolve states and 25 assets), room for names and descriptions
-            /// of tens of thousands of characters. Code can compute texts of any length; past this the copy is not kept, and the
-            /// contract on the chain is untouched. A contract the chain reads as a vault is kept at any size.
+            /// The least a wallet's copy of a contract read from code the chain holds may take as stored, in bytes, whatever the
+            /// size of that code: six times the largest kind of contract the node writes itself (a royalty, 25 evolve states and
+            /// 25 assets). See <see cref="ReadCopyLimit"/>.
             /// </summary>
             public const int MaxReadCopyBytes = 128 * 1024;
 
-            /// <summary>Why a copy read from code the chain holds under <paramref name="chainUid"/> is not kept, or null.</summary>
-            internal static string? ReadCopyRefusal(SmartContractMain copy, string chainUid)
+            /// <summary>
+            /// The bytes a copy may take for each character of the code it was read from, past <see cref="MaxReadCopyBytes"/>.
+            /// Code the node writes holds its texts as they are, but packed code holds a text repeated in each evolve state in a
+            /// few characters: each 258 bytes repeated cost the packing two or three, about 40 bytes of copy for each character
+            /// of code at the most (25 states sharing a 5,000-character text take 14). Code that computes its texts takes far
+            /// more, and that is what this bounds.
+            /// </summary>
+            public const int ReadCopyBytesPerCodeChar = 64;
+
+            /// <summary>
+            /// The most a copy read from <paramref name="code"/> may take as stored: <see cref="MaxReadCopyBytes"/>, or
+            /// <see cref="ReadCopyBytesPerCodeChar"/> for each character of the code when that is more. What a copy takes grows
+            /// with what the code took to send, not with what it computes.
+            /// </summary>
+            public static long ReadCopyLimit(string? code) => Math.Max(MaxReadCopyBytes, (long)ReadCopyBytesPerCodeChar * (code?.Length ?? 0));
+
+            /// <summary>
+            /// Why a copy read from <paramref name="code"/>, which the chain holds under <paramref name="chainUid"/>, is not kept, or
+            /// null: past <see cref="ReadCopyLimit"/>, unless the chain reads the contract as a vault.
+            /// </summary>
+            internal static string? ReadCopyRefusal(SmartContractMain copy, string chainUid, string? code)
             {
                 long stored;
                 try { stored = StoredLength(copy); }
                 catch (Exception ex) { return $"its size could not be measured: {ex.Message}"; }
-                if (stored <= MaxReadCopyBytes) return null;
+                var limit = ReadCopyLimit(code);
+                if (stored <= limit) return null;
                 if (VerifiedXCore.Bitcoin.Services.VBTCService.ChainVaultForRecord(chainUid) != null) return null;
-                return $"it takes {stored} bytes, more than the {MaxReadCopyBytes} a copy of a contract may take";
+                return $"it takes {stored} bytes, more than the {limit} a copy of this contract's code may take";
             }
 
             /// <summary>
@@ -192,13 +230,14 @@ namespace VerifiedXCore.Models.SmartContracts
             /// <summary>
             /// Keeps the wallet's copy of the contract the chain holds under <paramref name="chainUid"/>, read from its code: under
             /// that id, whatever id the code gives (code that reads the clock can give another at each read, and a copy under one
-            /// of those would never be found again), and only within <see cref="MaxReadCopyBytes"/>
-            /// (<see cref="ReadCopyRefusal"/>). False when it is not kept; a copy already there under the id stays as it is.
+            /// of those would never be found again), and only within <see cref="ReadCopyLimit"/> of <paramref name="code"/>, the
+            /// code it was read from (<see cref="ReadCopyRefusal"/>). False when it is not kept; a copy already there under the id
+            /// stays as it is.
             /// </summary>
-            public static bool SaveReadCopy(SmartContractMain scMain, string chainUid, string? scText = null)
+            public static bool SaveReadCopy(SmartContractMain scMain, string chainUid, string? code, string? scText = null)
             {
                 scMain.SmartContractUID = chainUid;
-                if (ReadCopyRefusal(scMain, chainUid) is { } why)
+                if (ReadCopyRefusal(scMain, chainUid, code) is { } why)
                 {
                     SCLogUtility.Log($"The wallet keeps no copy of contract {chainUid}: {why}.", "SmartContractMain.SaveReadCopy()");
                     return false;
@@ -284,7 +323,19 @@ namespace VerifiedXCore.Models.SmartContracts
             /// transaction's for it; the copy is then kept as <see cref="SaveReadCopy"/> keeps it.</remarks>
             public static void CreateSmartContract(string scText, bool alreadyDecoded = false, string? chainUid = null) => VerifiedXCore.Utilities.SafeTask.Forget(VerifiedXCore.Data.DbBackgroundWork.RunAsync(() => CreateSmartContractAsync(scText, alreadyDecoded, chainUid)), "SmartContractData.CreateSmartContract");
 
-            private static async Task CreateSmartContractAsync(string scText, bool alreadyDecoded, string? chainUid)
+            /// <summary>
+            /// As <see cref="CreateSmartContract"/> with the chain's id, for a caller that answers whether the copy was kept: true
+            /// only when it was saved (or one was there already).
+            /// </summary>
+            public static async Task<bool> CreateReadCopyAsync(string scText, string chainUid)
+            {
+                var kept = false;
+                var ran = await VerifiedXCore.Data.DbBackgroundWork.RunAsync(async () => kept = await CreateSmartContractAsync(scText, false, chainUid));
+                return ran && kept;
+            }
+
+            /// <returns>Whether a copy was saved.</returns>
+            private static async Task<bool> CreateSmartContractAsync(string scText, bool alreadyDecoded, string? chainUid)
             {
                 try
                 {
@@ -293,7 +344,7 @@ namespace VerifiedXCore.Models.SmartContracts
                     if (VerifiedXCore.Services.LedgerIntegrityRules.ContractBodyReadRefusal(scText, alreadyDecoded, out var textFromByte) is { } refusal)
                     {
                         SCLogUtility.Log($"Refused to save a contract: {refusal}", "SmartContractMain.CreateSmartContractAsync()");
-                        return;
+                        return false;
                     }
                     CreateForTests?.Invoke(textFromByte!);
 
@@ -600,23 +651,25 @@ namespace VerifiedXCore.Models.SmartContracts
                     if (chainUid != null)
                     {
                         smartContractMain.SmartContractUID = chainUid; // the local text names the id the copy is kept under
-                        if (ReadCopyRefusal(smartContractMain, chainUid) is { } why)
+                        if (ReadCopyRefusal(smartContractMain, chainUid, scText) is { } why)
                         {
                             SCLogUtility.Log($"The wallet keeps no copy of contract {chainUid}: {why}.", "SmartContractMain.CreateSmartContractAsync()");
-                            return;
+                            return false;
                         }
                     }
                     var result = await SmartContractWriterService.WriteSmartContractFromTX(smartContractMain);
-                    if (chainUid != null) SaveReadCopy(result.Item2, chainUid, result.Item1);
-                    else SaveSmartContract(result.Item2, result.Item1);
+                    if (chainUid != null) return SaveReadCopy(result.Item2, chainUid, scText, result.Item1);
+                    SaveSmartContract(result.Item2, result.Item1);
+                    return true;
                 }
                 catch (Exception ex) when (ex is VerifiedXCore.Trillium.ContractReadLimitException or global::Trillium.CodeAnalysis.EvaluationLimitException)
                 {
                     SCLogUtility.Log($"A contract was not saved, reading it takes too much: {ex.Message}", "SmartContractMain.CreateSmartContractAsync()");
+                    return false;
                 }
                 catch (Exception ex)
                 {
-
+                    return false;
                 }
             }
         }

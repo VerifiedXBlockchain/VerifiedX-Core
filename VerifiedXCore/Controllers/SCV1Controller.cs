@@ -145,9 +145,7 @@ namespace VerifiedXCore.Controllers
                 }
                 else
                 {
-                    scs = SmartContractMain.SmartContractData.GetSCs()
-                   .FindAll()
-                   .ToList();
+                    scs = SmartContractMain.SmartContractData.GetCopySummaries(); // ids only: the results are read from the state
                 }
 
                 var scStateTrei = SmartContractStateTrei.GetSCST();
@@ -256,10 +254,9 @@ namespace VerifiedXCore.Controllers
                 {
                     //LiteDB.LiteException: 'Any/All requires simple parameter on left side. Eg: `
                     //x => x.Phones.Select(p => p.Number).Any(n => n > 5)`'
-                    scs = SmartContractMain.SmartContractData.GetSCs()
-                    .Find(x => x.Features == null ||
-                        !x.Features.Where(y => y != null && (y.FeatureName == FeatureName.Tokenization || y.FeatureName == FeatureName.TokenizationV2)).Any())
-                    .ToList();
+                    // Ids only: the results are read from the state.
+                    scs = SmartContractMain.SmartContractData.GetCopySummaries(x => x.Features == null ||
+                        !x.Features.Where(y => y != null && (y.FeatureName == FeatureName.Tokenization || y.FeatureName == FeatureName.TokenizationV2)).Any());
                 }
 
                 var scStateTrei = SmartContractStateTrei.GetSCST();
@@ -375,9 +372,9 @@ namespace VerifiedXCore.Controllers
                 }
                 else
                 {
-                    scs = SmartContractMain.SmartContractData.GetSCs().Find(x => x.IsMinter == true)
-                    .Where(x => x.Features != null && x.Features.Any(y => y.FeatureName == FeatureName.Evolving))
-                    .ToList();
+                    // Ids only: the results are read from the state.
+                    scs = SmartContractMain.SmartContractData.GetCopySummaries(x => x.IsMinter == true
+                        && x.Features != null && x.Features.Any(y => y != null && y.FeatureName == FeatureName.Evolving));
                 }
 
 
@@ -1239,14 +1236,16 @@ namespace VerifiedXCore.Controllers
             var sc = SmartContractMain.SmartContractData.GetSmartContract(scUID);
             if (sc == null)
             {
-                var transferTask = Task.Run(() => { SmartContractMain.SmartContractData.CreateSmartContract(scState.ContractData, chainUid: scUID); });
-                bool isCompletedSuccessfully = transferTask.Wait(TimeSpan.FromMilliseconds(Globals.NFTTimeout * 1000));
-
-                if (!isCompletedSuccessfully)
+                var create = SmartContractMain.SmartContractData.CreateReadCopyAsync(scState.ContractData, scUID);
+                if (await Task.WhenAny(create, Task.Delay(TimeSpan.FromSeconds(Globals.NFTTimeout))) != create)
                 {
                     SCLogUtility.Log("Failed to decompile smart contract for transfer in time.", "SCV1Controller.AddNFTDataFromNetwork()");
                     return JsonConvert.SerializeObject(new { Success = false, Message = $"NFT was not created. Failed to decompile smart contract." });
                 }
+
+                // The answer says what was saved: a body that does not read, or whose copy would be past its size, leaves none.
+                if (!await create)
+                    return JsonConvert.SerializeObject(new { Success = false, Message = $"NFT was not created. Its contract could not be read, or it computes more text than a wallet copy keeps." });
 
                 return JsonConvert.SerializeObject(new { Success = true, Message = $"NFT Created." });
             }
