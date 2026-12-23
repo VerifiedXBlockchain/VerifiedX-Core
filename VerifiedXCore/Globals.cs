@@ -1853,8 +1853,8 @@ namespace VerifiedXCore
         public const long SeatReturnsUnpacedTestnetHeight = long.MaxValue;
         /// <summary>
         /// From this height a reserve's Recover() may name the tokens to bring first and the entries of a full recovery address
-        /// that go onto the reserve's row to make room for them, signed by the recovery key (Services.RecoveryTokens).
-        /// Unset (long.MaxValue) on mainnet and testnet.
+        /// that go onto the reserve's row to make room for them, signed by the recovery key (Services.RecoveryTokens). No debit
+        /// or credit of an entry it names shares its block (SameBlockDebitGuard). Unset (long.MaxValue) on mainnet and testnet.
         /// </summary>
         public static long RecoveryTokensNamedHeight = long.MaxValue;
         public const long RecoveryTokensNamedTestnetHeight = long.MaxValue;

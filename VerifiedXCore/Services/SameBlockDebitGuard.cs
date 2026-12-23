@@ -324,8 +324,35 @@ namespace VerifiedXCore.Services
             internal HashSet<string> Swept { get; } = new(StringComparer.Ordinal);
             /// <summary>Reserves with a Register() already in this block (from PathAuditRulesHeight).</summary>
             internal HashSet<string> Registered { get; } = new(StringComparer.Ordinal);
-            /// <summary>The token entries this block's recoveries may take off their recovery addresses (RecoveryTokens.Leaving).</summary>
+            /// <summary>The token entries this block's recoveries may take off a row (RecoveryTokens.Leaving).</summary>
             internal HashSet<DebitKey> Leaving { get; } = new();
+            /// <summary>The same entries by the row that holds them (<see cref="OnItsRow"/>), as a credit finds it.</summary>
+            private readonly HashSet<DebitKey> _leavingRows = new();
+            /// <summary>The token entries this block's transfers and mints credit (TokenCredit), by row.</summary>
+            private readonly HashSet<DebitKey> _tokenCredits = new();
+            private readonly Dictionary<string, string> _rowKeys = new(StringComparer.Ordinal);
+
+            /// <summary>
+            /// A token entry with its holder named as the account row does. The apply and the room check find a row through the
+            /// store's collation, which ignores case, and two valid addresses may differ in case alone: they are one row. An
+            /// address with no row yet stands for itself. Each address is looked up once for the block.
+            /// </summary>
+            private DebitKey OnItsRow(DebitKey entry)
+            {
+                if (!_rowKeys.TryGetValue(entry.Holder, out var row))
+                    _rowKeys[entry.Holder] = row = StateData.GetSpecificAccountStateTrei(entry.Holder)?.Key ?? entry.Holder;
+                return entry with { Holder = row };
+            }
+
+            internal void AddLeaving(List<DebitKey> entries)
+            {
+                Leaving.UnionWith(entries);
+                _leavingRows.UnionWith(entries.Select(OnItsRow));
+            }
+
+            internal void AddTokenCredit(DebitKey? entry) { if (entry.HasValue) _tokenCredits.Add(OnItsRow(entry.Value)); }
+            internal bool IsCredited(DebitKey entry) => _tokenCredits.Count > 0 && _tokenCredits.Contains(OnItsRow(entry));
+            internal bool LeavesTheRow(DebitKey entry) => _leavingRows.Count > 0 && _leavingRows.Contains(OnItsRow(entry));
             /// <summary>What the block's pool unlocks credit each vBTC V2 holder so far (from Globals.VaultRemainderMinimumHeight).</summary>
             internal Dictionary<DebitKey, decimal> Credited { get; } = new();
             private readonly Dictionary<DebitKey, decimal?> _balances = new();
@@ -453,12 +480,18 @@ namespace VerifiedXCore.Services
             if (isSweep && state.Senders.Contains(sender))
                 return (false, $"{ReasonPrefix}: Recover() must be the only transaction from {sender} in its block.");
 
-            // A token entry a Recover() may take off its recovery address, and a debit of that entry, do not share a block,
+            // A token entry a Recover() may take off a row, and a debit or a credit of that entry, do not share a block,
             // whichever comes first (RecoveryTokens.Leaving). Not among this transaction's debits: they are not its sender's, and
             // each would count as a contract it names. The ids are exact, as those of the debits are (NEW-10).
             var leaving = facts?.Leaving ?? RecoveryTokens.Leaving(tx, state.BlockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1));
             if (leaving.FirstOrDefault(state.Spent.ContainsKey) is { ContractUid: not null } spentHere)
                 return (false, $"{ReasonPrefix}: {spentHere.Holder} debits token {spentHere.ContractUid} in this block, which Recover() names to leave it.");
+            if (leaving.FirstOrDefault(state.IsCredited) is { ContractUid: not null } creditedHere)
+                return (false, $"{ReasonPrefix}: {creditedHere.Holder} is credited token {creditedHere.ContractUid} in this block, which Recover() names to leave it.");
+            // Not read from a pending transaction's facts: those are of this sender's own, and a Recover() shares a block with none of them.
+            var tokenCredit = facts == null ? TokenCredit(tx, state.BlockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1)) : null;
+            if (tokenCredit is { } entry && state.LeavesTheRow(entry))
+                return (false, $"{ReasonPrefix}: a Recover() in this block names token {entry.ContractUid} to leave {entry.Holder}; no credit of it may share the block.");
 
             // A reserve registers its recovery account once: the check reads committed state, so two Register() of one
             // reserve in a block both passed and the last applied replaced the first's recovery account. From the
@@ -497,7 +530,8 @@ namespace VerifiedXCore.Services
             if (debits.Count == 0)
             {
                 AddCredits(state, credits);
-                state.Leaving.UnionWith(leaving);
+                state.AddLeaving(leaving);
+                state.AddTokenCredit(tokenCredit);
                 state.Senders.Add(sender);
                 if (isSweep) state.Swept.Add(sender);
                 if (isRegister) state.Registered.Add(sender);
@@ -554,11 +588,31 @@ namespace VerifiedXCore.Services
                 state.Count[key] = count;
             }
             AddCredits(state, credits);
-            state.Leaving.UnionWith(leaving);
+            state.AddLeaving(leaving);
+            state.AddTokenCredit(tokenCredit);
             state.Senders.Add(sender);
             if (isSweep) state.Swept.Add(sender);
             if (isRegister) state.Registered.Add(sender);
             return (true, "");
+        }
+
+        /// <summary>
+        /// The token entry a transaction's apply credits, read as the apply reads it (StateData.TokenTransfer and TokenMint): a
+        /// transfer's payee's, a mint's owner's. From the height a recovery names tokens (RecoveryTokens.Active); null below it and
+        /// for every other transaction (a token deploy credits a contract no row holds yet).
+        /// </summary>
+        private static DebitKey? TokenCredit(Transaction tx, long height)
+        {
+            if (!RecoveryTokens.Active(height) || !IsFunctionDispatchType(tx.TransactionType) || string.IsNullOrEmpty(tx.Data)) return null;
+            var payee = LedgerIntegrityRules.DispatchedCall(tx.Data, height).Function switch { "TokenTransfer()" => "ToAddress", "TokenMint()" => "FromAddress", _ => null };
+            if (payee == null) return null;
+            try
+            {
+                var data = ConsensusData.ParseObject(tx.Data, height);
+                return data["ContractUID"]?.ToObject<string?>() is { Length: > 0 } uid && data[payee]?.ToObject<string?>() is { Length: > 0 } holder
+                    ? new DebitKey(LedgerKind.Token, uid, holder) : null;
+            }
+            catch (Exception ex) when (ex is JsonException or ArgumentException or FormatException or InvalidCastException) { return null; }   // refused by VerifyTX
         }
 
         /// <summary>
@@ -679,10 +733,15 @@ namespace VerifiedXCore.Services
         /// Block proposal: keeps transactions in order, dropping one that would overspend together with that sender's
         /// later transactions (so the proposal has no nonce gap). A dropped transaction stays in the mempool for a later
         /// block, where it is re-checked against the new committed balance.
+        /// <para>A recovery that names tokens keeps its place: a debit or credit of an entry it names waits for a later block,
+        /// whichever comes first, so that what others send to its two addresses does not put the recovery off.</para>
         /// </summary>
         public static List<Transaction> DropSameBlockOverspends(List<Transaction> approved, State? state = null)
         {
             state ??= State.ForPolicy();
+            var judgedAt = state.BlockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1);
+            foreach (var tx in approved)
+                state.AddLeaving(RecoveryTokens.Leaving(tx, judgedAt));
             var blockedSenders = new HashSet<string>(StringComparer.Ordinal);
             var result = new List<Transaction>();
             foreach (var tx in approved)
