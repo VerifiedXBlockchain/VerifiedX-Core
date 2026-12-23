@@ -383,6 +383,28 @@ namespace VerifiedXCore.Tests
             Assert.True(InPool(live));
         }
 
+        /// <summary>A CallBack() whose payment settled before the upkeep ran (its row Confirmed, no longer Pending) goes too.</summary>
+        [Theory]
+        [InlineData(ReserveTransactionStatus.Confirmed)]
+        [InlineData(ReserveTransactionStatus.CalledBack)]
+        public async Task ThePoolsUpkeep_RemovesACallBackOfAPaymentNoLongerPending(ReserveTransactionStatus finished)
+        {
+            var callBack = CallBackOfAPaymentSettlingAt(TimeUtil.GetTime() + 600);
+            Assert.True(await PeerTakes(callBack));
+            var live = CallBackOfAPaymentSettlingAt(TimeUtil.GetTime() + 600, nonce: 1);
+            Pooled(live);
+            var hash = (string)Newtonsoft.Json.Linq.JObject.Parse(callBack.Data)["Hash"]!;
+            var row = ReserveTransactions.GetTransactions(hash)!;
+            row.ReserveTransactionStatus = finished; // the payment settles (or is called back) before the upkeep runs
+            Assert.True(ReserveTransactions.GetReserveTransactionsDb()!.UpdateSafe(row));
+            Assert.Equal(finished, ReserveTransactions.GetTransactions(hash)!.ReserveTransactionStatus);
+
+            await StartupService.ClearStaleMempool();
+
+            Assert.False(InPool(callBack));
+            Assert.True(InPool(live));
+        }
+
         [Fact]
         public void AWithdrawalRequestThisNodeHolds_KeepsTheLastMinutesOfItsHour()
         {

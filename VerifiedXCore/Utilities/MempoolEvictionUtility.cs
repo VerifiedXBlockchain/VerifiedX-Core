@@ -230,13 +230,14 @@ namespace VerifiedXCore.Utilities
         /// to enter the pool, or null.
         /// </summary>
         internal static string? CallBackNearExpiryRefusal(Transaction tx) =>
-            CallBackDeadline(tx) is { } settles && settles - TimeUtil.GetTime() < ExpiryAdmissionMarginSeconds
+            CallBackDeadline(tx) is { } settles && settles < TimeUtil.GetTime() + ExpiryAdmissionMarginSeconds
                 ? $"CallBack() of a payment that settles at {settles} has less than {ExpiryAdmissionMarginSeconds} seconds left."
                 : null;
 
         /// <summary>
         /// When the payment a reserve's CallBack() names settles (its pending reserve row's ConfirmTimestamp), after which the
-        /// CallBack() can no longer be valid; null for any other transaction, or one validation refuses for want of such a row.
+        /// CallBack() can no longer be valid; long.MinValue when the payment is no longer pending (it settled, or was called back
+        /// or recovered); null for any other transaction, or one validation refuses for want of such a row.
         /// </summary>
         internal static long? CallBackDeadline(Transaction tx)
         {
@@ -254,7 +255,9 @@ namespace VerifiedXCore.Utilities
             }
             if (string.IsNullOrEmpty(hash)) return null;
             var row = ReserveTransactions.GetTransactions(hash);
-            return row?.ReserveTransactionStatus == ReserveTransactionStatus.Pending ? row.ConfirmTimestamp : null;
+            if (row == null) return null;
+            // A payment no longer pending (settled, called back or recovered) can no longer be called back: its time has passed.
+            return row.ReserveTransactionStatus == ReserveTransactionStatus.Pending ? row.ConfirmTimestamp : long.MinValue;
         }
 
         /// <summary>
