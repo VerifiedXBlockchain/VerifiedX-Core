@@ -605,6 +605,18 @@ namespace VerifiedXCore.Tests
             foreach (var coll in new[] { CheckpointAccumulator.ElementsCollection, CheckpointAccumulator.FoldsCollection })
                 Assert.StartsWith("INDEX SEEK(_id =", Plan(DbContext.DB_BtcAttest, coll, "_id = @0", "x"));
             Assert.StartsWith("INDEX SEEK(Fold =", Plan(DbContext.DB_BtcAttest, CheckpointAccumulator.UndoCollection, "Fold = @0", 1));
+            Assert.StartsWith("INDEX SEEK(Height =", Plan(DbContext.DB, DbContext.RSRV_BLOCKS, "Height = @0", 5L));   // a fold's block, looked up
+
+            // And in the next epoch, once the first one's folds were taken in, and after a wipe of the chain-derived state.
+            Checkpoint(Gate + 10);
+            At(Gate + 11, () => { var a = Account("xA003"); a.Nonce = 10; StateData.GetAccountStateTrei().UpdateSafe(a); });
+            CheckpointCommitment.OnBlockStart(new Block { Height = Gate + 12 });
+            Assert.StartsWith("INDEX SEEK(Fold =", Plan(DbContext.DB_BtcAttest, CheckpointAccumulator.UndoCollection, "Fold = @0", 1));
+            VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.WipeAll();
+            Checkpoint(Gate + 20);
+            At(Gate + 21, () => { var a = Account("xA003"); a.Nonce = 11; StateData.GetAccountStateTrei().UpdateSafe(a); });
+            CheckpointCommitment.OnBlockStart(new Block { Height = Gate + 22 });
+            Assert.StartsWith("INDEX SEEK(Fold =", Plan(DbContext.DB_BtcAttest, CheckpointAccumulator.UndoCollection, "Fold = @0", 1));
         }
 
         /// <summary>
@@ -931,14 +943,49 @@ namespace VerifiedXCore.Tests
             At(Gate + 7, () => StateData.GetAccountStateTrei().InsertBulkSafe(Enumerable.Range(0, 350).Select(i => new AccountStateTrei { Key = $"xPartOf{i:D3}", Balance = 1M }).ToList()));
             for (var b = 8; b <= 9; b++)
             {
-                var folded = CheckpointAccumulator.KeysFoldedForTests;
+                var (folded, chosen) = (CheckpointAccumulator.KeysFoldedForTests, CheckpointAccumulator.RowsChosenFromForTests);
                 CheckpointCommitment.OnBlockStart(new Block { Height = Gate + b });
                 Assert.Equal(100, CheckpointAccumulator.KeysFoldedForTests - folded);
+                // To choose, each fold reads the height's rows again (there is no index to start inside it): one height's rows.
+                Assert.Equal(350, CheckpointAccumulator.RowsChosenFromForTests - chosen);
                 Assert.Equal((Gate + 6, Gate + 7), (CheckpointAccumulator.FoldedToForTests()!.Value.To, CheckpointAccumulator.FoldedToForTests()!.Value.PartialHeight));
             }
-            var read = CheckpointAccumulator.KeysReadForTests;
+            var (read, listed) = (CheckpointAccumulator.KeysReadForTests, CheckpointAccumulator.RowsListedForTests);
             Checkpoint(Gate + 10);
             Assert.InRange(CheckpointAccumulator.KeysReadForTests - read, 150, 150 + 20);       // the 150 left, and a bucket's share
+            Assert.Equal(350, CheckpointAccumulator.RowsListedForTests - listed);                 // the height's rows listed once
+        }
+
+        /// <summary>
+        /// The checkpoint does not walk its epoch's folds: they are left, and the next epoch's folds delete them a part at a time
+        /// (at most twice the budget's entries a fold), all gone well within the next epoch.
+        /// </summary>
+        [Fact]
+        public void AnEpochsFolds_AreDeletedAPartAtATimeByTheNextEpochsFolds_NotByItsCheckpoint()
+        {
+            CheckpointAccumulator.FoldBudget = 50;
+            Checkpoint(Gate);
+            for (var b = 1; b <= 9; b++)
+            {
+                CheckpointCommitment.OnBlockStart(new Block { Height = Gate + b });
+                var height = Gate + b;
+                At(height, () => StateData.GetAccountStateTrei().InsertBulkSafe(Enumerable.Range(0, 50).Select(i => new AccountStateTrei { Key = $"xOld{height}_{i:D2}", Balance = 1M }).ToList()));
+            }
+            var undo = DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.UndoCollection);
+            var entries = undo.Count();
+            Assert.Equal(8 * 50, entries);                                       // the folds of blocks Gate + 1 to Gate + 8
+            var deleted = CheckpointAccumulator.StaleEntriesDeletedForTests;
+            Checkpoint(Gate + 10);
+            Assert.Equal(deleted, CheckpointAccumulator.StaleEntriesDeletedForTests);
+            Assert.Equal(entries, undo.Count());                                  // the checkpoint left them
+            for (var b = 11; b <= 15; b++)
+            {
+                var before = CheckpointAccumulator.StaleEntriesDeletedForTests;
+                CheckpointCommitment.OnBlockStart(new Block { Height = Gate + b });
+                Assert.InRange(CheckpointAccumulator.StaleEntriesDeletedForTests - before, 0, 2 * 50);
+            }
+            Assert.Equal(0, undo.Count());                                        // the next epoch's blocks wrote nothing
+            Assert.All(DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.FoldsCollection).FindAll(), f => Assert.Equal(Gate + 10, f["Base"].AsInt64));
         }
 
         /// <summary>A store of its own, with the rows the constructor writes.</summary>

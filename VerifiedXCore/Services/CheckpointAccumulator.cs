@@ -50,8 +50,9 @@ namespace VerifiedXCore.Services
         internal static long FoldsForTests;
         internal static long KeysFoldedForTests;
         internal static long FoldsTakenInForTests;
-        /// <summary>Test seam: the rows a fold read to choose its keys.</summary>
+        /// <summary>Test seams: the rows a fold read to choose its keys; the rows a checkpoint's update read to list its keys.</summary>
         internal static long RowsChosenFromForTests;
+        internal static long RowsListedForTests;
         internal static Action? FoldStepForTests;
         /// <summary>The kept elements are read again in this many buckets, one a checkpoint.</summary>
         public const int Buckets = 1024;
@@ -85,6 +86,13 @@ namespace VerifiedXCore.Services
         private static ILiteCollection<BsonDocument> Meta(LiteDatabase db) => db.GetCollection(MetaCollection);
         private static ILiteCollection<BsonDocument> Removed(LiteDatabase db) => db.GetCollection(RemovedCollection);
         private static ILiteCollection<BsonDocument> Folds(LiteDatabase db) => db.GetCollection(FoldsCollection);
+
+        /// <summary>A collection dropped: the indexes made sure of on it are made sure of again when it is next used.</summary>
+        private static void Dropped(LiteDatabase db, string coll)
+        {
+            db.DropCollection(coll);
+            if (IndexedSources.TryGetValue(db, out var done)) lock (done) done.Remove(coll);
+        }
         private static ILiteCollection<BsonDocument> UndoEntries(LiteDatabase db)
         {
             var collection = db.GetCollection(UndoCollection);
@@ -418,7 +426,16 @@ namespace VerifiedXCore.Services
             ["Count"] = count,
         };
 
-        private static string BlockHashAt(long height) => BlockchainData.GetBlockByHeight(height)?.Hash ?? "";
+        /// <summary>The hash of the block stored at a height, the index on the height made sure of once a store (see Source).</summary>
+        private static string BlockHashAt(long height)
+        {
+            if (DbContext.DB is { } db)
+            {
+                var done = IndexedSources.GetOrCreateValue(db);
+                lock (done) { if (done.Add(DbContext.RSRV_BLOCKS)) db.GetCollection<Models.Block>(DbContext.RSRV_BLOCKS).EnsureIndex(x => x.Height); }
+            }
+            return BlockchainData.GetBlockByHeight(height)?.Hash ?? "";
+        }
 
         /// <summary>Why the kept value cannot be brought to <paramref name="checkpoint"/> from where it is, or null.</summary>
         private static string? NotUsable(BsonDocument? meta, long checkpoint)
@@ -546,7 +563,7 @@ namespace VerifiedXCore.Services
                     var seen = new HashSet<string>(StringComparer.Ordinal);
                     var collation = sdb.Collation;
                     var folded = partial is { } at ? FoldedAt(at, tag, collation) : (_ => false);
-                    var keys = coll.Find(WrittenAbove(through)).Where(doc => !folded(doc)).Select(doc => KeyOf(doc, tag)).ToList() // the keys, not the rows
+                    var keys = coll.Find(WrittenAbove(through)).Where(doc => { RowsListedForTests++; return !folded(doc); }).Select(doc => KeyOf(doc, tag)).ToList() // the keys, not the rows
                         .Where(key => seen.Add(CheckpointCommitment.Canonical(key))).ToList();
                     var (read, olds, nows) = ReadKeys(d, sdb, coll, tag, keys, defaults, count);
                     var (pn, pd) = Products(read, olds, nows);
@@ -595,14 +612,21 @@ namespace VerifiedXCore.Services
             }
 
             meta["Count"] = count;
+            // The epoch's folds are now of an older kept value: deleted a part at a time by the folds that follow.
             var result = Finish(d, meta, num, den, checkpoint);
-            ClearFolds(d);                    // a stop before this leaves folds of an older checkpoint, which are then not taken back
+            Meta(d).Delete(3);
             return result;
         }
 
         // ── Folded through the epoch ─────────────────────────────────────────────────────────────
 
-        private static BsonDocument? LastFold(LiteDatabase d) => Folds(d).FindAll().OrderByDescending(f => f["_id"].AsInt32).FirstOrDefault();
+        /// <summary>The folds made from the kept value as it is now (its checkpoint and block), earliest first.</summary>
+        private static List<BsonDocument> CurrentFolds(LiteDatabase d, BsonDocument meta) => Folds(d).FindAll()
+            .Where(f => f["Base"].AsInt64 == meta["Through"].AsInt64 && f["BaseHash"].AsString == meta["ThroughHash"].AsString)
+            .OrderBy(f => f["_id"].AsInt32).ToList();
+
+        private static BsonDocument? LastFold(LiteDatabase d) =>
+            Meta(d).FindById(1) is { } meta ? CurrentFolds(d, meta).LastOrDefault() : null;
 
         /// <summary>Where a fold stopped inside a height (the last set of keys it took there), or null when it took its height whole.</summary>
         private static (long Height, string Tag, BsonValue Key)? PartialOf(BsonDocument fold) =>
@@ -620,12 +644,42 @@ namespace VerifiedXCore.Services
                 && (mine < theirs || (mine == theirs && collation.Compare(KeyOf(doc, tag), at.Key) <= 0));
         }
 
-        /// <summary>Drops the epoch's folds and what would take them back: once a checkpoint has their elements, or with the rest.</summary>
-        private static void ClearFolds(LiteDatabase d)
+        /// <summary>Test seam: the entries of earlier epochs' folds deleted.</summary>
+        internal static long StaleEntriesDeletedForTests;
+
+        /// <summary>
+        /// The folds of an earlier epoch, which its checkpoint took in, and the elements they kept, are deleted a part at a time:
+        /// at most twice the fold budget's entries at each fold, oldest first, so that the checkpoint's block does not walk them.
+        /// Each fold makes at most the budget's entries, so the parts keep up with them. The folds stay until their entries are
+        /// gone; none of them is read again (they were made from another kept value).
+        /// </summary>
+        private static void DeleteStaleFolds(LiteDatabase d, long through, string throughHash)
         {
-            d.DropCollection(UndoCollection);
-            d.DropCollection(FoldsCollection);
-            Meta(d).Delete(3);
+            var stale = Folds(d).FindAll().Where(f => f["Base"].AsInt64 != through || f["BaseHash"].AsString != throughHash)
+                .Select(f => f["_id"].AsInt32).OrderBy(x => x).ToList();
+            if (stale.Count == 0) return;
+            var undo = UndoEntries(d);
+            var left = 2 * FoldBudget;
+            var began = d.BeginTrans();
+            try
+            {
+                foreach (var seq in stale)
+                {
+                    var asked = left;
+                    var entries = undo.Find(BsonExpression.Create("Fold = @0", seq), limit: asked).Select(e => e["_id"]).ToList();
+                    foreach (var id in entries) undo.Delete(id);
+                    StaleEntriesDeletedForTests += entries.Count;
+                    left -= entries.Count;
+                    if (entries.Count < asked || !undo.Exists(BsonExpression.Create("Fold = @0", seq))) Folds(d).Delete(seq);   // its entries all gone
+                    if (left <= 0) break;
+                }
+                if (began) d.Commit();
+            }
+            catch
+            {
+                if (began) d.Rollback();
+                throw;
+            }
         }
 
         /// <summary>Test seams: the folds taken back; a step a kept element put back.</summary>
@@ -649,14 +703,9 @@ namespace VerifiedXCore.Services
         /// </summary>
         private static void SettleFolds(LiteDatabase d, BsonDocument meta)
         {
-            var folds = Folds(d).FindAll().OrderBy(f => f["_id"].AsInt32).ToList();
+            var folds = CurrentFolds(d, meta);
             var marker = Meta(d).FindById(3);
             if (folds.Count == 0) { if (marker != null) Meta(d).Delete(3); return; }
-            if (folds[0]["Base"].AsInt64 != meta["Through"].AsInt64 || folds[0]["BaseHash"].AsString != meta["ThroughHash"].AsString)
-            {
-                ClearFolds(d);
-                return;
-            }
             int keep;
             if (marker != null && marker["Undoing"].AsBoolean) keep = marker["Keep"].AsInt32;
             else
@@ -664,13 +713,14 @@ namespace VerifiedXCore.Services
                 // A fold stands when the block whose start made it was not taken back, and is still on the chain: it read rows
                 // only blocks below that one wrote. (Its own heights are not enough: a fold that stopped inside a height runs
                 // again at later blocks' starts, after their writes, which a rollback can put back into that height.)
+                // From the latest back: when one stands, every fold before it does (its block is below on the same chain), so
+                // a fold that stands is looked up once.
                 var undoTo = marker?["UndoTo"].AsInt64 ?? long.MaxValue;
                 keep = 0;
-                foreach (var f in folds)
+                for (var i = folds.Count - 1; i >= 0; i--)
                 {
-                    var stands = f["AtHash"].AsString == BlockHashAt(f["At"].AsInt64) && f["At"].AsInt64 <= undoTo;
-                    if (!stands) break;
-                    keep = f["_id"].AsInt32;
+                    var f = folds[i];
+                    if (f["At"].AsInt64 <= undoTo && f["AtHash"].AsString == BlockHashAt(f["At"].AsInt64)) { keep = f["_id"].AsInt32; break; }
                 }
                 if (keep == folds[^1]["_id"].AsInt32) { if (marker != null) Meta(d).Delete(3); return; }
                 Meta(d).Upsert(new BsonDocument { ["_id"] = 3, ["Undoing"] = true, ["Keep"] = keep, ["UndoTo"] = undoTo });
@@ -746,6 +796,7 @@ namespace VerifiedXCore.Services
                 var through = meta!["Through"].AsInt64;
                 if (height <= through) return;
                 SettleFolds(d, meta);
+                DeleteStaleFolds(d, through, meta["ThroughHash"].AsString);
                 var last = LastFold(d);
                 var from = last?["To"].AsInt64 ?? through;
                 var partial = last == null ? null : PartialOf(last);
@@ -811,7 +862,7 @@ namespace VerifiedXCore.Services
                 var num = last == null ? BigInteger.One : new BigInteger(last["Num"].AsBinary, isUnsigned: true, isBigEndian: false);
                 var den = last == null ? BigInteger.One : new BigInteger(last["Den"].AsBinary, isUnsigned: true, isBigEndian: false);
                 var delta = last?["Delta"].AsInt64 ?? 0L;
-                var seq = (last?["_id"].AsInt32 ?? 0) + 1;
+                var seq = Folds(d).FindAll().Select(f => f["_id"].AsInt32).DefaultIfEmpty(0).Max() + 1;   // above an earlier epoch's being deleted too
                 var elements = Elements(d);
                 var undo = UndoEntries(d);
                 var began = d.BeginTrans();
@@ -949,9 +1000,9 @@ namespace VerifiedXCore.Services
         public static void Wipe(LiteDatabase d)
         {
             Meta(d).DeleteAll();
-            d.DropCollection(ElementsCollection);
-            d.DropCollection(UndoCollection);
-            d.DropCollection(FoldsCollection);
+            Dropped(d, ElementsCollection);
+            Dropped(d, UndoCollection);
+            Dropped(d, FoldsCollection);
             Elements(d).EnsureIndex("Bucket");
             Removed(d).DeleteAll();
             _through = (d, -1);
