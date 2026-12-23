@@ -1865,6 +1865,13 @@ namespace VerifiedXCore
         public static long BtcEventProofHeight = long.MaxValue;
         public const long BtcEventProofTestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this height (the block being applied) the keys each block writes are folded into the checkpoint set hash as the
+        /// next block starts (Services.CheckpointAccumulator.FoldTo), so a checkpoint reads only the rest of its epoch. Below it
+        /// each checkpoint reads all its epoch's keys. Unset (long.MaxValue) on mainnet and testnet.
+        /// </summary>
+        public static long CheckpointFoldHeight = long.MaxValue;
+        public const long CheckpointFoldTestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this height a seat's attestation-outage record (Bitcoin.Attestation.BtcReportOutage) speaks only for the
         /// suspension it was written at. It goes when its seat leaves that suspension (out, or a request to leave served), as
         /// it already did on a return. A seat counts as suspended for the outage only while it is still suspended at that

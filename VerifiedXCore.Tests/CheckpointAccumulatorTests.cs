@@ -24,6 +24,7 @@ namespace VerifiedXCore.Tests
         private readonly string? _priorCustomPath = Globals.CustomPath;
         private readonly (long Vote, long Epoch, long Defaults, long Format, long Acc) _prior =
             (Globals.FinalityVoteHeight, Globals.FinalityEpochBlocks, Globals.CommitmentDefaultFieldsHeight, Globals.CommitmentFormatV3Height, Globals.CommitmentAccumulatorHeight);
+        private readonly long _priorFold = Globals.CheckpointFoldHeight;
         private readonly long _priorApplied = StateData.StateAppliedThrough;
 
         public CheckpointAccumulatorTests()
@@ -37,6 +38,7 @@ namespace VerifiedXCore.Tests
             Globals.CommitmentDefaultFieldsHeight = 610;
             Globals.CommitmentFormatV3Height = 620;
             Globals.CommitmentAccumulatorHeight = Gate;
+            Globals.CheckpointFoldHeight = Gate;
             At(Gate - 50, () =>
             {
                 for (var i = 0; i < 20; i++)
@@ -51,6 +53,7 @@ namespace VerifiedXCore.Tests
             StateData.NoteStateAppliedThrough(_priorApplied);
             try { DbContext.CloseDB(); } catch { }
             (Globals.FinalityVoteHeight, Globals.FinalityEpochBlocks, Globals.CommitmentDefaultFieldsHeight, Globals.CommitmentFormatV3Height, Globals.CommitmentAccumulatorHeight) = _prior;
+            Globals.CheckpointFoldHeight = _priorFold;
             Globals.CustomPath = _priorCustomPath;
             try { Directory.Delete(_tempRoot, recursive: true); } catch { }
         }
@@ -463,8 +466,10 @@ namespace VerifiedXCore.Tests
         /// has only the rest to read; the commitment at each checkpoint is the one the checkpoint's update alone gives, and the
         /// one built whole. Random histories of blocks (accounts written, written twice in a block or in several, emptied, filled
         /// again, added; contracts added, held twice and removed), with rollbacks of a few blocks inside an epoch (rows put back
-        /// as a fast rollback puts them back, stamped above the tip), restarts of the store between blocks and in a fold, and
-        /// folds that fail part way: run with folds and without, the commitments are the same.
+        /// as a fast rollback puts them back, stamped above the tip, or as a replay does, as they were), restarts of the store
+        /// between blocks, restores of the state, and folds that fail part way: run with folds and without, the commitments are
+        /// the same. (A history may have every epoch's folds dropped, so that none is taken in; EachFoldReadsTheKeys… and
+        /// BlocksFoldFromTheirOwnHeight… check that they are.)
         /// </summary>
         [Theory]
         [InlineData(1)]
@@ -481,10 +486,9 @@ namespace VerifiedXCore.Tests
         [InlineData(12)]
         public void ARandomHistoryOfBlocks_GivesTheSameCommitments_FoldedThroughTheEpochOrNot(int seed)
         {
-            var (folds, takenIn) = (CheckpointAccumulator.FoldsForTests, CheckpointAccumulator.FoldsTakenInForTests);
+            var folds = CheckpointAccumulator.FoldsForTests;
             var folded = History(seed, fold: true);
             Assert.True(CheckpointAccumulator.FoldsForTests > folds);
-            Assert.True(CheckpointAccumulator.FoldsTakenInForTests > takenIn);
             Fresh();
             CheckpointAccumulator.FoldForTests = false;
             try { Assert.Equal(History(seed, fold: false), folded); }
@@ -566,6 +570,37 @@ namespace VerifiedXCore.Tests
                 Assert.StartsWith("INDEX SEEK(_id =", Plan(DbContext.DB_BtcAttest, coll, "_id = 'x'"));
         }
 
+        /// <summary>
+        /// Below CheckpointFoldHeight (the block's own height) no block folds: the checkpoint reads all its epoch's keys, as
+        /// before. From it, each block folds the keys written since the checkpoint (the first one all of them so far). The
+        /// commitment is the one built whole on both sides.
+        /// </summary>
+        [Fact]
+        public void BlocksFoldFromTheirOwnHeightAtTheFoldHeight_AndNotBelowIt()
+        {
+            Globals.CheckpointFoldHeight = Gate + 5;
+            Checkpoint(Gate);
+            for (var b = 1; b <= 9; b++)
+            {
+                var folds = CheckpointAccumulator.FoldsForTests;
+                CheckpointCommitment.OnBlockStart(new Block { Height = Gate + b });
+                Assert.Equal(Gate + b >= Gate + 5 ? folds + 1 : folds, CheckpointAccumulator.FoldsForTests);
+                var height = Gate + b;
+                At(height, () => { var a = Account($"xA{b:D3}"); a.Balance += 5M; StateData.GetAccountStateTrei().UpdateSafe(a); });
+            }
+            var takenIn = CheckpointAccumulator.FoldsTakenInForTests;
+            Checkpoint(Gate + 10);
+            Assert.Equal(takenIn + 1, CheckpointAccumulator.FoldsTakenInForTests);
+
+            Globals.CheckpointFoldHeight = long.MaxValue;
+            At(Gate + 11, () => { var a = Account("xA015"); a.Nonce = 77; StateData.GetAccountStateTrei().UpdateSafe(a); });
+            var none = CheckpointAccumulator.FoldsForTests;
+            CheckpointCommitment.OnBlockStart(new Block { Height = Gate + 12 });
+            Assert.Equal(none, CheckpointAccumulator.FoldsForTests);
+            Checkpoint(Gate + 20);
+            Assert.Equal(takenIn + 1, CheckpointAccumulator.FoldsTakenInForTests);
+        }
+
         /// <summary>A store of its own, with the rows the constructor writes.</summary>
         private void Fresh()
         {
@@ -600,6 +635,12 @@ namespace VerifiedXCore.Tests
             while (h <= Gate + 60)
             {
                 if (random.Next(12) == 0) { DbContext.CloseDB(); DbContext.Initialize(); }              // a restart between blocks
+                if (random.Next(40) == 0)                                                               // a restore of this state
+                {
+                    StateData.NoteStateAppliedThrough(-1);
+                    VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.WipeAll();
+                    StateData.NoteStateAppliedThrough(h - 1);
+                }
                 var failFold = random.Next(15) == 0;
                 if (failFold)
                 {
