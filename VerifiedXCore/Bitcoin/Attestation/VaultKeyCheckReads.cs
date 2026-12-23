@@ -15,9 +15,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
     /// </summary>
     public static class VaultKeyCheckReads
     {
-        private sealed record Keys(LiteDatabase Db, long AllVersion, long VaultVersion, long Commits, List<VaultDepositScriptRow> Rows, HashSet<string> Scripts)
+        private sealed record Keys(LiteDatabase Db, long AllVersion, long VaultVersion, long Commits, List<VaultDepositScriptRow> Rows, HashSet<string> Scripts, string[] Uids)
         {
-            public VaultDepositScriptRow? Current => Rows.LastOrDefault();
+            /// <summary>The current key: the last row, found once.</summary>
+            public VaultDepositScriptRow? Current { get; } = Rows.Count == 0 ? null : Rows[^1];
         }
 
         /// <summary>One check's reads. Closed when the check that opened it ends: work it started that outlives it (a task it set
@@ -60,20 +61,25 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // Kept under the version of each UID its rows are stored with (the store matches a vault by its collation, which can
             // take another spelling for the same vault), every vault's version and the commits. Valid while none has moved.
             if (scope.ByVault.TryGetValue(scUID, out var kept) && ReferenceEquals(kept.Db, db) && kept.AllVersion == BtcAttestStore.AllKeysVersion
-                && kept.VaultVersion == VersionOf(kept.Rows) && kept.Commits == BtcAttestStore.Commits) return kept;
+                && kept.VaultVersion == VersionOf(kept.Uids) && kept.Commits == BtcAttestStore.Commits) return kept;
             // The store's key version is read before the rows: a key written meanwhile moves it, and what was read is not kept.
             var (before, all, commits) = (BtcAttestStore.ScriptsVersion, BtcAttestStore.AllKeysVersion, BtcAttestStore.Commits);
             var rows = BtcAttestStore.ScriptRowsForVault(scUID);
-            var keys = new Keys(db, all, VersionOf(rows), commits, rows, rows.Select(k => k.ScriptHex).ToHashSet(StringComparer.Ordinal));
+            var uids = rows.Select(r => r.SmartContractUID).Distinct(StringComparer.Ordinal).ToArray(); // nearly always one
+            var keys = new Keys(db, all, VersionOf(uids), commits, rows, rows.Select(k => k.ScriptHex).ToHashSet(StringComparer.Ordinal), uids);
             // A vault with no key yet is not kept: its first key, stored under a spelling not known yet, would not be seen.
             if (rows.Count == 0 || BtcAttestStore.ScriptsVersion != before) return keys;
             if (!scope.Closed) scope.ByVault[scUID] = keys;
             return keys;
         }
 
-        /// <summary>The key versions of the UIDs these rows are stored with (BtcAttestStore.KeysVersionOf).</summary>
-        private static long VersionOf(IReadOnlyList<VaultDepositScriptRow> rows) =>
-            rows.Select(r => r.SmartContractUID).Distinct(StringComparer.Ordinal).Sum(uid => BtcAttestStore.KeysVersionOf(uid));
+        /// <summary>The key versions of the UIDs a vault's rows are stored with (BtcAttestStore.KeysVersionOf), worked out once per read: a use looks them up only.</summary>
+        private static long VersionOf(string[] uids)
+        {
+            long sum = 0;
+            foreach (var uid in uids) sum += BtcAttestStore.KeysVersionOf(uid);
+            return sum;
+        }
 
         /// <summary><see cref="BtcAttestStore.ScriptRowsForVault"/> on the node's own store, once per vault in an open check. Only read.</summary>
         public static IReadOnlyList<VaultDepositScriptRow> Rows(string? scUID) =>

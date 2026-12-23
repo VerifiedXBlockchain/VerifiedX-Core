@@ -64,5 +64,52 @@ namespace VerifiedXCore.Tests
             // reading every key of the vault for it.
             Assert.True(vaultKeyReads < exits, $"{vaultKeyReads} reads of the vault's keys checking {exits} exits");
         }
+
+        /// <summary>
+        /// An exit recorded on a vault with kept payments of its key to the exit's address: from WithdrawalMatchBudgetHeight its
+        /// parts' matching to them counts for the block's budget, though it is outside a retry pass (and never held back there);
+        /// below the height it counts nothing, as before.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AnExitRecordedOnAVaultWithKeptPayments_CountsItsMatchingForTheBlocksBudget_FromTheHeight(bool fromTheHeight)
+        {
+            const int payments = 8;
+            var prior = (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.WithdrawalMatchBudgetHeight, Globals.VreeActivationHeight);
+            try
+            {
+                (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.VreeActivationHeight) = (1, 1, 1); // payments are kept (attributed by destination)
+                Globals.WithdrawalMatchBudgetHeight = fromTheHeight ? 1 : long.MaxValue;
+                await Start();
+                var vault = await CreateVault(H1 + 1);
+                await Deposit(vault.Script, 2_000_000);
+                var lockId = await Lock(vault.Uid, 0.0003M);
+                // Payments of the vault's key that each send dust to the exit's address and pay nothing open: kept.
+                var destination = NBitcoin.BitcoinAddress.Create(BtcDest, NBitcoin.Network.Main).ScriptPubKey;
+                for (var i = 0; i < payments; i++)
+                {
+                    var coin = BtcAttestStore.FreeCoinsOf(vault.Uid).OrderByDescending(c => c.ValueSats).First();
+                    var split = coin.Outpoint.LastIndexOf(':');
+                    var spend = Pay(new[] { new NBitcoin.OutPoint(NBitcoin.uint256.Parse(coin.Outpoint[..split]), uint.Parse(coin.Outpoint[(split + 1)..])) },
+                        (destination, 546L), (vault.Script, coin.ValueSats - 546 - 500));
+                    await Report(_btc.Mine(spend));
+                }
+                Assert.Equal(payments, BtcAttestStore.PaymentsOf(vault.Uid).Count);
+                while (IsLook(Tip + 1)) await Apply(Tip + 1);
+
+                var exit = Exit(NewBurn(), BtcDest, (lockId, vault.Uid, 0.0003M));
+                var (ok, why) = await Verify(exit, Tip + 1);
+                Assert.True(ok, why);
+                await Apply(Tip + 1, exit);
+                var used = BtcWithdrawals.PinBudgetUsedForTests;
+
+                // Its part was matched to the kept payments when it was recorded: counted from the height, the payments read and each
+                // one to its address; before it, nothing is counted for that.
+                if (fromTheHeight) Assert.True(used >= payments + BtcWithdrawals.PinMatchCharge + payments, $"{used} counted");
+                else Assert.True(used < payments, $"{used} counted");
+            }
+            finally { (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.WithdrawalMatchBudgetHeight, Globals.VreeActivationHeight) = prior; }
+        }
     }
 }

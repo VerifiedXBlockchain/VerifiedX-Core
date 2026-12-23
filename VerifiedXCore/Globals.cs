@@ -1875,6 +1875,17 @@ namespace VerifiedXCore
         public static long BtcEventProofHeight = long.MaxValue;
         public const long BtcEventProofTestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this height (with CoinsInValueOrderHeight and VaultPinBudgetHeight) matching a waiting withdrawal or exit part to the
+        /// vault's kept payments counts for the block's budget (BtcWithdrawals.PinMatchCharge for the request, and one for each kept
+        /// payment to its address), and once the budget is spent no more are matched in the block: they wait as held back, and are
+        /// tried first at the next block's start. A withdrawal held back so cannot be cancelled until it has been tried. Before it,
+        /// every waiting request was matched to every kept payment to its address at every retry and block start, whatever the
+        /// block had spent.
+        /// Unset (long.MaxValue) on mainnet and testnet.
+        /// </summary>
+        public static long WithdrawalMatchBudgetHeight = long.MaxValue;
+        public const long WithdrawalMatchBudgetTestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this height a seat's attestation-outage record (Bitcoin.Attestation.BtcReportOutage) speaks only for the
         /// suspension it was written at. It goes when its seat leaves that suspension (out, or a request to leave served), as
         /// it already did on a return. A seat counts as suspended for the outage only while it is still suspended at that

@@ -423,6 +423,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     BeginRowReads();
                     if (!held.IsBridgeExit && PinBudgetSpent(vfxHeight, db))
                     {
+                        // From Globals.WithdrawalMatchBudgetHeight not matched either (ClaimRememberedPayment does nothing then): it stays held.
                         VaultShortfall? figure = null;
                         if (held.State == VaultWithdrawalState.Waiting && !string.IsNullOrEmpty(held.DestinationScriptHex))
                             ClaimRememberedPayment(held, vfxHeight, db, ref figure);
@@ -442,7 +443,23 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// comes behind requests that cannot be built, has its turn as before. Which queue is first changes with every block, so a
         /// vault of which a block tries one only is not tried with the same one each time.
         /// </summary>
-        internal static IEnumerable<VaultWithdrawalRow> HeldInTurn(IEnumerable<VaultWithdrawalRow> held, long vfxHeight) =>
+        /// <remarks>
+        /// From Globals.WithdrawalMatchBudgetHeight a held row cannot be cancelled, and does not expire, until it is tried: by turns
+        /// with that order, every held row of every vault the longest held first (<see cref="VaultWithdrawalRow.HeldSinceVfxHeight"/>,
+        /// then the oldest requested, then by reference). A row tried leaves the held rows, and one held again goes behind those held
+        /// before it, so each is tried within the blocks it takes to try the rows held before it, however many are held after it: in
+        /// the drawn order alone one among many newer ones could wait for good.
+        /// </remarks>
+        internal static IEnumerable<VaultWithdrawalRow> HeldInTurn(IEnumerable<VaultWithdrawalRow> held, long vfxHeight)
+        {
+            var rows = held.ToList();
+            var inTurn = HeldInTurnByVault(rows, vfxHeight);
+            return vfxHeight >= Globals.WithdrawalMatchBudgetHeight
+                ? ByTurns(rows.OrderBy(w => w.HeldSinceVfxHeight ?? w.RequestVfxHeight).ThenBy(w => w.RequestVfxHeight).ThenBy(w => w.Ref, StringComparer.Ordinal), inTurn)
+                : inTurn;
+        }
+
+        private static IEnumerable<VaultWithdrawalRow> HeldInTurnByVault(IEnumerable<VaultWithdrawalRow> held, long vfxHeight) =>
             held.GroupBy(w => w.SmartContractUID ?? "", StringComparer.Ordinal)
                 .SelectMany(vault =>
                 {

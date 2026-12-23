@@ -429,6 +429,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public List<long>? CoinHeights { get; set; }
         /// <inheritdoc cref="CoinSats"/>
         public string? CoinsKeyScriptHex { get; set; }
+        /// <summary>
+        /// From Globals.WithdrawalMatchBudgetHeight: the block a waiting row was held back by the block's budget in, since it last
+        /// waited for anything else (BtcWithdrawals.PinBudgetWaitingReason). Held rows are tried by turns the longest held first
+        /// (BtcWithdrawals.HeldInTurn). Null on every other row and before the height, so such a row reads, and commits, as it did.
+        /// </summary>
+        public long? HeldSinceVfxHeight { get; set; }
         /// <summary>The coins its live transactions spend, each once, in the order they name them.</summary>
         public List<string> LiveCoins() => Pins.Where(p => !p.Dead).SelectMany(p => p.Inputs).Distinct(StringComparer.Ordinal).ToList();
         public string? SettledTxid { get; set; }

@@ -1,0 +1,306 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading.Tasks;
+using NBitcoin;
+using Newtonsoft.Json;
+using VerifiedXCore.Bitcoin.Attestation;
+using VerifiedXCore.Models;
+using Xunit;
+using VfxTx = VerifiedXCore.Models.Transaction;
+
+namespace VerifiedXCore.Tests
+{
+    /// <summary>
+    /// From WithdrawalMatchBudgetHeight matching waiting requests to kept payments counts for the block's budget: on a vault the
+    /// holder of its key made short, where each request is matched to the payments one by one, a block matches no more than its
+    /// budget allows and the rest wait, held back, and cannot be cancelled before they are tried. Below the height, as before;
+    /// and at devnet's heights for the shortfall share and the payout bound, the same results as matching one by one.
+    /// </summary>
+    public partial class VaultReadsOncePerPassTests
+    {
+        private VfxTx RequestBy(V from, string vault, long sats, long feeRate)
+        {
+            var tx = new VfxTx
+            {
+                Timestamp = VerifiedXCore.Utilities.TimeUtil.GetTime(), FromAddress = from.Address, ToAddress = from.Address, Amount = 0.0M, Fee = 0, Nonce = 0,
+                TransactionType = TransactionType.VBTC_V2_WITHDRAWAL_REQUEST,
+                Data = JsonConvert.SerializeObject(new { Function = "VBTCWithdrawalRequest()", ContractUID = vault, BTCAddress = BtcDest, Amount = sats / 100_000_000M, FeeRate = feeRate, UniqueId = Guid.NewGuid().ToString("N") }),
+            };
+            tx.Fee = VerifiedXCore.Services.FeeCalcService.CalculateTXFee(tx);
+            tx.Build();
+            tx.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(tx.Hash, from.Key, from.Pub);
+            return tx;
+        }
+
+        private VfxTx TransferTo(string vault, decimal amount, V to)
+        {
+            var tx = new VfxTx
+            {
+                Timestamp = VerifiedXCore.Utilities.TimeUtil.GetTime(), FromAddress = Minter.Address, ToAddress = to.Address, Amount = 0.0M, Fee = 0, Nonce = 0,
+                TransactionType = TransactionType.VBTC_V2_TRANSFER,
+                Data = JsonConvert.SerializeObject(new { Function = "TransferVBTCV2()", ContractUID = vault, FromAddress = Minter.Address, ToAddress = to.Address, Amount = amount }),
+            };
+            tx.Fee = VerifiedXCore.Services.FeeCalcService.CalculateTXFee(tx);
+            tx.Build();
+            tx.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(tx.Hash, Minter.Key, Minter.Pub);
+            return tx;
+        }
+
+        private VfxTx Cancel(V from, string vault, string requestHash)
+        {
+            var tx = new VfxTx
+            {
+                Timestamp = VerifiedXCore.Utilities.TimeUtil.GetTime(), FromAddress = from.Address, ToAddress = from.Address, Amount = 0.0M, Fee = 0, Nonce = 0,
+                TransactionType = TransactionType.VBTC_V2_WITHDRAWAL_CANCEL,
+                Data = JsonConvert.SerializeObject(new { Function = "VBTCWithdrawalCancel()", ContractUID = vault, WithdrawalRequestHash = requestHash }),
+            };
+            tx.Fee = VerifiedXCore.Services.FeeCalcService.CalculateTXFee(tx);
+            tx.Build();
+            tx.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(tx.Hash, from.Key, from.Pub);
+            return tx;
+        }
+
+        /// <summary>
+        /// The reviewer's shape, scaled: kept payments to the requests' address (every fifth pays one), the vault made short when
+        /// <paramref name="drainSats"/> (its owner passes vBTC on to a holder, then the key spends the owner's coin elsewhere), then
+        /// requests to the address in one block (each at a fee rate of its own), a 30th block and another. Per block, the payments
+        /// looked at; the outcome; the requests.
+        /// </summary>
+        private async Task<(string Outcome, long[] LookedPerBlock, VfxTx[] Requests, string Vault, long ShortSats)> ShortVaultShape(int payments, int requests, long drainSats, Action? beforeRequests = null)
+        {
+            var vault = await CreateVault(Tip + 1, keyHolders: Signers);
+            await MineAndReport(Pay(vault.Script, 200_000_000));
+            var ownerCoin = BtcAttestStore.FreeCoinsOf(vault.Uid).Single();
+            await MineAndReport(Pay(null, Enumerable.Range(0, payments).Select(_ => (vault.Script, 200_000L)).ToArray()));
+            var txids = new List<string>();
+            var i = 0;
+            foreach (var coin in BtcAttestStore.FreeCoinsOf(vault.Uid).Where(c => c.Outpoint != ownerCoin.Outpoint).OrderBy(c => c.Outpoint, StringComparer.Ordinal).ToList())
+            {
+                var outputs = new List<(Script, long)> { (Destination, 546L) };
+                if (i++ % 5 == 0) outputs.Add((Destination, 10_000L - 500 - (i * 37) % 400));
+                outputs.Add((vault.Script, coin.ValueSats - 500 - outputs.Sum(o => o.Item2)));
+                var tx = Spending(coin, outputs.ToArray());
+                txids.Add(tx.GetHash().ToString());
+                await MineAndReport(tx);
+            }
+            if (drainSats > 0)
+            {
+                await ValidThenApply(Tip + 1, TransferTo(vault.Uid, 1.5M, Signers[0]));
+                await MineAndReport(Spending(ownerCoin, (Elsewhere(), drainSats), (vault.Script, 200_000_000 - drainSats - 1_000)));
+            }
+            var shortSats = BtcWithdrawals.ShortfallSatsOf(vault.Uid, Tip + 1);
+            beforeRequests?.Invoke();
+            // A fee rate of its own for each of the first 48 (the order they are tried in does not fall to their references), then by turns.
+            var txs = Enumerable.Range(0, requests).Select(n => drainSats > 0 ? RequestBy(Signers[0], vault.Uid, 10_000, 2 + n % 48) : Request(vault.Uid, 10_000, 2 + n % 48)).ToArray();
+            var looked = new long[3];
+            var at = BtcWithdrawals.PaymentsLookedAtForTests;
+            await ValidThenApply(Next(retry: false), txs);
+            looked[0] = BtcWithdrawals.PaymentsLookedAtForTests - at;
+            at = BtcWithdrawals.PaymentsLookedAtForTests;
+            await Apply(Next(retry: true));
+            looked[1] = BtcWithdrawals.PaymentsLookedAtForTests - at;
+            at = BtcWithdrawals.PaymentsLookedAtForTests;
+            await Apply(Next(retry: false));
+            looked[2] = BtcWithdrawals.PaymentsLookedAtForTests - at;
+            var payment = BtcAttestStore.PaymentsOf(vault.Uid).ToDictionary(p => p.Txid, StringComparer.Ordinal);
+            var refs = txs.Select(t => Row(t, vault.Uid).Ref).ToList();
+            var outcome = string.Join("\n", txs.Select(t => Row(t, vault.Uid)).Select(r =>
+                    $"{r.State}|{r.ShortfallShareSats}|{(r.SettledTxid is { } settled ? txids.IndexOf(settled) : -1)}|{r.WaitingReason}")
+                .Concat(txids.Select(t => $"payment {txids.IndexOf(t)}: {(payment[t].ClaimedByRef is { } by ? refs.IndexOf(by) : -1)}")));
+            return (outcome, looked, txs, vault.Uid, shortSats);
+        }
+
+        private (long Shared, long Bound, long Match, long Value, long Pin, int? Budget) DevnetMatchHeights() =>
+            (Globals.VaultShortfallSharedFromStartHeight, Globals.TakeoverPayoutBoundHeight, Globals.WithdrawalMatchBudgetHeight, Globals.CoinsInValueOrderHeight,
+             Globals.VaultPinBudgetHeight, BtcWithdrawals.PinCoinReadBudgetForTests);
+
+        private void RestoreMatchHeights((long Shared, long Bound, long Match, long Value, long Pin, int? Budget) prior) =>
+            (Globals.VaultShortfallSharedFromStartHeight, Globals.TakeoverPayoutBoundHeight, Globals.WithdrawalMatchBudgetHeight, Globals.CoinsInValueOrderHeight,
+             Globals.VaultPinBudgetHeight, BtcWithdrawals.PinCoinReadBudgetForTests) = prior;
+
+        [Theory]
+        [InlineData(0L)]
+        [InlineData(60_000_000L)]
+        public async Task AtDevnetsShareAndPayoutHeights_KeptPaymentsMatchAsOneByOne_ShortVaultOrNot(long drain)
+        {
+            var prior = DevnetMatchHeights();
+            (Globals.VaultShortfallSharedFromStartHeight, Globals.TakeoverPayoutBoundHeight) = (1, 1);
+            BtcWithdrawals.CheckClaimByAmountForTests = true;
+            BtcWithdrawals.ClaimByAmountMismatchesForTests.Clear();
+            try
+            {
+                await Start();
+                var indexed = await ShortVaultShape(30, 40, drain);
+                BtcWithdrawals.CheckClaimByAmountForTests = false;
+                BtcWithdrawals.PaymentIndexOffForTests = true;
+                var asBefore = await ShortVaultShape(30, 40, drain);
+                BtcWithdrawals.PaymentIndexOffForTests = false;
+                if (drain > 0) Assert.True(indexed.ShortSats > 0, "the vault is not short");
+                Assert.Empty(BtcWithdrawals.ClaimByAmountMismatchesForTests);
+                Assert.Equal(asBefore.Outcome, indexed.Outcome);
+                Assert.Contains("Settled|", indexed.Outcome);
+            }
+            finally
+            {
+                (BtcWithdrawals.PaymentIndexOffForTests, BtcWithdrawals.CheckClaimByAmountForTests) = (false, false);
+                RestoreMatchHeights(prior);
+            }
+        }
+
+        [Fact]
+        public async Task AtDevnetsShareAndPayoutHeights_APaymentSpendingHeldCoinsOfAShortVault_MatchesAsBefore()
+        {
+            var prior = DevnetMatchHeights();
+            (Globals.VaultShortfallSharedFromStartHeight, Globals.TakeoverPayoutBoundHeight) = (1, 1);
+            try
+            {
+                await Start();
+                var once = await APaymentSpendingManyHeldCoins(10, 30, 40);
+                BtcWithdrawals.PaymentIndexOffForTests = true;
+                var asBefore = await APaymentSpendingManyHeldCoins(10, 30, 40);
+                Assert.Equal(asBefore.Outcome, once.Outcome);
+            }
+            finally { BtcWithdrawals.PaymentIndexOffForTests = false; RestoreMatchHeights(prior); }
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task OnAShortVault_FromTheHeight_ABlockMatchesNoMoreThanItsBudget_AndBelowItAsBefore(bool fromTheHeight)
+        {
+            const int payments = 60, requests = 80, budget = 2_000;
+            var prior = DevnetMatchHeights();
+            (Globals.VaultShortfallSharedFromStartHeight, Globals.TakeoverPayoutBoundHeight) = (1, 1);
+            try
+            {
+                await Start();
+                // The budget's rules from the requests' block on (the vault is made short under the rules before them).
+                var shape = await ShortVaultShape(payments, requests, 80_000_000, () =>
+                {
+                    (Globals.CoinsInValueOrderHeight, Globals.VaultPinBudgetHeight) = (1, 1);
+                    Globals.WithdrawalMatchBudgetHeight = fromTheHeight ? 1 : long.MaxValue;
+                    BtcWithdrawals.PinCoinReadBudgetForTests = budget;
+                });
+                Assert.True(shape.ShortSats > 0, "the vault is not short");
+                var held = shape.Requests.Count(r => Row(r, shape.Vault).WaitingReason == BtcWithdrawals.PinBudgetWaitingReason);
+                if (fromTheHeight)
+                {
+                    // Each request counts its kept payments for the budget: a block matches about budget / payments of them, the rest wait.
+                    var mostPerBlock = (budget / (payments + BtcWithdrawals.PinMatchCharge) + 2) * payments;
+                    Assert.All(shape.LookedPerBlock, looked => Assert.True(looked <= mostPerBlock, $"{looked} payments looked at in a block, at most {mostPerBlock}"));
+                    Assert.True(held > 0, "no request was held back");
+                    // A request held back before it was matched is not cancelled before it is tried.
+                    var heldOne = shape.Requests.First(r => Row(r, shape.Vault).WaitingReason == BtcWithdrawals.PinBudgetWaitingReason);
+                    var (ok, why) = await Verify(Cancel(Signers[0], shape.Vault, heldOne.Hash), Tip + 1);
+                    Assert.False(ok);
+                    Assert.Contains("held back", why);
+                }
+                else
+                {
+                    // Below the height every request is matched to every kept payment to its address, whatever the block spent.
+                    Assert.True(shape.LookedPerBlock[0] >= (long)requests * payments / 5, $"{shape.LookedPerBlock[0]} payments looked at");
+                    var anyHeld = shape.Requests.FirstOrDefault(r => Row(r, shape.Vault) is { State: VaultWithdrawalState.Waiting, WaitingReason: var w } && w == BtcWithdrawals.PinBudgetWaitingReason);
+                    if (anyHeld != null) Assert.True((await Verify(Cancel(Signers[0], shape.Vault, anyHeld.Hash), Tip + 1)).Ok);
+                }
+            }
+            finally { RestoreMatchHeights(prior); }
+        }
+
+        [Fact]
+        public async Task BelowTheHeight_AShortVaultsRequestsMatch_AsBeforeTheBudgetCountedMatching()
+        {
+            var prior = DevnetMatchHeights();
+            (Globals.VaultShortfallSharedFromStartHeight, Globals.TakeoverPayoutBoundHeight) = (1, 1);
+            Globals.WithdrawalMatchBudgetHeight = long.MaxValue;
+            try
+            {
+                await Start();
+                var now = await ShortVaultShape(30, 40, 60_000_000);
+                BtcWithdrawals.PaymentIndexOffForTests = true;
+                var asBefore = await ShortVaultShape(30, 40, 60_000_000);
+                Assert.Equal(asBefore.Outcome, now.Outcome);
+            }
+            finally { BtcWithdrawals.PaymentIndexOffForTests = false; RestoreMatchHeights(prior); }
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ACancelOfAHeldRow_IsJudgedAtItsOwnBlock_WhenTheBlockIsAppliedAgainWithTheTipOnEitherSideOfTheHeight(bool tipPastTheHeight)
+        {
+            var prior = DevnetMatchHeights();
+            (Globals.VaultShortfallSharedFromStartHeight, Globals.TakeoverPayoutBoundHeight) = (1, 1);
+            var lastBlock = Globals.LastBlock;
+            try
+            {
+                await Start();
+                var shape = await ShortVaultShape(60, 80, 80_000_000, () =>
+                {
+                    (Globals.CoinsInValueOrderHeight, Globals.VaultPinBudgetHeight) = (1, 1);
+                    Globals.WithdrawalMatchBudgetHeight = long.MaxValue;
+                    BtcWithdrawals.PinCoinReadBudgetForTests = 2_000;
+                });
+                var target = shape.Requests.First(r => Row(r, shape.Vault) is { State: VaultWithdrawalState.Waiting } w && w.WaitingReason == BtcWithdrawals.PinBudgetWaitingReason);
+                var cancelAt = Tip + 1;
+                Globals.WithdrawalMatchBudgetHeight = cancelAt + 50; // the cancel's block is below the height
+                var cancel = Cancel(Signers[0], shape.Vault, target.Hash);
+                Assert.True((await Verify(cancel, cancelAt)).Ok);
+                // Applied again (a replay, a restore) with the tip past the height, or as it is applied live.
+                lastBlock = Globals.LastBlock;
+                if (tipPastTheHeight) Globals.LastBlock = new VerifiedXCore.Models.Block { Height = cancelAt + 100, Hash = lastBlock.Hash, Timestamp = lastBlock.Timestamp };
+                BtcWithdrawals.ApplyCancel(cancel, cancelAt);
+                Globals.LastBlock = lastBlock;
+                Assert.Equal(VaultWithdrawalState.Cancelled, Row(target, shape.Vault).State);
+            }
+            finally { Globals.LastBlock = lastBlock; RestoreMatchHeights(prior); }
+        }
+
+        [Theory]
+        [InlineData(60)]
+        [InlineData(200)]
+        public async Task AHeldRow_IsTriedWithinAFewBlocks_HoweverManyRowsAreHeldAfterIt_AndCanThenBeCancelled(int floodPerBlock)
+        {
+            var prior = DevnetMatchHeights();
+            (Globals.VaultShortfallSharedFromStartHeight, Globals.TakeoverPayoutBoundHeight) = (1, 1);
+            try
+            {
+                await Start();
+                var shape = await ShortVaultShape(60, 80, 80_000_000, () =>
+                {
+                    (Globals.CoinsInValueOrderHeight, Globals.VaultPinBudgetHeight) = (1, 1);
+                    Globals.WithdrawalMatchBudgetHeight = 1;
+                    BtcWithdrawals.PinCoinReadBudgetForTests = 2_000;
+                });
+                // The tracked request, at the lowest fee rate, in a block whose budget a flood of requests spends first; then a
+                // flood in every block after it, each held back once the budget is spent.
+                var flood = Enumerable.Range(0, 80).Select(n => RequestBy(Signers[0], shape.Vault, 10_000, 40 + n % 8)).ToList();
+                var tracked = RequestBy(Signers[0], shape.Vault, 10_000, 1);
+                await ValidThenApply(Next(retry: false), flood.Append(tracked).ToArray());
+                Assert.Equal(BtcWithdrawals.PinBudgetWaitingReason, Row(tracked, shape.Vault).WaitingReason);
+                // The rows held before it (the shape's and its own block's, about 130) are tried some 30 a block, half of them from
+                // the longest-held queue: it is tried within that, whatever the flood after it.
+                const int bound = 25;
+                var blocks = 0;
+                for (; blocks < bound; blocks++)
+                {
+                    var row = Row(tracked, shape.Vault);
+                    if (!(row.State == VaultWithdrawalState.Waiting && row.WaitingReason == BtcWithdrawals.PinBudgetWaitingReason)) break;
+                    Assert.False((await Verify(Cancel(Signers[0], shape.Vault, tracked.Hash), Tip + 1)).Ok); // held: not yet
+                    var more = Enumerable.Range(0, floodPerBlock).Select(n => RequestBy(Signers[0], shape.Vault, 10_000, 40 + n % 8)).ToArray();
+                    await ValidThenApply(Next(retry: false), more);
+                }
+                var tried = Row(tracked, shape.Vault);
+                Assert.True(blocks < bound, $"still held after {bound} blocks");
+                Assert.True(BtcAttestStore.WithdrawalsOf(shape.Vault, VaultWithdrawalState.Waiting).Count(w => w.WaitingReason == BtcWithdrawals.PinBudgetWaitingReason) > 50, "the flood is not held");
+                // Tried: paid, fixed, or waiting for something else, when its requester may cancel it.
+                if (tried.State == VaultWithdrawalState.Waiting)
+                {
+                    var (ok, why) = await Verify(Cancel(Signers[0], shape.Vault, tracked.Hash), Tip + 1);
+                    Assert.True(ok, why);
+                }
+            }
+            finally { RestoreMatchHeights(prior); }
+        }
+    }
+}

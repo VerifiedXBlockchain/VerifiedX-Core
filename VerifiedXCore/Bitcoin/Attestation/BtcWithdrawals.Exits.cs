@@ -319,6 +319,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (parts.Count == 0) return false;
             // A part paid already, by a transaction the chain had not seen an exit for (payment attribution), is settled by it;
             // the exit is then paying, and its other parts are fixed each as it can be.
+            // From Globals.WithdrawalMatchBudgetHeight, with the block's budget spent, its parts are not even matched: held back.
+            if (parts.Any(p => MatchHeldBack(p, vfxHeight, db)))
+            {
+                foreach (var part in parts.Where(p => p.State == VaultWithdrawalState.Waiting)) NoteWaiting(part, PinBudgetWaitingReason, vfxHeight, db);
+                return false;
+            }
             if (parts.Where(p => p.State == VaultWithdrawalState.Waiting).Count(p => { VaultShortfall? figure = null; return ClaimRememberedPayment(p, vfxHeight, db, ref figure); }) > 0)
                 parts = BtcAttestStore.ExitParts(anyPart.RequestHash, anyPart.RequestVfxHeight, db).OrderBy(p => p.Ref, StringComparer.Ordinal).ToList();
             // A part refunded by rule (Globals.ExitPartRefundHeight) has paid too: the exit is paying.

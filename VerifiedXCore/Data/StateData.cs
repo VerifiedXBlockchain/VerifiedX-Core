@@ -4880,7 +4880,7 @@ namespace VerifiedXCore.Data
                 if (tx.FromAddress != tx.ToAddress)
                     return;
                 // An exit on watched vaults is completed by the Bitcoin report that shows its last transaction.
-                if (VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ExitRefusal(tx) != null)
+                if (VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ExitRefusal(tx, StateWriteContext.StampHeight > 0 ? StateWriteContext.StampHeight : null) != null) // judged at the block applied
                     return;
                 var jobj = ConsensusData.ParseObjectNoDates(tx.Data, StateWriteContext.StampHeight);
                 var baseBurnTxHash = jobj["BaseBurnTxHash"]?.ToObject<string>();
@@ -4930,7 +4930,7 @@ namespace VerifiedXCore.Data
                     return;
                 }
                 // An exit on watched vaults is failed by rule, never by a transaction.
-                if (VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ExitRefusal(tx) != null)
+                if (VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ExitRefusal(tx, StateWriteContext.StampHeight > 0 ? StateWriteContext.StampHeight : null) != null) // judged at the block applied
                     return;
 
                 // For each failed allocation: restore the partial unlock and blacklist the lock. From
