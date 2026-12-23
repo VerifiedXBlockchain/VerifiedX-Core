@@ -356,6 +356,21 @@ namespace VerifiedXCore.Data
             return null;
         }
 
+        /// <summary>
+        /// Sends a reserve's Recover() this node made, as <see cref="SubmitOwnTransaction"/> sends a transaction, and waits for
+        /// what the peers answer it (P2PClient.SendTXMempoolAndHear): a Recover() is dead ten minutes after it is signed, so its
+        /// owner is told when it went nowhere. Null when a peer took it; otherwise why not. Nothing is recorded or sent when this
+        /// node's own mempool does not take it.
+        /// </summary>
+        public static async Task<string?> SubmitOwnRecover(Transaction transaction)
+        {
+            if (!await AddToPool(transaction))
+                return "this node's mempool did not take it";
+            await AddTxToWallet(transaction, true);
+            ReserveAccount.UpdateOnlyBalance(transaction.FromAddress, transaction.Fee + transaction.Amount);
+            return (await VerifiedXCore.P2P.P2PClient.SendTXMempoolAndHear(transaction)).NoneTookReason();
+        }
+
         /// <param name="oneWaitingPerSender">This node's own transaction: once nonces are enforced it is not put beside another
         /// of its sender's waiting transactions (AccountStateTrei.NonceForOwnTransaction), judged under the admission lock, so
         /// one put in the pool while this one was being built and checked keeps the nonce.</param>

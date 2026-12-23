@@ -1,0 +1,224 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.AspNetCore.SignalR;
+using Microsoft.Extensions.DependencyInjection;
+using Moq;
+using Newtonsoft.Json.Linq;
+using VerifiedXCore.Controllers;
+using VerifiedXCore.Data;
+using VerifiedXCore.Extensions;
+using VerifiedXCore.Models;
+using VerifiedXCore.P2P;
+using VerifiedXCore.Services;
+using VerifiedXCore.Utilities;
+using Xunit;
+
+namespace VerifiedXCore.Tests
+{
+    /// <summary>
+    /// The wallet's Recover endpoint (RSV1Controller.RecoverReserveAccountTx) says it sent a reserve's Recover() only when a
+    /// peer took it, and otherwise says why not: the peers refused it, did not answer, or none is connected. The wallet
+    /// connects to a local hub over a real connection (P2PClient.ManualConnectToPeers), which answers as a peer does.
+    /// </summary>
+    [Collection("DbContextSequential")]
+    public class ReserveRecoverWalletAnswerTests : IAsyncLifetime
+    {
+        /// <summary>A peer that answers every relayed transaction with <see cref="Answer"/>, or holds it when that is null.</summary>
+        public class PeerHub : Hub
+        {
+            public static volatile string? Answer = "ATMP";
+            public static readonly ConcurrentQueue<Transaction> Got = new();
+            public static TaskCompletionSource Release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            public Task<long> SendBlockHeight() => Task.FromResult(Globals.LastBlock?.Height ?? 0);
+            public Task<bool> GetValidatorStatus() => Task.FromResult(false);
+            public Task<string> GetWalletVersion() => Task.FromResult("11.0.0.1806-beta");
+            public Task<string> PingBackPeer() => Task.FromResult("HelloBackPeer");
+
+            public async Task<string> SendTxToMempool(Transaction tx)
+            {
+                Got.Enqueue(tx);
+                if (Answer is { } answer) return answer;
+                await Release.Task;
+                return "ATMP";
+            }
+        }
+
+        private const string Password = "reserve pw 1234";
+        private const long Gate = 1000;
+        private readonly int _priorPort = Globals.Port;
+        private readonly KeyValuePair<string, NodeInfo>[] _priorNodes = Globals.Nodes.ToArray();
+        private readonly IHubContext<P2PAdjServer> _priorHub = ClientCallService.HubContext;
+        private readonly string? _priorCustomPath = Globals.CustomPath;
+        private readonly Block _priorLastBlock = Globals.LastBlock;
+        private readonly long _priorGate = Globals.ReserveRecoverRulesHeight;
+        private readonly string _priorValidator = Globals.ValidatorAddress;
+        private readonly TimeSpan _priorLimit = P2PClient.RelayAnswerLimit;
+        private IWebHost _host = null!;
+        private string _tempRoot = "";
+        private string _address = "", _restoreCode = "";
+        private (VerifiedXCore.EllipticCurve.PrivateKey Key, string Pub) _vault;
+
+        public async Task InitializeAsync()
+        {
+            _tempRoot = Path.Combine(Path.GetTempPath(), $"recover_wallet_answer_{Guid.NewGuid():N}") + Path.DirectorySeparatorChar;
+            Directory.CreateDirectory(_tempRoot);
+            Globals.CustomPath = _tempRoot;
+            DbContext.Initialize();
+            Globals.ReserveRecoverRulesHeight = Gate;
+            Globals.LastBlock = new Block { Height = Gate + 1 };
+            Globals.ValidatorAddress = "";
+            MempoolEvictionUtility.InvalidateAdmissionStats();
+
+            PeerHub.Answer = "ATMP";
+            PeerHub.Got.Clear();
+            PeerHub.Release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            Globals.Nodes.Clear();
+            Globals.SkipPeers.Clear();
+            // What the node's service sets at start (no client is connected to this wallet).
+            var clients = new Mock<IHubClients>();
+            clients.Setup(x => x.All).Returns(new Mock<IClientProxy>().Object);
+            var hub = new Mock<IHubContext<P2PAdjServer>>();
+            hub.Setup(x => x.Clients).Returns(clients.Object);
+            ClientCallService.HubContext = hub.Object;
+
+            _host = new WebHostBuilder()
+                .UseKestrel(options => options.Listen(IPAddress.Loopback, 0))
+                .ConfigureServices(services => { services.AddRouting(); services.AddSignalR(o => o.MaximumParallelInvocationsPerClient = 200); })
+                .Configure(app => { app.UseRouting(); app.UseEndpoints(endpoints => endpoints.MapHub<PeerHub>("/blockchain")); })
+                .Build();
+            await _host.StartAsync();
+            Globals.Port = new Uri(_host.ServerFeatures.Get<IServerAddressesFeature>()!.Addresses.First()).Port;
+
+            var info = ReserveAccount.CreateNewReserveAccount(Password);
+            ReserveAccount? account = null;
+            for (var i = 0; i < 200 && account == null; i++)
+            {
+                account = ReserveAccount.GetReserveAccountSingle(info.Address);
+                if (account == null) await Task.Delay(20);
+            }
+            Assert.NotNull(account);
+            _address = info.Address;
+            _restoreCode = $"{info.PrivateKey}//{info.RecoveryPrivateKey}".ToBase64();
+            _vault = (ReserveAccount.GetPrivateKey(info.PrivateKey)!, account!.PublicKey);
+            StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = _address, Balance = 1000M, Nonce = 0, RecoveryAccount = info.RecoveryAddress });
+        }
+
+        public async Task DisposeAsync()
+        {
+            PeerHub.Release.TrySetResult();
+            foreach (var node in Globals.Nodes.Values) await NodeInfo.DisposeQuietly(node.Connection);
+            Globals.Nodes.Clear();
+            foreach (var prior in _priorNodes) Globals.Nodes[prior.Key] = prior.Value;
+            Globals.SkipPeers.Clear();
+            Globals.Port = _priorPort;
+            ClientCallService.HubContext = _priorHub;
+            P2PClient.RelayAnswerLimit = _priorLimit;
+            Globals.ValidatorAddress = _priorValidator;
+            Globals.ReserveRecoverRulesHeight = _priorGate;
+            Globals.LastBlock = _priorLastBlock;
+            await _host.StopAsync();
+            _host.Dispose();
+            MempoolEvictionUtility.InvalidateAdmissionStats();
+            try { DbContext.CloseDB(); } catch { }
+            Globals.CustomPath = _priorCustomPath;
+            try { Directory.Delete(_tempRoot, recursive: true); } catch { }
+        }
+
+        private static async Task<bool> Within(int seconds, Func<bool> condition)
+        {
+            var watch = Stopwatch.StartNew();
+            while (!condition())
+            {
+                if (watch.Elapsed.TotalSeconds > seconds) return false;
+                await Task.Delay(20);
+            }
+            return true;
+        }
+
+        private static async Task ConnectPeer()
+        {
+            await P2PClient.ManualConnectToPeers(new Peers { PeerIP = "127.0.0.1", IsOutgoing = true });
+            Assert.True(await Within(10, () => Globals.Nodes.Values.Any(n => n.IsConnected)), "the wallet did not connect to the peer");
+        }
+
+        private async Task<JObject> Endpoint() => JObject.Parse(await new RSV1Controller().RecoverReserveAccountTx(_restoreCode, _address, Password));
+
+        private Transaction ReserveSend()
+        {
+            var tx = new Transaction
+            {
+                Timestamp = TimeUtil.GetTime(), FromAddress = _address, ToAddress = "xRBXrecipient", Amount = 0.0001M, Nonce = 0,
+                TransactionType = TransactionType.TX, UnlockTime = TimeUtil.GetReserveTime(),
+            };
+            tx.Fee = FeeCalcService.CalculateTXFee(tx);
+            tx.Build();
+            tx.Signature = SignatureService.CreateSignature(tx.Hash, _vault.Key, _vault.Pub);
+            return tx;
+        }
+
+        [Fact]
+        public async Task APeerTakesTheRecover_TheEndpointSaysItWasSent_AndItTookTheWaitingSendsPlaceHere()
+        {
+            await ConnectPeer();
+            var send = ReserveSend();
+            Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(send, TransactionData.GetPool()));
+
+            var answer = await Endpoint();
+
+            Assert.True((bool)answer["Success"]!, (string?)answer["Message"]);
+            var hash = (string)answer["Hash"]!;
+            Assert.Equal(new[] { hash }, PeerHub.Got.Select(t => t.Hash).ToArray());
+            Assert.Equal(new[] { hash }, TransactionData.GetPool().Find(x => x.FromAddress == _address).Select(x => x.Hash).ToArray());
+        }
+
+        [Fact]
+        public async Task TheOnlyPeerRefusesTheRecover_TheEndpointSaysSo()
+        {
+            await ConnectPeer();
+            PeerHub.Answer = "TFVP";
+
+            var answer = await Endpoint();
+
+            Assert.Single(PeerHub.Got);
+            Assert.False((bool)answer["Success"]!);
+            Assert.Contains($"Recover() {PeerHub.Got.Single().Hash} was not sent", (string)answer["Message"]!);
+            Assert.Contains("1 refused it", (string)answer["Message"]!);
+        }
+
+        [Fact]
+        public async Task ThePeerDoesNotAnswerInTime_TheEndpointSaysSo()
+        {
+            await ConnectPeer();
+            PeerHub.Answer = null;
+            P2PClient.RelayAnswerLimit = TimeSpan.FromSeconds(1);
+
+            var watch = Stopwatch.StartNew();
+            var answer = await Endpoint();
+
+            Assert.True(watch.Elapsed < TimeSpan.FromSeconds(8), $"the endpoint waited {watch.Elapsed}");
+            Assert.False((bool)answer["Success"]!);
+            Assert.Contains("1 did not answer", (string)answer["Message"]!);
+        }
+
+        [Fact]
+        public async Task NoPeerIsConnected_TheEndpointSaysTheRecoverWentNowhere()
+        {
+            var answer = await Endpoint();
+
+            Assert.False((bool)answer["Success"]!);
+            Assert.Contains("no peer is connected", (string)answer["Message"]!);
+            Assert.Empty(PeerHub.Got);
+        }
+    }
+}

@@ -22,7 +22,7 @@ namespace VerifiedXCore.Tests
     /// <summary>
     /// A block carries a reserve's Recover() as the reserve's only transaction. A valid Recover() entering a pool takes the
     /// place of its reserve's other waiting transactions, instead of being refused beside them; a producer takes it ahead of
-    /// them; and what the wallet reports as sent is what a peer takes. Block validity is unchanged.
+    /// them; and the wallet's report of it is in ReserveRecoverWalletAnswerTests. Block validity is unchanged.
     /// </summary>
     [Collection("DbContextSequential")]
     public class ReserveRecoverGivesWayTests : IDisposable
@@ -251,44 +251,6 @@ namespace VerifiedXCore.Tests
                 var state = new SameBlockDebitGuard.State { BlockHeight = Gate + 2 };
                 Assert.True(order.Select(tx => SameBlockDebitGuard.TryRegister(tx, state).Ok).Any(ok => !ok));
             }
-        }
-
-        [Fact]
-        public async Task TheRecoverTheWalletReportsAsSent_IsOneAPeerHoldingTheReservesSendTakes()
-        {
-            const string password = "reserve pw 1234";
-            var info = ReserveAccount.CreateNewReserveAccount(password);
-            ReserveAccount? account = null;
-            for (var i = 0; i < 100 && account == null; i++)
-            {
-                account = ReserveAccount.GetReserveAccountSingle(info.Address);
-                if (account == null) await Task.Delay(20);
-            }
-            Assert.NotNull(account);
-            StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = info.Address, Balance = 1000M, Nonce = 0, RecoveryAccount = info.RecoveryAddress });
-            var reserveKey = ReserveAccount.GetPrivateKey(info.PrivateKey)!;
-            var reservePub = account!.PublicKey;
-            Transaction Send() => Sign(new Transaction
-            {
-                FromAddress = info.Address, ToAddress = _otherAddress, Amount = 0.0001M, Nonce = 0, TransactionType = TransactionType.TX,
-                UnlockTime = TimeUtil.GetReserveTime(),
-            }, (reserveKey, reservePub));
-
-            var send = Send();
-            Waiting(send);
-            var restoreCode = $"{info.PrivateKey}//{info.RecoveryPrivateKey}".ToBase64();
-
-            var (recover, message) = await ReserveAccount.CreateReserveRecoverTx(account, password, restoreCode);
-
-            Assert.True(recover != null, message);
-            Assert.Equal(Sorted(recover!), TransactionData.GetPool().Find(x => x.FromAddress == info.Address).Select(x => x.Hash).ToArray());
-
-            // A peer that holds the reserve's send takes the Recover() it was sent.
-            TransactionData.GetPool().DeleteAll();
-            MempoolEvictionUtility.InvalidateAdmissionStats();
-            Waiting(send);
-            Assert.True(await PeerTakes(recover!));
-            Assert.Equal(Sorted(recover!), TransactionData.GetPool().Find(x => x.FromAddress == info.Address).Select(x => x.Hash).ToArray());
         }
     }
 }
