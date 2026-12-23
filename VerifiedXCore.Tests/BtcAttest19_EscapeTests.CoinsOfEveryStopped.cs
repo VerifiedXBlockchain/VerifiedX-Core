@@ -15,11 +15,11 @@ namespace VerifiedXCore.Tests
     /// </summary>
     public partial class BtcAttest19_EscapeTests
     {
-        /// <summary>Gives the vault a second key: the coins it holds stay under the first, which is replaced.</summary>
+        /// <summary>Gives the vault another key: the coins it holds stay under the one before it, which is replaced.</summary>
         private static void ReplaceTheKey(string uid)
         {
             var (first, current) = (BtcAttestStore.ScriptRowForVault(uid)!, BtcAttestStore.ScriptRowForVault(uid)!);
-            (current.ScriptHex, current.Generation, current.KeyUID) = (ScriptOf(NewTaprootAddress()).ToHex(), first.Generation + 1, uid + "-g1");
+            (current.ScriptHex, current.Generation, current.KeyUID) = (ScriptOf(NewTaprootAddress()).ToHex(), first.Generation + 1, $"{uid}-g{first.Generation + 1}");
             BtcAttestStore.SaveScript(current);
             first.RetiredAtVfxHeight = 1;
             BtcAttestStore.SaveScript(first);

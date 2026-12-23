@@ -1,0 +1,122 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading.Tasks;
+using VerifiedXCore.Bitcoin.Attestation;
+using Xunit;
+
+namespace VerifiedXCore.Tests
+{
+    /// <summary>
+    /// A vault with replaced keys and many fixed withdrawals: what its owner may spend, and the sweeps it plans, are worked out
+    /// from what its withdrawals' rows say of their coins (from CoinsInValueOrderHeight), and those rows are read once for a plan
+    /// whatever number of keys it has. The same figure and the same sweeps as when every coin is read.
+    /// </summary>
+    public partial class BtcAttest19_EscapeTests
+    {
+        /// <summary>
+        /// An owner's withdrawal is checked against the fees kept back for the vault's sweeps. With forty withdrawals of fifty coins
+        /// fixed on the key that is moving, and thousands of small free coins, the check reads a few coins; the fees are those
+        /// worked out when every one was read.
+        /// </summary>
+        [Fact]
+        public async Task TheSweepFeesKeptBackFromAnOwner_AreTheSame_WithoutReadingTheVaultsCoins()
+        {
+            var prior = (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.VaultFeesBookedHeight, Globals.VaultAccountingV3Height, Globals.SweepAndStepAgreeHeight);
+            try
+            {
+                await Start();
+                (Globals.VaultPinBudgetHeight, Globals.VaultFeesBookedHeight, Globals.VaultAccountingV3Height, Globals.SweepAndStepAgreeHeight) = (0, 0, 0, 0);
+                Globals.CoinsInValueOrderHeight = long.MaxValue;
+                var vault = await CreateVault(H1 + 1, keyHolders: Signers);
+                await Deposit(vault.Script, 50_000_000);
+                while (Tip % BtcAttestRules.TakeRetryBlocks is > 10 or < 1) await Apply(Tip + 1);
+                var script = BtcAttestStore.ScriptRowForVault(vault.Uid)!.ScriptHex;
+                StoppedWithdrawals(vault.Uid, 40, sats: 700, pinnedAt: Tip, tag: "moving");
+                var exit = BtcAttestStore.Withdrawal($"moving-7|{vault.Uid}")!;
+                exit.IsBridgeExit = true;
+                BtcAttestStore.SaveWithdrawal(exit);
+                SeedCoins(vault.Uid, script, 2_000, _ => 330, tag: "dust");
+                SeedCoins(vault.Uid, script, 70, i => 900 + 100 * i, tag: "worth");
+                SeedCoins(vault.Uid, null, 3, _ => 5_000, tag: "scriptless");
+                ReplaceTheKey(vault.Uid);
+                StoppedWithdrawals(vault.Uid, 40, sats: 900, pinnedAt: Tip, tag: "current");
+                SeedCoins(vault.Uid, BtcAttestStore.ScriptRowForVault(vault.Uid)!.ScriptHex, 2_000, _ => 2_000, tag: "staying");
+                var stored = BtcAttestStore.Db.GetCollection<VaultCoinRow>(BtcAttestStore.Coins);
+                var old = stored.FindAll().Where(c => c.ValueSats < 50_000_000).ToList();
+                foreach (var coin in old) coin.CreatedInHeight = 3_000;                                          // long buried: a check of the vault's recent deposits does not read them
+                stored.Update(old);
+                var counts = CountedAttestStore.Install();
+                var fees = BtcWithdrawals.SweepFeesAhead(vault.Uid, null, Tip + 1);
+                Assert.True(fees > 0 && counts.Documents(BtcAttestStore.Coins) >= 80 * 50, $"{fees} sats, {counts.Documents(BtcAttestStore.Coins)} coins read");
+
+                Globals.CoinsInValueOrderHeight = 0;
+                do await Apply(Tip + 1);
+                while (BtcAttestStore.WithdrawalsWithCoinsToNote(1).Count > 0);
+                counts.Reset();
+                Assert.Equal(fees, BtcWithdrawals.SweepFeesAhead(vault.Uid, null, Tip + 1));
+                Assert.InRange(counts.Documents(BtcAttestStore.Coins), 73, 100);                                  // the free ones worth moving
+
+                counts.Reset();
+                await Verify(Request(vault.Uid, 0.0002M, feeRate: 10), Tip + 1);                                   // by the vault's owner
+                Assert.InRange(counts.Documents(BtcAttestStore.Withdrawals), 80, 1_000);
+                Assert.InRange(counts.Documents(BtcAttestStore.Coins), 73, 300);                                  // of eight thousand
+            }
+            finally
+            {
+                (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.VaultFeesBookedHeight, Globals.VaultAccountingV3Height, Globals.SweepAndStepAgreeHeight) = prior;
+            }
+        }
+
+        /// <summary>
+        /// Twelve replaced keys with a small coin each, two more with a withdrawal that stopped moving, and forty stopped withdrawals of
+        /// fifty coins on the current key: the block that plans the sweeps reads the vault's fixed withdrawals a few times, not a
+        /// few times for each key, and fixes the two sweeps that reading everything gives.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ThePlanOfAVaultOfManyReplacedKeys_ReadsItsWithdrawalsOnce_AndFixesTheSameSweeps(bool rule)
+        {
+            var prior = (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.ReplacedKeyCoinsHeight);
+            try
+            {
+                BtcAttestRules.StuckPinBlocksOverride = 5;
+                await Start();
+                Globals.VaultPinBudgetHeight = 0;
+                Globals.ReplacedKeyCoinsHeight = 0;
+                Globals.CoinsInValueOrderHeight = rule ? 0 : long.MaxValue;
+                var vault = await CreateVault(H1 + 1, keyHolders: Signers);
+                await Deposit(vault.Script, 50_000_000);
+                await Mine(Request(vault.Uid, 0.001M, feeRate: 100));                                        // holds the only large coin
+                while (Tip % BtcAttestRules.TakeRetryBlocks is > 15 or < 6) await Apply(Tip + 1);
+                for (var key = 0; key < 14; key++)
+                {
+                    ReplaceTheKey(vault.Uid);
+                    if (key is 4 or 9) StoppedWithdrawals(vault.Uid, 1, sats: 20_000 + key, rate: 12, tag: $"stalled{key}");
+                    else SeedCoins(vault.Uid, BtcAttestStore.ScriptRowForVault(vault.Uid)!.ScriptHex, 1, _ => 400, tag: $"dust{key}");
+                }
+                ReplaceTheKey(vault.Uid);
+                const int stopped = 40;
+                StoppedWithdrawals(vault.Uid, stopped);
+                while (Tip % BtcAttestRules.TakeRetryBlocks != BtcAttestRules.TakeRetryBlocks - 1) await Apply(Tip + 1);
+                var keys = BtcAttestStore.ScriptRowsForVault(vault.Uid);
+                var expected = new[] { 4, 9 }.Select(key => BtcCanonicalWithdrawal.BuildSweep(
+                    keys.Single(k => k.ScriptHex == BtcAttestStore.Coin(BtcAttestStore.Withdrawal($"stalled{key}-0|{vault.Uid}")!.Pins[0].Inputs[0])!.ScriptHex), keys[^1], 24, Tip + 1, out var from, out var why)?.Txid ?? why).ToArray();
+
+                var counts = CountedAttestStore.Install();
+                await Apply(Tip + 1);
+                var sweeps = BtcAttestStore.WithdrawalsOf(vault.Uid, VaultWithdrawalState.Pinned).Where(w => w.IsSweep && w.Pins[0].FeeRate == 24).ToList();
+                Assert.Equal(expected.OrderBy(t => t), sweeps.Select(s => s.Pins.Single().Txid).OrderBy(t => t));
+                var (rows, coins) = (counts.Documents(BtcAttestStore.Withdrawals), counts.Documents(BtcAttestStore.Coins));
+                Assert.True(rows < 8 * (stopped + 3), $"{rows} withdrawals read");
+                if (rule) Assert.True(coins < 1_000, $"{coins} coins read");
+            }
+            finally
+            {
+                (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.ReplacedKeyCoinsHeight) = prior;
+                BtcAttestRules.StuckPinBlocksOverride = null;
+            }
+        }
+    }
+}

@@ -360,8 +360,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
         }
 
+        /// <remarks><paramref name="takeableAt"/>: the coins it may take at a fee rate, as <see cref="BtcWithdrawals.TakeableCoins"/> or
+        /// <see cref="BtcWithdrawals.TakeableCoinsFor"/> gives them, from a caller that has read the vault's fixed withdrawals already.</remarks>
         public static BtcCanonicalTx? BuildSweep(VaultDepositScriptRow from, VaultDepositScriptRow to, long feeRate, long vfxHeight,
-            out List<string> takenFrom, out string? reason, LiteDatabase? db = null)
+            out List<string> takenFrom, out string? reason, LiteDatabase? db = null, Func<long, List<(VaultCoinRow Coin, List<VaultWithdrawalRow> Holders)>>? takeableAt = null)
         {
             reason = null;
             takenFrom = new List<string>();
@@ -379,7 +381,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // withdrawal paying more takes it on the current key: on a replaced key no withdrawal can, and the sweep is its
             // only way out. When the sweep confirms the part is void and fixed again on the vault's coins, as for any taker.
             var exitsToo = vfxHeight >= Globals.ReplacedKeyCoinsHeight;
-            var takeable = (vfxHeight >= Globals.CoinsInValueOrderHeight
+            var takeable = (takeableAt != null ? takeableAt(feeRate) : vfxHeight >= Globals.CoinsInValueOrderHeight
                     ? BtcWithdrawals.TakeableCoinsFor(from.SmartContractUID, long.MaxValue, feeRate, vfxHeight, db, under: from, ofExits: exitsToo) // no one coin covers it: the largest
                     : BtcWithdrawals.TakeableCoins(from.SmartContractUID, feeRate, vfxHeight, db, under: from))
                 .Where(t => t.Holders.All(h => !h.IsSweep && (!h.IsBridgeExit || exitsToo))).ToList();

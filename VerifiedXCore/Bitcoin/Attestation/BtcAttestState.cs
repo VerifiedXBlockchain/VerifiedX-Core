@@ -420,7 +420,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// From Globals.CoinsInValueOrderHeight, while the row is fixed on coins: what each coin its live transactions spend is worth
         /// (in the order of <see cref="LiveCoins"/>), the Bitcoin height each was made at, and the key they are held under. A
         /// withdrawal that may take coins of stopped ones chooses from these, and reads only the coins it chooses
-        /// (BtcWithdrawals.TakeableCoinsFor). Written at a block's start (BtcWithdrawals.NoteCoins); null before that, on any
+        /// (BtcWithdrawals.TakeableCoinsFor); what a vault's sweeps move and will cost is worked out from them too
+        /// (BtcWithdrawals.CoinsOfFixed). A transaction spends the coins of one key. Written at a block's start (BtcWithdrawals.NoteCoins); null before that, on any
         /// other row and before the height, so such a row reads, and commits, as it did.
         /// </summary>
         public List<long>? CoinSats { get; set; }
@@ -772,6 +773,22 @@ namespace VerifiedXCore.Bitcoin.Attestation
         internal const string FreeCoinsSmallestIndexName = "FreeCoinsSmallest";
 
         /// <summary>
+        /// A vault's free coins of at least <paramref name="fromSats"/> under one script, the largest first, and no smaller one read.
+        /// <paramref name="withScriptless"/>: also the coins recorded without a script, which are its first key's.
+        /// </summary>
+        public static List<VaultCoinRow> FreeCoinsWorth(string scUID, string scriptHex, bool withScriptless, long fromSats, LiteDatabase? db = null)
+        {
+            var col = (db ?? Db).GetCollection<VaultCoinRow>(Coins);
+            var last = (9_000_000_000_000_000_000 - Math.Max(1, fromSats)).ToString("D19", System.Globalization.CultureInfo.InvariantCulture);
+            IEnumerable<VaultCoinRow> Of(string key, string? script) =>
+                col.Find(LiteDB.Query.Between(FreeCoinsLargestIndexExpression, key + "|", key + "|" + last + "|" + new string('9', 20)))
+                    .Where(c => c.Status == VaultCoinStatus.Unspent && c.ValueSats >= fromSats && c.SmartContractUID == scUID && string.Equals(c.ScriptHex, script, StringComparison.Ordinal));
+            var found = Of(scriptHex.Length <= 200 ? scriptHex : "|long", scriptHex);
+            if (withScriptless) found = found.Concat(Of(scUID.Length <= 200 ? "?" + scUID : "?|long", null));
+            return found.OrderByDescending(c => c.ValueSats).ThenBy(c => c.CreatedInHeight).ThenBy(c => c.Outpoint, StringComparer.Ordinal).ToList();
+        }
+
+        /// <summary>
         /// The first <paramref name="want"/> of a vault's free coins under one script that <paramref name="usable"/> takes, the
         /// largest first, or the smallest of at least <paramref name="fromSats"/> first; of equal ones the older, then the lower
         /// outpoint. Read in that order through an index and only until it has them, whatever else the vault holds.
@@ -1070,13 +1087,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>
         /// The index on the withdrawals fixed on coins whose values are not on their rows (<see cref="VaultWithdrawalRow.CoinSats"/>):
-        /// the block each was requested in, -1 for every other row. A sweep's are never noted: nobody takes its coins.
+        /// the block each was requested in, -1 for every other row.
         /// </summary>
-        internal const string CoinsToNoteIndexExpression = "IIF($.State = 'Pinned' AND $.IsSweep != true AND $.CoinSats = null, $.RequestVfxHeight, -1)";
+        internal const string CoinsToNoteIndexExpression = "IIF($.State = 'Pinned' AND $.CoinSats = null, $.RequestVfxHeight, -1)";
         internal const string CoinsToNoteIndexName = "CoinsToNote";
 
         /// <summary>
-        /// The first <paramref name="most"/> or more of the fixed withdrawals and exit parts whose coins' values are not on their
+        /// The first <paramref name="most"/> or more of the fixed withdrawals, exit parts and sweeps whose coins' values are not on their
         /// rows, the oldest first, then by reference: read in that order through <see cref="CoinsToNoteIndexExpression"/>, all
         /// that were requested in the block of the last one with it, and no others. The same rows whether or not this node's index exists.
         /// </summary>
@@ -1085,7 +1102,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var col = (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals);
             var due = col.Query().Where(LiteDB.Query.GTE(CoinsToNoteIndexExpression, 0L)).OrderBy(BsonExpression.Create(CoinsToNoteIndexExpression)).Limit(most).ToList();
             if (due.Count == most) due.AddRange(col.Find(LiteDB.Query.EQ(CoinsToNoteIndexExpression, due[^1].RequestVfxHeight)));
-            return due.Where(x => x.State == VaultWithdrawalState.Pinned && !x.IsSweep && x.CoinSats == null)
+            return due.Where(x => x.State == VaultWithdrawalState.Pinned && x.CoinSats == null)
                 .GroupBy(x => x.Ref, StringComparer.Ordinal).Select(g => g.First())
                 .OrderBy(x => x.RequestVfxHeight).ThenBy(x => x.Ref, StringComparer.Ordinal).ToList();
         }

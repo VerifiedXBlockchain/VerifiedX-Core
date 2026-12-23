@@ -149,13 +149,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// largest <see cref="BtcCanonicalWithdrawal.MaxInputs"/>. Chosen from all of them by what the vault's fixed withdrawals say
         /// of their coins (<see cref="HeldCoins"/>), with only the coins chosen read from the store: each read, a vault of many held
         /// up every block that had a withdrawal its free coins could not pay, and with only a share of them read a withdrawal the
-        /// rest could pay was not paid. <paramref name="ofExits"/> false: none that an exit part holds.
+        /// rest could pay was not paid. <paramref name="ofExits"/> false: none that an exit part holds. <paramref name="held"/>: what
+        /// they are chosen from, by a caller that has it.
         /// </summary>
         internal static List<(VaultCoinRow Coin, List<VaultWithdrawalRow> Holders)> TakeableCoinsFor(string scUID, long amountSats, long feeRate, long vfxHeight,
-            LiteDatabase? db, VaultDepositScriptRow under, bool ofExits = true)
+            LiteDatabase? db, VaultDepositScriptRow under, bool ofExits = true) =>
+            TakeableCoinsFor(HeldCoinsRead(scUID, vfxHeight, db), amountSats, feeRate, vfxHeight, db, under, ofExits);
+
+        private static List<(VaultCoinRow Coin, List<VaultWithdrawalRow> Holders)> TakeableCoinsFor(HeldCoins held, long amountSats, long feeRate, long vfxHeight,
+            LiteDatabase? db, VaultDepositScriptRow under, bool ofExits)
         {
-            var held = HeldCoinsRead(scUID, vfxHeight, db);
-            var byValue = held.ByValue;
+            var byValue = held.Under(under.ScriptHex);
             var looked = 0;
             // The first of those between the two that can be taken, in order.
             List<TakeableFact> First(int want, int from, int to)
@@ -166,8 +170,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 {
                     some.Clear();
                     for (; from < to && some.Count < want - found.Count; from++, looked++)
-                        if (byValue[from].MaxHolderPays < feeRate && string.Equals(byValue[from].KeyScriptHex, under.ScriptHex, StringComparison.Ordinal)
-                            && !held.TakenSince.Contains(byValue[from].Outpoint))
+                        if (byValue[from].MaxHolderPays < feeRate && !held.TakenSince.Contains(byValue[from].Outpoint))
                             some.Add(byValue[from].Outpoint);
                     found.AddRange(TakeableAmong(held, some, vfxHeight, db).Where(f => f.MaxHolderPays < feeRate
                         && string.Equals(f.KeyScriptHex, under.ScriptHex, StringComparison.Ordinal) && (ofExits || !f.Holders.Any(h => h.IsBridgeExit))));
@@ -201,6 +204,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public string Vault = "";
             /// <summary>The largest first, then the older, then the lower outpoint. An exit part's may still be moving, which only its coins tell.</summary>
             public HeldCoin[] ByValue = Array.Empty<HeldCoin>();
+            private Dictionary<string, HeldCoin[]>? _byKey;
+            /// <summary>Those held under one key, in the same order.</summary>
+            public HeldCoin[] Under(string keyScriptHex) =>
+                (_byKey ??= ByValue.GroupBy(c => c.KeyScriptHex ?? "", StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.ToArray(), StringComparer.Ordinal))
+                    .GetValueOrDefault(keyScriptHex) ?? Array.Empty<HeldCoin>();
             /// <summary>Those the pass's fixes have taken since.</summary>
             public readonly HashSet<string> TakenSince = new(StringComparer.Ordinal);
             /// <summary>The vault's fixed withdrawals.</summary>
@@ -212,12 +220,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>
         /// The coins of the vault's withdrawals past the time they are given to move, less those a withdrawal still moving spends
-        /// too, from the rows of its fixed withdrawals alone.
+        /// too, from the rows of its fixed withdrawals alone (<paramref name="rows"/>: all of them, read already).
         /// </summary>
-        private static HeldCoins ReadHeldCoins(string scUID, long vfxHeight, LiteDatabase? db)
+        private static HeldCoins ReadHeldCoins(string scUID, long vfxHeight, LiteDatabase? db, List<VaultWithdrawalRow>? rows = null)
         {
-            PinnedSetReads++;
-            var rows = BtcAttestStore.WithdrawalsOf(scUID, VaultWithdrawalState.Pinned, db);
+            if (rows == null)
+            {
+                PinnedSetReads++;
+                rows = BtcAttestStore.WithdrawalsOf(scUID, VaultWithdrawalState.Pinned, db);
+            }
             var coins = new Dictionary<string, (HeldCoin Coin, bool Moving)>(StringComparer.Ordinal);
             var listed = 0;
             foreach (var row in rows)
@@ -275,7 +286,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>
-        /// At a block's start, from Globals.CoinsInValueOrderHeight: what the coins of each fixed withdrawal and exit part are worth is
+        /// At a block's start, from Globals.CoinsInValueOrderHeight: what the coins of each fixed withdrawal, exit part and sweep are worth is
         /// written on its row (<see cref="VaultWithdrawalRow.CoinSats"/>), once for as long as it is fixed on them. The oldest
         /// first, <see cref="NotedPerBlock"/> a block: long before any fixed from the height on stops moving, and those fixed before it
         /// in the blocks after it. Until then none is taken from. What a coin is worth, and the script it pays, never change; the
