@@ -261,6 +261,129 @@ namespace VerifiedXCore.Tests
             Assert.True(closed.Task.IsCompleted, $"the connection stayed open after {sent} messages");
         }
 
+        /// <summary>A hub written by hand, answering every request with <paramref name="serve"/>.</summary>
+        private static (IWebHost Host, int Port) HandWrittenHub(RequestDelegate serve)
+        {
+            var host = new WebHostBuilder()
+                .UseKestrel(options => options.Listen(IPAddress.Loopback, 0))
+                .Configure(app => { app.UseWebSockets(); app.Run(serve); })
+                .Build();
+            host.Start();
+            return (host, new Uri(host.ServerFeatures.Get<IServerAddressesFeature>()!.Addresses.First()).Port);
+        }
+
+        private const string NegotiateAnswer = "{\"connectionId\":\"c1\",\"negotiateVersion\":0,\"availableTransports\":[{\"transport\":\"WebSockets\",\"transferFormats\":[\"Text\",\"Binary\"]}]}";
+
+        /// <summary>What a hand-written hub saw of one answer: bytes written, whether all were, whether the node cut it.</summary>
+        private sealed class Answer
+        {
+            public long Sent;
+            public bool Finished;
+            public readonly TaskCompletionSource Cut = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+
+        [Fact]
+        public async Task ALongNegotiateAnswer_IsNotReadPastItsBound()
+        {
+            var answer = new Answer();
+            var (host, port) = HandWrittenHub(async context =>
+            {
+                context.RequestAborted.Register(() => answer.Cut.TrySetResult());
+                var chunk = new byte[64 * 1024];
+                Array.Fill(chunk, (byte)' ');
+                try
+                {
+                    for (var i = 0; i < 1024; i++) // 64 MiB
+                    {
+                        await context.Response.Body.WriteAsync(chunk, context.RequestAborted);
+                        Interlocked.Add(ref answer.Sent, chunk.Length);
+                    }
+                    answer.Finished = true;
+                }
+                catch { answer.Cut.TrySetResult(); }
+            });
+            using var _ = host;
+
+            Assert.False(await P2PClient.ConnectBeacon_New($"http://{Host}:{port}/beacon", FakeBeacon.BeaconAt(Host), "n", "y"));
+
+            await Task.WhenAny(answer.Cut.Task, Task.Delay(TimeSpan.FromSeconds(10)));
+            Assert.True(answer.Cut.Task.IsCompleted, $"the answer was not cut ({answer.Sent} bytes sent)");
+            Assert.False(answer.Finished);
+            Assert.True(Interlocked.Read(ref answer.Sent) < 32L * 1024 * 1024, $"{answer.Sent} bytes sent");
+        }
+
+        [Fact]
+        public async Task ASlowNegotiateAnswer_IsNotReadPastTheConnectLimit()
+        {
+            var answer = new Answer();
+            var (host, port) = HandWrittenHub(async context =>
+            {
+                context.RequestAborted.Register(() => answer.Cut.TrySetResult());
+                try
+                {
+                    // Well under the answer's bound, but never ending: 100 bytes every tenth of a second for a minute.
+                    for (var i = 0; i < 600; i++)
+                    {
+                        await context.Response.Body.WriteAsync(new byte[100], context.RequestAborted);
+                        await context.Response.Body.FlushAsync(context.RequestAborted);
+                        await Task.Delay(100, context.RequestAborted);
+                    }
+                    answer.Finished = true;
+                }
+                catch { answer.Cut.TrySetResult(); }
+            });
+            using var _ = host;
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+
+            Assert.False(await P2PClient.ConnectBeacon_New($"http://{Host}:{port}/beacon", FakeBeacon.BeaconAt(Host), "n", "y"));
+
+            await Task.WhenAny(answer.Cut.Task, Task.Delay(TimeSpan.FromSeconds(10)));
+            Assert.True(answer.Cut.Task.IsCompleted, "the answer was still being read");
+            Assert.True(clock.Elapsed < P2PClient.BeaconConnectTimeout + TimeSpan.FromSeconds(3), $"cut after {clock.Elapsed}");
+        }
+
+        [Fact]
+        public async Task AHandshakeAnswerThatDoesNotEnd_IsNotReadWhole()
+        {
+            var answer = new Answer();
+            var (host, port) = HandWrittenHub(async context =>
+            {
+                if (context.Request.Path.Value!.EndsWith("/negotiate"))
+                {
+                    context.Response.ContentType = "application/json";
+                    await context.Response.WriteAsync(NegotiateAnswer);
+                    return;
+                }
+                if (!context.WebSockets.IsWebSocketRequest) { context.Response.StatusCode = 400; return; }
+                using var socket = await context.WebSockets.AcceptWebSocketAsync();
+                await socket.ReceiveAsync(new byte[4096], CancellationToken.None); // the handshake request
+                context.RequestAborted.Register(() => answer.Cut.TrySetResult());
+                // A handshake answer with no end: 32 MiB of text in one message, never the record separator.
+                var chunk = new byte[64 * 1024];
+                Array.Fill(chunk, (byte)'a');
+                try
+                {
+                    using var stop = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted);
+                    stop.CancelAfter(TimeSpan.FromSeconds(15));
+                    for (var i = 0; i < 512 && !answer.Cut.Task.IsCompleted; i++)
+                    {
+                        await socket.SendAsync(chunk, System.Net.WebSockets.WebSocketMessageType.Text, endOfMessage: false, stop.Token);
+                        Interlocked.Add(ref answer.Sent, chunk.Length);
+                    }
+                    answer.Finished = !answer.Cut.Task.IsCompleted;
+                }
+                catch { }
+                answer.Cut.TrySetResult();
+            });
+            using var _ = host;
+
+            Assert.False(await P2PClient.ConnectBeacon_New($"http://{Host}:{port}/beacon", FakeBeacon.BeaconAt(Host), "n", "y"));
+
+            await Task.WhenAny(answer.Cut.Task, Task.Delay(TimeSpan.FromSeconds(20)));
+            Assert.False(answer.Finished);
+            Assert.True(Interlocked.Read(ref answer.Sent) < 16L * 1024 * 1024, $"{answer.Sent} bytes sent");
+        }
+
         [Fact]
         public async Task ABeaconThatSendsLittle_KeepsAnUploadsConnection()
         {

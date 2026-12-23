@@ -1234,6 +1234,112 @@ namespace VerifiedXCore.P2P
             host != null && host.Split('.').Length == 4 && IPAddress.TryParse(host, out var address)
             && address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork;
 
+        /// <summary>The most a beacon's HTTP answer may hold before the socket opens: a negotiate answer is a few hundred bytes.</summary>
+        internal const int BeaconAnswerBytes = 16 * 1024;
+
+        /// <summary>The most a beacon connection holds unread from its socket (SignalR's TransportMaxBufferSize; its default is 1 MiB).</summary>
+        internal const long BeaconTransportBufferBytes = 64 * 1024;
+
+        /// <summary>
+        /// Reads each HTTP answer of a beacon connection whole before handing it on, refusing one longer than
+        /// <see cref="BeaconAnswerBytes"/> (announced or as read) and stopping the read when the connection's opening is
+        /// cancelled, so neither a long answer nor a slow one is read on past the opening's time limit.
+        /// </summary>
+        internal sealed class BoundedBeaconAnswers : DelegatingHandler
+        {
+            private readonly CancellationToken _opening;
+            public BoundedBeaconAnswers(HttpMessageHandler inner, CancellationToken opening) : base(inner) => _opening = opening;
+
+            protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            {
+                using var both = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _opening);
+                var response = await base.SendAsync(request, both.Token);
+                try
+                {
+                    if (response.Content.Headers.ContentLength > BeaconAnswerBytes)
+                        throw new HttpRequestException($"A beacon's answer is longer than {BeaconAnswerBytes} bytes.");
+                    using var body = await response.Content.ReadAsStreamAsync(both.Token);
+                    var buffer = new byte[BeaconAnswerBytes + 1];
+                    var read = 0;
+                    int n;
+                    while ((n = await body.ReadAsync(buffer.AsMemory(read), both.Token)) > 0)
+                    {
+                        read += n;
+                        if (read > BeaconAnswerBytes)
+                            throw new HttpRequestException($"A beacon's answer is longer than {BeaconAnswerBytes} bytes.");
+                    }
+                    var content = new ByteArrayContent(buffer, 0, read);
+                    foreach (var header in response.Content.Headers)
+                        if (!string.Equals(header.Key, "Content-Length", StringComparison.OrdinalIgnoreCase))
+                            content.Headers.TryAddWithoutValidation(header.Key, header.Value);
+                    response.Content.Dispose();
+                    response.Content = content;
+                    return response;
+                }
+                catch
+                {
+                    response.Dispose();
+                    throw;
+                }
+            }
+        }
+
+        /// <summary>
+        /// The most a beacon connection's socket takes from the beacon over its life: the reply budget, and room for the
+        /// handshake's answer and keep-alive pings.
+        /// </summary>
+        internal const long BeaconSocketBytes = BeaconReplyBytes + 64 * 1024;
+
+        /// <summary>
+        /// A beacon connection's socket, ended once it has taken more than its bound from the beacon. Everything else is the
+        /// socket's own.
+        /// </summary>
+        internal sealed class BoundedBeaconSocket : System.Net.WebSockets.WebSocket
+        {
+            private readonly System.Net.WebSockets.WebSocket _socket;
+            private readonly long _bound;
+            private long _taken;
+            public BoundedBeaconSocket(System.Net.WebSockets.WebSocket socket, long bound) { _socket = socket; _bound = bound; }
+
+            private void Take(int count)
+            {
+                if ((_taken += count) <= _bound) return;
+                _socket.Abort();
+                throw new System.Net.WebSockets.WebSocketException(System.Net.WebSockets.WebSocketError.Faulted, $"A beacon sent more than {_bound} bytes on one connection.");
+            }
+
+            public override async Task<System.Net.WebSockets.WebSocketReceiveResult> ReceiveAsync(ArraySegment<byte> buffer, CancellationToken cancellationToken)
+            {
+                var result = await _socket.ReceiveAsync(buffer, cancellationToken);
+                Take(result.Count);
+                return result;
+            }
+
+            public override async ValueTask<System.Net.WebSockets.ValueWebSocketReceiveResult> ReceiveAsync(Memory<byte> buffer, CancellationToken cancellationToken)
+            {
+                var result = await _socket.ReceiveAsync(buffer, cancellationToken);
+                Take(result.Count);
+                return result;
+            }
+
+            public override System.Net.WebSockets.WebSocketCloseStatus? CloseStatus => _socket.CloseStatus;
+            public override string? CloseStatusDescription => _socket.CloseStatusDescription;
+            public override System.Net.WebSockets.WebSocketState State => _socket.State;
+            public override string? SubProtocol => _socket.SubProtocol;
+            public override void Abort() => _socket.Abort();
+            public override Task CloseAsync(System.Net.WebSockets.WebSocketCloseStatus closeStatus, string? statusDescription, CancellationToken cancellationToken) =>
+                _socket.CloseAsync(closeStatus, statusDescription, cancellationToken);
+            public override Task CloseOutputAsync(System.Net.WebSockets.WebSocketCloseStatus closeStatus, string? statusDescription, CancellationToken cancellationToken) =>
+                _socket.CloseOutputAsync(closeStatus, statusDescription, cancellationToken);
+            public override void Dispose() => _socket.Dispose();
+            public override Task SendAsync(ArraySegment<byte> buffer, System.Net.WebSockets.WebSocketMessageType messageType, bool endOfMessage, CancellationToken cancellationToken) =>
+                _socket.SendAsync(buffer, messageType, endOfMessage, cancellationToken);
+            public override ValueTask SendAsync(ReadOnlyMemory<byte> buffer, System.Net.WebSockets.WebSocketMessageType messageType, bool endOfMessage, CancellationToken cancellationToken) =>
+                _socket.SendAsync(buffer, messageType, endOfMessage, cancellationToken);
+            public override ValueTask SendAsync(ReadOnlyMemory<byte> buffer, System.Net.WebSockets.WebSocketMessageType messageType, System.Net.WebSockets.WebSocketMessageFlags messageFlags, CancellationToken cancellationToken) =>
+                _socket.SendAsync(buffer, messageType, messageFlags, cancellationToken);
+        }
+
         /// <summary>How long closing a beacon connection is waited for; the close goes on after it if the beacon is slow.</summary>
         internal static TimeSpan BeaconCloseWait = TimeSpan.FromSeconds(1);
 
@@ -1258,6 +1364,9 @@ namespace VerifiedXCore.P2P
             if (beaconRef == null || !Uri.TryCreate(url, UriKind.Absolute, out var uri) || !IsBeaconAddress(uri.Host))
                 return null;
 
+            // Not disposed with the method: the connection's HTTP answers are read under its token (BoundedBeaconAnswers).
+            var cancel = new CancellationTokenSource(BeaconConnectTimeout);
+            var opening = cancel.Token;
             var connection = new HubConnectionBuilder().WithBoundedReplies()
             .WithReplyBudget(BeaconReplyBytes, BeaconReplyMessages)
             .WithUrl(url, options => {
@@ -1268,6 +1377,17 @@ namespace VerifiedXCore.P2P
                 options.Transports = HubTransports.Allowed;
                 // The beacon is named by whoever sent the NFT: no redirect, and never this machine (BeaconClient.NewBeaconHandler).
                 BeaconHostRule(options);
+                // What the beacon answers over HTTP before the socket opens (the negotiate request) is held to
+                // BeaconAnswerBytes and stops being read when the opening is cancelled.
+                var hostOnly = options.HttpMessageHandlerFactory;
+                options.HttpMessageHandlerFactory = inner => new BoundedBeaconAnswers(hostOnly != null ? hostOnly(inner) : inner, opening);
+                // What waits unread from the socket, the handshake's answer included, before the hub protocol reads it.
+                options.TransportMaxBufferSize = BeaconTransportBufferBytes;
+                // Everything the socket takes from the beacon, counted as it arrives: the transport holds a message until its
+                // end, so a message that does not end is cut here, before any parser sees it.
+                var openSocket = options.WebSocketFactory;
+                if (openSocket != null)
+                    options.WebSocketFactory = async (context, cancel) => new BoundedBeaconSocket(await openSocket(context, cancel), BeaconSocketBytes);
             })
             .Build();
 
@@ -1291,11 +1411,10 @@ namespace VerifiedXCore.P2P
                 }
             });
 
-            using var cancel = new CancellationTokenSource(BeaconConnectTimeout);
             try
             {
                 // Bounded twice: the attempt is cancelled at the time limit, and not waited for past it.
-                await connection.StartAsync(cancel.Token).WaitAsync(BeaconConnectTimeout);
+                await connection.StartAsync(opening).WaitAsync(BeaconConnectTimeout);
             }
             catch (Exception ex)
             {
