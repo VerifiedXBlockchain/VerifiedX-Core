@@ -81,9 +81,9 @@ namespace VerifiedXCore.Tests
             return (key, "04" + Convert.ToHexString(key.publicKey().toString()).ToLowerInvariant());
         }
 
-        private static Transaction Sign(Transaction tx, (PrivateKey Key, string Pub) signer)
+        private static Transaction Sign(Transaction tx, (PrivateKey Key, string Pub) signer, long? timestamp = null)
         {
-            tx.Timestamp = TimeUtil.GetTime();
+            tx.Timestamp = timestamp ?? TimeUtil.GetTime();
             tx.Fee = FeeCalcService.CalculateTXFee(tx);
             tx.Build();
             tx.Signature = SignatureService.CreateSignature(tx.Hash, signer.Key, signer.Pub);
@@ -91,16 +91,16 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>A Recover() as the wallet builds it, signed by the reserve's key and its recovery key.</summary>
-        private Transaction Recover(long nonce, (PrivateKey Key, string Pub)? recoveryKey = null)
+        private Transaction Recover(long nonce, (PrivateKey Key, string Pub)? recoveryKey = null, long? signedAt = null, long? timestamp = null)
         {
-            var sigTime = TimeUtil.GetTime();
+            var sigTime = signedAt ?? TimeUtil.GetTime();
             var key = recoveryKey ?? _recovery;
             var sig = SignatureService.CreateSignature($"{sigTime}{_recoveryAddress}", key.Key, key.Pub);
             return Sign(new Transaction
             {
                 FromAddress = _reserve, ToAddress = "Reserve_Base", Amount = 0M, Nonce = nonce, TransactionType = TransactionType.RESERVE,
                 Data = JsonConvert.SerializeObject(new { Function = "Recover()", RecoveryAddress = _recoveryAddress, RecoverySigScript = sig, SignatureTime = sigTime }),
-            }, _vault);
+            }, _vault, timestamp);
         }
 
         private Transaction ReserveSend(long nonce, decimal amount = 0.0001M) => Sign(new Transaction
@@ -224,16 +224,83 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public async Task ASecondRecoverOfAReserve_IsRefusedBesideTheFirst_WhichStays()
+        public async Task ACopyOfAWaitingRecoverSignedAtTheSameTime_IsRefused_AndTheFirstStays()
         {
-            var first = Recover(0);
+            var signedAt = TimeUtil.GetTime();
+            var first = Recover(0, signedAt: signedAt);
             Assert.True(await PeerTakes(first));
-            await Task.Delay(1100); // another signature time, so another transaction
 
-            var second = Recover(1);
-            Assert.NotEqual(first.Hash, second.Hash);
-            Assert.False(await PeerTakes(second));
+            var copy = Recover(1, signedAt: signedAt, timestamp: TimeUtil.GetTime() - 5);
+            Assert.NotEqual(first.Hash, copy.Hash);
+            Assert.False(await PeerTakes(copy));
+            Assert.False(MempoolEvictionUtility.TryAdmitAndInsert(copy, TransactionData.GetPool())); // and under the lock
             Assert.Equal(Sorted(first), Pooled());
+        }
+
+        [Fact]
+        public async Task AWaitingRecoverPastItsTime_GivesWayToTheOwnersNewOne()
+        {
+            // As a node takes it while it downloads blocks (no age check then): a Recover() around a recovery signature 700 s old.
+            var dead = Recover(0, signedAt: TimeUtil.GetTime() - 700);
+            Waiting(dead);
+
+            var fresh = Recover(1);
+            Assert.True(await PeerTakes(fresh));
+
+            Assert.Equal(Sorted(fresh), Pooled());
+        }
+
+        [Fact]
+        public async Task AWaitingRecoverSignedEarlier_GivesWayToANewerOne_AndAnEarlierOneDoesNotDisplaceANewer()
+        {
+            var earlier = Recover(0, signedAt: TimeUtil.GetTime() - 120);
+            var newer = Recover(1, signedAt: TimeUtil.GetTime() - 60);
+            Waiting(earlier);
+
+            Assert.True(await PeerTakes(newer));
+            Assert.Equal(Sorted(newer), Pooled());
+
+            Assert.False(await PeerTakes(earlier));
+            Assert.False(MempoolEvictionUtility.TryAdmitAndInsert(earlier, TransactionData.GetPool(), out var why));
+            Assert.Contains("Recover()", why);
+            Assert.Equal(Sorted(newer), Pooled());
+        }
+
+        [Fact]
+        public void InAFullPool_AReservesRecover_IsKeptAheadOfItsOwnEarlierCallBacks()
+        {
+            var pool = TransactionData.GetPool();
+            var callBacks = Enumerable.Range(0, MempoolEvictionUtility.ProtectedPerSender).Select(i =>
+            {
+                var c = CallBack(i.ToString("x64"));
+                c.Timestamp = 1 + i;
+                c.TransactionRating = TransactionRating.A;
+                return c;
+            }).ToList();
+            var recover = Recover(9, timestamp: 100);
+            recover.TransactionRating = TransactionRating.A;
+            pool.InsertBulk(callBacks.Append(recover));
+            // The rest of the pool: other reserves' CallBack()s, each within its own protected places.
+            var filler = Globals.MaxMempoolEntries - callBacks.Count - 1;
+            pool.InsertBulk(Enumerable.Range(0, filler).Select(i => new Transaction
+            {
+                Hash = $"fill{i}", FromAddress = $"xRBXfiller{i / MempoolEvictionUtility.ProtectedPerSender}", ToAddress = "Reserve_Base",
+                Amount = 0M, Fee = 1M, Timestamp = 200 + i, TransactionType = TransactionType.RESERVE, TransactionRating = TransactionRating.A,
+                Data = JsonConvert.SerializeObject(new { Function = "CallBack()", Hash = $"p{i}" }),
+            }));
+            MempoolEvictionUtility.InvalidateAdmissionStats();
+
+            var another = new Transaction
+            {
+                Hash = "another", FromAddress = "xRBXanother", ToAddress = "Reserve_Base", Amount = 0M, Fee = 1M, Timestamp = 300_000,
+                TransactionType = TransactionType.RESERVE, TransactionRating = TransactionRating.A,
+                Data = JsonConvert.SerializeObject(new { Function = "CallBack()", Hash = "pending" }),
+            };
+            Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(another, pool, out var why), why);
+
+            Assert.NotNull(pool.FindOne(x => x.Hash == recover.Hash));
+            var latestCallBack = callBacks.Last().Hash;
+            Assert.Null(pool.FindOne(x => x.Hash == latestCallBack)); // the reserve's latest CallBack() went in its place
         }
 
         [Fact]
