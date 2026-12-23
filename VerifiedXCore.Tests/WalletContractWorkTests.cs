@@ -42,11 +42,23 @@ namespace VerifiedXCore.Tests
         {
             SmartContractMain.SmartContractData.CreateForTests = null;
             WalletContractWork.MostWaiting = _priorMost;
-            Drained().GetAwaiter().GetResult();
-            Globals.IgnoreIncomingNFTs = _priorIgnoreNfts;
-            Globals.NFTTimeout = _priorTimeout;
-            base.Dispose();
+            try
+            {
+                // Bounded: a piece that never ends fails this test instead of holding the whole run.
+                if (!Drained().Wait(DrainLimit))
+                    throw new TimeoutException($"The wallet's contract work did not drain within {DrainLimit}.");
+            }
+            finally
+            {
+                // Also after a timeout: later tests start from the settings and the store this one found.
+                Globals.IgnoreIncomingNFTs = _priorIgnoreNfts;
+                Globals.NFTTimeout = _priorTimeout;
+                base.Dispose();
+            }
         }
+
+        /// <summary>How long a test waits for the wallet's work to drain before it fails.</summary>
+        private static readonly TimeSpan DrainLimit = TimeSpan.FromMinutes(2);
 
         /// <summary>Everything the blocks left for the wallet so far is done.</summary>
         private static Task Drained() => WalletContractWork.RunAsync("", () => Task.CompletedTask);
@@ -289,19 +301,25 @@ namespace VerifiedXCore.Tests
             string StateHeld() => JsonConvert.SerializeObject(SmartContractMain.SmartContractData.GetSmartContract(evolved)!.Features);
             var before = StateHeld();
 
-            using var hold = new SemaphoreSlim(0);
-            using (WalletContractWork.BeginBlock()) await WalletContractWork.RunAsync("x", () => hold.WaitAsync(TimeSpan.FromSeconds(60)));
-            WalletContractWork.MostWaiting = 0; // that one runs, and nothing may wait behind it
-            await Apply(
-                On("Burn()", TransactionType.NFT_BURN, burned, null, _here, _here),
-                On("Transfer()", TransactionType.NFT_TX, sent, Plain(sent, _here), _here, _elsewhere, 1),
-                On("Evolve()", TransactionType.NFT_TX, evolved, two, Casters[0], _here),
-                On("Transfer()", TransactionType.NFT_TX, received, Plain(received, Casters[1]), Casters[1], _here, locators: "a-beacon"));
-            Assert.Null(SmartContractStateTrei.GetSmartContractState(burned));
-            Assert.Equal(two, SmartContractStateTrei.GetSmartContractState(evolved)!.ContractData);
-            Assert.NotNull(SmartContractMain.SmartContractData.GetSmartContract(burned)); // its work found no place
-            WalletContractWork.MostWaiting = _priorMost;
-            hold.Release();
+            var hold = new SemaphoreSlim(0); // not disposed while the piece below may wait on it (see the reserve test)
+            try
+            {
+                using (WalletContractWork.BeginBlock()) await WalletContractWork.RunAsync("x", () => hold.WaitAsync(TimeSpan.FromSeconds(60)));
+                WalletContractWork.MostWaiting = 0; // that one runs, and nothing may wait behind it
+                await Apply(
+                    On("Burn()", TransactionType.NFT_BURN, burned, null, _here, _here),
+                    On("Transfer()", TransactionType.NFT_TX, sent, Plain(sent, _here), _here, _elsewhere, 1),
+                    On("Evolve()", TransactionType.NFT_TX, evolved, two, Casters[0], _here),
+                    On("Transfer()", TransactionType.NFT_TX, received, Plain(received, Casters[1]), Casters[1], _here, locators: "a-beacon"));
+                Assert.Null(SmartContractStateTrei.GetSmartContractState(burned));
+                Assert.Equal(two, SmartContractStateTrei.GetSmartContractState(evolved)!.ContractData);
+                Assert.NotNull(SmartContractMain.SmartContractData.GetSmartContract(burned)); // its work found no place
+            }
+            finally
+            {
+                WalletContractWork.MostWaiting = _priorMost;
+                hold.Release();
+            }
             for (var i = 0; i < 300 && WalletContractWork.RunningForTests; i++) await Task.Delay(50);
 
             Assert.Null(SmartContractMain.SmartContractData.GetSmartContract(burned));
@@ -348,16 +366,24 @@ namespace VerifiedXCore.Tests
                 return tx;
             }
 
-            using var hold = new SemaphoreSlim(0);
-            using (WalletContractWork.BeginBlock()) await WalletContractWork.RunAsync("x", () => hold.WaitAsync(TimeSpan.FromSeconds(60)));
-            WalletContractWork.MostWaiting = 0; // that one runs, and nothing may wait behind it
-            await Apply(
-                Send(TransactionType.VBTC_V2_TRANSFER, new { Function = "TransferVBTCV2()", ContractUID = part, FromAddress = address, ToAddress = _here.Address, Amount = 0.4M }, 0),
-                Send(TransactionType.TKNZ_TX, new[] { new { Function = "Transfer()", ContractUID = whole, ToAddress = _here.Address, Data = SmartContractStateTrei.GetSmartContractState(whole)!.ContractData, Locators = "NA", MD5List = "NA" } }, 1));
-            Assert.All(new[] { part, whole }, uid => Assert.Equal(address, SmartContractStateTrei.GetSmartContractState(uid)!.OwnerAddress)); // not final yet
-            Assert.All(new[] { part, whole }, uid => Assert.Null(VerifiedXCore.Bitcoin.Models.VBTCContractV2.GetContract(uid)));
-            WalletContractWork.MostWaiting = _priorMost;
-            hold.Release();
+            // Not disposed while the piece below may still wait on it: a wait on a disposed semaphore never ends, and the
+            // wallet's work (and every later test's drain) would wait behind it for ever.
+            var hold = new SemaphoreSlim(0);
+            try
+            {
+                using (WalletContractWork.BeginBlock()) await WalletContractWork.RunAsync("x", () => hold.WaitAsync(TimeSpan.FromSeconds(60)));
+                WalletContractWork.MostWaiting = 0; // that one runs, and nothing may wait behind it
+                await Apply(
+                    Send(TransactionType.VBTC_V2_TRANSFER, new { Function = "TransferVBTCV2()", ContractUID = part, FromAddress = address, ToAddress = _here.Address, Amount = 0.4M }, 0),
+                    Send(TransactionType.TKNZ_TX, new[] { new { Function = "Transfer()", ContractUID = whole, ToAddress = _here.Address, Data = SmartContractStateTrei.GetSmartContractState(whole)!.ContractData, Locators = "NA", MD5List = "NA" } }, 1));
+                Assert.All(new[] { part, whole }, uid => Assert.Equal(address, SmartContractStateTrei.GetSmartContractState(uid)!.OwnerAddress)); // not final yet
+                Assert.All(new[] { part, whole }, uid => Assert.Null(VerifiedXCore.Bitcoin.Models.VBTCContractV2.GetContract(uid)));
+            }
+            finally
+            {
+                WalletContractWork.MostWaiting = _priorMost;
+                hold.Release();
+            }
             for (var i = 0; i < 300 && WalletContractWork.RunningForTests; i++) await Task.Delay(50);
 
             foreach (var uid in new[] { part, whole })
@@ -365,6 +391,34 @@ namespace VerifiedXCore.Tests
                 Assert.NotNull(SmartContractMain.SmartContractData.GetSmartContract(uid));
                 Assert.Equal("bcrt1p" + uid[..32], VerifiedXCore.Bitcoin.Models.VBTCContractV2.GetContract(uid)?.DepositAddress);
             }
+        }
+
+        /// <summary>
+        /// A test that stops while a piece of the wallet's work is still held (an assertion failing before its release) does
+        /// not hold up the ones after it: the held piece ends, and the queue drains within the limit.
+        /// </summary>
+        [Fact]
+        public async Task APieceHeldWhenATestStops_StillEnds_AndTheQueueDrains()
+        {
+            await StartWithAnAddressHere();
+            var hold = new SemaphoreSlim(0);
+            var stopped = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+            {
+                try
+                {
+                    using (WalletContractWork.BeginBlock()) await WalletContractWork.RunAsync("x", () => hold.WaitAsync(TimeSpan.FromSeconds(60)));
+                    WalletContractWork.MostWaiting = 0;
+                    throw new InvalidOperationException("an assertion failed here");
+                }
+                finally
+                {
+                    WalletContractWork.MostWaiting = _priorMost;
+                    hold.Release();
+                }
+            });
+            Assert.NotNull(stopped);
+            var drained = Drained();
+            Assert.Same(drained, await Task.WhenAny(drained, Task.Delay(TimeSpan.FromSeconds(30))));
         }
 
         /// <summary>The stores are closed and opened again while a contract is being taken into the wallet: it is there afterwards, also where the work failed on it.</summary>

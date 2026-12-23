@@ -1004,11 +1004,11 @@ namespace VerifiedXCore.Services
             var before = StoredFeatures(stored.ContractData).Royalty;
             // An empty body is written over the stored one as it is, so it carries no Royalty: passing it let the next
             // rewrite be compared against a body that had already lost it.
-            var after = string.IsNullOrEmpty(payload.Data) ? null : RoyaltyOf(payload.Data);
+            var after = string.IsNullOrEmpty(payload.Data) ? null : ComparedRoyalty(RoyaltyOf(payload.Data));
             if (before == null && after == null) return null;
             if (before != null && after != null
                 && before.Value.Amount == after.Value.Amount
-                && string.Equals(before.Value.PayTo, after.Value.PayTo, StringComparison.Ordinal))
+                && string.Equals(before.Value.PayToDigest, after.Value.PayToDigest, StringComparison.Ordinal))
                 return null;
             return $"A contract's Royalty feature cannot be changed after creation (stored: {Describe(before)}; carried: {Describe(after)}).";
         }
@@ -1057,7 +1057,7 @@ namespace VerifiedXCore.Services
         /// (VerifiedXCore.Trillium.ContractReadScope open). RunLimited: each run within ContractRunLimits.Contract (all but
         /// a block below Globals.ContractRunLimitsHeight).
         /// </summary>
-        private static readonly VerifiedXCore.Utilities.TwoGenerationCache<string, (long? ReadAt, bool Budgeted, bool RunLimited, (decimal Amount, string PayTo)? Royalty, bool Evolving, VerifiedXCore.Trillium.ContractReadUnits Units)> _storedFeatureReads = new(16_384, StringComparer.Ordinal);
+        private static readonly VerifiedXCore.Utilities.TwoGenerationCache<string, (long? ReadAt, bool Budgeted, bool RunLimited, KeptRoyalty? Royalty, bool Evolving, VerifiedXCore.Trillium.ContractReadUnits Units)> _storedFeatureReads = new(16_384, StringComparer.Ordinal);
 
         /// <summary>Tests only: forgets every stored body's features and everything kept of a body's text.</summary>
         internal static void ForgetStoredFeatureReads()
@@ -1078,7 +1078,7 @@ namespace VerifiedXCore.Services
         /// budget; where each run has its limits, one read with them. A read with fewer limits could finish where the
         /// stricter one stops. Changes no verdict: it answers as a fresh read would.
         /// </summary>
-        private static ((decimal Amount, string PayTo)? Royalty, bool Evolving) StoredFeatures(string? body)
+        private static (KeptRoyalty? Royalty, bool Evolving) StoredFeatures(string? body)
         {
             if (string.IsNullOrEmpty(body)) return (null, false);
             var bodyDigest = BodyDigest(body);
@@ -1099,7 +1099,7 @@ namespace VerifiedXCore.Services
             // the answer the first gave (a failure's too), and runs and counts nothing.
             var onceKey = timeless || clockOnly ? "features|" + digest : null;
             if (onceKey != null && StoredReadOnce() && VerifiedXCore.Trillium.ContractReadWork.TryAnswered(onceKey, out var known)
-                && known is ValueTuple<(decimal, string)?, bool> answered)
+                && known is ValueTuple<KeptRoyalty?, bool> answered)
                 return answered;
             if (_storedFeatureReads.TryGet(digest, out var kept)
                 && (kept.ReadAt == null || kept.ReadAt == ContractClock.HeightNow())
@@ -1118,10 +1118,10 @@ namespace VerifiedXCore.Services
             try { decompiled = SmartContractMain.GenerateSmartContractInMemory(body, out units); }
             catch
             {
-                CountStoredRead(units, onceKey, (((decimal, string)?)null, false)); // the work a failed read spent counts too
+                CountStoredRead(units, onceKey, ((KeptRoyalty?)null, false)); // the work a failed read spent counts too
                 return (null, false);
             }
-            var answer = (RoyaltyIn(decompiled), decompiled?.Features?.Any(f => f != null && f.FeatureName == FeatureName.Evolving) == true);
+            var answer = (ComparedRoyalty(RoyaltyIn(decompiled)), decompiled?.Features?.Any(f => f != null && f.FeatureName == FeatureName.Evolving) == true);
             CountStoredRead(units, onceKey, answer);
 
             var readAt = ContractClock.HeightHandedSince(mark);
@@ -1144,7 +1144,27 @@ namespace VerifiedXCore.Services
             catch (Exception) { return false; }
         }
 
-        private static string Describe((decimal Amount, string PayTo)? r) => r == null ? "none" : $"{r.Value.Amount} to {r.Value.PayTo}";
+        /// <summary>
+        /// A Royalty feature as the rewrite rule compares it and keeps it: the amount, the SHA-256 of the pay-to address's
+        /// UTF-16 code units (two addresses are equal exactly when these are), and the address cut to what a message shows.
+        /// The address is the contract's own text, of any length: kept whole, each body kept with its features could hold
+        /// megabytes.
+        /// </summary>
+        private readonly record struct KeptRoyalty(decimal Amount, string PayToDigest, string PayToShown);
+
+        /// <summary>The most characters of a pay-to address a refusal shows.</summary>
+        private const int ShownPayToChars = 64;
+
+        private static KeptRoyalty? ComparedRoyalty((decimal Amount, string PayTo)? royalty)
+        {
+            if (royalty == null) return null;
+            var payTo = royalty.Value.PayTo ?? "";
+            var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Runtime.InteropServices.MemoryMarshal.AsBytes(payTo.AsSpan())));
+            var cut = ShownPayToChars - (payTo.Length > ShownPayToChars && char.IsHighSurrogate(payTo[ShownPayToChars - 1]) ? 1 : 0);
+            return new KeptRoyalty(royalty.Value.Amount, digest, payTo.Length > ShownPayToChars ? payTo[..cut] + "..." : payTo);
+        }
+
+        private static string Describe(KeptRoyalty? r) => r == null ? "none" : $"{r.Value.Amount} to {r.Value.PayToShown}";
 
         /// <summary>The Royalty feature (amount, pay-to) a contract body decompiles to, or null when it has none. Never throws.</summary>
         public static (decimal Amount, string PayTo)? RoyaltyOf(string? body)
@@ -1358,6 +1378,12 @@ namespace VerifiedXCore.Services
         /// <summary><see cref="ContractCodeIsTimeless(string?)"/> for a body whose digest (<see cref="BodyDigest"/>) the caller has.</summary>
         public static bool ContractCodeIsTimeless(string? body, string digest) => !string.IsNullOrEmpty(body) && FactsOf(body, digest).NotTimeless == null;
 
+        /// <summary>
+        /// The reason <see cref="NotTimelessBecause"/> gives when reading the text itself failed (it does not unpack, or the
+        /// parse threw): unlike the others it says nothing of what the code is, and may come of a fault of this node.
+        /// </summary>
+        internal const string CannotBeRead = "it cannot be read";
+
         /// <summary>Why a body's code is not timeless; null when it is.</summary>
         public static string? NotTimelessBecause(string? body) => string.IsNullOrEmpty(body) ? "it is empty" : FactsOf(body).NotTimeless;
 
@@ -1451,6 +1477,9 @@ namespace VerifiedXCore.Services
             return facts;
         }
 
+        /// <summary>Tests only: runs as a body's text is read for its facts (a fault of this node while reading it).</summary>
+        internal static Action<string>? ParseFactsForTests;
+
         private static BodyFacts ParseFacts(string body)
         {
             TimelessParses++;
@@ -1460,6 +1489,7 @@ namespace VerifiedXCore.Services
                 new(why, why, why, textUnits ?? VerifiedXCore.Trillium.ContractReadWork.UnpackUnits(packed, SmartContractUtility.MaxDecompressedContractBytes), neverRuns);
             try
             {
+                ParseFactsForTests?.Invoke(body);
                 packed = Convert.FromBase64String(body);
                 var text = System.Text.Encoding.Unicode.GetString(SmartContractUtility.Decompress(packed));
                 var length = VerifiedXCore.Trillium.ContractReadWork.TextUnits(text);
@@ -1491,7 +1521,7 @@ namespace VerifiedXCore.Services
                     Outside(calls.FirstOrDefault(name => !TypeConversions.Contains(name) && name != "dateProc")),
                     textUnits.Value, TakesHeight: declared.Contains("DynamicEvolve"));
             }
-            catch { return All("it cannot be read"); }
+            catch { return All(CannotBeRead); }
         }
 
         /// <summary>

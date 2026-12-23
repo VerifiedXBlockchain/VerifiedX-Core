@@ -356,6 +356,23 @@ namespace VerifiedXCore.Data
             return null;
         }
 
+        /// <summary>
+        /// Sends a reserve's Recover() this node made, as <see cref="SubmitOwnTransaction"/> sends a transaction, and waits for
+        /// what the peers answer it (P2PClient.SendTXMempoolAndHear): a Recover() is dead ten minutes after it is signed, so its
+        /// owner is told when it went nowhere. Null when a peer took it; otherwise why not, and whether it waits in this node's
+        /// mempool. Nothing is recorded or sent when this node's own mempool does not take it.
+        /// </summary>
+        public static async Task<string?> SubmitOwnRecover(Transaction transaction)
+        {
+            if (!await AddToPool(transaction))
+                return "this node's mempool did not take it";
+            await AddTxToWallet(transaction, true);
+            ReserveAccount.UpdateOnlyBalance(transaction.FromAddress, transaction.Fee + transaction.Amount);
+            return (await VerifiedXCore.P2P.P2PClient.SendTXMempoolAndHear(transaction)).NoneTookReason() is { } noneTook
+                ? $"{noneTook}. It waits in this node's mempool only"
+                : null;
+        }
+
         /// <param name="oneWaitingPerSender">This node's own transaction: once nonces are enforced it is not put beside another
         /// of its sender's waiting transactions (AccountStateTrei.NonceForOwnTransaction), judged under the admission lock, so
         /// one put in the pool while this one was being built and checked keeps the nonce.</param>
@@ -394,6 +411,7 @@ namespace VerifiedXCore.Data
                     return false;
                 VerifiedXCore.Trillium.ContractAdmissionReads.NotePooled(transaction);
                 VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.DropCopiesReplacedBy(transaction);
+                MempoolEvictionUtility.GiveWayToRecover(transaction, TransactionPool);
                 return true;
             }
         }
@@ -1852,7 +1870,10 @@ namespace VerifiedXCore.Data
             // reads a row's Data.
             var txs = WaitingRows(mempool, x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash);
 
-            if(txs.Count() > 0)
+            // A reserve's Recover() takes the place of its reserve's other waiting transactions when it enters the pool
+            // (MempoolEvictionUtility.GiveWayToRecover): what they spend is not added to it. The debit guard below still
+            // judges it beside a waiting Recover() of its reserve.
+            if(txs.Count() > 0 && !SameBlockDebitGuard.IsReserveRecover(tx))
             {
                 var amount = txs.Sum(x => x.Amount + x.Fee);
                 stateTreiAcct = StateData.GetSpecificAccountStateTrei(tx.FromAddress);
