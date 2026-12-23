@@ -34,7 +34,7 @@ namespace VerifiedXCore.Trillium
 
         /// <summary>
         /// What the reads on this flow really spent, in the same units: each once, when its budget closes, one a limit stopped or
-        /// that no rule counts too, and none for an answer that was kept. This node's own measure (admission and the producer's
+        /// that no rule counts too, and one that only parsed the code; none for an answer that was kept. This node's own measure (admission and the producer's
         /// pass over the pool), never a block's: which answers are kept differs from node to node.
         /// </summary>
         public long Spent => Interlocked.Read(ref _spent);

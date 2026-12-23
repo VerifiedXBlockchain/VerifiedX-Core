@@ -640,6 +640,24 @@ namespace VerifiedXCore.Tests
             Assert.True(ContractAdmissionReads.UnitsOf(stranger.Address) > 2 * 400_000, $"{ContractAdmissionReads.UnitsOf(stranger.Address)}");
         }
 
+        /// <summary>A body refused once it is parsed, for what it costs to compile or for a fault of the parser on it, has that work counted for its sender, whether the code parses or not.</summary>
+        [Theory]
+        [InlineData("function last(){}", "costs more to compile than a contract may")]
+        [InlineData("function last(){} = = (", "costs more to compile than a contract may")]
+        [InlineData("", "cannot be read")] // a call after the last function
+        public async Task ABodyRefusedOnceItIsParsed_UsesUpWhatParsingItTook(string end, string refusal)
+        {
+            await Start();
+            var sender = Casters[0];
+            var names = Enumerable.Range(0, 2_600).Select(i => $"f{(char)('a' + i / 676)}{(char)('a' + i / 26 % 26)}{(char)('a' + i % 26)}").ToList();
+            var body = Pack(string.Concat(names.Select(n => $"function {n}(){{}}")) + string.Concat(names.Select(n => $"{n}()")) + end);
+            var payment = Signed(new VfxTx { ToAddress = Casters[1].Address, Amount = 0.1M, TransactionType = TransactionType.TX, Data = JsonConvert.SerializeObject(new { Data = body }) }, sender);
+            var (ok, why) = await TransactionValidatorService.VerifyTX(payment);
+            Assert.False(ok);
+            Assert.Contains(refusal, why);
+            Assert.True(ContractAdmissionReads.UnitsOf(sender.Address) >= LedgerIntegrityRules.CarriedBodyReads * LedgerIntegrityRules.MaxContractCompileWork, $"{ContractAdmissionReads.UnitsOf(sender.Address)}");
+        }
+
         /// <summary>
         /// The next place goes to the sender least is read for: one offered after many of another sender's is read after the first
         /// of them, not the last. With the line full, the one that would be read last gives way at once, not the newcomer.

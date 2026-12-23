@@ -298,6 +298,89 @@ namespace VerifiedXCore.Tests
                 Assert.Equal((tx.TransactionType, await CountedInABlock(height, now, tx)), (tx.TransactionType, CountedByTheProducer(tx, height, now)));
         }
 
+        // ── What parsing a body takes ───────────────────────────────────────────────────────────────────────────
+
+        private static string Letters(int i) { var s = ""; do { s = (char)('A' + i % 26) + s; i = i / 26 - 1; } while (i >= 0); return s; }
+
+        /// <summary>Functions, each called by a statement just before it when <paramref name="reported"/>: the parser then reports every one as calling itself, and nothing runs the code.</summary>
+        private static string Functions(int count, string mark, bool reported) =>
+            string.Concat(Enumerable.Range(0, count).Select(i => mark + Letters(i)).Select(name => $"{(reported ? name + "()" : "")}function {name}(){{}}"));
+
+        /// <summary>A payment that names a stored contract: nothing runs its code, every node parses it to tell whether it is a V1 contract.</summary>
+        private static VfxTx PaymentNaming(string uid, V by, V to) => Signed(new VfxTx
+        {
+            ToAddress = to.Address, Amount = 0.1M, TransactionType = TransactionType.TX, Data = JsonConvert.SerializeObject(new { ContractUID = uid }),
+        }, by);
+
+        /// <summary>
+        /// A stored body that is only parsed (it does not parse, or it reads the clock) counts what parsing it takes, as a
+        /// carried one does for each of its reads: few characters can hold thousands of functions.
+        /// </summary>
+        [Fact]
+        public async Task AStoredBodyThatIsOnlyParsed_CountsWhatParsingItTakes_AsACarriedOneDoes_FromTheHeight()
+        {
+            await Start();
+            var (height, now, owner) = (Tip + 1, TimeUtil.GetTime(), Casters[0]);
+            var broken = Pack(Functions(800, "br", reported: true));
+            var clocked = Pack(NEW29_ContractCodeTests.Source(NEW29_ContractCodeTests.WithCode(Plain(NewUid(), owner), "var passed = dateProc(\"5\")")) + "\n" + Functions(800, "cl", reported: false));
+            foreach (var body in new[] { broken, clocked })
+            {
+                Assert.False(LedgerIntegrityRules.ContractCodeIsTimeless(body));
+                var (naming, carrying) = (PaymentNaming(Stored(NewUid(), body, owner), owner, Casters[1]), PaymentCarrying(owner, Casters[1], body));
+
+                Globals.ContractTextReadCountHeight = height + 1;
+                Assert.Equal(0, await CountedInABlock(height, now, naming));
+                Globals.ContractTextReadCountHeight = height;
+                var (stored, carried) = (await CountedInABlock(height, now, naming), await CountedInABlock(height, now, carrying));
+                Assert.True(stored > 15_000, $"{stored} for {body.Length} packed characters");
+                if (body == broken) Assert.Equal(carried, LedgerIntegrityRules.CarriedBodyReads * stored);
+                else Assert.True(carried > LedgerIntegrityRules.CarriedBodyReads * stored, $"{carried} against {stored}");     // run too
+                foreach (var tx in new[] { naming, carrying }) Assert.Equal(await CountedInABlock(height, now, tx), CountedByTheProducer(tx, height, now));
+            }
+        }
+
+        /// <summary>
+        /// Bodies stored before the limits on carried ones held count what they take too: one of far more code than a body may
+        /// have now, and one the parser faults on. Neither counts more than a block holds: a transaction naming it still fits.
+        /// </summary>
+        [Fact]
+        public async Task AStoredBodyFromBeforeTheLimits_CountsWhatParsingItTakes_AndStillFitsABlock()
+        {
+            await Start();
+            var (height, now) = (Tip + 1, TimeUtil.GetTime());
+            Globals.ContractTextReadCountHeight = height;
+            var large = Pack(string.Concat(Enumerable.Repeat("a ", 300_000)) + "= = (");
+            var faulted = Pack(Functions(3_000, "f", reported: false) + string.Concat(Enumerable.Range(0, 3_000).Select(i => $"f{Letters(i)}()")));
+            foreach (var (body, least) in new[] { (large, 2_000_000), (faulted, 200_000) })
+            {
+                var units = await CountedInABlock(height, now, PaymentNaming(Stored(NewUid(), body, Casters[0]), Casters[0], Casters[1]));
+                Assert.InRange(units, least, Globals.MaxBlockContractReadWork / 10 * 9);
+            }
+        }
+
+        /// <summary>A block of small payments, each naming another such body, is refused from the height where they are more than it holds, and the producer makes none.</summary>
+        [Fact]
+        public async Task ABlockOfPaymentsNamingBodiesThatDoNotParse_IsRefusedFromTheHeight_AndTheProducerMakesNone()
+        {
+            await Start();
+            Globals.MaxBlockContractReadWork = 400_000;
+            var uids = Enumerable.Range(0, 8).Select(i => Stored(NewUid(), Pack(Functions(800, "p" + Letters(i), reported: true)), Casters[0])).ToList();
+            VfxTx[] Payments() => uids.Select(uid => PaymentNaming(uid, Casters[0], Casters[1])).ToArray();
+
+            var tip = Tip;
+            Globals.ContractTextReadCountHeight = tip + 2;
+            Assert.True(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null, Payments())), false));
+            Assert.Equal(tip + 1, Tip);
+
+            var payments = uids.Select(uid => PaymentNaming(uid, Casters[1], Casters[0])).ToArray();
+            Assert.False(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null, payments)), false));
+            Assert.Equal(tip + 1, Tip);
+            var chosen = LedgerIntegrityRules.WithinContractReadBudget(payments.ToList(), tip + 2, TimeUtil.GetTime());
+            Assert.InRange(chosen.Count, 1, 7);
+            Assert.True(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null, chosen.ToArray())), false));
+            Assert.Equal(tip + 2, Tip);
+        }
+
         // ── A vault the chain watches ───────────────────────────────────────────────────────────────────────────
 
         private static VfxTx Lock(V holder, string vault) => Signed(new VfxTx
