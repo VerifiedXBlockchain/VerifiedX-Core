@@ -33,9 +33,15 @@ namespace VerifiedXCore.Tests
         private const string Key = "sendTableTestKey";
         private readonly long _priorHeight = Globals.ContractSendsPerReadHeight;
         private readonly Block _priorLastBlock = Globals.LastBlock;
+        private readonly string? _priorCustomPath = Globals.CustomPath;
+        private readonly string _tempRoot;
 
         public ContractSendTableTests()
         {
+            // Every read resets the runner, which empties its submissions folder under the node's data path: a folder of this test's own.
+            _tempRoot = Path.Combine(Path.GetTempPath(), $"sendTableReads_{Guid.NewGuid():N}") + Path.DirectorySeparatorChar;
+            Directory.CreateDirectory(_tempRoot);
+            Globals.CustomPath = _tempRoot;
             Globals.ContractSendsPerReadHeight = Gate;
             TipBelowGate();
         }
@@ -44,7 +50,9 @@ namespace VerifiedXCore.Tests
         {
             Globals.ContractSendsPerReadHeight = _priorHeight;
             Globals.LastBlock = _priorLastBlock;
+            Globals.CustomPath = _priorCustomPath;
             lock (SendTable.SCReadData) SendTable.SCReadData.Remove(Key);
+            try { Directory.Delete(_tempRoot, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
         }
 
         /// <summary>The next block is below the height.</summary>

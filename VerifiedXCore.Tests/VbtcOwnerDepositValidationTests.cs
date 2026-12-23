@@ -93,6 +93,40 @@ namespace VerifiedXCore.Tests
                 return await TransactionValidatorService.VerifyTX(tx);
         }
 
+        /// <summary>
+        /// A transfer naming an ordinary contract of the owner's (a vault's features, but code that reads the clock, so the
+        /// chain does not read it as a vault) whose code gives a long text as its deposit address: the balance is asked for
+        /// that text, and nothing of it is remembered.
+        /// </summary>
+        [Fact]
+        public async Task LocalSubmit_AContractWhoseDepositAddressIsNotAnAddress_LeavesNothingInTheBalanceLookup()
+        {
+            const string ordinary = "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1:1786715889";
+            var body = NEW29_ContractCodeTests.WithCode(VbtcTestContracts.VaultContractData(ordinary, _owner.Address, "tb1q" + new string('q', 20_000)),
+                "function Clock() : bool\n{\n   return dateProc(\"5\")\n}");
+            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
+            {
+                SmartContractUID = ordinary, ContractData = body, MinterAddress = _owner.Address, OwnerAddress = _owner.Address,
+                SCStateTreiTokenizationTXes = new List<SmartContractStateTreiTokenizationTX>(),
+            });
+            using var electrum = new FakeElectrum(("a", true, 0M), ("b", true, 0M));
+            var tx = new Transaction
+            {
+                Timestamp = TimeUtil.GetTime(), FromAddress = _owner.Address, ToAddress = _recipient.Address, Amount = 0.0M, Fee = 0, Nonce = 0,
+                TransactionType = TransactionType.VBTC_V2_TRANSFER,
+                Data = JsonConvert.SerializeObject(new { Function = "TransferVBTCV2()", ContractUID = ordinary, FromAddress = _owner.Address, ToAddress = _recipient.Address, Amount = 0.01M }),
+            };
+            tx.Fee = VerifiedXCore.Services.FeeCalcService.CalculateTXFee(tx);
+            tx.Build();
+            tx.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(tx.Hash, _owner.Key, _owner.Pub);
+
+            var (ok, _) = await TransactionValidatorService.VerifyTX(tx);
+
+            Assert.False(ok);
+            Assert.NotEmpty(electrum.Asked); // the text was asked for, as the deposit address
+            Assert.Equal(0, VerifiedXCore.Bitcoin.ElectrumX.DepositBalanceLookup.RememberedCount);
+        }
+
         [Fact]
         public async Task LocalSubmit_DepositCovers_Accepted()
         {
