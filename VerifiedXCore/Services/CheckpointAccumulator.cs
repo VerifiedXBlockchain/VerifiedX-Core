@@ -23,8 +23,11 @@ namespace VerifiedXCore.Services
     /// <item>Each element is kept beside the value, so a changed row's old element is known. A row changed since the checkpoint
     /// before carries a higher write height (LastModifiedHeight, which the snapshots read the same way); a removed contract is
     /// noted where it is removed. A fixed share of the kept elements (one bucket of <see cref="Buckets"/>, by the checkpoint's
-    /// number) is read again against the state at every checkpoint, so a row changed any other way is taken in on every node
-    /// at the same checkpoint.</item>
+    /// number) is read again against the state at every checkpoint, so a row changed any other way is taken in at the same
+    /// checkpoint on every node that applied the same blocks, folded or not: from <see cref="Globals.CheckpointFoldHeight"/> each
+    /// block start folds the same keys on every such node (<see cref="FoldTo"/>, a budget of the chain's data alone), so a row
+    /// a fold read before it so changed is missed alike until its bucket comes. A node that built the value whole (a restore,
+    /// a rebuild), or whose folds were taken back, takes such a change in at once instead, as before.</item>
     /// <item>The value is built whole once: at the first checkpoint from the height, and again after the state was taken back
     /// below the checkpoint it was last brought to (a rollback, a restore, a rebuild), after a stop mid-update, or when the block
     /// it was brought to is no longer on the chain.</item>
@@ -41,15 +44,14 @@ namespace VerifiedXCore.Services
         /// <summary>Each kept element as it was before a fold wrote it, by fold: what taking the fold back puts back.</summary>
         public const string UndoCollection = "finality_commit_undo";
         /// <summary>
-        /// The most keys one fold reads (<see cref="FoldTo"/>), unless one set of keys the collation takes as one is more: more
-        /// than the largest block writes, so the folds keep up with the writes and drain what is behind.
+        /// The work one block start's fold does (<see cref="FoldTo"/>), the same on every node, from the chain alone: at most this
+        /// many keys folded (unless one set of keys the collation takes as one is more), as many rows read to choose them beyond
+        /// the height it stops in, as many entries of an earlier epoch's folds deleted, and as many elements put back when folds
+        /// are taken back. More keys than the largest block writes (a full block of transfers over many vaults writes about
+        /// 18,450), so the folds keep up with the writes and drain what is behind, and the checkpoint reads about its last
+        /// block's keys; and the deletions keep up with what the folds make. About 2.5 s at most on the test machine.
         /// </summary>
-        internal static int FoldBudget = 32_768;
-        /// <summary>
-        /// The time a block start's fold goes on taking keys for (it stops after the set it is in): well under a block's time, so
-        /// that on a slow node too a busy block's start stays short; what is left the next block's fold goes on with.
-        /// </summary>
-        internal static TimeSpan FoldTime = TimeSpan.FromSeconds(2);
+        internal static int FoldBudget = 24_576;
         /// <summary>The seeks one read transaction of the rows' store serves (<see cref="ReadKeys"/>).</summary>
         internal const int SeeksPerReadTransaction = 2_000;
         /// <summary>Test seam: false turns the fold off (each checkpoint then reads all its epoch's keys, as before).</summary>
@@ -105,7 +107,7 @@ namespace VerifiedXCore.Services
         {
             var collection = db.GetCollection(UndoCollection);
             var done = IndexedSources.GetOrCreateValue(db);
-            lock (done) { if (done.Add(UndoCollection)) collection.EnsureIndex("Fold"); }
+            lock (done) { if (!done.Contains(UndoCollection)) { collection.EnsureIndex("Fold"); done.Add(UndoCollection); } }
             return collection;
         }
         /// <summary>
@@ -119,10 +121,11 @@ namespace VerifiedXCore.Services
             var done = IndexedSources.GetOrCreateValue(db);
             lock (done)
             {
-                if (done.Add(coll))
+                if (!done.Contains(coll))
                 {
                     collection.EnsureIndex("LastModifiedHeight");
                     if (CheckpointCommitment.NaturalKeyOf(tag) is { } natural) collection.EnsureIndex(natural);
+                    done.Add(coll);                                       // only once made: a failure is tried again
                 }
             }
             return collection;
@@ -440,7 +443,10 @@ namespace VerifiedXCore.Services
             if (DbContext.DB is { } db)
             {
                 var done = IndexedSources.GetOrCreateValue(db);
-                lock (done) { if (done.Add(DbContext.RSRV_BLOCKS)) db.GetCollection<Models.Block>(DbContext.RSRV_BLOCKS).EnsureIndex(x => x.Height); }
+                lock (done)
+                {
+                    if (!done.Contains(DbContext.RSRV_BLOCKS)) { db.GetCollection<Models.Block>(DbContext.RSRV_BLOCKS).EnsureIndex(x => x.Height); done.Add(DbContext.RSRV_BLOCKS); }
+                }
             }
             return BlockchainData.GetBlockByHeight(height)?.Hash ?? "";
         }
@@ -655,19 +661,18 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// The folds of an earlier epoch, which its checkpoint took in, and the elements they kept, are deleted a part at a time:
-        /// at each fold at most twice the fold budget's entries and for at most a quarter of <see cref="FoldTime"/>, oldest first,
-        /// so that the checkpoint's block does not walk them. A delete costs a fraction of a fold's key, so the parts keep up
-        /// with what the folds make. The folds stay until their entries are gone; none of them is read again (they were made
-        /// from another kept value).
+        /// at each fold exactly the fold budget's entries, or what is left of them, oldest first, so that the checkpoint's block
+        /// does not walk them. Each fold makes at most the budget's entries, so the deletions keep up: what is left of an epoch's
+        /// is gone within the next epoch. The folds stay until their entries are gone; none of them is read again (they were
+        /// made from another kept value).
         /// </summary>
         private static void DeleteStaleFolds(LiteDatabase d, long through, string throughHash)
         {
-            var clock = System.Diagnostics.Stopwatch.StartNew();
             var stale = Folds(d).FindAll().Where(f => f["Base"].AsInt64 != through || f["BaseHash"].AsString != throughHash)
                 .Select(f => f["_id"].AsInt32).OrderBy(x => x).ToList();
             if (stale.Count == 0) return;
             var undo = UndoEntries(d);
-            var left = 2 * FoldBudget;
+            var left = FoldBudget;
             var began = d.BeginTrans();
             try
             {
@@ -675,17 +680,11 @@ namespace VerifiedXCore.Services
                 {
                     var asked = left;
                     var entries = undo.Find(BsonExpression.Create("Fold = @0", seq), limit: asked).Select(e => e["_id"]).ToList();
-                    var gone = 0;
-                    foreach (var id in entries)
-                    {
-                        if (gone > 0 && clock.Elapsed > FoldTime / 4) break;
-                        undo.Delete(id);
-                        gone++;
-                    }
-                    StaleEntriesDeletedForTests += gone;
-                    left -= gone;
-                    if (gone == entries.Count && (entries.Count < asked || !undo.Exists(BsonExpression.Create("Fold = @0", seq)))) Folds(d).Delete(seq);   // its entries all gone
-                    if (left <= 0 || clock.Elapsed > FoldTime / 4) break;
+                    foreach (var id in entries) undo.Delete(id);
+                    StaleEntriesDeletedForTests += entries.Count;
+                    left -= entries.Count;
+                    if (entries.Count < asked || !undo.Exists(BsonExpression.Create("Fold = @0", seq))) Folds(d).Delete(seq);   // its entries all gone
+                    if (left <= 0) break;
                 }
                 if (began) d.Commit();
             }
@@ -715,11 +714,11 @@ namespace VerifiedXCore.Services
         /// was. The taking back is marked before it starts and its writes go in transactions of WritesPerCommit that drop the
         /// entries they put back, so one that stops is finished the next time.
         /// </summary>
-        private static void SettleFolds(LiteDatabase d, BsonDocument meta)
+        private static bool SettleFolds(LiteDatabase d, BsonDocument meta, long limit = long.MaxValue)
         {
             var folds = CurrentFolds(d, meta);
             var marker = Meta(d).FindById(3);
-            if (folds.Count == 0) { if (marker != null) Meta(d).Delete(3); return; }
+            if (folds.Count == 0) { if (marker != null) Meta(d).Delete(3); return true; }
             int keep;
             // A fold stands when the block whose start made it was not taken back, and is still on the chain: it read rows
             // only blocks below that one wrote. (Its own heights are not enough: a fold that stopped inside a height runs
@@ -735,7 +734,7 @@ namespace VerifiedXCore.Services
             }
             // A taking back under way goes on at least as far as it set out to (its folds above Keep are partly put back).
             if (marker != null && marker["Undoing"].AsBoolean) keep = Math.Min(keep, marker["Keep"].AsInt32);
-            if (keep == folds[^1]["_id"].AsInt32) { if (marker != null) Meta(d).Delete(3); return; }
+            if (keep == folds[^1]["_id"].AsInt32) { if (marker != null) Meta(d).Delete(3); return true; }
             Meta(d).Upsert(new BsonDocument { ["_id"] = 3, ["Undoing"] = true, ["Keep"] = keep, ["UndoTo"] = undoTo });
 
             var elements = Elements(d);
@@ -747,7 +746,9 @@ namespace VerifiedXCore.Services
                 {
                     // Latest written first: two keys the collation takes as one share an element, and the earlier entry holds
                     // what was there before both.
-                    var batch = undo.Find(BsonExpression.Create("Fold = @0", seq)).OrderByDescending(e => e["N"].AsInt32).Take(WritesPerCommit).ToList();
+                    if (limit <= 0) return false;                             // the rest at the next block's start
+                    var batch = undo.Find(BsonExpression.Create("Fold = @0", seq)).OrderByDescending(e => e["N"].AsInt32).Take((int)Math.Min(WritesPerCommit, limit)).ToList();
+                    limit -= batch.Count;
                     var began = d.BeginTrans();
                     try
                     {
@@ -758,19 +759,21 @@ namespace VerifiedXCore.Services
                             else elements.Upsert(e["Old"].AsDocument);
                             undo.Delete(e["_id"]);
                         }
-                        if (batch.Count < WritesPerCommit) Folds(d).Delete(seq);
+                        var done = !undo.Exists(BsonExpression.Create("Fold = @0", seq));
+                        if (done) Folds(d).Delete(seq);
                         if (began) d.Commit();
+                        if (done) break;
                     }
                     catch
                     {
                         if (began) d.Rollback();
                         throw;
                     }
-                    if (batch.Count < WritesPerCommit) break;
                 }
                 FoldsTakenBackForTests++;
             }
             Meta(d).Delete(3);
+            return true;
         }
 
         /// <summary>
@@ -807,7 +810,8 @@ namespace VerifiedXCore.Services
                 if (_rebuildNext || NotUsable(meta, height) != null) return;     // the checkpoint builds it whole
                 var through = meta!["Through"].AsInt64;
                 if (height <= through) return;
-                SettleFolds(d, meta);
+                // Folds taken back first, the budget's elements at a block start; while some are left, no fold is made.
+                if (!SettleFolds(d, meta, FoldBudget)) return;
                 DeleteStaleFolds(d, through, meta["ThroughHash"].AsString);
                 var last = LastFold(d);
                 var from = last?["To"].AsInt64 ?? through;
@@ -873,7 +877,6 @@ namespace VerifiedXCore.Services
                 var elements = Elements(d);
                 var undo = UndoEntries(d);
                 var entries = 0;
-                var clock = System.Diagnostics.Stopwatch.StartNew();
                 var began = d.BeginTrans();
                 try
                 {
@@ -895,14 +898,12 @@ namespace VerifiedXCore.Services
                         else elements.Delete(id);
                     }
 
-                    // The sets chosen, in order, while the block start's time lasts (at least one): what is left the next block's
-                    // fold goes on with.
+                    // The sets chosen, in order: what is left the next block's fold goes on with.
                     var seen = new HashSet<string>(StringComparer.Ordinal);
                     var byTag = new Dictionary<int, (ILiteCollection<BsonDocument> Coll, BsonDocument? Defaults)>();
                     var take = 0;
                     foreach (var end in ends)
                     {
-                        if (take > 0 && clock.Elapsed > FoldTime) break;
                         for (var i = take; i < end; i++)
                         {
                             var (_, s, key, _) = written[i];

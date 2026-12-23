@@ -26,7 +26,6 @@ namespace VerifiedXCore.Tests
             (Globals.FinalityVoteHeight, Globals.FinalityEpochBlocks, Globals.CommitmentDefaultFieldsHeight, Globals.CommitmentFormatV3Height, Globals.CommitmentAccumulatorHeight);
         private readonly long _priorFold = Globals.CheckpointFoldHeight;
         private readonly int _priorBudget = CheckpointAccumulator.FoldBudget;
-        private readonly TimeSpan _priorFoldTime = CheckpointAccumulator.FoldTime;
         private readonly long _priorApplied = StateData.StateAppliedThrough;
 
         public CheckpointAccumulatorTests()
@@ -41,7 +40,6 @@ namespace VerifiedXCore.Tests
             Globals.CommitmentFormatV3Height = 620;
             Globals.CommitmentAccumulatorHeight = Gate;
             Globals.CheckpointFoldHeight = Gate;
-            CheckpointAccumulator.FoldTime = TimeSpan.FromHours(1);         // folds bounded by their keys only, whatever the machine's load
             StateData.NoteStateAppliedThrough(1_000_000);                   // blocks fold only on a state applied through them
             At(Gate - 50, () =>
             {
@@ -59,7 +57,6 @@ namespace VerifiedXCore.Tests
             (Globals.FinalityVoteHeight, Globals.FinalityEpochBlocks, Globals.CommitmentDefaultFieldsHeight, Globals.CommitmentFormatV3Height, Globals.CommitmentAccumulatorHeight) = _prior;
             Globals.CheckpointFoldHeight = _priorFold;
             CheckpointAccumulator.FoldBudget = _priorBudget;
-            CheckpointAccumulator.FoldTime = _priorFoldTime;
             Globals.CustomPath = _priorCustomPath;
             try { Directory.Delete(_tempRoot, recursive: true); } catch { }
         }
@@ -960,7 +957,7 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// The checkpoint does not walk its epoch's folds: they are left, and the next epoch's folds delete them a part at a time
-        /// (at most twice the budget's entries a fold), all gone well within the next epoch.
+        /// (the budget's entries a fold, the same on every node), all gone within the next epoch, over several busy epochs.
         /// </summary>
         [Fact]
         public void AnEpochsFolds_AreDeletedAPartAtATimeByTheNextEpochsFolds_NotByItsCheckpoint()
@@ -980,14 +977,32 @@ namespace VerifiedXCore.Tests
             Checkpoint(Gate + 10);
             Assert.Equal(deleted, CheckpointAccumulator.StaleEntriesDeletedForTests);
             Assert.Equal(entries, undo.Count());                                  // the checkpoint left them
-            for (var b = 11; b <= 15; b++)
+            for (var b = 11; b <= 19; b++)
             {
                 var before = CheckpointAccumulator.StaleEntriesDeletedForTests;
                 CheckpointCommitment.OnBlockStart(new Block { Height = Gate + b });
-                Assert.InRange(CheckpointAccumulator.StaleEntriesDeletedForTests - before, 0, 2 * 50);
+                Assert.InRange(CheckpointAccumulator.StaleEntriesDeletedForTests - before, 0, 50);     // the budget's share, the same on every node
+                var height = Gate + b;
+                At(height, () => StateData.GetAccountStateTrei().InsertBulkSafe(Enumerable.Range(0, 50).Select(i => new AccountStateTrei { Key = $"xNext{height}_{i:D2}", Balance = 1M }).ToList()));
             }
-            Assert.Equal(0, undo.Count());                                        // the next epoch's blocks wrote nothing
-            Assert.All(DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.FoldsCollection).FindAll(), f => Assert.Equal(Gate + 10, f["Base"].AsInt64));
+            // Several busy epochs: what is left of an earlier epoch's entries never grows past one epoch's.
+            for (var epoch = 2; epoch <= 4; epoch++)
+            {
+                Checkpoint(Gate + 10 * epoch);
+                Assert.InRange(undo.Count(), 0, 8 * 50 + 50);
+                for (var b = 1; b <= 9; b++)
+                {
+                    var height = Gate + 10 * epoch + b;
+                    CheckpointCommitment.OnBlockStart(new Block { Height = height });
+                    At(height, () => StateData.GetAccountStateTrei().InsertBulkSafe(Enumerable.Range(0, 50).Select(i => new AccountStateTrei { Key = $"xEp{height}_{i:D2}", Balance = 1M }).ToList()));
+                }
+                Assert.All(DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.FoldsCollection).FindAll(), f => Assert.Equal(Gate + 10 * epoch, f["Base"].AsInt64));
+            }
+            for (var b = 1; b <= 9; b++) CheckpointCommitment.OnBlockStart(new Block { Height = Gate + 50 + b });
+            Checkpoint(Gate + 60);
+            for (var b = 1; b <= 9; b++) CheckpointCommitment.OnBlockStart(new Block { Height = Gate + 60 + b });
+            Assert.Equal(0, undo.Count());                                        // the last epoch's, gone in the next
+            Assert.All(DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.FoldsCollection).FindAll(), f => Assert.Equal(Gate + 60, f["Base"].AsInt64));
         }
 
         /// <summary>
@@ -1029,28 +1044,38 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// A block start's fold goes on taking keys only while its time lasts: with no time it takes one set of keys, and the next
-        /// block's fold goes on from there; the commitment is the one built whole.
+        /// Folds taken back after a rollback are put back the budget's elements at a block start, and no fold is made while some
+        /// are left; then folding goes on, and the commitment is the one built whole.
         /// </summary>
         [Fact]
-        public void AFoldStopsWhenItsTimeIsUp_AndTheNextOneGoesOn()
+        public void FoldsTakenBack_ArePutBackABudgetAtATime_AndFoldingWaitsForThem()
         {
-            var prior = CheckpointAccumulator.FoldTime;
-            CheckpointAccumulator.FoldTime = TimeSpan.Zero;
-            try
+            CheckpointAccumulator.FoldBudget = 30;
+            Checkpoint(Gate);
+            for (var b = 1; b <= 4; b++)
             {
-                Checkpoint(Gate);
-                At(Gate + 1, () => StateData.GetAccountStateTrei().InsertBulkSafe(Enumerable.Range(0, 5).Select(i => new AccountStateTrei { Key = $"xT{i}", Balance = 1M }).ToList()));
-                for (var b = 2; b <= 6; b++)
-                {
-                    var folded = CheckpointAccumulator.KeysFoldedForTests;
-                    CheckpointCommitment.OnBlockStart(new Block { Height = Gate + b });
-                    Assert.Equal(1, CheckpointAccumulator.KeysFoldedForTests - folded);
-                }
-                Assert.Equal((Gate + 5, -1L), (CheckpointAccumulator.FoldedToForTests()!.Value.To, CheckpointAccumulator.FoldedToForTests()!.Value.PartialHeight));   // the height done
-                Checkpoint(Gate + 10);
+                CheckpointCommitment.OnBlockStart(new Block { Height = Gate + b });
+                var height = Gate + b;
+                At(height, () => StateData.GetAccountStateTrei().InsertBulkSafe(Enumerable.Range(0, 30).Select(i => new AccountStateTrei { Key = $"xU{height}_{i:D2}", Balance = 1M }).ToList()));
             }
-            finally { CheckpointAccumulator.FoldTime = prior; }
+            CheckpointCommitment.OnBlockStart(new Block { Height = Gate + 5 });                 // folds made at 641 to 644, 90 elements written
+            StateData.NoteStateAppliedThrough(Gate + 1);                                         // 642 to 644 taken back
+            foreach (var h in new[] { Gate + 4, Gate + 3, Gate + 2 }) StateData.GetAccountStateTrei().DeleteManySafe(x => x.LastModifiedHeight == h);
+            StateData.NoteStateAppliedThrough(1_000_000);
+            var undo = DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.UndoCollection);
+            var folds = CheckpointAccumulator.FoldsForTests;
+            var left = undo.Count();
+            for (var b = 2; left > 30; b++)
+            {
+                CheckpointCommitment.OnBlockStart(new Block { Height = Gate + 2 });                // the next block's start, again
+                var now = undo.Count();
+                Assert.InRange(left - now, 1, 30);                                               // at most the budget a start
+                Assert.Equal(folds, CheckpointAccumulator.FoldsForTests);                          // and no fold while some are left
+                left = now;
+            }
+            for (var b = 2; b <= 9; b++) CheckpointCommitment.OnBlockStart(new Block { Height = Gate + b });
+            Assert.True(CheckpointAccumulator.FoldsForTests > folds);
+            Checkpoint(Gate + 10);
         }
 
         /// <summary>A store of its own, with the rows the constructor writes.</summary>
