@@ -25,6 +25,7 @@ namespace VerifiedXCore.Tests
         private readonly (long Vote, long Epoch, long Defaults, long Format, long Acc) _prior =
             (Globals.FinalityVoteHeight, Globals.FinalityEpochBlocks, Globals.CommitmentDefaultFieldsHeight, Globals.CommitmentFormatV3Height, Globals.CommitmentAccumulatorHeight);
         private readonly long _priorFold = Globals.CheckpointFoldHeight;
+        private readonly int _priorBudget = CheckpointAccumulator.FoldBudget;
         private readonly long _priorApplied = StateData.StateAppliedThrough;
 
         public CheckpointAccumulatorTests()
@@ -55,6 +56,7 @@ namespace VerifiedXCore.Tests
             try { DbContext.CloseDB(); } catch { }
             (Globals.FinalityVoteHeight, Globals.FinalityEpochBlocks, Globals.CommitmentDefaultFieldsHeight, Globals.CommitmentFormatV3Height, Globals.CommitmentAccumulatorHeight) = _prior;
             Globals.CheckpointFoldHeight = _priorFold;
+            CheckpointAccumulator.FoldBudget = _priorBudget;
             Globals.CustomPath = _priorCustomPath;
             try { Directory.Delete(_tempRoot, recursive: true); } catch { }
         }
@@ -492,6 +494,7 @@ namespace VerifiedXCore.Tests
         [InlineData(12)]
         public void ARandomHistoryOfBlocks_GivesTheSameCommitments_FoldedThroughTheEpochOrNot(int seed)
         {
+            CheckpointAccumulator.FoldBudget = 3 + seed % 23;                // folds stop inside heights, often
             var folds = CheckpointAccumulator.FoldsForTests;
             var folded = History(seed, fold: true);
             Assert.True(CheckpointAccumulator.FoldsForTests > folds);
@@ -536,30 +539,37 @@ namespace VerifiedXCore.Tests
             Write(Gate + 12, 10, 10);
             blocks.Insert(new Block { Height = Gate + 12, Hash = "branch-a", Transactions = new System.Collections.Generic.List<Transaction>() });
             CheckpointCommitment.OnBlockStart(new Block { Height = Gate + 13 });
-            var record = DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.MetaCollection).FindById(2);
-            Assert.Equal(Gate + 12, record["Folded"].AsInt64);                       // folded to branch a's block
-            Assert.Equal("branch-a", record["FoldedHash"].AsString);
+            var record = CheckpointAccumulator.FoldedToForTests()!.Value;
+            Assert.Equal(Gate + 12, record.To);                                      // folded to branch a's block
+            Assert.Equal("branch-a", record.ToHash);
             blocks.DeleteMany(x => x.Height == Gate + 12);
             blocks.Insert(new Block { Height = Gate + 12, Hash = "branch-b", Transactions = new System.Collections.Generic.List<Transaction>() });
             var back = Account("xF00015");
             (back.Balance, back.LastModifiedHeight) = (asItWas.Balance, asItWas.LastModifiedHeight);
             StateData.GetAccountStateTrei().Update(back);                // as it was before branch a's block, with its write height
-            var takenIn = CheckpointAccumulator.FoldsTakenInForTests;
+            var (takenIn, takenBack) = (CheckpointAccumulator.FoldsTakenInForTests, CheckpointAccumulator.FoldsTakenBackForTests);
             Checkpoint(Gate + 20);
-            Assert.Equal(takenIn, CheckpointAccumulator.FoldsTakenInForTests);
+            Assert.Equal(takenBack + 1, CheckpointAccumulator.FoldsTakenBackForTests);   // branch a's fold taken back
+            Assert.Equal(takenIn + 1, CheckpointAccumulator.FoldsTakenInForTests);        // the one made before it kept
 
-            // More than a fold's budget in one block: folded anyway, and the blocks after it fold as before.
+            // More than a fold's budget in one block: folded a budget at a time, the next fold going on inside the height, and
+            // then the next block's keys.
             At(Gate + 21, () => StateData.GetAccountStateTrei().InsertBulkSafe(Enumerable.Range(0, CheckpointAccumulator.FoldBudget + 10)
                 .Select(i => new AccountStateTrei { Key = $"xBig{i:D5}", Balance = 2M }).ToList()));
             var big = CheckpointAccumulator.KeysFoldedForTests;
             CheckpointCommitment.OnBlockStart(new Block { Height = Gate + 22 });
-            Assert.Equal(CheckpointAccumulator.FoldBudget + 10, CheckpointAccumulator.KeysFoldedForTests - big);
+            Assert.Equal(CheckpointAccumulator.FoldBudget, CheckpointAccumulator.KeysFoldedForTests - big);
+            Assert.Equal(Gate + 21, CheckpointAccumulator.FoldedToForTests()!.Value.PartialHeight);    // stopped inside the height
             Write(Gate + 22, 0, 10);
             var after = CheckpointAccumulator.KeysFoldedForTests;
             CheckpointCommitment.OnBlockStart(new Block { Height = Gate + 23 });
-            Assert.Equal(10, CheckpointAccumulator.KeysFoldedForTests - after);
+            Assert.Equal(10, CheckpointAccumulator.KeysFoldedForTests - after);                         // the height's rest (its rows fill the read)
+            Assert.Equal((Gate + 21, -1L), (CheckpointAccumulator.FoldedToForTests()!.Value.To, CheckpointAccumulator.FoldedToForTests()!.Value.PartialHeight));
+            var next = CheckpointAccumulator.KeysFoldedForTests;
+            CheckpointCommitment.OnBlockStart(new Block { Height = Gate + 24 });
+            Assert.Equal(10, CheckpointAccumulator.KeysFoldedForTests - next);                          // then Gate + 22's
             Checkpoint(Gate + 30);
-            Assert.Equal(takenIn + 1, CheckpointAccumulator.FoldsTakenInForTests);
+            Assert.Equal(takenIn + 2, CheckpointAccumulator.FoldsTakenInForTests);
         }
 
         /// <summary>
@@ -592,8 +602,9 @@ namespace VerifiedXCore.Tests
                 Assert.StartsWith("INDEX SCAN(LastModifiedHeight >", Plan(db, coll, "LastModifiedHeight > @0", 5));
                 Assert.StartsWith($"INDEX SEEK({key} =", Plan(db, coll, $"{key} = @0", "x"));
             }
-            foreach (var coll in new[] { CheckpointAccumulator.ElementsCollection, CheckpointAccumulator.FoldedCollection })
+            foreach (var coll in new[] { CheckpointAccumulator.ElementsCollection, CheckpointAccumulator.FoldsCollection })
                 Assert.StartsWith("INDEX SEEK(_id =", Plan(DbContext.DB_BtcAttest, coll, "_id = @0", "x"));
+            Assert.StartsWith("INDEX SEEK(Fold =", Plan(DbContext.DB_BtcAttest, CheckpointAccumulator.UndoCollection, "Fold = @0", 1));
         }
 
         /// <summary>
@@ -642,6 +653,7 @@ namespace VerifiedXCore.Tests
         [InlineData(108)]
         public void ARandomHistoryWithKeysTheCollationTakesAsOne_GivesTheSameCommitments_FoldedOrNot(int seed)
         {
+            CheckpointAccumulator.FoldBudget = 3 + seed % 23;                // folds stop inside heights, often
             var folds = CheckpointAccumulator.FoldsForTests;
             var folded = History(seed, fold: true, variants: true);
             Assert.True(CheckpointAccumulator.FoldsForTests > folds);
@@ -743,7 +755,7 @@ namespace VerifiedXCore.Tests
             var back = Account("xA002");
             (back.Balance, back.LastModifiedHeight) = (asItWas.Balance, asItWas.LastModifiedHeight);
             StateData.GetAccountStateTrei().Update(back);
-            Assert.Equal(Gate + 1, DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.MetaCollection).FindById(2)["Folded"].AsInt64);
+            Assert.Equal(Gate + 1, CheckpointAccumulator.FoldedToForTests()!.Value.To);
 
             Write(Gate + 2, "xA003", 70M);                                    // the other block at Gate + 2
             StateData.NoteStateAppliedThrough(Gate + 2);
@@ -827,8 +839,9 @@ namespace VerifiedXCore.Tests
             var (keys, chosen) = (CheckpointAccumulator.KeysFoldedForTests, CheckpointAccumulator.RowsChosenFromForTests);
             CheckpointCommitment.OnBlockStart(new Block { Height = Gate + 4 });
             Assert.InRange(CheckpointAccumulator.RowsChosenFromForTests - chosen, 0, CheckpointAccumulator.FoldBudget + perBlock);
-            Assert.Equal(perBlock, CheckpointAccumulator.KeysFoldedForTests - keys);                 // the first height whole
-            Assert.Equal(Gate + 1, DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.MetaCollection).FindById(2)["Folded"].AsInt64);
+            Assert.Equal(CheckpointAccumulator.FoldBudget, CheckpointAccumulator.KeysFoldedForTests - keys);   // a budget's keys
+            var at = CheckpointAccumulator.FoldedToForTests()!.Value;
+            Assert.Equal((Gate + 1, Gate + 2), (at.To, at.PartialHeight));                           // the first height, and part of the next
             for (var b = 5; b <= 9; b++) CheckpointCommitment.OnBlockStart(new Block { Height = Gate + b });
             var takenIn = CheckpointAccumulator.FoldsTakenInForTests;
             Checkpoint(Gate + 10);
@@ -836,11 +849,13 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// Taking the folded elements in at the checkpoint goes in the update's transactions of WritesPerCommit: one stopped part
-        /// way keeps the batches it committed, every one of them whole, and the next try builds the value whole.
+        /// A fold writes the kept elements as it runs, keeping each one it replaces. Taken back (the state taken back below its
+        /// block, the rows put back as they were), it puts them back before the next fold: in transactions of WritesPerCommit,
+        /// marked first, so one stopped part way keeps the batches it put back and is finished the next time. The elements are
+        /// then those of the checkpoint, and the commitment the one built whole.
         /// </summary>
         [Fact]
-        public void TakingFoldedElementsIn_KeepsToTheUpdatesBatches()
+        public void AFoldTakenBack_PutsTheKeptElementsBack_AndOneStoppedPartWayIsFinished()
         {
             const int keys = CheckpointAccumulator.WritesPerCommit + 500;
             At(Gate - 40, () => StateData.GetAccountStateTrei().InsertBulkSafe(Enumerable.Range(0, keys).Select(i => new AccountStateTrei { Key = $"xIn{i:D5}", Balance = 1M }).ToList()));
@@ -848,23 +863,40 @@ namespace VerifiedXCore.Tests
             System.Collections.Generic.Dictionary<string, byte[]> Kept() => DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.ElementsCollection)
                 .FindAll().Where(e => e["Key"].AsString.StartsWith("xIn")).ToDictionary(e => e["_id"].AsString, e => e["Hash"].AsBinary);
             var keptAtGate = Kept();
+            var rowsAtGate = StateData.GetAccountStateTrei().Find(x => x.Key.StartsWith("xIn")).ToList();
             At(Gate + 1, () =>
             {
                 var rows = StateData.GetAccountStateTrei().Find(x => x.Key.StartsWith("xIn")).ToList();
                 foreach (var a in rows) a.Balance = 2M;
                 StateData.GetAccountStateTrei().UpdateSafe(rows);
             });
-            for (var b = 2; b <= 10; b++) CheckpointCommitment.OnBlockStart(new Block { Height = Gate + b });   // folded at Gate + 2
+            StateData.NoteStateAppliedThrough(Gate + 1);
+            CheckpointCommitment.OnBlockStart(new Block { Height = Gate + 2 });                    // folded to Gate + 1
+            var written = Kept();
+            Assert.Equal(keys, keptAtGate.Count(e => !written[e.Key].AsSpan().SequenceEqual(e.Value)));
 
+            // Block Gate + 1 taken back, its rows put back as they were.
+            StateData.NoteStateAppliedThrough(Gate);
+            foreach (var row in rowsAtGate) StateData.GetAccountStateTrei().Update(row);
+            StateData.NoteStateAppliedThrough(Gate + 1);                                          // the other block at Gate + 1, writing nothing
             var step = 0;
-            CheckpointAccumulator.TakeInStepForTests = () => { if (++step == CheckpointAccumulator.WritesPerCommit + 100) throw new InvalidOperationException("stopped"); };
-            try { Assert.Throws<InvalidOperationException>(() => CheckpointCommitment.OnBlockStart(new Block { Height = Gate + 11 })); }
-            finally { CheckpointAccumulator.TakeInStepForTests = null; }
+            CheckpointAccumulator.UndoStepForTests = () => { if (++step == CheckpointAccumulator.WritesPerCommit + 100) throw new InvalidOperationException("stopped"); };
+            try { CheckpointCommitment.OnBlockStart(new Block { Height = Gate + 2 }); }          // the next fold settles first (never throws)
+            finally { CheckpointAccumulator.UndoStepForTests = null; }
+            var part = Kept();
+            Assert.Equal(CheckpointAccumulator.WritesPerCommit, keptAtGate.Count(e => part[e.Key].AsSpan().SequenceEqual(e.Value)));
+
+            DbContext.CloseDB();                                                                    // a restart
+            DbContext.Initialize();
+            var back = CheckpointAccumulator.FoldsTakenBackForTests;
+            CheckpointCommitment.OnBlockStart(new Block { Height = Gate + 2 });
+            Assert.Equal(back + 1, CheckpointAccumulator.FoldsTakenBackForTests);
             var now = Kept();
-            Assert.Equal(CheckpointAccumulator.WritesPerCommit, keptAtGate.Count(e => !now[e.Key].AsSpan().SequenceEqual(e.Value)));
+            Assert.All(keptAtGate, e => Assert.True(now[e.Key].AsSpan().SequenceEqual(e.Value)));
+            Assert.Equal(Gate + 1, CheckpointAccumulator.FoldedToForTests()!.Value.To);           // folded anew, to the other block
             var built = CheckpointAccumulator.BuiltWholeForTests;
             Checkpoint(Gate + 10);
-            Assert.Equal(built + 1, CheckpointAccumulator.BuiltWholeForTests);
+            Assert.Equal(built, CheckpointAccumulator.BuiltWholeForTests);                         // updated, not built whole
         }
 
         /// <summary>
@@ -882,8 +914,31 @@ namespace VerifiedXCore.Tests
             At(Gate + 1, () => trei.InsertBulkSafe(Enumerable.Range(0, CheckpointAccumulator.FoldBudget + off).Select(i => new AccountStateTrei { Key = $"xE{i:D5}", Balance = 1M }).ToList()));
             At(Gate + 2, () => trei.InsertBulkSafe(Enumerable.Range(0, 5).Select(i => new AccountStateTrei { Key = $"xAbove{i}", Balance = 1M }).ToList()));
             for (var b = 3; b <= 9; b++) CheckpointCommitment.OnBlockStart(new Block { Height = Gate + b });   // the start of Gate + 2 never folded: a catch-up
-            Assert.True(DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.MetaCollection).FindById(2)["Folded"].AsInt64 >= Gate + 1);
+            Assert.NotNull(CheckpointAccumulator.FoldedToForTests());
             Checkpoint(Gate + 10);
+        }
+
+        /// <summary>
+        /// One height with more keys than a fold takes is folded a budget at a time, each fold going on inside the height after a
+        /// set of keys; the checkpoint, reached mid-way, reads only the keys the folds left, and the commitment is the one built
+        /// whole.
+        /// </summary>
+        [Fact]
+        public void AHeightTooLargeForOneFold_IsFoldedInParts_AndTheCheckpointReadsOnlyTheRest()
+        {
+            CheckpointAccumulator.FoldBudget = 100;
+            Checkpoint(Gate);
+            At(Gate + 7, () => StateData.GetAccountStateTrei().InsertBulkSafe(Enumerable.Range(0, 350).Select(i => new AccountStateTrei { Key = $"xPartOf{i:D3}", Balance = 1M }).ToList()));
+            for (var b = 8; b <= 9; b++)
+            {
+                var folded = CheckpointAccumulator.KeysFoldedForTests;
+                CheckpointCommitment.OnBlockStart(new Block { Height = Gate + b });
+                Assert.Equal(100, CheckpointAccumulator.KeysFoldedForTests - folded);
+                Assert.Equal((Gate + 6, Gate + 7), (CheckpointAccumulator.FoldedToForTests()!.Value.To, CheckpointAccumulator.FoldedToForTests()!.Value.PartialHeight));
+            }
+            var read = CheckpointAccumulator.KeysReadForTests;
+            Checkpoint(Gate + 10);
+            Assert.InRange(CheckpointAccumulator.KeysReadForTests - read, 150, 150 + 20);       // the 150 left, and a bucket's share
         }
 
         /// <summary>A store of its own, with the rows the constructor writes.</summary>
@@ -999,7 +1054,8 @@ namespace VerifiedXCore.Tests
                 var pair = variants && random.Next(3) == 0;
                 At(height, () =>
                 {
-                    var writes = pair ? random.Next(17, 31) : random.Next(0, 25);
+                    // Now and then one height with many rows, folded over several blocks.
+                    var writes = pair ? random.Next(17, 31) : random.Next(10) == 0 ? random.Next(60, 120) : random.Next(0, 25);
                     var (posA, posB) = (random.Next(writes), random.Next(writes));
                     // One key, written in its two spellings at the two positions (the same position: both there).
                     var lower = pair ? $"xvar{seed}_{next++:D5}" : "";
