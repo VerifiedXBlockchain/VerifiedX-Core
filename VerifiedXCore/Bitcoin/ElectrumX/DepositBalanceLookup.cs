@@ -21,18 +21,11 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
         /// <summary>Bound on the best server's attempt, and again on the fan-out to the others.</summary>
         public static readonly TimeSpan AttemptTimeout = TimeSpan.FromSeconds(3);
 
-        /// <summary>
-        /// The longest text whose answer is remembered. A Bitcoin address is at most 90 characters; a deposit address comes
-        /// from a contract's code, which can give any text, and a longer one is asked again each time (it is not an address,
-        /// so it is answered at once without a server).
-        /// </summary>
-        internal const int MaxRememberedAddressLength = 128;
-
         /// <summary>The most addresses whose answers are remembered; past it the oldest answers are let go first. (Tests lower it.)</summary>
         internal static int MaxRememberedAddresses = 20_000;
 
         private static readonly ConcurrentDictionary<string, (decimal Btc, string Server, DateTime AtUtc)> _cache = new();
-        private static readonly object _evictLock = new();
+        private static readonly object _rememberLock = new();
 
         /// <summary>
         /// How one server is asked for a balance (Ok, BTC). Tests replace it; production asks Electrum through
@@ -68,25 +61,37 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
             return new DepositBalanceAnswer(true, btc, server.Label, false);
         }
 
+        /// <summary>
+        /// Remembers an answer for a Bitcoin address on this network only. A deposit address comes from a contract's code,
+        /// which can give any text; one that is not an address holds nothing and is answered at once without a server, so
+        /// it is never remembered. Writes are one per server answer, so they are taken one at a time: the count, the
+        /// letting go of the oldest and the new answer are one step, and the table never holds more than its limit.
+        /// </summary>
         private static void Remember(string address, (decimal Btc, string Server, DateTime AtUtc) answer)
         {
-            if (address.Length > MaxRememberedAddressLength)
+            if (!IsBitcoinAddress(address))
                 return;
-            if (!_cache.ContainsKey(address) && _cache.Count >= MaxRememberedAddresses)
+            lock (_rememberLock)
             {
-                lock (_evictLock)
+                if (!_cache.ContainsKey(address) && _cache.Count >= MaxRememberedAddresses)
                 {
-                    var over = _cache.Count - MaxRememberedAddresses + 1;
-                    if (over > 0)
-                    {
-                        // A quarter at a time, so a full table is not sorted again for every new address.
-                        var drop = Math.Max(over, MaxRememberedAddresses / 4);
-                        foreach (var oldest in _cache.OrderBy(e => e.Value.AtUtc).Take(drop).Select(e => e.Key).ToList())
-                            _cache.TryRemove(oldest, out _);
-                    }
+                    // A quarter at a time, so a full table is not sorted again for every new address.
+                    var drop = Math.Max(_cache.Count - MaxRememberedAddresses + 1, MaxRememberedAddresses / 4);
+                    foreach (var oldest in _cache.OrderBy(e => e.Value.AtUtc).Take(drop).Select(e => e.Key).ToList())
+                        _cache.TryRemove(oldest, out _);
                 }
+                _cache[address] = answer;
             }
-            _cache[address] = answer;
+        }
+
+        private static bool IsBitcoinAddress(string text)
+        {
+            try
+            {
+                VerifiedXCore.Utilities.BoundedDecode.BitcoinAddress(text, Globals.BTCNetwork);
+                return true;
+            }
+            catch (Exception) { return false; } // refused as QueryElectrumAsync refuses it: not an address on this network
         }
 
         internal static int RememberedCount => _cache.Count;

@@ -26,9 +26,13 @@ namespace VerifiedXCore.Tests
         private readonly List<ClientSettings>? _priorServers = Globals.ClientSettings;
         private readonly string _priorValidatorAddress = Globals.ValidatorAddress;
         private readonly bool _priorIsBlockCaster = Globals.IsBlockCaster;
+        private readonly Network _priorNetwork = Globals.BTCNetwork;
+
+        public ElectrumHardeningTests() { Globals.BTCNetwork = Network.Main; }
 
         public void Dispose()
         {
+            Globals.BTCNetwork = _priorNetwork;
             Globals.ClientSettings = _priorServers;
             Globals.ValidatorAddress = _priorValidatorAddress;
             Globals.IsBlockCaster = _priorIsBlockCaster;
@@ -237,13 +241,14 @@ namespace VerifiedXCore.Tests
         public async Task Lookup_AnswerIsRemembered_AndBypassWithExcludeAsksAnotherServer()
         {
             using var fake = new FakeElectrum(("a", true, 1.0M), ("b", true, 2.0M));
+            var address = SomeAddress().ToString()!;
 
-            var first = await DepositBalanceLookup.GetConfirmedBalanceAsync("addr1");
-            var cached = await DepositBalanceLookup.GetConfirmedBalanceAsync("addr1");
+            var first = await DepositBalanceLookup.GetConfirmedBalanceAsync(address);
+            var cached = await DepositBalanceLookup.GetConfirmedBalanceAsync(address);
             Assert.Equal(1.0M, cached.ConfirmedBtc);
             Assert.Single(fake.Asked);
 
-            var second = await DepositBalanceLookup.GetConfirmedBalanceAsync("addr1", bypassCache: true, excludeServer: first.Server);
+            var second = await DepositBalanceLookup.GetConfirmedBalanceAsync(address, bypassCache: true, excludeServer: first.Server);
             Assert.Equal(2.0M, second.ConfirmedBtc);
             Assert.Equal(new[] { "a", "b" }, fake.Asked);
         }
@@ -289,25 +294,59 @@ namespace VerifiedXCore.Tests
             try
             {
                 using var fake = new FakeElectrum(("a", true, 1.0M));
-                for (var i = 0; i < 30; i++)
-                    await DepositBalanceLookup.GetConfirmedBalanceAsync($"addr{i}");
+                var addresses = Enumerable.Range(0, 30).Select(_ => SomeAddress().ToString()!).ToList();
+                foreach (var address in addresses)
+                    await DepositBalanceLookup.GetConfirmedBalanceAsync(address);
 
                 Assert.True(DepositBalanceLookup.RememberedCount <= 8, $"{DepositBalanceLookup.RememberedCount} remembered");
-                Assert.Null(DepositBalanceLookup.LastKnownBalance("addr0"));
+                Assert.Null(DepositBalanceLookup.LastKnownBalance(addresses[0]));
 
                 // The newest is still remembered: asked again, no server is asked.
                 fake.Asked.Clear();
-                Assert.Equal(1.0M, (await DepositBalanceLookup.GetConfirmedBalanceAsync("addr29")).ConfirmedBtc);
+                Assert.Equal(1.0M, (await DepositBalanceLookup.GetConfirmedBalanceAsync(addresses[^1])).ConfirmedBtc);
                 Assert.Empty(fake.Asked);
             }
             finally { DepositBalanceLookup.MaxRememberedAddresses = prior; }
         }
 
         [Fact]
+        public async Task Lookup_ManyWritersAtOnce_NeverHoldMoreThanTheLimit()
+        {
+            var prior = DepositBalanceLookup.MaxRememberedAddresses;
+            DepositBalanceLookup.MaxRememberedAddresses = 16;
+            try
+            {
+                using var fake = new FakeElectrum(("a", true, 1.0M));
+                var addresses = Enumerable.Range(0, 400).Select(_ => SomeAddress().ToString()!).ToList();
+                var peak = 0;
+                await Task.WhenAll(addresses.Select(address => Task.Run(async () =>
+                {
+                    await DepositBalanceLookup.GetConfirmedBalanceAsync(address);
+                    var now = DepositBalanceLookup.RememberedCount;
+                    int seen;
+                    do { seen = peak; } while (now > seen && System.Threading.Interlocked.CompareExchange(ref peak, now, seen) != seen);
+                })));
+
+                Assert.True(peak <= 16, $"{peak} remembered at once");
+                Assert.True(DepositBalanceLookup.RememberedCount >= 16 - 16 / 4, $"{DepositBalanceLookup.RememberedCount} left: more let go than a quarter");
+            }
+            finally { DepositBalanceLookup.MaxRememberedAddresses = prior; }
+        }
+
+        [Fact]
+        public async Task Lookup_AShortTextThatIsNotAnAddress_IsNotRemembered()
+        {
+            using var fake = new FakeElectrum(("a", true, 0M));
+            await DepositBalanceLookup.GetConfirmedBalanceAsync("notAnAddress1");
+            Assert.Equal(0, DepositBalanceLookup.RememberedCount);
+            Assert.Null(DepositBalanceLookup.LastKnownBalance("notAnAddress1"));
+        }
+
+        [Fact]
         public async Task Lookup_ABitcoinAddress_IsStillRemembered()
         {
             using var fake = new FakeElectrum(("a", true, 0.25M));
-            var address = new Key().PubKey.GetAddress(ScriptPubKeyType.TaprootBIP86, Network.Main).ToString();
+            var address = new Key().PubKey.GetAddress(ScriptPubKeyType.TaprootBIP86, Network.Main).ToString()!;
 
             Assert.Equal(0.25M, (await DepositBalanceLookup.GetConfirmedBalanceAsync(address)).ConfirmedBtc);
             Assert.Equal(0.25M, DepositBalanceLookup.LastKnownBalance(address));
