@@ -179,7 +179,7 @@ namespace VerifiedXCore.Models.SmartContracts
             /// The bytes a copy may take for each character of the code it was read from, past <see cref="MaxReadCopyBytes"/>.
             /// Code the node writes holds its texts as they are, but packed code holds a text repeated in each evolve state in a
             /// few characters: each 258 bytes repeated cost the packing two or three, about 40 bytes of copy for each character
-            /// of code at the most (25 states sharing a 5,000-character text take 14). Code that computes its texts takes far
+            /// of code at the most (25 states sharing a 5,000-character text take 17). Code that computes its texts takes far
             /// more, and that is what this bounds.
             /// </summary>
             public const int ReadCopyBytesPerCodeChar = 64;
