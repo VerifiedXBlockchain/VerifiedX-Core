@@ -167,21 +167,21 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// The wallet's own Recover() with no names, on that pair. From the height its plan passes over the planted entry for the next
-        /// paused one, which goes onto the reserve's row in the place of "a1:1"; the planted token stays where it was on both rows, and
-        /// the NFT, the token contract and the vBTC move. No token's sum over the two rows changes. Below the height the plan named the
-        /// planted entry, its sum threw, and the NFT, the token contract and the vBTC stayed.
+        /// The wallet's own Recover() with no names, on that pair: its plan names the planted entry, the newest it cannot send on. From
+        /// the height it leaves in the place of "a1:1", and the reserve's balance of it is cut to the largest amount (only a token with
+        /// more units than a decimal holds loses anything); the NFT, the token contract and the vBTC move. Below the height its sum
+        /// threw after both rows were written, and the NFT, the token contract and the vBTC stayed.
         /// </summary>
         [Theory]
         [InlineData(true)]
         [InlineData(false)]
-        public async Task TheWalletsRecover_PassesOverAnEntryThatWouldNotAddUp_AndEverythingElseMoves(bool rule) => await AtTheOverflowHeight(rule, async height =>
+        public async Task TheWalletsRecover_LetsAnEntryThatWouldNotAddUpLeave_AndEverythingElseMoves(bool rule) => await AtTheOverflowHeight(rule, async height =>
         {
             const string password = "a password for this";
             var (reserve, recovery, restoreCode) = APlantedPairOnAFullRecoveryAddress(password);
             var before = SumsBesideThePair(recovery, reserve);
             var tx = await TheWalletsRecover(restoreCode, reserve, password);
-            Assert.Equal(rule ? Dust(998) : "p:1", JObject.Parse(tx.Data)["Tokens"]!["Leave"]![0]!.ToObject<string>());
+            Assert.Equal("p:1", JObject.Parse(tx.Data)["Tokens"]!["Leave"]![0]!.ToObject<string>());
             await Apply(tx, height);
 
             var (to, from) = (Row(recovery), Row(reserve));
@@ -194,31 +194,81 @@ namespace VerifiedXCore.Tests
             Assert.Equal((recovery, recovery), (owned.Nft, owned.Contract));
             Assert.Equal(new[] { 0.01M, 0M }, owned.Vbtc);
             Assert.Equal((5M, 0M), (Of(to, "a1:1"), Of(from, "a1:1")));
-            Assert.Equal((0M, 999M), (Of(to, Dust(998)), Of(from, Dust(998))));
-            Assert.Equal((decimal.MaxValue - 1M, 1.5M), (Of(to, "p:1"), Of(from, "p:1")));
+            Assert.Equal((0M, decimal.MaxValue), (Of(to, "p:1"), Of(from, "p:1")));
+            Assert.Single(from.TokenAccounts!, t => t.SmartContractUID == "p:1");
+            Assert.Equal((999M, 0M), (Of(to, Dust(998)), Of(from, Dust(998))));
             var after = SumsBesideThePair(recovery, reserve);
-            Assert.All(before, b => Assert.Equal(b.Value, after[b.Key]));                       // nothing on neither row
+            Assert.All(before, b => Assert.Equal(b.Value, after[b.Key]));
         });
 
-        /// <summary>
-        /// The owner names the planted entry to leave, and nothing else: from the height it stays, "a1:1" has no room and waits on the
-        /// reserve, and the NFT, the token contract and the vBTC move. No token's sum over the two rows changes.
-        /// </summary>
+        /// <summary>The owner names the planted entry to leave: from the height it leaves, capped on the reserve, and "a1:1" comes.</summary>
         [Fact]
-        public async Task AnEntryNamedToLeave_ThatWouldNotAddUp_StaysOnTheRecoveryAddress() => await AtTheOverflowHeight(true, async height =>
+        public async Task AnEntryNamedToLeave_ThatWouldNotAddUp_Leaves_CappedOnTheReserve() => await AtTheOverflowHeight(true, async height =>
         {
             const string password = "a password for this";
             var (reserve, recovery, restoreCode) = APlantedPairOnAFullRecoveryAddress(password);
-            var before = SumsBesideThePair(recovery, reserve);
             await Apply(await TheWalletsRecover(restoreCode, reserve, password, "a1:1", "p:1"), height);
 
             var (to, from) = (Row(recovery), Row(reserve));
-            Assert.Equal((0M, 5M), (Of(to, "a1:1"), Of(from, "a1:1")));
-            Assert.Equal((decimal.MaxValue - 1M, 1.5M), (Of(to, "p:1"), Of(from, "p:1")));
+            Assert.Equal((5M, 0M), (Of(to, "a1:1"), Of(from, "a1:1")));
+            Assert.Equal((0M, decimal.MaxValue), (Of(to, "p:1"), Of(from, "p:1")));
             var owned = WhatTheReserveOwned(recovery, reserve);
             Assert.Equal((recovery, recovery, 0.01M), (owned.Nft, owned.Contract, owned.Vbtc[0]));
-            var after = SumsBesideThePair(recovery, reserve);
-            Assert.All(before, b => Assert.Equal(b.Value, after[b.Key]));
+        });
+
+        /// <summary>
+        /// A recovery address full of entries the owner cannot send on, each a pair whose two balances do not add up: 1.5 on the reserve
+        /// and the largest amount less 1 on the address (<paramref name="pairs"/> of them), beside <paramref name="own"/> entries of
+        /// tokens the owner can send on. The reserve holds <paramref name="honest"/> tokens of its own, 5 of each.
+        /// </summary>
+        private static (string Reserve, string Recovery, string RestoreCode, string[] Honest) AFullRecoveryAddressOfPairs(string password, int pairs, int own, int honest)
+        {
+            var info = ReserveAccount.CreateNewReserveAccount(password);
+            string Pair(int i) => $"q{i:x4}:1";
+            var tokens = Enumerable.Range(0, honest).Select(i => $"h{i:x4}:1").ToArray();
+            for (var i = 0; i < pairs; i++) Contract(Pair(i), paused: true);
+            var accounts = StateData.GetAccountStateTrei();
+            accounts.InsertSafe(new AccountStateTrei
+            {
+                Key = info.Address, Balance = 50M, Nonce = 0, RecoveryAccount = info.RecoveryAddress,
+                TokenAccounts = tokens.Select(uid => Entry(uid, 5M)).Concat(Enumerable.Range(0, pairs).Select(i => Entry(Pair(i), 1.5M))).ToList(),
+            });
+            accounts.InsertSafe(new AccountStateTrei
+            {
+                Key = info.RecoveryAddress, Balance = 7M, Nonce = 0,
+                TokenAccounts = Enumerable.Range(0, own).Select(i => Entry(Dust(i), i + 1)).Concat(Enumerable.Range(0, pairs).Select(i => Entry(Pair(i), decimal.MaxValue - 1M))).ToList(),
+            });
+            return (info.Address, info.RecoveryAddress, info.RestoreCode, tokens);
+        }
+
+        /// <summary>
+        /// Every one of the thousand entries is such a pair: the wallet's own Recover() still brings the reserve's tokens, the pairs it
+        /// names leaving in their place.
+        /// </summary>
+        [Fact]
+        public async Task AFullRecoveryAddressOfPairsThatDoNotAddUp_StillTakesTheReservesTokens() => await AtTheOverflowHeight(true, async height =>
+        {
+            const string password = "a password for this";
+            var (reserve, recovery, restoreCode, honest) = AFullRecoveryAddressOfPairs(password, LedgerIntegrityRules.MaxTokenAccounts, 0, 3);
+            await Apply(await TheWalletsRecover(restoreCode, reserve, password), height);
+            var (to, from) = (Row(recovery), Row(reserve));
+            Assert.All(honest, uid => Assert.Equal((5M, 0M), (Of(to, uid), Of(from, uid))));
+            Assert.Equal(LedgerIntegrityRules.MaxTokenAccounts, to.TokenAccounts!.Count);
+        });
+
+        /// <summary>
+        /// 990 of the owner's own tokens and ten pairs that do not add up: the wallet's own Recover() names the ten pairs and brings
+        /// all ten of the reserve's tokens.
+        /// </summary>
+        [Fact]
+        public async Task OwnTokensBesideTenPairs_TheWalletsRecover_BringsAllTen() => await AtTheOverflowHeight(true, async height =>
+        {
+            const string password = "a password for this";
+            var (reserve, recovery, restoreCode, honest) = AFullRecoveryAddressOfPairs(password, 10, LedgerIntegrityRules.MaxTokenAccounts - 10, 10);
+            await Apply(await TheWalletsRecover(restoreCode, reserve, password), height);
+            var (to, from) = (Row(recovery), Row(reserve));
+            Assert.All(honest, uid => Assert.Equal((5M, 0M), (Of(to, uid), Of(from, uid))));
+            Assert.All(Enumerable.Range(0, LedgerIntegrityRules.MaxTokenAccounts - 10), i => Assert.Equal(i + 1M, Of(to, Dust(i))));   // the owner's own stay
         });
 
         /// <summary>
@@ -264,8 +314,8 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// The owner names two entries to leave, the planted one first and then an honest one of which the reserve holds 2 already:
-        /// "a1:1" takes the honest entry's place and that entry's 999 are added to the reserve's 2; the planted one stays on both rows,
-        /// "a2:1" has no room and waits. No entry is on neither row, and no token's sum over the two rows changes.
+        /// the planted one leaves for "a1:1", capped on the reserve, and the honest one for "a2:1", its 999 added to the reserve's 2. No
+        /// entry is on neither row, and no other token's sum over the two rows changes.
         /// </summary>
         [Fact]
         public async Task AnHonestEntryNamedAfterAPlantedOne_GoesOntoTheReserve_AndNoEntryIsLost() => await AtTheOverflowHeight(true, async height =>
@@ -277,19 +327,19 @@ namespace VerifiedXCore.Tests
             row.TokenAccounts!.Add(Entry(Dust(998), 2M));
             StateData.GetAccountStateTrei().UpdateSafe(row);
             var before = SumsBesideThePair(recovery, reserve);
-            var ids = (Row(recovery).TokenAccounts!.Select(t => t.SmartContractUID).ToHashSet(), Row(reserve).TokenAccounts!.Select(t => t.SmartContractUID).ToHashSet());
+            var ids = Row(recovery).TokenAccounts!.Concat(Row(reserve).TokenAccounts!).Select(t => t.SmartContractUID).ToHashSet();
 
             await Apply(await TheWalletsRecover(restoreCode, reserve, password, "a1:1, a2:1", $"p:1, {Dust(998)}"), height);
 
             var (to, from) = (Row(recovery), Row(reserve));
             Assert.Equal((5M, 0M), (Of(to, "a1:1"), Of(from, "a1:1")));
-            Assert.Equal((0M, 5M), (Of(to, "a2:1"), Of(from, "a2:1")));
+            Assert.Equal((5M, 0M), (Of(to, "a2:1"), Of(from, "a2:1")));
             Assert.Equal((0M, 1001M), (Of(to, Dust(998)), Of(from, Dust(998))));
-            Assert.Equal((decimal.MaxValue - 1M, 1.5M), (Of(to, "p:1"), Of(from, "p:1")));
+            Assert.Equal((0M, decimal.MaxValue), (Of(to, "p:1"), Of(from, "p:1")));
             var after = SumsBesideThePair(recovery, reserve);
             Assert.All(before, b => Assert.Equal(b.Value, after[b.Key]));
             var held = to.TokenAccounts!.Concat(from.TokenAccounts!).Where(t => t.Balance > 0M).Select(t => t.SmartContractUID).ToHashSet();
-            Assert.All(ids.Item1.Concat(ids.Item2), id => Assert.Contains(id, held));             // every entry is on a row
+            Assert.All(ids, id => Assert.Contains(id, held));                                   // every entry is on a row
         });
 
         /// <summary>
@@ -309,5 +359,20 @@ namespace VerifiedXCore.Tests
             Assert.Equal((0M, 10M), (Of(to, Dust(7)), Of(from, Dust(7))));                     // 8 from the address, 2 already there
             Assert.Single(from.TokenAccounts!, t => t.SmartContractUID == Dust(7));
         });
+
+        /// <summary>The check before a sum answers as the addition does, at and around half the largest amount and at its top.</summary>
+        [Fact]
+        public void TheCheckBeforeASum_AnswersAsTheAdditionDoes()
+        {
+            const decimal half = 39_614_081_257_132_168_796_771_975_167M;
+            var values = new[] { 0M, 0.4M, 1M, 1.5M, 5M, half - 1M, half - 0.5M, half, half + 1M, decimal.MaxValue - 1M, decimal.MaxValue, -half, -decimal.MaxValue };
+            foreach (var a in values)
+                foreach (var b in values)
+                {
+                    bool adds;
+                    try { _ = a + b; adds = true; } catch (OverflowException) { adds = false; }
+                    Assert.True(adds == LedgerIntegrityRules.AddsWithoutOverflow(a, b), $"{a} + {b}");
+                }
+        }
     }
 }

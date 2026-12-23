@@ -103,7 +103,7 @@ namespace VerifiedXCore.Services
                 {
                     TokenAccount? goes = null;
                     while (goes == null && leave.TryDequeue(out var name))
-                        goes = held.FirstOrDefault(h => h.SmartContractUID == name && h.Balance > 0M && h.LockedBalance == 0M && FitsOnReserve(reserve, h, height));
+                        goes = held.FirstOrDefault(h => h.SmartContractUID == name && h.Balance > 0M && h.LockedBalance == 0M);
                     if (goes == null) break;
                     held.Remove(goes);
                     left.Add(goes);
@@ -115,18 +115,11 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
-        /// From <see cref="Globals.RecoveryOverflowStaysHeight"/>, whether an entry can go onto the reserve's row: added to the reserve's
-        /// balance of the same token (<see cref="PutOnReserve"/>), the sum does not pass the largest amount. One that would stays on the
-        /// recovery address, as one with a locked balance does: added, it threw, or was cut down to the largest amount.
-        /// </summary>
-        private static bool FitsOnReserve(AccountStateTrei reserve, TokenAccount entry, long height) =>
-            height < Globals.RecoveryOverflowStaysHeight
-            || LedgerIntegrityRules.AddsWithoutOverflow(reserve.TokenAccounts?.FirstOrDefault(t => !Empty(t) && t.SmartContractUID == entry.SmartContractUID)?.Balance ?? 0M, entry.Balance);
-
-        /// <summary>
         /// Puts the entries that left the recovery address at the end of the reserve's row, in place of the ones that went the other
         /// way; one the reserve holds a balance of is added to it. The two together are past the largest amount only for a
         /// token of which more was made than its supply can say: the largest amount is kept, so such a token cannot keep its place either.
+        /// From <see cref="Globals.RecoveryOverflowStaysHeight"/> that is judged by the addition itself; before it, by a difference that
+        /// is rounded too, which let some sums throw after both rows were written.
         /// </summary>
         public static void PutOnReserve(AccountStateTrei reserve, List<TokenAccount> left, long height)
         {
@@ -134,7 +127,7 @@ namespace VerifiedXCore.Services
             foreach (var entry in left)
                 if (reserve.TokenAccounts.FirstOrDefault(t => t.SmartContractUID == entry.SmartContractUID) is { } has)
                     has.Balance = height >= Globals.RecoveryOverflowStaysHeight
-                        ? (LedgerIntegrityRules.AddsWithoutOverflow(has.Balance, entry.Balance) ? has.Balance + entry.Balance : decimal.MaxValue)   // Exchange let only sums within the largest amount leave
+                        ? (LedgerIntegrityRules.AddsWithoutOverflow(has.Balance, entry.Balance) ? has.Balance + entry.Balance : decimal.MaxValue)   // from the height the check is the addition itself: it cannot throw
                         : entry.Balance > decimal.MaxValue - has.Balance ? decimal.MaxValue : has.Balance + entry.Balance;
                 else
                     reserve.TokenAccounts.Add(Entry(entry, height));
@@ -163,7 +156,7 @@ namespace VerifiedXCore.Services
             List<string> First(IEnumerable<string> ids) => ids.Where(Nameable).Distinct(StringComparer.Ordinal).Take(MaxNames).ToList();
             var comes = First(take ?? coming.Select(t => t.SmartContractUID));
             // The owner's list whole: one that cannot leave (its balance is locked, or it has gone) is passed over for the next.
-            var goes = First(leave ?? held.AsEnumerable().Reverse().Where(t => t.LockedBalance == 0M && !comes.Contains(t.SmartContractUID) && Stuck(t) && FitsOnReserve(reserve, t, height))
+            var goes = First(leave ?? held.AsEnumerable().Reverse().Where(t => t.LockedBalance == 0M && !comes.Contains(t.SmartContractUID) && Stuck(t))
                 .Select(t => t.SmartContractUID).Take(comes.Count));
             return comes.Count == 0 ? null : new RecoveryTokens(comes, goes);
         }
