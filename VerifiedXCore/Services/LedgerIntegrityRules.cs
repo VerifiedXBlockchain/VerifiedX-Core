@@ -1394,7 +1394,7 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// What a body's text says by itself, with nothing run: why its code is not timeless (null when it is), the same with
         /// the type conversions taken as pure too, and the same with the clock (dateProc) also allowed; and the units its
-        /// length costs each read (<see cref="VerifiedXCore.Trillium.ContractReadWork.TextUnits"/>). NeverRuns: it is no code,
+        /// length (<see cref="VerifiedXCore.Trillium.ContractReadWork.TextUnits"/>) and parsing it (<see cref="ParseUnits"/>) cost each read. NeverRuns: it is no code,
         /// or code that does not parse, so every read of it fails. TakesHeight: it declares the function its readers hand the chain's
         /// height to (an evolving contract's).
         /// </summary>
@@ -1407,7 +1407,7 @@ namespace VerifiedXCore.Services
         /// </summary>
         private static readonly VerifiedXCore.Utilities.TwoGenerationCache<string, BodyFacts> _bodyFacts = new(16_384, StringComparer.Ordinal);
 
-        /// <summary>The units a body's length costs each read of it (<see cref="VerifiedXCore.Trillium.ContractReadUnits"/>); 0 for none.</summary>
+        /// <summary>The units a body's length and parsing it cost each read of it (<see cref="VerifiedXCore.Trillium.ContractReadUnits"/>); 0 for none.</summary>
         internal static long BodyTextUnits(string? body, string? digest = null) => string.IsNullOrEmpty(body) ? 0 : FactsOf(body, digest).TextUnits;
         /// <summary>Bodies parsed for a timeless verdict on this thread (tests).</summary>
         [ThreadStatic] internal static long TimelessParses;
@@ -1473,6 +1473,7 @@ namespace VerifiedXCore.Services
             if (_bodyFacts.TryGet(digest, out var kept)) return kept;
             var facts = ParseFacts(body);
             _bodyFacts.Set(digest, facts);
+            VerifiedXCore.Trillium.ContractReadWork.NoteSpent(facts.TextUnits); // this node's own measure: kept, it costs nothing again
             return facts;
         }
 
@@ -1482,17 +1483,21 @@ namespace VerifiedXCore.Services
         private static BodyFacts ParseFacts(string body)
         {
             TimelessParses++;
+            byte[]? packed = null;
             long? textUnits = null;
             BodyFacts All(string why, bool neverRuns = true) =>
-                new(why, why, why, textUnits ?? VerifiedXCore.Trillium.ContractReadWork.UnpackUnits(body, SmartContractUtility.MaxDecompressedContractBytes), neverRuns);
+                new(why, why, why, textUnits ?? VerifiedXCore.Trillium.ContractReadWork.UnpackUnits(packed, SmartContractUtility.MaxDecompressedContractBytes), neverRuns);
             try
             {
                 ParseFactsForTests?.Invoke(body);
-                var text = System.Text.Encoding.Unicode.GetString(SmartContractUtility.Decompress(Convert.FromBase64String(body)));
-                textUnits = VerifiedXCore.Trillium.ContractReadWork.TextUnits(text);
+                packed = Convert.FromBase64String(body);
+                var text = System.Text.Encoding.Unicode.GetString(SmartContractUtility.Decompress(packed));
+                var length = VerifiedXCore.Trillium.ContractReadWork.TextUnits(text);
+                textUnits = length;
                 if (text.TrimStart().StartsWith("#", StringComparison.Ordinal)) return All("it is a console command, not code");
+                textUnits = length + FaultedParseUnits(text); // where the parser faults, below, that is what it counts
                 var tree = global::Trillium.Syntax.SyntaxTree.Parse(text, preventLoopsAndRecursion: true); // as the node parses it
-                textUnits += VerifiedXCore.Trillium.ContractReadWork.SyntaxErrorUnits(tree.Diagnostics.Length);
+                textUnits = length + ParseUnits(tree, Math.Min(ContractCompileCost(tree.Root).Work, VerifiedXCore.Trillium.ContractReadBudget.MaxCompileWork));
                 if (tree.Diagnostics.Length > 0) return All("it does not parse");
                 var declared = new HashSet<string>(StringComparer.Ordinal);
                 var calls = new List<string>();
@@ -1645,19 +1650,23 @@ namespace VerifiedXCore.Services
             foreach (var body in everySpelling ? CarriedContractBodies(tx?.Data) : CarriedContractBodiesBeforeKeySpelling(tx?.Data))
             {
                 string text;
-                byte[]? unpacked;
+                byte[]? packed = null, unpacked;
                 // The fee is on the packed body: under the limits it is unpacked no further than the most characters it
                 // may have (two bytes each), so a small transaction cannot make every node unpack and read megabytes.
-                try { unpacked = limits ? SmartContractUtility.DecompressAtMost(Convert.FromBase64String(body), 2 * MaxContractBodyChars) : SmartContractUtility.Decompress(Convert.FromBase64String(body)); }
+                try
+                {
+                    packed = Convert.FromBase64String(body);
+                    unpacked = limits ? SmartContractUtility.DecompressAtMost(packed, 2 * MaxContractBodyChars) : SmartContractUtility.Decompress(packed);
+                }
                 catch // not a contract body: nothing ever runs it, but every reader unpacks it as far as this did
                 {
-                    counted.AddText(VerifiedXCore.Trillium.ContractReadWork.UnpackUnits(body, 2 * MaxContractBodyChars));
+                    counted.AddText(VerifiedXCore.Trillium.ContractReadWork.UnpackUnits(packed, 2 * MaxContractBodyChars));
                     if (OverRoom() is { } unpackedOverRoom) return unpackedOverRoom;
                     continue;
                 }
                 if (unpacked == null)
                 {
-                    counted.AddText(VerifiedXCore.Trillium.ContractReadWork.UnpackUnits(body, 2 * MaxContractBodyChars));
+                    counted.AddText(VerifiedXCore.Trillium.ContractReadWork.UnpackUnits(packed, 2 * MaxContractBodyChars));
                     return $"Contract code is too large: more than {MaxContractBodyChars} characters.";
                 }
                 text = System.Text.Encoding.Unicode.GetString(unpacked);
@@ -1666,6 +1675,7 @@ namespace VerifiedXCore.Services
                 if (OverRoom() is { } textOverRoom) return textOverRoom;
                 // A parser fault is a refusal, as in NotTimelessBecause: thrown, it left VerifyTX as an exception (which
                 // already made a block carrying it invalid, so validity is unchanged).
+                var parsed = false;
                 try
                 {
                     // Parse work grows with the body: a bounded body keeps every node's read of it short. The largest
@@ -1680,20 +1690,22 @@ namespace VerifiedXCore.Services
                         return $"Contract code is too large: {tokens} tokens, at most {MaxContractBodyTokens}.";
                     }
                     var tree = ParseContractBody(text); // as the node parses it
-                    counted.AddText(VerifiedXCore.Trillium.ContractReadWork.SyntaxErrorUnits(tree.Diagnostics.Length));
+                    // What the parse cost counts whatever is then said of the body, a refusal included. (0 below the read limits, where nothing counts.)
+                    var compileCost = readLimits ? ContractCompileCost(tree.Root) : (Depth: 0, Work: 0L);
+                    // One that costs more to compile than it may is refused, so nothing reads it again: it counts as one at the limit.
+                    counted.AddText(ParseUnits(tree, Math.Min(compileCost.Work, MaxContractCompileWork)));
+                    parsed = true;
                     // Trillium stops reading code nested past its depth limit; such a body is refused rather than skipped
                     // as a parse error, so no later reader of it is the first to meet it.
                     if (limits && tree.Diagnostics.Any(d => d.Message == global::Trillium.Syntax.SyntaxTree.NestingTooDeepMessage))
                         return "Contract code is nested too deeply.";
                     // Every reader compiles the body, one with a syntax error too (it is compiled before the error stops
                     // it running): such a body's depth and compile work are bounded before it is passed over.
-                    // Not run here, it left nothing in the budget: the one compile each reader does is counted with its length.
+                    // Not run here, it left nothing in the budget: the one compile each reader does is counted with its parse.
                     if (tree.Diagnostics.Length > 0)
                     {
-                        long brokenCompileWork = 0;
-                        if (readLimits && CompileRefusal(tree.Root, out brokenCompileWork) is { } brokenRefusal)
+                        if (CompileRefusal(compileCost) is { } brokenRefusal)
                             return brokenRefusal;
-                        counted.AddText(brokenCompileWork);
                         if (OverRoom() is { } brokenOverRoom) return brokenOverRoom;
                         continue;
                     }
@@ -1708,7 +1720,7 @@ namespace VerifiedXCore.Services
                     // to the clock a block answers with code of its own (ContractClock), which the count above leaves out.
                     if (readLimits)
                     {
-                        if (CompileRefusal(tree.Root) is { } compileRefusal)
+                        if (CompileRefusal(compileCost) is { } compileRefusal)
                             return compileRefusal;
                         var (callsWithBuiltins, callWork) = ContractCallWork(tree.Root);
                         if (callsWithBuiltins > MaxContractCalls)
@@ -1751,6 +1763,7 @@ namespace VerifiedXCore.Services
                 }
                 catch (Exception ex)
                 {
+                    if (!parsed) counted.AddText(FaultedParseUnits(text));
                     ErrorLogUtility.LogError($"Contract body of {tx?.Hash} could not be read: {ex.Message}", "LedgerIntegrityRules.ContractBodyAllowed()");
                     return "Contract code cannot be read.";
                 }
@@ -1814,18 +1827,36 @@ namespace VerifiedXCore.Services
             return Math.Max(0, ContractCompileCost(ParseContractBody(asRun).Root).Work - ContractCompileCost(root).Work);
         }
 
-        /// <summary>Why compiling the body costs more than <see cref="ContractBodyAllowed"/> allows; null when it does not.</summary>
-        private static string? CompileRefusal(global::Trillium.Syntax.SyntaxNode root) => CompileRefusal(root, out _);
-
-        private static string? CompileRefusal(global::Trillium.Syntax.SyntaxNode root, out long compileWork)
+        /// <summary>Why compiling a body of this cost (<see cref="ContractCompileCost"/>) takes more than <see cref="ContractBodyAllowed"/> allows; null when it does not.</summary>
+        private static string? CompileRefusal((int Depth, long Work) cost)
         {
-            (var syntaxDepth, compileWork) = ContractCompileCost(root);
-            if (syntaxDepth > MaxContractSyntaxDepth)
+            if (cost.Depth > MaxContractSyntaxDepth)
                 return "Contract code is nested too deeply.";
-            if (compileWork > MaxContractCompileWork)
+            if (cost.Work > MaxContractCompileWork)
                 return "Contract code costs more to compile than a contract may.";
             return null;
         }
+
+        /// <summary>
+        /// What parsing a body costs a read of it, as units, on top of its length: its syntax errors, its compile work (the
+        /// parser makes every node that counts), and a thirty-second of its functions for each function the parser may have
+        /// reported as calling itself, as it looks for each of those through all of them; it reports each as a syntax error.
+        /// Read from the tree alone. Every node that reads a body parses it, stored or carried, also one that is never run.
+        /// <paramref name="compileWork"/>, and the last part, count no further than the caller and a read's own limit let them:
+        /// a body stored before the limits on carried ones must still fit a block.
+        /// </summary>
+        private static long ParseUnits(global::Trillium.Syntax.SyntaxTree tree, long compileWork)
+        {
+            var functions = tree.Root.Members.Count(m => m is global::Trillium.Syntax.FunctionDeclarationSyntax);
+            return VerifiedXCore.Trillium.ContractReadWork.SyntaxErrorUnits(tree.Diagnostics.Length) + compileWork
+                + Math.Min(Math.Min(tree.Diagnostics.Length, functions) * (long)functions / 32, VerifiedXCore.Trillium.ContractReadBudget.MaxCompileWork);
+        }
+
+        /// <summary>
+        /// The same for a body the parser faults on, which leaves no tree to count: four for each character, as much as the
+        /// densest code takes to parse. A carried one is refused.
+        /// </summary>
+        private static long FaultedParseUnits(string text) => Math.Min(4L * text.Length, VerifiedXCore.Trillium.ContractReadBudget.MaxCompileWork);
 
         /// <summary>
         /// The size and nesting limits <see cref="ContractBodyAllowed"/> holds a new body to, for a body this node is about
@@ -1861,7 +1892,7 @@ namespace VerifiedXCore.Services
                 var tree = ParseContractBody(decoded);
                 if (tree.Diagnostics.Any(d => d.Message == global::Trillium.Syntax.SyntaxTree.NestingTooDeepMessage))
                     return "Contract code is nested too deeply.";
-                if (CompileRefusal(tree.Root) is { } compileRefusal)
+                if (CompileRefusal(ContractCompileCost(tree.Root)) is { } compileRefusal)
                     return compileRefusal;
                 if (tree.Diagnostics.Length == 0)
                 {
@@ -2769,8 +2800,8 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
-        /// Counts a stored body the V1 check only parsed (its code is not timeless, so it is not run to ask), by its length, once
-        /// in a block (<see cref="CountStoredRead"/>).
+        /// Counts a stored body the V1 check only parsed (its code is not timeless, so it is not run to ask), by its length and its
+        /// parse (<see cref="ParseUnits"/>), once in a block (<see cref="CountStoredRead"/>).
         /// </summary>
         internal static void CountParsedOnly(string body, string bodyDigest) =>
             CountStoredRead(new VerifiedXCore.Trillium.ContractReadUnits(0, BodyTextUnits(body, bodyDigest)), ParsedKey(bodyDigest), false);

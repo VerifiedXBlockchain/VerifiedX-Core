@@ -107,6 +107,31 @@ namespace VerifiedXCore.Tests
             Assert.DoesNotContain("xW", calls[2].Asked);                                     // the same run, a new session without it
         }
 
+        /// <summary>
+        /// A holder whose share does not verify is left out of a new session in the same run, as one that gave none is, and a run
+        /// that then fails names each for what it did. The run ends there when the rest are fewer than the key signs with (two).
+        /// </summary>
+        [Fact]
+        public async Task AHolderWhoseShareDoesNotVerify_IsLeftOutOfANewSessionAtOnce_WhileTheRestAreEnough()
+        {
+            var asks = new List<string>();
+            BitcoinTransactionService.CeremonyForTests = (sighash, asked, input) =>
+            {
+                asks.Add(string.Join(",", asked.Select(v => v.ValidatorAddress)));
+                var bad = asks.Count != 2;
+                var outcome = FrostCeremonyOutcome.Fail(bad ? FrostCeremonyFailureCode.Round2InvalidShares : FrostCeremonyFailureCode.Round2SharesWithheld, "s", "failed", inputIndex: input);
+                (bad ? outcome.InvalidShareHolders : outcome.Withholders).Add(asked[0].ValidatorAddress);
+                return Task.FromResult(outcome);
+            };
+            var (tx, coins) = TwoInputs();
+            var result = await BitcoinTransactionService.SignTransactionWithFROST(tx, coins, KeyUid, Holders("xA", "xB", "xC", "xD"), 51);
+
+            Assert.False(result.Success);
+            Assert.Equal(new[] { "xA,xB,xC,xD", "xB,xC,xD", "xC,xD" }, asks);                // without xC one holder would be left
+            Assert.Equal(new[] { "xA", "xC" }, result.Ceremony!.InvalidShareHolders);
+            Assert.Equal(new[] { "xB" }, result.Ceremony.Withholders);
+        }
+
         [Fact]
         public async Task InputsAlreadySigned_AreKeptForTheNextRunOfTheSameTransaction()
         {

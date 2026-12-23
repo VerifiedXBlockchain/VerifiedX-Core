@@ -1,3 +1,5 @@
+using System.Collections.Generic;
+using System.Linq;
 using VerifiedXCore.Services;
 using Xunit;
 
@@ -12,12 +14,20 @@ namespace VerifiedXCore.Tests
     public class MembershipChainTestBaseStartTests : MembershipChainTestBase
     {
         // A field initializer runs before the base constructor: the heads an earlier class's pull left behind.
+        private readonly IReadOnlyList<long> _headsBefore = CasterDiscoveryService.LastObservedPeerHeads;
         private readonly bool _left = LeaveHeads();
 
         private static bool LeaveHeads()
         {
             CasterDiscoveryService.SetObservedPeerHeadsForTests(7, 7, 7);
             return true;
+        }
+
+        /// <summary>The base puts back the heads it found, which are the ones left above: the ones from before them follow.</summary>
+        public override void Dispose()
+        {
+            base.Dispose();
+            CasterDiscoveryService.SetObservedPeerHeadsForTests(_headsBefore.ToArray());
         }
 
         [Fact]

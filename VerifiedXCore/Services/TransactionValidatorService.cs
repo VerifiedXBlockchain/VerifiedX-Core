@@ -607,7 +607,11 @@ namespace VerifiedXCore.Services
                 return attestationVerdict!.Value;
 
             // From the enforcement height: vaults created before the recording height are frozen, and the transactions
-            // only the earlier way of working needs are refused for every vault.
+            // only the earlier way of working needs are refused for every vault. It asks whether each contract drawn on is a
+            // vault: at admission the code of those the transaction names is read before it, a turn at a time.
+            if (admissionReads != null && VerifiedXCore.Bitcoin.Attestation.BtcLegacyFreeze.Active(dataReaderHeight)
+                && VerifiedXCore.Bitcoin.Attestation.BtcLegacyFreeze.RetiredTypeRefusal(txRequest, dataReaderHeight) == null)
+                await admissionReads.ReadVaultChecksAsync(dataReaderHeight);
             var legacyFreezeRefusal = VerifiedXCore.Bitcoin.Attestation.BtcLegacyFreeze.Refusal(txRequest, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1));
             if (legacyFreezeRefusal != null)
                 return (false, legacyFreezeRefusal);
@@ -992,9 +996,7 @@ namespace VerifiedXCore.Services
             // wait on the network there, and have only to know whether the contracts they name are vaults: asked here, and kept.
             if (admissionReads != null && !LedgerIntegrityRules.DispatchReadsContractCode(txRequest, dataReaderHeight))
             {
-                if (LedgerIntegrityRules.DispatchAsksWhetherVaults(txRequest, dataReaderHeight))
-                    foreach (var named in LedgerIntegrityRules.VaultChecksToRead(txRequest))
-                        Bitcoin.Services.VBTCService.IsVbtcV2ContractHeader(named);
+                await admissionReads.ReadVaultChecksAsync(dataReaderHeight);
                 admissionReads.Leave();
             }
 
@@ -5505,7 +5507,7 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>The bridge transactions a committee caster sends that name the vault of each lock they draw on.</summary>
-        private static bool NamesAVaultForEachLock(TransactionType type) =>
+        internal static bool NamesAVaultForEachLock(TransactionType type) =>
             type is TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK or TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC
                 or TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_COMPLETE or TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_FAIL;
 
