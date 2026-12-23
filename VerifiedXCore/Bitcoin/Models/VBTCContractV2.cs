@@ -321,6 +321,62 @@ namespace VerifiedXCore.Bitcoin.Models
             }
         }
 
+        /// <summary>
+        /// Removes a contract's record only while it holds nothing of this node's own (no withdrawal history or open withdrawal,
+        /// no FROST package, no creating transaction). The condition and the removal are one write of the store, so a withdrawal
+        /// saved after the caller looked keeps the record. Whether one was removed.
+        /// </summary>
+        public static bool DeleteContractIfItHoldsNoNodeData(string smartContractUID)
+        {
+            try
+            {
+                return GetDb().DeleteManySafe(
+                    "$.SmartContractUID = @0"
+                    + " AND COUNT($.WithdrawalHistory[*]) = 0"
+                    + " AND ($.WithdrawalStatus = null OR $.WithdrawalStatus = @1 OR $.WithdrawalStatus = @2)"
+                    + " AND $.ActiveWithdrawalRequestHash = null AND $.ActiveWithdrawalAmount = null AND $.WithdrawalRequestBlock = null"
+                    + " AND ($.ActiveWithdrawalBTCDestination = null OR $.ActiveWithdrawalBTCDestination = '')"
+                    + " AND ($.FrostPubkeyPackage = null OR $.FrostPubkeyPackage = '')"
+                    + " AND ($.CreateTxHash = null OR $.CreateTxHash = '')",
+                    new BsonValue(smartContractUID), new BsonValue(VBTCWithdrawalStatus.None.ToString()), new BsonValue((int)VBTCWithdrawalStatus.None)) > 0;
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError(ex.ToString(), "VBTCContractV2.DeleteContractIfItHoldsNoNodeData()");
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Writes what a vault says of itself (deposit address, validators, FROST group key, threshold, proof, S3C setting, linked
+        /// contract) over those fields of its record, in place: nothing else of the record changes, so a withdrawal saved
+        /// meanwhile stays. Whether a record was written.
+        /// </summary>
+        public static bool SetVaultFieldsFrom(string smartContractUID, TokenizationV2Feature vault)
+        {
+            try
+            {
+                var snapshot = vault.ValidatorAddressesSnapshot ?? new List<string>();
+                return GetDb().UpdateManySafe(x => new VBTCContractV2
+                {
+                    DepositAddress = vault.DepositAddress,
+                    ValidatorAddressesSnapshot = snapshot,
+                    FrostGroupPublicKey = vault.FrostGroupPublicKey,
+                    RequiredThreshold = vault.RequiredThreshold,
+                    DKGProof = vault.DKGProof,
+                    ProofBlockHeight = vault.ProofBlockHeight,
+                    TotalRegisteredValidators = snapshot.Count,
+                    IsS3C = vault.IsS3C,
+                    LinkedContractUID = vault.LinkedContractUID,
+                }, x => x.SmartContractUID == smartContractUID) > 0;
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError(ex.ToString(), "VBTCContractV2.SetVaultFieldsFrom()");
+                return false;
+            }
+        }
+
         public static void DeleteContract(string smartContractUID)
         {
             try

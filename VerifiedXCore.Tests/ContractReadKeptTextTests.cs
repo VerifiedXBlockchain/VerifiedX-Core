@@ -912,6 +912,60 @@ namespace VerifiedXCore.Tests
             Assert.Equal("tb1qfixture", after.DepositAddress);
         }
 
+        /// <summary>Saves a withdrawal into a contract's record, as another request does while the backfill runs.</summary>
+        private static void AWithdrawalIsSaved(string uid)
+        {
+            var record = VBTCContractV2.GetContract(uid)!;
+            record.WithdrawalHistory = new List<VBTCWithdrawalHistory> { new VBTCWithdrawalHistory { RequestHash = "saved-meanwhile", Amount = 0.1M, BTCDestination = "tb1qdest" } };
+            VBTCContractV2.GetDb().Update(record);
+        }
+
+        /// <summary>
+        /// The backfill finds the record of a contract that is no vault and holds nothing of this node's own; before it removes it,
+        /// another request saves a withdrawal into it. The record stays, with the withdrawal.
+        /// </summary>
+        [Fact]
+        public async Task TheStartupBackfill_DoesNotRemoveARecord_IntoWhichAWithdrawalIsSavedBeforeItsRemoval()
+        {
+            Globals.PathAuditRulesHeight = 0;
+            var uid = NewUid();
+            var body = VaultBodyWithAConversion(uid);
+            LocalOwner(); State(uid, body, _owner.Address); HoldCopy(body);
+            await VBTCContractV2.SaveSmartContract(SmartContractMain.GenerateSmartContractInMemory(body)!, null, _owner.Address);
+            var interleaved = 0;
+            VerifiedXCore.Bitcoin.Services.VBTCService.BeforeRecordWriteForTests = id => { if (id == uid) { interleaved++; AWithdrawalIsSaved(uid); } };
+            try { await VerifiedXCore.Bitcoin.Services.VBTCService.BackfillLocalVBTCContracts(); }
+            finally { VerifiedXCore.Bitcoin.Services.VBTCService.BeforeRecordWriteForTests = null; }
+
+            Assert.Equal(1, interleaved);
+            Assert.Equal("saved-meanwhile", Assert.Single(VBTCContractV2.GetContract(uid)!.WithdrawalHistory).RequestHash);
+        }
+
+        /// <summary>
+        /// The backfill fills a vault's record again from the chain's vault; before it writes, another request saves a withdrawal
+        /// into the record. The record says what the chain's vault says, and keeps the withdrawal.
+        /// </summary>
+        [Fact]
+        public async Task TheStartupBackfill_RefillsAVaultsRecordInPlace_KeepingAWithdrawalSavedMeanwhile()
+        {
+            Globals.PathAuditRulesHeight = 0;
+            var uid = NewUid();
+            var body = Vault(uid);
+            var copy = ContractGivingTheVaultsId(uid);
+            LocalOwner(); State(uid, body, _owner.Address); HoldCopy(copy);
+            await VBTCContractV2.SaveSmartContract(SmartContractMain.GenerateSmartContractInMemory(copy)!, null, _owner.Address); // filled from the copy
+            var interleaved = 0;
+            VerifiedXCore.Bitcoin.Services.VBTCService.BeforeRecordWriteForTests = id => { if (id == uid) { interleaved++; AWithdrawalIsSaved(uid); } };
+            try { await VerifiedXCore.Bitcoin.Services.VBTCService.BackfillLocalVBTCContracts(); }
+            finally { VerifiedXCore.Bitcoin.Services.VBTCService.BeforeRecordWriteForTests = null; }
+
+            var record = VBTCContractV2.GetContract(uid)!;
+            Assert.Equal(1, interleaved);
+            Assert.Equal("tb1qfixture", record.DepositAddress);
+            Assert.Equal("saved-meanwhile", Assert.Single(record.WithdrawalHistory).RequestHash);
+            Assert.Single(VBTCContractV2.GetDb().Find(x => x.SmartContractUID == uid));
+        }
+
         [Fact]
         public async Task AReceivedVault_StillKeepsItsVaultRecord()
         {

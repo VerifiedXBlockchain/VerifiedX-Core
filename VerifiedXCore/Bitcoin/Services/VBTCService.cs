@@ -388,13 +388,27 @@ namespace VerifiedXCore.Bitcoin.Services
         /// the record holds nothing this node alone has (withdrawal history or an open withdrawal, the FROST package, the
         /// creating transaction), which nothing could bring back.
         /// </summary>
-        /// <summary>Whether a wallet record says what the chain's vault says of itself: its deposit address, key, proof, S3C setting and linked contract.</summary>
-        private static bool RecordMatchesVault(VBTCContractV2 record, SmartContractMain vault)
+        /// <summary>Tests only: runs between the backfill's look at an existing record and its write to it.</summary>
+        internal static Action<string>? BeforeRecordWriteForTests;
+
+        private static TokenizationV2Feature? VaultFeature(SmartContractMain vault)
         {
             var feature = vault.Features?.FirstOrDefault(f => f != null && f.FeatureName == FeatureName.TokenizationV2)?.FeatureFeatures;
-            var tknz = feature as TokenizationV2Feature
+            return feature as TokenizationV2Feature
                 ?? (feature == null ? null : Newtonsoft.Json.JsonConvert.DeserializeObject<TokenizationV2Feature>(feature.ToString() ?? ""));
+        }
+
+        /// <summary>
+        /// Whether a wallet record says what the chain's vault says of itself: its deposit address, validators, key, threshold,
+        /// proof, S3C setting and linked contract.
+        /// </summary>
+        private static bool RecordMatchesVault(VBTCContractV2 record, SmartContractMain vault)
+        {
+            var tknz = VaultFeature(vault);
             return tknz != null
+                && (record.ValidatorAddressesSnapshot ?? new List<string>()).SequenceEqual(tknz.ValidatorAddressesSnapshot ?? new List<string>(), StringComparer.Ordinal)
+                && record.RequiredThreshold == tknz.RequiredThreshold
+                && record.ProofBlockHeight == tknz.ProofBlockHeight
                 && string.Equals(record.DepositAddress, tknz.DepositAddress, StringComparison.Ordinal)
                 && string.Equals(record.FrostGroupPublicKey, tknz.FrostGroupPublicKey, StringComparison.Ordinal)
                 && string.Equals(record.DKGProof, tknz.DKGProof, StringComparison.Ordinal)
@@ -4385,11 +4399,13 @@ namespace VerifiedXCore.Bitcoin.Services
                             {
                                 if (RecordMayBeRemoved(VBTCContractV2.GetContract(scState.SmartContractUID), chainCode))
                                 {
-                                    VBTCContractV2.DeleteContract(scState.SmartContractUID);
-                                    if (VBTCContractV2.GetContract(scState.SmartContractUID) == null)
+                                    BeforeRecordWriteForTests?.Invoke(scState.SmartContractUID);
+                                    // Removed only if it still holds nothing of this node's own as the store removes it: a withdrawal
+                                    // saved since the look above (another request) keeps it.
+                                    if (VBTCContractV2.DeleteContractIfItHoldsNoNodeData(scState.SmartContractUID))
                                         SCLogUtility.Log($"VBTC-TRACE [6-Backfill]: REMOVED (not-a-vault-on-chain) — SCUID: {scState.SmartContractUID}", "VBTCService.BackfillLocalVBTCContracts()");
                                     else
-                                        ErrorLogUtility.LogError($"The vault record of {scState.SmartContractUID} (not a vault on chain) could not be removed.", "VBTCService.BackfillLocalVBTCContracts()");
+                                        SCLogUtility.Log($"VBTC-TRACE [6-Backfill]: KEPT (not-a-vault-on-chain, but it holds this node's own data now, or could not be removed) — SCUID: {scState.SmartContractUID}", "VBTCService.BackfillLocalVBTCContracts()");
                                 }
                                 else
                                     SCLogUtility.Log($"VBTC-TRACE [6-Backfill]: KEPT (not-a-vault-on-chain, but the answer is not certain or the record holds this node's own data) — SCUID: {scState.SmartContractUID}", "VBTCService.BackfillLocalVBTCContracts()");
@@ -4400,14 +4416,13 @@ namespace VerifiedXCore.Bitcoin.Services
                             if (!string.IsNullOrEmpty(chainCode) && ChainVaultForRecord(scState.SmartContractUID, chainCode) is { } heldVault
                                 && VBTCContractV2.GetContract(scState.SmartContractUID) is { } held && !RecordMatchesVault(held, heldVault))
                             {
-                                if (RecordMayBeRemoved(held, chainCode))
-                                {
-                                    VBTCContractV2.DeleteContract(scState.SmartContractUID);
-                                    await VBTCContractV2.SaveSmartContract(heldVault, null, held.OwnerAddress);
+                                // In place, the vault's own fields only: what this node keeps in the record (withdrawals, its FROST
+                                // package) stays, also one saved meanwhile by another request.
+                                BeforeRecordWriteForTests?.Invoke(scState.SmartContractUID);
+                                if (VaultFeature(heldVault) is { } chainFeature && VBTCContractV2.SetVaultFieldsFrom(scState.SmartContractUID, chainFeature))
                                     SCLogUtility.Log($"VBTC-TRACE [6-Backfill]: REFILLED (record differed from the chain's vault) — SCUID: {scState.SmartContractUID}", "VBTCService.BackfillLocalVBTCContracts()");
-                                }
                                 else
-                                    SCLogUtility.Log($"VBTC-TRACE [6-Backfill]: KEPT (record differs from the chain's vault, but holds this node's own data) — SCUID: {scState.SmartContractUID}", "VBTCService.BackfillLocalVBTCContracts()");
+                                    ErrorLogUtility.LogError($"The vault record of {scState.SmartContractUID} could not be filled again from the chain's vault.", "VBTCService.BackfillLocalVBTCContracts()");
                                 continue;
                             }
                             skippedExisting++;
