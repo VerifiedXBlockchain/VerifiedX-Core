@@ -24,6 +24,13 @@ namespace VerifiedXCore.Models
         public bool IsDownloaded { get; set; }
 
         /// <summary>
+        /// The assets of a finished download whose beacon has not yet taken the notice that they were downloaded (a JSON
+        /// list), or null. Sent again in later passes, until taken or <see cref="MaxDownloadAttempts"/> passes take none.
+        /// </summary>
+        public string? NoticesPendingJson { get; set; }
+        public int NoticeAttempts { get; set; }
+
+        /// <summary>
         /// How many passes an accepted download gets before it is parked: the sender of an NFT names the beacon its assets
         /// come from, so a download that never completes is not retried for ever.
         /// </summary>

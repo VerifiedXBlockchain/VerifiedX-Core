@@ -32,6 +32,9 @@ namespace VerifiedXCore.Beacon
             return false;
         }
 
+        /// <summary>The longest a connection to a beacon, its TLS handshake included, may take to be set up.</summary>
+        internal static readonly TimeSpan BeaconConnectLimit = TimeSpan.FromSeconds(5);
+
         /// <summary>
         /// A handler for connections to a beacon an NFT names (its asset download and its hub): no redirects, no proxy, and
         /// every connection (each address a name resolves to included) refused when it would reach a local-only address
@@ -41,6 +44,9 @@ namespace VerifiedXCore.Beacon
         {
             AllowAutoRedirect = false,
             UseProxy = false,
+            // A connection, its TLS handshake included, is set up apart from the request that asked for it: without a
+            // limit of its own, one the beacon never finishes stays open after the request is given up.
+            ConnectTimeout = BeaconConnectLimit,
             ConnectCallback = async (context, cancel) =>
             {
                 var host = context.DnsEndPoint.Host;
@@ -346,16 +352,14 @@ namespace VerifiedXCore.Beacon
                             // Add the file content to the form data
                             formData.Add(fileContent, "file", Path.GetFileName(Selected_file));
                             string url = $"http://{serverIpAddress}:{serverPort}/upload/{scUID}";
-                            // Send the POST request to the API endpoint
-                            var response = await client.PostAsync(url, formData);
+                            // Only the answer's status is used: none of its body is read, so what the beacon sends
+                            // after its headers takes no memory here.
+                            using var request = new HttpRequestMessage(HttpMethod.Post, url) { Content = formData };
+                            using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
 
                             // Check if the request was successful (status code 200)
                             if (response.IsSuccessStatusCode)
                             {
-                                var responseContent = await response.Content.ReadAsStringAsync();
-                                Console.WriteLine("File uploaded successfully!");
-                                Console.WriteLine("Server response: " + responseContent);
-                               
                                 return new BeaconResponse { Status = 1, Description = "Success" };
                             }
                             else
