@@ -361,6 +361,14 @@ namespace VerifiedXCore.Utilities
                     return false;
                 }
 
+                // Asked again here, under the lock GiveWayToRecover runs under: a transaction checked before its reserve's
+                // Recover() came in must not enter beside it.
+                if (WaitingRecoverRefusal(tx, mempool) is { } recovering)
+                {
+                    reason = recovering;
+                    return false;
+                }
+
                 var plan = PlanAdmission(tx);
                 reason = plan.reason;
                 if (!plan.admit)
@@ -393,6 +401,22 @@ namespace VerifiedXCore.Utilities
         /// is refused beside it); a block takes it ahead of its reserve's others in any case (DropSameBlockOverspends). Called
         /// under <see cref="AdmitLock"/>.
         /// </summary>
+        /// <summary>
+        /// Why <paramref name="tx"/>, another transaction of a reserve, may not join its reserve's Recover() already waiting in
+        /// <paramref name="mempool"/>, or null. A block carries a Recover() as its reserve's only transaction. Asked under
+        /// <see cref="AdmitLock"/> right before the insert.
+        /// </summary>
+        internal static string? WaitingRecoverRefusal(Transaction tx, LiteDB.ILiteCollection<Transaction> mempool)
+        {
+            if (string.IsNullOrEmpty(tx.FromAddress) || VerifiedXCore.Services.SameBlockDebitGuard.IsReserveRecover(tx))
+                return null;
+            // Only the sender's reserve transactions are read whole, to tell a Recover().
+            var waiting = TransactionData.WaitingRows(mempool, x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash && x.TransactionType == TransactionType.RESERVE)
+                .FirstOrDefault(x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash && mempool.FindById(x.Id) is { } reserve
+                    && VerifiedXCore.Services.SameBlockDebitGuard.IsReserveRecover(reserve));
+            return waiting == null ? null : $"{tx.FromAddress} has Recover() {waiting.Hash} waiting; no other transaction of it may join it.";
+        }
+
         internal static void GiveWayToRecover(Transaction tx, LiteDB.ILiteCollection<Transaction> mempool)
         {
             if (string.IsNullOrEmpty(tx.FromAddress) || !VerifiedXCore.Services.SameBlockDebitGuard.IsReserveRecover(tx))

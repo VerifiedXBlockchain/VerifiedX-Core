@@ -166,6 +166,20 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task ASendCheckedBeforeItsReservesRecoverCameIn_IsNotLetInBesideIt()
+        {
+            var send = ReserveSend(0);
+            Assert.False(await TransactionData.DoubleSpendReplayCheck(send)); // checked while no Recover() waits
+
+            var recover = Recover(1);
+            Assert.True(await PeerTakes(recover));                             // the Recover() comes in meanwhile
+
+            Assert.False(MempoolEvictionUtility.TryAdmitAndInsert(send, TransactionData.GetPool(), out var reason));
+            Assert.Contains("Recover()", reason);
+            Assert.Equal(Sorted(recover), Pooled());
+        }
+
+        [Fact]
         public async Task ASecondRecoverOfAReserve_IsRefusedBesideTheFirst_WhichStays()
         {
             var first = Recover(0);
