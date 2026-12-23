@@ -220,9 +220,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>
         /// The coins of the vault's withdrawals past the time they are given to move, less those a withdrawal still moving spends
-        /// too, from the rows of its fixed withdrawals alone (<paramref name="rows"/>: all of them, read already).
+        /// too, from the rows of its fixed withdrawals alone (<paramref name="rows"/>: all of them, read already, and
+        /// <paramref name="known"/> what <see cref="CoinsOfFixed"/> gives for them: no coin it leaves out is among those chosen from).
         /// </summary>
-        private static HeldCoins ReadHeldCoins(string scUID, long vfxHeight, LiteDatabase? db, List<VaultWithdrawalRow>? rows = null)
+        private static HeldCoins ReadHeldCoins(string scUID, long vfxHeight, LiteDatabase? db, List<VaultWithdrawalRow>? rows = null,
+            Dictionary<string, (long Sats, long MadeAtBitcoinHeight, string? KeyScriptHex)>? known = null)
         {
             if (rows == null)
             {
@@ -234,7 +236,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var paying = rows.Where(r => PaysOf(r) != null).OrderBy(r => r.Ref, StringComparer.Ordinal)
                 .Select(r => (Row: r, Live: r.LiveCoins(), Moving: !PastItsMoving(r, vfxHeight))).ToList();
             // A stopped one's not on its row yet (one fixed before the height, in the first blocks from it on) are read from the store.
-            var known = CoinsOfFixed(paying.Where(p => !p.Moving).Select(p => (p.Row, (IEnumerable<string>)p.Live)), db, out var read);
+            var read = 0;
+            known ??= CoinsOfFixed(paying.Where(p => !p.Moving).Select(p => (p.Row, (IEnumerable<string>)p.Live)), db, out read);
             foreach (var (row, live, moving) in paying)
             {
                 var pays = PaysOf(row)!.Value;

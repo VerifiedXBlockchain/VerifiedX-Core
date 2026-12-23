@@ -48,7 +48,8 @@ namespace VerifiedXCore.Tests
                 stored.Update(old);
                 var counts = CountedAttestStore.Install();
                 var fees = BtcWithdrawals.SweepFeesAhead(vault.Uid, null, Tip + 1);
-                Assert.True(fees > 0 && counts.Documents(BtcAttestStore.Coins) >= 80 * 50, $"{fees} sats, {counts.Documents(BtcAttestStore.Coins)} coins read");
+                Assert.Equal(16_286_814, fees);                                                                          // as when it was worked out from every coin of the vault
+                Assert.InRange(counts.Documents(BtcAttestStore.Coins), 40 * 50 + 40, 40 * 50 + 200);              // those on the key that moves, and one of each other withdrawal
 
                 Globals.CoinsInValueOrderHeight = 0;
                 do await Apply(Tip + 1);
@@ -120,11 +121,12 @@ namespace VerifiedXCore.Tests
         /// few times for each key, and fixes the two sweeps that reading everything gives.
         /// </summary>
         [Theory]
-        [InlineData(true)]
-        [InlineData(false)]
-        public async Task ThePlanOfAVaultOfManyReplacedKeys_ReadsItsWithdrawalsOnce_AndFixesTheSameSweeps(bool rule)
+        [InlineData(true, true)]
+        [InlineData(true, false)]
+        [InlineData(false, false)]
+        public async Task ThePlanOfAVaultOfManyReplacedKeys_ReadsItsWithdrawalsOnce_AndFixesTheSameSweeps(bool rule, bool written)
         {
-            var prior = (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.ReplacedKeyCoinsHeight);
+            var prior = (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.ReplacedKeyCoinsHeight, BtcWithdrawals.NotedPerBlockForTests);
             try
             {
                 BtcAttestRules.StuckPinBlocksOverride = 5;
@@ -132,6 +134,7 @@ namespace VerifiedXCore.Tests
                 Globals.VaultPinBudgetHeight = 0;
                 Globals.ReplacedKeyCoinsHeight = 0;
                 Globals.CoinsInValueOrderHeight = rule ? 0 : long.MaxValue;
+                if (!written) BtcWithdrawals.NotedPerBlockForTests = 1;                                      // a row a block: the first blocks from the height on
                 var vault = await CreateVault(H1 + 1, keyHolders: Signers);
                 await Deposit(vault.Script, 50_000_000);
                 await Mine(Request(vault.Uid, 0.001M, feeRate: 100));                                        // holds the only large coin
@@ -156,11 +159,11 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(expected.OrderBy(t => t), sweeps.Select(s => s.Pins.Single().Txid).OrderBy(t => t));
                 var (rows, coins) = (counts.Documents(BtcAttestStore.Withdrawals), counts.Documents(BtcAttestStore.Coins));
                 Assert.True(rows < 8 * (stopped + 3), $"{rows} withdrawals read");
-                if (rule) Assert.True(coins < 1_000, $"{coins} coins read");
+                if (rule) Assert.True(coins < 500, $"{coins} coins read");
             }
             finally
             {
-                (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.ReplacedKeyCoinsHeight) = prior;
+                (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.ReplacedKeyCoinsHeight, BtcWithdrawals.NotedPerBlockForTests) = prior;
                 BtcAttestRules.StuckPinBlocksOverride = null;
             }
         }
