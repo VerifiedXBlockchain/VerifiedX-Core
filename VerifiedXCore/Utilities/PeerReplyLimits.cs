@@ -90,11 +90,13 @@ namespace VerifiedXCore.Utilities
         /// <see cref="WithBoundedReplies"/>. A message past either is refused as it is read, before the connection hands
         /// it on or queues it for a handler, and the connection then ends. Each connection built has a budget of its own.
         /// </summary>
-        public static IHubConnectionBuilder WithReplyBudget(this IHubConnectionBuilder builder, long totalBytes, int totalMessages)
+        public static IHubConnectionBuilder WithReplyBudget(this IHubConnectionBuilder builder, long totalBytes, int totalMessages, long? maxMessageBytes = null)
         {
-            // Registered after WithBoundedReplies, so this one is used: the same bounds, and the budget.
+            // Registered after WithBoundedReplies, so this one is used: the same bounds (one message's length lowered to
+            // maxMessageBytes when given), and the budget.
             builder.Services.AddSingleton<IHubProtocol>(services =>
-                new BoundedJsonHubProtocol(new JsonHubProtocol(services.GetRequiredService<IOptions<JsonHubProtocolOptions>>()), () => Replies, () => MaxMessageBytes,
+                new BoundedJsonHubProtocol(new JsonHubProtocol(services.GetRequiredService<IOptions<JsonHubProtocolOptions>>()), () => Replies,
+                    () => maxMessageBytes is long most ? Math.Min(most, MaxMessageBytes) : MaxMessageBytes,
                     new ReplyBudget(totalBytes, totalMessages)));
             return builder;
         }

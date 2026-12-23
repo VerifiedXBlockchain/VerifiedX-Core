@@ -385,6 +385,20 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task AHubMessageLongerThanABeaconSends_EndsTheConnectionAtOnce()
+        {
+            _beacon.PushMessages = 1;
+            _beacon.PushMessageLength = 40 * 1024;
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+
+            await P2PClient.ConnectBeacon_New($"http://{Host}:{_beacon.Port}/beacon", FakeBeacon.BeaconAt(Host), "y");
+
+            await FakeBeacon.Until(() => _beacon.OpenNow == 0, TimeSpan.FromSeconds(10));
+            Assert.Equal(0, _beacon.OpenNow);
+            Assert.True(clock.Elapsed < TimeSpan.FromSeconds(3), $"ended after {clock.Elapsed}");
+        }
+
+        [Fact]
         public async Task ABeaconThatSendsLittle_KeepsAnUploadsConnection()
         {
             _beacon.PushMessages = 20;

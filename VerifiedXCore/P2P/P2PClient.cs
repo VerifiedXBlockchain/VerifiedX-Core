@@ -1241,6 +1241,12 @@ namespace VerifiedXCore.P2P
         internal const long BeaconTransportBufferBytes = 64 * 1024;
 
         /// <summary>
+        /// The longest hub message a beacon connection takes. Half of <see cref="BeaconTransportBufferBytes"/>, so a longer
+        /// one is refused as soon as it is seen, not left waiting for room in the transport until the call's time limit.
+        /// </summary>
+        internal const long BeaconMessageBytes = BeaconTransportBufferBytes / 2;
+
+        /// <summary>
         /// Reads each HTTP answer of a beacon connection whole before handing it on, refusing one longer than
         /// <see cref="BeaconAnswerBytes"/> (announced or as read) and stopping the read when the connection's opening is
         /// cancelled, so neither a long answer nor a slow one is read on past the opening's time limit.
@@ -1368,7 +1374,7 @@ namespace VerifiedXCore.P2P
             var cancel = new CancellationTokenSource(BeaconConnectTimeout);
             var opening = cancel.Token;
             var connection = new HubConnectionBuilder().WithBoundedReplies()
-            .WithReplyBudget(BeaconReplyBytes, BeaconReplyMessages)
+            .WithReplyBudget(BeaconReplyBytes, BeaconReplyMessages, BeaconMessageBytes)
             .WithUrl(url, options => {
                 options.Headers.Add("beaconRef", beaconRef);
                 options.Headers.Add("walver", Globals.CLIVersion);
