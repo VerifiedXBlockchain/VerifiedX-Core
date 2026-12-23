@@ -331,7 +331,10 @@ namespace VerifiedXCore.Tests
 
             Assert.Equal((2, false), await Creation(Withholding()));                 // the first time: asked again by the next
             Assert.Empty(FrostMPCService.RecentDkgFailures);
-            Assert.Equal((1, true), await Creation(Withholding(fails: false)));      // which it completes
+            Assert.Equal((2, false), await Creation(Withholding()));                 // a moment later: the same failure still, not a second
+            Assert.Empty(FrostMPCService.RecentDkgFailures);
+            Assert.Equal((1, true), await Creation(Withholding(fails: false)));      // a creation it completes
+            HoursPass(1);
             Assert.Equal((2, false), await Creation(Withholding()));                 // the second time
             Assert.Equal((1, false), await Creation(Withholding()));                 // left out from the start
             HoursPass(2);
@@ -356,40 +359,50 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// Every way to waste an attempt that was started is counted, losing its place each time among them. A start refused for want of
-        /// room is not, nor more failures at once than the floor can spare: those are likely the coordinator's own connection.
+        /// What is counted is a failure, and an answer of no room that kept the ceremony waiting. A quick one is not, at any step: the owner of
+        /// another ceremony can bring it about at an honest validator, by aborting its own there. Nor is anything of a ceremony its owner
+        /// signed alone, nor more failures at once than the floor can spare: those are likely the coordinator's own connection.
         /// </summary>
-        [Fact]
-        public async Task WhatIsCounted_IsAnAttemptWasted_NotAFullValidatorNorACoordinatorsOwnOutage()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task WhatIsCounted_IsAFailure_NotWhatAnotherCanBringAbout(bool signedByTheOwnerAlone)
         {
-            FrostMPCService.DkgAttempt Outcome(string address, string reason, bool busy, bool started)
+            FrostMPCService.DkgAttempt Outcome(string address, string reason, bool busy = false, bool slow = false)
             {
-                var outcome = new FrostMPCService.DkgAttempt { Error = "failed", Started = started };
+                var outcome = new FrostMPCService.DkgAttempt { Error = "failed" };
                 outcome.Failed[address] = reason;
                 if (busy) outcome.Busy.Add(address);
+                if (slow) outcome.KeptWaiting.Add(address);
                 return outcome;
             }
             var outcomes = new Queue<FrostMPCService.DkgAttempt>(new[]
             {
-                Outcome("xS001", "did not provide a Round 1 commitment", busy: false, started: true),
-                Outcome("xS002", "did not generate Round 2 shares (HTTP 404)", busy: true, started: true),
-                Outcome("xS003", "did not answer the DKG start", busy: false, started: false),
-                Outcome("xS004", "refused the DKG start (HTTP 429)", busy: true, started: false),
-                Outcome("xS005", FrostMPCService.PriorityFeeNeededFailure, busy: true, started: false),
-                Outcome("xS006", FrostMPCService.UploadBudgetLeftOutFailure, busy: false, started: true),
+                Outcome("xS001", "did not provide a Round 1 commitment"),
+                Outcome("xS002", "did not answer the DKG start"),
+                Outcome("xS003", "did not generate Round 2 shares (HTTP 404)", busy: true),
+                Outcome("xS004", "refused the DKG start (HTTP 429)", busy: true),
+                Outcome("xS005", FrostMPCService.PriorityFeeNeededFailure, busy: true),
+                Outcome("xS006", FrostMPCService.UploadBudgetLeftOutFailure),
+                Outcome("xS007", "did not generate Round 2 shares (HTTP 404)", busy: true, slow: true),
+                Outcome("xS008", "refused the DKG start (HTTP 429)", busy: true, slow: true),
+                Outcome("xS009", FrostMPCService.PriorityFeeNeededFailure, busy: true, slow: true),
             });
             var validators = Validators(162);
             FrostMPCService.AttemptRunnerForTests = (uid, session, participants, auth, wholeSet) => Task.FromResult(outcomes.TryDequeue(out var next) ? next
                 : new FrostMPCService.DkgAttempt { Result = new FrostDKGResult { TaprootAddress = "tb1q", ParticipantAddresses = participants.Select(p => p.ValidatorAddress).ToList() } });
             Func<int, string?> floor = k => k >= 146 ? null : $"Only {k} validator(s) are reachable";
-            Assert.NotNull((await FrostMPCService.CoordinateDKGCeremony("c", "xOwner", validators, 51, participantShortfall: floor, payPriorityFee: () => Task.FromResult(false))).Result);
-            Assert.Equal(new[] { "xS001", "xS002", "xS003" }, FrostMPCService.UnshownDkgFailures.Keys.OrderBy(a => a, StringComparer.Ordinal));
+            Task<FrostMPCService.FrostDkgRun> Creation(IReadOnlyList<PreSignedLeaderAuth>? signed) =>
+                FrostMPCService.CoordinateDKGCeremony("c", "xOwner", validators, 51, preSignedAuths: signed, participantShortfall: floor, payPriorityFee: () => Task.FromResult(false));
+            IReadOnlyList<PreSignedLeaderAuth>? alone = signedByTheOwnerAlone ? Enumerable.Range(0, 6).Select(i => new PreSignedLeaderAuth { SessionId = "s" + i, StartSignature = "x" }).ToList() : null;
+            while (outcomes.Count > 0) await Creation(alone);
+            Assert.Equal(signedByTheOwnerAlone ? Array.Empty<string>() : new[] { "xS001", "xS002", "xS007", "xS008", "xS009" }, FrostMPCService.UnshownDkgFailures.Keys.OrderBy(a => a, StringComparer.Ordinal));
 
             ForgetFailures();
             var outage = new FrostMPCService.DkgAttempt { Error = "failed" };
             foreach (var v in validators.Take(17)) outage.Failed[v.ValidatorAddress] = "did not answer the DKG start";
             outcomes.Enqueue(outage);
-            Assert.Null((await FrostMPCService.CoordinateDKGCeremony("c", "xOwner", validators, 51, participantShortfall: floor)).Result);
+            Assert.Null((await Creation(null)).Result);
             Assert.Empty(FrostMPCService.UnshownDkgFailures);
         }
     }
