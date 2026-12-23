@@ -38,7 +38,7 @@ namespace VerifiedXCore.Services
         public const string RemovedCollection = "finality_commit_removed";
         /// <summary>The elements folded in since the checkpoint the kept value was brought to (<see cref="FoldTo"/>).</summary>
         public const string FoldedCollection = "finality_commit_folded";
-        /// <summary>The most keys one block's fold reads (<see cref="FoldTo"/>): more than one block can write.</summary>
+        /// <summary>The most keys one fold reads beyond its first height (<see cref="FoldTo"/>): more than an honest block writes.</summary>
         internal const int FoldBudget = 8_192;
         /// <summary>The seeks one read transaction of the rows' store serves (<see cref="ReadKeys"/>).</summary>
         internal const int SeeksPerReadTransaction = 2_000;
@@ -596,10 +596,13 @@ namespace VerifiedXCore.Services
         /// number, in the record beside the kept value (_id 2). A key folded twice divides out the element it folded in before
         /// and multiplies in its new one, so the products are those of its element at the checkpoint before and its last one:
         /// the value at the checkpoint is the one the checkpoint's update alone gives (the value is a product modulo a prime, in
-        /// any order). Each fold is one transaction of the store, so a stop leaves the one before. At most <see cref="FoldBudget"/>
-        /// keys a block, the earliest written first. Anything that makes the record of no use (the state taken back below the
-        /// block it was folded to, that block replaced, the kept value built whole or dropped) leaves the checkpoint to read
-        /// every key of its epoch, as without folds. Never throws: a fold that fails is dropped the same way.
+        /// any order). Each fold is one transaction of the store, so a stop leaves the one before. The keys are read in the order
+        /// the checkpoint's update reads them (by write height, then as the store gives them), the earliest written first: the
+        /// first height whatever its number of keys, the later ones while they stay within <see cref="FoldBudget"/>. Removal notes
+        /// are left to the checkpoint. Only a state applied in full through the block is folded. Anything that makes the record of
+        /// no use (the state taken back below the block it was folded to, that block replaced, the kept value built whole or
+        /// dropped) leaves the checkpoint to read every key of its epoch, as without folds. Never throws: a fold that fails is
+        /// dropped the same way.
         /// </summary>
         public static void FoldTo(long height, LiteDatabase? db = null)
         {
@@ -609,6 +612,9 @@ namespace VerifiedXCore.Services
             {
                 d = db ?? BtcAttestStore.Db;
                 if (d == null) return;
+                // Only a state applied in full through the block: an incomplete one is not folded, and the fold then never stands
+                // above the applied height, so every taking back below it reaches StateTakenBackTo.
+                if (StateData.StateAppliedThrough < height) return;
                 var meta = Meta(d).FindById(1);
                 if (_rebuildNext || NotUsable(meta, height) != null) return;     // the checkpoint builds it whole
                 var through = meta!["Through"].AsInt64;
@@ -639,15 +645,19 @@ namespace VerifiedXCore.Services
                         if (at <= height) written.Add((at, s, KeyOf(doc, sources[s].Tag)));
                     }
                 }
-                written.Sort((a, b) => a.Height.CompareTo(b.Height));
+                // In order of write height, and within one height in the order the store gives them, source by source: the order
+                // the checkpoint's update reads them in, which decides the element of keys the collation takes as one (a stable
+                // sort; List.Sort is not).
+                written = written.OrderBy(w => w.Height).ToList();
+                // The first height is folded whatever its number of keys (the checkpoint would read them anyway); later ones only
+                // while the keys stay within the budget.
                 var to = written.Count <= FoldBudget ? height : from;
                 for (var i = 0; i < written.Count && written.Count > FoldBudget; i++)
                 {
                     if (i + 1 < written.Count && written[i + 1].Height == written[i].Height) continue;
-                    if (i + 1 > FoldBudget) break;
+                    if (i + 1 > FoldBudget && to > from) break;
                     to = written[i].Height;
                 }
-                if (to == from) return;                                      // one block wrote more than the budget: the checkpoint reads it
 
                 var num = new BigInteger(folded["Num"].AsBinary, isUnsigned: true, isBigEndian: false);
                 var den = new BigInteger(folded["Den"].AsBinary, isUnsigned: true, isBigEndian: false);
@@ -686,13 +696,8 @@ namespace VerifiedXCore.Services
                         }
                         Fold(tag, src.Coll, key, src.Defaults);
                     }
-                    // The keys whose rows were removed, as they are now; the notes stay for the checkpoint, which reads them again.
-                    foreach (var r in Removed(d).FindAll().ToList())
-                    {
-                        var s = sources.FindIndex(x => x.Tag == r["Tag"].AsString);
-                        if (s < 0 || sources[s].Db() is not { } sdb) continue;
-                        Fold(sources[s].Tag, sdb.GetCollection(sources[s].Coll), r["Key"], CheckpointCommitment.DefaultFields(sources[s].Tag, sdb));
-                    }
+                    // The removal notes are left to the checkpoint: it reads each against the kept elements once the folded ones
+                    // are in, so the element a removed key was last folded to is divided out there.
 
                     folded["Folded"] = to;
                     folded["FoldedHash"] = BlockHashAt(to);

@@ -39,6 +39,7 @@ namespace VerifiedXCore.Tests
             Globals.CommitmentFormatV3Height = 620;
             Globals.CommitmentAccumulatorHeight = Gate;
             Globals.CheckpointFoldHeight = Gate;
+            StateData.NoteStateAppliedThrough(1_000_000);                   // blocks fold only on a state applied through them
             At(Gate - 50, () =>
             {
                 for (var i = 0; i < 20; i++)
@@ -497,8 +498,8 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// Each block's fold reads the keys the block before wrote, no more; the checkpoint then reads only the last block's.
-        /// A block that writes more keys than a fold takes is left to the checkpoint, and the commitment is still the one built
-        /// whole. A fold whose block was replaced is not used.
+        /// A fold whose block was replaced is not used. A block that writes more keys than a fold's budget is folded anyway, and
+        /// the blocks after it fold as before. The commitment is the one built whole throughout.
         /// </summary>
         [Fact]
         public void EachFoldReadsTheKeysItsBlockWrote_AndTheCheckpointOnlyTheRest()
@@ -522,28 +523,38 @@ namespace VerifiedXCore.Tests
             Checkpoint(Gate + 10);
             Assert.InRange(CheckpointAccumulator.KeysReadForTests - read, 150, 150 + 20);  // the last block's, and its bucket's share
 
-            // More than a fold takes, in one block: left to the checkpoint.
-            At(Gate + 11, () => StateData.GetAccountStateTrei().InsertBulkSafe(Enumerable.Range(0, CheckpointAccumulator.FoldBudget + 10)
-                .Select(i => new AccountStateTrei { Key = $"xBig{i:D5}", Balance = 2M }).ToList()));
-            var big = CheckpointAccumulator.KeysFoldedForTests;
-            CheckpointCommitment.OnBlockStart(new Block { Height = Gate + 12 });
-            Assert.Equal(big, CheckpointAccumulator.KeysFoldedForTests);
-            Write(Gate + 12, 0, 10);
-
             // The block a fold was made to is replaced, and a row is put back as it was on the other branch: not used.
             var blocks = BlockData.GetBlocks();
-            blocks.Insert(new Block { Height = Gate + 13, Hash = "branch-a", Transactions = new System.Collections.Generic.List<Transaction>() });
+            Write(Gate + 11, 0, 10);
+            CheckpointCommitment.OnBlockStart(new Block { Height = Gate + 12 });
             var asItWas = Account("xF00015");
-            Write(Gate + 13, 10, 10);
-            CheckpointCommitment.OnBlockStart(new Block { Height = Gate + 14 });
-            blocks.DeleteMany(x => x.Height == Gate + 13);
-            blocks.Insert(new Block { Height = Gate + 13, Hash = "branch-b", Transactions = new System.Collections.Generic.List<Transaction>() });
+            Write(Gate + 12, 10, 10);
+            blocks.Insert(new Block { Height = Gate + 12, Hash = "branch-a", Transactions = new System.Collections.Generic.List<Transaction>() });
+            CheckpointCommitment.OnBlockStart(new Block { Height = Gate + 13 });
+            var record = DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.MetaCollection).FindById(2);
+            Assert.Equal(Gate + 12, record["Folded"].AsInt64);                       // folded to branch a's block
+            Assert.Equal("branch-a", record["FoldedHash"].AsString);
+            blocks.DeleteMany(x => x.Height == Gate + 12);
+            blocks.Insert(new Block { Height = Gate + 12, Hash = "branch-b", Transactions = new System.Collections.Generic.List<Transaction>() });
             var back = Account("xF00015");
             (back.Balance, back.LastModifiedHeight) = (asItWas.Balance, asItWas.LastModifiedHeight);
             StateData.GetAccountStateTrei().Update(back);                // as it was before branch a's block, with its write height
             var takenIn = CheckpointAccumulator.FoldsTakenInForTests;
             Checkpoint(Gate + 20);
             Assert.Equal(takenIn, CheckpointAccumulator.FoldsTakenInForTests);
+
+            // More than a fold's budget in one block: folded anyway, and the blocks after it fold as before.
+            At(Gate + 21, () => StateData.GetAccountStateTrei().InsertBulkSafe(Enumerable.Range(0, CheckpointAccumulator.FoldBudget + 10)
+                .Select(i => new AccountStateTrei { Key = $"xBig{i:D5}", Balance = 2M }).ToList()));
+            var big = CheckpointAccumulator.KeysFoldedForTests;
+            CheckpointCommitment.OnBlockStart(new Block { Height = Gate + 22 });
+            Assert.Equal(CheckpointAccumulator.FoldBudget + 10, CheckpointAccumulator.KeysFoldedForTests - big);
+            Write(Gate + 22, 0, 10);
+            var after = CheckpointAccumulator.KeysFoldedForTests;
+            CheckpointCommitment.OnBlockStart(new Block { Height = Gate + 23 });
+            Assert.Equal(10, CheckpointAccumulator.KeysFoldedForTests - after);
+            Checkpoint(Gate + 30);
+            Assert.Equal(takenIn + 1, CheckpointAccumulator.FoldsTakenInForTests);
         }
 
         /// <summary>
@@ -601,6 +612,132 @@ namespace VerifiedXCore.Tests
             Assert.Equal(takenIn + 1, CheckpointAccumulator.FoldsTakenInForTests);
         }
 
+        /// <summary>
+        /// The random histories again, with keys that differ only in case written together in blocks of more than sixteen rows:
+        /// folded or not, the same commitments (the fold reads a block's keys in the order the checkpoint's update does).
+        /// </summary>
+        [Theory]
+        [InlineData(101)]
+        [InlineData(102)]
+        [InlineData(103)]
+        [InlineData(104)]
+        [InlineData(105)]
+        [InlineData(106)]
+        [InlineData(107)]
+        [InlineData(108)]
+        public void ARandomHistoryWithKeysTheCollationTakesAsOne_GivesTheSameCommitments_FoldedOrNot(int seed)
+        {
+            var folds = CheckpointAccumulator.FoldsForTests;
+            var folded = History(seed, fold: true, variants: true);
+            Assert.True(CheckpointAccumulator.FoldsForTests > folds);
+            Fresh();
+            CheckpointAccumulator.FoldForTests = false;
+            try { Assert.Equal(History(seed, fold: false, variants: true), folded); }
+            finally { CheckpointAccumulator.FoldForTests = null; }
+        }
+
+        /// <summary>
+        /// Two keys the collation takes as one, written in one block among other rows, many or few, in either order: the commitment
+        /// is the same whether the epoch's blocks fold or not.
+        /// </summary>
+        [Theory]
+        [InlineData(10, 2, 7)]
+        [InlineData(40, 3, 30)]
+        [InlineData(200, 17, 150)]
+        [InlineData(200, 150, 17)]
+        [InlineData(1000, 400, 401)]
+        public void KeysTheCollationTakesAsOne_InOneBlockAmongManyRows_GiveTheSameCommitment_FoldedOrNot(int rows, int first, int second)
+        {
+            System.Collections.Generic.List<string> Run()
+            {
+                var commitments = new System.Collections.Generic.List<string> { Checkpoint(Gate).Commitment };
+                At(Gate + 1, () =>
+                {
+                    for (var i = 0; i < rows; i++)
+                    {
+                        if (i == first) StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = "xCaseB", Balance = 10M });
+                        if (i == second) StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = "xcaseb", Balance = 11M });
+                        StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = $"xRow{i:D4}", Balance = 1M });
+                    }
+                });
+                for (var b = 2; b <= 11; b++) CheckpointCommitment.OnBlockStart(new Block { Height = Gate + b });
+                commitments.Add(CheckpointCommitment.At(Gate + 10)!.Commitment);
+                return commitments;
+            }
+            var folds = CheckpointAccumulator.FoldsTakenInForTests;
+            var folded = Run();
+            Assert.True(CheckpointAccumulator.FoldsTakenInForTests > folds);
+            Fresh();
+            CheckpointAccumulator.FoldForTests = false;
+            try { Assert.Equal(Run(), folded); }
+            finally { CheckpointAccumulator.FoldForTests = null; }
+        }
+
+        /// <summary>
+        /// Many contracts removed through an epoch: no fold reads the removal notes (the checkpoint does, once), each fold reads
+        /// only its block's keys, and the commitment is the one built whole.
+        /// </summary>
+        [Fact]
+        public void RemovedContracts_AreReadByTheCheckpointOnce_NotByEveryFold()
+        {
+            Checkpoint(Gate);
+            for (var b = 1; b <= 9; b++)
+            {
+                var folded = CheckpointAccumulator.KeysFoldedForTests;
+                CheckpointCommitment.OnBlockStart(new Block { Height = Gate + b });
+                Assert.Equal(b == 1 ? 0 : 200, CheckpointAccumulator.KeysFoldedForTests - folded);   // the 200 rows the block before kept
+                var height = Gate + b;
+                At(height, () =>
+                {
+                    for (var i = 0; i < 400; i++)
+                        SmartContractStateTrei.GetSCST().InsertSafe(new SmartContractStateTrei { SmartContractUID = $"uid-{height}-{i}", OwnerAddress = "xA001", MinterAddress = "xA001" });
+                    for (var i = 0; i < 400; i += 2)
+                        SmartContractStateTrei.DeleteSmartContract(new SmartContractStateTrei { SmartContractUID = $"uid-{height}-{i}" });
+                });
+            }
+            Assert.True(DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.RemovedCollection).Count() >= 9 * 200);
+            var takenIn = CheckpointAccumulator.FoldsTakenInForTests;
+            Checkpoint(Gate + 10);
+            Assert.Equal(takenIn + 1, CheckpointAccumulator.FoldsTakenInForTests);
+            Assert.Equal(0, DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.RemovedCollection).Count());
+        }
+
+        /// <summary>
+        /// A block not applied in full (the state applied through the block before only) is not folded; once it is, it is. And a
+        /// block taken back to the block a fold stands at keeps the fold's record, which the checkpoint then takes in.
+        /// </summary>
+        [Fact]
+        public void AnIncompleteBlockIsNotFolded_AndARollbackToTheFoldsBlockKeepsItsRecord()
+        {
+            Checkpoint(Gate);
+            void Write(long height, string key, decimal balance) => At(height, () => { var a = Account(key); a.Balance = balance; StateData.GetAccountStateTrei().UpdateSafe(a); });
+            Write(Gate + 1, "xA001", 50M);
+            StateData.NoteStateAppliedThrough(Gate);                        // block Gate + 1 not applied in full
+            var folds = CheckpointAccumulator.FoldsForTests;
+            CheckpointCommitment.OnBlockStart(new Block { Height = Gate + 2 });
+            Assert.Equal(folds, CheckpointAccumulator.FoldsForTests);
+            StateData.NoteStateAppliedThrough(Gate + 1);
+            CheckpointCommitment.OnBlockStart(new Block { Height = Gate + 2 });
+            Assert.Equal(folds + 1, CheckpointAccumulator.FoldsForTests);
+
+            // Block Gate + 2 applied, then taken back to Gate + 1 (where the fold stands), its row put back as it was.
+            var asItWas = Account("xA002");
+            Write(Gate + 2, "xA002", 60M);
+            StateData.NoteStateAppliedThrough(Gate + 2);
+            StateData.NoteStateAppliedThrough(Gate + 1);
+            var back = Account("xA002");
+            (back.Balance, back.LastModifiedHeight) = (asItWas.Balance, asItWas.LastModifiedHeight);
+            StateData.GetAccountStateTrei().Update(back);
+            Assert.Equal(Gate + 1, DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.MetaCollection).FindById(2)["Folded"].AsInt64);
+
+            Write(Gate + 2, "xA003", 70M);                                    // the other block at Gate + 2
+            StateData.NoteStateAppliedThrough(Gate + 2);
+            for (var b = 3; b <= 10; b++) { CheckpointCommitment.OnBlockStart(new Block { Height = Gate + b }); StateData.NoteStateAppliedThrough(Gate + b); }
+            var takenIn = CheckpointAccumulator.FoldsTakenInForTests;
+            Checkpoint(Gate + 10);
+            Assert.Equal(takenIn + 1, CheckpointAccumulator.FoldsTakenInForTests);
+        }
+
         /// <summary>A store of its own, with the rows the constructor writes.</summary>
         private void Fresh()
         {
@@ -616,7 +753,12 @@ namespace VerifiedXCore.Tests
             });
         }
 
-        private static System.Collections.Generic.List<string> History(int seed, bool fold)
+        /// <summary>
+        /// A random history of blocks from Gate to Gate + 60 (see the test above). With <paramref name="variants"/> some blocks
+        /// also add two accounts whose keys differ only in case, among 17 to 30 writes: then no state is restored and no
+        /// checkpoint is compared with the whole build, which takes such keys apart where the update takes them as one.
+        /// </summary>
+        private static System.Collections.Generic.List<string> History(int seed, bool fold, bool variants = false)
         {
             var random = new Random(seed);
             var commitments = new System.Collections.Generic.List<string>();
@@ -626,16 +768,37 @@ namespace VerifiedXCore.Tests
             var contracts = new System.Collections.Generic.List<string> { "uid-1" };
             Checkpoint(Gate);
             commitments.Add(CheckpointCommitment.At(Gate)!.Commitment);
+            var trei = StateData.GetAccountStateTrei();
 
-            // Each block's account writes, as the rows were before it: what a rollback puts back.
-            var before = new System.Collections.Generic.Dictionary<long, System.Collections.Generic.List<(string Key, AccountStateTrei? Row)>>();
+            // Each block's account writes, by row id, as the rows were before it (null: added by the block): what a rollback
+            // puts back. Keys that differ only in case are found by id, never by key.
+            var before = new System.Collections.Generic.Dictionary<long, System.Collections.Generic.List<(long Id, string Key, AccountStateTrei? Row)>>();
             var withContracts = new System.Collections.Generic.HashSet<long>();
+            void PutBack(System.Collections.Generic.List<(long Id, string Key, AccountStateTrei? Row)> writes, bool asTheyWere)
+            {
+                for (var w = writes.Count - 1; w >= 0; w--)
+                {
+                    var (id, key, row) = writes[w];
+                    var now = trei.FindById(id);
+                    if (now == null) continue;
+                    if (asTheyWere)
+                    {
+                        if (row == null) { trei.Delete(id); accounts.Remove(key); continue; }
+                        (now.Balance, now.Nonce, now.LastModifiedHeight) = (row.Balance, row.Nonce, row.LastModifiedHeight);
+                        trei.Update(now);
+                        continue;
+                    }
+                    if (row == null) (now.Balance, now.Nonce) = (0M, 0);
+                    else (now.Balance, now.Nonce) = (row.Balance, row.Nonce);
+                    trei.UpdateSafe(now);
+                }
+            }
             var next = 0;
             long h = Gate + 1;
             while (h <= Gate + 60)
             {
-                if (random.Next(12) == 0) { DbContext.CloseDB(); DbContext.Initialize(); }              // a restart between blocks
-                if (random.Next(40) == 0)                                                               // a restore of this state
+                if (random.Next(12) == 0) { DbContext.CloseDB(); DbContext.Initialize(); trei = StateData.GetAccountStateTrei(); } // a restart
+                if (random.Next(40) == 0 && !variants)                                                  // a restore of this state
                 {
                     StateData.NoteStateAppliedThrough(-1);
                     VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.WipeAll();
@@ -654,11 +817,11 @@ namespace VerifiedXCore.Tests
                 if (CheckpointCommitment.IsCheckpoint(checkpoint))
                 {
                     var row = CheckpointCommitment.At(checkpoint)!;
-                    Assert.Equal(CheckpointCommitment.Compute(checkpoint, row.Previous).Commitment, row.Commitment);
+                    if (!variants) Assert.Equal(CheckpointCommitment.Compute(checkpoint, row.Previous).Commitment, row.Commitment);
                     commitments.Add(row.Commitment);
                 }
 
-                // A rollback of a few blocks inside this epoch, of blocks with no contract written.
+                // A rollback of a few blocks inside this epoch, of blocks with no contract written: below the block folded to.
                 var epochStart = checkpoint - checkpoint % 10;
                 if (!CheckpointCommitment.IsCheckpoint(checkpoint) && random.Next(6) == 0)
                 {
@@ -675,25 +838,7 @@ namespace VerifiedXCore.Tests
                         At(checkpoint + 1, () =>
                         {
                             for (var b = checkpoint; b > target; b--)
-                            {
-                                if (!before.TryGetValue(b, out var writes)) continue;
-                                for (var w = writes.Count - 1; w >= 0; w--)
-                                {
-                                    var (key, row) = writes[w];
-                                    var now = Account(key);
-                                    if (asTheyWere)
-                                    {
-                                        if (row == null) { StateData.GetAccountStateTrei().Delete(now.Id); accounts.Remove(key); continue; }
-                                        (now.Balance, now.Nonce, now.LastModifiedHeight) = (row.Balance, row.Nonce, row.LastModifiedHeight);
-                                        StateData.GetAccountStateTrei().Update(now);
-                                        continue;
-                                    }
-                                    if (row == null) { (now.Balance, now.Nonce) = (0M, 0); }
-                                    else { (now.Balance, now.Nonce) = (row.Balance, row.Nonce); }
-                                    StateData.GetAccountStateTrei().UpdateSafe(now);
-                                }
-                                before.Remove(b);
-                            }
+                                if (before.Remove(b, out var writes)) PutBack(writes, asTheyWere);
                         });
                         StateData.NoteStateAppliedThrough(target);
                         h = target + 1;
@@ -702,27 +847,41 @@ namespace VerifiedXCore.Tests
                 }
 
                 var height = h;
-                var log = before[height] = new System.Collections.Generic.List<(string, AccountStateTrei?)>();
+                var log = before[height] = new System.Collections.Generic.List<(long, string, AccountStateTrei?)>();
+                var pair = variants && random.Next(3) == 0;
                 At(height, () =>
                 {
-                    var writes = random.Next(0, 25);
+                    var writes = pair ? random.Next(17, 31) : random.Next(0, 25);
+                    var (posA, posB) = (random.Next(writes), random.Next(writes));
                     for (var w = 0; w < writes; w++)
                     {
+                        if (pair && (w == posA || w == posB))
+                        {
+                            // Two keys the collation takes as one, in this block among many rows.
+                            var lower = $"xvar{seed}_{next++:D5}";
+                            foreach (var key in w == posA && w == posB ? new[] { lower, lower.ToUpperInvariant() } : new[] { w == posA ? lower : lower.ToUpperInvariant() })
+                            {
+                                var added = new AccountStateTrei { Key = key, Balance = random.Next(1, 50) };
+                                trei.InsertSafe(added);
+                                log.Add((added.Id, key, null));
+                            }
+                        }
                         var kind = random.Next(10);
                         if (kind < 6)
                         {
                             var key = accounts[random.Next(accounts.Count)];
                             var a = Account(key);
-                            log.Add((key, new AccountStateTrei { Balance = a.Balance, Nonce = a.Nonce, LastModifiedHeight = a.LastModifiedHeight }));
+                            log.Add((a.Id, key, new AccountStateTrei { Balance = a.Balance, Nonce = a.Nonce, LastModifiedHeight = a.LastModifiedHeight }));
                             if (kind == 5) (a.Balance, a.Nonce) = (0M, 0); else { a.Balance += random.Next(1, 100); a.Nonce++; }
-                            StateData.GetAccountStateTrei().UpdateSafe(a);
+                            trei.UpdateSafe(a);
                         }
                         else if (kind < 8)
                         {
                             var key = $"xNew{seed}_{next++:D5}";
-                            StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = key, Balance = random.Next(1, 50) });
+                            var added = new AccountStateTrei { Key = key, Balance = random.Next(1, 50) };
+                            trei.InsertSafe(added);
                             accounts.Add(key);
-                            log.Add((key, null));
+                            log.Add((added.Id, key, null));
                         }
                         else if (kind == 8 && random.Next(3) == 0)
                         {
@@ -743,6 +902,16 @@ namespace VerifiedXCore.Tests
                     }
                 });
                 StateData.NoteStateAppliedThrough(height);
+
+                // This block taken back before the next one starts: to the block the fold stands at, so its record is kept,
+                // and used once the block is applied again.
+                if (!withContracts.Contains(height) && random.Next(8) == 0)
+                {
+                    var asTheyWere = random.Next(2) == 0;
+                    StateData.NoteStateAppliedThrough(height - 1);
+                    At(height + 1, () => { if (before.Remove(height, out var writes)) PutBack(writes, asTheyWere); });
+                    continue;
+                }
                 h++;
             }
             return commitments;
