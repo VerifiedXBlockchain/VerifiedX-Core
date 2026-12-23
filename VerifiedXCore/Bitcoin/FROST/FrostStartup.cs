@@ -1469,9 +1469,10 @@ namespace VerifiedXCore.Bitcoin.FROST
                             // participant) each sealed with their own one-time keys, the last one stored, and the leader
                             // relayed the other's ciphertext; a reveal then failed to open it and the dealer was dropped
                             // (fifth review, round 13). Held to the end of this request; asked again, the stored answer.
-                            using var round2Hold = await HoldGate(session.Gate, TimeSpan.FromSeconds(30));
+                            using var round2Hold = await HoldGate(session.Gate, TimeSpan.FromSeconds(30), context.RequestAborted);
                             if (round2Hold == null)
                             {
+                                if (context.RequestAborted.IsCancellationRequested) return; // ended: nobody to answer
                                 context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "Busy with this session; ask again." }));
                                 return;
@@ -1923,8 +1924,9 @@ namespace VerifiedXCore.Bitcoin.FROST
                         }
                         catch (Newtonsoft.Json.JsonException) { } // judged under the lock as before
                         // One batch at a time per session, and none while it gives its attestation (round 11).
-                        if (!await session.Gate.WaitAsync(TimeSpan.FromSeconds(30)))
+                        if (!await TakeGate(session.Gate, TimeSpan.FromSeconds(30), context.RequestAborted))
                         {
+                            if (context.RequestAborted.IsCancellationRequested) return; // ended: nobody to answer
                             context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
                             await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "Busy with this session; ask again." }));
                             return;
@@ -2410,8 +2412,9 @@ namespace VerifiedXCore.Bitcoin.FROST
                         {
                         int resultStatus;
                         string resultAnswer;
-                        if (!await session.Gate.WaitAsync(TimeSpan.FromSeconds(30))) // not while a share batch is being taken (round 11); bounded (round 12)
+                        if (!await TakeGate(session.Gate, TimeSpan.FromSeconds(30), context.RequestAborted)) // not while a share batch is being taken (round 11); bounded (round 12)
                         {
+                            if (context.RequestAborted.IsCancellationRequested) return; // ended: nobody to answer
                             context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
                             await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "Busy taking a share batch; ask again." }));
                             return;
@@ -5021,8 +5024,18 @@ namespace VerifiedXCore.Bitcoin.FROST
         }
 
         /// <summary>The gate, taken within <paramref name="wait"/> and released when the result is disposed; null when not taken.</summary>
-        internal static async Task<IDisposable?> HoldGate(SemaphoreSlim gate, TimeSpan wait) =>
-            await gate.WaitAsync(wait) ? new GateRelease(gate) : null;
+        internal static async Task<IDisposable?> HoldGate(SemaphoreSlim gate, TimeSpan wait, CancellationToken ended = default) =>
+            await TakeGate(gate, wait, ended) ? new GateRelease(gate) : null;
+
+        /// <summary>
+        /// Whether <paramref name="gate"/> was taken within <paramref name="wait"/>; false at once when <paramref name="ended"/> fires
+        /// (the request was ended, by its caller or with its ceremony): it does not wait on, holding what it read.
+        /// </summary>
+        internal static async Task<bool> TakeGate(SemaphoreSlim gate, TimeSpan wait, CancellationToken ended)
+        {
+            try { return await gate.WaitAsync(wait, ended); }
+            catch (OperationCanceledException) when (ended.IsCancellationRequested) { return false; }
+        }
 
         private sealed class GateRelease : IDisposable
         {

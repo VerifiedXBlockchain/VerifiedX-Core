@@ -339,5 +339,58 @@ namespace VerifiedXCore.Tests
             }
             finally { ServePosts(); }
         }
+
+        /// <summary>
+        /// The leader's signed Round 2 set, read in full, waits for its ceremony (another Round 2 of it is under way). When the
+        /// leader gives the ceremony up, the server ends the request at once: the body read and the memory taken for it are let
+        /// go, not held until the wait for the ceremony runs out.
+        /// </summary>
+        [Fact]
+        public async Task ARound2SetWaitingForItsCeremony_IsLetGoWhenTheCeremonyIsGivenUp()
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            var limits = OneValidator();
+            var session = HeldCeremony(160);
+            var path = $"/frost/dkg/round2/{session.SessionId}";
+            var set = "{}" + new string(' ', FrostRequestBodyLimits.MaxBytesFor(path) - 2);
+            var headers = PostHeaders(FrostCeremonyPostAuth.Round2Step, session.SessionId, Leader);
+            headers[FrostDkgLeaderAuth.ContentSignatureHeader] = SignedBy(Leader, FrostDkgLeaderAuth.ContentMessage("ROUND2", session.SessionId, set));
+            var place = limits.TryAdmit(IPAddress.Parse(StartedFrom))!;
+            await session.Gate.WaitAsync(); // another Round 2 of the ceremony is under way
+            try
+            {
+                var request = server.SendAsync(c =>
+                {
+                    c.Features.Set(place);
+                    c.Request.Method = "POST";
+                    c.Request.Path = path;
+                    c.Connection.RemoteIpAddress = IPAddress.Parse(StartedFrom);
+                    c.Request.ContentLength = set.Length;
+                    c.Request.ContentType = "application/json";
+                    c.Request.Body = new System.IO.MemoryStream(Encoding.UTF8.GetBytes(set));
+                    foreach (var h in headers) c.Request.Headers[h.Key] = h.Value;
+                });
+                // Read in full, its memory taken, and waiting for the ceremony.
+                Assert.True(SpinWait.SpinUntil(() => limits.Bodies.Counted() >= set.Length, TimeSpan.FromSeconds(10)), "the set was never read");
+                Assert.Equal(1, FrostSessionStorage.DkgReservedCount);
+                Assert.False(await Ends(request, TimeSpan.FromSeconds(1)));
+
+                var t = TimeUtil.GetTime();
+                var abort = new FrostDKGAbortRequest
+                {
+                    SessionId = session.SessionId, LeaderAddress = Leader.Address, Timestamp = t,
+                    LeaderSignature = SignedBy(Leader, FrostDKGAbortRequest.Message(session.SessionId, Leader.Address, t)),
+                };
+                var (status, body) = await SendFrom(server, StartedFrom, "POST", "/frost/dkg/abort", body: JsonConvert.SerializeObject(abort));
+                Assert.True(status == HttpStatusCode.OK, body);
+
+                // The server lets go of the body and its memory, well before the 30 seconds a Round 2 waits for its ceremony.
+                Assert.True(SpinWait.SpinUntil(() => limits.Bodies.Counted() == 0 && FrostSessionStorage.DkgReservedCount == 0, TimeSpan.FromSeconds(5)),
+                    $"the set is still held: {limits.Bodies.Counted()} bytes counted, {FrostSessionStorage.DkgReservedCount} rooms taken");
+            }
+            finally { session.Gate.Release(); place.Dispose(); }
+        }
     }
 }
