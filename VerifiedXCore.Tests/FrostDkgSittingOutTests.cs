@@ -1,0 +1,239 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading.Tasks;
+using VerifiedXCore.Bitcoin.FROST;
+using VerifiedXCore.Bitcoin.FROST.Models;
+using VerifiedXCore.Bitcoin.Models;
+using VerifiedXCore.Bitcoin.Services;
+using Xunit;
+
+namespace VerifiedXCore.Tests
+{
+    /// <summary>
+    /// A validator that has no room for a key ceremony, or asks for the priority fee, did nothing wrong. It was dropped as a failing one
+    /// is, and used up what the participation floor can spare: with 16 of 162 full and one failing, 145 of the 146 needed were left and
+    /// the creation ended, its fee never paid. It sits out now and comes back before a shortfall is declared, so only as many failing
+    /// validators as the floor can spare are borne, whoever else is full, and however they take turns.
+    /// </summary>
+    [Collection("FrostDkgRetry")]
+    public partial class FrostDkgSittingOutTests : IDisposable
+    {
+        private readonly bool _priorLibrary = Globals.FrostFFIAvailable;
+
+        public FrostDkgSittingOutTests()
+        {
+            FrostMPCService.RecentDkgFailures.Clear();
+            Globals.FrostFFIAvailable = true;
+        }
+
+        public void Dispose()
+        {
+            Globals.FrostFFIAvailable = _priorLibrary;
+            FrostMPCService.AttemptRunnerForTests = null;
+            FrostMPCService.RecentDkgFailures.Clear();
+        }
+
+        private static List<VBTCValidator> Validators(int n) =>
+            Enumerable.Range(0, n).Select(i => new VBTCValidator { ValidatorAddress = $"xS{i:D3}", IPAddress = "127.0.0.1" }).ToList();
+
+        private static int Needed(int n) => FrostDkgAttestation.RequiredParticipants(n, FrostDkgAttestation.PublicParticipationShare);
+
+        /// <summary>What a validator does the next time it is its turn to do something.</summary>
+        public enum Does { AsksForTheFee, HasNoRoom, LosesItsPlace, IsOverTheBudget, Fails }
+
+        /// <summary>Validators as a coordinator meets them: a refused start ends the attempt before anybody can fail a later step.</summary>
+        private sealed class Network
+        {
+            public readonly List<VBTCValidator> All;
+            /// <summary>Full, and asking for the fee until it is paid.</summary>
+            public readonly HashSet<string> Full = new(StringComparer.Ordinal);
+            /// <summary>Full from this attempt on.</summary>
+            public readonly Dictionary<string, int> FullFrom = new(StringComparer.Ordinal);
+            /// <summary>What each does in turn; past the end, it fails.</summary>
+            public readonly Dictionary<string, Queue<Does>> Acting = new(StringComparer.Ordinal);
+            /// <summary>One of them at a time, the first that takes part; else all of them at once.</summary>
+            public bool InTurn;
+            /// <summary>Attempts for which a full validator does not see the fee yet, once it is paid.</summary>
+            public int SeesTheFeeAfter;
+            public bool CanPay = true;
+            public int Paid, Attempts;
+            private int _paidAt;
+
+            public Network(int n) => All = Validators(n);
+            public int N => All.Count;
+            public int Spare => N - Needed(N);
+            public List<string> Names(int from, int count) => All.Skip(from).Take(count).Select(v => v.ValidatorAddress).ToList();
+
+            public Task<bool> Pay() { Paid++; _paidAt = Attempts; return Task.FromResult(CanPay); }
+
+            public Task<FrostMPCService.DkgAttempt> Run(string uid, string session, List<VBTCValidator> participants, PreSignedLeaderAuth? auth, bool wholeSet)
+            {
+                Attempts++;
+                var here = participants.Select(p => p.ValidatorAddress).ToHashSet(StringComparer.Ordinal);
+                var (atTheStart, later) = (new FrostMPCService.DkgAttempt { Error = "start" }, new FrostMPCService.DkgAttempt { Error = "later" });
+                var seen = Paid > 0 && CanPay && Attempts > _paidAt + SeesTheFeeAfter;
+                foreach (var a in here.Where(a => !seen && (Full.Contains(a) || (FullFrom.TryGetValue(a, out var from) && Attempts >= from))))
+                {
+                    atTheStart.Failed[a] = FrostMPCService.PriorityFeeNeededFailure;
+                    atTheStart.Busy.Add(a);
+                }
+                var acting = Acting.Keys.Where(here.Contains).ToList();
+                foreach (var a in InTurn ? acting.Take(1) : acting)
+                {
+                    var does = Acting[a].Count > 0 ? Acting[a].Peek() : Does.Fails;
+                    var refuses = does is Does.AsksForTheFee or Does.HasNoRoom;
+                    if (!refuses && atTheStart.Failed.Count > 0) continue;      // the attempt ends before its turn comes
+                    if (Acting[a].Count > 0) Acting[a].Dequeue();
+                    var attempt = refuses ? atTheStart : later;
+                    if (does == Does.IsOverTheBudget && wholeSet) does = Does.Fails;
+                    attempt.Failed[a] = does switch
+                    {
+                        Does.AsksForTheFee => FrostMPCService.PriorityFeeNeededFailure,
+                        Does.HasNoRoom => "refused the DKG start (HTTP 429)",
+                        Does.LosesItsPlace => "did not provide a Round 1 commitment (HTTP 404)",
+                        Does.IsOverTheBudget => FrostMPCService.UploadBudgetLeftOutFailure,
+                        _ => "did not generate Round 2 shares",
+                    };
+                    if (does is not (Does.Fails or Does.IsOverTheBudget)) attempt.Busy.Add(a);
+                }
+                var outcome = atTheStart.Failed.Count > 0 ? atTheStart : later;
+                if (outcome.Failed.Count == 0)
+                {
+                    outcome.Error = null;
+                    outcome.Result = new FrostDKGResult { TaprootAddress = "tb1q" + uid, ParticipantAddresses = participants.Select(p => p.ValidatorAddress).ToList() };
+                }
+                return Task.FromResult(outcome);
+            }
+
+            public async Task<FrostMPCService.FrostDkgRun> Create(bool mayPay = true)
+            {
+                FrostMPCService.AttemptRunnerForTests = Run;
+                return await FrostMPCService.CoordinateDKGCeremony("c", "xOwner", All, 51,
+                    participantShortfall: k => k >= Needed(N) ? null : $"Only {k} validator(s) are reachable; {Needed(N)} needed",
+                    payPriorityFee: mayPay ? Pay : () => throw new InvalidOperationException("no fee is to be paid"));
+            }
+        }
+
+        /// <summary>
+        /// As many full as the floor can spare, one fewer and one more, with one failure more and with as many as the floor can spare, at
+        /// several sizes: every creation completes with all but the failing, and its fee is paid once where it is needed.
+        /// </summary>
+        [Theory]
+        [InlineData(10)]
+        [InlineData(20)]
+        [InlineData(40)]
+        [InlineData(162)]
+        [InlineData(350)]
+        [InlineData(512)]
+        public async Task FullValidators_ComeBackBeforeTheCreationFallsShort(int n)
+        {
+            var spare = new Network(n).Spare;
+            foreach (var full in new[] { spare - 1, spare, spare + 1, 2 * spare, n - spare }.Where(f => f >= 0).Distinct())
+                foreach (var failing in new[] { 0, 1, spare }.Distinct())
+                    foreach (var inTurn in new[] { false, true })
+                    {
+                        var network = new Network(n) { InTurn = inTurn };
+                        foreach (var a in network.Names(0, full)) network.Full.Add(a);
+                        foreach (var a in network.Names(n - failing, failing)) network.Acting[a] = new Queue<Does>();
+                        FrostMPCService.RecentDkgFailures.Clear();
+                        var run = await network.Create();
+                        var what = $"n={n} full={full} failing={failing} inTurn={inTurn}: {run.Error} after {run.Attempts}";
+                        Assert.True(run.Result != null, what);
+                        Assert.True(network.Paid == (full + failing > spare ? 1 : 0), $"{what}, paid {network.Paid}");
+                        Assert.Equal(n - failing - (network.Paid == 0 ? full : 0), run.Result!.ParticipantAddresses.Count);
+                        Assert.Equal(n - run.Result.ParticipantAddresses.Count, run.Excluded.Count);     // each one not in the key is named
+                    }
+        }
+
+        /// <summary>
+        /// Validators as many as the floor can spare do their worst, each its own list of refusals and claims and then a failure, together
+        /// or one after another, while others fill up one by one: the creation completes within its attempts, for one fee at most.
+        /// </summary>
+        [Theory]
+        [InlineData(10)]
+        [InlineData(20)]
+        [InlineData(40)]
+        [InlineData(100)]
+        [InlineData(162)]
+        [InlineData(300)]
+        [InlineData(350)]
+        [InlineData(512)]
+        public async Task HoweverTheFloorsSpareTakesTurns_TheCreationCompletes(int n)
+        {
+            var lists = new[]
+            {
+                Array.Empty<Does>(),
+                new[] { Does.AsksForTheFee },
+                new[] { Does.HasNoRoom },
+                new[] { Does.LosesItsPlace },
+                new[] { Does.IsOverTheBudget },
+                new[] { Does.LosesItsPlace, Does.AsksForTheFee, Does.HasNoRoom },
+                new[] { Does.IsOverTheBudget, Does.HasNoRoom, Does.AsksForTheFee, Does.LosesItsPlace, Does.HasNoRoom },
+                Enumerable.Repeat(Does.HasNoRoom, 200).ToArray(),
+                Enumerable.Repeat(Does.AsksForTheFee, 200).ToArray(),
+            };
+            var random = new Random(n);
+            var spare = new Network(n).Spare;
+            var cases = lists.SelectMany(l => new[] { true, false }, (l, inTurn) => (Lists: Enumerable.Repeat(l, spare).ToList(), InTurn: inTurn))
+                .Concat(Enumerable.Range(0, 20).Select(i => (Lists: Enumerable.Range(0, spare).Select(_ => lists[random.Next(lists.Length)]).ToList(), InTurn: i % 4 != 0)));
+            foreach (var (does, inTurn) in cases)
+                foreach (var (full, oneByOne) in new[] { (0, false), (spare, false), (spare + 1, false), (n / 2, false), (n / 2, true) })
+                {
+                    var network = new Network(n) { InTurn = inTurn, SeesTheFeeAfter = random.Next(2) };
+                    foreach (var (list, a) in does.Zip(network.Names(n - spare, spare))) network.Acting[a] = new Queue<Does>(list);
+                    var filling = network.Names(0, full);
+                    for (var i = 0; i < full; i++)
+                        if (oneByOne) network.FullFrom[filling[i]] = i + 1;
+                        else network.Full.Add(filling[i]);
+                    FrostMPCService.RecentDkgFailures.Clear();
+                    var run = await network.Create();
+                    var what = $"n={n} full={full} oneByOne={oneByOne} inTurn={inTurn} [{string.Join(" ", does.Take(5).Select(l => string.Join(",", l.Take(5)) + ";"))}]: {run.Error} after {run.Attempts}";
+                    Assert.True(run.Result != null, what);
+                    Assert.True(network.Paid <= 1, $"{what}, paid {network.Paid}");
+                    Assert.True(run.Result!.ParticipantAddresses.Count >= Needed(n), what);
+                }
+        }
+
+        /// <summary>
+        /// One validator that asks for the fee, or that has no room, is not paid for while the floor holds without it; and where the fee
+        /// cannot be paid, those that asked are asked once more, and the creation goes on if a place came free.
+        /// </summary>
+        [Fact]
+        public async Task TheFee_IsPaidOnlyWhereTheCeremonyCannotDoWithoutThoseAsking()
+        {
+            foreach (var n in new[] { 10, 20, 162, 512 })
+            {
+                var one = new Network(n);
+                one.Acting[one.Names(3, 1)[0]] = new Queue<Does>(Enumerable.Repeat(Does.AsksForTheFee, 100));
+                var alone = await one.Create(mayPay: false);
+                Assert.Equal(n - 1, alone.Result!.ParticipantAddresses.Count);
+                Assert.Equal(FrostMPCService.PriorityFeeNeededFailure, Assert.Single(alone.Excluded).Value);
+
+                var stillFull = new Network(n) { CanPay = false };                              // asked twice, and full both times
+                foreach (var a in stillFull.Names(0, stillFull.Spare + 1)) stillFull.Acting[a] = new Queue<Does>(new[] { Does.AsksForTheFee, Does.HasNoRoom });
+                var refused = await stillFull.Create();
+                Assert.Null(refused.Result);
+                Assert.Equal((1, stillFull.Spare + 1), (stillFull.Paid, refused.Excluded.Count));
+
+                var freeLater = new Network(n) { CanPay = false };
+                foreach (var a in freeLater.Names(0, freeLater.Spare + 1)) freeLater.FullFrom[a] = 1;
+                var run = await RunWith(freeLater, untilAttempt: 1);
+                Assert.Equal(n, run.Result!.ParticipantAddresses.Count);
+                Assert.Empty(run.Excluded);
+            }
+        }
+
+        /// <summary>The network's places come free after <paramref name="untilAttempt"/>.</summary>
+        private static async Task<FrostMPCService.FrostDkgRun> RunWith(Network network, int untilAttempt)
+        {
+            FrostMPCService.AttemptRunnerForTests = (uid, session, participants, auth, wholeSet) =>
+            {
+                if (network.Attempts >= untilAttempt) network.FullFrom.Clear();
+                return network.Run(uid, session, participants, auth, wholeSet);
+            };
+            return await FrostMPCService.CoordinateDKGCeremony("c", "xOwner", network.All, 51,
+                participantShortfall: k => k >= Needed(network.N) ? null : $"Only {k} validator(s) are reachable", payPriorityFee: network.Pay);
+        }
+    }
+}

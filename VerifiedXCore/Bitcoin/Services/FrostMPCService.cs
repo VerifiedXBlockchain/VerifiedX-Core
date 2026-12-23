@@ -263,7 +263,10 @@ namespace VerifiedXCore.Bitcoin.Services
         {
             public FrostDKGResult? Result;
             public readonly Dictionary<string, string> Failed = new(StringComparer.Ordinal);
-            /// <summary>Of <see cref="Failed"/>: the validators that said they had no room (HTTP 429). Left out of this ceremony, not remembered as failing.</summary>
+            /// <summary>
+            /// Of <see cref="Failed"/>: the validators that said they had no room (HTTP 429). They failed nothing: they sit out and may
+            /// come back (<see cref="DkgSitsOut.NoRoom"/>), and are not remembered as failing.
+            /// </summary>
             public readonly HashSet<string> Busy = new(StringComparer.Ordinal);
             /// <summary>
             /// Of <see cref="Failed"/>: the validators whose fault is shown by what they themselves gave (a Round 1 commitment or
@@ -275,6 +278,22 @@ namespace VerifiedXCore.Bitcoin.Services
             public string? Error;
             /// <summary>The hash of the start every participant opened its session with (reports are signed over it).</summary>
             public string? StartBodyHash;
+        }
+
+        /// <summary>
+        /// Why a participant sits out a ceremony's attempts though it did nothing wrong in this ceremony, in the order such
+        /// participants come back once the participation floor needs them: what brings them back costs more with each.
+        /// </summary>
+        private enum DkgSitsOut
+        {
+            /// <summary>Left out for the Round 2 upload budget (<see cref="UploadBudgetLeftOutFailure"/>): comes back sent the whole set.</summary>
+            UploadBudget,
+            /// <summary>It had no room for the ceremony (<see cref="DkgAttempt.Busy"/>): it is asked once more, and dropped if it has none then.</summary>
+            NoRoom,
+            /// <summary>Its places are full and it asked for the priority fee (<see cref="PriorityFeeNeededFailure"/>): the fee is paid first.</summary>
+            AskedForFee,
+            /// <summary>It failed a recent ceremony (<see cref="RecentDkgFailures"/>), and may fail this one.</summary>
+            FailedLately,
         }
 
         /// <summary>
@@ -366,7 +385,8 @@ namespace VerifiedXCore.Bitcoin.Services
         /// that caused it (did not join, no or invalid Round 1 commitment, no shares, a bad or unopenable share reported by
         /// its recipients and resolved by FrostDkgBlame, did not finish, a different group key, no valid attestation); they
         /// are dropped and the ceremony runs again, up to MaxDkgAttempts times, while the remaining participants still meet
-        /// <paramref name="participantShortfall"/> (the NEW-26 participation rule).
+        /// <paramref name="participantShortfall"/> (the NEW-26 participation rule). One left out for want of room, or for what an
+        /// earlier ceremony showed, is not dropped: it sits out and comes back before the rest fall short (<see cref="DkgSitsOut"/>).
         ///
         /// Every attempt is a separate ceremony with its own session and its own contract UID: validators that finished an
         /// earlier attempt stored a key package under its UID and refuse a second, different key for it. The first attempt
@@ -377,7 +397,7 @@ namespace VerifiedXCore.Bitcoin.Services
         /// number given bounds the attempts.
         ///
         /// <paramref name="payPriorityFee"/> pays the fee that full validators ask a creation for (<see cref="DkgPriorityFee"/>), once and
-        /// only when the ceremony cannot do without them: a web wallet's owner signed it beforehand; without it, a creation this wallet
+        /// only when the ceremony cannot do without them, or has no attempt to spare on more of them: a web wallet's owner signed it beforehand; without it, a creation this wallet
         /// leads with its owner's key pays it from that owner's account. Once <paramref name="stillWanted"/> says the ceremony no longer
         /// is (cancelled), no fee is paid and no further attempt is made.
         /// </summary>
@@ -395,7 +415,6 @@ namespace VerifiedXCore.Bitcoin.Services
             Func<bool>? stillWanted = null)
         {
             var run = new FrostDkgRun();
-            var priorityFeeSent = false;
             if (!FrostLibraryGate.Ready) { run.Error = FrostLibraryGate.Unavailable; return run; }
             var leaderAddress = ownerAddress;
             if (payPriorityFee == null && preSignedAuths is not { Count: > 0 } && rekeyOf == null)
@@ -409,37 +428,37 @@ namespace VerifiedXCore.Bitcoin.Services
             var participants = validators.GroupBy(v => v.ValidatorAddress, StringComparer.Ordinal).Select(g => g.First()).ToList();
             progressCallback?.Invoke(0, 5);
 
-            // Leave out participants that failed a recent ceremony, unless that would breach the participation floor.
+            // Participants that did nothing wrong in this ceremony sit out while the participation floor holds without them, and
+            // come back before a shortfall is declared, the ones that cost least first (DkgSitsOut). Dropped as failing, as they
+            // were, they used up what the floor can spare, and one ordinary failure more ended a ceremony they would have completed.
+            var sittingOut = new Dictionary<string, (DkgSitsOut Why, string Reason)>(StringComparer.Ordinal);
+            var hadNoRoom = new HashSet<string>(StringComparer.Ordinal);   // came back after having no room: dropped if it has none again
             var now = TimeUtil.GetTime();
-            var remembered = participants
-                .Select(v => (v.ValidatorAddress, Known: RecentDkgFailures.TryGetValue(v.ValidatorAddress, out var f) && f.Until > now ? f.Reason : null))
-                .Where(r => r.Known != null).ToList();
-            if (remembered.Count > 0)
-            {
-                var remaining = participants.Count - remembered.Count;
-                if (remaining >= FrostDkgAttestation.MinParticipants && participantShortfall?.Invoke(remaining) == null)
-                {
-                    foreach (var (address, reason) in remembered)
-                        run.Excluded[address] = $"failed a recent key ceremony ({reason})";
-                    LogUtility.Log($"[FROST MPC] Leaving out {remembered.Count} validator(s) that failed a recent key ceremony: " +
-                        string.Join(", ", remembered.Select(r => r.ValidatorAddress)), "FrostMPCService.CoordinateDKGCeremony");
-                }
-                else
-                {
-                    LogUtility.Log($"[FROST MPC] Keeping {remembered.Count} validator(s) that failed a recent key ceremony: leaving them out would breach the participation floor.",
-                        "FrostMPCService.CoordinateDKGCeremony");
-                }
-            }
-
-            // Participants an attempt left out for the Round 2 upload budget (UploadBudgetLeftOutFailure): they failed nothing,
-            // so they are kept apart from the dropped ones. Left out, the floor's whole spare went to them and one ordinary failure
-            // later ended the ceremony. They sit out while the floor holds without them, and come back, sent the whole set, before
-            // a shortfall is declared or the priority fee is paid for.
-            var budgetLeftOut = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var v in participants)
+                if (RecentDkgFailures.TryGetValue(v.ValidatorAddress, out var known) && known.Until > now)
+                    sittingOut[v.ValidatorAddress] = (DkgSitsOut.FailedLately, $"failed a recent key ceremony ({known.Reason})");
+            if (sittingOut.Count > 0)
+                LogUtility.Log($"[FROST MPC] {sittingOut.Count} validator(s) failed a recent key ceremony and sit out while the participation floor holds without them: " +
+                    string.Join(", ", sittingOut.Keys), "FrostMPCService.CoordinateDKGCeremony");
             var sendWholeSet = false;
+            var feeAsked = payPriorityFee == null;                         // the fee is asked of the owner once, whether it could be paid or not
             string? ShortfallOf(int count) => count < FrostDkgAttestation.MinParticipants
                 ? $"Only {count} validator(s) remain; a key ceremony needs at least {FrostDkgAttestation.MinParticipants}."
                 : participantShortfall?.Invoke(count);
+            // An attempt that drops nobody brings the floor no nearer: with as many failing in turn as the floor can spare, only
+            // this many such attempts leave one to finish with. Two are kept for the fee: the attempt it is asked in, and one for
+            // those that do not see it mined yet. Where the attempts are too few for that from the start (an owner's few signed
+            // ones), they are used as they come.
+            var spare = SpareForTheFloor(participants.Count, participantShortfall);
+            var idleAttempts = attempts - 1 - spare;
+            if (idleAttempts < 4) idleAttempts = int.MaxValue;
+            bool NoneToSpare() => idleAttempts <= (feeAsked ? 0 : 2);
+            FrostDkgRun Ended()
+            {
+                foreach (var (address, sits) in sittingOut)
+                    if (sits.Why != DkgSitsOut.UploadBudget) run.Excluded.TryAdd(address, sits.Reason);
+                return run;
+            }
 
             for (int attempt = 1; attempt <= attempts; attempt++)
             {
@@ -450,15 +469,14 @@ namespace VerifiedXCore.Bitcoin.Services
                     break;
                 }
                 participants = participants.Where(v => !run.Excluded.ContainsKey(v.ValidatorAddress)).ToList();
-                var running = sendWholeSet ? participants : participants.Where(v => !budgetLeftOut.ContainsKey(v.ValidatorAddress)).ToList();
-                var shortfall = ShortfallOf(running.Count);
-                if (shortfall != null && !sendWholeSet && running.Count < participants.Count)
+                int CountWith(DkgSitsOut? back) => participants.Count(v => !sittingOut.TryGetValue(v.ValidatorAddress, out var sits) || sits.Why <= back);
+                DkgSitsOut? comeBack = null;
+                var shortfall = ShortfallOf(CountWith(null));
+                foreach (var next in Enum.GetValues<DkgSitsOut>())
                 {
-                    sendWholeSet = true;
-                    running = participants;
-                    shortfall = ShortfallOf(running.Count);
-                    LogUtility.Log($"[FROST MPC] Bringing back {budgetLeftOut.Count} validator(s) left out for the Round 2 upload budget, sent the whole set: " +
-                        "without them the ceremony would fall short of its participation floor.", "FrostMPCService.CoordinateDKGCeremony");
+                    if (shortfall == null) break;
+                    comeBack = next;
+                    shortfall = ShortfallOf(CountWith(next));
                 }
                 if (shortfall != null)
                 {
@@ -466,6 +484,45 @@ namespace VerifiedXCore.Bitcoin.Services
                         : $"{shortfall} {run.Excluded.Count} validator(s) were dropped after failing the ceremony.";
                     break;
                 }
+                // No attempt left to spare on more of them taking turns: nobody is left out for the budget from here on, and those
+                // that asked for the fee come back though the floor holds without them.
+                if (NoneToSpare())
+                {
+                    sendWholeSet = true;
+                    if (comeBack is null or < DkgSitsOut.AskedForFee && sittingOut.Values.Any(sits => sits.Why is DkgSitsOut.UploadBudget or DkgSitsOut.AskedForFee))
+                        comeBack = DkgSitsOut.AskedForFee;
+                }
+                if (comeBack != null)
+                {
+                    var back = sittingOut.Where(sits => sits.Value.Why <= comeBack).ToList();
+                    var asking = back.Count(sits => sits.Value.Why == DkgSitsOut.AskedForFee);
+                    var paid = false;
+                    if (asking > 0)
+                    {
+                        // Validators whose places were full and that asked for the priority fee: it is sent once, only here, where the
+                        // ceremony cannot do without them (a validator's word that its places are full is not checked) and has an
+                        // attempt left to run with them. Not paid, they are asked once more all the same: a place may be free by now.
+                        feeAsked = true;
+                        paid = await payPriorityFee!();
+                        LogUtility.Log($"[FROST MPC] {asking} validator(s) asked for the priority fee; " +
+                            (paid ? "sent and mined, running again with them." : "it could not be paid."), "FrostMPCService.CoordinateDKGCeremony");
+                        if (stillWanted?.Invoke() == false)
+                        {
+                            run.Error = "The ceremony was cancelled.";
+                            break;
+                        }
+                    }
+                    foreach (var (address, sits) in back)
+                    {
+                        sittingOut.Remove(address);
+                        if (sits.Why == DkgSitsOut.UploadBudget) sendWholeSet = true;
+                        // One the fee was paid for may be a block behind it: refusing once more, it sits out once more.
+                        if (sits.Why == DkgSitsOut.NoRoom || (sits.Why == DkgSitsOut.AskedForFee && !paid)) hadNoRoom.Add(address);
+                    }
+                    LogUtility.Log($"[FROST MPC] Bringing back {back.Count} validator(s) that sat out: " + string.Join(", ", back.Select(sits => $"{sits.Key} ({sits.Value.Why})")),
+                        "FrostMPCService.CoordinateDKGCeremony");
+                }
+                var running = participants.Where(v => !sittingOut.ContainsKey(v.ValidatorAddress)).ToList();
 
                 run.Attempts = attempt;
                 var auth = preSignedAuths is { Count: > 0 } ? preSignedAuths[attempt - 1] : null;
@@ -488,50 +545,38 @@ namespace VerifiedXCore.Bitcoin.Services
                     foreach (var p in outcome.Result.ParticipantAddresses ?? new List<string>())
                         RecentDkgFailures.TryRemove(p, out _);
                     LogUtility.Log($"[FROST MPC] DKG ceremony completed on attempt {attempt}. Contract: {contractUid}, Address: {outcome.Result.TaprootAddress}, " +
-                        $"Participants: {outcome.Result.ParticipantAddresses.Count}, Dropped: {run.Excluded.Count}", "FrostMPCService.CoordinateDKGCeremony");
-                    return run;
+                        $"Participants: {outcome.Result.ParticipantAddresses.Count}, Dropped: {run.Excluded.Count}, Sitting out: {sittingOut.Count}", "FrostMPCService.CoordinateDKGCeremony");
+                    return Ended();
                 }
 
                 run.Error = outcome.Error ?? "The key ceremony failed.";
-                // Validators whose places were full and that asked for the priority fee: with the owner's signed fee held, it
-                // is sent once and the ceremony runs again with them, rather than without them.
-                var askedForFee = outcome.Failed.Where(f => f.Value == PriorityFeeNeededFailure).Select(f => f.Key).ToHashSet(StringComparer.Ordinal);
-                var feePaid = false;
-                // Only with another attempt left to run with them: paid on the last one, the owner paid for nothing. And only
-                // when the ceremony needs them: a validator's word that its places are full is not checked, so the fee is
-                // spent only when leaving out those that asked for it would breach the participation floor and keeping them
-                // meets it. Otherwise they are left out, as any refusal, as a validator that failed a recent ceremony is.
-                // Those left out for the upload budget count as there: they come back before the floor is breached, at no fee.
-                bool Breaches(int count) => ShortfallOf(count) != null;
-                var leftWithout = running.Count(p => !outcome.Failed.ContainsKey(p.ValidatorAddress)) + (participants.Count - running.Count);
-                if (askedForFee.Count > 0 && payPriorityFee != null && !priorityFeeSent && attempt < attempts
-                    && Breaches(leftWithout) && !Breaches(leftWithout + askedForFee.Count) && stillWanted?.Invoke() != false)
-                {
-                    priorityFeeSent = true;
-                    feePaid = await payPriorityFee();
-                    LogUtility.Log($"[FROST MPC] DKG attempt {attempt}: {askedForFee.Count} validator(s) asked for the priority fee; " +
-                        (feePaid ? "sent and mined, running again with them." : "it could not be paid."), "FrostMPCService.CoordinateDKGCeremony");
-                }
+                var dropped = false;
                 foreach (var (address, reason) in outcome.Failed)
                 {
-                    if (feePaid && askedForFee.Contains(address)) continue;
-                    if (reason == UploadBudgetLeftOutFailure && !sendWholeSet)
+                    DkgSitsOut? why = reason == UploadBudgetLeftOutFailure ? (sendWholeSet ? null : DkgSitsOut.UploadBudget)
+                        : reason == PriorityFeeNeededFailure && !feeAsked ? DkgSitsOut.AskedForFee
+                        : (reason == PriorityFeeNeededFailure || outcome.Busy.Contains(address)) && !outcome.Proven.Contains(address) && !hadNoRoom.Contains(address) && !NoneToSpare() ? DkgSitsOut.NoRoom
+                        : null;
+                    if (why != null)
                     {
-                        budgetLeftOut[address] = reason;                       // failed nothing: apart, to come back if the floor needs it
+                        sittingOut[address] = (why.Value, reason);
+                        LogUtility.Log($"[FROST MPC] DKG attempt {attempt}: {address} sits out — {reason}", "FrostMPCService.CoordinateDKGCeremony");
                         continue;
                     }
+                    dropped = true;
                     run.Excluded.TryAdd(address, reason);
                     // Only a fault its own output shows is remembered; any other failure sits out this ceremony only.
                     if (outcome.Proven.Contains(address) && !outcome.Busy.Contains(address))
                         RecentDkgFailures[address] = (TimeUtil.GetTime() + DkgFailureMemorySeconds, reason);
                     LogUtility.Log($"[FROST MPC] DKG attempt {attempt}: dropping {address} — {reason}", "FrostMPCService.CoordinateDKGCeremony");
                 }
+                if (!dropped && idleAttempts != int.MaxValue) idleAttempts--;
                 if (outcome.Failed.Count == 0)
                     break; // nobody to drop: another attempt would fail the same way
             }
 
             LogUtility.Log($"[FROST MPC] DKG ceremony {ceremonyId} failed after {run.Attempts} attempt(s): {run.Error}", "FrostMPCService.CoordinateDKGCeremony");
-            return run;
+            return Ended();
         }
 
         /// <summary>A participant this attempt left out for the Round 2 upload budget (<see cref="LeftOutForTheUploadBudget"/>).</summary>
