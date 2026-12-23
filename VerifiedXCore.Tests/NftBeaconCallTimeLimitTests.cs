@@ -426,6 +426,59 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task AStreamOfNewSlowDownloads_DoesNotKeepAnOlderDownloadWaiting()
+        {
+            // An older download whose first try fails, then two new NFTs before every pass, each from a beacon of its own that
+            // answers slowly and never serves the file: about as many as a pass reaches.
+            var priorTotal = P2PClient.BeaconPassTotal;
+            P2PClient.BeaconPassTotal = TimeSpan.FromSeconds(1.5);
+            P2PClient.BeaconCallTimeout = TimeSpan.FromSeconds(3);
+            var connections = new List<HubConnection>();
+            var hosts = new List<string>();
+            async Task<string> NewHost()
+            {
+                var host = $"203.0.113.{100 + hosts.Count}";
+                var connection = new HubConnectionBuilder().WithBoundedReplies()
+                    .WithUrl($"http://127.0.0.1:{_beacon.Port}/beacon", options => options.StayAtItsHost()).Build();
+                await connection.StartAsync();
+                connections.Add(connection);
+                hosts.Add(host);
+                Globals.Beacon[host] = new BeaconNodeInfo { Connection = connection, IPAddress = host, Beacons = FakeBeacon.BeaconAt(host) };
+                Globals.Beacons[host] = FakeBeacon.BeaconAt(host);
+                return host;
+            }
+            try
+            {
+                var honestHost = await NewHost();
+                var (honest, honestContract) = Queued(honestHost, accepted: true, "art.png");
+                var honestTries = 0;
+                _files.Fails = host => host != honestHost || Interlocked.Increment(ref honestTries) == 1;
+                _beacon.Delay = (method, data) => method == "BeaconIsFileReady" && !data.Contains(honestContract) ? TimeSpan.FromSeconds(0.6) : TimeSpan.Zero;
+                // More slow NFTs queued already than one pass reaches.
+                for (var i = 0; i < 3; i++)
+                    Queued(await NewHost(), accepted: true, "art.png");
+
+                var passes = 0;
+                while (!Row(honest).IsDownloaded && passes < 8)
+                {
+                    for (var i = 0; i < 2; i++)
+                        Queued(await NewHost(), accepted: true, "art.png");
+                    await ClientCallService.DownloadAcceptedAssetsAsync(Queue(), DateTime.UtcNow.AddDays(1)).WaitAsync(TimeSpan.FromSeconds(30));
+                    passes++;
+                }
+
+                Assert.True(Row(honest).IsDownloaded, $"not downloaded after {passes} passes");
+                Assert.True(passes <= 3, $"took {passes} passes");
+            }
+            finally
+            {
+                P2PClient.BeaconPassTotal = priorTotal;
+                foreach (var host in hosts) { Globals.Beacon.TryRemove(host, out _); Globals.Beacons.TryRemove(host, out _); }
+                foreach (var connection in connections) await connection.DisposeAsync();
+            }
+        }
+
+        [Fact]
         public async Task ABeaconThatDidNotAnswer_IsAskedAgainInTheNextPass()
         {
             _beacon.Hold = (_, _) => true;

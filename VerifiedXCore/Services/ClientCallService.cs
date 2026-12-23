@@ -254,11 +254,11 @@ namespace VerifiedXCore.Services
                             if(!Globals.IsWalletEncrypted || (Globals.IsWalletEncrypted && Globals.EncryptPassword.Length > 0))
                             {
                                 Globals.NFTsDownloading = true;
-                                foreach (var aq in InTurn(aqList, ref RequestTurn))
+                                foreach (var aq in InTurn(aqList, RequestTurn))
                                 {
                                     // The pass used up its time: this request and the rest wait for the next pass, which
                                     // starts here.
-                                    if (PassOverAt(aq, ref RequestTurn))
+                                    if (PassOverAt(aq, RequestTurn))
                                         continue;
                                     // Every beacon it names failed or used up its time earlier in this pass: not asked, not
                                     // counted, and due again in the next pass.
@@ -339,29 +339,43 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
-        /// Where each stage of the asset timer starts its next pass: the first queue entry a pass did not reach because it used
-        /// up its time (<see cref="P2PClient.BeaconPassTotal"/>), or 0 to start from the first. Entries are taken in the
-        /// order of their ids from there, then from the first, so every due entry is reached in turn.
+        /// When each stage of the asset timer last reached each queue entry, or first saw it due, as a count that only grows.
+        /// A stage takes its due entries least recently reached first, so an entry a pass did not reach, because the stage
+        /// used up its time (<see cref="P2PClient.BeaconPassTotal"/>), goes ahead of every entry reached after it and of every
+        /// entry that became due after it: no entry is overtaken by newer ones. Node-local, and held only for due entries.
         /// </summary>
-        private static int RequestTurn, DownloadTurn, NoticeTurn;
-
-        /// <summary>The entries in the order of their ids, starting from the first at or after <paramref name="turn"/>.</summary>
-        private static List<AssetQueue> InTurn(List<AssetQueue> entries, ref int turn)
+        private sealed class Turns
         {
-            var start = turn;
-            turn = 0;
-            var ordered = entries.OrderBy(x => x.Id).ToList();
-            return ordered.Where(x => x.Id >= start).Concat(ordered.Where(x => x.Id < start)).ToList();
+            private readonly System.Collections.Concurrent.ConcurrentDictionary<int, long> _last = new();
+            private static long _clock;
+            private static long Now() => Interlocked.Increment(ref _clock);
+
+            /// <summary>The due entries, least recently reached (or first seen) first; ties by id. Forgets entries no longer due.</summary>
+            public List<AssetQueue> Order(List<AssetQueue> due)
+            {
+                var ids = due.Select(x => x.Id).ToHashSet();
+                foreach (var id in _last.Keys)
+                    if (!ids.Contains(id))
+                        _last.TryRemove(id, out _);
+                foreach (var aq in due.OrderBy(x => x.Id))
+                    _last.TryAdd(aq.Id, Now());
+                return due.OrderBy(x => _last.TryGetValue(x.Id, out var t) ? t : 0).ThenBy(x => x.Id).ToList();
+            }
+
+            public void Reached(AssetQueue aq) => _last[aq.Id] = Now();
         }
 
-        /// <summary>Whether the pass used up its time; the first entry it does not reach is where the next pass starts.</summary>
-        private static bool PassOverAt(AssetQueue aq, ref int turn)
+        private static readonly Turns RequestTurn = new(), DownloadTurn = new(), NoticeTurn = new();
+
+        private static List<AssetQueue> InTurn(List<AssetQueue> entries, Turns turns) => turns.Order(entries);
+
+        /// <summary>Whether the stage used up its time, leaving the entry for a later pass; otherwise the entry is reached now.</summary>
+        private static bool PassOverAt(AssetQueue aq, Turns turns)
         {
-            if (!P2PClient.BeaconPassOver)
-                return false;
-            if (turn == 0)
-                turn = aq.Id;
-            return true;
+            if (P2PClient.BeaconPassOver)
+                return true;
+            turns.Reached(aq);
+            return false;
         }
 
         /// <summary>The beacon a locator names.</summary>
@@ -427,10 +441,10 @@ namespace VerifiedXCore.Services
                 x.Attempts < AssetQueue.MaxDownloadAttempts).ToList();
 
             P2PClient.BeginBeaconStage(2);
-            foreach (var aq in InTurn(aqCompleteList, ref DownloadTurn))
+            foreach (var aq in InTurn(aqCompleteList, DownloadTurn))
             {
                 // The pass used up its time: this download and the rest wait for the next pass, uncounted.
-                if (PassOverAt(aq, ref DownloadTurn))
+                if (PassOverAt(aq, DownloadTurn))
                     continue;
                 try
                 {
@@ -535,9 +549,9 @@ namespace VerifiedXCore.Services
 
             // Notices a beacon did not take in an earlier pass (it failed, or used up its notice allowance) are sent again.
             P2PClient.BeginBeaconStage(3);
-            foreach (var aq in InTurn(aqDB.Find(x => x.IsDownloaded == true && x.NoticesPendingJson != null).ToList(), ref NoticeTurn))
+            foreach (var aq in InTurn(aqDB.Find(x => x.IsDownloaded == true && x.NoticesPendingJson != null).ToList(), NoticeTurn))
             {
-                if (PassOverAt(aq, ref NoticeTurn))
+                if (PassOverAt(aq, NoticeTurn))
                     continue;
                 try { await SendDownloadNotices(aq, aqDB); }
                 catch (Exception ex)
