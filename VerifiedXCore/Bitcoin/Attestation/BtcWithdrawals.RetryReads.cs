@@ -37,10 +37,6 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public HeldCoins? Held;
             /// <summary>The takeable coins were kept across a fix (<see cref="PinInPass"/>), not read since it.</summary>
             public bool TakeableKeptAcrossFix;
-            /// <summary>What reading <see cref="Held"/> counted for the block's budget (<see cref="ChargeTakeableRead"/>, <see cref="HeldChargeOf"/>): its rows, their coins, the coins read.</summary>
-            public (int Rows, int Coins, int Read) HeldCharge;
-            /// <summary><see cref="Held"/> was kept across another vault's write (<see cref="KeepAcrossWrites"/>): counted as read again at its next use.</summary>
-            public bool HeldChargeDue;
             /// <summary>The vault's key scripts, as a set (<see cref="OwnScriptsOf"/>).</summary>
             public HashSet<string>? OwnScripts;
             /// <summary>Whether the vault's current key can sign was worked out (<see cref="CannotSignRead"/>), and its answer.</summary>
@@ -492,28 +488,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (RetryReadsOf(scUID, db) is not { } reads) return ReadHeldCoins(scUID, vfxHeight, db);
             if (reads.Held == null || reads.TakeableHeight != vfxHeight)
             {
-                _lastHeldCharge = default;
                 reads.Held = ReadHeldCoins(scUID, vfxHeight, db);
                 reads.TakeableHeight = vfxHeight;
                 reads.TakeableKeptAcrossFix = false;
-                (reads.HeldCharge, reads.HeldChargeDue) = (_lastHeldCharge, false);
             }
-            else
-            {
-                if (reads.HeldChargeDue)
-                {
-                    // Kept across another vault's write: counted as the read it saves would have been, at the same point.
-                    reads.HeldChargeDue = false;
-                    ChargeTakeableRead(scUID, vfxHeight, HeldChargeOf(reads.HeldCharge));
-                    if (CheckKeptTakeableForTests)
-                    {
-                        CheckKeptHeld(reads, scUID, vfxHeight, db); // reads them again, and so what a read counts
-                        if (HeldChargeOf(_lastHeldCharge) != HeldChargeOf(reads.HeldCharge))
-                            KeptTakeableMismatchesForTests.Add($"counted {HeldChargeOf(reads.HeldCharge)}, a read counts {HeldChargeOf(_lastHeldCharge)}");
-                    }
-                }
-                else if (CheckKeptTakeableForTests) CheckKeptHeld(reads, scUID, vfxHeight, db);
-            }
+            else if (CheckKeptTakeableForTests) CheckKeptHeld(reads, scUID, vfxHeight, db);
             return reads.Held;
         }
 
@@ -567,13 +546,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 && !row.Pins.Take(row.Pins.Count - 1).Any(p => !p.Dead) && !StuckAtAnyRate(row, vfxHeight, db);
             var spent = new HashSet<string>(tx.Inputs, StringComparer.Ordinal);
             var keptTakeable = false;
-            var store = db ?? BtcAttestStore.Db;
-            bool ofFixedVault(string vault) => store != null && !string.IsNullOrEmpty(row.SmartContractUID) && store.Collation.Compare(vault, row.SmartContractUID) == 0;
             foreach (var (vault, old) in kept)
             {
                 // The fix writes no key and no kept payment: a vault's keys, whether its current key can sign and its kept payments
                 // read before it are what a read now gives (each fix made the next row read them all again).
-                var reads = new VaultReads
+                var reads = KeepAcrossWritesOffForTests ? new VaultReads { Version = afterFix } : new VaultReads
                 {
                     Version = afterFix, Scripts = old.Scripts, OwnScripts = old.OwnScripts, SignChecked = old.SignChecked, CannotSign = old.CannotSign,
                     Payments = old.Payments, PaymentsFrom = old.PaymentsFrom,
@@ -584,16 +561,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     // the spent coins name is kept as it is, without looking through it. The others are copied only when the fix
                     // spent one of their coins.
                     var spentSome = vaultsOfSpent.Contains(vault) && old.Takeable?.Any(f => spent.Contains(f.Coin.Outpoint)) == true;
-                    var held = old.Held;
-                    if (vaultsOfSpent.Contains(vault)) held?.TakenSince.UnionWith(spent);
-                    // What the coins are chosen from, yet to be counted after another vault's write: a read now counts the fixed row
-                    // too when it is of this vault, and its coins (it pays, and has not stopped moving: nothing more is read for it).
-                    var charge = old.HeldCharge;
-                    if (held != null && old.HeldChargeDue && ofFixedVault(vault)) charge = (charge.Rows + 1, charge.Coins + row.LiveCoins().Count, charge.Read);
+                    if (vaultsOfSpent.Contains(vault)) old.Held?.TakenSince.UnionWith(spent);
                     reads.TakeableHeight = vfxHeight;
                     reads.TakeableKeptAcrossFix = true;
                     reads.Takeable = spentSome ? old.Takeable!.Where(f => !spent.Contains(f.Coin.Outpoint)).ToList() : old.Takeable;
-                    (reads.Held, reads.HeldCharge, reads.HeldChargeDue) = (held, charge, held != null && old.HeldChargeDue);
+                    reads.Held = old.Held;
                     keptTakeable = true;
                 }
                 else if (reads.Scripts == null && reads.OwnScripts == null && !reads.SignChecked && reads.Payments == null) continue;
@@ -602,11 +574,6 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (keptTakeable) TakeableKeptAcrossFixes++;
         }
 
-        /// <summary>What the last read of what a vault's coins are chosen from counted for the block's budget (ReadHeldCoins).</summary>
-        [ThreadStatic] private static (int Rows, int Coins, int Read) _lastHeldCharge;
-
-        /// <summary>What a read of a vault's fixed withdrawals counts for <see cref="HeldRowsBudget"/> (ReadHeldCoins).</summary>
-        private static int HeldChargeOf((int Rows, int Coins, int Read) read) => read.Rows + read.Coins / HeldCoinsPerUnit + read.Read;
 
         /// <summary>
         /// A waiting withdrawal settled in a pass by a payment Bitcoin already shows (<paramref name="settle"/>). A withdrawal's
@@ -628,24 +595,20 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>
         /// Writes of a pass that touch only the vaults <paramref name="touched"/> (a settlement, an exit's fix): what the pass kept
-        /// is dropped first, as for every write (<see cref="EndRowReads"/>), but for what those writes do not change. None of them
-        /// writes a key, whether a key can sign (its row and the vault's contract) or a kept payment of another row's: every vault's
-        /// keys, sign check and kept payments are kept (the touched vault's own payments as written, the very rows it claimed). Of
-        /// a vault they do not touch, its free coins, the coin that covers an amount and the coins a withdrawal may take there
-        /// are read from its own rows and coins, which they do not write, and are kept too; its figures are read again (they read
-        /// more than its rows). Every vault's reads are counted for the block's budget as after any such write: the takeable coins
-        /// kept are counted at their next use as the read they save (<see cref="VaultReads.HeldChargeDue"/>). Not kept, as
-        /// before, when another write came in between, when one of these writes failed quietly, or when the coins written
-        /// (<paramref name="coinsOf"/>, filled by the writes) name a vault not touched. So each kept read is what a read now would
-        /// give, and the pass's next rows do not read every vault's pinned withdrawals, stopped coins, free coins, keys and kept
-        /// payments again after each.
+        /// is dropped first, as for every write (<see cref="EndRowReads"/>), but for what those writes do not change and the block's
+        /// budget does not count. None of them writes a key, whether a key can sign (its row and the vault's contract) or another
+        /// row's kept payment: every vault's keys, sign check and kept payments are kept (the touched vault's own payments as
+        /// written, the very rows it claimed). Everything the budget counts as it is read (free coins, the coin that covers an
+        /// amount, the coins of fixed withdrawals) and the figures are read again, and counted, as after any such write. Not kept,
+        /// as before, when another write came in between, when one of these writes failed quietly, or when the coins written
+        /// (<paramref name="coinsOf"/>, filled by the writes) name a vault not touched.
         /// </summary>
         private static void KeepAcrossWrites(IReadOnlyCollection<string> touched, LiteDatabase? db, Action write, HashSet<string>? coinsOf = null)
         {
             var version = BtcAttestStore.WritesVersion;
             var ownWrites = BtcAttestStore.WritesOnThisThread;
             var store = db ?? BtcAttestStore.Db;
-            var kept = _retryReads != null && _rowReadsOpen && ReferenceEquals(_retryReadsDb, db) && store != null && touched.All(t => !string.IsNullOrEmpty(t))
+            var kept = !KeepAcrossWritesOffForTests && _retryReads != null && _rowReadsOpen && ReferenceEquals(_retryReadsDb, db) && store != null && touched.All(t => !string.IsNullOrEmpty(t))
                 ? _retryReads.Where(e => e.Value.Version == version).Select(e => (Vault: e.Key, Reads: e.Value)).ToList()
                 : new List<(string Vault, VaultReads Reads)>();
             EndRowReads();
@@ -662,25 +625,18 @@ namespace VerifiedXCore.Bitcoin.Attestation
             bool IsTouched(string vault) => touched.Any(t => store!.Collation.Compare(t, vault) == 0);
             if (coinsOf != null && coinsOf.Any(v => !IsTouched(v))) return;
             foreach (var (vault, old) in kept)
-            {
-                var reads = new VaultReads
+                _retryReads[vault] = new VaultReads
                 {
                     Version = afterWrites, Scripts = old.Scripts, OwnScripts = old.OwnScripts, SignChecked = old.SignChecked, CannotSign = old.CannotSign,
                     Payments = old.Payments, PaymentsFrom = old.PaymentsFrom,
                 };
-                if (!IsTouched(vault))
-                {
-                    (reads.FreeCoinsKey, reads.FreeCoins, reads.Covering) = (old.FreeCoinsKey, old.FreeCoins, old.Covering);
-                    (reads.Takeable, reads.Held, reads.TakeableHeight, reads.TakeableKeptAcrossFix) = (old.Takeable, old.Held, old.TakeableHeight, old.TakeableKeptAcrossFix);
-                    (reads.HeldCharge, reads.HeldChargeDue) = (old.HeldCharge, old.Held != null);
-                }
-                _retryReads[vault] = reads;
-            }
             KeptAcrossSettlements++;
         }
 
         /// <summary>How many times a pass kept other vaults' reads across a settlement (tests).</summary>
         internal static long KeptAcrossSettlements;
+        /// <summary>Tests only: nothing is kept across a settlement or an exit's fix, nor anything but the coins of fixed withdrawals across a fix, as before.</summary>
+        internal static bool KeepAcrossWritesOffForTests;
 
         /// <summary>How many times a pass kept the takeable coins across a fix (tests).</summary>
         internal static long TakeableKeptAcrossFixes;

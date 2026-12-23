@@ -709,6 +709,8 @@ namespace VerifiedXCore.Services
         /// </summary>
         public static (bool Ok, string Reason) CheckAgainstPending(Transaction tx, IEnumerable<Transaction> pendingFromSameSender)
         {
+            // Each vault's keys, read once for all the sender's pending transactions (VaultKeyCheckReads), not once for each debit.
+            using var vaultKeys = VerifiedXCore.Bitcoin.Attestation.VaultKeyCheckReads.Open();
             try { return AgainstPending(tx, pendingFromSameSender, whole: null); }
             catch (OverflowException) { return (false, $"{ReasonPrefix}: {tx?.FromAddress} debits more than a balance can hold."); }
         }
@@ -725,6 +727,8 @@ namespace VerifiedXCore.Services
         /// </summary>
         public static (bool Ok, string Reason) CheckAgainstPending(Transaction tx, IEnumerable<Transaction> pendingWithoutData, Func<Transaction, Transaction?> whole)
         {
+            // Each vault's keys, read once for all the sender's pending transactions (VaultKeyCheckReads), not once for each debit.
+            using var vaultKeys = VerifiedXCore.Bitcoin.Attestation.VaultKeyCheckReads.Open();
             try { return AgainstPending(tx, pendingWithoutData, whole); }
             catch (OverflowException) { return (false, $"{ReasonPrefix}: {tx?.FromAddress} debits more than a balance can hold."); }
         }

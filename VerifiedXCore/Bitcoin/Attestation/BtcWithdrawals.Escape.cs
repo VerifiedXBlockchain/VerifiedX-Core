@@ -247,8 +247,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     held = (Math.Max(held.MaxHolderPays, pays), held.Moving || moving);
                 }
             }
-            _lastHeldCharge = (rows.Count, paying.Sum(p => p.Live.Count), read); // what a read counts, kept with it (HeldCoinsRead)
-            ChargeTakeableRead(scUID, vfxHeight, HeldChargeOf(_lastHeldCharge));
+            ChargeTakeableRead(scUID, vfxHeight, rows.Count + paying.Sum(p => p.Live.Count) / HeldCoinsPerUnit + read);
             var byValue = coins.Where(c => !c.Value.Moving && known.TryGetValue(c.Key, out var coin) && coin.Sats > 0)
                 .Select(c => new HeldCoin(c.Key, known[c.Key].Sats, known[c.Key].MadeAtBitcoinHeight, known[c.Key].KeyScriptHex, c.Value.MaxHolderPays)).ToArray();
             Array.Sort(byValue, (a, b) => a.Sats != b.Sats ? b.Sats.CompareTo(a.Sats)
