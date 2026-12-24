@@ -297,6 +297,45 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The change point that takes the first set suspends a seat that is away and named, and the block there carries a vote of it: a
+        /// sign of life that brings it back into P without a heartbeat, a candidate at the address it announced before.
+        /// </summary>
+        [Fact]
+        public async Task ASeatSuspendedAtTheFirstSet_AndBackByAVoteInThatBlock_IsACandidate()
+        {
+            var counts = Globals.SeatSignOfLifeBlocks;
+            try
+            {
+                await Network(10, 2_650);
+                Globals.SeatSignOfLifeBlocks = Globals.SeatSuspendBlocks;                          // as on mainnet and testnet
+                var (here, away) = (_seats.Take(9).ToList(), _seats[9]);
+                long source = 60;
+                foreach (var target in new long[] { 116, 117, 176, 177, 236, 237 })
+                {
+                    await Carry(source, target, here);
+                    source = target;
+                }
+                await Through(2_799);
+                await Apply(2_800, here.Select(s => Life(s, rollCall: Naming(new[] { away }, 3_000))).ToArray());
+                foreach (var target in new long[] { 296, 297 })
+                {
+                    await Carry(source, target, here);
+                    source = target;
+                }
+                await Through(2_999);
+                await Apply(3_000, VotesTx(new[] { Vote(away, source, 298) }, 3_000));
+                Assert.True(ValidatorSeats.Row(away.Address) is { State: SeatState.Suspended, SuspendedAtHeight: 3_000, LastSignOfLifeHeight: 3_000 });
+                await Through(3_600);
+                Assert.Equal(SeatState.Seat, StateOf(away));
+                var set = ValidatorSeats.SetAt(3_600)!;
+                Assert.Equal("8.8.8.8", set.MemberAddresses![set.Members.IndexOf(away.Address)]);
+                await Through(4_140);
+                Assert.Contains(away.Address, Draw(4_200).Ranked);
+            }
+            finally { Globals.SeatSignOfLifeBlocks = counts; }
+        }
+
+        /// <summary>
         /// One that is not in P yet when the first set is taken has the address it announced before the height too, though it sends no
         /// heartbeat before it enters: whether it waited in the queue then, or its stake was not aged yet.
         /// </summary>

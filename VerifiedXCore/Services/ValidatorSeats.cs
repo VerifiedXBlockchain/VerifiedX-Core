@@ -668,34 +668,40 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
-        /// At the first set taken from Globals.SeatRollCallHeight: the last address each row announced before the height, when it is a
-        /// seat or may enter P without another heartbeat: in the queue, or with a sign of life that still counts. Read from the blocks,
-        /// newest first, further back than a sign of life counts for: a carried vote is one too, so a row may have none of its own
-        /// heartbeats there. Every row has a registration or heartbeat in the blocks the first seats were read from, or later.
+        /// At the first set taken from Globals.SeatRollCallHeight: the last address each row announced before the height, but for one
+        /// that is out and cannot enter P without another heartbeat. Read from the blocks, the newest first, further back than a
+        /// sign of life counts for: a carried vote is one too, so a row may have none of its own heartbeats there, and this block's
+        /// may bring back one suspended just now. Every row has a registration or heartbeat in the blocks the first seats were read
+        /// from, or later.
         /// </summary>
         private static void ReadAddresses(List<ValidatorSeatRow> rows, long height, LiteDatabase? db)
         {
-            var missing = rows.Where(r => r.LastIPAddress == null && (r.State is SeatState.Seat or SeatState.Queued || HasSignOfLife(r.LastSignOfLifeHeight, height)))
+            var missing = rows.Where(r => r.LastIPAddress == null && (r.State != SeatState.Out || HasSignOfLife(r.LastSignOfLifeHeight, height)))
                 .ToDictionary(r => r.Address, StringComparer.Ordinal);
             var oldest = Math.Max(0, Globals.SeatPopulationHeight - Globals.SeatSignOfLifeBlocks);
-            // A thousand blocks a query: one over all of them keeps every page it read until it ends.
-            for (var to = height - 1; to >= oldest && missing.Count > 0; to -= 1_000)
-                foreach (var block in BlockchainData.GetBlocks().Query().Where(DbQuery.Between(nameof(Block.Height), Math.Max(oldest, to - 999), to)).OrderByDescending(b => b.Height).ToEnumerable())
-                {
-                    foreach (var tx in (block.Transactions ?? new List<Transaction>()).AsEnumerable().Reverse())
+            // Ten blocks a query, read forward: a query keeps the pages it read until it ends (a gigabyte for a thousand full
+            // blocks), and one that reads backward looks for its first block from the end of the index.
+            for (var to = height - 1; to >= oldest && missing.Count > 0; to -= 10)
+            {
+                var last = new Dictionary<string, string?>(StringComparer.Ordinal);                    // null: it asked to leave, no candidate
+                foreach (var block in BlockchainData.GetBlocks().Query().Where(DbQuery.Between(nameof(Block.Height), Math.Max(oldest, to - 9), to)).OrderBy(b => b.Height).ToEnumerable())
+                    foreach (var tx in block.Transactions ?? new List<Transaction>())
                     {
-                        if (tx.TransactionType is not (TransactionType.VBTC_V2_VALIDATOR_REGISTER or TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT or TransactionType.VBTC_V2_VALIDATOR_EXIT)
-                            || !missing.TryGetValue(tx.FromAddress ?? "", out var row)) continue;
-                        if (tx.TransactionType != TransactionType.VBTC_V2_VALIDATOR_EXIT)              // one that asked to leave is no candidate
-                        {
-                            if (SeatRollCall.AnnouncedAddress(tx.Data, block.Height) is not { } ip) continue;
-                            row.LastIPAddress = ip;
-                            Save(row, db);
-                        }
-                        missing.Remove(row.Address);
+                        if (!missing.ContainsKey(tx.FromAddress ?? "")) continue;
+                        if (tx.TransactionType == TransactionType.VBTC_V2_VALIDATOR_EXIT) last[tx.FromAddress!] = null;
+                        else if (tx.TransactionType is TransactionType.VBTC_V2_VALIDATOR_REGISTER or TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT
+                                 && SeatRollCall.AnnouncedAddress(tx.Data, block.Height) is { } ip) last[tx.FromAddress!] = ip;
                     }
-                    if (missing.Count == 0) break;
+                foreach (var (address, ip) in last)
+                {
+                    if (ip != null)
+                    {
+                        missing[address].LastIPAddress = ip;
+                        Save(missing[address], db);
+                    }
+                    missing.Remove(address);
                 }
+            }
         }
 
         /// <summary>
