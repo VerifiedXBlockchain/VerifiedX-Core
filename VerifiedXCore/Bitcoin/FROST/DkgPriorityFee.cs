@@ -13,7 +13,8 @@ namespace VerifiedXCore.Bitcoin.FROST
     /// over the last <see cref="Models.FrostSessionStorage.DkgTicketBlocks"/> blocks (FrostSessionStorage.DkgPlaceToTake). A web
     /// wallet's owner signs this fee beforehand, with its ceremony's other messages (VBTCController.PrepareMPCCeremonyRaw); the
     /// node coordinating the ceremony holds it, sends it only once validators refuse the start for want of it, waits for it to
-    /// be mined, and runs the ceremony again. Unsent, it lapses once the owner's account sends anything else (its nonce is
+    /// be mined, and runs the ceremony again. A validator that gives it a place then keeps it for the ceremony's next start, also once
+    /// the fee counts no more (<see cref="Models.KeptDkgPlace"/>): one fee is for one creation, however slowly others fail it. Unsent, it lapses once the owner's account sends anything else (its nonce is
     /// used) or once it is older than <see cref="Globals.MaxTxAgeSeconds"/>. A wallet that leads the ceremony with its own
     /// owner's key signs the fee itself, at the moment it is needed (<see cref="PayFromThisWalletAsync"/>).
     /// <para>
