@@ -642,6 +642,41 @@ namespace VerifiedXCore.Tests
             Assert.StartsWith("gave a share", run.Excluded["xD0"]);
         }
 
+        /// <summary>
+        /// What the owner paid is read from the blocks it still counts in, some megabytes. Every validator may say that this network has as many
+        /// there as it may: that is looked up a few times an attempt, not once for each of them.
+        /// </summary>
+        [Theory]
+        [InlineData(10)]
+        [InlineData(512)]
+        public async Task WhatCountsOfTheFee_IsNotReadForEachValidator(int validators)
+        {
+            var owner = FundedKey();
+            using var room = new FewPlaces(owner.Address);
+            using var waits = new Waits();
+            var (reads, before, most, paid) = (0, 0, 0, 0);
+            FrostSessionStorage.TicketFeesForTests = _ => { reads++; return paid * FrostSessionStorage.DkgPriorityFeePerPlace; };
+            var all = Enumerable.Range(0, validators).Select(i => new VBTCValidator { ValidatorAddress = $"xR{i:D3}", IPAddress = "127.0.0.1" }).ToList();
+            using var attempts = new EachAttempt((n, participants) =>
+            {
+                if (n > 1) most = Math.Max(most, reads - before);
+                before = reads;
+                if (n == 5) return null;
+                var attempt = new FrostMPCService.DkgAttempt { Error = "start" };
+                foreach (var address in participants.Select(p => p.ValidatorAddress))
+                {
+                    attempt.Failed[address] = paid == 0 ? FrostMPCService.PriorityFeeNeededFailure : "refused the DKG start (HTTP 429)";
+                    attempt.Busy.Add(address);
+                    if (paid > 0) attempt.AtItsMost.Add(address);
+                }
+                return attempt;
+            });
+            var run = await FrostMPCService.CoordinateDKGCeremony(FrostDkgAttestation.NewContractUid(owner.Address), owner.Address, all, 51,
+                participantShortfall: n => n >= validators * 9 / 10 ? null : "too few", payPriorityFee: () => { paid++; return Task.FromResult(true); });
+            Assert.True(run.Result != null, run.Error);
+            Assert.InRange(most, 1, 9);
+        }
+
         /// <summary>Validators keep the places of a creation whose fee is paid: its next start waits for none of this node's, as the fee counts for some blocks only.</summary>
         [Fact]
         public async Task OnceItsFeeIsPaid_ACreationWaitsForNoPlaceOfThisNodes()

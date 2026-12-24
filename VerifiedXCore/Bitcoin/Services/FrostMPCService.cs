@@ -971,7 +971,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 var (paidAlready, paidWithTheFee) = outcome.FeeThatWins.Count > 0 ? (PaidAlready(), PaidWithTheFee()) : (0M, 0M);
                 // Where a fee is named, it must be one that this fee is enough for; and, for one its owner chose, that it did not pay already.
                 bool FeeWins(string address) => !outcome.FeeThatWins.TryGetValue(address, out var wins) || (wins <= paidWithTheFee && (!ownerChoseMore || wins > paidAlready));
-                var waitsFirst = fewSigned && rekeyOf == null && LeftToWait() > 0;
+                var timeLeft = LeftToWait() > 0;                               // once an attempt: it reads the blocks the fee counts in
+                var waitsFirst = fewSigned && rekeyOf == null && timeLeft;
                 foreach (var (address, reason) in outcome.Failed)
                 {
                     // One that gave the place away for a fee is not asked once more for having been waited for: the fee is paid.
@@ -987,7 +988,7 @@ namespace VerifiedXCore.Bitcoin.Services
                         : mayComeBack ? DkgSitsOut.NoRoom
                         : feePaid && (!outcome.Began || firstAfterTheStart) ? DkgSitsOut.StayedFull : null;
                     // Lost to the floor, it is waited for while there is time: asked again and again, it used up the attempts there are in seconds.
-                    if (why is null or DkgSitsOut.StayedFull && saidAtItsMost.Contains(address) && LeftToWait() > 0) atItsMost[address] = attempt;
+                    if (why is null or DkgSitsOut.StayedFull && saidAtItsMost.Contains(address) && timeLeft) atItsMost[address] = attempt;
                     if (why != null)
                     {
                         feeWanted |= why == DkgSitsOut.AskedForFee;
