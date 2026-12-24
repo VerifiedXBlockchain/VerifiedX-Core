@@ -193,12 +193,12 @@ namespace VerifiedXCore.Services
                         missing.Add(uid);
                         // Sent here by a reserve account and not final yet: the state's owner is still the sender.
                         if (state.NextOwner == address && !SmartContractMain.SmartContractData.CopyRefused(uid, state.ContractData))
-                            SmartContractMain.SmartContractData.SaveReadCopy(AccountData.ReadForRestore(state.ContractData), uid, state.ContractData);
+                            SmartContractMain.SmartContractData.SaveReadCopy(AccountData.ReadForRestore(state.SmartContractUID, state.ContractData), uid, state.ContractData);
                     }
                     else if (held.Features?.Exists(f => f.FeatureName == FeatureName.Evolving) == true)
                     {
                         var sizeBefore = SmartContractMain.SmartContractData.StoredLength(held);
-                        held.Features = AccountData.ReadForRestore(state.ContractData).Features;
+                        held.Features = AccountData.ReadForRestore(state.SmartContractUID, state.ContractData).Features;
                         // Within the size of a copy of this code, or no larger than the copy was. Past that the copy goes rather
                         // than keep states the chain no longer has: the wallet's transfer rebuilds the code from its copy.
                         if (SmartContractMain.SmartContractData.StoredLength(held) <= sizeBefore
@@ -237,7 +237,7 @@ namespace VerifiedXCore.Services
                 if (SmartContractStateTrei.GetSmartContractHeader(uid) is not { } state) return;
                 var held = SmartContractMain.SmartContractData.GetSmartContract(uid);
                 if (held == null && SmartContractMain.SmartContractData.CopyRefused(uid, state.ContractData)) return; // refused here already
-                var contract = held ?? AccountData.ReadForRestore(state.ContractData);
+                var contract = held ?? AccountData.ReadForRestore(state.SmartContractUID, state.ContractData);
                 if (contract?.Features?.Exists(f => f.FeatureName == FeatureName.TokenizationV2) == true)
                 {
                     // Filled from the vault as the chain has it, not from this wallet's copy (held), which can be of another

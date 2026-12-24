@@ -361,6 +361,8 @@ namespace VerifiedXCore.Data
 
                     //Get tx's from Mempool. The block's time is fixed first: the transactions are chosen with contract
                     //code read as of the block they will be in, as every node will read it when it judges the block.
+                    //The code is read once for that, for the choice below and for this node's own check of the block.
+                    using var craftReads = VerifiedXCore.Trillium.CraftReads.Open();
                     List<Transaction> processedTxPool;
                     using (VerifiedXCore.Services.ContractClock.ForBlock(timestamp, Globals.LastBlock.Height + 1))
                         processedTxPool = await TransactionData.ProcessTxPool();

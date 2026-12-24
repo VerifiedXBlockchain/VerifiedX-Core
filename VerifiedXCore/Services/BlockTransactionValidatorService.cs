@@ -674,7 +674,7 @@ namespace VerifiedXCore.Services
                                 try
                                 {
                                     var scStateMulti = SmartContractStateTrei.GetSmartContractState(input.SCUID);
-                                    var scMainRecMulti = AccountData.ReadForRestore(scStateMulti.ContractData);
+                                    var scMainRecMulti = AccountData.ReadForRestore(scStateMulti.SmartContractUID, scStateMulti.ContractData);
                                     if (scMainRecMulti?.Features?.Exists(x => x.FeatureName == FeatureName.TokenizationV2) == true
                                         && VerifiedXCore.Bitcoin.Services.VBTCService.WalletMayCreateVaultRecord(input.SCUID, scStateMulti.ContractData))
                                     {
@@ -758,7 +758,7 @@ namespace VerifiedXCore.Services
                             try
                             {
                                 var recordExistedBefore = VBTCContractV2.GetContract(scUID) != null;
-                                var scMainRec = AccountData.ReadForRestore(scStateTrei.ContractData);
+                                var scMainRec = AccountData.ReadForRestore(scStateTrei.SmartContractUID, scStateTrei.ContractData);
                                 var hasV2Feature = scMainRec?.Features?.Exists(x => x.FeatureName == FeatureName.TokenizationV2) == true
                                     && VerifiedXCore.Bitcoin.Services.VBTCService.WalletMayCreateVaultRecord(scUID, scStateTrei.ContractData);
                                 var logoAssociated = false;
@@ -2185,7 +2185,7 @@ namespace VerifiedXCore.Services
                                 try
                                 {
                                     var scStateMulti = SmartContractStateTrei.GetSmartContractState(input.SCUID);
-                                    var scMainRecMulti = AccountData.ReadForRestore(scStateMulti.ContractData);
+                                    var scMainRecMulti = AccountData.ReadForRestore(scStateMulti.SmartContractUID, scStateMulti.ContractData);
                                     if (scMainRecMulti?.Features?.Exists(x => x.FeatureName == FeatureName.TokenizationV2) == true
                                         && VerifiedXCore.Bitcoin.Services.VBTCService.WalletMayCreateVaultRecord(input.SCUID, scStateMulti.ContractData))
                                     {
@@ -2237,7 +2237,7 @@ namespace VerifiedXCore.Services
                                 // Ensure local contract records exist so the reserve wallet can see this contract.
                                 await WalletContractWork.RunAsync(tx, tx.ToAddress, async () =>
                                 {
-                                    var scMainRec = AccountData.ReadForRestore(scStateTrei.ContractData);
+                                    var scMainRec = AccountData.ReadForRestore(scStateTrei.SmartContractUID, scStateTrei.ContractData);
                                     if (scMainRec?.Features?.Exists(x => x.FeatureName == FeatureName.TokenizationV2) == true
                                         && VerifiedXCore.Bitcoin.Services.VBTCService.WalletMayCreateVaultRecord(scUID, scStateTrei.ContractData))
                                     {
@@ -2431,7 +2431,7 @@ namespace VerifiedXCore.Services
                                                     // full vBTC footprint, not just the base SC.
                                                     try
                                                     {
-                                                        var scMainRec = AccountData.ReadForRestore(data);
+                                                        var scMainRec = AccountData.ReadForRestore(scState.SmartContractUID, data);
                                                         if (scMainRec?.Features?.Exists(x => x.FeatureName == FeatureName.TokenizationV2) == true &&
                                                             VBTCContractV2.GetContract(scUID) == null &&
                                                             VerifiedXCore.Bitcoin.Services.VBTCService.WalletMayCreateVaultRecord(scUID, data))

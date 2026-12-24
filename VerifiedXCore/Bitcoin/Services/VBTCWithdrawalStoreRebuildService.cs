@@ -402,6 +402,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 }
                 LogUtility.Log($"vBTC withdrawal store rebuild starting ({reason}); block processing waits until it finishes.", "VBTCWithdrawalStoreRebuildService.RebuildFromChainAsync()");
 
+                // What a transaction did is worked out again as its block's apply did: a contract is read without the limits of this node's own reads.
+                using var asApplied = VerifiedXCore.Trillium.ContractReadScope.Suspend();
                 var blocks = BlockchainData.GetBlocks();
                 foreach (var block in blocks.Find(LiteDB.Query.All("Height", LiteDB.Query.Ascending)))
                 {

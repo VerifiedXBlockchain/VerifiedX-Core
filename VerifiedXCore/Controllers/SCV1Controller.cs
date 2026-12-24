@@ -184,7 +184,7 @@ namespace VerifiedXCore.Controllers
                 {
                     foreach (var scState in scStateMainList)
                     {
-                        var scMain = SmartContractMain.GenerateSmartContractInMemory(scState.ContractData);
+                        var scMain = SmartContractMain.ReadStored(scState);
                         scMain.SmartContractUID = scState.SmartContractUID; // the chain's id, which the code need not give
                         TokenIconFormat.BlankUndrawableIcons(scMain);
                         var scMainRec = scs.Where(x => x.SmartContractUID == scMain.SmartContractUID).FirstOrDefault();
@@ -314,7 +314,7 @@ namespace VerifiedXCore.Controllers
                 {
                     foreach (var scState in scStateMainList)
                     {
-                        var scMain = SmartContractMain.GenerateSmartContractInMemory(scState.ContractData);
+                        var scMain = SmartContractMain.ReadStored(scState);
                         scMain.SmartContractUID = scState.SmartContractUID; // the chain's id, which the code need not give
                         TokenIconFormat.BlankUndrawableIcons(scMain);
                         var scMainRec = scs.Where(x => x.SmartContractUID == scMain.SmartContractUID).FirstOrDefault();
@@ -389,7 +389,7 @@ namespace VerifiedXCore.Controllers
                     var scStateTrei = SmartContractStateTrei.GetSmartContractState(sc.SmartContractUID);
                     if (scStateTrei != null)
                     {
-                        var scMain = SmartContractMain.GenerateSmartContractInMemory(scStateTrei.ContractData);
+                        var scMain = SmartContractMain.ReadStored(scStateTrei);
                         scMain.SmartContractUID = scStateTrei.SmartContractUID; // the chain's id, which the code need not give
                         TokenIconFormat.BlankUndrawableIcons(scMain);
                         if (scMain.Features != null)
@@ -1620,7 +1620,7 @@ namespace VerifiedXCore.Controllers
                     var scStateTrei = SmartContractStateTrei.GetSmartContractState(id);
                     if (scStateTrei != null)
                     {
-                        var scMain = SmartContractMain.GenerateSmartContractInMemory(scStateTrei.ContractData);
+                        var scMain = SmartContractMain.ReadStored(scStateTrei);
                         scMain.SmartContractUID = scStateTrei.SmartContractUID; // the chain's id, which the code need not give
                         TokenIconFormat.BlankUndrawableIcons(scMain);
                         output = JsonConvert.SerializeObject(new { SmartContractMain = scMain, CurrentOwner = scStateTrei.OwnerAddress });

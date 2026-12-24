@@ -742,7 +742,7 @@ namespace VerifiedXCore.Controllers
             var scStateTrei = SmartContractStateTrei.GetSmartContractState(scUID);
             if (scStateTrei != null)
             {
-                var sc = SmartContractMain.GenerateSmartContractInMemory(scStateTrei.ContractData);
+                var sc = SmartContractMain.ReadStored(scStateTrei);
                 if (sc != null)
                 {
                     sc.SmartContractUID = scStateTrei.SmartContractUID; // the chain's id, which the code need not give
@@ -825,7 +825,7 @@ namespace VerifiedXCore.Controllers
             if (scStateTrei == null)
                 return JsonConvert.SerializeObject(new { Success = false, Message = "State trei record cannot be null." });
 
-            var sc = SmartContractMain.GenerateSmartContractInMemory(scStateTrei.ContractData);
+            var sc = SmartContractMain.ReadStored(scStateTrei);
             sc.SmartContractUID = scStateTrei.SmartContractUID; // the transfer names the contract by the chain's id, which the code need not give
             try
             {

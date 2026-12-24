@@ -789,7 +789,7 @@ namespace VerifiedXCore.Utilities
                     {
                         return "SC Does not exist.";
                     }
-                    sc = SmartContractMain.GenerateSmartContractInMemory(scStateTrei.ContractData);
+                    sc = SmartContractMain.ReadStored(scStateTrei);
                     if (sc == null)
                     {
                         return "Error Generating Smart Contract in memory.";

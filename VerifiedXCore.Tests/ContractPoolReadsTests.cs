@@ -29,6 +29,7 @@ namespace VerifiedXCore.Tests
             (Globals.ContractTextReadCountHeight, Globals.StoredReadOncePerBlockHeight, Globals.StoredBodyReadCountHeight, Globals.StoredReadBudgetHeight,
              Globals.VbtcV1RetirementHeight, Globals.ContractBlockReadBudgetHeight, Globals.MaxBlockContractReadWork, Globals.ContractReadLimitsHeight,
              Globals.ContractRunLimitsHeight, Globals.RewriteRuleTypesHeight, Globals.RoyaltyRewriteRulesHeight);
+        private readonly (long, long) _limits = (ContractAdmissionReads.MostUnitsPerSender, Globals.PathAuditRulesHeight);
 
         public ContractPoolReadsTests()
         {
@@ -45,6 +46,7 @@ namespace VerifiedXCore.Tests
             (Globals.ContractTextReadCountHeight, Globals.StoredReadOncePerBlockHeight, Globals.StoredBodyReadCountHeight, Globals.StoredReadBudgetHeight,
              Globals.VbtcV1RetirementHeight, Globals.ContractBlockReadBudgetHeight, Globals.MaxBlockContractReadWork, Globals.ContractReadLimitsHeight,
              Globals.ContractRunLimitsHeight, Globals.RewriteRuleTypesHeight, Globals.RoyaltyRewriteRulesHeight) = _prior;
+            (ContractAdmissionReads.MostUnitsPerSender, Globals.PathAuditRulesHeight) = _limits;
             LedgerIntegrityRules.ForgetStoredFeatureReads();
             ContractAdmissionReads.Forget();
             base.Dispose();
@@ -129,6 +131,23 @@ namespace VerifiedXCore.Tests
 
         private static List<string> Hashes(IEnumerable<VfxTx> txs) => txs.Select(t => t.Hash).OrderBy(h => h, StringComparer.Ordinal).ToList();
 
+        /// <summary>The largest contract the node writes, evolved or rewritten, is offered, passed over the pool and taken into the next block, on both sides of the height.</summary>
+        [Theory]
+        [InlineData("Evolve()", false)]
+        [InlineData("Evolve()", true)]
+        [InlineData("Update()", false)]
+        [InlineData("Update()", true)]
+        public async Task TheLargestContractTheNodeWrites_IsTakenFromThePool(string function, bool fromTheHeight)
+        {
+            await Start();
+            if (!fromTheHeight) Globals.ContractTextReadCountHeight = long.MaxValue;
+            var (uid, owner) = (NewUid(), Casters[0]);
+            Stored(uid, ContractTextReadCountTests.Largest(uid, owner.Address, token: true, 60, 6_000, 20_000), owner);
+            var tx = Call(function, TransactionType.NFT_TX, uid, SmartContractStateTrei.GetSmartContractState(uid)!.ContractData + " ", owner, owner.Address);
+            await Offer(tx);
+            Assert.Equal(tx.Hash, Assert.Single(await Chosen()).Hash);
+        }
+
         /// <summary>
         /// A rewrite that fits a block by itself and not with the stored code it replaces is refused at admission; one pooled
         /// before that code grew leaves the pool in the next pass, and what waits behind it is taken in that pass.
@@ -166,6 +185,193 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// Code that reads otherwise within the limits of the producer's pass over its pool than it does in a block below the heights that
+        /// bound it there is judged for the block as every other node judges it: the producer leaves it out, and the next node takes the block.
+        /// </summary>
+        [Theory]
+        [InlineData(false, 1)]
+        [InlineData(true, 2)]
+        public async Task CodeThePassReadsOtherwiseThanABlockDoes_IsLeftOutOfTheProducersBlock_BelowTheHeight(bool readsBounded, int times)
+        {
+            await Start();
+            Globals.PathAuditRulesHeight = 1;
+            Globals.ContractTextReadCountHeight = long.MaxValue;
+            if (!readsBounded)
+                Globals.StoredReadBudgetHeight = Globals.ContractReadLimitsHeight = Globals.ContractBlockReadBudgetHeight = Globals.StoredBodyReadCountHeight =
+                    Globals.StoredReadOncePerBlockHeight = Globals.RewriteRuleTypesHeight = Globals.ContractRunLimitsHeight = long.MaxValue;
+            AccountData.GetAccounts().InsertSafe(new Account { Address = Producer.Address, PublicKey = Producer.Pub, PrivateKey = "0" + Producer.Key.secret.ToString("x") });
+            Globals.ValidatorAddress = Producer.Address;
+            var (uid, owner) = (NewUid(), Casters[0]);
+            Stored(uid, Plain(uid, owner), owner);
+            var body = Pack(ReadsOtherwiseWithinLimits(uid, owner.Address, readsBounded ? 3 : 4, doublesInCall: readsBounded));
+            object named = new { Function = "Update()", ContractUID = uid, Data = body, MD5List = "NA", ToAddress = owner.Address };
+            var update = Signed(new VfxTx { ToAddress = owner.Address, TransactionType = TransactionType.NFT_TX, Data = JsonConvert.SerializeObject(times == 1 ? new[] { named } : new[] { named, new { Data = body } }) }, owner);
+            var payment = Signed(new VfxTx { ToAddress = Casters[2].Address, Amount = 0.1M, TransactionType = TransactionType.TX }, Casters[1]);
+            var (ok, why) = await TransactionValidatorService.VerifyTX(update, blockVerify: true, blockHeight: Tip + 1, blockTimestamp: TimeUtil.GetTime());
+            Assert.False(ok);
+            Assert.Contains("Royalty", why);
+            // In the pool as one that was admitted while its code read otherwise.
+            update.TransactionRating = TransactionRating.A;
+            Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(update, TransactionData.GetPool(), out why), why);
+            await Offer(payment);
+
+            var height = Tip + 1;
+            var answer = ProofUtility.ComputeVrf(Producer.Pub, height, VrfSeed.ThirdInput(height, Globals.LastBlock.Hash) ?? Globals.LastBlock.Hash).ProofHash;
+            Block? block = null;
+            for (var tries = 0; tries < 3; tries++)
+            {
+                block = await BlockchainData.CraftBlock_V5(Producer.Address, 1, answer, height, false, true) ?? block;
+                Assert.DoesNotContain(update.Hash, Hashes(block?.Transactions ?? new List<VfxTx>()));
+            }
+            Assert.NotNull(block);
+            Assert.Contains(payment.Hash, Hashes(block!.Transactions));
+            Assert.True(await BlockValidatorService.ValidateBlock(Relayed(block), false));
+            Assert.Equal(height, Tip);
+        }
+
+        /// <summary>
+        /// A contract with a royalty whose id is read in a run that works through much text inside a built-in that takes a stopped argument for none:
+        /// stopped there, the run fails, and the read with it; run to its end it does not.
+        /// </summary>
+        private static string ReadsOtherwiseWithinLimits(string uid, string minter, int copies, bool doublesInCall)
+        {
+            var build = "var Long = \"x\"\n" + string.Concat(Enumerable.Repeat("Long = Long + Long\n", 22));
+            return $@"let SmartContractUID = ""{uid}""
+let Name = ""n""
+let Description = ""d""
+let MinterAddress = ""{minter}""
+let MinterName = ""m""
+let FileSize = 0
+let FileName = ""f""
+let AssetAuthorName = ""a""
+let SCVersion = 1
+let Properties = ""a:b""
+var within = 0
+{(doublesInCall ? "" : build)}function Heavy() : string {{
+within = 1
+{(doublesInCall ? build : "")}var w = """"
+{string.Concat(Enumerable.Repeat("w = Long + \"\"\n", copies))}within = 0
+return ""T"" }}
+function GetNFTId() : string {{
+getTokenDetails(Heavy(), ""T"", 2, 1, false, false, ""0"", ""0"")
+var q = 1 / (1 - within)
+return SmartContractUID }}
+function GetNFTFeatures() : string {{ return ""{(int)FeatureName.Royalty}"" }}
+function NftMain(q : string) : string {{ if q == ""getroyaltydata"" {{ return ""0|->0.05|->{minter}"" }} return ""x"" }}
+";
+        }
+
+        /// <summary>
+        /// A producer reads the code of the block it makes once: for its pass over the pool, its choice and its own check of the block. Another
+        /// node, or this one when the block comes back, reads it itself and counts the same.
+        /// </summary>
+        [Fact]
+        public async Task TheCodeOfABlock_IsReadOnceInMakingIt()
+        {
+            await Start();
+            Globals.PathAuditRulesHeight = 1;
+            AccountData.GetAccounts().InsertSafe(new Account { Address = Producer.Address, PublicKey = Producer.Pub, PrivateKey = "0" + Producer.Key.secret.ToString("x") });
+            Globals.ValidatorAddress = Producer.Address;
+            string failing = NewUid(), clock = NewUid(), minted = NewUid();
+            string FailingBody(string uid) => NEW29_ContractCodeTests.Body(NEW29_ContractCodeTests.Source(Plain(uid, Casters[0])) + "\nlet x = y\n");
+            var bodies = new[]
+            {
+                Stored(failing, FailingBody(failing), Casters[0]) is var _ ? FailingBody(failing) : "",
+                Pack(NEW29_ContractCodeTests.Source(Plain(clock, Casters[1])) + "\nvar now = dateProc(\"\", \"\", \"\")\n"),
+                Plain(minted, Casters[2]),
+            };
+            var pooled = new[]
+            {
+                Signed(new VfxTx { ToAddress = Casters[4].Address, Amount = 0.1M, TransactionType = TransactionType.TX, Data = JsonConvert.SerializeObject(new { ContractUID = failing }) }, Casters[3]),
+                Mint(clock, bodies[1], Casters[1]),
+                Mint(minted, bodies[2], Casters[2]),
+            };
+            foreach (var tx in pooled) await Offer(tx);
+
+            var reads = CountReads();
+            var height = Tip + 1;
+            var answer = ProofUtility.ComputeVrf(Producer.Pub, height, VrfSeed.ThirdInput(height, Globals.LastBlock.Hash) ?? Globals.LastBlock.Hash).ProofHash;
+            var block = await BlockchainData.CraftBlock_V5(Producer.Address, 1, answer, height, false, true);
+            Assert.NotNull(block);
+            Assert.Subset(Hashes(block!.Transactions).ToHashSet(), Hashes(pooled).ToHashSet());
+            Assert.All(bodies, body => Assert.Equal(1, reads.GetValueOrDefault(body)));
+            reads.Clear();
+            Assert.True(await BlockValidatorService.ValidateBlock(Relayed(block), false));
+            Assert.All(bodies, body => Assert.True(reads.GetValueOrDefault(body) >= 1));
+        }
+
+        /// <summary>What is taken from an earlier pass over the same transactions counts, is kept and is refused as its first reading was, and only for the block it was read for.</summary>
+        [Fact]
+        public async Task WhatWasReadInMakingABlock_CountsTheSame_AndStandsForThatBlockAlone()
+        {
+            await Start();
+            Globals.PathAuditRulesHeight = 1;
+            string uid = NewUid(), failing = NewUid();
+            var body = Plain(uid, Casters[0]);
+            Stored(failing, NEW29_ContractCodeTests.Body(NEW29_ContractCodeTests.Source(Plain(failing, Casters[0])) + "\nlet x = y\n"), Casters[0]);
+            var (mint, names, refused) = (Mint(uid, body, Casters[0]),
+                Signed(new VfxTx { ToAddress = Casters[1].Address, Amount = 0.1M, TransactionType = TransactionType.TX, Data = JsonConvert.SerializeObject(new { ContractUID = failing }) }, Casters[0]),
+                Mint(uid, NEW29_ContractCodeTests.Body(NEW29_ContractCodeTests.Source(body) + "\nlet r = rand(5)\n"), Casters[0]));
+            var (height, now) = (Tip + 1, TimeUtil.GetTime());
+            var reads = CountReads();
+            (string?, long, long, bool, int) Pass(long time)
+            {
+                reads.Clear();
+                using var clock = ContractClock.ForBlock(time, height);
+                using var block = ContractReadWork.BeginBlock();
+                Assert.Null(LedgerIntegrityRules.ContractBodyAllowed(mint, height, inBlock: true));
+                var carried = block.Units;
+                Assert.Equal(uid, SmartContractMain.ReadCarriedInMemory(body).SmartContractUID);
+                var stored = LedgerIntegrityRules.StoredReadUnitsAsJudged(names, height);
+                return (LedgerIntegrityRules.ContractBodyAllowed(refused, height, inBlock: true), carried, stored, stored > 0 && carried > 0, reads.Values.Sum());
+            }
+            var alone = Pass(now);
+            Assert.Equal((true, 2), (alone.Item4, alone.Item5));
+            Assert.NotNull(alone.Item1);
+            using (CraftReads.Open())
+            {
+                Assert.Equal(alone, Pass(now));
+                Assert.Equal(alone with { Item5 = 0 }, Pass(now));
+                Assert.Equal(alone, Pass(now + 1));                                                                  // a block of another time
+                Globals.ContractTextReadCountHeight = height + 1;                                                    // below the height nothing is kept
+                Assert.Equal(2, Pass(now).Item5);
+                Assert.Equal(2, Pass(now).Item5);
+                Globals.ContractTextReadCountHeight = 1;
+            }
+            Assert.Equal(alone, Pass(now));
+        }
+
+        /// <summary>
+        /// Code that is handed the chain's height is handed it again when what it gave is taken from an earlier pass: what is kept of the answer
+        /// beyond the block is kept for that height alone.
+        /// </summary>
+        [Fact]
+        public async Task CodeHandedTheHeight_IsTakenAsReadAtThatHeight()
+        {
+            await Start();
+            Globals.PathAuditRulesHeight = 1;
+            var uid = NewUid();
+            var source = NEW29_ContractCodeTests.Source(ContractTextReadCountTests.ReturningText(uid, Casters[0].Address, $"{(int)FeatureName.Evolving}", 10));
+            var body = Pack(source.Replace("let EvolveDynamic = false", "let EvolveDynamic = true") + "\nfunction DynamicEvolve(state : int, height : int) : int { if height > 0 { return 1 } return 2 }\n");
+            var reads = CountReads();
+            var height = Tip + 1;
+            using var craft = CraftReads.Open();
+            using var clock = ContractClock.ForBlock(TimeUtil.GetTime(), height);
+            long? units = null;
+            for (var pass = 0; pass < 2; pass++)
+            {
+                using var work = ContractReadWork.Begin();
+                using var scope = ContractReadScope.Begin(height);
+                var mark = ContractClock.HeightMark;
+                Assert.Equal(uid, LedgerIntegrityRules.ReadSoldContract(body)!.SmartContractUID);
+                Assert.Equal(height - 1, ContractClock.HeightHandedSince(mark));
+                Assert.Equal(units ??= work.Units, work.Units);
+                Assert.True(work.Units > 0);
+            }
+            Assert.Equal(1, reads[body]);
+        }
+
+        /// <summary>
         /// Heavy mints with a small fee, dated before everything else, go behind the usual ones and take what these leave of the
         /// block's allowance; those left out wait their turn, and take it.
         /// </summary>
@@ -176,6 +382,7 @@ namespace VerifiedXCore.Tests
             string burned = NewUid(), moved = NewUid(), minted = NewUid();
             Stored(burned, Plain(burned, Casters[1]), Casters[1]);
             Stored(moved, Plain(moved, Casters[2]), Casters[2]);
+            Globals.MaxBlockContractReadWork = 6_000_000;
             var heavy = new List<VfxTx>();
             for (var i = 0; i < 4; i++) { var uid = NewUid(); heavy.Add(Mint(uid, Padded(Plain(uid, Casters[0], $"{i}"), 1_000_000), Casters[0], ago: 1_000 - i)); }
             Assert.InRange(Units(heavy[0]).Whole, Globals.MaxBlockContractReadWork / 4, Globals.MaxBlockContractReadWork / 10 * 9); // two or three fit a block
@@ -246,6 +453,39 @@ namespace VerifiedXCore.Tests
             Assert.Equal(1, first.Taken);
             Assert.InRange(first.Read, each, 4 * each);
             Assert.All(heavy, h => Assert.True(Pooled(h)));
+        }
+
+        /// <summary>
+        /// One refused in the pass uses its sender's allowance up for all that was read for it, also what no rule counts for a block: here
+        /// whether the contract it names is a vault.
+        /// </summary>
+        [Fact]
+        public async Task OneRefusedInThePass_IsChargedForReadsNoRuleCounts()
+        {
+            await Start();
+            Globals.PathAuditRulesHeight = 1;
+            V owner = Casters[0], stranger = Casters[1];
+            var uid = NewUid();
+            var body = Padded(Plain(uid, owner), 400_000);
+            Stored(uid, body, owner);
+            long once;
+            using (var budget = ContractReadBudget.Begin())
+            {
+                SmartContractMain.GenerateSmartContractInMemory(body);
+                once = ContractReadUnits.Of(budget, LedgerIntegrityRules.BodyTextUnits(body)).Counted(text: true);
+            }
+            ContractAdmissionReads.MostUnitsPerSender = 4 * once;                                                   // a quarter is the least such a refusal uses up
+            var refused = Signed(new VfxTx
+            {
+                ToAddress = stranger.Address, TransactionType = TransactionType.VBTC_V2_BRIDGE_LOCK,
+                Data = JsonConvert.SerializeObject(new { Function = "VBTCBridgeLock()", ContractUID = uid, LockId = "lock-pass", Amount = 0.0003M, AmountSats = 30_000, EvmDestination = "0x" + new string('4', 40) }),
+            }, stranger);
+            refused.TransactionRating = TransactionRating.A;
+            TransactionData.GetPool().InsertSafe(refused);                                                          // as when it was a vault to the node that took it
+            var reads = CountReads();
+            Assert.Empty(await Chosen());
+            Assert.Equal(2, reads.Values.Sum());
+            Assert.True(ContractAdmissionReads.UnitsOf(stranger.Address) >= 2 * once, $"{ContractAdmissionReads.UnitsOf(stranger.Address)}, one read {once}");
         }
 
         /// <summary>A sender's payment that follows its mint is taken after the mint, and a transaction that reads no contract code keeps its place before both.</summary>

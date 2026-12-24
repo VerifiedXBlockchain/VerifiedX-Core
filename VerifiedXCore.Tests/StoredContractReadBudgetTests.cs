@@ -205,7 +205,7 @@ namespace VerifiedXCore.Tests
             Assert.Single(SmartContractMain.GenerateSmartContractInMemory(Grown(uid, 8, fromDate: _now + 3600)).Features);
             var grown = Grown(uid, 8, fromDate: _now - 3600);
             Stored(grown, uid, _owner.Address);
-            Assert.Equal(256, SmartContractMain.GenerateSmartContractInMemory(grown).Features.Count); // each run alone within its limits
+            using (ContractReadScope.Suspend()) Assert.Equal(256, SmartContractMain.GenerateSmartContractInMemory(grown).Features.Count); // each run alone within its limits
             Assert.False(LedgerIntegrityRules.ContractCodeIsTimeless(grown)); // so no vault check runs it first: the royalty rule does
 
             var evolve = Evolve(uid, EvolvingWithRoyalty(uid, "evolved"));
@@ -367,7 +367,7 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// From StoredReadOncePerBlockHeight a stored body is read once in a block, whichever transactions and contracts name it:
         /// a later V1 check there takes the first read's answer, a failed read's too. A block of transactions naming a body that
-        /// reads for a while and then fails runs that read once and counts it once. Below the height each ran it and counted it.
+        /// reads for a while and then fails runs that read once and counts it once. Below the height it counts for each.
         /// </summary>
         [Theory]
         [InlineData(true)]
@@ -401,7 +401,7 @@ namespace VerifiedXCore.Tests
                 var single = await Block(Burn(uid));                                           // every check's read of the body, once
                 Assert.Equal(one, single.Units);
                 var three = await Block(Burn(uid), Burn(other), Burn(uid));
-                Assert.Equal(rule ? single.Runs : 3 * single.Runs, three.Runs);                 // from the height no check runs it again
+                Assert.Equal(single.Runs, three.Runs);                                          // it failed for each: no check runs it again
                 Assert.Equal(rule ? one : 3 * one, three.Units);
             }
             finally
@@ -604,12 +604,15 @@ namespace VerifiedXCore.Tests
             Assert.True(perRun < LedgerIntegrityRules.MaxContractCallWork, $"per run {perRun}"); // within one run's call limit ...
             Assert.True(perRun * 14 > ContractReadBudget.MaxCallWork, $"per run {perRun}");    // ... over the read's in the runs a read makes
             Assert.True(LedgerIntegrityRules.ContractCodeIsTimeless(body));
-            Assert.Equal(uid, SmartContractMain.GenerateSmartContractInMemory(body).SmartContractUID); // each run alone within the run limits
+            using (ContractReadScope.Suspend()) Assert.Equal(uid, SmartContractMain.GenerateSmartContractInMemory(body).SmartContractUID); // each run alone within the run limits
             Stored(body, uid, _owner.Address);
             var burn = Burn(uid);
 
             TipAtGate();
             var (ok, why) = await Admit(burn);
+            Assert.False(ok);
+            Assert.StartsWith(Refused, why);
+            (ok, why) = await InBlock(burn, Gate);
             Assert.False(ok);
             Assert.Equal(Refused + $"Reading the code lays out more than {ContractReadBudget.MaxCallWork} units of called code.", why);
 
@@ -642,7 +645,7 @@ namespace VerifiedXCore.Tests
         /// without the clock function, as admission used to count it, both contracts compile within the limit.)
         /// </summary>
         [Theory]
-        [InlineData(35, true)]
+        [InlineData(30, true)]
         [InlineData(40, false)]
         public async Task AStoredBodyThatReadsTheClock_GetsTheSameVerdictAtAdmissionAndInABlock(int dates, bool fits)
         {
@@ -713,13 +716,19 @@ namespace VerifiedXCore.Tests
             Assert.True(okBlock, whyBlock);
         }
 
+        /// <summary>
+        /// A read this node makes for itself, outside any judgment, has a budget too, alone: one that is stopped stops no other. Only
+        /// where a block is judged or applied does a read run without one (ContractReadScope.Suspend).
+        /// </summary>
         [Fact]
-        public void OutsideAJudgment_ReadsRunAsBefore_WithNoBudgetOfTheirOwn()
+        public void OutsideAJudgment_EachReadHasABudgetOfItsOwn_AndAStopRefusesNoOther()
         {
             Assert.False(ContractReadScope.IsOpen);
             var grown = Grown(NewUid(), 8, fromDate: null);
-            Assert.Equal(256, SmartContractMain.GenerateSmartContractInMemory(grown).Features.Count);
+            using (ContractReadScope.Suspend()) Assert.Equal(256, SmartContractMain.GenerateSmartContractInMemory(grown).Features.Count);
+            Assert.StartsWith("Reading the code ", Assert.Throws<ContractReadLimitException>(() => SmartContractMain.GenerateSmartContractInMemory(grown)).Message);
             var plain = VbtcTestContracts.PlainNftContractData;
+            Assert.NotNull(SmartContractMain.GenerateSmartContractInMemory(plain));
             using (var scope = ContractReadScope.Begin(Gate))
             {
                 Assert.NotNull(SmartContractMain.GenerateSmartContractInMemory(plain)); // a light read fits its budget
@@ -740,17 +749,18 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// Work an API request starts (a validator's block loop begun from a request, say) keeps a copy of the request's flow.
-        /// Once the request's scope is disposed that work reads with no budget, as every other node does, even when a read
+        /// Once the request's scope is disposed that work reads as if it had been started outside it, even when a read
         /// within the request was stopped; before, it read within the request's budget for good, and every read after a stop
         /// failed. While the scope is open, the work still counts against it.
         /// </summary>
         [Fact]
-        public async Task WorkStartedWithinARequest_ReadsWithoutItsBudget_OnceTheRequestEnds()
+        public async Task WorkStartedWithinARequest_ReadsOutsideItsScope_OnceTheRequestEnds()
         {
             var grown = Grown(NewUid(), 8, fromDate: null);
             var requestEnded = new TaskCompletionSource();
             var looked = new TaskCompletionSource();
-            Task<(bool OpenDuring, bool OpenAfter, int Features)> work;
+            var plain = VbtcTestContracts.PlainNftContractData;
+            Task<(bool OpenDuring, bool OpenAfter, bool Read, int Features)> work;
             using (var request = ContractReadScope.Begin(Gate))
             {
                 Assert.Throws<ContractReadLimitException>(() => SmartContractMain.GenerateSmartContractInMemory(grown));
@@ -760,13 +770,16 @@ namespace VerifiedXCore.Tests
                     var openDuring = ContractReadScope.IsOpen;
                     looked.SetResult();
                     await requestEnded.Task;
-                    return (openDuring, ContractReadScope.IsOpen, SmartContractMain.GenerateSmartContractInMemory(grown).Features.Count);
+                    var (openAfter, read) = (ContractReadScope.IsOpen, SmartContractMain.GenerateSmartContractInMemory(plain) != null);
+                    using (ContractReadScope.Suspend()) // as the block loop's own judging and applying do
+                        return (openDuring, openAfter, read, SmartContractMain.GenerateSmartContractInMemory(grown).Features.Count);
                 });
                 await looked.Task;                                                         // the work has looked while the request runs
             }
             requestEnded.SetResult();
-            var (openDuring, openAfter, features) = await work;
+            var (openDuring, openAfter, read, features) = await work;
             Assert.True(openDuring);
+            Assert.True(read);
             Assert.False(openAfter);
             Assert.Equal(256, features);
 

@@ -59,6 +59,62 @@ namespace VerifiedXCore.Tests
             Assert.DoesNotContain(hits, h => h.Rule == "contract call unreadable" || h.Rule.StartsWith("NEW-26"));
         }
 
+        /// <summary>Both scans tell what a contract is to the chain: one whose read counts more than this node's own reads may is still a vault.</summary>
+        [Fact]
+        public void BothScans_ReadAVaultAsTheChainDoes_NotAsThisNodesOwnReads()
+        {
+            const string uid = "0123456789abcdef0123456789abcdef:1736000009";
+            var body = ContractOwnReadsTests.OverTheReadLimits(VbtcTestContracts.VaultContractData(uid, Owner, "bc1qscanvault0000000000000000000000000000000"));
+            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei { SmartContractUID = uid, ContractData = body, MinterAddress = Owner, OwnerAddress = Owner });
+            Assert.False(VerifiedXCore.Bitcoin.Services.VBTCService.IsVbtcV2Contract(SmartContractStateTrei.GetSmartContractState(uid))); // to its own reads
+
+            var transfer = new Transaction
+            {
+                TransactionType = TransactionType.VBTC_V2_TRANSFER, FromAddress = Owner, ToAddress = Owner, Hash = Guid.NewGuid().ToString("N"),
+                Data = JsonConvert.SerializeObject(new { Function = "TransferVBTCV2()", ContractUID = uid, FromAddress = Owner, ToAddress = Owner, Amount = 0.1M }),
+            };
+            Assert.DoesNotContain(AuditReplayScanService.CheckTransaction(transfer, 5), h => h.Rule.StartsWith("VX-01 contract-type"));
+            var mint = Call(TransactionType.NFT_MINT, "Mint()", uid, body, "NA");
+            var result = FundLossHistoryScanService.Scan(new List<Block> { new() { Height = 1, Transactions = new List<Transaction> { mint } } });
+            Assert.Equal(1, result.Counters.GetValueOrDefault("creations.vault"));
+        }
+
+        /// <summary>So does what the replay scan asks of a whole block: two creations of such vaults with one deposit address are told.</summary>
+        [Fact]
+        public void ReplayScan_TellsTwoVaultsOfOneAddressInABlock_HoweverMuchTheirCodeCounts()
+        {
+            var (priorRule, priorTip) = (Globals.PathAuditRulesHeight, Globals.LastBlock);
+            var address = new NBitcoin.Key().PubKey.GetAddress(NBitcoin.ScriptPubKeyType.Segwit, VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.ConsensusNetwork).ToString();
+            Transaction Create(string uid) => Call(TransactionType.VBTC_V2_CONTRACT_CREATE, "Mint()", uid,
+                ContractOwnReadsTests.OverTheReadLimits(VbtcTestContracts.VaultContractData(uid, Owner, address)), "NA");
+            var block = new Block { Height = 1, Transactions = new List<Transaction> { Create("1123456789abcdef0123456789abcdef:1736000009"), Create("2123456789abcdef0123456789abcdef:1736000009") } };
+            try
+            {
+                Globals.PathAuditRulesHeight = 1;
+                BlockchainData.GetBlocks().Insert(block);
+                Globals.LastBlock = block;
+                Assert.Contains(AuditReplayScanService.ScanChain().Hits, h => h.Reason == LedgerIntegrityRules.SameDepositAddressInBlock);
+            }
+            finally { (Globals.PathAuditRulesHeight, Globals.LastBlock) = (priorRule, priorTip); }
+        }
+
+        /// <summary>A vault the chain watches is one, whatever a read of its code says now.</summary>
+        [Fact]
+        public void ReplayScan_TakesAWatchedVaultAsOne_WithoutReadingIt()
+        {
+            const string uid = "3123456789abcdef0123456789abcdef:1736000009";
+            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei { SmartContractUID = uid, ContractData = VbtcTestContracts.PlainNftContractData, MinterAddress = Owner, OwnerAddress = Owner });
+            bool Told() => AuditReplayScanService.CheckTransaction(new Transaction
+            {
+                TransactionType = TransactionType.VBTC_V2_TRANSFER, FromAddress = Owner, ToAddress = Owner, Hash = Guid.NewGuid().ToString("N"),
+                Data = JsonConvert.SerializeObject(new { Function = "TransferVBTCV2()", ContractUID = uid, FromAddress = Owner, ToAddress = Owner, Amount = 0.1M }),
+            }, 5).Any(h => h.Rule.StartsWith("VX-01 contract-type"));
+            Assert.True(Told());
+            VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.SaveScript(new VerifiedXCore.Bitcoin.Attestation.VaultDepositScriptRow
+                { ScriptHex = uid[..32], SmartContractUID = uid, KeyUID = uid, Holders = new List<string>(), MinSigners = 1, CreatedAtVfxHeight = 1 });
+            Assert.False(Told());
+        }
+
         [Fact]
         public void HistoryScan_FlagsAnUnreadableRewriteOfAPlainNft()
         {

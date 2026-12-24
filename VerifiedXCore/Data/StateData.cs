@@ -1308,6 +1308,7 @@ namespace VerifiedXCore.Data
 
         public static async Task<bool> UpdateTreiFromReserve(List<ReserveTransactions> txList, Block? asOf = null)
         {
+            using var noReadBudget = Trillium.ContractReadScope.Suspend(); // every node settles alike, as UpdateTreis applies
             using var contractClock = asOf != null ? ContractClock.ForBlock(asOf.Timestamp, asOf.Height + 1) : null;
             using var settling = asOf != null ? StateWriteContext.SettlingAfter(asOf.Height) : null; // the rows' new statuses are this block's
             var accStTrei = GetAccountStateTrei();
@@ -2685,7 +2686,7 @@ namespace VerifiedXCore.Data
 
                 try
                 {
-                    var sc = SmartContractMain.GenerateSmartContractInMemory(data);
+                    var sc = SmartContractMain.ReadCarriedInMemory(data);
                     if (sc.Features != null)
                     {
                         var evoFeatures = sc.Features.Where(x => x.FeatureName == FeatureName.Evolving).Select(x => x.FeatureFeatures).FirstOrDefault();
@@ -2926,7 +2927,7 @@ namespace VerifiedXCore.Data
 
                 try
                 {
-                    var sc = SmartContractMain.GenerateSmartContractInMemory(data);
+                    var sc = SmartContractMain.ReadCarriedInMemory(data);
                     if (sc.Features != null)
                     {
                         var tokenFeatures = sc.Features.Where(x => x.FeatureName == FeatureName.Token).Select(x => x.FeatureFeatures).FirstOrDefault();
