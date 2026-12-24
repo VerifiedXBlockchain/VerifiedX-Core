@@ -25,7 +25,7 @@ namespace VerifiedXCore.Bitcoin.Services
 
         private const int FeeRate = 10;                          // sat/vB default for the S3C withdrawal
         private const int CeremonyPollSeconds = 5;
-        private const int CeremonyMaxSeconds = 600;              // ~10 min DKG ceiling
+        private const int CeremonyMaxSeconds = 600;              // ~10 min without progress in the DKG
         private const int ContractFreePollSeconds = 15;
         private const int ContractFreeMaxSeconds = 1800;         // ~30 min wait for the §0 slot
         private const int BtcArrivalPollSeconds = 45;            // dedicated poll (§12.4)
@@ -47,6 +47,9 @@ namespace VerifiedXCore.Bitcoin.Services
         internal static Func<long> RequestClock = () => TimeUtil.GetTime();
         /// <summary>How often the run asks whether its withdrawal request is mined (tests shorten it).</summary>
         internal static TimeSpan RequestPoll = TimeSpan.FromSeconds(CeremonyPollSeconds);
+        /// <summary>The clock a companion's ceremony is timed against, and how often it is asked after (tests move and shorten them).</summary>
+        internal static Func<long> CeremonyClock = () => TimeUtil.GetTime();
+        internal static TimeSpan CeremonyPoll = TimeSpan.FromSeconds(CeremonyPollSeconds);
         /// <summary>How often the run looks for the withdrawal's coin at the companion (tests shorten it).</summary>
         internal static int BtcArrivalPoll = BtcArrivalPollSeconds;
 
@@ -290,6 +293,23 @@ namespace VerifiedXCore.Bitcoin.Services
                 ?? linked.FirstOrDefault(c => states[c] == CompanionState.Pending);
         }
 
+        /// <summary>
+        /// Waits for a companion's ceremony held here: true once it completes, false once it fails (or is not held), null once
+        /// <see cref="CeremonyMaxSeconds"/> pass without progress in it. Counted from its last progress, not its start: a
+        /// ceremony that drops a stalling validator and runs again goes on past the limit while it still progresses.
+        /// </summary>
+        internal static async Task<bool?> WaitForCeremony(string ceremonyId)
+        {
+            while (true)
+            {
+                var ceremony = VBTCController.HeldCeremony(ceremonyId);
+                if (ceremony == null || ceremony.Status == CeremonyStatus.Failed || ceremony.Status == CeremonyStatus.TimedOut) return false;
+                if (ceremony.Status == CeremonyStatus.Completed) return true;
+                if (CeremonyClock() - ceremony.LastActiveAt() >= CeremonyMaxSeconds) return null;
+                await Task.Delay(CeremonyPoll);
+            }
+        }
+
         // §12.2: create a public companion linked to the S3C contract via the live ceremony path
         // (forcePublic so the DKG uses the public pool even on an S3C-configured node).
         private static async Task<(string scUID, string depositAddress, string? txHash)?> CreateCompanion(string requester, string s3cUID)
@@ -303,18 +323,10 @@ namespace VerifiedXCore.Bitcoin.Services
                 var ceremonyId = initObj["CeremonyId"]?.ToObject<string>();
                 if (string.IsNullOrEmpty(ceremonyId)) return null;
 
-                // Poll the shared in-memory ceremony state until completion.
-                var waited = 0;
-                while (waited < CeremonyMaxSeconds)
-                {
-                    var statusJson = VBTCController.GetCeremonyStatusStatic(ceremonyId);
-                    var status = JObject.Parse(statusJson)["Status"]?.ToObject<string>();
-                    if (status == "Completed") break;
-                    if (status == "Failed" || status == "TimedOut") return null;
-                    await Task.Delay(TimeSpan.FromSeconds(CeremonyPollSeconds));
-                    waited += CeremonyPollSeconds;
-                }
-                if (waited >= CeremonyMaxSeconds)
+                // Wait on the shared in-memory ceremony state until completion.
+                var finished = await WaitForCeremony(ceremonyId);
+                if (finished == false) return null;
+                if (finished == null)
                 {
                     await controller.CancelCeremony(ceremonyId, requester); // no longer waited for: it pays no priority fee from here
                     return null;
