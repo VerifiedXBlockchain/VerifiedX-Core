@@ -2974,14 +2974,20 @@ namespace VerifiedXCore.Services
         public static bool OverTransactionCap(int transactionCount, long height) =>
             height >= Globals.BlockTransactionCapHeight && transactionCount > Globals.MaxTransactionsPerBlock;
 
+        /// <summary>Whether a block with these transactions at <paramref name="height"/> carries more than a block may: transactions, or withdrawals (<see cref="BlockWithdrawalCap"/>).</summary>
+        public static bool OverTransactionCap(ICollection<Transaction> transactions, long height) =>
+            OverTransactionCap(transactions.Count, height) || BlockWithdrawalCap.Over(transactions, height);
+
         /// <summary>
         /// What a producer may put after its coinbase in a block at <paramref name="height"/>: below the cap height
         /// everything, from it no more than the cap leaves room for, in the order given. The priority lane
         /// (MempoolSizeUtility.InPriorityLane) is counted first, so the cap does not cut it by where its sender sorts. A
-        /// sender with a transaction cut has its later ones cut too, so no sender is left with a gap.
+        /// sender with a transaction cut has its later ones cut too, so no sender is left with a gap. Of withdrawals no more
+        /// than a block may carry are taken first (<see cref="BlockWithdrawalCap.Within"/>).
         /// </summary>
         public static List<Transaction> WithinTransactionCap(List<Transaction> afterCoinbase, int alreadyInBlock, long height)
         {
+            afterCoinbase = BlockWithdrawalCap.Within(afterCoinbase, height);
             var room = Math.Max(0, Globals.MaxTransactionsPerBlock - alreadyInBlock);
             if (height < Globals.BlockTransactionCapHeight || afterCoinbase.Count <= room)
                 return afterCoinbase;
@@ -3005,7 +3011,7 @@ namespace VerifiedXCore.Services
         /// null when there is none to hold back: the Bitcoin attestation's transactions share one sender name and carry no
         /// nonce, and so do the ZK-authorized private ones (Privacy.PrivateTransactionTypes.CutSender). Node-local.
         /// </summary>
-        private static string? ProposalCutSender(Transaction tx) =>
+        internal static string? ProposalCutSender(Transaction tx) =>
             VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType)
             || VerifiedXCore.Privacy.PrivateTransactionTypes.CutSender(tx) == null && VerifiedXCore.Privacy.PrivateTransactionTypes.IsZkAuthorizedPrivate(tx.TransactionType)
                 ? null
