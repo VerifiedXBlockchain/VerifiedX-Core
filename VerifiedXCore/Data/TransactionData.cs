@@ -818,6 +818,10 @@ namespace VerifiedXCore.Data
         /// A sender's later transactions stay behind its earlier ones, and the
         /// priority lane keeps its place. Producer-local: no block's validity changes.
         /// </summary>
+        /// <summary>Whether <paramref name="tx"/> may read contract code at <paramref name="height"/>: from its facts when they were read for that height.</summary>
+        private static bool MayReadCodeAt(Transaction tx, long height) =>
+            CandidateFacts.Of(tx) is { } facts && facts.ReadAt == height ? facts.MayReadCode : LedgerIntegrityRules.MayReadContractCode(tx, height);
+
         internal static List<Transaction> BestPaidReadsFirst(List<Transaction> txs, long height)
         {
             if (height < Globals.ContractBlockReadBudgetHeight) return txs;
@@ -826,7 +830,7 @@ namespace VerifiedXCore.Data
             {
                 var price = 0d;
                 var sender = tx.FromAddress ?? "";
-                if (!MempoolSizeUtility.InPriorityLane(tx) && LedgerIntegrityRules.MayReadContractCode(tx, height))
+                if (!MempoolSizeUtility.InPriorityLane(tx) && MayReadCodeAt(tx, height))
                 {
                     const double unknown = 1e15, last = 1e18; // more than any units for any fee
                     price = VerifiedXCore.Trillium.ContractAdmissionReads.BlockUnitsOf(tx.Hash) is { } units ? Math.Min(units / (double)Math.Max(tx.Fee, 0.000001M), unknown) : unknown;
