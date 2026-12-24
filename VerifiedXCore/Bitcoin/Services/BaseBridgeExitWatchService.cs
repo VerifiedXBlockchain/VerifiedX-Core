@@ -945,13 +945,14 @@ namespace VerifiedXCore.Bitcoin.Services
             return (tip, finalThrough);
         }
 
-        /// <summary>Which of <paramref name="burnIds"/> the chain has refunded, as VBTCBridgeRefundState.IsBurnRefunded judges each, with the block that holds each refund (the higher of its own and its write height), the refunds read once.</summary>
+        /// <summary>Which of <paramref name="burnIds"/> the chain has refunded, as VBTCBridgeRefundState.IsBurnRefunded judges each, with the block that holds each refund (the higher of its own and its write height), their refunds asked for once.</summary>
         private static Dictionary<string, long> RefundedAmong(IReadOnlyCollection<string> burnIds)
         {
             var refunded = new Dictionary<string, long>(StringComparer.Ordinal);
             try
             {
-                var refunds = VBTCBridgeRefundState.GetCollection().FindAll()
+                var asked = burnIds.Select(VBTCBridgeConsumedBurn.Normalize).Where(n => n.Length > 0).Distinct(StringComparer.Ordinal).ToArray();
+                var refunds = BridgeBurnIndex.RecordsNaming(VBTCBridgeRefundState.GetCollection(), VBTCBridgeRefundState.BurnField, asked)
                     .Where(r => r.RefundId == r.BaseBurnTxHash)
                     .Select(r => (Id: VBTCBridgeConsumedBurn.Normalize(r.BaseBurnTxHash), At: Math.Max(r.VfxHeight, r.LastModifiedHeight))).ToList();
                 foreach (var id in burnIds)
