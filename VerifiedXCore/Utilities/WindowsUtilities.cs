@@ -56,21 +56,32 @@ namespace VerifiedXCore.Utilities
             }
         }
 
+        /// <summary>
+        /// Starts the node again: with the user's VFX-Restart variable set, the new process waits until this one no longer holds
+        /// its port (Program.Main). Throws, with the variable cleared, when it could not be started.
+        /// </summary>
+        private static void StartNext()
+        {
+            var path = Path.Combine(Path.GetDirectoryName(Assembly.GetEntryAssembly()!.Location)!, "VerifiedXCore.exe");
+            NodeShutdown.SetRestartVariable("1");
+            try { if (Process.Start(new ProcessStartInfo(path)) == null) throw new InvalidOperationException($"{path} did not start"); }
+            catch
+            {
+                NodeShutdown.SetRestartVariable(null);
+                throw;
+            }
+        }
+
         public static async Task ClientRestart()
         {
             var shutDownDelay = Task.Delay(2000);
             LogUtility.Log("Send exit has been called. Closing Wallet.", "WindowsUtilities.ClientRestart()");
+            var timers = Globals.StopAllTimers;
             Globals.StopAllTimers = true;
             await shutDownDelay;
             await BaseCommandServices.ConsensusNodeInfo();
-            await NodeShutdown.ExitAsync(0, "restart", () =>
-            {
-                Environment.SetEnvironmentVariable("VFX-Restart", "1", EnvironmentVariableTarget.User);
-                var exeLocation = Path.GetDirectoryName(Assembly.GetEntryAssembly().Location);   
-                var path = exeLocation + @"VerifiedXCore.exe";
-                ProcessStartInfo info = new ProcessStartInfo(path);
-                Process.Start(info);
-            });
+            await NodeShutdown.ExitAsync(0, "restart", StartNext);
+            Globals.StopAllTimers = timers; // still here: the restart could not be started
         }
 
         public static async Task AdjAutoRestart()
@@ -95,19 +106,12 @@ namespace VerifiedXCore.Utilities
                         {
                             var shutDownDelay = Task.Delay(2000);
                             LogUtility.Log("Send exit has been called. Closing Wallet.", "WindowsUtilities.AdjAutoRestart()");
+                            var timers = Globals.StopAllTimers;
                             Globals.StopAllTimers = true;
                             await shutDownDelay;
                             await BaseCommandServices.ConsensusNodeInfo();
-                            await NodeShutdown.ExitAsync(0, "restart", () =>
-                            {
-
-                                Environment.SetEnvironmentVariable("VFX-Restart", "1", EnvironmentVariableTarget.User);
-                                var exeLocation = Path.GetDirectoryName(Assembly.GetEntryAssembly().Location);
-
-                                var path = exeLocation + @"VerifiedXCore.exe";
-                                ProcessStartInfo info = new ProcessStartInfo(path);
-                                Process.Start(info);
-                            });
+                            await NodeShutdown.ExitAsync(0, "restart", StartNext);
+                            Globals.StopAllTimers = timers; // still here: the restart could not be started
                         }
                     }
                     finally

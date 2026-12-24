@@ -567,6 +567,7 @@ namespace VerifiedXCore.Data
 		}
 	public static async Task UpdateLocalBalance(string address, decimal amount)
         {
+		using var step = VerifiedXCore.Services.NodeShutdown.BeginSendStep(null);
 		var accountList = GetAccounts();
 		var localAccount = accountList.FindOne(x => x.Address == address);
 		

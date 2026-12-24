@@ -2260,7 +2260,7 @@ namespace VerifiedXCore.Controllers
             Globals.StopAllTimers = true;
             await delay;
             await NodeShutdown.ExitAsync(99, "SetRestartAndExit",
-                () => Environment.SetEnvironmentVariable("VFX-Restart", "1", EnvironmentVariableTarget.User));
+                () => NodeShutdown.SetRestartVariable("1"));
         }
 
         [HttpGet("SendExitComplete")]

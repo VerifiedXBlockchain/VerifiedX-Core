@@ -57,6 +57,7 @@ namespace VerifiedXCore.Data
         }
         public static async Task AddTxToWallet(Transaction transaction, bool subtract = false)
         {
+            using var step = VerifiedXCore.Services.NodeShutdown.BeginSendStep(transaction.Hash);
             var txs = GetAll();
             var txCheck = txs.FindOne(x => x.Hash == transaction.Hash);
             if(txCheck== null)
@@ -378,6 +379,7 @@ namespace VerifiedXCore.Data
         /// one put in the pool while this one was being built and checked keeps the nonce.</param>
         public static async Task<bool> AddToPool(Transaction transaction, bool oneWaitingPerSender = false)
         {
+            using var step = VerifiedXCore.Services.NodeShutdown.BeginSendStep(transaction.Hash);
             var TransactionPool = GetPool();
 
             // A block is built only from rated transactions (MempoolSizeUtility). A peer rates what it receives; the

@@ -22,13 +22,17 @@ namespace VerifiedXCore.Services
         internal static TimeSpan OwnProofsWait = TimeSpan.FromSeconds(30);
         /// <summary>Test seam: how the process ends.</summary>
         internal static Action<int> EndProcess = Environment.Exit;
+        /// <summary>Test seam: sets or clears the user's VFX-Restart variable, which has the next start wait for this process to end.</summary>
+        internal static Action<string?> SetRestartVariable = value => Environment.SetEnvironmentVariable("VFX-Restart", value, EnvironmentVariableTarget.User);
         /// <summary>Test seam: runs once the state is at rest, before the first store is closed.</summary>
         internal static Action? BeforeStoresCloseForTests;
 
         private static readonly object Gate = new();
+        private static Task<bool>? _exit;
         private static Task<bool>? _closing;
         private static bool _stopping;
         private static int _stateWork;
+        private static readonly AsyncLocal<StateWork?> WorkOfThisFlow = new();
         /// <summary>0: not decided; 1: the stores are closed and the mark is being written; 2: given up, the mark stays unset.</summary>
         private static int _verdict;
         private static readonly List<PosixSignalRegistration> Signals = new();
@@ -37,48 +41,149 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// For the length of a rollback, a restore or a rebuild: an exit waits for it to end. Null once the node is on its way
-        /// out: the work must then not begin. Work inside work that is already under way (a restore a rollback falls back to)
-        /// is always let in, so that what has begun can finish.
+        /// out: the work must then not begin. Only a step of work already under way (the restore a rollback falls back to,
+        /// called by it) is still let in, so that what has begun can finish; work of any other caller is not.
         /// </summary>
         internal static IDisposable? BeginStateWork()
         {
             lock (Gate)
             {
-                if (_stopping && _stateWork == 0) return null;
+                var outer = WorkOfThisFlow.Value;
+                if (_stopping && outer is not { Ended: false }) return null;
                 _stateWork++;
-                return new StateWork();
+                return WorkOfThisFlow.Value = new StateWork(outer);      // flows to what this caller calls, not to others
             }
         }
 
         private sealed class StateWork : IDisposable
         {
-            private int _ended;
+            private readonly StateWork? _outer;
+            public bool Ended { get; private set; }
+            public StateWork(StateWork? outer) => _outer = outer;
             public void Dispose()
             {
-                if (Interlocked.Exchange(ref _ended, 1) != 0) return;
-                lock (Gate) _stateWork--;
+                lock (Gate)
+                {
+                    if (Ended) return;
+                    Ended = true;
+                    if (_stateWork > 0) _stateWork--;
+                }
+                if (ReferenceEquals(WorkOfThisFlow.Value, this)) WorkOfThisFlow.Value = _outer;
+            }
+        }
+
+        /// <summary>The node is on its way out: long work that can be taken up again later stops where it is.</summary>
+        internal static bool Stopping { get { lock (Gate) return _stopping; } }
+
+        // ── Sending a transaction of this node's own ────────────────────────────────────────────
+
+        /// <summary>
+        /// A send of this node's own transaction is a few writes one after another in two stores (the mempool, the wallet's
+        /// record and balance), made by many callers in either order. How long none may have been made before an exit takes
+        /// the sends under way as finished.
+        /// </summary>
+        internal static TimeSpan QuietAfterSends = TimeSpan.FromMilliseconds(500);
+        private static readonly HashSet<string> SendsBegun = new(StringComparer.Ordinal);
+        private static readonly Queue<string> SendsBegunInOrder = new();     // the last ten thousand are remembered
+        private static bool _sendsRefused;
+        private static bool _sendsOver;
+        private static int _sendSteps;
+        private static long _lastSendStep;
+
+        /// <summary>
+        /// For one write of a send. On the way out the first write of a transaction is refused by a throw, so that its sender
+        /// is told it was not sent and nothing of it is written; the later writes of one already begun go on. Once the stores
+        /// are being closed those throw too: the sender is told that it was recorded in part. <paramref name="hash"/>: null
+        /// for a write that is never the first (the balance).
+        /// </summary>
+        internal static IDisposable BeginSendStep(string? hash)
+        {
+            lock (Gate)
+            {
+                if (_sendsOver) throw new InvalidOperationException("The node is closing: the transaction was not recorded in full by this wallet.");
+                if (_sendsRefused && hash != null && !SendsBegun.Contains(hash)) throw new InvalidOperationException("The node is closing: the transaction was not sent.");
+                if (hash != null && SendsBegun.Add(hash))
+                {
+                    SendsBegunInOrder.Enqueue(hash);
+                    if (SendsBegunInOrder.Count > 10_000) SendsBegun.Remove(SendsBegunInOrder.Dequeue());
+                }
+                _sendSteps++;
+                return new SendStep();
+            }
+        }
+
+        private sealed class SendStep : IDisposable
+        {
+            private bool _ended;
+            public void Dispose()
+            {
+                lock (Gate)
+                {
+                    if (_ended) return;
+                    _ended = true;
+                    if (_sendSteps > 0) _sendSteps--;
+                    _lastSendStep = Environment.TickCount64;
+                }
+            }
+        }
+
+        /// <summary>Lets no new send begin and waits until those under way have made their last write.</summary>
+        private static async Task<bool> EndSendsAsync(Func<TimeSpan> left)
+        {
+            lock (Gate) _sendsRefused = true;
+            while (true)
+            {
+                lock (Gate)
+                    if (_sendSteps == 0 && Environment.TickCount64 - _lastSendStep >= QuietAfterSends.TotalMilliseconds) { _sendsOver = true; return true; }
+                if (left() == TimeSpan.Zero) return false;
+                await Task.Delay(20);
             }
         }
 
         // ── The way out ─────────────────────────────────────────────────────────────────────────
 
         /// <summary>
-        /// Closes the node (<see cref="CloseAsync"/>) and ends the process with <paramref name="code"/>.
-        /// <paramref name="beforeEnd"/> runs in between, when the stores are closed (it starts the next process on a restart).
+        /// Closes the node (<see cref="CloseAsync"/>) and ends the process with <paramref name="code"/>. The first exit asked
+        /// for is the one that happens, with its code and its <paramref name="restart"/>: one asked for meanwhile waits for it.
+        /// <paramref name="restart"/> starts the next process, which waits for this one to end. It runs first, while nothing
+        /// is closed yet: when it throws the node goes on, and this returns.
         /// </summary>
-        public static async Task ExitAsync(int code, string why, Action? beforeEnd = null)
+        public static async Task ExitAsync(int code, string why, Action? restart = null)
         {
+            while (true)
+            {
+                Task<bool> exit;
+                bool own;
+                lock (Gate)
+                {
+                    own = _exit == null;
+                    exit = _exit ??= Task.Run(() => ExitOnceAsync(code, why, restart));
+                }
+                if (await exit || own) return;        // a restart that could not begin was no exit: another caller's own is next
+                lock (Gate) if (ReferenceEquals(_exit, exit)) _exit = null;
+            }
+        }
+
+        private static async Task<bool> ExitOnceAsync(int code, string why, Action? restart)
+        {
+            try { restart?.Invoke(); }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"The next process could not be started ({ex.Message}); the node goes on.", "NodeShutdown.ExitAsync()");
+                try { Console.WriteLine($"The restart could not be started ({ex.Message}). The node goes on."); } catch { }
+                lock (Gate) _exit = null;
+                return false;
+            }
             await CloseAsync(why);
-            try { beforeEnd?.Invoke(); }
-            catch (Exception ex) { ErrorLogUtility.LogError($"The step before the exit failed: {ex.Message}", "NodeShutdown.ExitAsync()"); }
             EndProcess(code);
+            return true;
         }
 
         /// <summary>
         /// Brings the state to rest, closes every store and marks the shutdown clean. Whether it was: false leaves the mark
-        /// unset. Asked for again (a signal while the exit command runs), it is the same close.
+        /// unset. Asked for again, it is the same close.
         /// </summary>
-        public static Task<bool> CloseAsync(string why)
+        internal static Task<bool> CloseAsync(string why)
         {
             lock (Gate) return _closing ??= Task.Run(() => CloseOnceAsync(why));
         }
@@ -107,6 +212,10 @@ namespace VerifiedXCore.Services
                 // Held to the end of the process: the block under way is stored and applied in full, and no other begins.
                 if (!await BlockValidatorService.ValidateBlockSemaphore.WaitAsync(Left()))
                     return NotClean("the block being applied was not finished in time");
+                // A block whose write landed although the store reported it failed is stored and not applied.
+                if (Settings.StartRecorded && BlockchainData.GetHeight() is var stored && stored > (Globals.LastBlock?.Height ?? -1))
+                    return NotClean($"block {stored} is stored and its state was not applied");
+                if (!await EndSendsAsync(Left)) return NotClean("a transaction being sent was not recorded in time");
                 BeforeStoresCloseForTests?.Invoke();
 
                 var stores = Task.Factory.StartNew(() => CloseStores(Left()), TaskCreationOptions.LongRunning);
@@ -184,7 +293,14 @@ namespace VerifiedXCore.Services
         /// <summary>Tests: as before any exit was asked for. The block lock an exit took is given back.</summary>
         internal static void ResetForTests()
         {
-            lock (Gate) { _closing = null; _stopping = false; _stateWork = 0; }
+            lock (Gate)
+            {
+                (_exit, _closing) = (null, null);
+                (_stopping, _sendsRefused, _sendsOver) = (false, false, false);
+                (_stateWork, _sendSteps) = (0, 0);
+                SendsBegun.Clear();
+                SendsBegunInOrder.Clear();
+            }
             Volatile.Write(ref _verdict, 0);
             if (BlockValidatorService.ValidateBlockSemaphore.CurrentCount == 0) BlockValidatorService.ValidateBlockSemaphore.Release();
             DbBackgroundWork.ReopenForTests();

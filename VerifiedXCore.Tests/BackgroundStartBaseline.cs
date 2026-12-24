@@ -66,7 +66,7 @@ namespace VerifiedXCore.Tests
             ["Services/MembershipHistorySwitch.cs"] = 1,
             ["Services/MonitorLoop.cs"] = 1,
             ["Services/MonitoringService.cs"] = 1,
-            ["Services/NodeShutdown.cs"] = 3, // the close itself: the exit, the thread that closes the stores, and a signal that asks for it
+            ["Services/NodeShutdown.cs"] = 4, // the close itself: the exit, the close it waits for, the thread that closes the stores, and a signal that asks for it
             ["Services/PortCheckCacheService.cs"] = 1,
             ["Services/SeatNotices.cs"] = 1,
             ["Services/StartupService.cs"] = 8,

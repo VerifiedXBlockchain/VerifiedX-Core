@@ -14,6 +14,7 @@ using VerifiedXCore.Models;
 using VerifiedXCore.Services;
 using VerifiedXCore.Utilities;
 using Xunit;
+using VBTCWithdrawalStoreRebuildService = VerifiedXCore.Bitcoin.Services.VBTCWithdrawalStoreRebuildService;
 using VfxTx = VerifiedXCore.Models.Transaction;
 
 namespace VerifiedXCore.Tests
@@ -31,6 +32,9 @@ namespace VerifiedXCore.Tests
         private readonly TimeSpan _priorLimit = NodeShutdown.Limit;
         private readonly Action<int> _priorEnd = NodeShutdown.EndProcess;
         private readonly TaskCompletionSource<int> _ended = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly Action<string?> _priorRestartVariable = NodeShutdown.SetRestartVariable;
+        private readonly TimeSpan _priorQuiet = NodeShutdown.QuietAfterSends;
+        private readonly List<string?> _restartVariable = new();
         private bool _markAtTheEnd;
         private string _filesAtTheEnd = "";
 
@@ -39,7 +43,8 @@ namespace VerifiedXCore.Tests
             NodeShutdown.ResetForTests();
             // The process ends here: what is on disk at that moment is all the next start has.
             NodeShutdown.EndProcess = code => { _filesAtTheEnd = CopyOfTheFiles(); _ended.TrySetResult(code); };
-            Settings.InitiateStartupUpdate().GetAwaiter().GetResult();
+            NodeShutdown.SetRestartVariable = value => { lock (_restartVariable) _restartVariable.Add(value); };   // never the user's own
+            Assert.True(Settings.RecordStartAsync().GetAwaiter().GetResult());
             Assert.False(Settings.GetSettings()!.CorrectShutdown);
         }
 
@@ -49,6 +54,9 @@ namespace VerifiedXCore.Tests
             NodeShutdown.BeforeStoresCloseForTests = null;
             NodeShutdown.EndProcess = _priorEnd;
             NodeShutdown.Limit = _priorLimit;
+            NodeShutdown.SetRestartVariable = _priorRestartVariable;
+            NodeShutdown.QuietAfterSends = _priorQuiet;
+            VBTCWithdrawalStoreRebuildService.BlockScannedForTests = null;
             NodeShutdown.ResetForTests();
             Globals.StopAllTimers = _priorTimers;
             base.Dispose();
@@ -137,6 +145,10 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        /// <summary>
+        /// The same result on every way out. The commands and the API waited for a block's state before too, and closed no
+        /// store; a signal was not handled at all. The signals are given to the handler here, not raised.
+        /// </summary>
         [Theory]
         [InlineData("exit command", 0)]
         [InlineData("API exit", 99)]
@@ -159,13 +171,14 @@ namespace VerifiedXCore.Tests
             Assert.Equal(code, await Ended());
             Assert.True(await applying);
             Assert.True(_markAtTheEnd);
+            Assert.Equal(way == "API restart" ? new[] { "1" } : Array.Empty<string?>(), _restartVariable);
             Assert.Equal(1M, ReceivedIn(_filesAtTheEnd));                                         // the block's state is on disk with it
             Assert.Equal(block.Hash, FromFiles(_filesAtTheEnd, DbContext.RSRV_DB_NAME, db => db.GetCollection(DbContext.RSRV_BLOCKS).FindOne(BsonExpression.Create("Height = @0", block.Height))["Hash"].AsString));
             await leaving;
         }
 
         [Fact]
-        public async Task ABlockThatDoesNotFinishInTime_LeavesTheMarkUnset_AndNoBlockBeginsOnTheWayOut()
+        public async Task ABlockThatDoesNotFinishInTime_LeavesTheMarkUnset()
         {
             NodeShutdown.Limit = TimeSpan.FromSeconds(1);
             using var go = new ManualResetEventSlim();
@@ -194,6 +207,22 @@ namespace VerifiedXCore.Tests
             Assert.False(late!.IsCompleted);
             Assert.Equal(0M, ReceivedIn(_filesAtTheEnd));
             Assert.Null(FromFiles(_filesAtTheEnd, DbContext.RSRV_DB_NAME, db => db.GetCollection(DbContext.RSRV_BLOCKS).FindOne(BsonExpression.Create("Height = @0", block.Height))));
+
+            // It would have waited to the end of the process. Here it is let go, with the stores open again, and is over before the test is.
+            DbContext.Initialize();
+            NodeShutdown.ResetForTests();
+            Assert.Same(late, await Task.WhenAny(late, Task.Delay(TimeSpan.FromSeconds(30))));
+        }
+
+        /// <summary>A store can report a write that landed as failed; the block is then stored and its state is not applied.</summary>
+        [Fact]
+        public async Task ABlockStoredAndNotApplied_LeavesTheMarkUnset()
+        {
+            await Start();
+            BlockchainData.GetBlocks().Insert(NextBlock(null, null, Transfer()));
+            await NodeShutdown.ExitAsync(0, "test");
+            await Ended();
+            Assert.False(_markAtTheEnd);
         }
 
         // ── Stores that do not close as they should ──────────────────────────────────────────────
@@ -235,7 +264,7 @@ namespace VerifiedXCore.Tests
         {
             var release = HoldTheLogWriter(DbContext.DB_AccountStateTrei);
             Pay(7M);
-            _ = Task.Run(async () => { await Task.Delay(400); release(); });
+            NodeShutdown.BeforeStoresCloseForTests = () => _ = Task.Run(async () => { await Task.Delay(400); release(); });   // late, once the close has begun
             await NodeShutdown.ExitAsync(0, "test");
             await Ended();
             Assert.Equal(7M, ReceivedIn(_filesAtTheEnd));
@@ -298,7 +327,11 @@ namespace VerifiedXCore.Tests
             Assert.NotNull(work);
             var leaving = NodeShutdown.ExitAsync(0, "test");
             Assert.NotSame(_ended.Task, await Task.WhenAny(_ended.Task, Task.Delay(1000)));
+            Assert.True(NodeShutdown.Stopping);
             using (var inside = NodeShutdown.BeginStateWork()) Assert.NotNull(inside);      // what has begun may go on to its next step
+            Task<IDisposable?> unrelated;
+            using (ExecutionContext.SuppressFlow()) unrelated = Task.Run(() => NodeShutdown.BeginStateWork());
+            Assert.Null(await unrelated);                                                    // another caller's work may not begin beside it
             work!.Dispose();
             await leaving;
             await Ended();
@@ -321,18 +354,158 @@ namespace VerifiedXCore.Tests
             Assert.False(_markAtTheEnd);
         }
 
-        // ── The mark ────────────────────────────────────────────────────────────────────────────
+        /// <summary>The rebuild is inside the background gate and waits for the block lock, which the exit holds for good.</summary>
+        [Fact]
+        public async Task AWithdrawalStoreRebuildThatWaitsForTheBlockLock_GivesWayToTheExit()
+        {
+            await Start();
+            NodeShutdown.Limit = TimeSpan.FromSeconds(10);
+            Task<VBTCWithdrawalStoreRebuildService.RebuildResult>? rebuild = null;
+            NodeShutdown.BeforeStoresCloseForTests = () =>
+            {
+                rebuild = Task.Run(() => VBTCWithdrawalStoreRebuildService.RebuildFromChainAsync("test"));
+                Assert.True(SpinWait.SpinUntil(() => DbBackgroundWork.InsideForTests > 0, 10_000));
+            };
+            await NodeShutdown.ExitAsync(0, "test");
+            await Ended();
+            Assert.True(_markAtTheEnd);
+            Assert.Contains("nothing was changed", (await rebuild!).Message);
+        }
+
+        /// <summary>The rebuild holds the block lock for the length of its scan, which the exit needs.</summary>
+        [Fact]
+        public async Task AWithdrawalStoreRebuildInItsScan_StopsForTheExit()
+        {
+            await Start();
+            Assert.True(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null, Transfer())), false));
+            using var scanning = new ManualResetEventSlim();
+            VBTCWithdrawalStoreRebuildService.BlockScannedForTests = _ =>
+            {
+                scanning.Set();
+                Assert.True(SpinWait.SpinUntil(() => NodeShutdown.Stopping, 10_000));
+            };
+            var rebuild = Task.Run(() => VBTCWithdrawalStoreRebuildService.RebuildFromChainAsync("test"));
+            Assert.True(scanning.Wait(10_000));
+            await NodeShutdown.ExitAsync(0, "test");
+            await Ended();
+            Assert.True(_markAtTheEnd);
+            Assert.Contains("the stores are closing", (await rebuild).Message);
+        }
+
+        // ── A transaction of this node's own being sent ─────────────────────────────────────────
 
         [Fact]
-        public void TheStartOfARun_IsOnDisk_WhenItHasBeenRecorded()
+        public async Task ASendUnderWay_IsRecordedInFull_AndANewOneIsRefused_WithNothingOfItWritten()
+        {
+            await Start();
+            NodeShutdown.QuietAfterSends = TimeSpan.FromSeconds(2);
+            var (sent, refused) = (Transfer(), Transfer());
+            refused.Hash += "x";
+            Assert.True(await TransactionData.AddToPool(sent));
+
+            var leaving = NodeShutdown.ExitAsync(0, "test");
+            Assert.True(SpinWait.SpinUntil(() =>
+            {
+                try { NodeShutdown.BeginSendStep("probe" + Guid.NewGuid()).Dispose(); return false; }
+                catch (InvalidOperationException) { return true; }
+            }, 10_000));
+            Assert.Contains("was not sent", (await Assert.ThrowsAsync<InvalidOperationException>(() => TransactionData.AddToPool(refused))).Message);
+            Assert.Contains("was not sent", (await Assert.ThrowsAsync<InvalidOperationException>(() => TransactionData.AddTxToWallet(refused, true))).Message);
+            Assert.False(_ended.Task.IsCompleted);
+            await TransactionData.AddTxToWallet(sent, true);        // between the two writes the exit had begun
+            await leaving;
+            await Ended();
+
+            Assert.True(_markAtTheEnd);
+            bool Has(string file, string collection, string hash) => FromFiles(_filesAtTheEnd, file, db => db.GetCollection(collection).Exists(BsonExpression.Create("Hash = @0", hash)));
+            Assert.True(Has(DbContext.RSRV_DB_MEMPOOL, DbContext.RSRV_TRANSACTION_POOL, sent.Hash));
+            Assert.True(Has(DbContext.RSRV_DB_WALLET_NAME, DbContext.RSRV_TRANSACTIONS, sent.Hash));
+            Assert.False(Has(DbContext.RSRV_DB_MEMPOOL, DbContext.RSRV_TRANSACTION_POOL, refused.Hash));
+            Assert.False(Has(DbContext.RSRV_DB_WALLET_NAME, DbContext.RSRV_TRANSACTIONS, refused.Hash));
+            // One that comes later still is not told that all went well.
+            Assert.Contains("not recorded in full", (await Assert.ThrowsAsync<InvalidOperationException>(() => TransactionData.AddTxToWallet(sent, true))).Message);
+        }
+
+        // ── One exit, and a restart ─────────────────────────────────────────────────────────────
+
+        [Fact]
+        public async Task ARestartWhoseNextProcessCannotBeStarted_LeavesTheNodeRunning()
+        {
+            await NodeShutdown.ExitAsync(0, "restart", () => throw new System.ComponentModel.Win32Exception(2));
+            Assert.False(_ended.Task.IsCompleted);
+            Assert.False(NodeShutdown.Stopping);
+            Pay(7M);                                                 // the stores are open, and take a write
+            Assert.Equal(7M, StateData.GetSpecificAccountStateTrei(_receiver.Address)!.Balance);
+
+            await NodeShutdown.ExitAsync(5, "test");                 // and it can still be closed
+            Assert.Equal(5, await Ended());
+            Assert.True(_markAtTheEnd);
+            Assert.Equal(7M, ReceivedIn(_filesAtTheEnd));
+        }
+
+        [Fact]
+        public async Task OfSeveralExitsAskedForAtOnce_TheFirstOneHappens_WithItsCodeAndItsRestart()
+        {
+            var codes = new List<int>();
+            var end = NodeShutdown.EndProcess;
+            NodeShutdown.EndProcess = code => { lock (codes) codes.Add(code); end(code); };
+            var restarts = new List<string>();
+            using var begun = new ManualResetEventSlim();
+            using var go = new ManualResetEventSlim();
+            var first = NodeShutdown.ExitAsync(99, "first", () => { restarts.Add("first"); Assert.NotNull(Settings.GetSettings()); begun.Set(); go.Wait(); });
+            Assert.True(begun.Wait(10_000));
+            var others = Enumerable.Range(0, 5).Select(i => Task.Run(() => NodeShutdown.ExitAsync(i, "other", () => { lock (restarts) restarts.Add("other"); }))).ToList();
+            await Task.Delay(200);
+            go.Set();
+            await Task.WhenAll(others.Append(first));
+            Assert.Equal(99, await Ended());
+            Assert.Equal(new[] { 99 }, codes);
+            Assert.Equal(new[] { "first" }, restarts);
+            Assert.True(_markAtTheEnd);
+        }
+
+        // ── The mark ────────────────────────────────────────────────────────────────────────────
+
+        private static bool MarkedCleanOnDiskNow()
+        {
+            var files = CopyOfTheFiles();                        // a process that ends here
+            try { return MarkedClean(files); }
+            finally { Directory.Delete(files, true); }
+        }
+
+        /// <summary>The run before ended cleanly, and that is on disk.</summary>
+        private static void TheRunBeforeEndedCleanly()
         {
             var rec = Settings.GetSettings()!;
-            rec.CorrectShutdown = true;                          // the run before ended cleanly
-            Settings.GetSettingsDb()!.Update(rec);
-            Settings.InitiateStartupUpdate().GetAwaiter().GetResult();
-            var files = CopyOfTheFiles();                        // a process that ends here
-            try { Assert.False(MarkedClean(files)); }
-            finally { Directory.Delete(files, true); }
+            rec.CorrectShutdown = true;
+            rec.LastShutdown = DateTime.Now.AddMinutes(-5);      // not started again at once (the start waits then)
+            Assert.Null(DbContext.SaveOnDisk(DbContext.DB_Settings, () => Settings.GetSettingsDb()!.Update(rec)));
+            Settings.StartRecorded = false;
+            Assert.True(MarkedCleanOnDiskNow());
+        }
+
+        [Fact]
+        public async Task TheStartOfARun_IsRecordedOnlyOnceTheFileHoldsIt()
+        {
+            TheRunBeforeEndedCleanly();
+            var release = HoldTheLogWriter(DbContext.DB_Settings);
+            Assert.False(await Settings.RecordStartAsync());
+            Assert.False(Settings.StartRecorded);
+            Assert.True(MarkedCleanOnDiskNow());                 // a crash from here on would go unseen
+            release();
+            Assert.True(await Settings.RecordStartAsync());
+            Assert.False(MarkedCleanOnDiskNow());
+        }
+
+        [Fact]
+        public async Task ANodeWhoseStartCannotBeRecorded_DoesNotRun()
+        {
+            TheRunBeforeEndedCleanly();
+            var release = HoldTheLogWriter(DbContext.DB_Settings);
+            await StartupService.RunSettingChecks();
+            Assert.Equal(1, await Ended());
+            Assert.False(Settings.StartRecorded);
+            release();
         }
 
         [Fact]
@@ -352,6 +525,7 @@ namespace VerifiedXCore.Tests
             Assert.True(await first);
         }
 
+        /// <summary>The start read the mark this way before too: this shows that the new way out gives it one it takes, quickly.</summary>
         [Fact]
         public async Task ANormalStopAndStart_AsksForNoRestore_AndAnUncleanOneDoes()
         {
