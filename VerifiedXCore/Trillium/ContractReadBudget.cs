@@ -131,8 +131,21 @@ namespace VerifiedXCore.Trillium
                 : $"Reading the code counts more than {MaxUnits} units.");
         }
 
-        /// <summary>The call work of each run of the body being read (set by the rules before they read it).</summary>
-        internal long CallWorkPerRun { get; set; }
+        /// <summary>The call work of each run of the body being read: set by a reader before it reads it, or by <see cref="Reading"/>.</summary>
+        internal long CallWorkPerRun { get => _callWorkPerRun ?? 0; set => _callWorkPerRun = value; }
+
+        private long? _callWorkPerRun;
+
+        /// <summary>
+        /// The first code of a read is about to run (TrilliumRepl): where its reader did not say what its calls and slow built-ins can spend,
+        /// they are counted here, so no reader runs code whose calls count nothing.
+        /// </summary>
+        internal void Reading(global::Trillium.Syntax.CompilationUnitSyntax body)
+        {
+            if (_callWorkPerRun != null) return;
+            CallWorkPerRun = LedgerIntegrityRules.ContractCallWork(body, out var builtins).Work;
+            Builtins = builtins;
+        }
 
         /// <summary>The slow built-ins the body being read calls (set with <see cref="CallWorkPerRun"/>): each run counts what it can spend in them.</summary>
         internal LedgerIntegrityRules.BuiltinWork Builtins { get; set; }

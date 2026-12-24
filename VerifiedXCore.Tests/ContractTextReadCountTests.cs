@@ -1206,7 +1206,7 @@ function EvolveStateB() : string {{ return ""2|->n|->d|->|->|->x|->"" + Big }}
             finally { SmartContractMain.DecompileForTests = null; }
         }
 
-        /// <summary>Small contracts of the node's own kinds count little for what they return, and for what compiling them takes besides their compile work.</summary>
+        /// <summary>Small contracts of the node's own kinds count little for what they return, for what compiling them takes besides their compile work, and for the slow built-in a token calls.</summary>
         [Fact]
         public async Task TheNodesOwnContracts_CountLittleForWhatTheyReturn()
         {
@@ -1224,7 +1224,7 @@ function EvolveStateB() : string {{ return ""2|->n|->d|->|->|->x|->"" + Big }}
                 SmartContractMain.GenerateSmartContractInMemory(body);
                 var (all, rest) = (ContractReadUnits.Of(budget, 0).Counted(text: true), budget.OtherUnits);
                 Assert.False(budget.PastLimit);
-                Assert.True(rest * 5 <= all, $"{kind}: {rest} of {all}");
+                Assert.True(rest * 4 <= all, $"{kind}: {rest} of {all}");
             }
         }
 
@@ -1912,6 +1912,37 @@ let Marks = ""1" + string.Concat(Enumerable.Repeat("{*1}", 1_000)) + "\"");
                 Assert.Contains("{*22}{*22}", code);
                 var wide = Pack(NEW29_ContractCodeTests.Source(Evolving(1)).Replace("State = \"{*1}\"", "State = \"{*1" + new string(' ', 61) + "}\"")); // no state a contract has
                 Assert.False((await evolve(wide)).Done);
+            }
+        }
+
+        /// <summary>
+        /// The routes that evolve a contract count what its calls can spend in every run, as any other read does: they opened a budget of their
+        /// own and did not tell it, so calls and slow built-ins counted nothing.
+        /// </summary>
+        [Theory]
+        [InlineData("validateSig(\"m\", \"a\", \"s\")", 1, 40)]                                                  // 16,000 units each
+        [InlineData("Wide()", 1, 6_000)]                                                                          // 1,000 parts each
+        public async Task EvolvingAContract_CountsWhatItsCallsCanSpend(string call, int few, int many)
+        {
+            string Evolving(int calls) => Pack(@"var State = ""{*1}""
+function GetNFTFeatures() : string { return ""0"" }
+function EvolveStates() : int { return 3 }
+function GetCurrentEvolveState() : string { return State }
+function Change() : string
+{
+    State = ""{*2}""
+    return ""done""
+}
+function Evolve(state : int) : string { return Change() }
+function Devolve(state : int) : string { return Change() }
+function ChangeEvolveStateSpecific(state : int) : string { return Change() }
+function Wide() { " + string.Concat(Enumerable.Repeat("print(\"\")\n", 200)) + "}\nfunction Never() { " + string.Concat(Enumerable.Repeat(call + "\n", calls)) + "}");
+            foreach (var evolve in new Func<string, Task<(bool Done, string Code)>>[] { EvolvingFeature.GetNewEvolveState, EvolvingFeature.GetNewDevolveState, body => EvolvingFeature.GetNewSpecificState(body, 2) })
+            {
+                var (done, code) = await evolve(Evolving(few));
+                Assert.True(done, code);
+                try { Assert.False((await evolve(Evolving(many))).Done); }
+                catch (ContractReadLimitException) { }                                                             // stopped before it was asked for its state
             }
         }
     }
