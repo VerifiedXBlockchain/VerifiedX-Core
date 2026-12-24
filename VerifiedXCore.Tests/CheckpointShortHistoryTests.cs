@@ -242,6 +242,25 @@ namespace VerifiedXCore.Tests
             Assert.Equal(0, Report(w));
         }
 
+        /// <summary>The counters of what the folds and the checkpoint did: passes, later keys folded, folds taken back, keys taken in.</summary>
+        private static (long Passed, long LaterFolded, long TakenBack, long TakenIn) Did() => (CheckpointAccumulator.RowsPassedForTests,
+            CheckpointAccumulator.LaterFoldedForTests, CheckpointAccumulator.FoldsTakenBackForTests, CheckpointAccumulator.LaterTakenInForTests);
+
+        /// <summary>
+        /// That each of the steps the history names took place: before the rollback (<paramref name="atRollback"/>, from
+        /// <paramref name="before"/>) a row passed and its key folded with budget to spare; after it the fold taken back (at the
+        /// next start, which settles the folds first) and the key taken in again, by a fold with budget to spare or by the
+        /// checkpoint, from the entry the taking back put back.
+        /// </summary>
+        private static void TookPlace((long Passed, long LaterFolded, long TakenBack, long TakenIn) before, (long Passed, long LaterFolded, long TakenBack, long TakenIn) atRollback)
+        {
+            var now = Did();
+            Assert.True(atRollback.Passed > before.Passed, "no row was passed");
+            Assert.True(atRollback.LaterFolded > before.LaterFolded, "no key was folded with budget to spare");
+            Assert.True(now.TakenBack > atRollback.TakenBack, "no fold was taken back");
+            Assert.True(now.LaterFolded + now.TakenIn > atRollback.LaterFolded + atRollback.TakenIn, "the key was not taken in again");
+        }
+
         /// <summary>
         /// A small row passed by its key's mark (a key folded this epoch), its entry dropped by a fold with budget to spare, that
         /// fold taken back while the one that passed the row stands: the entry comes back with the fold taken back, and the
@@ -256,6 +275,8 @@ namespace VerifiedXCore.Tests
         public void AnEntryDroppedInAFoldTakenBack_ComesBack(int budget, bool asTheyWere)
         {
             CheckpointAccumulator.FoldBudget = budget;
+            var before = Did();
+            var atRollback = before;
             Epoch("drop taken back", "", () =>
             {
                 Block(('w', "a", "xS0"));
@@ -263,8 +284,10 @@ namespace VerifiedXCore.Tests
                 Block();                                            // its start passes the row by the mark: an entry, Pending
                 Block();                                            // its start folds the key with budget to spare and drops the entry
                 Rollback(2, asTheyWere);
+                atRollback = Did();
             });
             Assert.Equal(0, Report(Stopwatch.StartNew()));
+            TookPlace(before, atRollback);
         }
 
         /// <summary>
@@ -282,14 +305,18 @@ namespace VerifiedXCore.Tests
         {
             var w = Stopwatch.StartNew();
             CheckpointAccumulator.FoldBudget = budget;
+            var before = Did();
+            var atRollback = before;
             Epoch("taken back", "", () =>
             {
                 Block(('w', "a", "xL0"));
                 Block();
                 Block();
                 Rollback(2, asTheyWere);
+                atRollback = Did();
             });
             Assert.Equal(0, Report(w));
+            TookPlace(before, atRollback);
         }
 
         /// <summary>Random histories of the same operations on six rows, with restarts, folds and takings back that stop at any step, starts without a fold, whole builds, rollbacks.</summary>

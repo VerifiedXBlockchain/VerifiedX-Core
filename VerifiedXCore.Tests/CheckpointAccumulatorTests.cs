@@ -762,6 +762,7 @@ namespace VerifiedXCore.Tests
             {
                 var commitments = new System.Collections.Generic.List<string> { Checkpoint(Gate).Commitment };
                 CheckpointAccumulator.FoldBudget = 5;
+                var (folds, keys) = (CheckpointAccumulator.FoldsForTests, CheckpointAccumulator.KeysFoldedForTests);
                 At(Gate + 1, () =>
                 {
                     for (var i = 0; i < 30; i++)
@@ -772,7 +773,13 @@ namespace VerifiedXCore.Tests
                 });
                 // No start of block Gate + 2 (as when its fold did not run): block Gate + 1 is left behind.
                 At(Gate + 2, () => StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = "xcasec", Balance = 11M }));
-                for (var b = 3; b <= 11; b++) Start(Gate + b);
+                for (var b = 3; b <= 9; b++) Start(Gate + b);
+                // Folding, every one of the 32 rows was folded before the checkpoint (the two the collation takes as one once or
+                // twice); not folding, none.
+                var folding = CheckpointAccumulator.FoldForTests != false;
+                Assert.Equal(folding, CheckpointAccumulator.FoldsForTests > folds);
+                Assert.InRange(CheckpointAccumulator.KeysFoldedForTests - keys, folding ? 31 : 0, folding ? 32 : 0);
+                for (var b = 10; b <= 11; b++) Start(Gate + b);
                 commitments.Add(CheckpointCommitment.At(Gate + 10)!.Commitment);
                 return commitments;
             }
@@ -1976,6 +1983,7 @@ namespace VerifiedXCore.Tests
             var most = 0;
             for (var epoch = 0; epoch < 5; epoch++)
             {
+                var deleted = CheckpointAccumulator.StaleEntriesDeletedForTests;
                 for (var b = 1; b <= 9; b++)
                 {
                     var height = Gate + 10 * epoch + b;
@@ -1983,8 +1991,12 @@ namespace VerifiedXCore.Tests
                     At(height, () => StateData.GetAccountStateTrei().InsertBulkSafe(Enumerable.Range(0, 50).Select(i => new AccountStateTrei { Key = $"xTwo{height}_{i:D2}", Balance = 1M }).ToList()));
                 }
                 Checkpoint(Gate + 10 * (epoch + 1));
-                if (epoch == 0) most = undo.Count();                                             // one epoch's entries
-                else Assert.InRange(undo.Count(), 0, most + 2 * CheckpointAccumulator.FoldBudget);
+                if (epoch == 0) Assert.True((most = undo.Count()) >= 8 * 50, $"{most} entries for an epoch's folds");   // one epoch's entries
+                else
+                {
+                    Assert.True(CheckpointAccumulator.StaleEntriesDeletedForTests > deleted, "the folds deleted none of the epoch before's entries");
+                    Assert.InRange(undo.Count(), 1, most + 2 * CheckpointAccumulator.FoldBudget);
+                }
             }
         }
 
