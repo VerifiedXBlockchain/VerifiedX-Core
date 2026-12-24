@@ -1006,6 +1006,7 @@ namespace VerifiedXCore.Bitcoin.Services
             var refused = new System.Collections.Concurrent.ConcurrentDictionary<string, bool>();
             var tasks = validators.Select(async validator =>
             {
+                var saidBusy = false;
                 try
                 {
                     // FIND-007 Fix: Defensive IP validation before HTTP call (last resort)
@@ -1019,7 +1020,7 @@ namespace VerifiedXCore.Bitcoin.Services
 
                     var url = $"http://{validator.IPAddress}:{Globals.FrostValidatorPort}/frost/dkg/start";
                     // Asked again on a reset or a "busy" answer: the same start is answered the same way twice.
-                    var response = await SendRetryingBusy(_httpClient, () => new HttpRequestMessage(HttpMethod.Post, url) { Content = JsonContent.Create(startRequest) });
+                    var response = await SendRetryingBusy(_httpClient, () => new HttpRequestMessage(HttpMethod.Post, url) { Content = JsonContent.Create(startRequest) }, busy: () => saidBusy = true);
                     if (!response.IsSuccessStatusCode)
                     {
                         var errorBody = await response.Content.ReadAsStringAsync();
@@ -1038,6 +1039,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     LogUtility.Log($"[FROST MPC] Failed to contact validator {validator.ValidatorAddress}: {ex.Message}",
                         "FrostMPCService.BroadcastDKGStart");
                     failures[validator.ValidatorAddress] = "did not answer the DKG start";
+                    if (saidBusy) noRoom[validator.ValidatorAddress] = false; // busy, or without room, to the end of its time
                 }
             });
             await Task.WhenAll(tasks);
@@ -1110,10 +1112,11 @@ namespace VerifiedXCore.Bitcoin.Services
 
                 var tasks = validators.Select(async validator =>
                 {
+                    var saidBusy = false;
                     try
                     {
                         var url = $"http://{validator.IPAddress}:{Globals.FrostValidatorPort}/frost/dkg/round1/{sessionId}";
-                        var response = await SendRetryingBusy(_httpClient, () => SignedRead(url, VerifiedXCore.Bitcoin.FROST.FrostReadAuth.DkgRound1, sessionId, reader, validator.ValidatorAddress));
+                        var response = await SendRetryingBusy(_httpClient, () => SignedRead(url, VerifiedXCore.Bitcoin.FROST.FrostReadAuth.DkgRound1, sessionId, reader, validator.ValidatorAddress), busy: () => saidBusy = true);
                         if (!response.IsSuccessStatusCode)
                         {
                             if (HadNoRoom(response.StatusCode, started: true)) noRoom[validator.ValidatorAddress] = LostItsPlace(response.StatusCode);
@@ -1141,6 +1144,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     {
                         LogUtility.Log($"[FROST MPC] Failed to collect commitment from {validator.ValidatorAddress}: {ex.Message}",
                             "FrostMPCService.CollectDKGRound1Commitments");
+                        if (saidBusy) noRoom[validator.ValidatorAddress] = false;
                     }
                 });
                 await Task.WhenAll(tasks);
@@ -1603,11 +1607,12 @@ namespace VerifiedXCore.Bitcoin.Services
             var noRoom = new System.Collections.Concurrent.ConcurrentDictionary<string, bool>(StringComparer.Ordinal);
             var resultTasks = validators.Select(async validator =>
             {
+                var saidBusy = false;
                 try
                 {
                     var url = $"http://{validator.IPAddress}:{Globals.FrostValidatorPort}/frost/dkg/result/{sessionId}";
                     var asReader = reader ?? ReadSigner(leaderAddress, null);
-                    var response = await SendRetryingBusy(_httpClient, () => SignedRead(url, VerifiedXCore.Bitcoin.FROST.FrostReadAuth.DkgResult, sessionId, asReader, validator.ValidatorAddress));
+                    var response = await SendRetryingBusy(_httpClient, () => SignedRead(url, VerifiedXCore.Bitcoin.FROST.FrostReadAuth.DkgResult, sessionId, asReader, validator.ValidatorAddress), busy: () => saidBusy = true);
                     if (!response.IsSuccessStatusCode)
                     {
                         if (HadNoRoom(response.StatusCode, started: true)) noRoom[validator.ValidatorAddress] = LostItsPlace(response.StatusCode);
@@ -1634,6 +1639,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 {
                     LogUtility.Log($"[FROST MPC] Failed to collect DKG result from {validator.ValidatorAddress}: {ex.Message}",
                         "FrostMPCService.AggregateDKGResult");
+                    if (saidBusy) noRoom[validator.ValidatorAddress] = false;
                 }
             });
             await Task.WhenAll(resultTasks);

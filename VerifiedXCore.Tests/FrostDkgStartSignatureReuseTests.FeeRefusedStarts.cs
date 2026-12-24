@@ -298,14 +298,14 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// A validator (this node's own FROST server) refuses the start for a reason no fee answers: the ceremonies one network may have
         /// there, the age of the owner's signature, a full room for a start its owner signed alone. The coordinator asks once more, and
-        /// pays nothing; nor does it hold any answer to the start against the validator, one it was brought to by the owner included.
+        /// pays nothing.
         /// </summary>
         [Theory]
         [InlineData("its network's ceremonies")]
         [InlineData("an old signature")]
         [InlineData("a full room, signed alone")]
         [InlineData("a key under the ceremony's name")]
-        public async Task AStartRefusedForWhatNoFeeAnswers_IsNotPaidFor_NorHeldAgainstTheValidator(string why)
+        public async Task AStartRefusedForWhatNoFeeAnswers_IsNotPaidFor(string why)
         {
             using var server = await ParticipantServer();
             using var gate = Gate(atTheHeight: false);
@@ -344,7 +344,6 @@ namespace VerifiedXCore.Tests
                 Assert.Null(run.Result);
                 Assert.Contains(full, run.Excluded.Keys);
                 attempts = run.Attempts;
-                Assert.Empty(FrostMPCService.UnshownDkgFailures);
             }
             finally
             {
@@ -354,6 +353,54 @@ namespace VerifiedXCore.Tests
             Assert.Equal(0, paid);
             Assert.All(answers, a => Assert.True(a.Status == (hasAKey ? HttpStatusCode.Conflict : HttpStatusCode.TooManyRequests) && !a.Body.Contains(DkgPriorityFee.Marker), a.Body));
             Assert.Equal(hasAKey ? 1 : 2, attempts);
+        }
+
+        /// <summary>
+        /// Any answer a validator gives to the start, or that it has no room or is busy to the end of the time its tries have, is not
+        /// counted towards leaving it out of later ceremonies: others can bring each about. Giving no answer at all is.
+        /// </summary>
+        [Theory]
+        [InlineData("/frost/dkg/start", 409, false)]
+        [InlineData("/frost/dkg/start", 403, false)]
+        [InlineData("/frost/dkg/start", 500, false)]
+        [InlineData("/frost/dkg/start", 429, false)]
+        [InlineData("/frost/dkg/start", 503, false)]
+        [InlineData("/frost/dkg/round1/", 429, false)]
+        [InlineData("/frost/dkg/round1/", 503, false)]
+        [InlineData("/frost/dkg/start", 0, true)]
+        [InlineData("/frost/dkg/round1/", 0, true)]
+        public async Task WhatAValidatorAnswers_IsNotHeldAgainstIt_ButGivingNoAnswerIs(string step, int code, bool counted)
+        {
+            using var server = await ParticipantServer();                                 // the validators' keys, as the registry has them
+            using var gate = Gate(atTheHeight: true);
+            var (owner, asked) = (Signers[3], Signers[0].Address);
+            AccountData.GetAccounts().InsertSafe(new Account { Address = owner.Address, PublicKey = owner.Pub, PrivateKey = owner.Key.secret.ToString("x") });
+            var validators = Signers.Select((s, i) => new VBTCValidator { ValidatorAddress = s.Address, IPAddress = $"45.33.{i}.7", FrostPublicKey = s.Pub }).ToList();
+            var prior = FrostMPCService.SigningHttpForTests;
+            FrostMPCService.SigningHttpForTests = new HttpClient(new Handler(request =>
+            {
+                var path = request.RequestUri!.AbsolutePath;
+                if (request.RequestUri.Host == "45.33.0.7" && path.StartsWith(step))
+                    return code == 0 ? throw new TaskCanceledException() : Task.FromResult(new HttpResponseMessage((HttpStatusCode)code) { Content = new StringContent("{\"Success\":false}") });
+                var by = validators.Single(v => v.IPAddress == request.RequestUri.Host).ValidatorAddress;                          // the others take part
+                var answer = JsonConvert.SerializeObject(new { Success = true, SessionId = path.Split('/').Last(), Commitments = new Dictionary<string, string> { [by] = "{}" } });
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(answer) });
+            })) { Timeout = TimeSpan.FromSeconds(3) };                                    // asked twice, two seconds apart, and cut off before the third
+            FrostMPCService.UnshownDkgFailures.Clear();
+            var turns = 0;
+            try
+            {
+                var run = await FrostMPCService.CoordinateDKGCeremony(FrostDkgAttestation.NewContractUid(owner.Address), owner.Address, validators, 51,
+                    participantShortfall: n => n >= validators.Count - 1 ? null : $"Only {n} validator(s) are reachable", payPriorityFee: () => Task.FromResult(false),
+                    stillWanted: () => ++turns == 1);                                 // one attempt tells
+                Assert.Equal((asked, 1), (Assert.Single(run.Excluded.Keys), run.Attempts));
+                Assert.Equal(counted, FrostMPCService.UnshownDkgFailures.ContainsKey(asked));
+            }
+            finally
+            {
+                FrostMPCService.SigningHttpForTests = prior;
+                FrostMPCService.UnshownDkgFailures.Clear();
+            }
         }
 
         /// <summary>

@@ -523,6 +523,7 @@ namespace VerifiedXCore.Tests
         [Theory]
         [InlineData("round2")]
         [InlineData("shares")]
+        [InlineData("result")]
         public async Task AValidatorBusyToTheEndOfItsTime_IsToldFromOneThatGivesNoAnswer(string step)
         {
             var validators = Validators(4);
@@ -541,11 +542,14 @@ namespace VerifiedXCore.Tests
             try
             {
                 FrostMPCService.CeremonyHttpForTests = FrostMPCService.SigningHttpForTests = client;
-                await FrostMPCService.CoordinateShareDistribution("sid", validators, validators.ToDictionary(v => v.ValidatorAddress, _ => "{}"), "xLeader",
-                    new PreSignedLeaderAuth { ShareDistributionSignature = "signed", ShareDistributionTimestamp = 1 }, failed, busy: busy, lostPlace: lostPlace);
+                if (step == "result") // the others' answers carry no key here, so all are booked as not finished
+                    Assert.Null(await FrostMPCService.AggregateDKGResult("sid", "uid", validators, 51, "xLeader", failed, reader: ("xLeader", _ => null), busy: busy, lostPlace: lostPlace));
+                else
+                    await FrostMPCService.CoordinateShareDistribution("sid", validators, validators.ToDictionary(v => v.ValidatorAddress, _ => "{}"), "xLeader",
+                        new PreSignedLeaderAuth { ShareDistributionSignature = "signed", ShareDistributionTimestamp = 1 }, failed, busy: busy, lostPlace: lostPlace);
             }
             finally { (FrostMPCService.CeremonyHttpForTests, FrostMPCService.SigningHttpForTests) = (priorCeremony, priorSigning); }
-            Assert.Equal(new[] { "xS001", "xS002" }, failed.Keys.OrderBy(a => a, StringComparer.Ordinal));
+            if (step != "result") Assert.Equal(new[] { "xS001", "xS002" }, failed.Keys.OrderBy(a => a, StringComparer.Ordinal));
             Assert.Equal(new[] { "xS001" }, busy);
             Assert.Empty(lostPlace);
         }
