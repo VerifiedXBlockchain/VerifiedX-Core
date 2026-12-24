@@ -596,7 +596,8 @@ namespace VerifiedXCore.Privacy
             if (!Pending.TryRemove(tx.Hash, out _))
                 return (false, $"Transaction {tx.Hash} was already submitted.", tx.Hash);
 
-            await PrivacyApiHelper.BroadcastAdmittedPrivateTxAsync(tx);
+            if (await PrivacyApiHelper.BroadcastAdmittedPrivateTxAsync(tx) is { } notSent)
+                return (false, TransactionData.NotSentMessage(tx, notSent), tx.Hash);
             return (true, "Broadcast.", tx.Hash);
         }
     }

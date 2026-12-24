@@ -11,6 +11,7 @@ using VerifiedXCore.Bitcoin.Controllers;
 using VerifiedXCore.Bitcoin.FROST;
 using VerifiedXCore.Bitcoin.Services;
 using VerifiedXCore.Data;
+using VerifiedXCore.P2P;
 using VerifiedXCore.EllipticCurve;
 using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
@@ -1075,6 +1076,53 @@ namespace VerifiedXCore.Tests
             }
             finally
             {
+                Globals.ValidatorAddress = priorAddress;
+                Globals.ValidatorExitSent = priorSent;
+            }
+        }
+
+        /// <summary>
+        /// The node's own exit that no peer answered in time waits in the pool and counts as sent, as before the relay
+        /// waited for answers: the node stops announcing the validator (ExitValidator then stops it). One that every peer
+        /// refused is out of the pool, is not sent, and leaves the node announcing as before.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task TheNodesOwnExit_IsSentWhenItWaitsForAPeer_AndNotWhenEveryPeerRefusedIt(bool everyPeerRefused)
+        {
+            var priorAddress = Globals.ValidatorAddress;
+            var priorSent = Globals.ValidatorExitSent;
+            var priorHear = TransactionData.HearPeers;
+            try
+            {
+                await StartTheRule();
+                var v = _old[5];
+                AccountData.GetAccounts().InsertSafe(new Account { Address = v.Address, PublicKey = v.Pub, PrivateKey = "0" + v.Key.secret.ToString("x"), IsValidating = true });
+                Globals.ValidatorAddress = v.Address;
+                Globals.ValidatorExitSent = false;
+                TransactionData.HearPeers = _ => Task.FromResult(everyPeerRefused ? new P2PClient.RelayAnswers(0, 2, 0) : new P2PClient.RelayAnswers(0, 0, 2));
+
+                var (sent, hashOrWhy) = await ValidatorService.SendValidatorExit(v.Address);
+
+                var pooledExits = TransactionData.GetPool().Find(x => x.FromAddress == v.Address && x.TransactionType == TransactionType.VBTC_V2_VALIDATOR_EXIT).ToList();
+                if (everyPeerRefused)
+                {
+                    Assert.False(sent);
+                    Assert.Contains("Every peer that answered refused it", hashOrWhy);
+                    Assert.Empty(pooledExits);
+                    Assert.False(Globals.ValidatorExitSent);
+                }
+                else
+                {
+                    Assert.True(sent, hashOrWhy);
+                    Assert.Equal(hashOrWhy, Assert.Single(pooledExits).Hash);
+                    Assert.True(Globals.ValidatorExitSent);
+                }
+            }
+            finally
+            {
+                TransactionData.HearPeers = priorHear;
                 Globals.ValidatorAddress = priorAddress;
                 Globals.ValidatorExitSent = priorSent;
             }

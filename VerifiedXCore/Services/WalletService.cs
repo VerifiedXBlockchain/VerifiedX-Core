@@ -260,7 +260,9 @@ namespace VerifiedXCore.Services
                     // Update original TX status locally
                     var localTxDb = TransactionData.GetAll();
                     var localOriginalTx = localTxDb.FindOne(x => x.Hash == ReplacingTxHash);
-                    if (localOriginalTx != null)
+                    // Only while it still waits: a block may have mined it during the relay, and a replacement that was
+                    // not sent replaces nothing.
+                    if (localOriginalTx != null && notSent == null && localOriginalTx.TransactionStatus == TransactionStatus.Pending)
                     {
                         localOriginalTx.TransactionStatus = TransactionStatus.ReplacedByFee;
                         localTxDb.UpdateSafe(localOriginalTx);

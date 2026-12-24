@@ -3622,7 +3622,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (resultError != null) return (false, resultError);
                 var rekey = new Attestation.BtcRekey { ContractUID = scUID, DKGProof = result.DKGProof ?? "" };
                 var tx = Attestation.BtcAttestTxValidator.Create(TransactionType.VBTC_V2_VAULT_REKEY, rekey.ToCanonicalJson());
-                var (ok, why) = await Attestation.BtcReportService.SubmitAsync(tx);
+                var (ok, why) = await Attestation.BtcReportService.SubmitAsync(tx, waitForAPeer: true);
                 return ok ? (true, tx.Hash) : (false, why);
             }
             catch (Exception ex) { return (false, $"Error: {ApiErrorText.For(ex)}"); }
@@ -3858,7 +3858,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 {
                     // Into the mempool first: a lock it does not take (its sender has the most locks waiting it allows) is
                     // not recorded in the wallet, charged or sent, and the caller is told.
-                    if (await TransactionData.SubmitOwnTransaction(lockTx, ownerAddress, lockTx.Fee + lockTx.Amount) is { } notSent)
+                    if (await TransactionData.SubmitOwnTransaction(lockTx, ownerAddress, lockTx.Fee + lockTx.Amount, waitForAPeer: true) is { } notSent)
                     {
                         SCLogUtility.Log($"vBTC V2 Bridge Lock TX not admitted to the mempool: {scUID}: {notSent}", "VBTCService.CreateBridgeLockTx()");
                         return (false, notSent, string.Empty);

@@ -85,9 +85,9 @@ namespace VerifiedXCore.Services
         /// answered, one outbound peer that took a transaction and did not answer kept each later relay waiting that peer's
         /// whole 10 seconds.
         /// </summary>
-        internal static async Task TakeRelaySlot()
+        internal static async Task TakeRelaySlot(CancellationToken cancel = default)
         {
-            await BroadcastSemaphore.WaitAsync();
+            await BroadcastSemaphore.WaitAsync(cancel);
             _ = Task.Delay(100).ContinueWith(_ => BroadcastSemaphore.Release());
         }
 

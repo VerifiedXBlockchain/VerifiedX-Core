@@ -205,15 +205,19 @@ namespace VerifiedXCore.Privacy
             if (!result.Item1)
                 return (false, Newtonsoft.Json.JsonConvert.SerializeObject(new { Success = false, Message = result.Item2 }));
 
-            await BroadcastAdmittedPrivateTxAsync(tx);
+            // Not sent: every peer refused it and it is out of the mempool (or the mempool did not take it), so the caller's
+            // rollback of the spend it marked is right. One that waits in the mempool for a peer is answered as broadcast and
+            // marked not relayed by the API (NotRelayedAnswer).
+            if (await BroadcastAdmittedPrivateTxAsync(tx) is { } notSent)
+                return (false, Newtonsoft.Json.JsonConvert.SerializeObject(new { Success = false, Message = TransactionData.NotSentMessage(tx, notSent), Hash = tx.Hash }));
             return (true, Newtonsoft.Json.JsonConvert.SerializeObject(new { Success = true, Message = "Broadcast.", Hash = tx.Hash }));
         }
 
         /// <summary>
         /// The tail of <see cref="BroadcastVerifiedPrivateTxAsync"/>: rating, local mempool, peers. The caller has verified the
-        /// transaction. Waits for the peers' answers (TransactionData.RelayOwn) and returns why none took it, or null. The
-        /// send's answer stays a success, so its wallet keeps the spend it marked: the API marks the answer with the fields
-        /// and a warning instead (NotRelayedAnswer).
+        /// transaction. Waits for the peers' answers (TransactionData.RelayOwn) and returns why it was not sent (every peer
+        /// refused it and it was taken out of the mempool, or the mempool did not take it), or null when it was sent or
+        /// waits in the mempool for a peer (the API then marks the answer not relayed: NotRelayedAnswer).
         /// </summary>
         public static async Task<string?> BroadcastAdmittedPrivateTxAsync(Transaction tx)
         {

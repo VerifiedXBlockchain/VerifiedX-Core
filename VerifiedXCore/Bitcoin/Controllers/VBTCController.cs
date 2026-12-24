@@ -1177,7 +1177,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     return JsonConvert.SerializeObject(new
                     {
                         Success = false,
-                        Message = "Failed to create or broadcast smart contract transaction"
+                        Message = notSent ?? "Failed to create or broadcast smart contract transaction"
                     });
                 }
 
@@ -1194,9 +1194,8 @@ namespace VerifiedXCore.Bitcoin.Controllers
 
                 return JsonConvert.SerializeObject(new
                 {
-                    // A contract no peer took waits in this node's mempool; its records are kept for when it is mined.
-                    Success = notSent == null,
-                    Message = notSent ?? "vBTC V2 contract created and published to blockchain successfully",
+                    Success = true,
+                    Message = "vBTC V2 contract created and published to blockchain successfully",
                     SmartContractUID = scUID,
                     TransactionHash = scTx.Hash,
                     CeremonyId = payload.CeremonyId,
@@ -1509,7 +1508,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     // NEW-26 (follow-up): the contract was refused; drop the local records saved above so no deposit
                     // address for a contract that does not exist is kept or served.
                     try { VBTCContractV2.DeleteContract(scUID); SmartContractMain.SmartContractData.DeleteSmartContract(scUID); } catch { }
-                    return JsonConvert.SerializeObject(new { Success = false, Message = "Failed to create or broadcast smart contract transaction" });
+                    return JsonConvert.SerializeObject(new { Success = false, Message = notSent ?? "Failed to create or broadcast smart contract transaction" });
                 }
 
                 if (Globals.VBTCDefaultAssetOnly)
@@ -1522,9 +1521,8 @@ namespace VerifiedXCore.Bitcoin.Controllers
 
                 return JsonConvert.SerializeObject(new
                 {
-                    // A contract no peer took waits in this node's mempool; its records are kept for when it is mined.
-                    Success = notSent == null,
-                    Message = notSent ?? "vBTC V2 contract created and published to blockchain successfully via raw request",
+                    Success = true,
+                    Message = "vBTC V2 contract created and published to blockchain successfully via raw request",
                     SmartContractUID = scUID,
                     TransactionHash = scTx.Hash,
                     CeremonyId = payload.CeremonyId,
@@ -4778,9 +4776,10 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 await TransactionData.AddTxToWallet(pendingTx, true);
                 await AccountData.UpdateLocalBalance(pendingTx.FromAddress, pendingTx.Fee + pendingTx.Amount);
                 var pooled = await TransactionData.AddToPool(pendingTx);
-                var notSent = await TransactionData.RelayOwn(pendingTx, pooled);
+                if (await TransactionData.RelayOwn(pendingTx, pooled) is { } notSent)
+                    return JsonConvert.SerializeObject(new { Success = false, Hash = pendingTx.Hash, Message = TransactionData.NotSentMessage(pendingTx, notSent) });
 
-                // Mark contract as published (one no peer took waits in this node's mempool)
+                // Mark contract as published (one that waits in this node's mempool for a peer too)
                 try
                 {
                     // Extract scUID from TX data
@@ -4794,8 +4793,6 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 }
                 catch { /* Best-effort publish marking */ }
 
-                if (notSent != null)
-                    return JsonConvert.SerializeObject(new { Success = false, Hash = pendingTx.Hash, Message = TransactionData.NotSentMessage(pendingTx, notSent) });
                 return JsonConvert.SerializeObject(new { Success = true, Hash = pendingTx.Hash, Message = "vBTC contract creation transaction broadcast successfully." });
             }
             catch (Exception ex)
@@ -5759,7 +5756,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     return JsonConvert.SerializeObject(new { Success = false, Message = refusal });
                 var tx = VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.Create(TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL,
                     VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ExitControlData(control));
-                var (ok, why) = await VerifiedXCore.Bitcoin.Attestation.BtcReportService.SubmitAsync(tx);
+                var (ok, why) = await VerifiedXCore.Bitcoin.Attestation.BtcReportService.SubmitAsync(tx, waitForAPeer: true);
                 return JsonConvert.SerializeObject(new { Success = ok, Message = ok ? "The exit control was sent." : why, Hash = ok ? tx.Hash : null });
             }
             catch (Exception ex)

@@ -12,11 +12,12 @@ namespace VerifiedXCore.Utilities
     /// Marks a wallet API answer about a transaction this node sent during the request that no peer took
     /// (TransactionData.RelayOwn), so a client can tell it from one that was relayed without reading the message:
     /// <c>Relayed: false</c>, <c>WaitsInMempool</c> (this node's mempool has it and sends it again: it must not be sent
-    /// again), and its <c>Hash</c>. An answer that still reads as a success (a shielded send keeps its success answer, so
-    /// its wallet does not roll the spend back) also gets a <c>Warning</c>. Called by the API filter every wallet
+    /// again), its <c>Hash</c>, and the peers' answers (<c>PeersAsked</c>, <c>PeersRefused</c>, <c>PeersNotAnswering</c>,
+    /// <c>GivenToInbound</c>). An answer that reads as accepted (one that waits in the mempool is answered so) also gets a
+    /// <c>Warning</c>. Called by the API filter every wallet
     /// controller carries (Controllers.ActionFilterController); answers that name no such transaction are left as they are.
     /// </summary>
-    public static class NotRelayedAnswer
+    internal static class NotRelayedAnswer
     {
         /// <summary>The HttpContext item holding when the action started, on TransactionData.NotRelayedClockMs.</summary>
         public const string SinceKey = "NotRelayedAnswer.SinceMs";
@@ -54,10 +55,10 @@ namespace VerifiedXCore.Utilities
         /// "Transaction ... was not sent: ..." message becomes <c>{ Success: false, Message, Relayed, WaitsInMempool, Hash }</c>;
         /// any other text is left as it is.
         /// </summary>
-        public static string MarkText(string text, IReadOnlyList<(string Hash, bool WaitsInMempool)> notRelayed)
+        public static string MarkText(string text, IReadOnlyList<TransactionData.NotRelayedNote> notRelayed)
         {
             var hit = notRelayed.FirstOrDefault(x => text.Contains(x.Hash, StringComparison.Ordinal));
-            if (hit.Hash == null)
+            if (hit == null)
                 return text;
             JsonObject? answer = null;
             if (text.TrimStart().StartsWith('{'))
@@ -77,24 +78,24 @@ namespace VerifiedXCore.Utilities
 
         /// <summary>An object answer (written by the API's JSON formatter, with web names) marked when it names one of
         /// <paramref name="notRelayed"/>; null when it names none.</summary>
-        public static JsonObject? MarkObject(object value, IReadOnlyList<(string Hash, bool WaitsInMempool)> notRelayed)
+        public static JsonObject? MarkObject(object value, IReadOnlyList<TransactionData.NotRelayedNote> notRelayed)
         {
             if (JsonSerializer.SerializeToNode(value, value.GetType(), WebNames) is not JsonObject answer)
                 return null;
             var text = answer.ToJsonString(Written);
             var hit = notRelayed.FirstOrDefault(x => text.Contains(x.Hash, StringComparison.Ordinal));
-            if (hit.Hash == null)
+            if (hit == null)
                 return null;
             AddFields(answer, hit);
             return answer;
         }
 
-        /// <summary>The warning a success answer carries for a transaction no peer took.</summary>
-        public static string Warning(string hash, bool waitsInMempool) => waitsInMempool
-            ? $"No peer took transaction {hash}. {TransactionData.WaitsHereWords}."
-            : $"No peer took transaction {hash}, and this node's mempool did not take it either: it was not sent.";
+        /// <summary>The warning an accepted answer carries for a transaction no peer took yet.</summary>
+        public static string Warning(TransactionData.NotRelayedNote note) => note.WaitsInMempool
+            ? $"Transaction {note.Hash} was not yet taken by any peer ({note.Answers.NoneTookReason()}). This node sends it again: do not send it again."
+            : $"Transaction {note.Hash} was not taken by any peer ({note.Answers.NoneTookReason()}), and this node's mempool does not have it: it was not sent.";
 
-        private static void AddFields(JsonObject answer, (string Hash, bool WaitsInMempool) hit)
+        private static void AddFields(JsonObject answer, TransactionData.NotRelayedNote hit)
         {
             // An answer written with lower-case names (the browser wallet's) gets lower-case names.
             var lower = answer.ContainsKey("success") || answer.ContainsKey("message") || answer.ContainsKey("hash");
@@ -104,8 +105,12 @@ namespace VerifiedXCore.Utilities
             answer[Name("WaitsInMempool")] = hit.WaitsInMempool;
             if (!answer.ContainsKey(Name("Hash")))
                 answer[Name("Hash")] = hit.Hash;
+            answer[Name("PeersAsked")] = hit.Answers.Asked;
+            answer[Name("PeersRefused")] = hit.Answers.Refused;
+            answer[Name("PeersNotAnswering")] = hit.Answers.Unanswered;
+            answer[Name("GivenToInbound")] = hit.Answers.GivenToInbound;
             if (ReadsAsSuccess(answer))
-                answer[Name("Warning")] = Warning(hit.Hash, hit.WaitsInMempool);
+                answer[Name("Warning")] = Warning(hit);
         }
 
         private static bool ReadsAsSuccess(JsonObject answer)

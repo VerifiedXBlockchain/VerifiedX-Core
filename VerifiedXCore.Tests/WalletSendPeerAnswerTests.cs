@@ -32,6 +32,7 @@ using Microsoft.AspNetCore.Mvc.Abstractions;
 using Microsoft.AspNetCore.Mvc.Controllers;
 using Microsoft.AspNetCore.Mvc.Filters;
 using Microsoft.AspNetCore.Routing;
+using Microsoft.AspNetCore.SignalR.Client;
 
 namespace VerifiedXCore.Tests
 {
@@ -190,7 +191,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public async Task TheOnlyPeerRefusesTheSend_TheEndpointSaysItWasNotSent_AndThatItWaitsHere()
+        public async Task TheOnlyPeerRefusesTheSend_TheEndpointSaysItWasNotSent_AndNothingOfItIsLeftToSendAgain()
         {
             await ConnectPeer();
             PeerHub.Answer = "TFVP";
@@ -203,12 +204,14 @@ namespace VerifiedXCore.Tests
             var message = (string)answer["Message"]!;
             Assert.StartsWith($"Transaction {hash} was not sent", message);
             Assert.Contains("1 refused it", message);
-            Assert.EndsWith("It waits in this node's mempool and will be sent again from this node: do not send it again.", message);
-            Assert.True(Pooled(hash));
+            Assert.Contains("took it out of its mempool and its wallet", message);
+            Assert.False(Pooled(hash));
+            Assert.Equal(TransactionStatus.Failed, TransactionData.GetAll().FindOne(x => x.Hash == hash).TransactionStatus);
+            Assert.Equal(1000M, AccountData.GetSingleAccount(_sender.Address)!.Balance); // from the state, nothing waiting
         }
 
         [Fact]
-        public async Task ThePeerDoesNotAnswerInTime_TheEndpointSaysSo_WithinTheLimit()
+        public async Task ThePeerDoesNotAnswerInTime_TheSendIsAccepted_AndWaitsHere_WithinTheLimit()
         {
             await ConnectPeer();
             PeerHub.Answer = null;
@@ -217,18 +220,17 @@ namespace VerifiedXCore.Tests
             var watch = Stopwatch.StartNew();
             var answer = await Send();
 
-            Assert.True(watch.Elapsed < TimeSpan.FromSeconds(8), $"the endpoint waited {watch.Elapsed}");
-            Assert.Equal("Fail", (string?)answer["Result"]);
-            Assert.Contains("1 did not answer", (string)answer["Message"]!);
+            Assert.True(watch.Elapsed < TimeSpan.FromSeconds(3), $"the endpoint waited {watch.Elapsed}");
+            Assert.Equal("Success", (string?)answer["Result"]);
+            Assert.True(Pooled((string)answer["Hash"]!));
         }
 
         [Fact]
-        public async Task NoPeerIsConnected_TheEndpointSaysTheSendWentNowhere()
+        public async Task NoPeerIsConnected_TheSendIsAccepted_AndWaitsHere()
         {
             var answer = await Send();
 
-            Assert.Equal("Fail", (string?)answer["Result"]);
-            Assert.Contains("no peer is connected", (string)answer["Message"]!);
+            Assert.Equal("Success", (string?)answer["Result"]);
             Assert.True(Pooled((string)answer["Hash"]!));
         }
 
@@ -256,6 +258,7 @@ namespace VerifiedXCore.Tests
             Assert.Equal("Fail", (string?)answer["Result"]);
             Assert.Equal(tx.Hash, (string?)answer["Hash"]);
             Assert.Contains("1 refused it", (string)answer["Message"]!);
+            Assert.False(Pooled(tx.Hash));
         }
 
         [Fact]
@@ -279,10 +282,9 @@ namespace VerifiedXCore.Tests
 
             var why = await TransactionData.SubmitOwnTransaction(forEndpoint, _sender.Address, forEndpoint.Fee + forEndpoint.Amount, waitForAPeer: true);
 
-            Assert.Equal(TransactionData.NotSentMessage(forEndpoint, "none of the 1 peers asked took it (1 refused it, 0 did not answer within 5 seconds). It waits in this node's mempool and will be sent again from this node: do not send it again"), why);
-            Assert.True(Pooled(forEndpoint.Hash));
+            Assert.Equal(TransactionData.NotSentMessage(forEndpoint, "none of the 1 peers asked took it (1 refused it, 0 did not answer within 5 seconds). Every peer that answered refused it, so this node took it out of its mempool and its wallet: nothing sends it, and it can be sent again"), why);
+            Assert.False(Pooled(forEndpoint.Hash));
 
-            TransactionData.GetPool().DeleteManySafe(x => x.Hash == forEndpoint.Hash);
             var background = SignedTransfer();
             Assert.Null(await TransactionData.SubmitOwnTransaction(background, _sender.Address, background.Fee + background.Amount));
             Assert.True(Pooled(background.Hash));
@@ -298,7 +300,7 @@ namespace VerifiedXCore.Tests
 
             Assert.Null(tx);
             Assert.StartsWith($"Transaction {PeerHub.Got.Single().Hash} was not sent", message);
-            Assert.True(Pooled(PeerHub.Got.Single().Hash));
+            Assert.False(Pooled(PeerHub.Got.Single().Hash));
         }
 
         [Fact]
@@ -313,15 +315,139 @@ namespace VerifiedXCore.Tests
             Assert.Equal(tx!.Hash, PeerHub.Got.Single().Hash);
         }
 
+        /// <summary>
+        /// A send this node's mempool refuses, here because the mempool already holds it (the wallet's own send step,
+        /// WalletService.SendTransaction, finds its row taken), that no peer has: answered as not sent, marked failed in the
+        /// wallet, and its row gone, so nothing sends it and the balance is the state's.
+        /// </summary>
         [Fact]
-        public async Task ASendThisNodesMempoolDidNotTakeEither_IsNotSaidToWaitHere()
+        public async Task ASendThisNodesMempoolRefusesAndNoPeerHas_IsNotSent_AndMarkedFailed()
+        {
+            var tx = SignedTransfer();
+            Assert.NotNull(TransactionData.GetPool().InsertSafe(tx)); // its row is taken: the send's own insert fails
+
+            var why = await WalletService.SendTransaction(tx, AccountData.GetSingleAccount(_sender.Address)!);
+
+            Assert.EndsWith("no peer is connected, so it was sent to nobody, and this node's mempool did not take it either: it is marked failed in this node's wallet, and it can be sent again", why);
+            Assert.False(Pooled(tx.Hash));
+            Assert.Equal(TransactionStatus.Failed, TransactionData.GetAll().FindOne(x => x.Hash == tx.Hash).TransactionStatus);
+            Assert.Equal(1000M, AccountData.GetSingleAccount(_sender.Address)!.Balance);
+        }
+
+        /// <summary>
+        /// A loaded peer that takes the send but answers after the limit: the endpoint answers it as accepted, marked not
+        /// relayed and waiting here, so no second send is made. The peer has it, and the sender has one spend waiting.
+        /// </summary>
+        [Fact]
+        public async Task ASlowPeerTakesTheSend_TheAnswerIsAccepted_AndNoSecondSpendIsMade()
+        {
+            await ConnectPeer();
+            PeerHub.Answer = null;
+            P2PClient.RelayAnswerLimit = TimeSpan.FromSeconds(1);
+
+            var first = await SendThroughTheApi();
+
+            Assert.Equal("Success", (string?)first["Result"]);
+            Assert.False((bool)first["Relayed"]!);
+            Assert.True((bool)first["WaitsInMempool"]!);
+            Assert.Equal(1, (int)first["PeersNotAnswering"]!);
+            Assert.Contains("This node sends it again: do not send it again", (string)first["Warning"]!);
+            PeerHub.Release.TrySetResult(); // the peer answers ATMP: it had it all along
+            var hash = (string)first["Hash"]!;
+            Assert.Contains(hash, PeerHub.Got.Select(t => t.Hash));
+            Assert.Equal(new[] { hash }, TransactionData.GetPool().Find(x => x.FromAddress == _sender.Address).Select(x => x.Hash).ToArray());
+        }
+
+        /// <summary>Every peer refuses the send: it is out of the mempool, so sending again makes the only spend.</summary>
+        [Fact]
+        public async Task ASendEveryPeerRefused_IsSentAgain_AsTheOnlySpend()
         {
             await ConnectPeer();
             PeerHub.Answer = "TFVP";
+            var refused = await Send();
+            Assert.Equal("Fail", (string?)refused["Result"]);
 
-            var why = await TransactionData.RelayOwn(SignedTransfer(), pooled: false);
+            PeerHub.Answer = "ATMP";
+            var again = await Send();
 
-            Assert.EndsWith("1 refused it, 0 did not answer within 5 seconds), and this node's mempool did not take it either", why);
+            Assert.Equal("Success", (string?)again["Result"]);
+            Assert.Equal(new[] { (string)again["Hash"]! }, TransactionData.GetPool().Find(x => x.FromAddress == _sender.Address).Select(x => x.Hash).ToArray());
+            var refusedHash = (string)refused["Hash"]!;
+            Assert.Equal(TransactionStatus.Failed, TransactionData.GetAll().FindOne(x => x.Hash == refusedHash).TransactionStatus);
+        }
+
+        /// <summary>
+        /// Peers connected in to this node are handed the send (they do not answer): the answer counts them, does not say
+        /// it went to nobody, and accepts the send.
+        /// </summary>
+        [Fact]
+        public async Task ASendHandedOnlyToInboundPeers_IsAccepted_AndCountsThem()
+        {
+            var handed = new ConcurrentQueue<string>();
+            var proxy = new Mock<IClientProxy>();
+            proxy.Setup(x => x.SendCoreAsync(It.IsAny<string>(), It.IsAny<object?[]>(), It.IsAny<System.Threading.CancellationToken>()))
+                .Callback<string, object?[], System.Threading.CancellationToken>((m, a, _) => handed.Enqueue($"{m}:{a[0]}"))
+                .Returns(Task.CompletedTask);
+            var clients = new Mock<IHubClients>();
+            clients.Setup(x => x.All).Returns(proxy.Object);
+            var hub = new Mock<IHubContext<P2PAdjServer>>();
+            hub.Setup(x => x.Clients).Returns(clients.Object);
+            ClientCallService.HubContext = hub.Object;
+            Globals.P2PPeerDict["198.51.100.7"] = new Mock<HubCallerContext>().Object;
+            try
+            {
+                var answer = await SendThroughTheApi();
+
+                Assert.Equal("Success", (string?)answer["Result"]);
+                Assert.Equal(1, (int)answer["GivenToInbound"]!);
+                Assert.Contains("handed to 1 peer(s) connected in to this node", (string)answer["Warning"]!);
+                Assert.DoesNotContain("sent to nobody", answer.ToString());
+                Assert.True(await Within(5, () => handed.Contains("GetMessage:7777")));
+            }
+            finally { Globals.P2PPeerDict.TryRemove("198.51.100.7", out _); }
+        }
+
+        /// <summary>One peer takes the send at once and another holds it: the endpoint answers when the first takes it.</summary>
+        [Fact]
+        public async Task OnePeerTakesTheSend_TheEndpointAnswers_WithoutWaitingForASilentOne()
+        {
+            await ConnectPeer();
+            var silentHost = new WebHostBuilder()
+                .UseKestrel(options => options.Listen(IPAddress.Loopback, 0))
+                .ConfigureServices(services => { services.AddRouting(); services.AddSignalR(); })
+                .Configure(app => { app.UseRouting(); app.UseEndpoints(endpoints => endpoints.MapHub<SilentHub>("/blockchain")); })
+                .Build();
+            await silentHost.StartAsync();
+            var silentPort = new Uri(silentHost.ServerFeatures.Get<IServerAddressesFeature>()!.Addresses.First()).Port;
+            var silent = new Microsoft.AspNetCore.SignalR.Client.HubConnectionBuilder().WithUrl($"http://127.0.0.1:{silentPort}/blockchain").Build();
+            await silent.StartAsync();
+            Globals.Nodes["198.51.100.8"] = new NodeInfo { Connection = silent, NodeIP = "198.51.100.8" };
+            try
+            {
+                var watch = Stopwatch.StartNew();
+                var answer = await Send();
+
+                Assert.Equal("Success", (string?)answer["Result"]);
+                Assert.True(watch.Elapsed < TimeSpan.FromSeconds(3), $"the endpoint waited {watch.Elapsed} for the silent peer");
+            }
+            finally
+            {
+                Globals.Nodes.TryRemove("198.51.100.8", out _);
+                await NodeInfo.DisposeQuietly(silent);
+                await silentHost.StopAsync();
+                silentHost.Dispose();
+            }
+        }
+
+        /// <summary>A peer that never answers a relayed transaction.</summary>
+        public class SilentHub : Hub
+        {
+            public async Task<string> SendTxToMempool(Transaction tx)
+            {
+                try { await Task.Delay(TimeSpan.FromSeconds(30), Context.ConnectionAborted); }
+                catch (OperationCanceledException) { }
+                return "ATMP";
+            }
         }
 
         /// <summary>
@@ -347,7 +473,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public async Task ASendEveryPeerRefuses_IsAnsweredWithFieldsSayingItWaitsHere_AndNotToSendItAgain()
+        public async Task ASendEveryPeerRefuses_IsAnsweredWithFieldsSayingItIsNotWaiting()
         {
             await ConnectPeer();
             PeerHub.Answer = "TFVP";
@@ -356,10 +482,12 @@ namespace VerifiedXCore.Tests
 
             Assert.Equal("Fail", (string?)answer["Result"]);
             Assert.False((bool)answer["Relayed"]!);
-            Assert.True((bool)answer["WaitsInMempool"]!);
+            Assert.False((bool)answer["WaitsInMempool"]!);
+            Assert.Equal(1, (int)answer["PeersRefused"]!);
+            Assert.Equal(0, (int)answer["PeersNotAnswering"]!);
             Assert.Equal(PeerHub.Got.Single().Hash, (string?)answer["Hash"]);
-            Assert.Contains("will be sent again from this node: do not send it again", (string)answer["Message"]!);
-            Assert.True(Pooled((string)answer["Hash"]!));
+            Assert.Null(answer["Warning"]);
+            Assert.False(Pooled((string)answer["Hash"]!));
         }
 
         [Fact]
@@ -391,7 +519,7 @@ namespace VerifiedXCore.Tests
                 var answer = JObject.Parse(text);
                 Assert.Equal("Fail", (string?)answer["Result"]);
                 Assert.False((bool)answer["Relayed"]!);
-                Assert.True((bool)answer["WaitsInMempool"]!);
+                Assert.False((bool)answer["WaitsInMempool"]!);
                 Assert.Equal(PeerHub.Got.Single().Hash, (string?)answer["Hash"]);
             }
             finally { (Startup.APIEnabled, Globals.APIToken) = (priorApi, priorToken); }
@@ -408,15 +536,16 @@ namespace VerifiedXCore.Tests
             var answer = JObject.Parse(((System.Text.Json.Nodes.JsonObject)((ObjectResult)result).Value!).ToJsonString());
             Assert.False((bool)answer["success"]!);
             Assert.False((bool)answer["relayed"]!);
-            Assert.True((bool)answer["waitsInMempool"]!);
+            Assert.False((bool)answer["waitsInMempool"]!);
             Assert.Equal(PeerHub.Got.Single().Hash, (string?)answer["hash"]);
         }
 
         [Fact]
-        public async Task AShieldedSendNoPeerTook_KeepsItsSuccessAnswer_WithTheFieldsAndAWarning()
+        public async Task AShieldedSendNoPeerTookYet_KeepsItsSuccessAnswer_WithTheFieldsAndAWarning()
         {
             await ConnectPeer();
-            PeerHub.Answer = "TFVP";
+            PeerHub.Answer = null;
+            P2PClient.RelayAnswerLimit = TimeSpan.FromSeconds(1);
             var tx = SignedTransfer();
 
             // The send step every shielded route ends with, and the answer the privacy routes return as it is.
@@ -427,9 +556,24 @@ namespace VerifiedXCore.Tests
             Assert.Equal(tx.Hash, (string?)answer["Hash"]);
             Assert.False((bool)answer["Relayed"]!);
             Assert.True((bool)answer["WaitsInMempool"]!);
-            Assert.Equal(NotRelayedAnswer.Warning(tx.Hash, waitsInMempool: true), (string?)answer["Warning"]);
+            Assert.Equal(1, (int)answer["PeersNotAnswering"]!);
             Assert.Contains("do not send it again", (string)answer["Warning"]!);
             Assert.True(Pooled(tx.Hash));
+        }
+
+        /// <summary>Every peer refuses a shielded send: it is out of the mempool, so its route's rollback of the spend is right.</summary>
+        [Fact]
+        public async Task AShieldedSendEveryPeerRefuses_IsNotSent_AndIsOutOfTheMempool()
+        {
+            await ConnectPeer();
+            PeerHub.Answer = "TFVP";
+            var tx = SignedTransfer();
+
+            var (ok, json) = await VerifiedXCore.Privacy.PrivacyApiHelper.BroadcastVerifiedPrivateTxAsync(tx);
+
+            Assert.False(ok);
+            Assert.False((bool)JObject.Parse(json)["Success"]!);
+            Assert.False(Pooled(tx.Hash));
         }
 
         [Fact]
@@ -451,7 +595,7 @@ namespace VerifiedXCore.Tests
         public void APlainNotSentMessage_BecomesAFailAnswerWithTheFields_AndOtherTextIsLeftAlone()
         {
             var hash = new string('a', 64);
-            var notRelayed = new List<(string, bool)> { (hash, false) };
+            var notRelayed = new List<TransactionData.NotRelayedNote> { new(hash, false, new P2PClient.RelayAnswers(0, 0, 0)) };
 
             var marked = JObject.Parse(NotRelayedAnswer.MarkText($"Transaction {hash} was not sent: no peer is connected, so it was sent to nobody, and this node's mempool did not take it either.", notRelayed));
 
@@ -470,7 +614,7 @@ namespace VerifiedXCore.Tests
             await ConnectPeer();
             PeerHub.Answer = "TFVP";
             var earlier = SignedTransfer();
-            Assert.NotNull(await TransactionData.RelayOwn(earlier, pooled: true));
+            Assert.NotNull(await TransactionData.RelayOwn(earlier, pooled: false));
             await Task.Delay(20);
 
             var result = await ThroughTheApiFilter("TXV1", "GetTxByHash", () => Task.FromResult<IActionResult>(new ObjectResult(JsonConvert.SerializeObject(new { Hash = earlier.Hash }))));
@@ -505,6 +649,7 @@ namespace VerifiedXCore.Tests
 
             Assert.False((bool)answer["Success"]!, (string?)answer["Message"]);
             Assert.StartsWith($"Transaction {PeerHub.Got.Single().Hash} was not sent", (string)answer["Message"]!);
+            Assert.False(Pooled(PeerHub.Got.Single().Hash));
         }
 
         [Fact]
