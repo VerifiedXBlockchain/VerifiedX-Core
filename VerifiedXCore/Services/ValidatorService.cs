@@ -530,7 +530,8 @@ namespace VerifiedXCore.Services
                     Fee = 0M.ToNormalizeDecimal(),
                     Nonce = sTreiAcct.Nonce,
                     TransactionType = TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT,
-                    Data = JsonConvert.SerializeObject(new
+                    // As every heartbeat: before a change point it repeats this validator's roll call, which one without it takes back.
+                    Data = VBTCValidatorHeartbeatService.HeartbeatData(new
                     {
                         ValidatorAddress = validator.Address,
                         IPAddress = ipAddress,
@@ -541,7 +542,7 @@ namespace VerifiedXCore.Services
                         IsS3C = Globals.IsS3CValidator,   // S3C §3.3/§3.4 — present on every heartbeat
                         Operator = Bitcoin.Services.SecurityFigures.DeclaredOperator(),   // TM-V2: "" when none
                         Signature = signature
-                    })
+                    }, Globals.LastBlock.Height + 1)
                 };
 
                 reactivationTx.Build();

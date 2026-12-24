@@ -72,6 +72,12 @@ namespace VerifiedXCore.Services
         /// served a whole exit time as a seat. Null when no clock runs (and below the height, so rows stay as they were).
         /// </summary>
         public long? ExitClockFromHeight { get; set; }
+        /// <summary>From Globals.SeatRollCallHeight: the address its last registration or heartbeat announced. Null before one is mined from it (and below the height, so rows stay as they were).</summary>
+        public string? LastIPAddress { get; set; }
+        /// <summary>From Globals.SeatRollCallHeight: the change point its last roll call is for, and whom it named there (SeatRollCall). Null when it named nobody.</summary>
+        public long? RollCallFor { get; set; }
+        public string? RollCallSilent { get; set; }
+        public string? RollCallNotVoting { get; set; }
         public long LastModifiedHeight { get; set; }
     }
 
@@ -87,6 +93,12 @@ namespace VerifiedXCore.Services
         /// Globals.SeatSuspendedExitBlocks, or from Globals.SlashBurnHeight an ejection), never by a suspension.
         /// </summary>
         public int Reference { get; set; }
+        /// <summary>
+        /// From Globals.SeatRollCallHeight: the last address on chain of each of <see cref="Members"/> in their order, null for
+        /// one that has none. Kept with the set, not read from the rows, so an election reads the same ones on every node
+        /// whatever its tip. Null below the height.
+        /// </summary>
+        public List<string>? MemberAddresses { get; set; }
         public long LastModifiedHeight { get; set; }
     }
 
@@ -110,7 +122,10 @@ namespace VerifiedXCore.Services
     /// <item><b>Suspension.</b> A seat with no sign of life for <see cref="Globals.SeatSuspendBlocks"/> is suspended at the next
     /// change point: out of P, nothing burned. A sign of life brings it back as a join, through the queue; from
     /// <see cref="Globals.SeatReturnsUnpacedHeight"/> at once, beside the joins the pace lets in. A suspended seat
-    /// silent for <see cref="Globals.SeatSuspendedExitBlocks"/> more is treated as an exit.</item>
+    /// silent for <see cref="Globals.SeatSuspendedExitBlocks"/> more is treated as an exit. From
+    /// <see cref="Globals.SeatRollCallHeight"/> it is suspended only when more than half of the reference says it did not hear
+    /// from it either (<see cref="SeatRollCall"/>): the block committee chooses what blocks carry, so blocks without a
+    /// seat's messages alone do not show that it is away.</item>
     /// <item><b>The ceremony stop.</b> Each set keeps a reference count that a suspension does not lower
     /// (<see cref="SeatSetRow.Reference"/>). While P is below 90% of it, key ceremonies stop
     /// (<see cref="CeremoniesStoppedAt"/>): an outage, or a committee that leaves heartbeats out, stalls ceremonies rather
@@ -424,6 +439,16 @@ namespace VerifiedXCore.Services
             if (attestationOutage != null
                 && rows.Count(r => r.State == SeatState.Seat && attestationOutage.TookPart.Contains(r.Address)) < VerifiedXCore.Bitcoin.Attestation.BtcAttestRules.MinSigners)
                 attestationOutage = null;
+            // From SeatRollCallHeight: whom more than half of the reference named, and who a finality outage can suspend at all (a
+            // seat back in P since the last final checkpoint is no voter yet, so that it did not vote says nothing).
+            var named = SeatRollCall.Active(height)
+                ? SeatRollCall.NamedAt(height, rows.Where(r => r.State == SeatState.Seat && r.RollCallFor == height && HoldsItsSeat(r, ValidatorBond.Row(r.Address, db), height)), db) : null;
+            var voters = named != null && outage != null && Finality.LastJustified(db) is { } justified
+                ? new HashSet<string>(Finality.VotersFor(justified.Epoch, db, height), StringComparer.Ordinal) : null;
+            var voting = voters != null ? new Finality.VotingLook(Finality.NewestDueTarget(height), db) : null;
+            bool Silent(ValidatorSeatRow row) => QuietAt(row, height) && (named == null || named.Silent.Contains(row.Address));
+            bool StoppedVoting(ValidatorSeatRow row, long lastFinal) => named == null ? !Finality.VotedSince(row.Address, lastFinal, db)
+                : named.NotVoting.Contains(row.Address) && voters?.Contains(row.Address) == true && voting?.VotesRegularly(row.Address) == false;
             var n = rows.Count(r => r.State == SeatState.Seat);
             // Those in the reference count (a seat, a suspended seat, or one queued on its return) ejected here.
             var ejected = 0;
@@ -436,7 +461,7 @@ namespace VerifiedXCore.Services
                     case SeatState.Seat:
                     case SeatState.Queued:
                     case SeatState.Suspended:
-                        if (!Holds(bond, row, height) || bond!.FundedSinceHeight != row.BondFundedSinceHeight)
+                        if (!HoldsItsSeat(row, bond, height))
                         {
                             if (Ejected(bond, height) && InReference(row)) ejected++;
                             // It left for good (its bond exited or was slashed, or it declared S3C): out, and off the reference.
@@ -445,7 +470,7 @@ namespace VerifiedXCore.Services
                             Save(row, db);
                             ForgetOutage(row, height, db);
                         }
-                        else if (row.State == SeatState.Seat && !HasSignOfLife(row.LastSignOfLifeHeight, height, Globals.SeatSuspendBlocks))
+                        else if (row.State == SeatState.Seat && Silent(row))
                         {
                             row.State = SeatState.Suspended;
                             row.SuspendedAtHeight = height;
@@ -453,7 +478,7 @@ namespace VerifiedXCore.Services
                             if (height >= Globals.CeremonyLivenessHeight) row.ExitClockFromHeight ??= height;
                             Save(row, db);
                         }
-                        else if (row.State == SeatState.Seat && outage is long lastFinal && !Finality.VotedSince(row.Address, lastFinal, db))
+                        else if (row.State == SeatState.Seat && outage is long lastFinal && StoppedVoting(row, lastFinal))
                         {
                             // Finality has stalled and this seat has not voted since: out of the voters until it shows life
                             // again, so the seats still voting can finalize (a third of P offline otherwise freezes it for
@@ -630,8 +655,32 @@ namespace VerifiedXCore.Services
             // at once, the carried count too, so a join does not hide an exit still waiting its turn. An ejection lowers it at
             // once, outside the pace (0 below Globals.SlashBurnHeight): previous - LeavesAt(n) + new seats - ejected.
             var counted = rows.Count(InReference);
-            var reference = Math.Max(counted, (SetInForceAt(height, db)?.Reference ?? 0) - LeavesAt(n) + newSeats - ejected);
-            Sets(db).Upsert(new SeatSetRow { ChangePointHeight = height, Members = members, Reference = reference, LastModifiedHeight = StateWriteContext.StampHeight });
+            var previous = SetInForceAt(height, db);
+            var reference = Math.Max(counted, (previous?.Reference ?? 0) - LeavesAt(n) + newSeats - ejected);
+            List<string>? addresses = null;
+            if (SeatRollCall.Active(height))
+            {
+                if (previous?.MemberAddresses == null) ReadAddresses(rows, height, db);
+                var byAddress = rows.Where(r => r.State == SeatState.Seat).ToDictionary(r => r.Address, r => r.LastIPAddress ?? "", StringComparer.Ordinal);
+                addresses = members.Select(m => byAddress[m]).ToList();
+            }
+            Sets(db).Upsert(new SeatSetRow { ChangePointHeight = height, Members = members, Reference = reference, MemberAddresses = addresses, LastModifiedHeight = StateWriteContext.StampHeight });
+        }
+
+        /// <summary>At the first set taken from Globals.SeatRollCallHeight: the addresses announced before the height, read from the blocks: the seats', and those of every other row, which may still enter P at a later change point without another heartbeat.</summary>
+        private static void ReadAddresses(List<ValidatorSeatRow> rows, long height, LiteDatabase? db)
+        {
+            var missing = rows.Where(r => r.LastIPAddress == null).ToList();
+            if (missing.Count == 0) return;
+            var seen = VBTCValidatorRegistry.GetValidatorsSeenWithin(height - 1, (int)Globals.SeatSignOfLifeBlocks)
+                .Where(v => !string.IsNullOrEmpty(v.ValidatorAddress) && VreeElection.IsDialable(v.IPAddress))
+                .GroupBy(v => v.ValidatorAddress, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.First().IPAddress, StringComparer.Ordinal);
+            foreach (var row in missing)
+                if (seen.TryGetValue(row.Address, out var ip))
+                {
+                    row.LastIPAddress = ip;
+                    Save(row, db);
+                }
         }
 
         /// <summary>
@@ -704,6 +753,16 @@ namespace VerifiedXCore.Services
             var existing = Row(tx.FromAddress, db);
             var row = existing ?? new ValidatorSeatRow { Address = tx.FromAddress };
             RaiseSignOfLife(row, height, isNew: existing == null);
+            if (SeatRollCall.Active(height))
+            {
+                row.LastIPAddress = SeatRollCall.AnnouncedAddress(tx.Data, height) ?? row.LastIPAddress;
+                if (SeatRollCall.ChangePointJudged(height) != null)
+                {
+                    // The last one before a change point is what the seat says there, also when it names nobody.
+                    var said = SeatRollCall.Read(row.Address, tx.Data, height, db);
+                    (row.RollCallFor, row.RollCallSilent, row.RollCallNotVoting) = (said?.ChangePoint, said?.Silent, said?.NotVoting);
+                }
+            }
             var isS3C = DeclaredS3C(tx.Data, height);
             Save(row, db);
             if (isS3C == true && !row.IsS3C && (row.State == SeatState.Seat || row.State == SeatState.Suspended))
@@ -750,6 +809,9 @@ namespace VerifiedXCore.Services
 
         private static bool HasSignOfLife(long lastHeight, long height, long window) => lastHeight > 0 && height - lastHeight <= window;
 
+        /// <summary>Whether blocks carried no sign of life of a seat for so long that the change point at <paramref name="height"/> may suspend it.</summary>
+        internal static bool QuietAt(ValidatorSeatRow row, long height) => !HasSignOfLife(row.LastSignOfLifeHeight, height, Globals.SeatSuspendBlocks);
+
         /// <summary>The block from which a bond's stake is aged for a seat.</summary>
         private static long AgedAt(ValidatorBondRow bond) => bond.FundedSinceHeight + Globals.SeatAgeBlocks;
 
@@ -759,6 +821,10 @@ namespace VerifiedXCore.Services
         /// </summary>
         private static bool Holds(ValidatorBondRow? bond, ValidatorSeatRow row, long height) =>
             bond != null && !bond.Released && bond.ExitHeight == 0 && bond.FundedSinceHeight != 0 && !row.IsS3C && !Ejected(bond, height);
+
+        /// <summary>Whether a row's bond still holds its seat or place in the queue at the change point <paramref name="height"/>, and is the one it was taken with.</summary>
+        private static bool HoldsItsSeat(ValidatorSeatRow row, ValidatorBondRow? bond, long height) =>
+            Holds(bond, row, height) && bond!.FundedSinceHeight == row.BondFundedSinceHeight;
 
         /// <summary>
         /// Whether the bond was slashed by a block below the change point <paramref name="height"/>, read from

@@ -1874,6 +1874,17 @@ namespace VerifiedXCore
         public static long SeatReturnsUnpacedHeight = long.MaxValue;
         public const long SeatReturnsUnpacedTestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this height what the block committee carried no longer decides on its own who is online (SeatRollCall). A seat is
+        /// suspended, for silence or for a finality outage, only when seats making up more than half of the reference signed that
+        /// they did not hear from it either, each in its own heartbeat before the change point; in a finality outage a seat is
+        /// judged by how regularly it voted lately, not by one vote since the last final checkpoint. A seat stays a candidate
+        /// for the committee at its last address on chain, and is among an epoch's producers, however long before it a block last
+        /// carried its heartbeat. A change point's roll calls are read from this height on, so at the first change points from it nobody is
+        /// suspended whom the seats did not have time to name. Unset (long.MaxValue) on mainnet and testnet.
+        /// </summary>
+        public static long SeatRollCallHeight = long.MaxValue;
+        public const long SeatRollCallTestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this height a reserve's Recover() may name the tokens to bring first and the entries of a full recovery address
         /// that go onto the reserve's row to make room for them, signed by the recovery key (Services.RecoveryTokens). No debit
         /// or credit of an entry it names shares its block (SameBlockDebitGuard). Unset (long.MaxValue) on mainnet and testnet.
