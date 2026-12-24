@@ -163,19 +163,18 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// Once the fee is paid, one that is needed and has no room is asked again at once, for as long as more than half of the attempts there
-        /// were to spare are left: then it is dropped for the next refusal, as before the fee is paid. And where the floor cannot be met by
-        /// those that keep places, always: the others' places are the creation's only while the fee counts, and it has no time to lose.
+        /// Once the fee is paid, one that is needed and has no room is asked again at once, and is never dropped for that: it may get a place for as long
+        /// as the fee counts. That holds as well where the floor cannot be met by those that keep places.
         /// </summary>
         [Theory]
         [InlineData(5, 1, 0, true, 3)]    // every validator is needed
-        [InlineData(5, 30, 0, true, 32)]  // 63 attempts to spare
-        [InlineData(5, 31, 0, false, 32)]
+        [InlineData(5, 49, 0, true, 51)]
+        [InlineData(5, 50, 0, false, 64)] // by then the fee counts no more
         [InlineData(20, 20, 0, true, 22)]
         [InlineData(5, 1, 1, true, 3)]
-        [InlineData(5, 2, 1, false, 3)]
+        [InlineData(5, 2, 1, true, 4)]
         [InlineData(40, 2, 4, true, 4)]   // as many of an older version as the floor can spare
-        [InlineData(40, 2, 5, false, 3)]
+        [InlineData(40, 2, 5, true, 4)]
         public async Task OneThatIsNeededAndHasNoRoom_IsAskedAgain_OnceTheFeeIsPaid(int n, int refusals, int older, bool done, int attempts)
         {
             using var network = new Timed(n);
@@ -208,36 +207,36 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// One that stays full though the fee is paid, whatever it says, is asked again after one that failed a ceremony lately and takes part now. Asked
-        /// first, it used up half of the attempts, and the fee counted no more for one of an older version, which keeps no place.
+        /// One that stays full though the fee is paid, whatever it says, is asked until half of the attempts are used. It is not dropped then: the one that
+        /// failed a ceremony lately comes first, a place is held at the other meanwhile, and it takes part once the ceremony would end without it.
         /// </summary>
         [Theory]
-        [InlineData(false, false)]
-        [InlineData(false, true)]
-        [InlineData(true, false)]
-        [InlineData(true, true)]
-        public async Task OneThatStaysFull_IsAskedAgain_AfterThoseThatMayTakePart(bool names, bool older)
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task OneThatStaysFull_ComesBackAfterTheOthers_OnceTheFeeIsPaid(bool names)
         {
-            using var network = new Timed(40, slow: 1);
-            var (full, takesPart) = (network.All[0].ValidatorAddress, network.All[1].ValidatorAddress);
-            network.NoRoomIn[full] = Enumerable.Range(2, 63).ToArray();
+            using var network = new Timed(40, slow: 0);
+            var (full, known) = (network.All[0].ValidatorAddress, network.All[1].ValidatorAddress);
+            network.NoRoomIn[full] = Enumerable.Range(2, 32).ToArray();
             if (names) network.Names[full] = 1.01M;
-            if (older) network.Older.Add(takesPart);
-            FrostMPCService.RecentDkgFailures[takesPart] = (long.MaxValue, "did not finish the key ceremony");
-            foreach (var v in network.All.Skip(2).Take(2)) network.Silent.Add(v.ValidatorAddress);
+            FrostMPCService.RecentDkgFailures[known] = (long.MaxValue, "did not finish the key ceremony");
+            network.Slow.Add(known);
+            foreach (var v in network.All.Skip(2).Take(3)) network.Silent.Add(v.ValidatorAddress);
             var run = await network.Create();
             Assert.True(run.Result != null, $"{run.Error} after {run.Attempts} attempts");
-            Assert.Equal((5, 1, true), (run.Attempts, network.Paid, run.Result!.ParticipantAddresses.Contains(takesPart)));
+            Assert.Equal((35, 1, true), (run.Attempts, network.Paid, run.Result!.ParticipantAddresses.Contains(full)));
+            Assert.Equal(new[] { 33 }, Enumerable.Range(0, run.Attempts).Where(i => network.Asked[i].Contains(known)));
+            Assert.Equal((false, true), (network.Asked[33].Contains(full), network.Held[33].Contains(full)));
         }
 
         /// <summary>
         /// Until they come back, those dropped before the fee count as lost, as they did. For the attempts there are to spare: another that has no room
         /// is asked again as often. For the validators that keep places: where the others need one that keeps none, and its place is the creation's only
-        /// while the fee counts, one without room is not asked again and again.
+        /// while the fee counts, one without room is not asked before the others that sit out.
         /// </summary>
         [Theory]
         [InlineData(512, 51, 0, 40, 43)] // all that the floor can spare were dropped: every attempt is there for the one without room
-        [InlineData(40, 4, 1, 20, 5)]    // 35 that keep places and one that does not, of 36: those dropped come back for the one without room
+        [InlineData(40, 4, 1, 20, 6)]    // 35 that keep places and one that does not, of 36: those dropped come back with the one without room
         public async Task ThoseFullBeforeTheFee_CountAsLost_UntilTheyComeBack(int n, int full, int older, int refusals, int attempts)
         {
             using var network = new Timed(n, slow: 0);
@@ -250,12 +249,13 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// One that has no room after the fee, and names a higher one, is asked again like any other: others' ceremonies end there. Where none does in
-        /// time, no second fee is paid, and the owner is told the one that was named.
+        /// One that has no room after the fee, and names a higher one, is asked again like any other: others' ceremonies end there. Where none does while
+        /// the fee counts, no second one is paid, and the owner is told the one that was named.
         /// </summary>
         [Theory]
         [InlineData(30, true)]
-        [InlineData(31, false)]
+        [InlineData(49, true)]
+        [InlineData(50, false)]
         public async Task OneThatNamesAHigherFeeThanWasPaid_IsAskedAgain_AndItsFeeToldInTheEnd(int refusals, bool done)
         {
             using var network = new Timed(5);
@@ -263,7 +263,7 @@ namespace VerifiedXCore.Tests
             (network.NoRoomIn[a], network.Names[a]) = (Enumerable.Range(2, refusals).ToArray(), 1.01M);
             var run = await network.Create();
             Assert.True(done == (run.Result != null), $"{run.Error} after {run.Attempts} attempts");
-            Assert.Equal((32, 1, done ? null : (decimal?)1.01M), (run.Attempts, network.Paid, run.PriorityFeeThatWins));
+            Assert.Equal((done ? refusals + 2 : 64, 1, done ? null : (decimal?)1.01M), (run.Attempts, network.Paid, run.PriorityFeeThatWins));
         }
 
         /// <summary>Where every validator is needed, one that sees the fee's block many blocks after the coordinator is asked until it does.</summary>

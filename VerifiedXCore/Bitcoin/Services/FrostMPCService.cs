@@ -312,7 +312,7 @@ namespace VerifiedXCore.Bitcoin.Services
             UploadBudget,
             /// <summary>
             /// It had no room for the ceremony (<see cref="DkgAttempt.Busy"/>): it is asked once more, and dropped if it has none then. Once
-            /// the fee is paid, only when half of the attempts there were to spare are used (<see cref="FullAgain"/>).
+            /// the fee is paid, it is asked until half of the attempts there were to spare are used, and not dropped then (<see cref="StayedFull"/>).
             /// </summary>
             NoRoom,
             /// <summary>
@@ -324,15 +324,11 @@ namespace VerifiedXCore.Bitcoin.Services
             /// <summary>It failed a recent ceremony (<see cref="RecentDkgFailures"/>), and may fail this one.</summary>
             FailedLately,
             /// <summary>
-            /// It had no room when it came back, and the fee is paid. After those that may take part: asked before them, one that stays full
-            /// used up the attempts and the time that the fee counts.
+            /// It had no room again when it came back, and the fee is paid; or it was dropped for that before. A place may come free there while the
+            /// fee counts, or be held at it beside the attempts. It comes back where the ceremony would end without it, as often as there are
+            /// attempts, and is counted among those the floor lost until then.
             /// </summary>
-            FullAgain,
-            /// <summary>
-            /// It was dropped for want of room before the fee was paid. A place may be free there by now, or be held at it beside the attempts. It
-            /// comes back where the ceremony would end without it, and is counted among those the floor lost until then.
-            /// </summary>
-            FullBeforeTheFee,
+            StayedFull,
         }
 
         /// <summary>
@@ -546,8 +542,8 @@ namespace VerifiedXCore.Bitcoin.Services
             // ones), they are used as they come.
             var spare = SpareForTheFloor(participants.Count, participantShortfall);
             var fewAttempts = attempts - 1 - spare < 4;
-            var order = fewAttempts ? new[] { DkgSitsOut.UploadBudget, DkgSitsOut.AskedForFee, DkgSitsOut.NoRoom, DkgSitsOut.FailedLately, DkgSitsOut.FullAgain, DkgSitsOut.FullBeforeTheFee } : Enum.GetValues<DkgSitsOut>();
-            bool CountsAsLost(string address) => sittingOut.TryGetValue(address, out var sits) && sits.Why == DkgSitsOut.FullBeforeTheFee;
+            var order = fewAttempts ? new[] { DkgSitsOut.UploadBudget, DkgSitsOut.AskedForFee, DkgSitsOut.NoRoom, DkgSitsOut.FailedLately, DkgSitsOut.StayedFull } : Enum.GetValues<DkgSitsOut>();
+            bool CountsAsLost(string address) => sittingOut.TryGetValue(address, out var sits) && sits.Why == DkgSitsOut.StayedFull;
             int ToSpare() => attempts - run.Attempts - 1 - Math.Max(0, spare - run.Excluded.Count - sittingOut.Keys.Count(CountsAsLost));
             bool NoneToSpare() => !fewAttempts && ToSpare() <= (feeAsked ? 0 : 2);
             // The least fee with which those that refused for want of a place, and were won with it, would have met the floor.
@@ -597,7 +593,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     break;
                 }
                 // No attempt left to spare on more of them taking turns: from here on nobody is left out for the budget, one that has no
-                // room is dropped, and those that asked for the fee come back though the floor holds without them.
+                // room is dropped (once the fee is paid: comes last), and those that asked for the fee come back though the floor holds without them.
                 if (NoneToSpare())
                 {
                     sendWholeSet = true;
@@ -643,7 +639,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     if (paid)
                     {
                         foreach (var address in droppedForRoom)
-                            if (run.Excluded.Remove(address, out var noRoom)) sittingOut[address] = (DkgSitsOut.FullBeforeTheFee, noRoom, attempt);
+                            if (run.Excluded.Remove(address, out var noRoom)) sittingOut[address] = (DkgSitsOut.StayedFull, noRoom, attempt);
                         participants = everyone.Where(v => !run.Excluded.ContainsKey(v.ValidatorAddress)).ToList();
                     }
                     LogUtility.Log($"[FROST MPC] Bringing back {back.Count} validator(s) that sat out: " + string.Join(", ", back.Select(sits => $"{sits.Key} ({sits.Value.Why})")),
@@ -700,7 +696,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 // No fee wins a place for a start that a web wallet's owner signed alone (FrostSessionStorage.DkgPlaceToTake).
                 var feeWinsAPlace = auth == null || auth.Coordinator != null;
                 bool SaidNoRoom(string address, string reason) => (reason == PriorityFeeNeededFailure || outcome.Busy.Contains(address)) && !outcome.Proven.Contains(address);
-                // Once the fee is paid, one that has no room yet (it may see the fee's block late) is not dropped for a second refusal
+                // Once the fee is paid, one that has no room yet (it may see the fee's block late) is asked before any other that sits out
                 // while more than half of the attempts there were to spare are left: such an attempt is over in seconds. Not where fewer
                 // validators than the floor needs said that they keep places: the others' are the ceremony's only while the fee counts.
                 // One that names a higher fee than was paid is asked again too: a place comes free there for this one as ceremonies end.
@@ -725,7 +721,8 @@ namespace VerifiedXCore.Bitcoin.Services
                         : !SaidNoRoom(address, reason) ? null
                         : !feeAsked && feeWinsAPlace && FeeWins(address) && (reason == PriorityFeeNeededFailure || askedForFee.Contains(address) || (outcome.LostPlace.Contains(address) && !mayComeBack)
                             || (ownerChoseMore && outcome.FeeThatWins.ContainsKey(address))) ? DkgSitsOut.AskedForFee
-                        : mayComeBack ? (hadNoRoom.Contains(address) ? DkgSitsOut.FullAgain : DkgSitsOut.NoRoom) : null;
+                        : mayComeBack ? DkgSitsOut.NoRoom
+                        : feePaid ? DkgSitsOut.StayedFull : null;
                     if (why != null)
                     {
                         feeWanted |= why == DkgSitsOut.AskedForFee;
