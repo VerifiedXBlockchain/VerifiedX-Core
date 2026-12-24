@@ -1382,6 +1382,42 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
+        /// At a node's start, once its tip is read and before it judges, votes on or signs anything: the value is built whole
+        /// from the state on disk (the one kept from before was dropped when the stores were opened, EnsureIndexes), as of the
+        /// block the state is applied through, so that no block or checkpoint pays for it. Only when the next checkpoint takes
+        /// the state by the set hash and the state is in order (synced, applied through the tip); otherwise, or when it fails,
+        /// the next checkpoint builds it whole, as before. Never throws.
+        /// </summary>
+        public static void BuildAtStart()
+        {
+            try
+            {
+                var d = BtcAttestStore.Db;
+                var tip = Globals.LastBlock?.Height ?? -1;
+                if (d == null || tip < 0 || Globals.FinalityEpochBlocks <= 0) return;
+                if (StateData.StateAppliedThrough < tip) return;                        // held for a repair, or not applied
+                if (Services.StateTreiStatusService.GetStatus() is not { IsSynced: true }) return;
+                var next = (tip / Globals.FinalityEpochBlocks + 1) * Globals.FinalityEpochBlocks;
+                if (!Active(next)) return;
+                var watch = System.Diagnostics.Stopwatch.StartNew();
+                BuiltWholeForTests++;
+                BuiltAtStartForTests++;
+                Wipe(d);
+                Build(keep: d, tip);
+                Finish(d, Meta(d).FindById(1)!, BigInteger.One, BigInteger.One, tip);
+                _rebuildNext = false;
+                LogUtility.Log($"[CheckpointAccumulator] Built the state's set hash whole at start, as of block {tip}, in {watch.ElapsedMilliseconds:N0} ms.", "CheckpointAccumulator");
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"The checkpoint set hash could not be built at start; the next checkpoint builds it whole: {ex.Message}", "CheckpointAccumulator.BuildAtStart()");
+            }
+        }
+
+        /// <summary>Test seam: the times the value was built at a node's start.</summary>
+        internal static long BuiltAtStartForTests;
+
+        /// <summary>
         /// When the stores are opened (at start, and after a change of chain reference): the indexes the set hash reads by are made
         /// here, on the kept collections (write height, the folds' order, the key) and on the blocks (height), so that no block's
         /// apply builds one, which on a large state takes a while on every node at once. In a block's path each is then only
@@ -1393,6 +1429,11 @@ namespace VerifiedXCore.Services
             try
             {
                 UndoEntries(db);
+                // The value kept from before the stores were opened is not trusted: a store's commit returns while its pages are
+                // still queued in memory, so after a stop the accounts may have lost a block that a fold kept in the attestation
+                // store had hashed, and the kept value would then hold a state the node no longer has. It is built whole from the
+                // state as it is, at the node's start (BuildAtStart) or else at the next checkpoint.
+                Meta(db).Delete(1);
                 foreach (var (tag, source, coll) in KeptSources)
                     if (source() is { } sdb) Source(sdb, coll, tag);
                 EnsureBlockIndex();

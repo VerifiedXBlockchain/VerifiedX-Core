@@ -1064,7 +1064,8 @@ namespace VerifiedXCore.Tests
         /// A fold writes the kept elements as it runs, keeping each one it replaces. Taken back (the state taken back below its
         /// block, the rows put back as they were), it puts them back before the next fold: in transactions of WritesPerCommit,
         /// marked first, so one stopped part way keeps the batches it put back and is finished the next time. The elements are
-        /// then those of the checkpoint, and the commitment the one built whole.
+        /// then those of the checkpoint. After a restart the value kept from before is not trusted, and the checkpoint builds it
+        /// whole, with the commitment the whole build gives.
         /// </summary>
         [Fact]
         public void AFoldTakenBack_PutsTheKeptElementsBack_AndOneStoppedPartWayIsFinished()
@@ -1098,17 +1099,19 @@ namespace VerifiedXCore.Tests
             var part = Kept();
             Assert.Equal(CheckpointAccumulator.WritesPerCommit, keptAtGate.Count(e => part[e.Key].AsSpan().SequenceEqual(e.Value)));
 
-            DbContext.CloseDB();                                                                    // a restart
-            DbContext.Initialize();
             var back = CheckpointAccumulator.FoldsTakenBackForTests;
-            Start(Gate + 2);
+            Start(Gate + 2);                                                                        // the next start finishes it
             Assert.Equal(back + 1, CheckpointAccumulator.FoldsTakenBackForTests);
             var now = Kept();
             Assert.All(keptAtGate, e => Assert.True(now[e.Key].AsSpan().SequenceEqual(e.Value)));
             Assert.Equal(Gate + 1, CheckpointAccumulator.FoldedToForTests()!.Value.To);           // folded anew, to the other block
+
+            DbContext.CloseDB();                                                                    // a restart: the value is dropped
+            DbContext.Initialize();
+            Assert.Null(DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.MetaCollection).FindById(1));
             var built = CheckpointAccumulator.BuiltWholeForTests;
             Checkpoint(Gate + 10);
-            Assert.Equal(built, CheckpointAccumulator.BuiltWholeForTests);                         // updated, not built whole
+            Assert.Equal(built + 1, CheckpointAccumulator.BuiltWholeForTests);                     // built whole
         }
 
         /// <summary>
@@ -1517,6 +1520,52 @@ namespace VerifiedXCore.Tests
             for (var b = 4; b <= 10; b++) Start(Gate + b);
             Checkpoint(Gate + 10);                                                               // the one built whole
             Assert.Equal(built + 1, CheckpointAccumulator.BuiltWholeForTests);
+        }
+
+        /// <summary>
+        /// A stop in which the account store loses its last block's writes (a commit returns while its pages are still queued)
+        /// while the attestation store keeps the fold that hashed them. After the restart the value kept from before is not
+        /// trusted: built whole at the node's start or at the next checkpoint, the node's next commitment is the one of the state
+        /// it has, so it differs from its peers' and finality sees it.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void AStopThatLosesTheAccountsLastBlock_GivesTheCommitmentOfTheStateTheNodeHas(bool builtAtStart)
+        {
+            var prior = Globals.LastBlock;
+            string Run(bool lose)
+            {
+                Checkpoint(Gate);
+                AccountStateTrei? before = null;
+                for (var b = 1; b <= 5; b++)
+                {
+                    var key = $"xA{b:D3}";
+                    if (b == 5) before = Account(key);
+                    At(Gate + b, () => { var a = Account(key); a.Balance += b; StateData.GetAccountStateTrei().UpdateSafe(a); });
+                    Start(Gate + b + 1);                                                          // folds block Gate + b
+                }
+                if (lose) StateData.GetAccountStateTrei().Update(before!);                         // the lost commit: the row as it was, its old height
+                DbContext.CloseDB();                                                                // the stop, and the start
+                DbContext.Initialize();
+                if (builtAtStart)
+                {
+                    Globals.LastBlock = new Block { Height = Gate + 6 };
+                    StateTreiStatusService.SetSynced(Gate + 6);
+                    var atStart = CheckpointAccumulator.BuiltAtStartForTests;
+                    CheckpointAccumulator.BuildAtStart();
+                    Assert.Equal(atStart + 1, CheckpointAccumulator.BuiltAtStartForTests);
+                }
+                for (var b = 7; b <= 10; b++) Start(Gate + b);
+                return Checkpoint(Gate + 10).Commitment;                                           // the one built whole from the state it has
+            }
+            try
+            {
+                var healthy = Run(lose: false);
+                Fresh();
+                Assert.NotEqual(healthy, Run(lose: true));
+            }
+            finally { Globals.LastBlock = prior; }
         }
 
         /// <summary>The start of a block whose fold does not run (as when its record was dropped): what it would fold is left behind.</summary>
