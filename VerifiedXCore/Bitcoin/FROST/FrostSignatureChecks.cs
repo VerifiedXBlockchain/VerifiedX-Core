@@ -446,8 +446,9 @@ namespace VerifiedXCore.Bitcoin.FROST
 
         /// <summary>
         /// <see cref="Checked"/> for a signature any one of <paramref name="signers"/> may have made (a leader's, or the
-        /// coordinator its owner delegated to): under one place in each count, so a signature made by the second is not
-        /// first charged as one of the first's that did not verify. <paramref name="signedBy"/> is the one that made it; null for a copy of a
+        /// coordinator its owner delegated to): under one place in the source's count, so a signature made by the second is not
+        /// first charged as one of the first's that did not verify, and in the session's count of the one that made it alone: whatever
+        /// one of them signs, the others' are checked. <paramref name="signedBy"/> is the one that made it; null for a copy of a
         /// message that <paramref name="session"/> had checked within the minute, whose signer is not looked for again.
         /// </summary>
         public static bool CheckedByAny(Source source, IReadOnlyList<string> signers, string message, string signature, out string? signedBy, out string reason, string refusal, object? session = null, bool ofFinished = false)
@@ -455,24 +456,31 @@ namespace VerifiedXCore.Bitcoin.FROST
             signedBy = null;
             if (signers.Count == 0) { reason = refusal; return false; }
             if (session != null && signers.Any(s => KnownForSession(session, s, message, signature))) { reason = ""; return true; }
-            var first = signers[0];
-            SessionCheck? taken = null;
-            if (session != null && (taken = TakeForSession(session, first, source.Network, resultRead: ofFinished)) == null) { reason = Busy; return false; }
-            if (TryReserveFor(source, session, signers) is not { } reserved) { GiveBack(taken); reason = Busy; return false; }
+            if (TryReserveFor(source, session, signers) is not { } reserved) { reason = Busy; return false; }
+            var (used, failed) = (false, false);
             foreach (var signer in signers)
+            {
+                SessionCheck? taken = null;
+                if (session != null && (taken = TakeForSession(session, signer, source.Network, resultRead: ofFinished)) == null)
+                {
+                    used = true;
+                    // The session's own key: the message is most likely its own, and is not charged to its sender as one that did not verify.
+                    if (string.Equals(signer, SessionKey(session), StringComparison.Ordinal)) break;
+                    continue;
+                }
                 if (VerifiedXCore.Services.SignatureService.VerifySignature(signer, message, signature))
                 {
                     signedBy = signer;
                     Release(reserved);
-                    if (session != null)
-                    {
-                        NoteVerifiedForSession(session, first, message, signature); // an abort is the same for every validator: it earns no place
-                    }
+                    if (session != null) NoteVerifiedForSession(session, signer, message, signature); // an abort is the same for every validator: it earns no place
                     reason = "";
                     return true;
                 }
-            GiveBack(taken);
-            reason = refusal;
+                failed = true;
+                GiveBack(taken);
+            }
+            if (!failed) Release(reserved); // none was checked
+            reason = used ? Busy : refusal;
             return false;
         }
 

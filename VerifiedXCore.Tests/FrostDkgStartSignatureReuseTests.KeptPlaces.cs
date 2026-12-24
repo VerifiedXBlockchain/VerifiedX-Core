@@ -1185,12 +1185,7 @@ namespace VerifiedXCore.Tests
             var owner = Signers[3];
             using var room = new FewPlaces(owner.Address);
             var (start, coordinator) = PlainIdStart(owner);
-            var formerUid = FrostDkgAttestation.NewContractUid(owner.Address);
-            var former = FrostCoordinatorKeys.NewFor(formerUid)!;
-            var its = JsonConvert.DeserializeObject<FrostDKGStartRequest>(JsonConvert.SerializeObject(start))!;
-            (its.SmartContractUID, its.CoordinatorAddress) = (formerUid, former.Address);
-            its.DelegationSignature = SignedBy(owner, FrostDkgLeaderAuth.DelegationMessage(VerifiedXCore.Services.ConsensusMessageFormatter.NetworkName, formerUid, former.Address));
-            its.BodySignature = former.Sign(FrostDkgLeaderAuth.StartMessage(FrostDkgLeaderAuth.StartBodyHash(its)));
+            var (its, former) = AFormersStart(start, owner);
 
             Task<(HttpStatusCode Status, string Body)>? itsStart = null;
             if (formers == FormersStart.InWork)
@@ -1220,6 +1215,88 @@ namespace VerifiedXCore.Tests
             Assert.Equal(HttpStatusCode.OK, (await Abort(server, Told(start, coordinator.Sign, finished: true))).Status);
             Assert.Empty(KeptPlaces());
             if (itsStart != null) { steps.Release("before-note", 1); Assert.NotEqual(HttpStatusCode.OK, (await itsStart).Status); }
+        }
+
+        /// <summary>A start of its own that a coordinator the owner delegated another creation to before makes under the id of <paramref name="of"/>.</summary>
+        private (FrostDKGStartRequest Start, FrostCoordinatorKey Former) AFormersStart(FrostDKGStartRequest of, V owner)
+        {
+            var uid = FrostDkgAttestation.NewContractUid(owner.Address);
+            var former = FrostCoordinatorKeys.NewFor(uid)!;
+            var its = JsonConvert.DeserializeObject<FrostDKGStartRequest>(JsonConvert.SerializeObject(of))!;
+            (its.SmartContractUID, its.CoordinatorAddress) = (uid, former.Address);
+            its.DelegationSignature = SignedBy(owner, FrostDkgLeaderAuth.DelegationMessage(VerifiedXCore.Services.ConsensusMessageFormatter.NetworkName, uid, former.Address));
+            its.BodySignature = former.Sign(FrostDkgLeaderAuth.StartMessage(FrostDkgLeaderAuth.StartBodyHash(its)));
+            return (its, former);
+        }
+
+        /// <summary>
+        /// A former coordinator signs one message after another for its own start, until no more of its own are checked: those of another former
+        /// one, of the creation's coordinator and of its owner are checked all the same, while the ceremony is under way and once it has finished.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AFormerCoordinatorsMessages_UseNothingOfTheCoordinatorsCount(bool finished)
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: false);
+            using var checks = new CountedChecks();
+            var owner = Signers[3];
+            using var room = new FewPlaces(owner.Address) { Paid = 0M };
+            var (start, coordinator) = PlainIdStart(owner);
+            var (its, former) = AFormersStart(start, owner);
+            var (another, anotherFormer) = AFormersStart(start, owner);
+            var others = EveryPlaceTaken();
+            await RefusedForTheFee(server, another);
+            FrostSessionStorage.AbortDkg(others[0]);
+            room.Paid = FrostSessionStorage.DkgPriorityFeePerPlace;
+            await Taken(server, start);
+            using var inWork = FrostSessionStorage.WorkOnDkgStart(its.SessionId, owner.Address, former.Address);
+            var session = FrostSessionStorage.DKGSessions[start.SessionId];
+            session.IsCompleted = finished;
+
+            var now = TimeUtil.GetTime();
+            string At(FrostDKGStartRequest of, Func<string, string> sign, int secondsAgo) => JsonConvert.SerializeObject(new FrostDKGAbortRequest
+            {
+                SessionId = of.SessionId, LeaderAddress = of.LeaderAddress, Timestamp = now - secondsAgo, Finished = finished,
+                LeaderSignature = sign(FrostDKGAbortRequest.Message(of.SessionId, of.LeaderAddress, now - secondsAgo, finished ? Globals.ValidatorAddress : null)),
+            });
+            var itsCount = finished ? FrostSignatureChecks.FinishedResultChecksAMinute : FrostSignatureChecks.ChecksPerSessionSignerAMinute;
+            var first = At(its, former.Sign, 0);
+            for (var i = 0; i < itsCount; i++)
+                Assert.Equal(HttpStatusCode.OK, (await SendFrom(server, ForwardedFrom, "POST", "/frost/dkg/abort", body: i == 0 ? first : At(its, former.Sign, i))).Status);
+            Assert.Equal(HttpStatusCode.TooManyRequests, (await SendFrom(server, ForwardedFrom, "POST", "/frost/dkg/abort", body: At(its, former.Sign, itsCount))).Status);
+            // While the ceremony is under way a copy of a message is known by the count it was made in, and not checked again.
+            if (!finished) Assert.Equal(HttpStatusCode.OK, (await SendFrom(server, ForwardedFrom, "POST", "/frost/dkg/abort", body: first)).Status);
+            Assert.Equal(HttpStatusCode.OK, (await SendFrom(server, ForwardedFrom, "POST", "/frost/dkg/abort", body: At(another, anotherFormer.Sign, 0))).Status);
+            Assert.False(session.IsAborted);
+            Assert.Single(KeptPlaces());
+
+            Assert.Equal(HttpStatusCode.OK, (await Abort(server, At(start, coordinator.Sign, 0))).Status);
+            Assert.Equal((!finished, finished ? 0 : 1), (session.IsAborted, KeptPlaces().Count()));
+            Assert.Equal(HttpStatusCode.OK, (await Abort(server, At(start, m => SignedBy(owner, m), 0))).Status);
+        }
+
+        /// <summary>
+        /// A failed attempt is given up at a validator that had finished it: no check is left there for its coordinator, though one is for an
+        /// owner that is itself a bonded validator. The coordinator's address is not charged with a message that did not verify.
+        /// </summary>
+        [Fact]
+        public async Task AFinishedAttemptGivenUp_IsNotChargedToItsCoordinatorsAddress()
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            var owner = Signers[3];
+            Assert.True(FrostConnectionLimits.HoldsLockedBond(owner.Address));
+            using var room = new FewPlaces(owner.Address);
+            var (start, sign) = NextStart(true, owner);
+            await Taken(server, start);
+            FrostSessionStorage.DKGSessions[start.SessionId].IsCompleted = true;
+            for (var i = 0; i < 2 * FrostSignatureChecks.FailuresPerAddressAMinute; i++)
+                Assert.Equal(HttpStatusCode.TooManyRequests, (await Abort(server, AbortOf(start, sign))).Status);
+            Assert.Equal((0, 0), (FrostSignatureChecks.FailedForTests("own:" + StartedFrom), FrostSignatureChecks.FailedForTests("net:" + RemoteIp.Group(IPAddress.Parse(StartedFrom)))));
+            Assert.Equal(HttpStatusCode.OK, (await Abort(server, Told(start, sign, finished: true))).Status);
         }
 
         /// <summary>The same, both starts still worked on: the coordinator gives its own up, though the other came first.</summary>
