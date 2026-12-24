@@ -761,6 +761,16 @@ namespace VerifiedXCore.Bitcoin.FROST
                             // leader is a validator with its key on its node; a web wallet's pre-signed start has none.
                             // From Globals.CeremonyStartSignedHeight every start (TM-K1): its network named, signed in full by its
                             // leader or by the coordinator its owner delegated to.
+                            // A delegated start's owner time is aged too, before any signature is checked: the coordinator's own
+                            // signature, timed by itself, said nothing of when the owner signed, so the starts kept from one
+                            // creation could be sent at any later time.
+                            if (!string.IsNullOrEmpty(request.CoordinatorAddress) && request.OwnerTimestamp is { } signedByOwnerAt
+                                && FrostSessionStorage.DelegatedOwnerTimeRefusal(signedByOwnerAt, TimeUtil.GetTime()) is { } ownerTimeRefusal)
+                            {
+                                context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = ownerTimeRefusal }));
+                                return;
+                            }
                             var startBodyHash = FrostDkgLeaderAuth.StartBodyHash(request);
                             // Each check is counted with the sender's own source (a bonded validator's address, or its network
                             // alone), and one found to verify before (the same start sent again) is not checked again.

@@ -554,6 +554,25 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         public const int DKG_START_MAX_AGE_SECONDS = 1800;
 
         /// <summary>
+        /// How old the owner's signature on a web wallet's delegated start may be, in seconds (its
+        /// <see cref="FrostDKGStartRequest.OwnerTimestamp"/>; the attempt's own time is aged at <see cref="DKG_START_MAX_AGE_SECONDS"/>).
+        /// The owner signs every attempt of a creation at once, so the last one runs after the others: this covers the hour
+        /// the coordinating node waits for those signatures and every attempt of a slow creation (64, at up to ten minutes
+        /// each). Without it, the starts a coordinating node kept from one creation could be sent at any later time.
+        /// </summary>
+        public const int DKG_DELEGATED_OWNER_SIGNATURE_MAX_AGE_SECONDS = 12 * 3600;
+
+        /// <summary>
+        /// Why a delegated start's owner time is refused: older than <see cref="DKG_DELEGATED_OWNER_SIGNATURE_MAX_AGE_SECONDS"/>,
+        /// or ahead of this validator's clock by more than a start may be. Null when it is in date. The limits are taken from
+        /// the clock alone and the owner's time is compared with them, so every value is judged.
+        /// </summary>
+        public static string? DelegatedOwnerTimeRefusal(long ownerTimestamp, long nowSeconds) =>
+            ownerTimestamp < nowSeconds - DKG_DELEGATED_OWNER_SIGNATURE_MAX_AGE_SECONDS || ownerTimestamp > nowSeconds + DKG_START_MAX_AGE_SECONDS
+                ? "The owner's signature on this delegated start is out of date"
+                : null;
+
+        /// <summary>
         /// Session ids of the starts this validator has accepted, with when and under which leader, kept twice as long as a
         /// start stays fresh. An aborted or replaced ceremony keeps its entry: its start is still in date, and sent again it
         /// would open the ceremony anew. A start refused for want of the priority fee is kept apart from these
