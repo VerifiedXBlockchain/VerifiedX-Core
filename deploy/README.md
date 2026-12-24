@@ -50,9 +50,10 @@ else approves anything. No owner, admin or pause key. Every message is EIP-712 t
   became executable. At execution, a validator removed or seated meanwhile is left as it is.
   Core's validators take a validator off only once VFX no longer counts its seat (a slashed one sooner). A suspended seat
   still counts and can be back at any time, so it stays on the list. It counts as left 204,000 blocks (about a month) after
-  its suspension; this can be sooner for one that had already been suspended in the month before. With two validators off the
-  list and back, a group with just under a third of the seats could block the list, and nobody could add the two again
-  without that group.
+  its suspension; this can be sooner for one that had already been suspended in the month before. From
+  `ExitClockTimeAwayHeight` only its times away are added up, until it has served that long without a break; before it the
+  time it served in between counted too. With two validators off the list and back, a group with just under a third of the
+  seats could block the list, and nobody could add the two again without that group.
   While more than a third of the list is silent or refuses, nothing that needs 2/3 passes, not even taking off validators
   that count as left. It passes again once enough of them sign, or once a majority of the list has taken off those that are
   gone for good with `ProposeRemoval`. Name only validators that will not come back, and let every operator who signs name
