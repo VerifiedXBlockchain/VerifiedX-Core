@@ -607,6 +607,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (Refusal(tx, vfxHeight) != null) return true; // block validation refuses it (judged at this block, on a replay too); applied anyway it changes nothing
                 var data = JObject.Parse(tx.Data);
                 var row = BtcAttestStore.Withdrawal(RefOf(data["WithdrawalRequestHash"]!.ToObject<string>()!, Stored(data["ContractUID"]!.ToObject<string>())!), db);
+                // From Globals.WithdrawalMatchBudgetHeight a row this block's start held back has not been matched to the payments kept
+                // in this block: one of them may pay it, and then it is settled by it, not refunded.
+                VaultShortfall? figure = null;
+                if (row != null && vfxHeight >= Globals.WithdrawalMatchBudgetHeight && row.State == VaultWithdrawalState.Waiting
+                    && row.WaitingReason == PinBudgetWaitingReason && row.HeldSinceVfxHeight == vfxHeight
+                    && ClaimRememberedPayment(row, vfxHeight, db, ref figure, seenWithin: 0))
+                    return true;
                 if (row != null && row.State == VaultWithdrawalState.Waiting)
                     Close(row, VaultWithdrawalState.Cancelled, vfxHeight, db, "its requester cancelled it before it was pinned");
             }
@@ -622,8 +629,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// Whether a cancellation of the row judged at <paramref name="atHeight"/> is refused because the block's budget held it back
         /// (from Globals.WithdrawalMatchBudgetHeight, <see cref="Refusal"/>): what the wallet's views say too.
         /// </summary>
+        /// <remarks>
+        /// Only a row held back since an earlier block: a cancel checked for a block is judged the same when the block is applied,
+        /// though the block's own start held its row back. Such a row, held back this block, is matched first to the payments kept in
+        /// this block (<see cref="ApplyCancel"/>): it was matched to every earlier one before it was held back.
+        /// </remarks>
         internal static bool HeldFromCancel(VaultWithdrawalRow row, long atHeight) =>
-            row.State == VaultWithdrawalState.Waiting && row.WaitingReason == PinBudgetWaitingReason && atHeight >= Globals.WithdrawalMatchBudgetHeight;
+            row.State == VaultWithdrawalState.Waiting && row.WaitingReason == PinBudgetWaitingReason && atHeight >= Globals.WithdrawalMatchBudgetHeight
+            && row.HeldSinceVfxHeight is { } heldSince && heldSince < atHeight;
 
         internal const string HeldFromCancelMessage = "This withdrawal was held back by its block's budget and is tried again first at the next block's start; it can be cancelled once it has been tried.";
 
@@ -648,7 +661,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
             // From the height a row whose matching the budget had room for is tried in full, though its own matching spent the rest
             // (its charge alone can be more than a block's budget): otherwise it is matched in every block and never tried.
-            var triedInFull = MatchBudgeted(vfxHeight, db) && !PinBudgetSpent(vfxHeight, db);
+            var triedInFull = MatchBudgeted(vfxHeight, db) && !MatchSpent(row.SmartContractUID, vfxHeight, db);
             if (ClaimRememberedPayment(row, vfxHeight, db, ref figure)) return true; // paid already, by a transaction the chain had not seen a request for
             // Not fixed on a key that cannot sign any more (plan 8.8): pinned, it could be neither paid nor given up; waiting,
             // it expires and its requester is refunded.

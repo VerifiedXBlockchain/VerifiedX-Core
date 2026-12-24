@@ -282,10 +282,11 @@ namespace VerifiedXCore.Tests
                 {
                     (Globals.CoinsInValueOrderHeight, Globals.VaultPinBudgetHeight) = (1, 1);
                     Globals.WithdrawalMatchBudgetHeight = 1;
-                    BtcWithdrawals.PinCoinReadBudgetForTests = 2_000;
+                    // The vault's share of it (a tenth) is what its rows are matched with in a block.
+                    BtcWithdrawals.PinCoinReadBudgetForTests = 20_000;
                 });
-                // The tracked request, at the lowest fee rate, in a block whose budget a flood of requests spends first; then a
-                // flood in every block after it, each held back once the budget is spent.
+                // The tracked request, at the lowest fee rate, in a block whose vault share a flood of requests spends first; then a
+                // flood in every block after it, each held back once the share is spent.
                 var flood = Enumerable.Range(0, 80).Select(n => RequestBy(Signers[0], shape.Vault, 10_000, 40 + n % 8)).ToList();
                 var tracked = RequestBy(Signers[0], shape.Vault, 10_000, 1);
                 await ValidThenApply(Next(retry: false), flood.Append(tracked).ToArray());
@@ -347,7 +348,8 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(VaultWithdrawalState.Pinned, first.State);
                 await Apply(Next(retry: false));
                 Assert.Equal(VaultWithdrawalState.Pinned, Row(requests[1], vault.Uid).State);
-                if (fromTheHeight) Assert.True(BtcWithdrawals.PinBudgetUsedForTests > budget, "the matching was not counted");
+                // Counted for the vault's share, which it spends, and for the block's budget up to that share.
+                if (fromTheHeight) Assert.True(BtcWithdrawals.VaultMatchUsedForTests(vault.Uid) > budget / 10, "the matching was not counted");
             }
             finally { RestoreMatchHeights(prior); }
         }

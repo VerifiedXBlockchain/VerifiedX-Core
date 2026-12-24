@@ -33,6 +33,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public List<VaultPaymentRow>? Payments;
             /// <summary>The same by destination (<see cref="KeptPaymentsByDestination"/>), kept with the list.</summary>
             public KeptPaymentsByDestination? PaymentsByDestination;
+            /// <summary>The list of <see cref="Payments"/> the vault's share was counted for (ClaimRememberedPayment): not counted again while the pass holds it.</summary>
+            public List<VaultPaymentRow>? PaymentsCharged;
             public long TakeableHeight;
             public List<TakeableFact>? Takeable;
             /// <summary>What they are chosen from, from Globals.CoinsInValueOrderHeight (<see cref="HeldCoinsRead"/>).</summary>
@@ -315,7 +317,47 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>Why a withdrawal waits that the block's budget held back.</summary>
         public const string PinBudgetWaitingReason = "the withdrawals of its block read their share of vault coins first; it is tried again in the next block";
 
-        private sealed class PinBudget { public LiteDatabase? Db; public long Height; public long Used; public long HeldRows; }
+        private sealed class PinBudget
+        {
+            public LiteDatabase? Db; public long Height; public long Used; public long HeldRows;
+            /// <summary>From Globals.WithdrawalMatchBudgetHeight: what matching to kept payments has counted for each vault (<see cref="ChargeMatch"/>).</summary>
+            public Dictionary<string, long>? MatchByVault;
+        }
+
+        /// <summary>
+        /// From Globals.WithdrawalMatchBudgetHeight: the most matching to kept payments on one vault counts for the block's budget, and
+        /// past which that vault's rows are held back (<see cref="VaultMatchSpent"/>). What one vault's kept payments cost holds back
+        /// that vault's rows only, not another vault's: one vault whose kept payments counted more than the whole budget held back
+        /// every withdrawal and exit of the chain, block after block.
+        /// </summary>
+        public const int VaultMatchShare = PinCoinReadBudget / 10;
+        private static long VaultMatchShareNow => (PinCoinReadBudgetForTests ?? PinCoinReadBudget) / 10;
+
+        /// <summary>
+        /// Counts matching work of <paramref name="scUID"/> (from Globals.WithdrawalMatchBudgetHeight): all of it for the vault's share,
+        /// and for the block's budget up to <see cref="VaultMatchShare"/>.
+        /// </summary>
+        private static void ChargeMatch(string scUID, long units)
+        {
+            if (_pinBudget == null || units <= 0) return;
+            var byVault = _pinBudget.MatchByVault ??= new Dictionary<string, long>(StringComparer.Ordinal);
+            var before = byVault.GetValueOrDefault(scUID);
+            var after = before + units;
+            byVault[scUID] = after;
+            _pinBudget.Used += Math.Min(after, VaultMatchShareNow) - Math.Min(before, VaultMatchShareNow);
+        }
+
+        /// <summary>Tests only: what matching on the vault counted in this block (<see cref="ChargeMatch"/>).</summary>
+        internal static long VaultMatchUsedForTests(string scUID) => _pinBudget?.MatchByVault?.GetValueOrDefault(scUID) ?? 0;
+
+        /// <summary>Whether matching on this vault has counted its whole share of the block's budget (<see cref="ChargeMatch"/>).</summary>
+        private static bool VaultMatchSpent(string? scUID, long vfxHeight, LiteDatabase? db) =>
+            _pinBudget is { } budget && budget.Height == vfxHeight && ReferenceEquals(budget.Db, db) && !string.IsNullOrEmpty(scUID)
+            && budget.MatchByVault != null && budget.MatchByVault.GetValueOrDefault(scUID) >= VaultMatchShareNow;
+
+        /// <summary>Whether a row of this vault is not matched now: the block's budget, or the vault's share of it, is spent.</summary>
+        private static bool MatchSpent(string? scUID, long vfxHeight, LiteDatabase? db) =>
+            PinBudgetSpent(vfxHeight, db) || VaultMatchSpent(scUID, vfxHeight, db);
         private static PinBudget? _pinBudget;
         /// <summary>The vaults whose free coins the open pass has counted since its last fix.</summary>
         [ThreadStatic] private static HashSet<string>? _chargedVaults;
@@ -576,7 +618,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var reads = KeepAcrossWritesOffForTests ? new VaultReads { Version = afterFix } : new VaultReads
                 {
                     Version = afterFix, Scripts = old.Scripts, OwnScripts = old.OwnScripts, SignChecked = old.SignChecked, CannotSign = old.CannotSign,
-                    Payments = old.Payments, PaymentsFrom = old.PaymentsFrom, PaymentsByDestination = old.PaymentsByDestination,
+                    Payments = old.Payments, PaymentsFrom = old.PaymentsFrom, PaymentsByDestination = old.PaymentsByDestination, PaymentsCharged = old.PaymentsCharged,
                 };
                 if (takeableOk && (old.Takeable != null || old.Held != null) && old.TakeableHeight == vfxHeight)
                 {
@@ -669,7 +711,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 _retryReads[vault] = new VaultReads
                 {
                     Version = afterWrites, Scripts = old.Scripts, OwnScripts = old.OwnScripts, SignChecked = old.SignChecked, CannotSign = old.CannotSign,
-                    Payments = old.Payments, PaymentsFrom = old.PaymentsFrom, PaymentsByDestination = old.PaymentsByDestination,
+                    Payments = old.Payments, PaymentsFrom = old.PaymentsFrom, PaymentsByDestination = old.PaymentsByDestination, PaymentsCharged = old.PaymentsCharged,
                 };
             KeptAcrossSettlements++;
         }

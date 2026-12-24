@@ -328,7 +328,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // From the height an exit whose matching the budget had room for is tried in full, though its matching spent the rest:
             // every one of its parts is matched (and counted) before any is fixed, so none is fixed on coins while a payment Bitcoin
             // already shows pays it.
-            var triedInFull = MatchBudgeted(vfxHeight, db) && !PinBudgetSpent(vfxHeight, db);
+            var triedInFull = MatchBudgeted(vfxHeight, db) && !parts.Any(p => MatchSpent(p.SmartContractUID, vfxHeight, db));
             if (parts.Where(p => p.State == VaultWithdrawalState.Waiting).Count(p => { VaultShortfall? figure = null; return ClaimRememberedPayment(p, vfxHeight, db, ref figure, evenIfSpent: triedInFull); }) > 0)
                 parts = BtcAttestStore.ExitParts(anyPart.RequestHash, anyPart.RequestVfxHeight, db).OrderBy(p => p.Ref, StringComparer.Ordinal).ToList();
             // A part refunded by rule (Globals.ExitPartRefundHeight) has paid too: the exit is paying.
