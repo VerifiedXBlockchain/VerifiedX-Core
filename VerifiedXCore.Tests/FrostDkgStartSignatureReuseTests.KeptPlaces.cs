@@ -336,18 +336,20 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A leader refused where the one place that can be won is kept for another's creation, whose fee counts no more, is told the priority fee,
-        /// and wins the place with it, though the other holds more. While that fee counts it is told a step more, which wins it as well.
+        /// and wins the place with it, though the other holds more. While the other's fee counts it is told a step more than that, which wins the place
+        /// as well, whether the other's ceremony runs or its next start is still to come: what it paid is not named lower between two attempts.
         /// </summary>
         [Theory]
-        [InlineData(false, 1.00)]
-        [InlineData(true, 1.01)]
-        public async Task TheFeeNamedForAKeptPlace_WinsIt(bool counts, double named)
+        [InlineData(false, false, 1.00)]
+        [InlineData(true, true, 3.01)]
+        [InlineData(true, false, 3.01)]
+        public async Task TheFeeNamedForAKeptPlace_WinsIt(bool counts, bool runs, double named)
         {
             using var server = await ParticipantServer();
             using var gate = Gate(atTheHeight: true);
             using var checks = new CountedChecks();
             var (owner, payer) = (FundedKey(1_000_000M), FundedKey());
-            var paid = new Dictionary<string, decimal> { [owner.Address] = FrostSessionStorage.DkgPriorityFeePerPlace };
+            var paid = new Dictionary<string, decimal> { [owner.Address] = 3 * FrostSessionStorage.DkgPriorityFeePerPlace };
             using var room = new FewPlaces(owner.Address);
             FrostSessionStorage.TicketFeesForTests = a => paid.TryGetValue(a, out var fee) ? fee : 0M;
             OthersTakeEveryFreePlace();
@@ -355,17 +357,51 @@ namespace VerifiedXCore.Tests
             FrostSessionStorage.DKGSessions.TryRemove(FrostSessionStorage.DKGSessions.Values.First().SessionId, out _);
             var (start, sign) = NextStart(true, owner);
             await Taken(server, start);
-            if (!counts) { paid.Clear(); await Abort(server, AbortOf(start, sign)); }
+            if (!counts) paid.Clear();
+            if (!runs) await Abort(server, AbortOf(start, sign));
 
             var (status, body) = await TryStart(server, StartedFrom, NextStart(true, payer).Start);
             Assert.Equal((HttpStatusCode.TooManyRequests, (decimal?)named), (status, FrostMPCService.FeeThatWinsIn(body)));
             if (counts)
             {
-                paid[payer.Address] = FrostSessionStorage.DkgPriorityFeePerPlace;
+                paid[payer.Address] = paid[owner.Address];
                 Assert.Equal(HttpStatusCode.TooManyRequests, (await TryStart(server, StartedFrom, NextStart(true, payer).Start)).Status);
             }
             paid[payer.Address] = (decimal)named;
             await Taken(server, NextStart(true, payer).Start);
+            if (runs) return;
+            var (outbid, said) = await TryStart(server, StartedFrom, NextStart(true, owner).Start);
+            Assert.True(outbid == HttpStatusCode.TooManyRequests, $"its leader's next start took the place back: {outbid} {said}");
+        }
+
+        /// <summary>
+        /// Of two places that a leader paid for, one of them waiting for its next start, the waiting one can be had for the priority fee once what still
+        /// counts is enough for one place only. The ceremony in the other goes on.
+        /// </summary>
+        [Fact]
+        public async Task AWaitingPlace_RanksAsOneOfAllThatItsLeaderHas()
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            var (owner, payer) = (FundedKey(1_000_000M), FundedKey());
+            var paid = new Dictionary<string, decimal> { [owner.Address] = 2 * FrostSessionStorage.DkgPriorityFeePerPlace };
+            using var room = new FewPlaces(owner.Address);
+            FrostSessionStorage.TicketFeesForTests = a => paid.TryGetValue(a, out var fee) ? fee : 0M;
+            var ((ended, sign), (goesOn, _)) = (NextStart(true, owner), NextStart(true, owner));
+            await Taken(server, ended);
+            await Taken(server, goesOn);
+            Assert.Equal(2, KeptPlaces().Count(p => !p.IsAborted));
+            OthersTakeEveryFreePlace();
+            foreach (var s in FrostSessionStorage.DKGSessions.Values.Where(s => s.LeaderAddress != owner.Address)) s.Stage = FrostSessionStorage.DkgStage.SharesIn;
+            await Abort(server, AbortOf(ended, sign));
+
+            (paid[owner.Address], paid[payer.Address]) = (FrostSessionStorage.DkgPriorityFeePerPlace, 0M);
+            var (status, body) = await TryStart(server, StartedFrom, NextStart(true, payer).Start);
+            Assert.Equal((HttpStatusCode.TooManyRequests, (decimal?)FrostSessionStorage.DkgPriorityFeePerPlace), (status, FrostMPCService.FeeThatWinsIn(body)));
+            paid[payer.Address] = FrostSessionStorage.DkgPriorityFeePerPlace;
+            await Taken(server, NextStart(true, payer).Start);
+            Assert.Contains(FrostSessionStorage.DKGSessions.Values, s => s.SessionId == goesOn.SessionId && !s.IsAborted);
         }
 
         /// <summary>

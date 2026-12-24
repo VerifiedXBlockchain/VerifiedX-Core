@@ -1165,9 +1165,13 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             var paidAt = new Dictionary<string, long>(StringComparer.Ordinal);
             foreach (var p in KeptDkgPlaces) paidAt[p.TakenBy] = p.PaidAt;
             long PaidAt(DKGSession s) => s is KeptDkgPlace kept ? kept.PaidAt : s.SessionId != null && paidAt.TryGetValue(s.SessionId, out var at) ? at : 0;
+            // A place that waits for its leader's next start has that leader's rank, as one of all the places it has. Ranked as if nothing was
+            // paid, it went for a fee that its leader's next start then outbid.
+            string Of(DKGSession s) => (s is KeptDkgPlace kept ? kept.KeptFor : s.LeaderAddress) ?? "";
+            var has = places.GroupBy(Of, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
             var mine = (held.TryGetValue(leaderAddress, out var own) ? own : 0) + 1;
             var lowest = places.Where(s => !string.Equals(s.LeaderAddress, leaderAddress, StringComparison.Ordinal) && !HoldsItsShares(s))
-                .Select(s => (Session: (DKGSession?)s, Each: Each(s.LeaderAddress ?? "", held[s.LeaderAddress ?? ""])))
+                .Select(s => (Session: (DKGSession?)s, Each: Each(Of(s), (s is KeptDkgPlace ? has : held)[Of(s)])))
                 .OrderBy(x => x.Each.Ticket >= DkgPriorityFeePerPlace ? (x.Each.Ticket, 0L) : (0M, PaidAt(x.Session!))).ThenBy(x => x.Each.Ticket).ThenBy(x => x.Each.Balance).ThenBy(x => x.Session!.Stage).ThenByDescending(x => x.Session!.StartTimestamp).ThenBy(x => x.Session!.SessionId, StringComparer.Ordinal)
                 .FirstOrDefault();
             return (lowest, Each(leaderAddress, mine), mine);
