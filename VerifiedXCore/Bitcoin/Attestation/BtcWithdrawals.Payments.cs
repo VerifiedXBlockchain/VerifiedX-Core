@@ -1036,10 +1036,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>
-        /// How many outputs (or coins) of kept payments read count as one unit of the block's budget (<see cref="SizeOf"/>): one is
-        /// read in about 1.5 µs, where a unit stands for a coin row read from the store, some forty times that.
+        /// How many outputs (or coins) of kept payments read count as one unit of the block's budget (<see cref="SizeOf"/>). Measured in
+        /// a Release build with nothing kept in memory, a vault's kept payments are read from the store at about 2.5 µs an output: at
+        /// 16 outputs a unit, the block's whole budget stands for about 800,000 outputs, some 2 s of reads, when every vault's read is
+        /// within its share. A vault's read larger than its share is still made once in the block (its first row is tried in full).
         /// </summary>
-        public const int OutputsPerUnit = 40;
+        public const int OutputsPerUnit = 16;
 
         /// <summary>The open kept payments that pay the row's destination at least dust: what the budget counts for matching it.</summary>
         private static int OpenPaymentsTo(VaultWithdrawalRow row, List<VaultPaymentRow> kept, LiteDatabase? db)
