@@ -551,7 +551,7 @@ namespace VerifiedXCore.Bitcoin.Services
             {
                 var outbid = feeThatWins.Where(v => v.Value > paidAlready).ToDictionary(v => v.Key, v => v.Value, StringComparer.Ordinal);
                 var count = everyone.Count(v => !outbid.ContainsKey(v.ValidatorAddress) && (gavePlaceAway.Contains(v.ValidatorAddress) ? withPlacesGivenAway
-                    : !run.Excluded.ContainsKey(v.ValidatorAddress) || feeThatWins.ContainsKey(v.ValidatorAddress)));
+                    : (!run.Excluded.ContainsKey(v.ValidatorAddress) && !CountsAsLost(v.ValidatorAddress)) || feeThatWins.ContainsKey(v.ValidatorAddress)));
                 if (ShortfallOf(count) == null) return 0M;
                 foreach (var wins in outbid.Values.OrderBy(wins => wins))
                     if (ShortfallOf(++count) == null) return wins;

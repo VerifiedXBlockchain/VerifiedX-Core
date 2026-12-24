@@ -230,6 +230,28 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The fee the owner is told is one the creation completes with: one that stays full and names none is not counted among those that take part.
+        /// </summary>
+        [Theory]
+        [InlineData(5, 1, 1, false)]   // every validator is needed: the one that names none is still missing
+        [InlineData(5, 0, 2, true)]
+        [InlineData(40, 4, 1, true)]
+        [InlineData(40, 4, 2, true)]
+        [InlineData(40, 5, 1, false)]
+        public async Task TheFeeToldInTheEnd_CountsNoneThatStaysFullAndNamesNone(int n, int nameNone, int name, bool told)
+        {
+            using var network = new Timed(n, slow: 0);
+            foreach (var (v, i) in network.All.Take(nameNone + name).Select((v, i) => (v.ValidatorAddress, i)))
+            {
+                network.NoRoomIn[v] = Enumerable.Range(2, 63).ToArray();
+                if (i >= nameNone) network.Names[v] = 1.01M;
+            }
+            var run = await network.Create();
+            Assert.Null(run.Result);
+            Assert.Equal((told ? 1.01M : null, 1), (run.PriorityFeeThatWins, network.Paid));
+        }
+
+        /// <summary>
         /// Until they come back, those dropped before the fee count as lost, as they did. For the attempts there are to spare: another that has no room
         /// is asked again as often. For the validators that keep places: where the others need one that keeps none, and its place is the creation's only
         /// while the fee counts, one without room is not asked before the others that sit out.
