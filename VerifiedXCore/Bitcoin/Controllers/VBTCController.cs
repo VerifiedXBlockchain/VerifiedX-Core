@@ -90,9 +90,13 @@ namespace VerifiedXCore.Bitcoin.Controllers
         }
 
         /// <summary>
-        /// Remove a specific ceremony from memory (used after contract creation consumes the result).
+        /// Remove a specific ceremony from memory (used after contract creation consumes the result, and when its owner cancels it). It sends no
+        /// priority fee from here (DkgPriorityFee.SendOrCancel).
         /// </summary>
-        public static bool RemoveCeremony(string ceremonyId) => _ceremonies.TryRemove(ceremonyId, out _);
+        public static bool RemoveCeremony(string ceremonyId)
+        {
+            lock (DkgPriorityFee.SendOrCancel) return _ceremonies.TryRemove(ceremonyId, out _);
+        }
 
         /// <summary>The ceremony held here under <paramref name="ceremonyId"/>, or null.</summary>
         internal static MPCCeremonyState? HeldCeremony(string ceremonyId) => _ceremonies.TryGetValue(ceremonyId, out var held) ? held : null;
@@ -740,7 +744,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 if (IsCeremonyTerminal(ceremony.Status))
                 {
                     // Already terminal — just remove it
-                    _ceremonies.TryRemove(ceremonyId, out _);
+                    RemoveCeremony(ceremonyId);
                     return JsonConvert.SerializeObject(new
                     {
                         Success = true,
@@ -754,7 +758,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 ceremony.CompletedTimestamp = TimeUtil.GetTime();
 
                 // Remove immediately since owner explicitly cancelled
-                _ceremonies.TryRemove(ceremonyId, out _);
+                RemoveCeremony(ceremonyId);
 
                 return JsonConvert.SerializeObject(new
                 {

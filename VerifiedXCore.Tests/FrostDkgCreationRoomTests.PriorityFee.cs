@@ -382,7 +382,8 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// The fee is paid once where the ceremony was begun again: a part of an earlier one still waiting to be mined is waited for and counts,
         /// as does what was mined since the ceremony began. A block's transactions leave the pool some time after it became the tip:
-        /// a fee found there then is in that block. A ceremony its owner cancelled pays no more, and makes no further attempt.
+        /// a fee found there then is in that block. A ceremony its owner cancelled pays no more, and makes no further attempt: nor where it is
+        /// cancelled while its fee is checked. A cancel that comes as the fee enters the mempool is answered once it has.
         /// </summary>
         [Theory]
         [InlineData("a part of an earlier fee waits", 0.5)]
@@ -390,6 +391,8 @@ namespace VerifiedXCore.Tests
         [InlineData("an earlier fee is in the tip and still in the pool", 0)]
         [InlineData("cancelled", 0)]
         [InlineData("cancelled while a part of an earlier fee waits", 0)]
+        [InlineData("cancelled while the fee is checked", 0)]
+        [InlineData("cancelled as the fee enters the mempool", 1)]
         public async Task ACreationAWalletLeads_PaysNoSecondFee_AndNoneOnceCancelled(string how, decimal paidByThisWallet)
         {
             FrostSessionStorage.DkgPriorityFeePerPlace = 1M;
@@ -418,9 +421,23 @@ namespace VerifiedXCore.Tests
             ceremonies[state.CeremonyId] = state;
             void Cancel() => new VerifiedXCore.Bitcoin.Controllers.VBTCController().CancelCeremony(state.CeremonyId, key.Address).Wait();
             if (how == "cancelled while a part of an earlier fee waits") chain.Then = _ => Cancel();
+            var (attempts, asked, cancelling, answeredBeforeItEntered) = (0, 0, Task.CompletedTask, false);
+            bool StillWanted()
+            {
+                var held = VerifiedXCore.Bitcoin.Controllers.VBTCController.StillHeld(state.CeremonyId, state);
+                if (attempts != 1) return held;
+                // Asked before the fee is checked, and once more as it enters the mempool.
+                asked++;
+                if (asked == 1 && how == "cancelled while the fee is checked") Cancel();
+                if (asked == 2 && how == "cancelled as the fee enters the mempool")
+                {
+                    cancelling = Task.Run(Cancel);
+                    answeredBeforeItEntered = cancelling.Wait(300);
+                }
+                return held;
+            }
 
             var validators = Enumerable.Range(0, 20).Select(i => new VBTCValidator { ValidatorAddress = $"xV{i:D2}", IPAddress = "127.0.0.1" }).ToList();
-            var attempts = 0;
             FrostMPCService.AttemptRunnerForTests = async (uid, session, participants, auth, wholeSet) =>
             {
                 var attempt = new FrostMPCService.DkgAttempt();
@@ -439,13 +456,15 @@ namespace VerifiedXCore.Tests
             {
                 var run = await chain.Until(FrostMPCService.CoordinateDKGCeremony(state.CeremonyId, key.Address, validators, 51,
                     participantShortfall: n => n >= 15 ? null : $"Only {n} validator(s) are reachable",
-                    stillWanted: () => VerifiedXCore.Bitcoin.Controllers.VBTCController.StillHeld(state.CeremonyId, state)));
+                    stillWanted: StillWanted));
+                await cancelling.WaitAsync(TimeSpan.FromSeconds(30));
+                Assert.False(answeredBeforeItEntered);
                 Assert.Equal(cancelled ? 1 : 2, attempts);
 
                 Assert.Equal(cancelled ? 0 : 20, run.Result?.ParticipantAddresses.Count ?? 0);
                 Assert.Null(run.PriorityFeeThatWins);
                 Assert.Empty(chain.Waiting());
-                Assert.Equal(how == "cancelled" ? 0M : cancelled ? 0.5M : 1M, chain.Paid);                  // the earlier one's parts and this wallet's
+                Assert.Equal(how == "cancelled while a part of an earlier fee waits" ? 0.5M : cancelled ? paidByThisWallet : 1M, chain.Paid); // the earlier one's parts and this wallet's
                 Assert.Equal(held - paidByThisWallet, AccountData.GetSingleAccount(key.Address)!.Balance);
             }
             finally

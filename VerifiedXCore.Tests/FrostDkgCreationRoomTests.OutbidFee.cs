@@ -664,6 +664,7 @@ namespace VerifiedXCore.Tests
         [InlineData("a payment that waits leaves enough for only some", 0)]
         [InlineData("payments that wait take more than it holds", 0)]
         [InlineData("cancelled", 0)]
+        [InlineData("cancelled while it is checked", 0)]
         public async Task AFee_IsSentWhole_OrNotAtAll(string how, decimal paid)
         {
             FrostSessionStorage.DkgPriorityFeePerPlace = 1M;
@@ -709,7 +710,8 @@ namespace VerifiedXCore.Tests
                 HashSet<int> seen;
                 try
                 {
-                    var wanted = () => how != "cancelled";
+                    var asked = 0;
+                    var wanted = () => how != "cancelled" && (how != "cancelled while it is checked" || asked++ == 0);
                     (var sent, seen) = await SeenInThePoolDuring(key.Address, chain, waiting, () =>
                     {
                         var work = webWallet ? DkgPriorityFee.SendAndWaitAsync(fee, stillWanted: wanted) : DkgPriorityFee.PayFromThisWalletAsync(key.Address, fee: 20M, stillWanted: wanted);

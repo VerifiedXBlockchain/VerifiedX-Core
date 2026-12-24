@@ -282,7 +282,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                 return false;
             }
             var from = Globals.LastBlock?.Height ?? 0;
-            if (!await SendAsync(parts)) return false;
+            if (!await SendAsync(parts, stillWanted)) return false;
             foreach (var tx in parts)
                 if (!await WaitUntilMinedAsync(tx.Hash, from)) return false;
             return true;
@@ -292,12 +292,19 @@ namespace VerifiedXCore.Bitcoin.FROST
         internal static int AppliedWithinMilliseconds = 30_000;
 
         /// <summary>
+        /// Held while a fee enters the mempool, and while a ceremony is let go of (VBTCController.RemoveCeremony): once a cancel is answered, no
+        /// fee is sent for its ceremony.
+        /// </summary>
+        internal static readonly object SendOrCancel = new();
+
+        /// <summary>
         /// Sends a fee's transactions as a raw transaction is sent (TXV1Controller.SendRawTransaction: verified, rated, checked
         /// against the sender's waiting transactions and the pool, admitted, broadcast): whether they were. All of them or none: each is
         /// checked with the others counted in, and they enter the pool in one step (a producer reads it at any time: admitted one after
-        /// another, the first could be mined though a later one was then refused).
+        /// another, the first could be mined though a later one was then refused). None where <paramref name="stillWanted"/> says by then that the
+        /// ceremony no longer is: checking them takes a while, and it may be cancelled meanwhile.
         /// </summary>
-        private static async Task<bool> SendAsync(IReadOnlyList<Transaction> parts)
+        private static async Task<bool> SendAsync(IReadOnlyList<Transaction> parts, Func<bool>? stillWanted)
         {
             foreach (var tx in parts)
             {
@@ -320,7 +327,16 @@ namespace VerifiedXCore.Bitcoin.FROST
             // the check passes over a waiting one that no longer fits: the last alone can pass where one before it does not.
             for (var i = 0; refusal == "" && i < parts.Count; i++)
                 if (await TransactionData.DoubleSpendReplayCheck(parts[i], beside: parts.Take(i))) refusal = "with those that wait to be mined, they take more than the owner can spend";
-            if (refusal != "" || !MempoolEvictionUtility.TryAdmitTransfersTogether(parts, pool, out refusal))
+            bool Admitted()
+            {
+                lock (SendOrCancel)
+                {
+                    if (stillWanted?.Invoke() != false) return MempoolEvictionUtility.TryAdmitTransfersTogether(parts, pool, out refusal);
+                    refusal = "the ceremony was cancelled";
+                    return false;
+                }
+            }
+            if (refusal != "" || !Admitted())
             {
                 LogUtility.Log($"[FROST MPC] Priority fee of {owner} not admitted to the mempool: {refusal}", "DkgPriorityFee.SendAsync");
                 return false;
