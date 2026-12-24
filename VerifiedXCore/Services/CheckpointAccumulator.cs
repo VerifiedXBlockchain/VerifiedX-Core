@@ -96,6 +96,8 @@ namespace VerifiedXCore.Services
         /// <summary>Test seams: the rows a fold read to choose its keys; the rows a checkpoint's update read to list its keys.</summary>
         internal static long RowsChosenFromForTests;
         internal static long RowsListedForTests;
+        /// <summary>Test seam: the rows folds read whole to fold their keys.</summary>
+        internal static long RowsFoldReadForTests;
         internal static Action? FoldStepForTests;
         /// <summary>The kept elements are read again in this many buckets, one a checkpoint.</summary>
         public const int Buckets = 1024;
@@ -1167,7 +1169,7 @@ namespace VerifiedXCore.Services
                     colls[s] = Source(sdb, sources[s].Coll, sources[s].Tag);
                     collations[s] = sdb.Collation;
                 }
-                var written = new List<(long Height, int Source, BsonValue Key, string Place)>();
+                var written = new List<(long Height, int Source, BsonValue Key, string Place, long Work)>();
                 // The large rows a run passed (LaterCollection): the row's collection, id, and its key when first met.
                 var passed = new List<(int Source, BsonValue RowId, BsonValue? Key)>();
                 var later = Later(d);
@@ -1257,7 +1259,7 @@ namespace VerifiedXCore.Services
                         var item = buffers[next].Dequeue();
                         ahead -= item.Work;
                         if (item.Pass) { passed.Add((next, item.RowId, item.Key)); RowsPassedForTests++; }
-                        else written.Add((item.Height, next, KeyOf(item.Row!, sources[next].Tag), item.Place));
+                        else written.Add((item.Height, next, KeyOf(item.Row!, sources[next].Tag), item.Place, item.Work));
                         lastTaken = (item.Height, next, item.Place);
                         work += item.Work;
                     }
@@ -1330,6 +1332,7 @@ namespace VerifiedXCore.Services
                         KeysFoldedForTests++;
                         FoldStepForTests?.Invoke();
                         var rows = RowsUnder(coll, tag, taken);
+                        RowsFoldReadForTests += rows.Count;
                         lastRows = rows;
                         var rowsWork = rows.Sum(WorkOf);
                         var key = SpelledAs(tag, taken, rows, defaults);
@@ -1359,15 +1362,33 @@ namespace VerifiedXCore.Services
                     // The key of every row taken, a key again for each row of it (as the update from the fold height): what is left
                     // the next block's fold goes on with, from where each run stopped.
                     var byTag = new Dictionary<int, (ILiteCollection<BsonDocument> Coll, BsonDocument? Defaults)>();
-                    foreach (var (_, s, key, _) in written)
+                    // A key's rows are read whole when it is folded, all those the collation takes as one key together: so such
+                    // a key is folded once (the rows do not change within the fold), and what its rows cost beyond what the rows
+                    // taken were charged is charged too, leaving that much less to spare.
+                    var groups = new Dictionary<int, SortedDictionary<BsonValue, (long Charged, bool Folded)>>();
+                    foreach (var (_, s, key, _, work) in written)
+                    {
+                        if (!groups.TryGetValue(s, out var ofSource))
+                        {
+                            var collation = collations[s];
+                            groups[s] = ofSource = new SortedDictionary<BsonValue, (long, bool)>(Comparer<BsonValue>.Create((a, b) => collation.Compare(a, b)));
+                        }
+                        var charged = (ofSource.TryGetValue(key, out var was) ? was.Charged : 0) + work;
+                        ofSource[key] = (charged, false);
+                    }
+                    foreach (var (_, s, key, _, _) in written)
                     {
                         var tag = sources[s].Tag;
+                        var group = groups[s];
+                        if (group[key].Folded) continue;
                         if (!byTag.TryGetValue(s, out var src))
                         {
                             var sdb = sources[s].Db()!;
                             byTag[s] = src = (Source(sdb, sources[s].Coll, tag), CheckpointCommitment.DefaultFields(tag, sdb));
                         }
-                        Fold(tag, src.Coll, key, src.Defaults);
+                        var read = Fold(tag, src.Coll, key, src.Defaults);
+                        spent += Math.Max(0, read - group[key].Charged);
+                        group[key] = (group[key].Charged, true);
                     }
                     // The later entries, each change kept beside it for taking the fold back.
                     void Drop(string id)

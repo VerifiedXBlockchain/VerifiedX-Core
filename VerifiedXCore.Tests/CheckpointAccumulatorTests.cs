@@ -1873,6 +1873,26 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// Three account rows whose keys the collation takes as one, written in one block: the fold reads their rows once for
+        /// the key, not once for each row, and charges what it read; the checkpoint is the one built whole.
+        /// </summary>
+        [Fact]
+        public void RowsTheCollationTakesAsOneKey_AreReadOnceByAFold()
+        {
+            Checkpoint(Gate);
+            At(Gate + 1, () =>
+            {
+                foreach (var (key, balance) in new[] { ("xTriple", 1M), ("XTRIPLE", 2M), ("xTRIPLE", 3M) })
+                    StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = key, Balance = balance });
+            });
+            var (read, folded) = (CheckpointAccumulator.RowsFoldReadForTests, CheckpointAccumulator.KeysFoldedForTests);
+            Start(Gate + 2);
+            Assert.Equal(1, CheckpointAccumulator.KeysFoldedForTests - folded);
+            Assert.Equal(3, CheckpointAccumulator.RowsFoldReadForTests - read);
+            Checkpoint(Gate + 10);
+        }
+
+        /// <summary>
         /// A large contract passed, its entry left Idle by the checkpoint, then the contract burnt in the next epoch with no
         /// fold meeting a row of it: the checkpoint drops the entry with the removal note, so no entry outlives its row. Every
         /// checkpoint is the one built whole.
