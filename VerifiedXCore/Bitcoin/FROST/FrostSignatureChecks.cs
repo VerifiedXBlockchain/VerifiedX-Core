@@ -447,10 +447,12 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// <summary>
         /// <see cref="Checked"/> for a signature any one of <paramref name="signers"/> may have made (a leader's, or the
         /// coordinator its owner delegated to): under one place in each count, so a signature made by the second is not
-        /// first charged as one of the first's that did not verify.
+        /// first charged as one of the first's that did not verify. <paramref name="signedBy"/> is the one that made it; null for a copy of a
+        /// message that <paramref name="session"/> had checked within the minute, whose signer is not looked for again.
         /// </summary>
-        public static bool CheckedByAny(Source source, IReadOnlyList<string> signers, string message, string signature, out string reason, string refusal, object? session = null, bool ofFinished = false)
+        public static bool CheckedByAny(Source source, IReadOnlyList<string> signers, string message, string signature, out string? signedBy, out string reason, string refusal, object? session = null, bool ofFinished = false)
         {
+            signedBy = null;
             if (signers.Count == 0) { reason = refusal; return false; }
             if (session != null && signers.Any(s => KnownForSession(session, s, message, signature))) { reason = ""; return true; }
             var first = signers[0];
@@ -460,6 +462,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             foreach (var signer in signers)
                 if (VerifiedXCore.Services.SignatureService.VerifySignature(signer, message, signature))
                 {
+                    signedBy = signer;
                     Release(reserved);
                     if (session != null)
                     {

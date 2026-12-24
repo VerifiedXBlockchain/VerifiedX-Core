@@ -2294,19 +2294,19 @@ namespace VerifiedXCore.Bitcoin.FROST
                         // A start this validator refused for want of the priority fee holds nothing here, and is given up all the same:
                         // its coordinator comes back with a new one once the fee is paid, and no copy of this one is taken after that. So is
                         // one it still works on: looked for before the session, which is held by the time that ends.
-                        var refusedStartSigner = FrostSessionStorage.SignerOfDkgStartAskedForFee(request.SessionId, request.LeaderAddress);
+                        var startSigners = FrostSessionStorage.SignersOfDkgStartAskedForFee(request.SessionId, request.LeaderAddress);
                         if (FrostSessionStorage.DKGSessions.TryGetValue(request.SessionId, out var session)
                             && !string.Equals(session.LeaderAddress, request.LeaderAddress, StringComparison.Ordinal)) session = null;
                         // The creation has its key: of an attempt given up here before, the place kept since is what is left.
                         var keptPlaceSigner = request.Finished ? FrostSessionStorage.SignerOfKeptDkgPlace(request.SessionId, request.LeaderAddress) : null;
-                        if (session == null && refusedStartSigner == null && keptPlaceSigner == null)
+                        if (session == null && startSigners.Count == 0 && keptPlaceSigner == null)
                         {
                             context.Response.StatusCode = StatusCodes.Status404NotFound;
                             await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "No session of this leader" }));
                             return;
                         }
                         // Signed by the leader, or by the coordinator a web wallet's owner delegated the ceremony to (the session's
-                        // content signer, the refused start's, or that of the start that took the place: a copy without the
+                        // content signer, that of a start known here, or that of the start that took the place: a copy without the
                         // coordinator's signature may have opened the session since): that coordinator gives up its failed attempts as a leader does.
                         var abortMessage = FrostDKGAbortRequest.Message(request.SessionId, request.LeaderAddress, request.Timestamp, request.Finished ? Globals.ValidatorAddress ?? "" : null);
                         // Checked only while the sender's source has room, and counted there when it does not verify
@@ -2317,13 +2317,14 @@ namespace VerifiedXCore.Bitcoin.FROST
                         var dkgAbortInDate = Math.Abs(TimeUtil.GetTime() - request.Timestamp) <= FrostSessionStorage.DKG_START_MAX_AGE_SECONDS;
                         var dkgAbortVerified = false;
                         string dkgAbortRefusal = "";
+                        string? dkgAbortSigner = null;
                         if (dkgAbortInDate)
                         {
                             // The coordinator first when there is one (it is the one that gives up a delegated ceremony), and both
                             // under one place: an abort signed by the coordinator is never charged as a leader's that did not verify.
-                            var abortSigners = new[] { refusedStartSigner, session?.ContentSigner, keptPlaceSigner, request.LeaderAddress }
+                            var abortSigners = startSigners.Concat(new[] { session?.ContentSigner, keptPlaceSigner, request.LeaderAddress })
                                 .Where(s => !string.IsNullOrEmpty(s)).Select(s => s!).Distinct(StringComparer.Ordinal).ToArray();
-                            dkgAbortVerified = FrostSignatureChecks.CheckedByAny(dkgAbortSource, abortSigners, abortMessage, request.LeaderSignature, out dkgAbortRefusal, "Invalid or old leader signature", session, ofFinished: request.Finished);
+                            dkgAbortVerified = FrostSignatureChecks.CheckedByAny(dkgAbortSource, abortSigners, abortMessage, request.LeaderSignature, out dkgAbortSigner, out dkgAbortRefusal, "Invalid or old leader signature", session, ofFinished: request.Finished);
                         }
                         if (dkgAbortRefusal == FrostSignatureChecks.Busy)
                         {
@@ -2337,10 +2338,11 @@ namespace VerifiedXCore.Bitcoin.FROST
                             await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "Invalid or old leader signature" }));
                             return;
                         }
-                        // The session held now, not the one found above: the start may have taken the place of a copy's meanwhile.
-                        if (refusedStartSigner != null) session = FrostSessionStorage.GiveUpDkgStartAskedForFee(request.SessionId, request.LeaderAddress) ?? session;
-                        var aborted = session != null && FrostSessionStorage.AbortDkg(session);
-                        if (request.Finished) FrostSessionStorage.GiveBackDkgPlace(request.SessionId, request.LeaderAddress);
+                        // The session held now, not the one found above: the start may have been kept, or have taken the place of a copy's
+                        // meanwhile. A copy of a message acted on before has nothing left to do.
+                        var givenUp = dkgAbortSigner == null ? null : FrostSessionStorage.GiveUpDkgStartAskedForFee(request.SessionId, request.LeaderAddress, dkgAbortSigner);
+                        var aborted = givenUp != null && FrostSessionStorage.AbortDkg(givenUp);
+                        if (request.Finished && dkgAbortSigner != null) FrostSessionStorage.GiveBackDkgPlace(request.SessionId, request.LeaderAddress, dkgAbortSigner);
                         if (aborted) LogUtility.Log($"[FROST] DKG session {request.SessionId} given up by its leader {request.LeaderAddress}.", "FrostStartup.DKGAbort");
                         context.Response.StatusCode = StatusCodes.Status200OK;
                         await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = true, Aborted = aborted }));

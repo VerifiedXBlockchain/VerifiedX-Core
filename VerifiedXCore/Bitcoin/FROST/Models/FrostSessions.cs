@@ -737,27 +737,35 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         }
 
         /// <summary>
-        /// The key that signed in full a start of <paramref name="leaderAddress"/> that this validator refused for want of the fee, or is
-        /// working on now; or null.
+        /// The keys that signed in full a start of <paramref name="leaderAddress"/> under this id that this validator refused for want of the
+        /// fee, or is working on now. Several only under an id without a coordinator's tag, which any coordinator the leader ever delegated to
+        /// may put on a start of its own.
         /// </summary>
-        public static string? SignerOfDkgStartAskedForFee(string sessionId, string leaderAddress)
+        public static List<string> SignersOfDkgStartAskedForFee(string sessionId, string leaderAddress)
         {
             lock (SeenDkgStartsGate)
-                return AskedForFee(sessionId, leaderAddress)?.Signer ?? DkgStartsInWork.Find(s => s.SessionId == sessionId && s.Leader == leaderAddress)?.Signer;
+                return new[] { AskedForFee(sessionId, leaderAddress)?.Signer }.Concat(DkgStartsInWork.Where(s => s.SessionId == sessionId && s.Leader == leaderAddress).Select(s => s.Signer))
+                    .OfType<string>().Distinct(StringComparer.Ordinal).ToList();
         }
 
         /// <summary>
         /// A start of <paramref name="leaderAddress"/> refused here for want of the fee, or worked on now, is given up by its coordinator: used
-        /// from now on. Gives the session a copy of it opened meanwhile, if any, for the caller to give up.
+        /// from now on. Gives the session held under its id now, if any, for the caller to give up: not one that another key than
+        /// <paramref name="signedBy"/> signed in full, unless that is the leader's own.
         /// </summary>
-        public static DKGSession? GiveUpDkgStartAskedForFee(string sessionId, string leaderAddress)
+        public static DKGSession? GiveUpDkgStartAskedForFee(string sessionId, string leaderAddress, string signedBy)
         {
-            if (SignerOfDkgStartAskedForFee(sessionId, leaderAddress) is { } signer) NoteDkgStartAskedForFee(sessionId, TimeUtil.GetTime(), leaderAddress, signer);
+            if (SignersOfDkgStartAskedForFee(sessionId, leaderAddress).Count > 0) NoteDkgStartAskedForFee(sessionId, TimeUtil.GetTime(), leaderAddress, signedBy);
             lock (SeenDkgStartsGate)
                 if (AskedForFee(sessionId, leaderAddress) is { } asked) asked.GivenUp = true;
             // A copy being settled now is waited for; one settled later finds the start used.
-            return HeldDkg(sessionId) is { } held && string.Equals(held.LeaderAddress, leaderAddress, StringComparison.Ordinal) ? held : null;
+            return HeldDkg(sessionId) is { } held && string.Equals(held.LeaderAddress, leaderAddress, StringComparison.Ordinal)
+                && (!held.LeaderSigned || IsTheLeadersOr(held.ContentSigner, signedBy, leaderAddress)) ? held : null;
         }
+
+        /// <summary>Whether a message signed by <paramref name="signedBy"/> speaks for what <paramref name="contentSigner"/> (the leader itself where null) signed: that key's, or the leader's.</summary>
+        private static bool IsTheLeadersOr(string? contentSigner, string signedBy, string leaderAddress) =>
+            string.Equals(signedBy, leaderAddress, StringComparison.Ordinal) || string.Equals(signedBy, contentSigner, StringComparison.Ordinal);
 
         /// <summary>Whether the coordinator of this start of <paramref name="leaderAddress"/> gave it up before it was kept (<see cref="GiveUpDkgStartAskedForFee"/>).</summary>
         private static bool DkgStartWasGivenUp(string sessionId, string? leaderAddress)
@@ -1023,11 +1031,11 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// The creation a start was for has its key (its leader says so): no start follows, and the place kept for one is
         /// free. A validator finishes before the slowest does, whose failing makes another start necessary, so it does not know it itself;
         /// nor does one that was dropped, or whose place was only held for the creation: its ceremony here is given up. Not a place that
-        /// another start of the leader has taken since.
+        /// another start of the leader has taken since, or that one another key than <paramref name="signedBy"/> signed has.
         /// </summary>
-        public static void GiveBackDkgPlace(string sessionId, string leaderAddress)
+        public static void GiveBackDkgPlace(string sessionId, string leaderAddress, string signedBy)
         {
-            lock (DkgPlaceGate) if (KeptPlaceOf(sessionId, leaderAddress) is { } place) KeepNoPlaceOf(place);
+            lock (DkgPlaceGate) if (KeptPlaceOf(sessionId, leaderAddress) is { } place && IsTheLeadersOr(place.ContentSigner, signedBy, leaderAddress)) KeepNoPlaceOf(place);
         }
 
         /// <summary>The settled session held under an id, or null: one still being settled (<see cref="KeepDkgStart"/>) is waited for, and may yet be refused.</summary>

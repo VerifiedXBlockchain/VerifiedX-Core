@@ -631,8 +631,8 @@ namespace VerifiedXCore.Tests
                     Assert.True(status == HttpStatusCode.TooManyRequests && body.Contains(DkgPriorityFee.Marker), body); // the same answer each time
                 }
                 Assert.Equal(1 + perLeader, FrostSessionStorage.DkgStartsAskedForFeeCount);
-                Assert.Null(FrostSessionStorage.SignerOfDkgStartAskedForFee(asked[2].SessionId, asksOften.Address));
-                Assert.NotNull(FrostSessionStorage.SignerOfDkgStartAskedForFee(asked[3].SessionId, asksOften.Address));
+                Assert.Empty(FrostSessionStorage.SignersOfDkgStartAskedForFee(asked[2].SessionId, asksOften.Address));
+                Assert.Single(FrostSessionStorage.SignersOfDkgStartAskedForFee(asked[3].SessionId, asksOften.Address));
                 Assert.Equal(0, FrostSessionStorage.SeenDkgStartCount);                                  // none of them a start it made here
 
                 var now = TimeUtil.GetTime();

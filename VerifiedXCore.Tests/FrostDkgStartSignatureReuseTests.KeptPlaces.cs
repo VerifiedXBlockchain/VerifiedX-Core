@@ -695,7 +695,7 @@ namespace VerifiedXCore.Tests
             Assert.Equal(places, PlacesTaken());
 
             // Without a place of its own it takes one that is free, as before.
-            FrostSessionStorage.GiveBackDkgPlace(start.SessionId, owner.Address);
+            FrostSessionStorage.GiveBackDkgPlace(start.SessionId, owner.Address, owner.Address);
             TimePasses(FrostSessionStorage.DKG_UNPROGRESSED_SECONDS + 5);
             Assert.StartsWith("Busy", FrostSessionStorage.MakeRoomForDkgState(session, 0, TimeUtil.GetTime(), out _));
         }
@@ -1119,17 +1119,20 @@ namespace VerifiedXCore.Tests
             Assert.Equal(whileRound1IsMade, FrostSessionStorage.DkgStartWasSeen(start.SessionId, owner.Address, TimeUtil.GetTime() + 2 * FrostSessionStorage.DKG_FEE_ASKED_SECONDS));
             Assert.Equal(0, FrostSessionStorage.DkgStartsAskedForFeeCount);
             await Taken(server, start); // its sender, asking again, has it
-            Assert.Equal((0, null), (FrostSessionStorage.DkgStartsAskedForFeeCount, FrostSessionStorage.SignerOfDkgStartAskedForFee(start.SessionId, owner.Address)));
+            Assert.Equal(0, FrostSessionStorage.DkgStartsAskedForFeeCount);
+            Assert.Empty(FrostSessionStorage.SignersOfDkgStartAskedForFee(start.SessionId, owner.Address));
         }
 
         /// <summary>
         /// A copy of the start with other content, without its full signature, came first and holds a session. The start is given up while it is
-        /// worked on: nothing of it stays, whether the copy's session or its own is held by the time the message that gives it up is checked.
+        /// worked on, or before anything is known of it: nothing of it stays, whether the copy's session or its own is held by the time the
+        /// message that gives it up is checked.
         /// </summary>
         [Theory]
-        [InlineData(false)]
-        [InlineData(true)]
-        public async Task AStartGivenUp_WhileItReplacesACopy_IsNotKept(bool replacedMeanwhile)
+        [InlineData("before-note", false)]
+        [InlineData("before-note", true)]
+        [InlineData("past-open-check", true)]
+        public async Task AStartGivenUp_WhileItReplacesACopy_IsNotKept(string step, bool replacedMeanwhile)
         {
             using var server = await ParticipantServer();
             using var gate = Gate(atTheHeight: false);
@@ -1142,25 +1145,102 @@ namespace VerifiedXCore.Tests
             start.BodySignature = SignedBy(owner, FrostDkgLeaderAuth.StartMessage(FrostDkgLeaderAuth.StartBodyHash(start)));
             copy.RequiredThreshold = 60;
             Assert.Equal(HttpStatusCode.OK, (await TryStart(server, ForwardedFrom, copy)).Status);
-            steps.Hold("before-note", 2);
+            steps.Hold(step, 2);
             var started = Task.Run(() => TryStart(server, StartedFrom, start));
-            await steps.Reached("before-note", 2);
+            await steps.Reached(step, 2);
             var once = 0;
             if (replacedMeanwhile)
                 FrostSignatureChecks.NowMs = () =>
                 {
                     if (Interlocked.Exchange(ref once, 1) == 0)
                     {
-                        steps.Release("before-note", 2);
+                        steps.Release(step, 2);
                         SpinWait.SpinUntil(() => started.IsCompleted, TimeSpan.FromSeconds(5));
                     }
                     return checks.Now;
                 };
             Assert.Equal(HttpStatusCode.OK, (await Abort(server, AbortOf(start, m => SignedBy(owner, m)))).Status);
-            if (!replacedMeanwhile) steps.Release("before-note", 2);
+            if (!replacedMeanwhile) steps.Release(step, 2);
             Assert.Equal(replacedMeanwhile, (await started).Status == HttpStatusCode.OK);
             Assert.False(FrostSessionStorage.DKGSessions.ContainsKey(start.SessionId));
             Assert.NotEqual(HttpStatusCode.OK, (await TryStart(server, ForwardedFrom, start)).Status);
+        }
+
+        public enum FormersStart { InWork, Refused }
+
+        /// <summary>
+        /// Under an id without a coordinator's tag, one that the owner delegated another creation to before puts a start of its own. While that is
+        /// worked on, or was refused, its word gives up what it signed: not the ceremony of the creation's coordinator under the same id, nor
+        /// the place kept for it. And the coordinator's own word is taken, whoever came first.
+        /// </summary>
+        [Theory]
+        [InlineData(FormersStart.InWork)]
+        [InlineData(FormersStart.Refused)]
+        public async Task AFormerCoordinator_GivesUpOnlyItsOwn_AndTheCoordinatorAlwaysItsOwn(FormersStart formers)
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: false);
+            using var checks = new CountedChecks();
+            using var steps = new StartSteps();
+            var owner = Signers[3];
+            using var room = new FewPlaces(owner.Address);
+            var (start, coordinator) = PlainIdStart(owner);
+            var formerUid = FrostDkgAttestation.NewContractUid(owner.Address);
+            var former = FrostCoordinatorKeys.NewFor(formerUid)!;
+            var its = JsonConvert.DeserializeObject<FrostDKGStartRequest>(JsonConvert.SerializeObject(start))!;
+            (its.SmartContractUID, its.CoordinatorAddress) = (formerUid, former.Address);
+            its.DelegationSignature = SignedBy(owner, FrostDkgLeaderAuth.DelegationMessage(VerifiedXCore.Services.ConsensusMessageFormatter.NetworkName, formerUid, former.Address));
+            its.BodySignature = former.Sign(FrostDkgLeaderAuth.StartMessage(FrostDkgLeaderAuth.StartBodyHash(its)));
+
+            Task<(HttpStatusCode Status, string Body)>? itsStart = null;
+            if (formers == FormersStart.InWork)
+            {
+                steps.Hold("before-note", 1);
+                itsStart = Task.Run(() => TryStart(server, ForwardedFrom, its));
+                await steps.Reached("before-note", 1);
+            }
+            else
+            {
+                room.Paid = 0M;
+                var others = EveryPlaceTaken();
+                await RefusedForTheFee(server, its);
+                FrostSessionStorage.AbortDkg(others[0]);
+                room.Paid = FrostSessionStorage.DkgPriorityFeePerPlace;
+            }
+            await Taken(server, start);
+            var session = FrostSessionStorage.DKGSessions[start.SessionId];
+
+            foreach (var finished in new[] { false, true, true }) // the last one a copy
+                Assert.Equal((HttpStatusCode.OK, false), ((await Abort(server, Told(its, former.Sign, finished))).Status, session.IsAborted));
+            Assert.Single(KeptPlaces());
+
+            Assert.Equal(HttpStatusCode.OK, (await Abort(server, Told(start, coordinator.Sign, finished: false))).Status);
+            Assert.True(session.IsAborted);
+            Assert.Single(KeptPlaces());
+            Assert.Equal(HttpStatusCode.OK, (await Abort(server, Told(start, coordinator.Sign, finished: true))).Status);
+            Assert.Empty(KeptPlaces());
+            if (itsStart != null) { steps.Release("before-note", 1); Assert.NotEqual(HttpStatusCode.OK, (await itsStart).Status); }
+        }
+
+        /// <summary>The same, both starts still worked on: the coordinator gives its own up, though the other came first.</summary>
+        [Fact]
+        public async Task ACoordinatorsStartInWork_IsGivenUp_ThoughAFormerOnesCameFirst()
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: false);
+            using var checks = new CountedChecks();
+            var owner = Signers[3];
+            using var room = new FewPlaces(owner.Address);
+            using var steps = new StartSteps();
+            var (start, coordinator) = PlainIdStart(owner);
+            using var formers = FrostSessionStorage.WorkOnDkgStart(start.SessionId, owner.Address, Holder.Address);
+            steps.Hold("before-note", 1);
+            var started = Task.Run(() => TryStart(server, StartedFrom, start));
+            await steps.Reached("before-note", 1);
+            Assert.Equal(HttpStatusCode.OK, (await Abort(server, AbortOf(start, coordinator.Sign))).Status);
+            steps.Release("before-note", 1);
+            Assert.NotEqual(HttpStatusCode.OK, (await started).Status);
+            Assert.False(FrostSessionStorage.DKGSessions.ContainsKey(start.SessionId));
         }
 
         /// <summary>The coordinator's own start, sent to this validator's own route: the answer says that it keeps places, a repeated start's and a refusal's too.</summary>

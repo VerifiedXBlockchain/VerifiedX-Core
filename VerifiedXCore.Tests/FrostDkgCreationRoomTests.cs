@@ -371,7 +371,7 @@ namespace VerifiedXCore.Tests
 
             // Nor for a start that its coordinator gave up while it was worked on.
             using (FrostSessionStorage.WorkOnDkgStart(held.SessionId, "xOwner", "xCoordinator"))
-                Assert.Same(held, FrostSessionStorage.GiveUpDkgStartAskedForFee(held.SessionId, "xOwner"));
+                Assert.Same(held, FrostSessionStorage.GiveUpDkgStartAskedForFee(held.SessionId, "xOwner", "xCoordinator"));
             Assert.Null(FrostSessionStorage.ReplaceWithSignedStart(Signed(), "signed", k => FrostSessionStorage.SettleDkgPlace(null, k, now, out _)));
             Assert.Same(held, FrostSessionStorage.DKGSessions[held.SessionId]);
             Assert.False(held.IsAborted);
