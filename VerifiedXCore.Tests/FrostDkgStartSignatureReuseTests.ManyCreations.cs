@@ -696,7 +696,8 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// Twenty creations of one server through its turns, at validators that each hold eight ceremonies of its network, with some that fail
         /// in turn: one refuses each start, others give no Round 1 commitment. A start its owner signed alone cannot be given up, and holds its
-        /// place for two minutes after it failed: the next ones wait for that, and all complete, within the time that signature is good for.
+        /// place for two minutes after it failed: this node counts it, the next ones wait for that before their start, and all complete, within the
+        /// time that signature is good for.
         /// (Eighty times as fast.)
         /// </summary>
         [Theory]

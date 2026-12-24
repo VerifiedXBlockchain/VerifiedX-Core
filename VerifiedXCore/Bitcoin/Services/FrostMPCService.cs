@@ -295,6 +295,8 @@ namespace VerifiedXCore.Bitcoin.Services
             public readonly HashSet<string> KeepPlaces = new(StringComparer.Ordinal);
             /// <summary>Of <see cref="KeepPlaces"/>: the ones that took the start, or one of their own beside it (<see cref="HoldPlaces"/>).</summary>
             public readonly HashSet<string> TookPlace = new(StringComparer.Ordinal);
+            /// <summary>The ones that took a start beside it (<see cref="HoldPlaces"/>): each had room, also one of an earlier version, which keeps no place.</summary>
+            public readonly HashSet<string> HadRoom = new(StringComparer.Ordinal);
             /// <summary>Of an attempt that gave the key: done once those whose place was held beside it are told so. <see cref="TookPlace"/> is whole then.</summary>
             public Task HeldPlacesLetGo = Task.CompletedTask;
             /// <summary>Of <see cref="Failed"/>: the ones with every place taken, each with the fee it says would win one (<see cref="FeeThatWinsIn"/>).</summary>
@@ -725,7 +727,7 @@ namespace VerifiedXCore.Bitcoin.Services
             var (waited, waitedLast) = (0.0, false);                         // for places there, in seconds; and before the attempt to come
             var waitedFor = new HashSet<string>(StringComparer.Ordinal);     // came back after such a wait: asked once more if busy for another reason
             var tookPartLast = new HashSet<string>(StringComparer.Ordinal);  // in the last attempt
-            var heldLast = new HashSet<string>(StringComparer.Ordinal);      // has a place for the ceremony since then
+            var hadRoomLast = new HashSet<string>(StringComparer.Ordinal);   // had room for a start beside it
             int? refusedSinceAWait = null;                                   // starts refused since the first wait for a place there; none once one began
             // What the owner paid that validators still count once a fee sent now is mined, and what they count with that fee.
             decimal PaidAlready() => VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.LeaderTicketAhead(ownerAddress, DkgPriorityFee.MinedWithinBlocks);
@@ -809,9 +811,9 @@ namespace VerifiedXCore.Bitcoin.Services
                 }
                 // One that stayed full is asked in turns with those at their most, where these would do too: asked alone for as long as it stays full,
                 // it used up the attempts before a place came free at the others. One that came back with the fee sat that attempt out, and is asked
-                // at once: it may have room. Where few starts are signed, only if it has a place: it was asked for one beside the attempt.
+                // at once: it may have room. Where few starts are signed, only if it had room beside the attempt: it was asked for a place then.
                 if (shortfall == null && atItsMost.Count > 0 && back.Any(sits => sits.Value.Why == DkgSitsOut.StayedFull && sits.Value.Attempt == run.Attempts
-                        && (tookPartLast.Contains(sits.Key) || (fewSigned && !heldLast.Contains(sits.Key))))
+                        && (tookPartLast.Contains(sits.Key) || (fewSigned && !hadRoomLast.Contains(sits.Key))))
                     && ShortfallOf(participants.Count - sittingOut.Count + back.Count(sits => sits.Value.Why != DkgSitsOut.StayedFull) + atItsMost.Count) == null)
                 {
                     back.RemoveAll(sits => sits.Value.Why == DkgSitsOut.StayedFull);
@@ -948,7 +950,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     ? await AttemptRunnerForTests(contractUid, sessionId, running, auth, sendWholeSet)
                     : await RunDkgAttempt(contractUid, sessionId, leaderAddress, running, threshold, progressCallback, auth, rekeyOf, participantShortfall, sendWholeSet, holdPlaceAt);
                 keepPlaces.UnionWith(outcome.KeepPlaces);
-                heldLast = outcome.TookPlace.ToHashSet(StringComparer.Ordinal);
+                hadRoomLast = outcome.HadRoom;
                 if (outcome.Result != null)
                 {
                     // One that was dropped, or sat the last attempt out, keeps the place of the last start it took: that is free now too. Each is
@@ -1314,7 +1316,7 @@ namespace VerifiedXCore.Bitcoin.Services
 
                 // Start: FROST DKG needs every participant from here on.
                 await BroadcastDKGStart(sessionId, contractUid, leaderAddress, validators, threshold, preSignedAuth, attempt.Failed, rekeyOf, attempt.Busy, attempt);
-                if (holdPlaceAt is { Count: > 0 }) letGo = HoldPlaces(sessionId, contractUid, leaderAddress, validators, holdPlaceAt, threshold, preSignedAuth, attempt.TookPlace);
+                if (holdPlaceAt is { Count: > 0 }) letGo = HoldPlaces(sessionId, contractUid, leaderAddress, validators, holdPlaceAt, threshold, preSignedAuth, attempt);
                 if (attempt.Failed.Count > 0)
                 {
                     attempt.Error = $"{attempt.Failed.Count} of {validators.Count} validators did not join the key ceremony.";
@@ -1607,10 +1609,10 @@ namespace VerifiedXCore.Bitcoin.Services
         /// attempt's session, that names it beside the attempt's participants. None of its rounds follows, so the attempt neither waits for
         /// them nor fails by them; a validator that keeps places (<see cref="KeptDkgPlace"/>) has one for the creation when it is needed.
         /// Called once the attempt's participants have answered its own start: before, one of these could send its start on to them.
-        /// What is returned gives those starts up, or, told that the creation has its key, the places. Whoever took one is added to
-        /// <paramref name="tookPlace"/> before that is done.
+        /// What is returned gives those starts up, or, told that the creation has its key, the places. Whoever took one is among
+        /// <see cref="DkgAttempt.TookPlace"/> and <see cref="DkgAttempt.HadRoom"/> of <paramref name="attempt"/> before that is done.
         /// </summary>
-        internal static Func<bool, Task> HoldPlaces(string sessionId, string contractUid, string leaderAddress, List<VBTCValidator> validators, List<VBTCValidator> holdPlaceAt, int threshold, PreSignedLeaderAuth? preSignedAuth, HashSet<string>? tookPlace = null)
+        internal static Func<bool, Task> HoldPlaces(string sessionId, string contractUid, string leaderAddress, List<VBTCValidator> validators, List<VBTCValidator> holdPlaceAt, int threshold, PreSignedLeaderAuth? preSignedAuth, DkgAttempt attempt)
         {
             var (over, held, since) = (new CancellationTokenSource(), new DkgAttempt(), System.Diagnostics.Stopwatch.StartNew());
             var asked = Task.WhenAll(holdPlaceAt.Select(async v =>
@@ -1626,7 +1628,8 @@ namespace VerifiedXCore.Bitcoin.Services
                     lock (held)
                     {
                         held.KeepPlaces.UnionWith(answer.KeepPlaces);
-                        tookPlace?.UnionWith(answer.TookPlace);
+                        attempt.TookPlace.UnionWith(answer.TookPlace);
+                        if (answer.Failed.Count == 0) attempt.HadRoom.Add(v.ValidatorAddress);
                     }
                     again = answer.Failed.Count > answer.RefusedStart.Count;
                     if (again) await Task.Delay(HoldPlacesAgainAfter, over.Token);
