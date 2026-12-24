@@ -386,7 +386,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// <summary>In a validator's answers to a start, a refusal too: it keeps places so (one of an older version does not).</summary>
         internal const string Header = "X-Frost-Keeps-Places";
 
-        /// <summary>The leader it is kept for. Not <see cref="DKGSession.LeaderAddress"/>: it counts toward no leader's places.</summary>
+        /// <summary>The leader it is kept for. Not <see cref="DKGSession.LeaderAddress"/>: it counts toward no leader's cap.</summary>
         internal string KeptFor = "";
         /// <summary>The session id of the start that took it last.</summary>
         internal string TakenBy = "";

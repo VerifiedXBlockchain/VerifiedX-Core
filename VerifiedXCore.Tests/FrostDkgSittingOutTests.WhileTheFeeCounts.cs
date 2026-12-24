@@ -208,6 +208,29 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// One that stays full though the fee is paid, whatever it says, is asked again after one that failed a ceremony lately and takes part now. Asked
+        /// first, it used up half of the attempts, and the fee counted no more for one of an older version, which keeps no place.
+        /// </summary>
+        [Theory]
+        [InlineData(false, false)]
+        [InlineData(false, true)]
+        [InlineData(true, false)]
+        [InlineData(true, true)]
+        public async Task OneThatStaysFull_IsAskedAgain_AfterThoseThatMayTakePart(bool names, bool older)
+        {
+            using var network = new Timed(40, slow: 1);
+            var (full, takesPart) = (network.All[0].ValidatorAddress, network.All[1].ValidatorAddress);
+            network.NoRoomIn[full] = Enumerable.Range(2, 63).ToArray();
+            if (names) network.Names[full] = 1.01M;
+            if (older) network.Older.Add(takesPart);
+            FrostMPCService.RecentDkgFailures[takesPart] = (long.MaxValue, "did not finish the key ceremony");
+            foreach (var v in network.All.Skip(2).Take(2)) network.Silent.Add(v.ValidatorAddress);
+            var run = await network.Create();
+            Assert.True(run.Result != null, $"{run.Error} after {run.Attempts} attempts");
+            Assert.Equal((5, 1, true), (run.Attempts, network.Paid, run.Result!.ParticipantAddresses.Contains(takesPart)));
+        }
+
+        /// <summary>
         /// Until they come back, those dropped before the fee count as lost, as they did. For the attempts there are to spare: another that has no room
         /// is asked again as often. For the validators that keep places: where the others need one that keeps none, and its place is the creation's only
         /// while the fee counts, one without room is not asked again and again.

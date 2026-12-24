@@ -312,7 +312,7 @@ namespace VerifiedXCore.Bitcoin.Services
             UploadBudget,
             /// <summary>
             /// It had no room for the ceremony (<see cref="DkgAttempt.Busy"/>): it is asked once more, and dropped if it has none then. Once
-            /// the fee is paid, only when half of the attempts there were to spare are used.
+            /// the fee is paid, only when half of the attempts there were to spare are used (<see cref="FullAgain"/>).
             /// </summary>
             NoRoom,
             /// <summary>
@@ -323,6 +323,11 @@ namespace VerifiedXCore.Bitcoin.Services
             AskedForFee,
             /// <summary>It failed a recent ceremony (<see cref="RecentDkgFailures"/>), and may fail this one.</summary>
             FailedLately,
+            /// <summary>
+            /// It had no room when it came back, and the fee is paid. After those that may take part: asked before them, one that stays full
+            /// used up the attempts and the time that the fee counts.
+            /// </summary>
+            FullAgain,
             /// <summary>
             /// It was dropped for want of room before the fee was paid. A place may be free there by now, or be held at it beside the attempts. It
             /// comes back where the ceremony would end without it, and is counted among those the floor lost until then.
@@ -541,7 +546,7 @@ namespace VerifiedXCore.Bitcoin.Services
             // ones), they are used as they come.
             var spare = SpareForTheFloor(participants.Count, participantShortfall);
             var fewAttempts = attempts - 1 - spare < 4;
-            var order = fewAttempts ? new[] { DkgSitsOut.UploadBudget, DkgSitsOut.AskedForFee, DkgSitsOut.NoRoom, DkgSitsOut.FailedLately, DkgSitsOut.FullBeforeTheFee } : Enum.GetValues<DkgSitsOut>();
+            var order = fewAttempts ? new[] { DkgSitsOut.UploadBudget, DkgSitsOut.AskedForFee, DkgSitsOut.NoRoom, DkgSitsOut.FailedLately, DkgSitsOut.FullAgain, DkgSitsOut.FullBeforeTheFee } : Enum.GetValues<DkgSitsOut>();
             bool CountsAsLost(string address) => sittingOut.TryGetValue(address, out var sits) && sits.Why == DkgSitsOut.FullBeforeTheFee;
             int ToSpare() => attempts - run.Attempts - 1 - Math.Max(0, spare - run.Excluded.Count - sittingOut.Keys.Count(CountsAsLost));
             bool NoneToSpare() => !fewAttempts && ToSpare() <= (feeAsked ? 0 : 2);
@@ -720,7 +725,7 @@ namespace VerifiedXCore.Bitcoin.Services
                         : !SaidNoRoom(address, reason) ? null
                         : !feeAsked && feeWinsAPlace && FeeWins(address) && (reason == PriorityFeeNeededFailure || askedForFee.Contains(address) || (outcome.LostPlace.Contains(address) && !mayComeBack)
                             || (ownerChoseMore && outcome.FeeThatWins.ContainsKey(address))) ? DkgSitsOut.AskedForFee
-                        : mayComeBack ? DkgSitsOut.NoRoom : null;
+                        : mayComeBack ? (hadNoRoom.Contains(address) ? DkgSitsOut.FullAgain : DkgSitsOut.NoRoom) : null;
                     if (why != null)
                     {
                         feeWanted |= why == DkgSitsOut.AskedForFee;
