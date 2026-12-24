@@ -285,10 +285,71 @@ namespace VerifiedXCore.Bitcoin.FROST
                 return false;
             }
             var from = Globals.LastBlock?.Height ?? 0;
-            if (!await SendAsync(parts, stillWanted)) return false;
-            foreach (var tx in parts)
-                if (!await WaitUntilMinedAsync(tx.Hash, from)) return false;
-            return true;
+            return await SendAsync(parts, stillWanted) && await WaitUntilMinedAsync(parts.Select(tx => tx.Hash).ToList(), from);
+        }
+
+        /// <summary>
+        /// The transactions that only pay a fee of <paramref name="owner"/>'s in the blocks that count now, each with its block's height: what a
+        /// creation that goes on as paid relies on (<see cref="Dropped"/>). None where the blocks cannot be read: the creation goes on all the same.
+        /// </summary>
+        internal static List<(Transaction Tx, long Height)> InBlocks(string owner)
+        {
+            var fees = new List<(Transaction, long)>();
+            try
+            {
+                var tip = Globals.LastBlock?.Height ?? 0;
+                for (var h = Math.Max(0, tip - Models.FrostSessionStorage.DkgTicketBlocks + 1); h <= tip; h++)
+                    fees.AddRange((BlockchainData.GetBlockByHeight(h)?.Transactions ?? new List<Transaction>()).Where(tx => OnlyPaysAFee(tx, owner)).Select(tx => (tx, h)));
+            }
+            catch (Exception ex) { ErrorLogUtility.LogError($"The priority fee's blocks could not be read: {ex.Message}", "DkgPriorityFee.InBlocks"); }
+            return fees;
+        }
+
+        /// <summary>
+        /// Those of <paramref name="paid"/> (<see cref="InBlocks"/>) that would count still and are in their block no more: the node moved to a
+        /// branch without it. Validators count nothing for them, unless the branch holds them in another block (<see cref="MinedAgainAsync"/>).
+        /// None where the blocks cannot be read.
+        /// </summary>
+        internal static List<(Transaction Tx, long Height)> Dropped(IReadOnlyCollection<(Transaction Tx, long Height)> paid)
+        {
+            var dropped = new List<(Transaction Tx, long Height)>();
+            try
+            {
+                foreach (var block in paid.Where(fee => fee.Height > (Globals.LastBlock?.Height ?? 0) - Models.FrostSessionStorage.DkgTicketBlocks).GroupBy(fee => fee.Height))
+                {
+                    var holds = BlockchainData.GetBlockByHeight(block.Key)?.Transactions?.Select(tx => tx.Hash).ToHashSet(StringComparer.Ordinal);
+                    dropped.AddRange(block.Where(fee => holds?.Contains(fee.Tx.Hash) != true));
+                }
+            }
+            catch (Exception ex) { ErrorLogUtility.LogError($"The priority fee's blocks could not be read: {ex.Message}", "DkgPriorityFee.Dropped"); }
+            return dropped;
+        }
+
+        /// <summary>
+        /// Waits until <paramref name="dropped"/> are in blocks again, for as long as for a fee just sent: true once they are, all of them. Nobody
+        /// puts what a dropped block held back into this node's pool, and a restore empties it: those that are not there are sent again, with each
+        /// new block until they are. They are the same transactions, as the owner signed them, so a block takes each of them once: nothing is paid a second time.
+        /// </summary>
+        internal static async Task<bool> MinedAgainAsync(IReadOnlyCollection<(Transaction Tx, long Height)> dropped, Func<bool>? stillWanted)
+        {
+            var tip = Globals.LastBlock?.Height ?? 0;
+            long? triedAt = null;
+            async Task SendAgain()
+            {
+                if (Globals.LastBlock?.Height == triedAt) return;
+                triedAt = Globals.LastBlock?.Height;
+                try
+                {
+                    var pool = TransactionData.GetPool();
+                    var gone = dropped.Select(fee => fee.Tx).Where(tx => !pool.Exists(t => t.Hash == tx.Hash)).ToList();
+                    foreach (var tx in gone) (tx.Height, tx.TransactionStatus) = (0, null);    // as they were sent: the block set these
+                    if (gone.Count > 0) await SendAsync(gone, stillWanted, again: true);
+                }
+                catch (Exception ex) { ErrorLogUtility.LogError($"A dropped priority fee could not be sent again: {ex.Message}", "DkgPriorityFee.MinedAgainAsync"); }
+            }
+            LogUtility.Log($"[FROST MPC] The chain dropped {dropped.Count} transaction(s) of the priority fee of {dropped.First().Tx.FromAddress}: waiting for them to be mined again.", "DkgPriorityFee.MinedAgainAsync");
+            return await WaitUntilMinedAsync(dropped.Select(fee => fee.Tx.Hash).ToList(), Math.Max(tip, dropped.Max(fee => fee.Height)),
+                tip - Models.FrostSessionStorage.DkgTicketBlocks, SendAgain, stillWanted);
         }
 
         /// <summary>How long a new tip's transactions may take to be applied to the owner's account, in milliseconds.</summary>
@@ -305,9 +366,10 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// against the sender's waiting transactions and the pool, admitted, broadcast): whether they were. All of them or none: each is
         /// checked with the others counted in, and they enter the pool in one step (a producer reads it at any time: admitted one after
         /// another, the first could be mined though a later one was then refused). None where <paramref name="stillWanted"/> says by then that the
-        /// ceremony no longer is: checking them takes a while, and it may be cancelled meanwhile.
+        /// ceremony no longer is: checking them takes a while, and it may be cancelled meanwhile. <paramref name="again"/>: they were sent before
+        /// (<see cref="MinedAgainAsync"/>), and are off the wallet's balance already.
         /// </summary>
-        private static async Task<bool> SendAsync(IReadOnlyList<Transaction> parts, Func<bool>? stillWanted)
+        private static async Task<bool> SendAsync(IReadOnlyList<Transaction> parts, Func<bool>? stillWanted, bool again = false)
         {
             foreach (var tx in parts)
             {
@@ -346,7 +408,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             }
             try
             {
-                foreach (var tx in parts.Where(tx => AccountData.GetSingleAccount(tx.FromAddress) != null))
+                foreach (var tx in parts.Where(tx => !again && AccountData.GetSingleAccount(tx.FromAddress) != null))
                 {
                     // Shown in the owner's wallet, and off its balance, as any transaction this wallet sends: pending until it
                     // is mined, or given up and its amount back once it is too old to be (TransactionData.UpdateWalletTXTask).
@@ -369,12 +431,13 @@ namespace VerifiedXCore.Bitcoin.FROST
         }
 
         /// <summary>
-        /// True once the transaction <paramref name="hash"/> is in a block above <paramref name="fromHeight"/>, within
+        /// True once the transactions <paramref name="hashes"/> are in blocks above <paramref name="fromHeight"/>, all of them at one look, within
         /// <see cref="MinedWithinBlocks"/> blocks (and as many minutes: a stalled chain is not waited on for good). The sent
-        /// transaction itself, not the owner's fees as a whole: fees it paid before counted already. One sent earlier is looked for
-        /// above <paramref name="lookAbove"/> as well.
+        /// transactions themselves, not the owner's fees as a whole: fees it paid before counted already. Those sent earlier are looked for
+        /// above <paramref name="lookAbove"/> as well. <paramref name="meanwhile"/> is run after each look that does not find them, and
+        /// the wait ends where <paramref name="stillWanted"/> says that the ceremony no longer is.
         /// </summary>
-        internal static async Task<bool> WaitUntilMinedAsync(string hash, long fromHeight, long? lookAbove = null)
+        internal static async Task<bool> WaitUntilMinedAsync(IReadOnlyCollection<string> hashes, long fromHeight, long? lookAbove = null, Func<Task>? meanwhile = null, Func<bool>? stillWanted = null)
         {
             var until = fromHeight + MinedWithinBlocks;
             var deadline = DateTime.UtcNow.AddMinutes(MinedWithinBlocks);
@@ -383,17 +446,20 @@ namespace VerifiedXCore.Bitcoin.FROST
             bool InWindow()
             {
                 var top = Math.Min(Globals.LastBlock?.Height ?? 0, until);
-                for (var h = (lookAbove ?? fromHeight) + 1; h <= top; h++)
-                    if (BlockchainData.GetBlockByHeight(h)?.Transactions?.Any(t => string.Equals(t.Hash, hash, StringComparison.Ordinal)) == true)
-                        return true;
-                return false;
+                var missing = hashes.ToHashSet(StringComparer.Ordinal);
+                for (var h = (lookAbove ?? fromHeight) + 1; h <= top && missing.Count > 0; h++)
+                    missing.ExceptWith(BlockchainData.GetBlockByHeight(h)?.Transactions?.Select(t => t.Hash) ?? Enumerable.Empty<string>());
+                return missing.Count == 0;
             }
             while (true)
             {
                 if (InWindow()) return true;
-                if ((Globals.LastBlock?.Height ?? 0) >= until || DateTime.UtcNow >= deadline) return false;
+                if ((Globals.LastBlock?.Height ?? 0) >= until || DateTime.UtcNow >= deadline || stillWanted?.Invoke() == false) return false;
+                if (meanwhile != null) await meanwhile();
                 await Task.Delay(PollMilliseconds);
             }
         }
+
+        internal static Task<bool> WaitUntilMinedAsync(string hash, long fromHeight, long? lookAbove = null) => WaitUntilMinedAsync(new[] { hash }, fromHeight, lookAbove);
     }
 }

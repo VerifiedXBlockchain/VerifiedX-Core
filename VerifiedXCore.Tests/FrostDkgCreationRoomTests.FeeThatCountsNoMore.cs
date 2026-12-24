@@ -20,8 +20,164 @@ namespace VerifiedXCore.Tests
     /// </summary>
     public partial class FrostDkgCreationRoomTests
     {
+        /// <summary>
+        /// Six of the twenty validators have every place taken, and give one for the fee, as they count it from the blocks; fifteen are needed.
+        /// <paramref name="starts"/> is told of each attempt as it begins, with its number.
+        /// </summary>
+        private static Task<FrostMPCService.FrostDkgRun> CreationThatNeedsTheFee(V owner, Func<int, Task>? starts = null, IReadOnlyList<Transaction>? signed = null, Func<bool>? stillWanted = null,
+            int? signedAttempts = null, Func<bool>? hasRoom = null, Action? progress = null)
+        {
+            var validators = Enumerable.Range(0, 20).Select(i => new VBTCValidator { ValidatorAddress = $"xV{i:D2}", IPAddress = "127.0.0.1" }).ToList();
+            var full = validators.Take(6).Select(v => v.ValidatorAddress).ToHashSet();
+            var attempts = 0;
+            FrostMPCService.AttemptRunnerForTests = async (uid, _, participants, _, _) =>
+            {
+                if (starts != null) await starts(++attempts);
+                var attempt = new FrostMPCService.DkgAttempt { Error = "places full" };
+                var here = participants.Select(p => p.ValidatorAddress).ToList();
+                if (FrostSessionStorage.LeaderTicketNow(owner.Address) >= FrostSessionStorage.DkgPriorityFeePerPlace)
+                {
+                    if (hasRoom?.Invoke() == false) foreach (var a in here.Where(full.Contains)) { attempt.Failed[a] = "refused the DKG start (HTTP 429)"; attempt.Busy.Add(a); }
+                }
+                else
+                    foreach (var a in here.Where(full.Contains)) (attempt.Failed[a], attempt.FeeThatWins[a]) = (FrostMPCService.PriorityFeeNeededFailure, FrostSessionStorage.DkgPriorityFeePerPlace);
+                if (attempt.Failed.Count == 0) attempt.Result = new FrostDKGResult { TaprootAddress = "tb1q" + uid, ParticipantAddresses = here };
+                return attempt;
+            };
+            var begunAt = Globals.LastBlock.Height;
+            var coordinator = signedAttempts == null ? null : FrostCoordinatorKeys.NewFor(Guid.NewGuid().ToString());
+            return FrostMPCService.CoordinateDKGCeremony("c", owner.Address, validators, 51, participantShortfall: n => n >= 15 ? null : $"Only {n} validator(s) are reachable",
+                progressCallback: progress == null ? null : (_, _) => progress(),
+                preSignedAuths: signedAttempts is { } count ? Enumerable.Range(0, count).Select(i => new PreSignedLeaderAuth { SessionId = "s" + i, StartSignature = "x", Coordinator = coordinator }).ToList() : null,
+                payPriorityFee: signed == null ? null : () => DkgPriorityFee.SendAndWaitAsync(signed, begunAt, stillWanted), stillWanted: stillWanted);
+        }
+
         private static void InThisWallet(V owner, decimal held) =>
             AccountData.GetAccounts().InsertSafe(new Account { Address = owner.Address, PublicKey = owner.Pub, PrivateKey = owner.Key.secret.ToString("x"), Balance = held });
+
+        public enum DroppedFee { IsInNoPool, WaitsInThePool, IsMinedAgainSomeBlocksLater, WasMinedWithAnEmptyBlockAfterIt }
+
+        /// <summary>
+        /// The chain drops the block with the fee once the creation goes on with it. No validator counts the fee then, and nobody puts the
+        /// transactions of a dropped block back into this node's pool. The creation sends the same ones again and waits until they are mined:
+        /// it completes, and the owner has paid once.
+        /// </summary>
+        [Theory]
+        [InlineData(DroppedFee.IsInNoPool, false)]
+        [InlineData(DroppedFee.IsInNoPool, true)]
+        [InlineData(DroppedFee.WaitsInThePool, false)]
+        [InlineData(DroppedFee.IsMinedAgainSomeBlocksLater, false)]
+        [InlineData(DroppedFee.IsMinedAgainSomeBlocksLater, true)]
+        [InlineData(DroppedFee.WasMinedWithAnEmptyBlockAfterIt, false)]
+        public async Task AFeeWhoseBlockIsDropped_IsMinedAgain_AndTheCreationCompletes(DroppedFee after, bool signedBefore)
+        {
+            FrostSessionStorage.DkgPriorityFeePerPlace = 1M;
+            var owner = NewKey();
+            Holds(owner.Address, 10M);
+            if (!signedBefore) InThisWallet(owner, 10M);
+            using var chain = new Miner(owner.Address) { Steadily = true };
+            var (paid, attempts) = (new List<Transaction>(), 0);
+            try
+            {
+                var run = await chain.Until(CreationThatNeedsTheFee(owner, async attempt =>
+                {
+                    attempts = attempt;
+                    if (attempt != 2) return;                                                   // the first with the fee
+                    Assert.Equal(1M, chain.Paid);
+                    if (after == DroppedFee.WasMinedWithAnEmptyBlockAfterIt) await chain.Mine();
+                    while (paid.Count == 0) paid = chain.Drop(1);
+                    if (after == DroppedFee.WaitsInThePool) foreach (var tx in paid) TransactionData.GetPool().InsertSafe(tx);
+                    if (after == DroppedFee.IsMinedAgainSomeBlocksLater) chain.LeftOutOf = 7;
+                }, signedBefore ? SignedFee(owner) : null));
+
+                Assert.True(run.Result != null, run.Error);
+                Assert.Equal(paid.Select(tx => tx.Hash).OrderBy(h => h), chain.Mined.Select(tx => tx.Hash).OrderBy(h => h));  // the same, and no other
+                Assert.Equal(1M, chain.Paid);
+                Assert.Empty(chain.Waiting());
+                Assert.InRange(attempts, 3, 5);                                                 // it waits for the fee, and does not use its attempts up
+                if (!signedBefore) Assert.Equal(9M, AccountData.GetSingleAccount(owner.Address)!.Balance);
+            }
+            finally { FrostMPCService.AttemptRunnerForTests = null; }
+        }
+
+        /// <summary>A dropped fee that no block takes again is waited for as long as one just sent. Then the creation goes on as one whose fee was not paid, and says so; no other fee is sent.</summary>
+        [Fact]
+        public async Task AFeeWhoseBlockIsDropped_AndIsNotMinedAgain_IsNotPaidAnew()
+        {
+            FrostSessionStorage.DkgPriorityFeePerPlace = 1M;
+            var owner = NewKey();
+            Holds(owner.Address, 10M);
+            InThisWallet(owner, 10M);
+            using var chain = new Miner(owner.Address) { Steadily = true };
+            var (paid, droppedAt) = (new List<Transaction>(), 0L);
+            try
+            {
+                var run = await chain.Until(CreationThatNeedsTheFee(owner, attempt =>
+                {
+                    if (attempt != 2) return Task.CompletedTask;
+                    while (paid.Count == 0) paid = chain.Drop(1);
+                    (chain.LeftOutOf, droppedAt) = (int.MaxValue, Globals.LastBlock.Height);
+                    return Task.CompletedTask;
+                }));
+                Assert.Null(run.Result);
+                Assert.Contains("was not in time", run.Error);
+                Assert.Empty(chain.Mined);
+                Assert.Equal(paid.Select(tx => tx.Hash).OrderBy(h => h), chain.Waiting().Select(tx => tx.Hash).OrderBy(h => h));
+                Assert.InRange(Globals.LastBlock.Height - droppedAt, DkgPriorityFee.MinedWithinBlocks, DkgPriorityFee.MinedWithinBlocks + 5);
+                Assert.Equal(9M, AccountData.GetSingleAccount(owner.Address)!.Balance);          // it may still be mined: the owner's next creation counts it
+            }
+            finally { FrostMPCService.AttemptRunnerForTests = null; }
+        }
+
+        /// <summary>A creation that is cancelled while it waits for its dropped fee ends then, and no fee is sent again for it.</summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ACreationCancelled_WhileItsDroppedFeeIsWaitedFor_Ends(bool beforeItIsSentAgain)
+        {
+            FrostSessionStorage.DkgPriorityFeePerPlace = 1M;
+            var owner = NewKey();
+            Holds(owner.Address, 10M);
+            using var chain = new Miner(owner.Address) { Steadily = true };
+            var (paid, attempts, wanted) = (new List<Transaction>(), 0, true);
+            try
+            {
+                var creation = CreationThatNeedsTheFee(owner, attempt =>
+                {
+                    attempts = attempt;
+                    if (attempt != 2) return Task.CompletedTask;
+                    while (paid.Count == 0) paid = chain.Drop(1);
+                    chain.LeftOutOf = int.MaxValue;
+                    wanted = !beforeItIsSentAgain;
+                    return Task.CompletedTask;
+                }, SignedFee(owner), () => wanted && (attempts < 2 || chain.LeftOutOf > int.MaxValue - 3));
+                var run = await chain.Until(creation);
+                Assert.Null(run.Result);
+                Assert.Equal("The ceremony was cancelled.", run.Error);
+                Assert.Equal(2, attempts);
+                Assert.Equal(beforeItIsSentAgain ? 0 : paid.Count, chain.Waiting().Count);
+            }
+            finally { FrostMPCService.AttemptRunnerForTests = null; }
+        }
+
+        /// <summary>What a leader paid is counted anew where another block takes the tip's place at the same height.</summary>
+        [Fact]
+        public async Task WhatALeaderPaid_IsCountedFromTheBlocksOfTheBranchTheNodeIsOn()
+        {
+            FrostSessionStorage.DkgPriorityFeePerPlace = 1M;
+            var owner = NewKey();
+            Holds(owner.Address, 10M);
+            using var chain = new Miner(owner.Address);
+            await chain.Mine(true, SignedFee(owner).ToArray());
+            var height = Globals.LastBlock.Height;
+            Assert.Equal(1M, FrostSessionStorage.LeaderTicketNow(owner.Address));
+            var fee = chain.Drop(1);
+            await chain.Mine();
+            Assert.Equal((height, 0M), (Globals.LastBlock.Height, FrostSessionStorage.LeaderTicketNow(owner.Address)));
+            chain.Drop(1);
+            await chain.Mine(true, fee.ToArray());
+            Assert.Equal((height, 1M), (Globals.LastBlock.Height, FrostSessionStorage.LeaderTicketNow(owner.Address)));
+        }
 
         /// <summary>
         /// A fee the owner paid since the ceremony began takes the place of this creation's own while it counts, with the blocks to spare that

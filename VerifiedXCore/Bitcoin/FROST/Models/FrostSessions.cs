@@ -1236,7 +1236,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 : DkgRoomFullReason + now, wins);
         }
         private static readonly object TicketGate = new();
-        private static (long Tip, Dictionary<string, decimal> Fees)? _ticketFees;
+        private static (long Tip, string? Hash, Dictionary<string, decimal> Fees)? _ticketFees;
         /// <summary>Tests only: what each leader spent, in place of the blocks.</summary>
         internal static Func<string, decimal>? TicketFeesForTests;
 
@@ -1287,14 +1287,15 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             return fees;
         }
 
-        /// <summary>The fees each address paid in the blocks that count now. Not changed once given out.</summary>
+        /// <summary>The fees each address paid in the blocks that count now, read anew for each tip: a branch can have another block at the same height. Not changed once given out.</summary>
         private static Dictionary<string, decimal> TicketsNow()
         {
-            var tip = Globals.LastBlock?.Height ?? 0;
+            var last = Globals.LastBlock;
+            var (tip, hash) = (last?.Height ?? 0, last?.Hash);
             lock (TicketGate)
             {
-                if (_ticketFees is not { } known || known.Tip != tip)
-                    _ticketFees = known = (tip, FeesPaid(tip - DkgTicketBlocks + 1, tip));
+                if (_ticketFees is not { } known || known.Tip != tip || known.Hash != hash)
+                    _ticketFees = known = (tip, hash, FeesPaid(tip - DkgTicketBlocks + 1, tip));
                 return known.Fees;
             }
         }

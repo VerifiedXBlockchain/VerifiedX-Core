@@ -535,6 +535,8 @@ namespace VerifiedXCore.Bitcoin.Services
             var feeAsked = payPriorityFee == null;                         // the fee is asked of the owner once, whether it could be paid or not
             var feePaid = false;
             var paidBefore = 0;                                            // the attempt it was paid before
+            var paidWith = new List<(VerifiedXCore.Models.Transaction Tx, long Height)>(); // the owner's fees in blocks then
+            var refusedLast = new HashSet<string>(StringComparer.Ordinal); // had no room in the last attempt, once the fee was paid
             var keepPlaces = new HashSet<string>(StringComparer.Ordinal);  // said that a place the fee was paid for stays the ceremony's when it counts no more
             var tookPlace = new Dictionary<string, (string SessionId, PreSignedLeaderAuth? Auth)>(StringComparer.Ordinal); // the last start of a failed attempt that each of those took
             var (feeWanted, feeNotPaid) = (false, false);                  // validators it wins a place at were met; it was asked, and could not be paid
@@ -626,11 +628,23 @@ namespace VerifiedXCore.Bitcoin.Services
                         feeNotPaid = !paid;
                         LogUtility.Log($"[FROST MPC] {asking} validator(s) asked for the priority fee; " +
                             (paid ? "sent and mined, running again with them." : "it could not be paid."), "FrostMPCService.CoordinateDKGCeremony");
-                        if (stillWanted?.Invoke() == false)
+                    }
+                    else if (feePaid && back.Any(sits => refusedLast.Contains(sits.Key)))
+                    {
+                        // Refused all the same: the chain may have dropped the block with the fee since. It counts nowhere until it is mined again.
+                        if (DkgPriorityFee.Dropped(paidWith) is { Count: > 0 } dropped)
                         {
-                            run.Error = "The ceremony was cancelled.";
-                            break;
+                            progressCallback?.Invoke(0, 5);
+                            paid = await DkgPriorityFee.MinedAgainAsync(dropped, stillWanted);
+                            (feePaid, feeNotPaid) = (paid, !paid);
+                            LogUtility.Log($"[FROST MPC] The priority fee was in a block the chain dropped; " +
+                                (paid ? "it is mined again, running again with it." : "it was not mined again in time."), "FrostMPCService.CoordinateDKGCeremony");
                         }
+                    }
+                    if (stillWanted?.Invoke() == false)
+                    {
+                        run.Error = "The ceremony was cancelled.";
+                        break;
                     }
                     foreach (var (address, sits) in back)
                     {
@@ -641,7 +655,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     }
                     // Any of them may be a block behind the fee: one that has no room in the attempt after it sits out once more, whatever came before.
                     if (paid) hadNoRoom.Clear();
-                    if (paid) (feePaid, paidBefore) = (true, attempt);
+                    if (paid) (feePaid, paidBefore, paidWith) = (true, attempt, DkgPriorityFee.InBlocks(ownerAddress));
                     // One dropped for want of room by then did nothing wrong, and used up what the floor can spare: it sits out from now on.
                     if (paid)
                     {
@@ -698,6 +712,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     return Ended();
                 }
 
+                refusedLast.Clear();
                 foreach (var address in outcome.TookPlace) tookPlace[address] = (sessionId, auth);
                 run.Error = outcome.Error ?? "The key ceremony failed.";
                 // No fee wins a place for a start that a web wallet's owner signed alone (FrostSessionStorage.DkgPlaceToTake).
@@ -734,6 +749,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 bool FeeWins(string address) => !outcome.FeeThatWins.TryGetValue(address, out var wins) || (wins <= paidWithTheFee && (!ownerChoseMore || wins > paidAlready));
                 foreach (var (address, reason) in outcome.Failed)
                 {
+                    if (feePaid && !outcome.Began && SaidNoRoom(address, reason)) refusedLast.Add(address);
                     var mayComeBack = attemptsToSpare && (askAgain || !hadNoRoom.Contains(address));
                     // One that took the start and had no room after it comes back once, whether or not it refused a start before.
                     var firstAfterTheStart = feePaid && outcome.Began && SaidNoRoom(address, reason) && tookTheStart.Add(address);
