@@ -64,9 +64,13 @@ namespace VerifiedXCore.Trillium
 			return result;
 		}
 
+		/// <summary>Whether the operator runs this on the console: what the code prints is written there (<see cref="ContractOutput"/>).</summary>
+		protected bool ForTheOperator { get; private set; }
+
 		/// <summary>The operator's console: a one-line text starting with '#' is carried out as a console command, anything else is run as code.</summary>
 		public EvaluationResult? RunConsoleCommand(string text)
 		{
+			ForTheOperator = true;
 			if (!string.IsNullOrEmpty(text) && !text.Contains(Environment.NewLine) && text.StartsWith("#"))
 			{
 				EvaluateMetaCommand(text);

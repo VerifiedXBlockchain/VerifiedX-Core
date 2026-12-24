@@ -351,6 +351,7 @@ namespace VerifiedXCore.Services
         {
             var info = new ContractInfo { Body = body };
             if (string.IsNullOrEmpty(body)) return info;
+            using var asInBlock = VerifiedXCore.Trillium.ContractReadScope.Suspend(); // read as a block's apply reads it, not as this node's own reads
             try
             {
                 var scMain = SmartContractMain.GenerateSmartContractInMemory(body);

@@ -1465,7 +1465,7 @@ namespace VerifiedXCore.DST
                                                 var scStateTrei = SmartContractStateTrei.GetSmartContractState(scUIDs);
                                                 if (scStateTrei != null)
                                                 {
-                                                    var sc = SmartContractMain.GenerateSmartContractInMemory(scStateTrei.ContractData);
+                                                    var sc = SmartContractMain.ReadStored(scStateTrei);
                                                     if (sc != null)
                                                     {
                                                         assetList = await NFTAssetFileUtility.GetAssetListFromSmartContract(sc);
@@ -1610,7 +1610,7 @@ namespace VerifiedXCore.DST
                                                         var scStateTrei = SmartContractStateTrei.GetSmartContractState(scUID);
                                                         if (scStateTrei != null)
                                                         {
-                                                            var sc = SmartContractMain.GenerateSmartContractInMemory(scStateTrei.ContractData);
+                                                            var sc = SmartContractMain.ReadStored(scStateTrei);
                                                             if (sc != null)
                                                             {
                                                                 assetList = await NFTAssetFileUtility.GetAssetListFromSmartContract(sc);

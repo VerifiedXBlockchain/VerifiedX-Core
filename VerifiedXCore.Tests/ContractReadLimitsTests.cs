@@ -260,7 +260,7 @@ namespace VerifiedXCore.Tests
             var body = Pack(source + "\n" + leaf + heavy);
 
             // Each run alone is within the run limits.
-            Assert.Equal(8, SmartContractMain.GenerateSmartContractInMemory(body).Features.Count);
+            using (ContractReadScope.Suspend()) Assert.Equal(8, SmartContractMain.GenerateSmartContractInMemory(body).Features.Count);
 
             var (ok, why) = Admit(Mint(body));
             Assert.False(ok);
@@ -295,7 +295,7 @@ namespace VerifiedXCore.Tests
             var body = IdRuns("Thousand()", fat + fan);
 
             // Each run alone is within the run limits: the branches never run.
-            Assert.Equal(Uid, SmartContractMain.GenerateSmartContractInMemory(body).SmartContractUID);
+            using (ContractReadScope.Suspend()) Assert.Equal(Uid, SmartContractMain.GenerateSmartContractInMemory(body).SmartContractUID);
 
             var (ok, why) = Admit(Mint(body));
             Assert.False(ok);
