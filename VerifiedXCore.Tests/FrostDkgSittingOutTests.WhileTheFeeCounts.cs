@@ -39,6 +39,8 @@ namespace VerifiedXCore.Tests
             public readonly HashSet<string> Older = new(StringComparer.Ordinal);
             /// <summary>These have places free, and need no fee.</summary>
             public readonly HashSet<string> Roomy = new(StringComparer.Ordinal);
+            /// <summary>These answer nothing.</summary>
+            public readonly HashSet<string> Silent = new(StringComparer.Ordinal);
             public readonly List<HashSet<string>> Asked = new();
             /// <summary>The validators a place is held at, for each attempt.</summary>
             public readonly List<HashSet<string>> Held = new();
@@ -75,7 +77,8 @@ namespace VerifiedXCore.Tests
                 var (height, attempt, here) = (Globals.LastBlock.Height, new FrostMPCService.DkgAttempt { Error = "failed" }, participants.Select(p => p.ValidatorAddress).ToList());
                 Asked.Add(here.ToHashSet(StringComparer.Ordinal));
                 attempt.KeepPlaces.UnionWith(here.Where(a => !Older.Contains(a)));
-                foreach (var a in here.Where(a => !Slow.Contains(a)))
+                foreach (var a in here.Where(Silent.Contains)) attempt.Failed[a] = "did not answer";
+                foreach (var a in here.Where(a => !Slow.Contains(a) && !Silent.Contains(a)))
                     if (Refuses(a, height) is { } why)
                     {
                         attempt.Failed[a] = why;
@@ -116,7 +119,7 @@ namespace VerifiedXCore.Tests
             }
         }
 
-        public enum SatOut { ABlockBehindTheFee, ThreeBlocksBehindTheFee, RememberedForAnEarlierFailure, BusyForAMoment, BusyWhenItHadItsPlace, BusyAtTwoMoments }
+        public enum SatOut { ABlockBehindTheFee, ThreeBlocksBehindTheFee, RememberedForAnEarlierFailure, BusyForAMoment, BusyWhenItHadItsPlace, BusyAtTwoMoments, FullTwiceBeforeTheFee, OutbidBeforeTheFee }
 
         /// <summary>Whatever kept a few validators out while the fee counted, the creation completes with all the slow failing ones the floor can spare.</summary>
         [Theory]
@@ -133,6 +136,12 @@ namespace VerifiedXCore.Tests
         [InlineData(162, SatOut.BusyWhenItHadItsPlace)]
         [InlineData(512, SatOut.BusyWhenItHadItsPlace)]
         [InlineData(162, SatOut.BusyAtTwoMoments)]
+        [InlineData(40, SatOut.FullTwiceBeforeTheFee)]
+        [InlineData(162, SatOut.FullTwiceBeforeTheFee)]
+        [InlineData(512, SatOut.FullTwiceBeforeTheFee)]
+        [InlineData(40, SatOut.OutbidBeforeTheFee)]
+        [InlineData(162, SatOut.OutbidBeforeTheFee)]
+        [InlineData(512, SatOut.OutbidBeforeTheFee)]
         public async Task ValidatorsThatSatOut_TakeTheirPlacesWhileTheFeeCounts(int n, SatOut why)
         {
             using var network = new Timed(n);
@@ -144,6 +153,8 @@ namespace VerifiedXCore.Tests
                 if (why == SatOut.BusyForAMoment) network.NoRoomIn[a] = new[] { 2 };        // the attempt after the fee
                 if (why == SatOut.BusyWhenItHadItsPlace) network.NoRoomIn[a] = new[] { 6 }; // when the fee counts no more
                 if (why == SatOut.BusyAtTwoMoments) network.NoRoomIn[a] = new[] { 3, 6 };
+                if (why is SatOut.FullTwiceBeforeTheFee or SatOut.OutbidBeforeTheFee) network.NoRoomIn[a] = new[] { 1, 2 };
+                if (why == SatOut.OutbidBeforeTheFee) network.Names[a] = 1.01M; // more than the fee
             }
             var run = await network.Create();
             Assert.True(run.Result != null, $"{run.Error} after {run.Attempts} attempts");
@@ -174,6 +185,45 @@ namespace VerifiedXCore.Tests
             var run = await network.Create();
             Assert.True(done == (run.Result != null), $"{run.Error} after {run.Attempts} attempts");
             Assert.Equal(attempts, run.Attempts);
+        }
+
+        /// <summary>
+        /// One dropped for want of room before the fee comes back after all the others that sit out, those that failed a ceremony lately among
+        /// them: still full, it would only use up the time that the fee counts. One dropped for a failure stays dropped.
+        /// </summary>
+        [Fact]
+        public async Task OneThatWasFullBeforeTheFee_ComesBackAfterTheOthers()
+        {
+            using var network = new Timed(40, slow: 2);
+            var (full, silent) = (network.All[0].ValidatorAddress, network.All[3].ValidatorAddress);
+            network.NoRoomIn[full] = Enumerable.Range(1, 64).ToArray();
+            network.Silent.Add(silent);
+            foreach (var v in network.All.Skip(1).Take(2)) FrostMPCService.RecentDkgFailures[v.ValidatorAddress] = (long.MaxValue, "did not finish the key ceremony");
+            var run = await network.Create();
+            Assert.True(run.Result != null, $"{run.Error} after {run.Attempts} attempts");
+            Assert.Equal((5, 1), (run.Attempts, network.Paid));
+            Assert.Equal(new[] { 0, 1 }, Enumerable.Range(0, run.Attempts).Where(i => network.Asked[i].Contains(full)));
+            Assert.Equal(new[] { 0 }, Enumerable.Range(0, run.Attempts).Where(i => network.Asked[i].Contains(silent)));
+            Assert.All(network.Held.Skip(2), held => Assert.Equal((true, false), (held.Contains(full), held.Contains(silent))));
+        }
+
+        /// <summary>
+        /// Until they come back, those dropped before the fee count as lost, as they did. For the attempts there are to spare: another that has no room
+        /// is asked again as often. For the validators that keep places: where the others need one that keeps none, and its place is the creation's only
+        /// while the fee counts, one without room is not asked again and again.
+        /// </summary>
+        [Theory]
+        [InlineData(512, 51, 0, 40, 43)] // all that the floor can spare were dropped: every attempt is there for the one without room
+        [InlineData(40, 4, 1, 20, 5)]    // 35 that keep places and one that does not, of 36: those dropped come back for the one without room
+        public async Task ThoseFullBeforeTheFee_CountAsLost_UntilTheyComeBack(int n, int full, int older, int refusals, int attempts)
+        {
+            using var network = new Timed(n, slow: 0);
+            foreach (var v in network.All.Take(full)) network.NoRoomIn[v.ValidatorAddress] = older > 0 ? new[] { 1, 2 } : Enumerable.Range(1, 64).ToArray();
+            network.NoRoomIn[network.All[full].ValidatorAddress] = Enumerable.Range(3, refusals).ToArray();
+            foreach (var v in network.All.TakeLast(older)) network.Older.Add(v.ValidatorAddress);
+            var run = await network.Create();
+            Assert.True(run.Result != null, $"{run.Error} after {run.Attempts} attempts");
+            Assert.Equal((attempts, 1), (run.Attempts, network.Paid));
         }
 
         /// <summary>
