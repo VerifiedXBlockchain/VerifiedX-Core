@@ -967,6 +967,10 @@ namespace VerifiedXCore.Data
                         var keptHashes = new HashSet<string>(kept.Select(x => x.Hash), StringComparer.Ordinal);
                         foreach (var dropped in batch.Where(x => approvedMemPoolList.Any(a => ReferenceEquals(a, x)) && !keptHashes.Contains(x.Hash)))
                             if (SenderOf(dropped) is { } droppedSender) CountLeftOut(droppedSender); // left out by the closing passes
+                        // What the closing passes left out leaves the proposal for good: its room goes to the refill, so it may
+                        // not come back in a later pass (a transaction refilled into the block can make another one it left out
+                        // fit the passes again), and the proposal never holds more than its room.
+                        approvedMemPoolList.RemoveAll(a => !keptHashes.Contains(a.Hash));
                         if (batch.All(x => keptHashes.Contains(x.Hash)))
                             yield break; // the batch was kept whole: no room a refill could use
                         var served = new HashSet<string>(kept.Where(MempoolSizeUtility.InPriorityLane).Select(x => x.FromAddress ?? ""), StringComparer.Ordinal);

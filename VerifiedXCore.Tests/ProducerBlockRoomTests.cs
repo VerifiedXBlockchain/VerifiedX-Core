@@ -265,6 +265,54 @@ namespace VerifiedXCore.Tests
             Assert.Single(block.Transactions, t => t.FromAddress == reserve.Address); // one creation of the contract
         }
 
+        /// <summary>
+        /// Below Globals.TypeDefinedFieldsHeight, with three reserves in the order a block is validated in (A, B, C): B's rows
+        /// create X and then Y, and C's creates Y, so the first pass leaves C's out. A's creation of X comes in a refill (failed
+        /// candidates held the first cut) and makes the passes leave out both of B's. C's, left out before and its room refilled,
+        /// does not come back: the block holds no more than its room.
+        /// </summary>
+        [Fact]
+        public async Task ATransactionTheClosingPassesLeftOut_DoesNotComeBackAfterItsRoomWasRefilled()
+        {
+            Globals.TypeDefinedFieldsHeight = long.MaxValue;
+            await Start();
+            var now = Now;
+            var reserves = Enumerable.Range(0, 3).Select(_ => AReserve(1M)).OrderBy(r => r.Address).ToList();
+            var (a, b, c) = (reserves[0], reserves[1], reserves[2]);
+            var bX = ReserveRow(b, 0, now - 3200, 0, mintOf: "aa:1");
+            var bY = ReserveRow(b, 1, now - 3199, 0, mintOf: "bb:1");
+            var cY = ReserveRow(c, 0, now - 3198, 29_900, mintOf: "bb:1");
+            var aX = ReserveRow(a, 0, now - 3100, 29_900, mintOf: "aa:1");
+            Assert.True(await PeerTakes(bX));
+            Assert.True(await PeerTakes(bY));
+            foreach (var row in new[] { cY, aX }) // admission takes no second creation of a contract waiting: as an older node's pool holds them
+            {
+                row.TransactionRating = TransactionRating.A;
+                Assert.NotNull(TransactionData.GetPool().InsertSafe(row));
+            }
+            // Past their time, as ones that aged in the pool: they fill the lane of the first cut, so A's row is left to a refill.
+            var lane = MempoolSizeUtility.PriorityLaneBytes - 350 - PooledBytes(bX) - PooledBytes(bY) - PooledBytes(cY);
+            for (var i = 0; i < 34; i++)
+            {
+                var dead = Recover(AReserve(), 0, signedAt: now - 700, timestamp: now - 3300 + i, size: (int)(lane / 34));
+                dead.TransactionRating = TransactionRating.A;
+                Assert.NotNull(TransactionData.GetPool().InsertSafe(dead));
+            }
+            // Payments after A's row, more than the 1 MB, to the corners.
+            var payers = FillSizes.Select(_ => Funded()).ToList();
+            foreach (var (payer, i) in payers.Select((p, i) => (p, i)))
+                Assert.True(await PeerTakes(Pay(payer, 0, timestamp: now - 3000 + i, size: FillSizes[i])));
+
+            var block = await CraftAndRelay();
+
+            var hashes = block.Transactions.Select(t => t.Hash).ToHashSet();
+            Assert.Contains(aX.Hash, hashes);
+            Assert.DoesNotContain(cY.Hash, hashes);
+            Assert.DoesNotContain(bX.Hash, hashes);
+            var bytes = block.Transactions.Where(t => t.FromAddress != "Coinbase_BlkRwd").Sum(PooledBytes); // without the reward
+            Assert.True(bytes <= MempoolSizeUtility.PriorityLaneBytes * 1.005M, $"{bytes} bytes");
+        }
+
         private static string Pack(string source)
         {
             using var packed = new System.IO.MemoryStream();
