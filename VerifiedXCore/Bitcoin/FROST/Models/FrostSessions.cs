@@ -373,6 +373,31 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
     }
 
     /// <summary>
+    /// A creation's place here that a start took while its leader's fees counted for it (<see cref="FrostSessionStorage.LeaderTicketNow"/>):
+    /// that leader's for its next start too, whether or not they still count then. The fee is paid once for a creation and counts for
+    /// fifty blocks, and a validator that fails slowly costs the creation an attempt of several minutes, so a few of them outlasted it, and
+    /// the full validators asked for it again. While no ceremony of its leader is under way in it, it counts among the places taken, which
+    /// is why it is a session, one that holds nothing. It makes no fee count longer: a leader whose fees count now takes it as it takes
+    /// any other (<see cref="FrostSessionStorage.DkgPlaceToTake"/>).
+    /// </summary>
+    internal sealed class KeptDkgPlace : DKGSession
+    {
+        /// <summary>In a validator's answer to a start it took: it keeps places so (one of an older version does not).</summary>
+        internal const string Header = "X-Frost-Keeps-Places";
+
+        /// <summary>The leader it is kept for. Not <see cref="DKGSession.LeaderAddress"/>: it counts toward no leader's places.</summary>
+        internal string KeptFor = "";
+        /// <summary>The session id of the start that took it last.</summary>
+        internal string TakenBy = "";
+        /// <summary>When that start took it.</summary>
+        internal long TakenAt;
+        /// <summary>How many starts have had it in turn, from the last one its leader's fees counted for.</summary>
+        internal int Starts;
+        /// <summary>When that last one took it.</summary>
+        internal long PaidAt;
+    }
+
+    /// <summary>
     /// Global session storage accessible from FrostStartup
     /// </summary>
     public static class FrostSessionStorage
@@ -827,6 +852,10 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         {
             var earlier = TakeOwnDkgSessions(kept.SmartContractUID, kept.LeaderAddress, kept.SessionId, kept.LeaderSigned);
             superseded = earlier.Count;
+            // The place kept for this leader is this start's: one for one, so its room is not settled again.
+            var place = KeptPlaceFor(kept, nowSeconds);
+            var (takenBy, takenAt, starts) = (place?.TakenBy, place?.TakenAt ?? 0, place?.Starts ?? 0);
+            if (place != null) (place.TakenBy, place.TakenAt, place.Starts) = (kept.SessionId, nowSeconds, starts + 1);
             // Its place counts for all the ceremony will hold here (FullCeremonyBytes), so its room is made now or not at all.
             bool HasMemory(DKGSession s) { lock (DkgMemoryGate) return DropForRoom(s, 0, nowSeconds); }
             var outcome = DkgKeep.RoomFull;
@@ -834,7 +863,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             {
                 return outcome = !KeepsItsPlaceAfterStart(kept) ? DkgKeep.LeaderSignedOneRuns
                     : !SettleLeaderPlaces(kept, nowSeconds) ? DkgKeep.LeaderPlacesFull
-                    : !settle(kept) || !HasMemory(kept) ? DkgKeep.RoomFull
+                    : (place == null && !settle(kept)) || !HasMemory(kept) ? DkgKeep.RoomFull
                     : DkgKeep.Kept;
             }
             finally
@@ -846,11 +875,65 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                     DKGSessions.TryRemove(new KeyValuePair<string, DKGSession>(kept.SessionId, kept));
                     foreach (var session in earlier) DKGSessions.TryAdd(session.SessionId, session);
                     superseded = 0;
+                    if (place != null) (place.TakenBy, place.TakenAt, place.Starts) = (takenBy!, takenAt, starts);
                 }
                 // Kept: the earlier sessions it replaced are gone, and what is still being read for them ends with them.
-                else foreach (var session in earlier) session.EndRequests();
+                else
+                {
+                    foreach (var session in earlier) session.EndRequests();
+                    KeepPlaceIfPaid(kept, place, nowSeconds);
+                }
             }
         }
+
+        /// <summary>
+        /// How long after a start took a place with a paid fee it is that leader's for the next one, in seconds. An attempt that fails is over
+        /// in about six minutes at the most (FrostMPCService.RunDkgAttempt: the limits of its steps one after another), and the next start
+        /// comes at once after it.
+        /// </summary>
+        public const int DKG_PLACE_KEPT_SECONDS = 600;
+
+        /// <summary>The places kept (<see cref="KeptDkgPlace"/>). Replaced as a whole under <see cref="DkgPlaceGate"/>, read without it.</summary>
+        private static volatile KeptDkgPlace[] KeptDkgPlaces = Array.Empty<KeptDkgPlace>();
+
+        /// <summary>Every ceremony held here, and the places kept for a leader's next start: what the places taken are counted over.</summary>
+        public static IEnumerable<DKGSession> DkgPlaceHolders() => DKGSessions.Values.Concat(KeptDkgPlaces);
+
+        /// <summary>Whether a kept place waits for its leader's next start: within its time, and the start that took it last is under way here no more.</summary>
+        private static bool WaitsForItsLeader(KeptDkgPlace place, long nowSeconds) => !place.IsAborted && nowSeconds - place.TakenAt <= DKG_PLACE_KEPT_SECONDS
+            && place.Starts < VerifiedXCore.Bitcoin.Services.FrostMPCService.MaxDkgAttempts
+            && !(DKGSessions.TryGetValue(place.TakenBy, out var last) && DkgIsUnderWay(last, nowSeconds));
+
+        /// <summary>
+        /// The place kept here for the next start of <paramref name="leaderAddress"/>, a creation's that it signed in full, or null. Of several,
+        /// one whose ceremony has ended before one whose ceremony only went no step further and may go on; then the one kept longest.
+        /// </summary>
+        internal static KeptDkgPlace? KeptPlaceFor(string? leaderAddress, bool leaderSigned, string? rekeyOf, long nowSeconds) =>
+            !leaderSigned || !string.IsNullOrEmpty(rekeyOf) || string.IsNullOrEmpty(leaderAddress) ? null
+                : KeptDkgPlaces.Where(p => string.Equals(p.KeptFor, leaderAddress, StringComparison.Ordinal) && WaitsForItsLeader(p, nowSeconds))
+                    .OrderBy(p => DKGSessions.TryGetValue(p.TakenBy, out var last) && !last.IsCompleted).ThenBy(p => p.TakenAt).FirstOrDefault();
+
+        private static KeptDkgPlace? KeptPlaceFor(DKGSession kept, long nowSeconds) => KeptPlaceFor(kept.LeaderAddress, kept.LeaderSigned, kept.RekeyOf, nowSeconds);
+
+        /// <summary>
+        /// The start just kept has its place, <paramref name="place"/> if one was kept for it. Its leader's fees counting for each place it
+        /// holds, the place is kept for its next start, as from a first one. Called with <see cref="DkgPlaceGate"/> held.
+        /// </summary>
+        private static void KeepPlaceIfPaid(DKGSession kept, KeptDkgPlace? place, long nowSeconds)
+        {
+            if (!kept.LeaderSigned || !string.IsNullOrEmpty(kept.RekeyOf)) return;
+            var paid = LeaderTicketNow(kept.LeaderAddress);
+            var holds = DKGSessions.Values.Count(s => DkgIsUnderWay(s, nowSeconds) && string.IsNullOrEmpty(s.RekeyOf) && string.Equals(s.LeaderAddress, kept.LeaderAddress, StringComparison.Ordinal));
+            if (paid <= 0 || paid < DkgPriorityFeePerPlace * holds) return;
+            if (place != null) (place.Starts, place.PaidAt) = (1, nowSeconds);
+            else
+                KeptDkgPlaces = KeptDkgPlaces.Where(p => !p.IsAborted && nowSeconds - p.TakenAt <= DKG_PLACE_KEPT_SECONDS)
+                    .Append(new KeptDkgPlace { KeptFor = kept.LeaderAddress, TakenBy = kept.SessionId, TakenAt = nowSeconds, Starts = 1, PaidAt = nowSeconds }).ToArray();
+        }
+
+        /// <summary>A place given up for another leader's start is kept for nobody: the kept place itself, or the one a ceremony had. Called with <see cref="DkgPlaceGate"/> held.</summary>
+        private static void KeepNoPlaceOf(DKGSession gaveUp) =>
+            KeptDkgPlaces = KeptDkgPlaces.Where(p => !ReferenceEquals(p, gaveUp) && !string.Equals(p.TakenBy, gaveUp.SessionId, StringComparison.Ordinal)).ToArray();
 
         /// <summary>The settled session held under an id, or null: one still being settled (<see cref="KeepDkgStart"/>) is waited for, and may yet be refused.</summary>
         public static DKGSession? HeldDkg(string sessionId)
@@ -862,6 +945,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         internal static void ForgetDkgStarts()
         {
             lock (SeenDkgStartsGate) { SeenDkgStarts.Clear(); SeenDkgStartsInOrder.Clear(); SeenDkgStartsByLeader.Clear(); DkgStartsAskedForFee.Clear(); _dkgStartsAskedForFee = 0; }
+            lock (DkgPlaceGate) KeptDkgPlaces = Array.Empty<KeptDkgPlace>();
         }
 
         /// <summary>Tests only: how many starts are kept.</summary>
@@ -881,8 +965,9 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// (or started) within the last <see cref="DKG_UNPROGRESSED_SECONDS"/>; and, while not finished, for as long as a body is read
         /// or answered for it (<see cref="MakeRoomForDkgState"/>), whose memory it holds. A finished one holds none, whatever is
         /// still being served for it: it finishes only with no other body being read for it (<see cref="FrostCeremonyPostAuth.TakeReading"/>).
+        /// A place kept for its leader's next start (<see cref="KeptDkgPlace"/>) is held while it waits for it.
         /// </summary>
-        public static bool DkgIsUnderWay(DKGSession s, long nowSeconds) => !s.IsAborted && !s.IsCompleted && (s.RoomsTaken > 0
+        public static bool DkgIsUnderWay(DKGSession s, long nowSeconds) => s is KeptDkgPlace place ? WaitsForItsLeader(place, nowSeconds) : !s.IsAborted && !s.IsCompleted && (s.RoomsTaken > 0
             || (s.StartTimestamp >= nowSeconds - DKG_LEADER_CAP_WINDOW_SECONDS
                 && Math.Max(s.StartTimestamp, s.LastProgressTimestamp) >= nowSeconds - DKG_UNPROGRESSED_SECONDS));
 
@@ -934,6 +1019,11 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// above it for each place it would hold. Ties go to the ceremony that has gone fewest steps, then the
         /// newest. A start's other limits (its leader's places, its network's) are judged before this.
         /// <para>
+        /// A place kept for its leader's next start, and a ceremony in one, whose fees count no more, come after those nothing was paid for:
+        /// what others hold there does not put them lowest. Among them the one paid for longest ago comes first, not the one whose leader
+        /// holds least, which costs nothing. To a leader whose fees count now they give way like those.
+        /// </para>
+        /// <para>
         /// Without it the places went to whoever came first: fresh keys holding one creation's fee each, from 25 networks,
         /// filled them and renewed them every two minutes, and a vault creation that needs nine in ten validators (or every
         /// member of an S3C pool) found enough of them full. Now keeping an owner out takes holding more than that owner,
@@ -958,9 +1048,12 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             var mine = Each(leaderAddress, (held.TryGetValue(leaderAddress, out var own) ? own : 0) + 1);
             // A full room's place goes only to a leader that paid the priority fee for each place it would hold.
             if (mine.Ticket < DkgPriorityFeePerPlace) return null;
+            var paidAt = new Dictionary<string, long>(StringComparer.Ordinal);
+            foreach (var p in KeptDkgPlaces) paidAt[p.TakenBy] = p.PaidAt;
+            long PaidAt(DKGSession s) => s is KeptDkgPlace kept ? kept.PaidAt : s.SessionId != null && paidAt.TryGetValue(s.SessionId, out var at) ? at : 0;
             var lowest = places.Where(s => !string.Equals(s.LeaderAddress, leaderAddress, StringComparison.Ordinal) && !HoldsItsShares(s))
-                .Select(s => (Session: s, Each: Each(s.LeaderAddress ?? "", held[s.LeaderAddress ?? ""])))
-                .OrderBy(x => x.Each.Ticket).ThenBy(x => x.Each.Balance).ThenBy(x => x.Session.Stage).ThenByDescending(x => x.Session.StartTimestamp).ThenBy(x => x.Session.SessionId, StringComparer.Ordinal)
+                .Select(s => (Session: s, Each: Each(s.LeaderAddress ?? "", held[s.LeaderAddress ?? ""]), PaidAt: PaidAt(s)))
+                .OrderBy(x => x.Each.Ticket >= DkgPriorityFeePerPlace ? (x.Each.Ticket, 0L) : (0M, x.PaidAt)).ThenBy(x => x.Each.Ticket).ThenBy(x => x.Each.Balance).ThenBy(x => x.Session.Stage).ThenByDescending(x => x.Session.StartTimestamp).ThenBy(x => x.Session.SessionId, StringComparer.Ordinal)
                 .FirstOrDefault();
             return lowest.Session != null && Above(mine, lowest.Each) ? lowest.Session : null;
         }
@@ -999,7 +1092,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
 
         /// <summary>
         /// The fees <paramref name="leader"/>'s address paid in the last <see cref="DkgTicketBlocks"/> blocks this node holds.
-        /// Read only when a creation room is full, once for every leader per new block. Node-local: a node that lacks a block
+        /// Read for a creation's start that its leader signed in full, once for every leader per new block. Node-local: a node that lacks a block
         /// counts nothing for it, which only ranks that leader lower here.
         /// </summary>
         public static decimal LeaderTicketNow(string leader)
@@ -1143,7 +1236,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             lock (DkgPlaceGate)
             {
                 var rekey = !string.IsNullOrEmpty(kept.RekeyOf);
-                if (DKGSessions.Values.Count(s => DkgIsUnderWay(s, nowSeconds) && string.IsNullOrEmpty(s.RekeyOf) != rekey)
+                if (DkgPlaceHolders().Count(s => DkgIsUnderWay(s, nowSeconds) && string.IsNullOrEmpty(s.RekeyOf) != rekey)
                     <= DkgPlaces(rekey)) return true;
                 // A start that found room, and took no other's place, finds the room over its places now: starts at once took
                 // the last ones. It gives its own back, so the room never ends over its size.
@@ -1153,10 +1246,15 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                     DKGSessions.TryRemove(new KeyValuePair<string, DKGSession>(kept.SessionId, kept));
                     return false;
                 }
-                var others = DKGSessions.Values.Where(s => !ReferenceEquals(s, kept));
+                var others = DkgPlaceHolders().Where(s => !ReferenceEquals(s, kept));
                 // A creation, and an S3C vault's move, is given up only while it has not received its shares (EvictDkg, under its
                 // step lock); a creation that has by now leaves the next lowest, chosen again, to give its place.
-                bool GiveUp(DKGSession? v) => v != null && !ReferenceEquals(v, kept) && (rekey && !IsS3CMove(v.RekeyOf) ? AbortDkg(v) : EvictDkg(v));
+                bool GiveUp(DKGSession? v)
+                {
+                    if (v == null || ReferenceEquals(v, kept) || !(rekey && !IsS3CMove(v.RekeyOf) ? AbortDkg(v) : EvictDkg(v))) return false;
+                    KeepNoPlaceOf(v);
+                    return true;
+                }
                 var victim = DkgIsUnderWay(chosen, nowSeconds) ? chosen
                     : rekey ? RekeyPlaceToTake(others, nowSeconds, kept.LeaderAddress, kept.RekeyOf) : DkgPlaceToTake(others, nowSeconds, kept.LeaderAddress);
                 if (GiveUp(victim)) { gaveUp = victim; return true; }
@@ -1435,7 +1533,9 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         {
             if (session.IsCompleted || session.IsAborted) return "This ceremony has ended here.";
             var rekey = !string.IsNullOrEmpty(session.RekeyOf);
-            var others = DKGSessions.Values.Where(s => !ReferenceEquals(s, session) && string.IsNullOrEmpty(s.RekeyOf) != rekey && DkgIsUnderWay(s, nowSeconds)).ToList();
+            // The place kept since its own start is not another's.
+            var others = DkgPlaceHolders().Where(s => !ReferenceEquals(s, session) && string.IsNullOrEmpty(s.RekeyOf) != rekey && DkgIsUnderWay(s, nowSeconds)
+                && !(s is KeptDkgPlace place && string.Equals(place.TakenBy, session.SessionId, StringComparison.Ordinal))).ToList();
             var free = others.Count < DkgPlaces(rekey)
                 && others.Count(s => string.Equals(s.LeaderAddress, session.LeaderAddress, StringComparison.Ordinal) && s.LeaderSigned == session.LeaderSigned)
                     < (rekey ? MAX_REKEY_DKG_SESSIONS_PER_LEADER : MAX_DKG_SESSIONS_PER_LEADER)
