@@ -41,7 +41,11 @@ namespace VerifiedXCore.Tests
             public readonly HashSet<string> Roomy = new(StringComparer.Ordinal);
             /// <summary>These answer nothing.</summary>
             public readonly HashSet<string> Silent = new(StringComparer.Ordinal);
+            /// <summary>These take the start, and have no room for the ceremony minutes after it.</summary>
+            public readonly HashSet<string> NoRoomAfterTheStart = new(StringComparer.Ordinal);
             public readonly List<HashSet<string>> Asked = new();
+            /// <summary>For each attempt: whether nobody is left out for the upload budget.</summary>
+            public readonly List<bool> WholeSet = new();
             /// <summary>The validators a place is held at, for each attempt.</summary>
             public readonly List<HashSet<string>> Held = new();
             public int Paid;
@@ -76,6 +80,7 @@ namespace VerifiedXCore.Tests
             {
                 var (height, attempt, here) = (Globals.LastBlock.Height, new FrostMPCService.DkgAttempt { Error = "failed" }, participants.Select(p => p.ValidatorAddress).ToList());
                 Asked.Add(here.ToHashSet(StringComparer.Ordinal));
+                WholeSet.Add(wholeSet);
                 attempt.KeepPlaces.UnionWith(here.Where(a => !Older.Contains(a)));
                 foreach (var a in here.Where(Silent.Contains)) attempt.Failed[a] = "did not answer";
                 foreach (var a in here.Where(a => !Slow.Contains(a) && !Silent.Contains(a)))
@@ -95,7 +100,14 @@ namespace VerifiedXCore.Tests
                     BlocksPass(1);
                     return Task.FromResult(attempt);
                 }
-                if (here.FirstOrDefault(Slow.Contains) is { } slow)
+                attempt.Began = true;
+                foreach (var a in here.Where(NoRoomAfterTheStart.Contains))
+                {
+                    attempt.Failed[a] = "did not provide a Round 1 commitment (it had no room left for the ceremony)";
+                    attempt.Busy.Add(a);
+                }
+                if (attempt.Failed.Count > 0) BlocksPass(16);
+                else if (here.FirstOrDefault(Slow.Contains) is { } slow)
                 {
                     attempt.Failed[slow] = "did not finish the key ceremony";
                     BlocksPass(26);
@@ -208,8 +220,8 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// One that stays full though the fee is paid, whatever it says, is asked until half of the attempts are used. It is not dropped then: the one that
-        /// failed a ceremony lately comes first, a place is held at the other meanwhile, and it takes part once the ceremony would end without it.
+        /// One that stays full though the fee is paid, whatever it says, is asked first until half of the attempts are used. It is not dropped then: the one that failed
+        /// a ceremony lately comes first, a place is held at the other meanwhile, and it takes part once the ceremony would end without it.
         /// </summary>
         [Theory]
         [InlineData(false)]
@@ -255,6 +267,23 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// One that has no room minutes after it took the start is asked once more, as before the fee, and dropped then: asked in every attempt there is, as
+        /// one that refuses the start in seconds is, it held a creation that cannot complete for hours.
+        /// </summary>
+        [Theory]
+        [InlineData(5)]
+        [InlineData(40)]
+        [InlineData(512)]
+        public async Task OneWithoutRoomAfterItTookTheStart_IsAskedOnceMoreOnly(int n)
+        {
+            using var network = new Timed(n, slow: 0);
+            foreach (var v in network.All.Take(n - network.Needed + 1)) network.NoRoomAfterTheStart.Add(v.ValidatorAddress);
+            var run = await network.Create();
+            Assert.Null(run.Result);
+            Assert.Equal((3, 1, n - network.Needed + 1), (run.Attempts, network.Paid, run.Excluded.Count));
+        }
+
+        /// <summary>
         /// The fee the owner is told is one the creation completes with: one that stays full and names none is not counted among those that take part.
         /// </summary>
         [Theory]
@@ -277,8 +306,8 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// Until they come back, those dropped before the fee count as lost, as they did. For the attempts there are to spare: another that has no room
-        /// is asked again as often. For the validators that keep places: where the others need one that keeps none, and its place is the creation's only
+        /// Until they come back, those dropped before the fee count as lost, as they did. For the attempts there are to spare: these last until
+        /// another that has no room has some. For the validators that keep places: where the others need one that keeps none, and its place is the creation's only
         /// while the fee counts, one without room is not asked before the others that sit out.
         /// </summary>
         [Theory]
@@ -293,6 +322,7 @@ namespace VerifiedXCore.Tests
             var run = await network.Create();
             Assert.True(run.Result != null, $"{run.Error} after {run.Attempts} attempts");
             Assert.Equal((attempts, 1), (run.Attempts, network.Paid));
+            Assert.DoesNotContain(true, network.WholeSet); // there are attempts to spare to the end
         }
 
         /// <summary>

@@ -404,6 +404,45 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// Once the fee is paid, a validator that takes the start and has no room for the ceremony after it is asked once more, and dropped then.
+        /// One that refuses the start is asked in every attempt left (FrostDkgSittingOutTests): that takes seconds.
+        /// </summary>
+        [Fact]
+        public async Task OnceTheFeeIsPaid_AValidatorWithoutRoomAfterItTookTheStart_IsAskedOnceMoreOnly()
+        {
+            using var server = await ParticipantServer();                                 // the validators' keys, as the registry has them
+            using var gate = Gate(atTheHeight: true);
+            var (owner, uid, paid) = (Signers[3], FrostDkgAttestation.NewContractUid(Signers[3].Address), 0);
+            var validators = Signers.Select((s, i) => new VBTCValidator { ValidatorAddress = s.Address, IPAddress = $"45.33.{i}.7", FrostPublicKey = s.Pub }).ToList();
+            var prior = FrostMPCService.SigningHttpForTests;
+            FrostMPCService.SigningHttpForTests = new HttpClient(new Handler(request =>
+            {
+                var path = request.RequestUri!.AbsolutePath;
+                HttpResponseMessage Busy(string says) => new(HttpStatusCode.TooManyRequests) { Content = new StringContent(says) };
+                if (path == "/frost/dkg/start" && paid == 0) return Task.FromResult(Busy(DkgPriorityFee.Marker));
+                if (request.RequestUri.Host == "45.33.0.7" && path.StartsWith("/frost/dkg/round1/")) return Task.FromResult(Busy("{\"Success\":false}"));
+                var by = validators.Single(v => v.IPAddress == request.RequestUri.Host).ValidatorAddress;                          // the others take part
+                var response = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(JsonConvert.SerializeObject(new { Success = true, SessionId = path.Split('/').Last(), Commitments = new Dictionary<string, string> { [by] = "{}" } })) };
+                response.Headers.Add(KeptDkgPlace.Header, "1");
+                return Task.FromResult(response);
+            })) { Timeout = TimeSpan.FromSeconds(30) };
+            FrostMPCService.RecentDkgFailures.Clear();
+            try
+            {
+                var run = await FrostMPCService.CoordinateDKGCeremony(uid, owner.Address, validators, 51, preSignedAuths: Attempts(owner, uid, 8),
+                    participantShortfall: n => n >= validators.Count ? null : $"Only {n} validator(s) are reachable", payPriorityFee: () => Task.FromResult(++paid == 1));
+                Assert.Null(run.Result);
+                Assert.True((3, 1) == (run.Attempts, paid), $"{run.Attempts} attempts, paid {paid}: {run.Error} {string.Join("; ", run.Excluded.Values)}");
+                Assert.Contains("had no room left", Assert.Single(run.Excluded).Value);
+            }
+            finally
+            {
+                FrostMPCService.SigningHttpForTests = prior;
+                FrostMPCService.RecentDkgFailures.Clear();
+            }
+        }
+
+        /// <summary>
         /// A participant sends on, to a full validator, starts of an owner's attempts that the validator sat out. It could never take one of
         /// them, and they pushed out the refused starts of the owner's that do name it: then a copy of one had the place its fee was paid for.
         /// </summary>

@@ -295,6 +295,8 @@ namespace VerifiedXCore.Bitcoin.Services
             /// <summary>Of <see cref="Failed"/>: the ones with every place taken, each with the fee it says would win one (<see cref="FeeThatWinsIn"/>).</summary>
             public readonly Dictionary<string, decimal> FeeThatWins = new(StringComparer.Ordinal);
             public string? Error;
+            /// <summary>Every participant took the start: one that has no room after that costs the attempt minutes, not seconds.</summary>
+            public bool Began;
             /// <summary>The hash of the start every participant opened its session with (reports are signed over it).</summary>
             public string? StartBodyHash;
         }
@@ -326,7 +328,7 @@ namespace VerifiedXCore.Bitcoin.Services
             /// <summary>
             /// It had no room again when it came back, and the fee is paid; or it was dropped for that before. A place may come free there while the
             /// fee counts, or be held at it beside the attempts. It comes back where the ceremony would end without it, as often as there are
-            /// attempts, and is counted among those the floor lost until then.
+            /// attempts, and is counted among those the floor lost until then. Not one that took the start and had no room after that.
             /// </summary>
             StayedFull,
         }
@@ -510,7 +512,7 @@ namespace VerifiedXCore.Bitcoin.Services
             // come back before a shortfall is declared, the ones that cost least first (DkgSitsOut). Dropped as failing, as they
             // were, they used up what the floor can spare, and one ordinary failure more ended a ceremony they would have completed.
             var sittingOut = new Dictionary<string, (DkgSitsOut Why, string Reason, int Attempt)>(StringComparer.Ordinal);
-            var hadNoRoom = new HashSet<string>(StringComparer.Ordinal);   // came back after having no room: dropped if it has none again
+            var hadNoRoom = new HashSet<string>(StringComparer.Ordinal);   // came back after having no room: dropped if it has none again and no fee is paid
             var askedForFee = new HashSet<string>(StringComparer.Ordinal); // came back after asking for the fee: not dropped for want of room before it is paid
             var droppedForRoom = new HashSet<string>(StringComparer.Ordinal); // dropped for want of room, and nothing else
             var now = TimeUtil.GetTime();
@@ -699,8 +701,9 @@ namespace VerifiedXCore.Bitcoin.Services
                 // Once the fee is paid, one that has no room yet (it may see the fee's block late) is asked before any other that sits out
                 // while more than half of the attempts there were to spare are left: such an attempt is over in seconds. Not where fewer
                 // validators than the floor needs said that they keep places: the others' are the ceremony's only while the fee counts.
+                // Nor one that took the start: that attempt took minutes.
                 // One that names a higher fee than was paid is asked again too: a place comes free there for this one as ceremonies end.
-                var askAgain = feePaid && 2 * ToSpare() > attempts - 1 - spare && ShortfallOf(participants.Count(v => keepPlaces.Contains(v.ValidatorAddress) && !CountsAsLost(v.ValidatorAddress))) == null;
+                var askAgain = feePaid && !outcome.Began && 2 * ToSpare() > attempts - 1 - spare && ShortfallOf(participants.Count(v => keepPlaces.Contains(v.ValidatorAddress) && !CountsAsLost(v.ValidatorAddress))) == null;
                 foreach (var address in running.Select(v => v.ValidatorAddress))
                 {
                     var named = outcome.FeeThatWins.TryGetValue(address, out var wins);
@@ -722,7 +725,7 @@ namespace VerifiedXCore.Bitcoin.Services
                         : !feeAsked && feeWinsAPlace && FeeWins(address) && (reason == PriorityFeeNeededFailure || askedForFee.Contains(address) || (outcome.LostPlace.Contains(address) && !mayComeBack)
                             || (ownerChoseMore && outcome.FeeThatWins.ContainsKey(address))) ? DkgSitsOut.AskedForFee
                         : mayComeBack ? DkgSitsOut.NoRoom
-                        : feePaid ? DkgSitsOut.StayedFull : null;
+                        : feePaid && !outcome.Began ? DkgSitsOut.StayedFull : null;
                     if (why != null)
                     {
                         feeWanted |= why == DkgSitsOut.AskedForFee;
@@ -994,6 +997,7 @@ namespace VerifiedXCore.Bitcoin.Services
                         || attempt.Busy.Contains(v.ValidatorAddress)), preSignedAuth);
                     return attempt;
                 }
+                attempt.Began = true;
                 progressCallback?.Invoke(0, 10);
 
                 // Round 1: each validator's own commitment, and its proof of knowledge (a bad one fails every honest
