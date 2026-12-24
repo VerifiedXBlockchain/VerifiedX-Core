@@ -68,7 +68,8 @@ namespace VerifiedXCore.Tests
             // Only a request of several vaults has inputs: what one on a single vault carries beside is read by nobody.
             foreach (var function in new object?[] { "VBTCWithdrawalRequest()", "vbtcwithdrawalrequestmultiv2()", "", null, 5, new[] { "VBTCWithdrawalRequestMultiV2()" }, new { F = 1 } })
                 Assert.Equal(1, BlockWithdrawalCap.CountOf(Tx("a", 0, TransactionType.VBTC_V2_WITHDRAWAL_REQUEST, new { Function = function, ContractUID = "v:1", Amount = 0.01M, Inputs = new int[1_000] })));
-            foreach (var unreadable in new object?[] { null, "", "no json", "[1]", "{\"Inputs\":7}", "{\"Inputs\":[]}", "{\"Inputs\":[" })
+            foreach (var unreadable in new object?[] { null, "", "no json", "[1]", "{\"Inputs\":7}", "{\"Inputs\":[]}", "{\"Inputs\":[",
+                         "{\"Function\":\"VBTCWithdrawalRequestMultiV2()\",\"Inputs\":{\"$type\":[]}}", "{\"Function\":\"VBTCWithdrawalRequestMultiV2()\",\"Inputs\":[{\"Amount\":\"x\"}]}" })
                 Assert.Equal(1, BlockWithdrawalCap.CountOf(Tx("a", 0, TransactionType.VBTC_V2_WITHDRAWAL_REQUEST, unreadable)));
             foreach (var type in new[] { TransactionType.TX, TransactionType.VBTC_V2_TRANSFER, TransactionType.NFT_TX, TransactionType.VBTC_V2_BRIDGE_LOCK })
                 Assert.Equal(0, BlockWithdrawalCap.CountOf(Tx("a", 0, type, new { Inputs = new[] { 1, 2 } })));
@@ -210,6 +211,22 @@ namespace VerifiedXCore.Tests
             Assert.Equal(50, Produced(exits.Concat(others)).Count(exits.Contains));
             Assert.Equal(98, Produced(exits.Concat(others.Take(2))).Count(exits.Contains));            // no more is kept free than the others ask for
             Assert.Equal(100, Produced(exits).Count);
+            // What their sender asked for before them goes with them, and so does what a validator asked for before its heartbeat.
+            var own = Asks("caster", 0);
+            var later = exits.Take(60).Select(e => Exits("caster", e.Nonce + 1, 1)).ToList();
+            var asked = Asks("validator", 0, 10);
+            var beat = Tx("validator", 1, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, null);
+            for (var block = 0; block < 20; block++)
+            {
+                var kept = Produced(later.Prepend(own).Concat(others).Append(asked).Append(beat), Gate + block);
+                Assert.Equal((true, 49), (kept.Contains(own), kept.Count(later.Contains)));
+                Assert.Equal((true, true), (kept.Contains(asked), kept.Contains(beat)));
+                Assert.InRange(kept.Sum(BlockWithdrawalCap.CountOf), Most - 9, Most);
+            }
+            var pooled = BlockWithdrawalCap.WithinPool(others.Append(beat).Append(asked).Concat(later).Append(own).ToList(), Gate);
+            Assert.All(later.Append(own).Append(asked).Append(beat), t => Assert.Contains(t, pooled));
+            Assert.Equal(100, pooled.Count(others.Contains));
+
             // Which of the exits waiting a block can take is not known when the pool is cut: they keep nobody out there.
             Assert.Equal(120 + 20, BlockWithdrawalCap.WithinPool(exits.Concat(others.Take(20)).ToList(), Gate).Count);
             Assert.Equal(120 + 100, BlockWithdrawalCap.WithinPool(exits.Concat(others).ToList(), Gate).Count);
