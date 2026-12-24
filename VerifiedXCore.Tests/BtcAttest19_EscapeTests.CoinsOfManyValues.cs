@@ -154,5 +154,53 @@ namespace VerifiedXCore.Tests
                 BtcAttestRules.StuckPinBlocksOverride = null;
             }
         }
+
+        /// <summary>
+        /// Requests past their window at one block's start, more than it may close: the oldest are closed and refunded there, the
+        /// others by the blocks after it, each once. Before the height all of them at once.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task RequestsPastTheirWindow_AreClosedOverSeveralBlocks_WhenTheyAreMoreThanOneMayClose(bool rule)
+        {
+            var prior = (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, BtcWithdrawals.ClosedPerBlockForTests);
+            try
+            {
+                await Start();
+                Globals.VaultPinBudgetHeight = 0;
+                Globals.CoinsInValueOrderHeight = rule ? 0 : long.MaxValue;
+                var vault = await CreateVault(H1 + 1, keyHolders: Signers);
+                await Deposit(vault.Script, 50_000_000);
+                var fixedOne = await Mine(Request(vault.Uid, 0.001M, feeRate: 100));                          // holds the only coin, and still moves
+                var kept = new List<VfxTx>();
+                for (var block = 0; block < 4; block++)                                                       // pay more than it, so kept past their window for it
+                {
+                    var asked = new[] { Request(vault.Uid, 0.002M, feeRate: 101), Request(vault.Uid, 0.003M, feeRate: 101) };
+                    await Apply(Tip + 1, asked);
+                    kept.AddRange(asked);
+                }
+                await AdvanceTo(Tip + VBTCWithdrawalRequest.EXPIRY_BLOCKS + 1);
+                VaultWithdrawalState[] States() => kept.Select(k => Row(k, vault.Uid).State).ToArray();
+                Assert.All(States(), s => Assert.Equal(VaultWithdrawalState.Waiting, s));
+
+                var moving = Row(fixedOne, vault.Uid);                                                        // it is raised above them: they wait for nothing now
+                await Mine(Bump(vault.Uid, moving.RequestHash, 200));
+                BtcWithdrawals.ClosedPerBlockForTests = 3;
+                foreach (var still in rule ? new[] { 5, 2, 0, 0 } : new[] { 0, 0 })
+                {
+                    await Apply(Tip + 1);
+                    Assert.Equal(still, States().Count(s => s == VaultWithdrawalState.Waiting));
+                    var waitingFrom = kept.Where(k => Row(k, vault.Uid).State == VaultWithdrawalState.Waiting).Select(k => Row(k, vault.Uid).RequestVfxHeight).DefaultIfEmpty(long.MaxValue).Min();
+                    Assert.All(kept.Where(k => Row(k, vault.Uid).State == VaultWithdrawalState.Expired), k => Assert.True(Row(k, vault.Uid).RequestVfxHeight <= waitingFrom));
+                }
+                Assert.All(kept, k => Assert.True(VBTCWithdrawalRequest.GetByTransactionHash(k.Hash, vault.Uid)!.IsCompleted));
+                var written = VerifiedXCore.Models.SmartContractStateTrei.GetSmartContractState(vault.Uid)!.SCStateTreiTokenizationTXes!
+                    .Where(t => kept.Count > 0 && Math.Abs(t.Amount) is 0.002M or 0.003M).ToList();
+                Assert.Equal(0M, written.Sum(t => t.Amount));                                                  // each debit given back, once
+                Assert.Equal(2 * kept.Count, written.Count);
+            }
+            finally { (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, BtcWithdrawals.ClosedPerBlockForTests) = prior; }
+        }
     }
 }

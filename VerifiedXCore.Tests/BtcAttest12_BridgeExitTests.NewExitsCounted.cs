@@ -15,7 +15,7 @@ namespace VerifiedXCore.Tests
     /// <summary>
     /// From CoinsInValueOrderHeight an exit tried on its own (in the block that records it, at the end of its window, before a part
     /// of it is refunded) counts for the block's budget as one tried again does, and is neither failed nor refunded while that
-    /// holds it back.
+    /// holds it back. And a block carries only so many withdrawals, exits and requests together.
     /// </summary>
     public partial class BtcAttest12_BridgeExitTests
     {
@@ -99,6 +99,46 @@ namespace VerifiedXCore.Tests
                 (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.DepthAtCreditHeight, BtcWithdrawals.PinCoinReadBudgetForTests) = prior;
                 ResetPartRefundGlobals();
             }
+        }
+
+        private VfxTx RequestOfVaults(IReadOnlyCollection<string> vaults, decimal amount) =>
+            SignedBy(Minter, Minter.Address, TransactionType.VBTC_V2_WITHDRAWAL_REQUEST, new
+            {
+                Function = VBTCService.MultiWithdrawalFunction, BTCAddress = BtcDest, FeeRate = 10, UniqueId = Guid.NewGuid().ToString("N"),
+                TotalAmount = amount * vaults.Count, Inputs = vaults.Select(v => new { SCUID = v, Amount = amount }).ToList(),
+            });
+
+        /// <summary>
+        /// Block validation refuses a block of more withdrawals than one may carry, counted by the vaults its requests draw on, from
+        /// the height; the producer's choice from the same transactions is not refused for it, nor the same block below the height.
+        /// </summary>
+        [Fact]
+        public async Task FromTheHeight_ABlockOfMoreWithdrawalsThanItMayCarry_IsRefused_AndTheProducerMakesNone()
+        {
+            var prior = Globals.CoinsInValueOrderHeight;
+            try
+            {
+                await Start();
+                var vaults = Enumerable.Range(0, VBTCService.MaxMultiWithdrawalInputs).Select(v => $"{Guid.NewGuid():N}:{v}").ToList();
+                var requests = Enumerable.Range(0, BlockWithdrawalCap.MaxWithdrawalsPerBlock / vaults.Count + 1).Select(_ => RequestOfVaults(vaults, 0.0001M)).ToArray();
+
+                async Task<bool> RefusedForTheCap(IEnumerable<VfxTx> transactions)
+                {
+                    BlockDiagnostics.Clear();
+                    var (taken, _) = await InABlock(transactions.ToArray());
+                    Assert.False(taken);                                                                       // of vaults there are none of, so none of these blocks is taken
+                    return BlockDiagnostics.RollbackSnapshot().Any(r => r.Location.EndsWith("-transactionCap", StringComparison.Ordinal));
+                }
+                Globals.CoinsInValueOrderHeight = Tip + 1;
+                Assert.True(await RefusedForTheCap(requests));
+                var chosen = LedgerIntegrityRules.WithinTransactionCap(requests.ToList(), 1, Tip + 1);
+                Assert.Equal(requests.Length - 1, chosen.Count);
+                Assert.False(await RefusedForTheCap(chosen));
+
+                Globals.CoinsInValueOrderHeight = Tip + 2;
+                Assert.False(await RefusedForTheCap(requests));
+            }
+            finally { Globals.CoinsInValueOrderHeight = prior; }
         }
     }
 }

@@ -447,7 +447,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static IEnumerable<VaultWithdrawalRow> ByTurns(IEnumerable<VaultWithdrawalRow> first, IEnumerable<VaultWithdrawalRow> second) =>
             first.Zip(second, (a, b) => new[] { a, b }).SelectMany(pair => pair).DistinctBy(w => w.Ref, StringComparer.Ordinal);
 
-        private static string TurnOf(string text) =>
+        internal static string TurnOf(string text) =>
             Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text)));
 
         /// <summary>Tests only: what this block's budget has counted (-1 with none open).</summary>

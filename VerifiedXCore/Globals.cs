@@ -1840,7 +1840,10 @@ namespace VerifiedXCore
         /// small coins spent the block's budget with one try and its other withdrawals waited, some until they expired.
         /// What the coins of each fixed withdrawal are worth is written on its row (VaultWithdrawalRow.CoinSats), and one that may take
         /// coins of stopped withdrawals chooses them from all of theirs by that. One held back is not closed at the end of its
-        /// window before it has been tried (BtcWithdrawals.HeldBackUntried).
+        /// window before it has been tried (BtcWithdrawals.HeldBackUntried). An exit counts for the budget and is held back by it in
+        /// the block that records it too, and a fixed withdrawal looked through for coins counts once for each transaction it holds.
+        /// And a block carries at most Services.BlockWithdrawalCap.MaxWithdrawalsPerBlock withdrawals, counted by the vaults they
+        /// draw on (one transaction alone is never too many), and closes at most as many requests past their window.
         /// Unset (long.MaxValue) on mainnet and testnet.
         /// </summary>
         public static long CoinsInValueOrderHeight = long.MaxValue;
