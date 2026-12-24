@@ -871,5 +871,80 @@ namespace VerifiedXCore.Tests
             Assert.Equal(7M - owners.Fee, BalanceOf(owner.Recovery.Address));
             Assert.All(expiring, r => Assert.Equal(before[r.Address], (BalanceOf(r.Address), BalanceOf(r.Recovery.Address))));
         }
+
+        /// <summary>
+        /// Payments of one sender, each of which its balance covers but not together (a debit elsewhere left 5 of 10): the
+        /// proposal takes the first in its lane's order and the next waits, the block is taken and applied by a peer, and the
+        /// ones its balance no longer covers leave the pool in the next proposal. In either order of arrival.
+        /// </summary>
+        [Theory]
+        [InlineData(2, false)]
+        [InlineData(2, true)]
+        [InlineData(3, false)]
+        [InlineData(3, true)]
+        public async Task PaymentsAffordableAloneButNotTogether_OneIsProposed_AndTheBlockIsTaken(int count, bool reversed)
+        {
+            await Start();
+            var sender = Funded(10M);
+            var now = Now;
+            var payments = Enumerable.Range(0, count).Select(i => Sign(new Transaction
+            {
+                FromAddress = sender.Address, ToAddress = AKey().Address, Amount = (3M).ToNormalizeDecimal(), Nonce = 0, TransactionType = TransactionType.TX,
+            }, sender, reversed ? now - 10 * i : now - 100 + 10 * i)).ToList();
+            foreach (var tx in payments) Assert.True(await PeerTakes(tx));
+            var row = StateData.GetSpecificAccountStateTrei(sender.Address)!;
+            row.Balance = 5M; // a debit elsewhere was confirmed
+            StateData.GetAccountStateTrei().UpdateSafe(row);
+
+            var block = await CraftAndRelay();
+
+            var taken = payments.Where(p => block.Transactions.Any(t => t.Hash == p.Hash)).ToList();
+            Assert.Single(taken);
+            Assert.Equal(payments.OrderBy(p => p.Timestamp).First().Hash, taken[0].Hash); // the first in the lane's order
+            Assert.Equal(5M - 3M - taken[0].Fee, StateData.GetSpecificAccountStateTrei(sender.Address)!.Balance);
+            Assert.All(payments.Except(taken), p => Assert.True(InPool(p))); // waited, not deleted
+
+            var next = await TransactionData.ProcessTxPool();
+            Assert.DoesNotContain(next, t => payments.Any(p => p.Hash == t.Hash));
+            Assert.All(payments, p => Assert.False(InPool(p))); // what its balance no longer covers is gone
+        }
+
+        /// <summary>
+        /// The same for token transfers: two of 3 each from a holder of 5, each covered alone. One is proposed and the block is
+        /// taken; the other's full check refuses it once the block stands.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task TokenTransfersAffordableAloneButNotTogether_OneIsProposed_AndTheBlockIsTaken(bool reversed)
+        {
+            await Start();
+            var token = TokenUid(77);
+            Token(token);
+            var holder = Holder(token);
+            var now = Now;
+            Transaction Of(long at)
+            {
+                var to = AKey().Address;
+                return Sign(new Transaction
+                {
+                    FromAddress = holder.Address, ToAddress = to, Amount = 0.0M, Nonce = 0, TransactionType = TransactionType.FTKN_TX,
+                    Data = JsonConvert.SerializeObject(new { Function = "TokenTransfer()", ContractUID = token, FromAddress = holder.Address, ToAddress = to, Amount = 3M }),
+                }, holder, at);
+            }
+            var transfers = new[] { Of(reversed ? now - 10 : now - 100), Of(reversed ? now - 100 : now - 10) };
+            foreach (var tx in transfers) Assert.True(await PeerTakes(tx));
+            var row = StateData.GetSpecificAccountStateTrei(holder.Address)!;
+            row.TokenAccounts![0].Balance = 5M; // a transfer elsewhere was confirmed
+            StateData.GetAccountStateTrei().UpdateSafe(row);
+
+            var block = await CraftAndRelay();
+
+            Assert.Single(transfers, t => block.Transactions.Any(b => b.Hash == t.Hash));
+            Assert.Equal(2M, StateData.GetSpecificAccountStateTrei(holder.Address)!.TokenAccounts!.Single(t => t.SmartContractUID == token).Balance);
+            var next = await TransactionData.ProcessTxPool();
+            Assert.DoesNotContain(next, t => transfers.Any(x => x.Hash == t.Hash));
+            Assert.All(transfers, t => Assert.False(InPool(t)));
+        }
     }
 }

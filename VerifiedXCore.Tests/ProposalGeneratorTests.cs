@@ -24,6 +24,8 @@ namespace VerifiedXCore.Tests
     /// where N is 1 and one more for each block's worth (by its lane's own part of the room and of the full checks at this
     /// clock) of valid rows of its lane the pool held ahead of it: hostile rows that fail, wait or are dead count for
     /// nothing;</item>
+    /// <item>a sender whose payments its balance covers each alone but not together has one of them proposed within the
+    /// payments lane's N (the block's debit is then applied, so the others are found dead);</item>
     /// <item>while dead rows wait, fewer wait after each proposal;</item>
     /// <item>no proposal is empty while a valid row waits.</item>
     /// </list>
@@ -149,7 +151,7 @@ namespace VerifiedXCore.Tests
         private static bool InPool(Transaction tx) => TransactionData.GetPool().Exists(x => x.Hash == tx.Hash);
 
         /// <summary>The shapes; each adds rows of one kind to the pool.</summary>
-        private enum Shape { PastTheirHour, BrokeWithDenseData, ReadAsAMintOfAWaitingCall, RefusedByARuleNoPrecheckKnows, ExpiredRecovers, OtherReservesRecovers, LargePayments, ManySenders }
+        private enum Shape { PastTheirHour, BrokeWithDenseData, ReadAsAMintOfAWaitingCall, RefusedByARuleNoPrecheckKnows, ExpiredRecovers, OtherReservesRecovers, LargePayments, ManySenders, PaymentsTooMuchTogether }
 
         [Theory]
         [InlineData(1.0)]
@@ -193,8 +195,9 @@ namespace VerifiedXCore.Tests
 
             var now = TimeUtil.GetTime();
             var dead = new List<Transaction>();
+            var together = new List<(string Sender, List<Transaction> Payments)>();
             var validAhead = new Dictionary<MempoolSizeUtility.Lane, List<Transaction>> { [MempoolSizeUtility.Lane.Priority] = new(), [MempoolSizeUtility.Lane.Payments] = new(), [MempoolSizeUtility.Lane.Rest] = new() };
-            foreach (var shape in Enum.GetValues<Shape>().Where(_ => random.Next(3) > 0))
+            foreach (var shape in Enum.GetValues<Shape>().Where(shape => random.Next(3) > 0 || shape == Shape.PaymentsTooMuchTogether))
             {
                 var count = random.Next(5, 30);
                 for (var i = 0; i < count; i++)
@@ -240,6 +243,20 @@ namespace VerifiedXCore.Tests
                         case Shape.ManySenders:
                             { var tx = Payment(Funded(), now - 200 + i); Pooled(tx); validAhead[MempoolSizeUtility.Lane.Payments].Add(tx); }
                             break;
+                        case Shape.PaymentsTooMuchTogether:
+                            if (i % 3 == 0)
+                            {
+                                // Two or three payments of 3 from a balance of 5: each is covered alone, not together.
+                                var k = Funded(10M);
+                                var group = Enumerable.Range(0, 2 + random.Next(2)).Select(j => Payment(k, now - 150 + i + j, amount: 3M)).ToList();
+                                foreach (var tx in group) Pooled(tx);
+                                var row = StateData.GetSpecificAccountStateTrei(k.Address)!;
+                                row.Balance = 5M;
+                                StateData.GetAccountStateTrei().UpdateSafe(row);
+                                together.Add((k.Address, group));
+                                validAhead[MempoolSizeUtility.Lane.Payments].Add(group[0]);
+                            }
+                            break;
                     }
             }
             // A call that names the contract the payments above read as minting, and stays waiting (refused for now).
@@ -267,9 +284,11 @@ namespace VerifiedXCore.Tests
                 [owners] = Within(MempoolSizeUtility.Lane.Priority, owners),
             };
             var takenAt = new Dictionary<Transaction, int>();
+            var senderServedAt = new Dictionary<string, int>(StringComparer.Ordinal);
+            var togetherDue = Within(MempoolSizeUtility.Lane.Payments, honestPayment);
 
             var deadBefore = dead.Count(InPool);
-            for (var proposal = 1; proposal <= due.Values.Max(); proposal++)
+            for (var proposal = 1; proposal <= Math.Max(due.Values.Max(), togetherDue); proposal++)
             {
                 Globals.LastBlock = new Block { Height = Gate + 1, Hash = $"pool{pool}-{proposal}" };
                 var chosen = await TransactionData.ProcessTxPool();
@@ -278,13 +297,23 @@ namespace VerifiedXCore.Tests
                 // A valid row waited (an honest one, until taken): the proposal is not empty.
                 if (due.Keys.Any(h => !takenAt.ContainsKey(h) || takenAt[h] == proposal))
                     Assert.True(chosen.Count > 0, $"pool {pool}, x{slower}, proposal {proposal}: empty");
-                // What a block takes leaves the pool.
+                // What a block takes leaves the pool, and what it debits of those senders is applied.
+                foreach (var (sender, payments) in together)
+                    foreach (var p in payments.Where(p => hashes.Contains(p.Hash)))
+                    {
+                        senderServedAt.TryAdd(sender, proposal);
+                        var row = StateData.GetSpecificAccountStateTrei(sender)!;
+                        row.Balance -= p.Amount + p.Fee;
+                        StateData.GetAccountStateTrei().UpdateSafe(row);
+                    }
                 foreach (var t in chosen) TransactionData.GetPool().DeleteManySafe(x => x.Hash == t.Hash);
                 var deadNow = dead.Count(InPool);
                 if (deadBefore > 0)
                     Assert.True(deadNow < deadBefore, $"pool {pool}, x{slower}, proposal {proposal}: {deadNow} dead of {deadBefore} still waiting");
                 deadBefore = deadNow;
             }
+            foreach (var (sender, _) in together)
+                Assert.True(senderServedAt.TryGetValue(sender, out var at) && at <= togetherDue, $"pool {pool}, x{slower}: a sender of payments covered alone, not together, served in proposal {(senderServedAt.TryGetValue(sender, out var a) ? a : 0)}, due within {togetherDue}");
             foreach (var (tx, within) in due)
                 Assert.True(takenAt.TryGetValue(tx, out var at) && at <= within, $"pool {pool}, x{slower}: {tx.TransactionType} taken in proposal {(takenAt.TryGetValue(tx, out var a) ? a : 0)}, due within {within}");
         }

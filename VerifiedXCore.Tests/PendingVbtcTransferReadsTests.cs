@@ -211,5 +211,35 @@ namespace VerifiedXCore.Tests
             Assert.Null(VBTCService.PaddedTransferRefusal(new Transaction { TransactionType = TransactionType.NFT_MINT, Data = new string(' ', 20000) }));
             Assert.Null(VBTCService.PaddedTransferRefusal(new Transaction { TransactionType = TransactionType.VBTC_V2_TRANSFER, Data = null }));
         }
+
+        /// <summary>
+        /// Two transfers of 3 on one vault from a holder of 5, each covered alone: the block builder takes the first in its
+        /// sender's order (the lower nonce) and the other waits (it is not deleted), whichever is older.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task TwoTransfersAffordableAloneButNotTogether_TheBlockBuilderTakesOne(bool reversed)
+        {
+            var vault = Vault(7);
+            SeedVault(vault, 5.0M);
+            Transaction Of(long nonce, long at)
+            {
+                var tx = Transfer(JsonConvert.SerializeObject(new { Function = "TransferVBTCV2()", ContractUID = vault, FromAddress = Sender, ToAddress = Recipient, Amount = 3.0M }), nonce);
+                tx.Timestamp = at;
+                tx.Build();
+                tx.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(tx.Hash, SenderKey, SenderPub);
+                return tx;
+            }
+            var now = TimeUtil.GetTime();
+            var transfers = new[] { Of(1, reversed ? now - 10 : now - 100), Of(2, reversed ? now - 100 : now - 10) };
+            foreach (var tx in transfers) TransactionData.GetPool().InsertSafe(tx);
+
+            var chosen = await TransactionData.ProcessTxPool();
+
+            var first = transfers.OrderBy(t => t.Nonce).First();
+            Assert.Equal(new[] { first.Hash }, chosen.Where(c => transfers.Any(t => t.Hash == c.Hash)).Select(c => c.Hash).ToArray());
+            Assert.All(transfers, t => Assert.True(TransactionData.GetPool().Exists(x => x.Hash == t.Hash))); // the other waits
+        }
     }
 }
