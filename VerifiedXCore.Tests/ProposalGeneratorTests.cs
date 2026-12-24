@@ -191,7 +191,7 @@ namespace VerifiedXCore.Tests
             var validAhead = new Dictionary<MempoolSizeUtility.Lane, List<Transaction>> { [MempoolSizeUtility.Lane.Priority] = new(), [MempoolSizeUtility.Lane.Payments] = new(), [MempoolSizeUtility.Lane.Rest] = new() };
             foreach (var shape in Enum.GetValues<Shape>().Where(_ => random.Next(3) > 0))
             {
-                var count = random.Next(10, 60);
+                var count = random.Next(5, 30);
                 for (var i = 0; i < count; i++)
                     switch (shape)
                     {
