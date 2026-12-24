@@ -48,31 +48,41 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public bool Legacy { get; init; }
             /// <summary>The block from which a legacy vault is frozen; null while that height is not set.</summary>
             public long? FreezeHeight { get; init; }
-            public bool Frozen { get; init; }
+            /// <summary>Null when only the vault's code tells, and it was not to be run.</summary>
+            public bool? Frozen { get; init; }
             public string? Note { get; init; }
             /// <summary>
             /// <see cref="ValidatorSecured"/> or <see cref="SelfCustodial"/> (<see cref="CustodyModelOf"/>). Here, in the kind
-            /// every vault route returns, so no route shows a vault without saying how its Bitcoin is held. Null when it was not asked for.
+            /// every vault route returns, so no route shows a vault without saying how its Bitcoin is held. Null when only the vault's code tells, and it was not to be run.
             /// </summary>
             public string? CustodyModel { get; init; } = ValidatorSecured;
         }
 
-        /// <summary>What kind of vault it is. Without <paramref name="custody"/> a watched vault's code is not run, and its custody model is null.</summary>
-        public static VaultKind KindOf(string? scUID, bool custody = true)
+        /// <summary>
+        /// What kind of vault it is. <paramref name="mayRunCode"/> is asked before a watched vault's code is run: on a no, what only the
+        /// code tells is null.
+        /// </summary>
+        public static VaultKind KindOf(string? scUID, Func<bool>? mayRunCode = null)
         {
             var attested = BtcAttestBalance.IsAttestedVault(Stored(scUID));
             var legacy = !attested && BtcLegacyFreeze.IsLegacyVault(scUID);
             var set = Globals.BitcoinAttestationHeight > 0 && Globals.BitcoinAttestationHeight < long.MaxValue / 2;
             var next = (Globals.LastBlock?.Height ?? 0) + 1;
-            var frozenForItsCode = attested && BtcLegacyFreeze.IsFrozenForItsCode(Stored(scUID), next);
+            var (freezeTold, custodyTold) = (true, true);
+            if (mayRunCode != null && attested)
+            {
+                (freezeTold, custodyTold) = (!BtcLegacyFreeze.HasCodeToRead(Stored(scUID), next), VerifiedXCore.Bitcoin.Services.VBTCChainView.AnswerKept(scUID!));
+                if (!(freezeTold && custodyTold) && mayRunCode()) (freezeTold, custodyTold) = (true, true);
+            }
+            var frozenForItsCode = attested && freezeTold && BtcLegacyFreeze.IsFrozenForItsCode(Stored(scUID), next);
             var frozen = legacy && BtcLegacyFreeze.Active(next) || frozenForItsCode;
             return new VaultKind
             {
                 Attested = attested,
                 Legacy = legacy,
                 FreezeHeight = frozenForItsCode ? Globals.ContractTextReadCountHeight : legacy && set ? Globals.BitcoinAttestationHeight : null,
-                Frozen = frozen,
-                CustodyModel = custody ? CustodyModelOf(scUID) : null,
+                Frozen = freezeTold ? frozen : null,
+                CustodyModel = custodyTold ? CustodyModelOf(scUID) : null,
                 Note = frozenForItsCode ? $"This vault's code does not read as the vault whose Bitcoin the chain watches. It has been frozen since block {Globals.ContractTextReadCountHeight}."
                     : !legacy ? null
                     : frozen ? $"This vault was created before Bitcoin attestation and has been frozen since block {Globals.BitcoinAttestationHeight}."

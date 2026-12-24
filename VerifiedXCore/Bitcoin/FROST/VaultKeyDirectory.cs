@@ -13,9 +13,13 @@ namespace VerifiedXCore.Bitcoin.FROST
         private readonly Dictionary<string, string> _keyOf = new(StringComparer.Ordinal);
         private readonly Dictionary<string, List<string>> _carrying = new(StringComparer.Ordinal);
         private readonly Func<string, bool> _onChain;
+        private readonly Action _sameState;
 
-        /// <summary><paramref name="onChain"/>: whether a contract looked at earlier is still there when it is asked for.</summary>
-        internal VaultKeys(Func<string, bool>? onChain = null) => _onChain = onChain ?? (_ => true);
+        /// <summary>
+        /// <paramref name="onChain"/>: whether a contract looked at earlier is still there when it is asked for. <paramref name="sameState"/>
+        /// throws when the state is no longer the one these were read from: what is not there may then be there again in a while.
+        /// </summary>
+        internal VaultKeys(Func<string, bool>? onChain = null, Action? sameState = null) => (_onChain, _sameState) = (onChain ?? (_ => true), sameState ?? (() => { }));
 
         internal void Add(string scUid, string? groupKey)
         {
@@ -36,7 +40,9 @@ namespace VerifiedXCore.Bitcoin.FROST
         {
             string? key = null;
             lock (_keyOf) if (scUid == null || !_keyOf.TryGetValue(scUid, out key)) return null;
-            return _onChain(scUid) ? key : null;
+            if (!_onChain(scUid)) key = null;
+            _sameState(); // after the look, which a state being taken back makes find nothing
+            return key;
         }
 
         /// <summary>The contracts whose code carries <paramref name="groupKey"/>, in any spelling (<see cref="FrostKeyShareBinding.NormalizeKey"/>), by UID.</summary>
@@ -45,7 +51,9 @@ namespace VerifiedXCore.Bitcoin.FROST
             var key = FrostKeyShareBinding.NormalizeKey(groupKey);
             var carrying = new List<string>();
             lock (_keyOf) if (key.Length > 0 && _carrying.TryGetValue(key, out var vaults)) carrying.AddRange(vaults);
-            return carrying.Where(_onChain).OrderBy(u => u, StringComparer.Ordinal).ToList();
+            carrying = carrying.Where(_onChain).OrderBy(u => u, StringComparer.Ordinal).ToList();
+            _sameState();
+            return carrying;
         }
 
         /// <summary>
@@ -90,7 +98,9 @@ namespace VerifiedXCore.Bitcoin.FROST
         internal const int RestFactor = 3;
         /// <summary>
         /// How often code that fails to run is tried before it is taken as no vault's, that of the contracts there were when the pass began.
-        /// A contract made since holds up no answer once it was looked at (failing code costs its maker one fee). All are tried again later.
+        /// For a contract made since, an answer waits for no try but the first, unless the step has time (failing code costs its maker one
+        /// fee). A failure of others' reads that is held (VBTCService.DecompileFailureHeld) is one try, whose next comes once it is not.
+        /// All are tried again later.
         /// </summary>
         internal const int TriesAtOnce = 3;
         private const long FirstRetryMs = 60_000, LongestRetryMs = 3_600_000;
@@ -100,7 +110,7 @@ namespace VerifiedXCore.Bitcoin.FROST
 
         private static readonly object Gate = new();
         private static (object? Store, long TimesTakenBack) _of;
-        private static VaultKeys _keys = Empty();
+        private static VaultKeys _keys = new();
         private static long _lookedAtThrough;
         /// <summary>Contracts whose code failed to run, by when each is tried again: a fault of this node that passes must not hide a vault for good.</summary>
         private static readonly PriorityQueue<(string ScUid, int Tries, bool HoldsUp), long> _failed = new();
@@ -127,12 +137,20 @@ namespace VerifiedXCore.Bitcoin.FROST
             }
         }
 
-        private static VaultKeys Empty() => new(scUid => SmartContractStateTrei.GetSmartContractHeader(scUid) != null);
+        private static VaultKeys Empty((object? Store, long TimesTakenBack) of) => new(scUid => SmartContractStateTrei.GetSmartContractHeader(scUid) != null,
+            () => { if (!Whole(of)) throw new NotReadYetException("the state changed while it was read; ask again in a while"); });
 
         private static (object? Store, long TimesTakenBack) StateNow() => (DbContext.DB_SmartContractStateTrei, StateData.TimesTakenBack);
 
-        /// <summary>The state is being rebuilt or restored, or waits for it: contracts that are on chain are not in it. (Marked before the first is removed.)</summary>
-        private static bool StateIsPartial() => StateTreiStatusService.GetStatus() is { } status && (status.RebuildInProgress == true || status.RestoreDestroyed == true);
+        /// <summary>
+        /// The state is being rebuilt or restored, or waits for it because writes to it are missing: contracts that are on chain may not be in it.
+        /// (Marked before the first is removed.)
+        /// </summary>
+        private static bool StateIsPartial() => StateTreiStatusService.GetStatus() is { } status
+            && (status.RebuildInProgress == true || status.RestoreDestroyed == true || status.IncompleteApply == true);
+
+        /// <summary>The state is <paramref name="state"/> still, and all of it is there: asked after what is read from it.</summary>
+        private static bool Whole((object? Store, long TimesTakenBack) state) => !StateIsPartial() && state.Equals(StateNow());
 
         private static void Step()
         {
@@ -147,7 +165,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                 if (!state.Equals(_of))
                 {
                     // Taken back or replaced: gone over again from the first contract. What was read of each one's code is still kept.
-                    (_of, _keys, _lookedAtThrough, _holdingUp, _thereThrough) = (state, Empty(), 0, 0, SmartContractStateTrei.LastId());
+                    (_of, _keys, _lookedAtThrough, _holdingUp, _thereThrough) = (state, Empty(state), 0, 0, SmartContractStateTrei.LastId());
                     _failed.Clear();
                 }
                 var one = false;
@@ -161,14 +179,14 @@ namespace VerifiedXCore.Bitcoin.FROST
                     one = true;
                 }
                 // Those that failed: at once while there is no answer without them, the others when they are due.
-                bool Due() => _failed.TryPeek(out _, out var due) && due <= from;
+                bool Due() => _failed.TryPeek(out _, out var due) && due <= ClockMs();
                 while (Due() && (_holdingUp > 0 || !resting) && Another())
                 {
                     TryAgain(_failed.Dequeue());
                     one = true;
                 }
                 // Not when the state was taken back while it was read: the end of an emptied store is not the last contract.
-                _all = _holdingUp == 0 && !StateIsPartial() && state.Equals(StateNow());
+                _all = _holdingUp == 0 && Whole(state);
                 _more = !_all || Due();
             }
             finally { if (_more) _restUntil = Math.Max(_restUntil, ClockMs() + RestFactor * (ClockMs() - from)); }
@@ -205,8 +223,9 @@ namespace VerifiedXCore.Bitcoin.FROST
             var tries = triesBefore + 1;
             var holdsUp = tries < TriesAtOnce && contract.Id <= _thereThrough;
             if (holdsUp) _holdingUp++;
-            _failed.Enqueue((contract.SmartContractUID, tries, holdsUp),
-                holdsUp ? 0 : ClockMs() + (tries < TriesAtOnce ? 0 : Math.Min(FirstRetryMs << Math.Min(tries - TriesAtOnce, 20), LongestRetryMs)));
+            var wait = tries >= TriesAtOnce ? Math.Min(FirstRetryMs << Math.Min(tries - TriesAtOnce, 20), LongestRetryMs)
+                : VBTCService.VaultFailureHeld(contract) ? VBTCService.DecompileFailureHoldMs + 1 : 0;
+            _failed.Enqueue((contract.SmartContractUID, tries, holdsUp), holdsUp && wait == 0 ? 0 : ClockMs() + wait);
         }
 
         /// <summary>
@@ -223,7 +242,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                     try
                     {
                         DbBackgroundWork.Run(() => { try { Read(); } catch (NotReadYetException) { } });
-                        if (Volatile.Read(ref _more) && !StateIsPartial()) wait = Math.Clamp(Volatile.Read(ref _restUntil) - ClockMs(), 50, wait);
+                        if (Volatile.Read(ref _more) && !StateIsPartial()) wait = Math.Clamp(Volatile.Read(ref _restUntil) - ClockMs(), StepMs, wait);
                     }
                     catch (Exception ex) { ErrorLogUtility.LogError($"The vaults' group keys could not be read: {ex.Message}", "VaultKeyDirectory.KeepReadingAsync()"); }
                 }
@@ -235,7 +254,7 @@ namespace VerifiedXCore.Bitcoin.FROST
         {
             lock (Gate)
             {
-                (_of, _keys, _lookedAtThrough, _holdingUp, _thereThrough, _all, _more, _restUntil) = (default, Empty(), 0, 0, 0, false, false, 0);
+                (_of, _keys, _lookedAtThrough, _holdingUp, _thereThrough, _all, _more, _restUntil) = (default, new(), 0, 0, 0, false, false, 0);
                 _failed.Clear();
             }
         }

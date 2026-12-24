@@ -34,7 +34,7 @@ namespace VerifiedXCore.Tests
         private const int MostMsAnAddress = 3 * (VBTCChainView.PassShare.MostMs + OneMore); // a share for each of its two lists, and one for the code
         private const string Me = "xValidatorMe";
 
-        private readonly (long, long, long, long) _prior = (Globals.ContractTextReadCountHeight, Globals.PathAuditRulesHeight, Globals.ContractRunLimitsHeight, Globals.VaultLedgerHeight);
+        private readonly (long, long, long, long, long, long) _prior = (Globals.ContractTextReadCountHeight, Globals.PathAuditRulesHeight, Globals.ContractRunLimitsHeight, Globals.VaultLedgerHeight, Globals.StoredReadBudgetHeight, Globals.BitcoinAttestationHeight);
         private readonly (Func<long>, Func<long>, Func<long>) _priorClocks = (VBTCChainView.PassShare.ClockMs, VaultKeyDirectory.ClockMs, VBTCService.DecompileClockMs);
         private readonly ConcurrentDictionary<string, int> _reads = new();
         private readonly HashSet<string> _failing = new();
@@ -63,7 +63,7 @@ namespace VerifiedXCore.Tests
             VBTCChainView.PassShare.MostChars = 8_000_000;
             StateData.NoteStateAppliedThrough(_applied);
             (VBTCChainView.PassShare.ClockMs, VaultKeyDirectory.ClockMs, VBTCService.DecompileClockMs) = _priorClocks;
-            (Globals.ContractTextReadCountHeight, Globals.PathAuditRulesHeight, Globals.ContractRunLimitsHeight, Globals.VaultLedgerHeight) = _prior;
+            (Globals.ContractTextReadCountHeight, Globals.PathAuditRulesHeight, Globals.ContractRunLimitsHeight, Globals.VaultLedgerHeight, Globals.StoredReadBudgetHeight, Globals.BitcoinAttestationHeight) = _prior;
             FrostKeyShareBinding.ResetForTests();
             SmartContractMain.ForgetRefusedReads();
             base.Dispose();
@@ -128,7 +128,7 @@ namespace VerifiedXCore.Tests
 
         private static void Watched(string uid, string? groupKey = null) => BtcAttestStore.SaveScript(new VaultDepositScriptRow
         {
-            ScriptHex = uid[..32], SmartContractUID = uid, KeyUID = uid, DepositAddress = "bc1qwatched", Holders = new List<string>(), MinSigners = 1, CreatedAtVfxHeight = 1, GroupKeyHex = groupKey,
+            ScriptHex = uid[..32], SmartContractUID = uid, KeyUID = uid, DepositAddress = "bc1q" + uid[..32].PadLeft(38, '4'), Holders = new List<string>(), MinSigners = 1, CreatedAtVfxHeight = 1, GroupKeyHex = groupKey,
         });
 
         private static FrostValidatorKeyStore Share(string groupKey, string? filedUnder = null)
@@ -256,9 +256,9 @@ namespace VerifiedXCore.Tests
 
         // ── What an address owns or holds (GetAllVBTCBalances, the transfer and withdrawal plans) ───────────────
 
-        private static async Task<JObject> Balances(string address)
+        private static async Task<JObject> Balances(string address, string? after = null)
         {
-            var answer = JObject.Parse(await new VBTCController().GetAllVBTCBalances(address));
+            var answer = JObject.Parse(await new VBTCController().GetAllVBTCBalances(address, after));
             Assert.True((bool)answer["Success"]!, (string?)answer["Message"]);
             return answer;
         }
@@ -485,7 +485,7 @@ namespace VerifiedXCore.Tests
             Junk(1_500, holder, 1);
             SmartContractStateTrei.GetSCST().Insert(Row(800_000, 6, "later", "c"));
             StateData.NoteStateAppliedThrough(5);
-            for (var complete = false; !complete;) VBTCChainView.VaultsFor(holder, out complete);
+            for (var (complete, asks) = (false, 0); !complete; Assert.True(++asks < 20)) VBTCChainView.VaultsFor(holder, out complete);
 
             var uid = NewUid();
             SmartContractStateTrei.GetSCST().Insert(Row(700_000, 6, uid, VbtcTestContracts.VaultContractData(uid, holder, "bc1q" + uid[..32].PadLeft(38, '4'))));
@@ -501,7 +501,7 @@ namespace VerifiedXCore.Tests
             var (owner, holder) = (Casters[0].Address, Casters[1].Address);
             StateData.NoteStateAppliedThrough(Tip + 1);
             for (var i = 0; i < 12; i++) StoredFailing(holder);
-            var (vault, faulty) = (StoredVault(owner, holder), StoredVault(owner, holder));
+            var (vault, faulty) = (StoredVault(holder), StoredVault(owner, holder));       // the vault behind them in the same list
             _failing.Add(BodyOf(faulty));
 
             var asks = 0;
@@ -519,13 +519,20 @@ namespace VerifiedXCore.Tests
             Assert.Equal(new[] { vault, faulty }.OrderBy(u => u), VBTCChainView.VaultsFor(holder, out _).OrderBy(u => u));
         }
 
-        /// <summary>What an address holds is counted in full however much code is unread: only how a vault's Bitcoin is held waits for its code.</summary>
-        [Fact]
-        public async Task TheBalancesOfWatchedVaults_WaitForNoCode()
+        /// <summary>From the next block on, a vault made since block 1 is frozen unless its code reads as on record (BtcLegacyFreeze.IsFrozenForItsCode).</summary>
+        private void FrozenUnlessTheirCodeReads() =>
+            (Globals.BitcoinAttestationHeight, Globals.StoredReadBudgetHeight, Globals.ContractTextReadCountHeight) = (1, 1, Tip + 1);
+
+        /// <summary>What an address holds is counted in full however much code is unread: only what a vault's code alone tells waits for it.</summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task TheBalancesOfWatchedVaults_WaitForNoCode(bool frozenUnlessRead)
         {
             await Start();
             var (owner, holder) = (Casters[0].Address, Casters[1].Address);
             var vaults = Enumerable.Range(0, 20).Select(_ => { var uid = StoredVault(owner, holder); Watched(uid); return uid; }).ToList();
+            if (frozenUnlessRead) FrozenUnlessTheirCodeReads();
             JObject balances;
             var asks = 0;
             do
@@ -533,12 +540,98 @@ namespace VerifiedXCore.Tests
                 (balances, var ms) = await Timed(() => Balances(holder));
                 Assert.InRange(ms, 0, VBTCChainView.PassShare.MostMs + 2 * OneMore);
                 Assert.True((bool)balances["Complete"]!);
+                Assert.All(balances["Contracts"]!, c => Assert.True(c["Frozen"]!.Type == (frozenUnlessRead && c["CustodyModel"]!.Type == JTokenType.Null ? JTokenType.Null : JTokenType.Boolean)));
                 Assert.Equal(20M, (decimal)balances["TotalBalance"]!);
                 Assert.Equal(vaults.OrderBy(u => u), Listed(balances).OrderBy(u => u));
                 Assert.True(++asks < 12);
             } while (balances["Contracts"]!.Any(c => c["CustodyModel"]!.Type == JTokenType.Null));
             Assert.True(asks > 1);
-            Assert.All(balances["Contracts"]!, c => Assert.Equal(BtcVaultView.ValidatorSecured, (string)c["CustodyModel"]!));
+            Assert.All(balances["Contracts"]!, c => Assert.Equal((BtcVaultView.ValidatorSecured, false), ((string)c["CustodyModel"]!, (bool)c["Frozen"]!)));
+        }
+
+        /// <summary>A plan reads no more code than its share to tell which vaults are frozen, and the next one goes on: it counts what it could not tell.</summary>
+        [Fact]
+        public async Task APlan_ReadsNoMoreThanItsShareToTellWhatIsFrozen()
+        {
+            await Start();
+            var (owner, holder) = (Casters[0].Address, Casters[1].Address);
+            for (var i = 0; i < 20; i++) Watched(StoredVault(owner, holder));
+            FrozenUnlessTheirCodeReads();
+            var answers = new List<(bool Ok, string Error)>();
+            do
+            {
+                var (plan, ms) = await Timed(() => VBTCService.BuildTransferAllocationPlan(holder, 20M));
+                Assert.InRange(ms, 0, VBTCChainView.PassShare.MostMs + 2 * OneMore);
+                answers.Add((plan.Ok, plan.Error));
+                Assert.True(answers.Count < 12);
+            } while (!answers[^1].Ok);
+            Assert.True(answers.Count > 2);
+            Assert.All(answers.SkipLast(1), a => Assert.Contains("has not read every contract of the address yet", a.Error));
+            Assert.True((await VBTCService.BuildWithdrawalAllocationPlan(holder, 20M)).Ok);
+        }
+
+        /// <summary>Anyone can name an address on their vaults: an answer works through a set number, and then as many as its time allows.</summary>
+        [Fact]
+        public async Task WhatIsDoneWithEachVaultOfAnAddress_HasALimitOfItsOwn()
+        {
+            await Start();
+            var (owner, holder) = (Casters[0].Address, Casters[1].Address);
+            const int most = VBTCChainView.PassShare.ItsVaultsAtLeast;
+            var vaults = Enumerable.Range(0, most + 30).Select(_ => { var uid = StoredVault(owner, holder); Watched(uid); return uid; }).ToList();
+            StateData.NoteStateAppliedThrough(Tip + 1);
+            var quick = VBTCChainView.PassShare.ClockMs;
+            Func<long> slow = () => Interlocked.Add(ref _now, VBTCChainView.PassShare.MostMsItsVaults); // each takes all the time there is
+            VBTCChainView.PassShare.ClockMs = slow;
+            VBTCChainView.VaultsFor(holder, out _);                                    // (how far this got is kept: from here on they are found)
+            VBTCChainView.PassShare.ClockMs = quick;
+            for (var (complete, asks) = (false, 0); !complete; Assert.True(++asks < 20)) VBTCChainView.VaultsFor(holder, out complete);
+            var all = await Balances(holder);
+            Assert.True((bool)all["Complete"]!);                                       // quick ones: all in one answer
+            Assert.Equal(JTokenType.Null, all["Next"]!.Type);
+            Assert.Equal(vaults.OrderBy(u => u, StringComparer.Ordinal), Listed(all));
+
+            VBTCChainView.PassShare.ClockMs = slow;
+            var first = await Balances(holder);
+            Assert.False((bool)first["Complete"]!);
+            Assert.Equal((most, (decimal)most), (Listed(first).Count, (decimal)first["TotalBalance"]!));
+            Assert.Equal(Listed(first)[^1], (string)first["Next"]!);
+            Assert.Contains($"after={first["Next"]}", (string)first["Message"]!);
+            var rest = await Balances(holder, (string)first["Next"]!);
+            Assert.True((bool)rest["Complete"]!);
+            Assert.Equal(Listed(all), Listed(first).Concat(Listed(rest)));
+
+            foreach (var (ok, error) in new[] { await Plan(most + 10M), await Withdrawal(most + 10M), await Plan(2M) })
+            {
+                Assert.False(ok);
+                Assert.Contains("name the contracts and amounts to use", error);
+            }
+            Assert.True((await Plan(1M)).Ok);
+
+            async Task<(bool Ok, string Error)> Plan(decimal amount) { var p = await VBTCService.BuildTransferAllocationPlan(holder, amount); return (p.Ok, p.Error); }
+            async Task<(bool, string)> Withdrawal(decimal amount) { var p = await VBTCService.BuildWithdrawalAllocationPlan(holder, amount); return (p.Ok, p.Error); }
+        }
+
+        /// <summary>Who reads how often the state was taken back, and then how far it is applied, never has the height of before with the count of now.</summary>
+        [Fact]
+        public async Task AStateTakenBack_IsLowerBeforeItCountsAsAnother()
+        {
+            await Start();
+            const long top = 50_000;
+            StateData.NoteStateAppliedThrough(top);
+            var (count, wrong, done) = (StateData.TimesTakenBack, 0L, false);
+            var reader = Task.Factory.StartNew(() =>
+            {
+                while (!Volatile.Read(ref done))
+                {
+                    var times = StateData.TimesTakenBack - count;
+                    if (StateData.StateAppliedThrough > top - times) Interlocked.Increment(ref wrong);
+                }
+            }, TaskCreationOptions.LongRunning);
+            for (var height = top - 1; height >= 0; height--) StateData.NoteStateAppliedThrough(height);
+            Volatile.Write(ref done, true);
+            await reader;
+            Assert.Equal(0, Interlocked.Read(ref wrong));
+            Assert.Equal(count + top, StateData.TimesTakenBack);
         }
 
         [Theory]
@@ -721,6 +814,39 @@ namespace VerifiedXCore.Tests
             Assert.Contains(vault, FrostKeyShareBinding.VaultsCarrying(Key('7')));
         }
 
+        /// <summary>A failure held from others' reads says nothing of what the code does by now: it is run again before there is an answer.</summary>
+        [Fact]
+        public async Task AFailureHeldFromOtherReads_IsNoAnswer()
+        {
+            await Start();
+            var vault = StoredVault(Casters[0].Address, groupKey: Key('7'));
+            StoredVault(Casters[0].Address, groupKey: Key('7'));
+            _failing.Add(BodyOf(vault));
+            var share = Share(Key('7'));
+            for (var i = 0; i < 3; i++) Assert.Null(VBTCChainView.GetVault(vault));
+            lock (_failing) _failing.Clear();                                          // the fault has passed, and its failure is held for a while yet
+            var held = _now;
+            Assert.Null(VBTCChainView.GetVault(vault));
+            AskUntilAllAreRead();
+            Assert.InRange(_now - held, VBTCService.DecompileFailureHoldMs, 3 * VBTCService.DecompileFailureHoldMs);
+            Assert.Equal(2, FrostKeyShareBinding.VaultsCarrying(Key('7')).Count);
+            Assert.Equal(share.SmartContractUID, FrostValidatorKeyStore.GetAllKeyPackages().Single(r => r.Id == share.Id).SmartContractUID);
+        }
+
+        /// <summary>A vault made after the pass, whose code fails for a moment: tried again in the same step while that has time.</summary>
+        [Fact]
+        public async Task AVaultMadeLaterWhoseCodeFailsForAMoment_IsInTheNextAnswer()
+        {
+            await Start();
+            StoredVault(Casters[0].Address, groupKey: Key('7'));
+            Share(Key('8'));
+            AskUntilAllAreRead();
+            var (vault, tries) = (StoredVault(Casters[0].Address, groupKey: Key('7')), 0);
+            var body = BodyOf(vault);
+            SmartContractMain.DecompileForTests = b => { Interlocked.Add(ref _now, 20); if (b == body && ++tries <= 2) throw new InvalidOperationException("a passing fault"); };
+            Assert.Contains(vault, FrostKeyShareBinding.VaultsCarrying(Key('7')));
+        }
+
         /// <summary>Anyone can go on making contracts whose code fails: one made since the pass began is looked at once before an answer.</summary>
         [Fact]
         public async Task ContractsMadeLaterWhoseCodeFails_HoldUpNoAnswer()
@@ -778,9 +904,54 @@ namespace VerifiedXCore.Tests
             Assert.Equal(share.SmartContractUID, FrostValidatorKeyStore.GetAllKeyPackages().Single(r => r.Id == share.Id).SmartContractUID);
         }
 
-        /// <summary>A state taken back, rebuilt or restored is gone over again, and gives no answer while it is not whole.</summary>
+        /// <summary>A block's writes are missing: the vault that carries a key may be one of them, and the state waits for its repair.</summary>
         [Fact]
-        public async Task AStateTakenBack_IsGoneOverAgain()
+        public async Task AStateThatMissesWrites_GivesNoAnswer()
+        {
+            await Start();
+            var vault = StoredVault(Casters[0].Address, groupKey: Key('7'));
+            var share = Share(Key('7'));
+            StateTreiStatusService.SetIncompleteApply("a write that is missing");
+            for (var i = 0; i < 5; i++, Interlocked.Add(ref _now, 10_000)) Assert.True(FrostKeyShareBinding.BindSessionShares().ContractsNotReadYet);
+            Assert.Equal(share.SmartContractUID, FrostValidatorKeyStore.GetAllKeyPackages().Single(r => r.Id == share.Id).SmartContractUID);
+            StateTreiStatusService.SetSynced(Tip);
+            AskUntilAllAreRead();
+            Assert.Equal(vault, FrostValidatorKeyStore.GetAllKeyPackages().Single(r => r.Id == share.Id).SmartContractUID);
+        }
+
+        /// <summary>One of two carriers gone because the state is being taken back, once the keys were read: that names the other as the only one for nobody.</summary>
+        [Fact]
+        public async Task AStateTakenBackWhileSharesAreBound_BindsNone()
+        {
+            await Start();
+            var (vault, copy) = (StoredVault(Casters[0].Address, groupKey: Key('7')), StoredVault(Casters[0].Address, groupKey: Key('7')));
+            var share = Share(Key('7'));
+            AskUntilAllAreRead();
+            var priorKeys = FrostKeyShareBinding.OnChainVaultKeys;
+            try
+            {
+                FrostKeyShareBinding.OnChainVaultKeys = () =>
+                {
+                    var keys = priorKeys();
+                    StateData.NoteStateAppliedThrough(0);                              // as a wipe does before it removes the first
+                    SmartContractStateTrei.GetSCST().DeleteMany(x => x.SmartContractUID == vault);
+                    return keys;
+                };
+                var result = FrostKeyShareBinding.BindSessionShares();
+                Assert.Equal((true, 0), (result.ContractsNotReadYet, result.Bound));
+                Assert.False(FrostKeyShareBinding.IsSoleVault(Key('7'), copy, out _));
+                Assert.False(FrostKeyShareBinding.BindByOperator(share.Id, copy).Ok);
+                Assert.StartsWith("UNKNOWN", FrostKeyShareBinding.Report(Me).Verdict);
+            }
+            finally { FrostKeyShareBinding.OnChainVaultKeys = priorKeys; }
+            Assert.Equal(share.SmartContractUID, FrostValidatorKeyStore.GetAllKeyPackages().Single(r => r.Id == share.Id).SmartContractUID);
+        }
+
+        /// <summary>A state taken back, rebuilt or restored is gone over again, and gives no answer while it is not whole. Also one taken back to where it was applied through.</summary>
+        [Theory]
+        [InlineData(1)]
+        [InlineData(0)]
+        public async Task AStateTakenBack_IsGoneOverAgain(int below)
         {
             await Start();
             var owner = Casters[0].Address;
@@ -794,7 +965,7 @@ namespace VerifiedXCore.Tests
             Assert.Single(FrostKeyShareBinding.VaultsCarrying(Key('8')));
             StateTreiStatusService.SetRebuildStarted();
             Assert.Throws<VaultKeyDirectory.NotReadYetException>(() => FrostKeyShareBinding.VaultsCarrying(Key('7')));
-            StateData.NoteStateAppliedThrough(applied - 1);
+            StateData.NoteStateAppliedThrough(applied - below);
             var before = Reads;
             var id = SmartContractStateTrei.GetSmartContractHeader(orphan)!.Id;        // made again on the other branch, with another key
             SmartContractStateTrei.GetSCST().DeleteMany(x => x.SmartContractUID == orphan);

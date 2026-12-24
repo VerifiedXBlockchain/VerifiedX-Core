@@ -124,18 +124,29 @@ namespace VerifiedXCore.Bitcoin.Services
             internal static Func<long> ClockMs = () => Environment.TickCount64;
 
             private readonly long _from = ClockMs();
+            private readonly int _mostMs, _atLeast;
             private long _chars;
-            private bool _begun;
+            private int _taken;
+
+            /// <summary><paramref name="atLeast"/>: how many an answer always goes over. (One: an answer that found nothing used up would never get further.)</summary>
+            public PassShare(int mostMs = MostMs, int atLeast = 1) => (_mostMs, _atLeast) = (mostMs, atLeast);
+
+            /// <summary>
+            /// The share for what an answer does with each vault an address has: anyone can name an address on their vault, and a Bitcoin
+            /// server may be asked for each. A few are always worked through, however long that server takes: most addresses have fewer.
+            /// </summary>
+            public static PassShare OfItsVaults() => new(MostMsItsVaults, ItsVaultsAtLeast);
+            internal const int MostMsItsVaults = 5_000, ItsVaultsAtLeast = 100;
 
             /// <summary>Counts the text of a vault the answer gives.</summary>
             public void Give(Vault vault) => _chars += 1_000 + vault.Name.Length + vault.Description.Length
                 + (vault.Feature.DKGProof?.Length ?? 0) + (vault.Feature.ValidatorAddressesSnapshot?.Sum(a => (a?.Length ?? 0) + 3L) ?? 0);
 
-            /// <summary>Whether the answer goes on to another contract. The first always is: an answer that found nothing used up would never get further.</summary>
+            /// <summary>Whether the answer goes on to another contract.</summary>
             public bool Another()
             {
-                var more = !_begun || (ClockMs() - _from < MostMs && _chars < MostChars);
-                _begun = true;
+                var more = _taken < _atLeast || (ClockMs() - _from < _mostMs && _chars < MostChars);
+                if (more) _taken++;
                 return more;
             }
         }
@@ -203,8 +214,9 @@ namespace VerifiedXCore.Bitcoin.Services
         {
             complete = true;
             if (string.IsNullOrEmpty(address)) return new List<string>();
-            var through = StateData.StateAppliedThrough; // before anything is read
+            // Before anything is read, and in this order (StateData.TimesTakenBack).
             var of = ((object?)DbContext.DB_SmartContractStateTrei, StateData.TimesTakenBack, Attestation.VaultLedgerStore.MovedInThisState());
+            var through = StateData.StateAppliedThrough;
             var before = _goneOver.TryGet(address, out var kept) && kept.Of.Equals(of) ? kept : null;
             var lists = new[] { of.Item3 ? HeldOnMovedLedgers(address) : HeldInDocuments(address), OwnedBy(address) };
             var found = before?.Found.ToArray() ?? new[] { "", "" };

@@ -98,25 +98,31 @@ namespace VerifiedXCore.Bitcoin.FROST
             var result = new BindResult();
             var records = FrostValidatorKeyStore.GetAllKeyPackages();
             var vaults = new VaultKeys();
-            try { if (records.Count > 0) vaults = OnChainVaultKeys(); }
-            catch (Exception ex)
+            BindResult NotRead(Exception ex)
             {
                 result.Failed++;
                 result.ContractsNotReadYet = ex is VaultKeyDirectory.NotReadYetException;
                 result.Notes.Add($"chain state could not be read: {ex.Message}");
                 return result;
             }
+            try { if (records.Count > 0) vaults = OnChainVaultKeys(); }
+            catch (Exception ex) { return NotRead(ex); }
 
             foreach (var record in records)
             {
                 result.Records++;
                 var filedUnder = record.SmartContractUID ?? string.Empty;
-                if (vaults.KeyOf(filedUnder) != null || FrostDkgGuard.IsContractUid(filedUnder))
+                List<string> carrying;
+                try
                 {
-                    result.FiledUnderContract++;
-                    continue;
+                    if (vaults.KeyOf(filedUnder) != null || FrostDkgGuard.IsContractUid(filedUnder))
+                    {
+                        result.FiledUnderContract++;
+                        continue;
+                    }
+                    carrying = vaults.Carrying(record.GroupPublicKey);
                 }
-                var carrying = vaults.Carrying(record.GroupPublicKey);
+                catch (VaultKeyDirectory.NotReadYetException ex) { return NotRead(ex); } // taken back since the keys were read
                 if (carrying.Count == 0)
                 {
                     result.NoVault++;
@@ -246,6 +252,12 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// a contract on chain that carries the share's group key, and only the carrier <see cref="BindableCarrier"/> names.
         /// </summary>
         public static (bool Ok, string Message) BindByOperator(long recordId, string? scUid)
+        {
+            try { return BindByOperatorNow(recordId, scUid); }
+            catch (VaultKeyDirectory.NotReadYetException ex) { return (false, $"chain state could not be read: {ex.Message}"); } // taken back since the keys were read
+        }
+
+        private static (bool Ok, string Message) BindByOperatorNow(long recordId, string? scUid)
         {
             if (string.IsNullOrWhiteSpace(scUid)) return (false, "scUID required");
             var record = FrostValidatorKeyStore.GetAllKeyPackages().FirstOrDefault(r => r.Id == recordId);
@@ -383,8 +395,13 @@ namespace VerifiedXCore.Bitcoin.FROST
                 var isContractUid = FrostDkgGuard.IsContractUid(filedUnder);
                 SmartContractStateTrei? onChain = null;
                 try { onChain = string.IsNullOrEmpty(filedUnder) ? null : SmartContractStateTrei.GetSmartContractState(filedUnder); } catch { }
-                var carrying = vaultKeys.Carrying(k.GroupPublicKey);
-                var carriers = carrying.Count > 0 ? CarriersOf(k.GroupPublicKey, vaultKeys) : new List<Carrier>();
+                var (carrying, carriers) = (new List<string>(), new List<Carrier>());
+                try
+                {
+                    carrying = vaultKeys.Carrying(k.GroupPublicKey);
+                    if (carrying.Count > 0) carriers = CarriersOf(k.GroupPublicKey, vaultKeys);
+                }
+                catch (VaultKeyDirectory.NotReadYetException ex) { (report.ChainStateError, vaultKeys) = (ex.Message, new VaultKeys()); } // taken back since the keys were read
                 string? bindTo = null;
                 var underSession = !isContractUid && onChain == null;
 
