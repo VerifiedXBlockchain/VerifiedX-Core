@@ -269,6 +269,9 @@ namespace VerifiedXCore.Tests
                 : System.Diagnostics.Debugger.IsAttached
                     ? Path.Combine(Directory.GetCurrentDirectory(), "DBs")
                     : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), Globals.IsTestNet != true ? "RBX" : "RBXTest");
+            // A node run from a folder of its own (this class's temp folder) keeps it there.
+            if (!string.IsNullOrEmpty(Globals.CustomPath))
+                root = Globals.CustomPath + (Globals.IsTestNet != true ? "RBX" : "RBXTest");
             return Path.Combine(root, folder, scUID.Split(':')[0] + ".trlm");
         }
 

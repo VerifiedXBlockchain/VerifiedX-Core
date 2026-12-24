@@ -242,7 +242,18 @@ namespace VerifiedXCore.Models.SmartContracts
                     SCLogUtility.Log($"The wallet keeps no copy of contract {chainUid}: {why}.", "SmartContractMain.SaveReadCopy()");
                     return false;
                 }
-                SaveSmartContract(scMain, scText);
+                var scs = GetSCs();
+                // True only for a copy the store holds: InsertSafe answers a failed write with no id, and logs it.
+                if (scs.FindOne(x => x.SmartContractUID == chainUid) == null)
+                {
+                    var inserted = scs.InsertSafe(scMain);
+                    if (inserted == null || inserted.IsNull)
+                    {
+                        ErrorLogUtility.LogError($"The wallet's copy of contract {chainUid} was not written.", "SmartContractMain.SaveReadCopy()");
+                        return false;
+                    }
+                }
+                if (scText != null) SaveSCLocaly(scMain, scText);
                 return true;
             }
 
@@ -292,6 +303,10 @@ namespace VerifiedXCore.Models.SmartContracts
                             path = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData) + Path.DirectorySeparatorChar + MainFolder + Path.DirectorySeparatorChar + databaseLocation + Path.DirectorySeparatorChar;
                         }
                     }
+                    // Beside the node's databases when it runs from a folder of its own, as every other store of the node is
+                    // (GetPathUtility).
+                    if (!string.IsNullOrEmpty(Globals.CustomPath))
+                        path = Globals.CustomPath + MainFolder + Path.DirectorySeparatorChar + databaseLocation + Path.DirectorySeparatorChar;
                     // The UID comes from the contract source (a caller's request or a block), and it names this file.
                     var scName = (scMain.SmartContractUID ?? "").Split(':');
                     if (!VerifiedXCore.Utilities.NFTAssetFileUtility.IsSafeScUidFolder(scName[0]))

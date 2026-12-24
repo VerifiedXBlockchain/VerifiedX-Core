@@ -1744,7 +1744,8 @@ namespace VerifiedXCore.Services
         {
             // One copy read at a time, keeping only its id and the names of its features (all this pass looks at).
             var scList = SmartContractMain.SmartContractData.GetCopySummaries();
-            var vBTCList = await TokenizedBitcoin.GetTokenizedList();
+            // The V1 records likewise: only their ids, read one record at a time.
+            var vBTCList = TokenizedBitcoin.GetDb()?.FindAll().Select(r => new TokenizedBitcoin { SmartContractUID = r.SmartContractUID }).ToList();
             if(scList != null)
             {
                 foreach(var sc in scList)

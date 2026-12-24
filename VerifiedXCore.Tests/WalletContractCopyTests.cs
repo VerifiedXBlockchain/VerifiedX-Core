@@ -24,7 +24,7 @@ namespace VerifiedXCore.Tests
     /// The wallet's own copy of a contract it reads from code the chain holds (a received Transfer(), a restore, the catch-up
     /// that brings an address in line with the state, the vault backfill): it is kept under the id the chain holds the
     /// contract under, whatever id the code gives, so a contract whose code gives another id at each read is kept once; and it
-    /// is kept only within SmartContractData.MaxReadCopyBytes, except a vault the chain reads as one. The pass every start
+    /// is kept only within SmartContractData.ReadCopyLimit of the code it was read from, except a vault the chain reads as one. The pass every start
     /// makes over the copies reads them one at a time. Ordinary contracts, long ones included, are kept as before.
     /// </summary>
     [Collection("DbContextSequential")]
@@ -147,15 +147,53 @@ namespace VerifiedXCore.Tests
             while (DbBackgroundWork.InsideForTests > 0 && DateTime.UtcNow < until) Thread.Sleep(50);
         }
 
-        /// <summary>The catch-up a block's contract work runs for an address (WalletContractWork.BringInLineAsync).</summary>
-        private static Task BringInLine(string address, string uid)
+        /// <summary>
+        /// The catch-up a block's contract work runs for an address, through its own queue (WalletContractWork.RunAsync): a piece
+        /// for a transaction naming <paramref name="uid"/> finds no place while another runs, so it is left out, and once the
+        /// queue is done the address is brought in line with the state.
+        /// </summary>
+        private static async Task BringInLine(string address, string uid)
         {
-            var bring = typeof(BlockTransactionValidatorService).Assembly.GetType("VerifiedXCore.Services.WalletContractWork")!
-                .GetMethod("BringInLineAsync", BindingFlags.NonPublic | BindingFlags.Static)!;
-            return (Task)bring.Invoke(null, new object[] { address, new Dictionary<string, bool> { [uid] = false } })!;
+            var prior = WalletContractWork.MostWaiting;
+            var hold = new SemaphoreSlim(0);
+            try
+            {
+                using (WalletContractWork.BeginBlock()) await WalletContractWork.RunAsync("x", () => hold.WaitAsync(TimeSpan.FromSeconds(60)));
+                WalletContractWork.MostWaiting = 0;
+                using (WalletContractWork.BeginBlock()) await WalletContractWork.RunAsync(Transfer(address, uid, "unused"), address, () => Task.CompletedTask);
+            }
+            finally
+            {
+                WalletContractWork.MostWaiting = prior;
+                hold.Release();
+            }
+            for (var i = 0; i < 600 && WalletContractWork.RunningForTests; i++) await Task.Delay(50);
+            Assert.False(WalletContractWork.RunningForTests, "the wallet's contract work did not finish");
         }
 
         private static List<SmartContractMain> Copies() => SmartContractMain.SmartContractData.GetSCs().FindAll().ToList();
+
+        // The limit as this file states it (SmartContractData.MaxReadCopyBytes and ReadCopyBytesPerCodeChar), measured here as the
+        // store writes a copy's texts, so the file also builds and runs against a build without them.
+        private const int LeastLimit = 128 * 1024;
+        private static long LimitFor(string code) => Math.Max(LeastLimit, 64L * code.Length);
+
+        private static long Stored(SmartContractMain copy)
+        {
+            var mapper = LiteDB.BsonMapper.Global;
+            return LiteDB.BsonSerializer.Serialize(new LiteDB.BsonDocument
+            {
+                ["Name"] = copy.Name, ["Description"] = copy.Description, ["MinterAddress"] = copy.MinterAddress, ["MinterName"] = copy.MinterName,
+                ["SmartContractUID"] = copy.SmartContractUID,
+                ["SmartContractAsset"] = mapper.Serialize(typeof(SmartContractAsset), copy.SmartContractAsset),
+                ["Properties"] = mapper.Serialize(typeof(Dictionary<string, string>), copy.Properties),
+                ["Features"] = mapper.Serialize(typeof(List<SmartContractFeatures>), copy.Features),
+            }).LongLength;
+        }
+
+        /// <summary>Where a node without a folder of its own keeps the source of a copy (SmartContractData.SaveSCLocaly).</summary>
+        private static string DefaultSourceFile(string uid) => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "rbx",
+            Globals.IsTestNet ? "SmartContractsTestNet" : "SmartContracts", uid.Split(':')[0] + ".trlm");
 
         private static async Task Until(DateTime at)
         {
@@ -171,7 +209,7 @@ namespace VerifiedXCore.Tests
             var uid = NewUid();
             var body = ComputedDescription(uid);
             Assert.Equal(524_288, SmartContractMain.GenerateSmartContractInMemory(body).Description.Length);
-            Assert.True(524_288 > SmartContractMain.SmartContractData.ReadCopyLimit(body));
+            Assert.True(524_288 > LimitFor(body));
             State(uid, body);
 
             await Receive(Transfer(_owner, uid, body));
@@ -205,8 +243,13 @@ namespace VerifiedXCore.Tests
             var copy = Assert.Single(Copies());
             Assert.Equal(uid, copy.SmartContractUID);
             Assert.Equal(description, copy.Description);
+            // Its source is written in this node's own folder, not where a node without one keeps it.
+            var source = Path.Combine(_tempRoot, Globals.IsTestNet ? "RBXTest" : "RBX", Globals.IsTestNet ? "SmartContractsTestNet" : "SmartContracts", uid.Split(':')[0] + ".trlm");
+            for (var i = 0; i < 100 && !File.Exists(source); i++) await Task.Delay(50);
+            Assert.True(File.Exists(source), source);
+            Assert.False(File.Exists(DefaultSourceFile(uid)));
             Assert.Equal(new string('n', 2_000), copy.Name);
-            _out.WriteLine($"stored: {SmartContractMain.SmartContractData.StoredLength(copy):N0} bytes");
+            _out.WriteLine($"stored: {Stored(copy):N0} bytes");
         }
 
         /// <summary>The largest kind of contract the node itself writes (StoredContractReadBudgetTests) fits a copy six times over.</summary>
@@ -234,9 +277,9 @@ namespace VerifiedXCore.Tests
             var copy = Assert.Single(Copies());
             Assert.Equal(uid, copy.SmartContractUID);
             Assert.Equal(3, copy.Features!.Count);
-            var stored = SmartContractMain.SmartContractData.StoredLength(copy);
+            var stored = Stored(copy);
             _out.WriteLine($"stored: {stored:N0} bytes");
-            Assert.True(stored * 6 < SmartContractMain.SmartContractData.MaxReadCopyBytes, $"{stored}");
+            Assert.True(stored * 6 < LeastLimit, $"{stored}");
         }
 
         [Fact]
@@ -295,7 +338,7 @@ namespace VerifiedXCore.Tests
                 Assert.Contains(written, source);
                 var grown = $"  var description = \"{new string('a', 1_024)}\"" + string.Concat(Enumerable.Repeat("\r\n  description = description + description", 9));
                 chain = Pack(source.Replace(written, grown));
-                Assert.True(SmartContractMain.SmartContractData.StoredLength(SmartContractMain.GenerateSmartContractInMemory(chain)) > SmartContractMain.SmartContractData.ReadCopyLimit(chain));
+                Assert.True(Stored(SmartContractMain.GenerateSmartContractInMemory(chain)) > LimitFor(chain));
             }
             State(uid, chain);
 
@@ -366,9 +409,9 @@ namespace VerifiedXCore.Tests
             var uid = NewUid();
             var body = Collection(uid, shared);
             Assert.True(MintFits(uid, body));
-            var stored = SmartContractMain.SmartContractData.StoredLength(SmartContractMain.GenerateSmartContractInMemory(body));
+            var stored = Stored(SmartContractMain.GenerateSmartContractInMemory(body));
             _out.WriteLine($"code {body.Length:N0} characters, copy {stored:N0} bytes ({(double)stored / body.Length:N1} a character)");
-            Assert.True(stored > SmartContractMain.SmartContractData.MaxReadCopyBytes);
+            Assert.True(stored > LeastLimit);
             State(uid, body);
 
             await Receive(Transfer(_owner, uid, body));
@@ -386,7 +429,7 @@ namespace VerifiedXCore.Tests
             LocalOwner();
             var uid = NewUid();
             var held = SmartContractMain.GenerateSmartContractInMemory(Collection(uid, 5_000, current: 0));
-            Assert.True(SmartContractMain.SmartContractData.StoredLength(held) > SmartContractMain.SmartContractData.MaxReadCopyBytes);
+            Assert.True(Stored(held) > LeastLimit);
             SmartContractMain.SmartContractData.SaveSmartContract(held, null);
             State(uid, Collection(uid, 5_000, current: 3));
 
@@ -405,20 +448,24 @@ namespace VerifiedXCore.Tests
         public async Task AContractWhoseIdChangesWithTheClock_IsKeptOnce_UnderTheChainsId_ThroughEachCatchUp(bool v1)
         {
             LocalOwner();
-            var dates = new[] { DateTime.UtcNow.AddSeconds(2), DateTime.UtcNow.AddSeconds(4) };
+            var dates = new[] { DateTime.UtcNow.AddSeconds(3), DateTime.UtcNow.AddSeconds(6) };
             var uid = NewUid();
             var body = IdFromTheClock(uid, dates, v1);
             State(uid, body);
             var other = NewUid();
             State(other, Plain(other));
+            var given = new List<string> { SmartContractMain.GenerateSmartContractInMemory(body).SmartContractUID };
 
             await Receive(Transfer(_owner, uid, body));
             foreach (var date in dates)
             {
                 await Until(date.AddMilliseconds(300));
+                given.Add(SmartContractMain.GenerateSmartContractInMemory(body).SmartContractUID);
                 await BringInLine(_owner, other); // a catch-up set off by another contract
                 WaitForBackgroundSaves();
             }
+            Assert.Equal(3, given.Distinct().Count()); // the code gave another id at each date ...
+            Assert.DoesNotContain(uid, given);         // ... and never the chain's
             await AccountData.RestoreSmartContractsForAddress(_owner, onlyMissing: true);
 
             var copies = Copies().Where(c => c.SmartContractUID != other).ToList();
@@ -502,11 +549,28 @@ namespace VerifiedXCore.Tests
         {
             var baseline = GC.GetTotalMemory(true);
             long peak = baseline;
+            var samples = 0;
+            var running = 0;
             using var stop = new CancellationTokenSource();
-            var sampler = Task.Run(() => { while (!stop.IsCancellationRequested) peak = Math.Max(peak, GC.GetTotalMemory(true)); });
+            using var sampling = new ManualResetEventSlim(false);
+            var sampler = Task.Run(() =>
+            {
+                while (!stop.IsCancellationRequested)
+                {
+                    peak = Math.Max(peak, GC.GetTotalMemory(true));
+                    if (Volatile.Read(ref running) == 1) Interlocked.Increment(ref samples);
+                    sampling.Set();
+                }
+            });
+            Assert.True(sampling.Wait(TimeSpan.FromSeconds(30)), "the sampler did not start");
+            Volatile.Write(ref running, 1);
             var result = await run();
+            Volatile.Write(ref running, 0);
             stop.Cancel();
             await sampler;
+            // Samples taken while it ran (each after a full collection): enough that a pass holding every copy is seen holding
+            // most of them.
+            Assert.True(samples >= 3, $"only {samples} samples while it ran");
             return (peak - baseline, result);
         }
 
@@ -654,21 +718,32 @@ namespace VerifiedXCore.Tests
             }
             Assert.Equal(copies, SmartContractMain.SmartContractData.GetSCs().FindAll().Count()); // read once: the store's own page cache is warm
 
-            var baseline = GC.GetTotalMemory(true);
-            long peak = baseline;
-            using var stop = new CancellationTokenSource();
-            var sampler = Task.Run(() =>
-            {
-                while (!stop.IsCancellationRequested) peak = Math.Max(peak, GC.GetTotalMemory(true));
-            });
-            await StartupService.UpdateSCOwnership();
-            stop.Cancel();
-            await sampler;
-
-            var held = peak - baseline;
+            var (held, _) = await HeldWhile(async () => { await StartupService.UpdateSCOwnership(); return 0; });
             _out.WriteLine($"held at most {held / 1e6:N0} MB while the pass ran over {copies} copies of {2.0 * chars / 1e6:N0} MB each");
             Assert.True(held < 6L * 2 * chars, $"{held}"); // six copies' worth at most, of the 24
             Assert.Equal(copies, SmartContractMain.SmartContractData.GetSCs().Count());
+        }
+
+        /// <summary>V1 records an earlier build kept with long texts: the start pass reads them one at a time too.</summary>
+        [Fact]
+        public async Task TheStartPass_HoldsOneV1RecordAtATime_NotEveryRecord()
+        {
+            LocalOwner();
+            const int records = 24, chars = 4 << 20;
+            var db = TokenizedBitcoin.GetDb()!;
+            for (var i = 0; i < records; i++)
+            {
+                var uid = NewUid();
+                State(uid, Plain(uid));
+                db.Insert(new TokenizedBitcoin { SmartContractUID = uid, RBXAddress = _owner, DepositAddress = "tb1qfixture", TokenName = "v1", TokenDescription = new string((char)('a' + i), chars) });
+            }
+            Assert.Equal(records, db.FindAll().Count()); // read once: the store's own page cache is warm
+
+            var (held, _) = await HeldWhile(async () => { await StartupService.UpdateSCOwnership(); return 0; });
+
+            _out.WriteLine($"held at most {held / 1e6:N0} MB while the pass ran over {records} V1 records of {2.0 * chars / 1e6:N0} MB each");
+            Assert.True(held < 6L * 2 * chars, $"{held}");
+            Assert.Equal(records, db.Count());
         }
     }
 }
