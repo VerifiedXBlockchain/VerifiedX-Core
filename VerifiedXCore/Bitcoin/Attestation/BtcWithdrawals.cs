@@ -401,7 +401,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         // Nearly always one withdrawal holds the coin. After a takeover several do, and Bitcoin has now
                         // confirmed the transaction of one of them (or of none).
                         var answered = false;
-                        foreach (var row in HoldersOf(coin, db))
+                        // A transaction that settled a row it alone has a pin of, written on this coin beside other holders: that row
+                        // is not read again for the coin (it holds nothing now, and the transaction paid it), nor the transaction
+                        // asked again whether it paid a row; the other holders are voided as before.
+                        var settledAlone = SettledAloneOn(coin, spend);
+                        foreach (var row in HoldersOf(coin, db, except: settledAlone))
                         {
                             // Two withdrawals to the same address for the same amount, on the same coins at the same fee,
                             // are the same Bitcoin transaction. It paid once: it answers the first, and is a foreign spend
@@ -424,7 +428,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                             // Not one of its transactions, but it pays this holder what it is owed: the transaction its signers
                             // signed on a chain this node has left, confirming in place of the one fixed here (payment attribution).
                             // One transaction pays one: not a second holder, of another coin it spends, owed the same.
-                            if (!answered && BtcAttestRules.PaysByDestination(vfxHeight) && spend.Outputs != null && !PaidAlready(coin.SmartContractUID, spend.Txid, db))
+                            if (!answered && settledAlone == null && BtcAttestRules.PaysByDestination(vfxHeight) && spend.Outputs != null && !PaidAlready(coin.SmartContractUID, spend.Txid, db))
                             {
                                 var (inputs, inputSats) = ReportSpendsOf(spend.Txid, coin.SmartContractUID, effects);
                                 // Counted for the report's budget, and matched even once it is spent: the holder is voided otherwise.
@@ -440,13 +444,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
                             }
                             foreach (var pin in row.Pins.Where(p => !p.Dead && p.Inputs.Contains(spend.Outpoint)))
                                 pin.Dead = true;
+                            // From Globals.WithdrawalMatchBudgetHeight counted for the report's budget, as writing a fix is (it is written
+                            // whatever the budget: the coin is gone).
+                            ChargeReport(vfxHeight, db, PinFixCharge);
                             if (row.Pins.All(p => p.Dead))
                                 Close(row, VaultWithdrawalState.Void, vfxHeight, db,
                                     $"its coin {spend.Outpoint} was spent by another Bitcoin transaction ({spend.Txid})");
                             else
                                 BtcAttestStore.SaveWithdrawal(row, db);
                         }
-                        if (!answered)
+                        if (!answered && settledAlone == null)
                             ShownWithoutAHolder(coin, spend, effects, report, vfxHeight, db, unmatched);
                     }
                 }

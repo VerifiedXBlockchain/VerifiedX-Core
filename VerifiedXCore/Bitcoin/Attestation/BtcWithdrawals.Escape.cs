@@ -48,11 +48,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// The withdrawals that hold a coin now: each is still to be paid and has a transaction, not dead, that spends
         /// it. In the order recorded on the coin.
         /// </summary>
-        internal static List<VaultWithdrawalRow> HoldersOf(VaultCoinRow coin, LiteDatabase? db)
+        /// <remarks><paramref name="except"/>: a row known to hold it no longer, not read.</remarks>
+        internal static List<VaultWithdrawalRow> HoldersOf(VaultCoinRow coin, LiteDatabase? db, string? except = null)
         {
             var holders = new List<VaultWithdrawalRow>();
             foreach (var reference in RefsOn(coin))
             {
+                if (except != null && reference == except) continue;
                 var row = BtcAttestStore.Withdrawal(reference, db);
                 if (row != null && row.State == VaultWithdrawalState.Pinned && row.Pins.Any(p => !p.Dead && p.Inputs.Contains(coin.Outpoint)))
                     holders.Add(row);
