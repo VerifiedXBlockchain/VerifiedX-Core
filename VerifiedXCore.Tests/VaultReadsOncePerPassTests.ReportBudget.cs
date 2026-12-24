@@ -1044,5 +1044,77 @@ namespace VerifiedXCore.Tests
             }
             finally { BtcWithdrawals.HeldReadOffForTests = false; RestoreBudgetHeights(prior); }
         }
+
+        [Fact]
+        public async Task APaymentWithOutputsToTwoFixedRows_SettlesTheOlderOfThem()
+        {
+            await Start();
+            var vault = await CreateVault(Tip + 1, keyHolders: Signers);
+            await OwnerBalanceHeld(vault.Uid, vault.Script);
+            await MineAndReport(Pay(null, (vault.Script, 40_000L), (vault.Script, 40_000L)));
+            var older = Request(vault.Uid, 20_000, 2);
+            await ValidThenApply(Next(retry: false), older);
+            var younger = Request(vault.Uid, 15_000, 2);
+            await ValidThenApply(Next(retry: false), younger);
+            Assert.Equal(VaultWithdrawalState.Pinned, Row(older, vault.Uid).State);
+            Assert.Equal(VaultWithdrawalState.Pinned, Row(younger, vault.Uid).State);
+            // One transaction of the vault's key, from a free coin, with an output that pays each of them (with its 500-sat fee).
+            await MineAndReport(Pay(vault.Script, 60_000));
+            var coin = BtcAttestStore.FreeCoinsOf(vault.Uid).Single();
+            var pay = Spending(coin, (Destination, 14_500L), (Destination, 19_500L), (vault.Script, coin.ValueSats - 34_000 - 500));
+            await MineAndReport(pay);
+            // Matched in age order, the older is the first it pays: settled by it; one transaction pays one.
+            Assert.Equal(pay.GetHash().ToString(), Row(older, vault.Uid).SettledTxid);
+            Assert.Equal(VaultWithdrawalState.Pinned, Row(younger, vault.Uid).State);
+        }
+
+        [Fact]
+        public void HeldRowsWithoutAHeight_AreTakenAsHeldSinceTheHeight_InTheLongestHeldOrder()
+        {
+            var prior = Globals.WithdrawalMatchBudgetHeight;
+            try
+            {
+                const long activation = 200;
+                Globals.WithdrawalMatchBudgetHeight = activation;
+                // One held back before the height (no height written on it), requested at 100; one requested earlier, at 80, held back
+                // only at the height. Held since the height both, the older request first.
+                var before = new VaultWithdrawalRow { Ref = "b", SmartContractUID = "v", State = VaultWithdrawalState.Waiting, WaitingReason = BtcWithdrawals.PinBudgetWaitingReason, RequestVfxHeight = 100 };
+                var atTheHeight = new VaultWithdrawalRow { Ref = "a", SmartContractUID = "v", State = VaultWithdrawalState.Waiting, WaitingReason = BtcWithdrawals.PinBudgetWaitingReason, RequestVfxHeight = 80, HeldSinceVfxHeight = activation };
+                Assert.Equal(activation, BtcWithdrawals.HeldSince(before));
+                Assert.Same(atTheHeight, BtcWithdrawals.HeldInTurn(new[] { before, atTheHeight }, activation + 1).First());
+            }
+            finally { Globals.WithdrawalMatchBudgetHeight = prior; }
+        }
+
+        [Fact]
+        public async Task RowsHeldBackBeforeTheHeight_MakeTheirVaultOneWithHeldRows_AfterIt()
+        {
+            var prior = BudgetHeights();
+            try
+            {
+                await Start();
+                var vault = await CreateVault(Tip + 1, keyHolders: Signers);
+                await OwnerBalanceHeld(vault.Uid, vault.Script);
+                await MineAndReport(Pay(vault.Script, 200_000));
+                await MineAndReport(BtcAttestStore.FreeCoinsOf(vault.Uid).Select(c => PaysTheAddress(c, vault.Script, 1_000)).ToArray()); // a kept payment
+                await MineAndReport(Pay(null, Enumerable.Range(0, 30).Select(_ => (vault.Script, 20_000L)).ToArray()));
+                // Below the height: a budget that fixes a few and holds the rest back, with no height written on them.
+                BudgetFrom(false, blockBudget: 1_000);
+                var txs = Enumerable.Range(0, 30).Select(i => Request(vault.Uid, 10_000, 2 + i)).ToArray();
+                await ValidThenApply(Next(retry: false), txs);
+                Assert.Contains(txs, t => Row(t, vault.Uid).WaitingReason == BtcWithdrawals.PinBudgetWaitingReason && Row(t, vault.Uid).HeldSinceVfxHeight == null);
+                // The height comes; at the block after it their vault is one with rows held from an earlier block.
+                var activation = Next(retry: false);
+                Globals.WithdrawalMatchBudgetHeight = activation;
+                while (Tip + 1 < activation) await Apply(Tip + 1);
+                await Apply(activation);
+                var after = Tip + 1;
+                Assert.NotEqual(0, after % BtcAttestRules.TakeRetryBlocks);
+                Assert.Contains(txs, t => Row(t, vault.Uid).WaitingReason == BtcWithdrawals.PinBudgetWaitingReason);
+                await Apply(after);
+                Assert.True(BtcWithdrawals.HeldVaultsMatchUsedForTests > 0, "the vault's matching was not counted as a held vault's");
+            }
+            finally { RestoreBudgetHeights(prior); }
+        }
     }
 }
