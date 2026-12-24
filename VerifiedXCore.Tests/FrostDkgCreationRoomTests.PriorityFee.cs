@@ -209,6 +209,8 @@ namespace VerifiedXCore.Tests
             public readonly List<Transaction> Mined = new();
             /// <summary>What happens once a block's transaction is applied.</summary>
             public Action<Transaction>? Then;
+            /// <summary>Called after each block, once <see cref="Until{T}"/> mined it.</summary>
+            public Action? OnTip;
             /// <summary>Blocks come while nothing waits to be mined, too.</summary>
             public bool Steadily;
             /// <summary>The blocks a waiting transaction is left out of, before one takes it.</summary>
@@ -292,7 +294,8 @@ namespace VerifiedXCore.Tests
                         if (taken.Count > 0) LeftOutOf--;
                         await Mine();
                     }
-                    else await Task.Delay(5);
+                    else { await Task.Delay(5); continue; }
+                    OnTip?.Invoke();
                 }
                 return await work;
             }

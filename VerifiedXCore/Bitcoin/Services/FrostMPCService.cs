@@ -340,6 +340,8 @@ namespace VerifiedXCore.Bitcoin.Services
         internal static Func<string, string, List<VBTCValidator>, PreSignedLeaderAuth?, bool, Task<DkgAttempt>>? AttemptRunnerForTests;
         /// <summary>Test seam: told, before an attempt runs there, of the validators a place is taken at beside it (<see cref="HoldPlaces"/>).</summary>
         internal static Action<List<VBTCValidator>>? PlacesHeldForTests;
+        /// <summary>Test seam: lets so many blocks pass, in place of the wait for them between two attempts.</summary>
+        internal static Func<long, Task>? BlocksPassForTests;
 
         /// <summary>
         /// Attempts per ceremony: each failed attempt drops the participants that caused it, so the participation floor
@@ -566,6 +568,25 @@ namespace VerifiedXCore.Bitcoin.Services
                     if (ShortfallOf(++count) == null) return wins;
                 return null;
             }
+            // An attempt that is refused for want of a place is over in seconds: made one after another, the attempts were used up in half the
+            // time the fee counts, and a place that came free after that was missed. They are spread over the blocks it counts in: one a block
+            // while there are enough, the last few further and further apart, and the last one a block before the fee counts no more.
+            async Task WaitToAskAgain()
+            {
+                var (counts, left) = (VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.BlocksAFeeStillCounts(ownerAddress, fee) - 1, attempts - run.Attempts);
+                if (counts <= 0) return;
+                var blocks = Math.Max(1, counts >> (left - 1));
+                LogUtility.Log($"[FROST MPC] No room yet at {refusedLast.Count} validator(s): the next attempt, of {left} left, is made in {blocks} block(s). The priority fee counts for {counts + 1} more.",
+                    "FrostMPCService.CoordinateDKGCeremony");
+                if (BlocksPassForTests != null) { await BlocksPassForTests(blocks); return; }
+                // Twice their time at the most: a stalled chain is not waited on, and a place can come free all the same.
+                var (until, deadline) = ((Globals.LastBlock?.Height ?? 0) + blocks, DateTime.UtcNow.AddMilliseconds(2L * blocks * Globals.BlockTime));
+                while ((Globals.LastBlock?.Height ?? 0) < until && DateTime.UtcNow < deadline && stillWanted?.Invoke() != false && DkgPriorityFee.Dropped(paidWith).Count == 0)
+                {
+                    progressCallback?.Invoke(0, 5);                        // the time limits around the ceremony count from it
+                    await Task.Delay(DkgPriorityFee.PollMilliseconds);
+                }
+            }
             FrostDkgRun Ended()
             {
                 foreach (var (address, sits) in sittingOut)
@@ -631,6 +652,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     }
                     else if (feePaid && back.Any(sits => refusedLast.Contains(sits.Key)))
                     {
+                        await WaitToAskAgain();
                         // Refused all the same: the chain may have dropped the block with the fee since. It counts nowhere until it is mined again.
                         if (DkgPriorityFee.Dropped(paidWith) is { Count: > 0 } dropped)
                         {

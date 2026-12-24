@@ -160,6 +160,97 @@ namespace VerifiedXCore.Tests
             finally { FrostMPCService.AttemptRunnerForTests = null; }
         }
 
+        /// <summary>
+        /// A creation with few attempts left waits many blocks between them. The fee is looked for meanwhile: dropped, it is sent again with the next
+        /// block, not once the wait is over.
+        /// </summary>
+        [Fact]
+        public async Task AFeeDroppedDuringTheWaitForAPlace_IsSentAgainAtOnce()
+        {
+            FrostSessionStorage.DkgPriorityFeePerPlace = 1M;
+            var owner = NewKey();
+            Holds(owner.Address, 10M);
+            using var chain = new Miner(owner.Address) { Steadily = true };
+            var (dropAt, droppedAt, minedAgainAt) = (0L, 0L, 0L);
+            chain.Then = _ => minedAgainAt = droppedAt > 0 ? Globals.LastBlock.Height : 0;
+            try
+            {
+                var creation = CreationThatNeedsTheFee(owner, attempt =>
+                {
+                    if (attempt == 2) dropAt = Globals.LastBlock.Height + 3;                    // two are left after it: 24 blocks to the next
+                    return Task.CompletedTask;
+                }, SignedFee(owner), signedAttempts: 4, hasRoom: () => droppedAt > 0);
+                chain.OnTip = () =>
+                {
+                    if (dropAt == 0 || droppedAt > 0 || Globals.LastBlock.Height < dropAt) return;
+                    droppedAt = Globals.LastBlock.Height;
+                    while (chain.Mined.Count > 0) chain.Drop(1);
+                };
+                var run = await chain.Until(creation);
+                Assert.True(run.Result != null, run.Error);
+                Assert.Equal((1M, 3), (chain.Paid, run.Attempts));
+                Assert.InRange(minedAgainAt, 1, droppedAt + 3);
+            }
+            finally { FrostMPCService.AttemptRunnerForTests = null; }
+        }
+
+        /// <summary>
+        /// Once the fee is paid, validators that have no room are asked again with the next block, not at once. The wait counts as progress for the
+        /// time limits around the ceremony; it is over when the ceremony is cancelled, and after a while where no block comes.
+        /// </summary>
+        [Theory]
+        [InlineData("a place comes free")]
+        [InlineData("cancelled")]
+        [InlineData("no block comes")]
+        public async Task ValidatorsWithoutRoom_AreAskedAgainWithTheNextBlock(string how)
+        {
+            FrostSessionStorage.DkgPriorityFeePerPlace = 1M;
+            var owner = NewKey();
+            Holds(owner.Address, 10M);
+            using var chain = new Miner(owner.Address) { Steadily = how != "no block comes" };
+            var (askedAt, progress, wanted, priorTime) = (new List<long>(), 0, true, Globals.BlockTime);
+            if (how != "a place comes free") Globals.BlockTime = how == "cancelled" ? 600_000 : 50;
+            try
+            {
+                var run = await chain.Until(CreationThatNeedsTheFee(owner, attempt =>
+                {
+                    askedAt.Add(Globals.LastBlock.Height);
+                    if (how == "cancelled" && attempt == 3)
+                    {
+                        chain.Steadily = false;
+                        _ = Task.Delay(100).ContinueWith(_ => wanted = false);
+                    }
+                    return Task.CompletedTask;
+                }, SignedFee(owner), () => wanted, hasRoom: () => askedAt.Count > 6, progress: () => progress++));
+                Assert.Equal(how != "cancelled", run.Result != null);
+                if (how == "cancelled") Assert.Equal(("The ceremony was cancelled.", 3), (run.Error, askedAt.Count));
+                else Assert.Equal(7, askedAt.Count);
+                if (how == "a place comes free") Assert.Equal(askedAt.Skip(1).Distinct(), askedAt.Skip(1));
+                Assert.True(progress > 2 * askedAt.Count, $"{progress} for {askedAt.Count} attempts");
+            }
+            finally { (FrostMPCService.AttemptRunnerForTests, Globals.BlockTime) = (null, priorTime); }
+        }
+
+        /// <summary>For how many blocks a fee still counts, as validators count it: with the blocks its latest parts are in.</summary>
+        [Fact]
+        public async Task TheBlocksAFeeStillCounts_AreThoseInWhichValidatorsCountIt()
+        {
+            FrostSessionStorage.DkgPriorityFeePerPlace = 1M;
+            var owner = NewKey();
+            Holds(owner.Address, 10M);
+            using var chain = new Miner(owner.Address);
+            Assert.Equal(-1, FrostSessionStorage.BlocksAFeeStillCounts(owner.Address, 1M));
+            foreach (var tx in SignedFee(owner, 1.5M)) await chain.Mine(true, tx);                // 0.75 each, a block apart
+            var first = Globals.LastBlock.Height - 1;
+            Assert.Equal((49, 48, -1), (FrostSessionStorage.BlocksAFeeStillCounts(owner.Address, 0.75M), FrostSessionStorage.BlocksAFeeStillCounts(owner.Address, 1M), FrostSessionStorage.BlocksAFeeStillCounts(owner.Address, 1.6M)));
+            for (var height = first + 1; height <= first + 52; height++)
+            {
+                Globals.LastBlock = new Block { Height = height, Hash = "b-" + height };
+                foreach (var fee in new[] { 0.75M, 1M, 1.5M })
+                    Assert.Equal((height, fee, FrostSessionStorage.LeaderTicketNow(owner.Address) >= fee), (height, fee, FrostSessionStorage.BlocksAFeeStillCounts(owner.Address, fee) >= 0));
+            }
+        }
+
         /// <summary>What a leader paid is counted anew where another block takes the tip's place at the same height.</summary>
         [Fact]
         public async Task WhatALeaderPaid_IsCountedFromTheBlocksOfTheBranchTheNodeIsOn()
