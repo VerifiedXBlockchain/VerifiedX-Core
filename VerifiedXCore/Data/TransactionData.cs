@@ -406,20 +406,20 @@ namespace VerifiedXCore.Data
 
         /// <summary>
         /// This node's own transactions no peer took (<see cref="RelayOwnHeard"/>) in the last <see cref="NotRelayedKeptMs"/>,
-        /// with when each was noted. Read by the wallet API to mark its answers (NotRelayedAnswer). At most
-        /// <see cref="NotRelayedKept"/> are kept, the oldest given up first.
+        /// with when each was noted, for a message that names one (<see cref="NotRelayedNoteFor"/>). The wallet API marks its
+        /// answers from the notes of its own request (NotRelayedAnswer), not from these. At most <see cref="NotRelayedKept"/>
+        /// are kept, the oldest given up first.
         /// </summary>
         private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (NotRelayedNote Note, long AtMs)> NotRelayed = new();
         internal const int NotRelayedKept = 1024;
         internal const long NotRelayedKeptMs = 10 * 60 * 1000;
 
-        /// <summary>The clock <see cref="NotRelayed"/> is noted on, in milliseconds.</summary>
-        public static long NotRelayedClockMs() => Environment.TickCount64;
-
         private static void NoteNotRelayed(string hash, bool waitsInMempool, VerifiedXCore.P2P.P2PClient.RelayAnswers answers)
         {
-            var now = NotRelayedClockMs();
-            NotRelayed[hash] = (new NotRelayedNote(hash, waitsInMempool, answers), now);
+            var note = new NotRelayedNote(hash, waitsInMempool, answers);
+            NotRelayedAnswer.Note(note);
+            var now = Environment.TickCount64;
+            NotRelayed[hash] = (note, now);
             if (NotRelayed.Count <= NotRelayedKept) return;
             foreach (var old in NotRelayed.Where(x => now - x.Value.AtMs > NotRelayedKeptMs).Select(x => x.Key).ToList())
                 NotRelayed.TryRemove(old, out _);
@@ -427,9 +427,8 @@ namespace VerifiedXCore.Data
                 NotRelayed.TryRemove(old, out _);
         }
 
-        /// <summary>This node's own transactions no peer took since <paramref name="sinceMs"/> (on <see cref="NotRelayedClockMs"/>).</summary>
-        public static List<NotRelayedNote> NotRelayedSince(long sinceMs) =>
-            NotRelayed.Values.Where(x => x.AtMs >= sinceMs).Select(x => x.Note).ToList();
+        /// <summary>What is known of an own transaction no peer took, by its hash (null when a peer took it, or it is long gone).</summary>
+        public static NotRelayedNote? NotRelayedNoteFor(string hash) => NotRelayed.TryGetValue(hash, out var held) ? held.Note : null;
 
         /// <summary>Sends a transaction to the peers and hears their answers (P2PClient.SendTXMempoolAndHear). Test seam.</summary>
         internal static Func<Transaction, Task<VerifiedXCore.P2P.P2PClient.RelayAnswers>> HearPeers = VerifiedXCore.P2P.P2PClient.SendTXMempoolAndHear;
@@ -449,8 +448,17 @@ namespace VerifiedXCore.Data
                 return "this node's mempool did not take it";
             await AddTxToWallet(transaction, true);
             ReserveAccount.UpdateOnlyBalance(transaction.FromAddress, transaction.Fee + transaction.Amount);
-            // A Recover() keeps the answer it had: reported sent only when a peer took it. A second one is no second spend
-            // (it replaces the first: MempoolEvictionUtility.GiveWayToRecover), and it stays in the mempool either way.
+            return await RelayOwnRecover(transaction);
+        }
+
+        /// <summary>
+        /// Relays a reserve's Recover() this node's mempool took, made here or sent raw: reported sent only when a peer took
+        /// it, as the Recover endpoint does, since its signature is dead ten minutes after it is made. A second one is no
+        /// second spend (it replaces the first: MempoolEvictionUtility.GiveWayToRecover), and it stays in the mempool either
+        /// way. Null when a peer took it; otherwise why not.
+        /// </summary>
+        public static async Task<string?> RelayOwnRecover(Transaction transaction)
+        {
             var heard = await RelayOwnHeard(transaction, pooled: true);
             return heard.Relayed ? null : $"{heard.NoneTook}. {WaitsHereWords}";
         }

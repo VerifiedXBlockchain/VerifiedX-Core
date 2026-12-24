@@ -1489,10 +1489,10 @@ namespace VerifiedXCore.Controllers
                 var (ok, why) = await TransactionValidatorService.VerifyTX(tx);
                 if (!ok)
                     return Ok(JsonConvert.SerializeObject(new { Success = false, Message = why }));
-                var since = TransactionData.NotRelayedClockMs(); // this host's controllers carry no wallet API filter
+                var scope = NotRelayedAnswer.BeginScope(); // this host's controllers carry no wallet API filter
                 if (await TransactionData.SubmitOwnTransaction(tx, from, tx.Fee + tx.Amount, waitForAPeer: true) is { } notSent)
-                    return Ok(NotRelayedAnswer.MarkText(JsonConvert.SerializeObject(new { Success = false, Message = notSent }), TransactionData.NotRelayedSince(since)));
-                return Ok(JsonConvert.SerializeObject(new { Success = true, Hash = tx.Hash }));
+                    return Ok(NotRelayedAnswer.MarkText(JsonConvert.SerializeObject(new { Success = false, Message = notSent }), NotRelayedAnswer.Notes(scope)));
+                return Ok(NotRelayedAnswer.MarkText(JsonConvert.SerializeObject(new { Success = true, Hash = tx.Hash }), NotRelayedAnswer.Notes(scope)));
             }
             catch (Exception ex)
             {

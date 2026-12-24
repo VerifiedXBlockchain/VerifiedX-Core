@@ -2294,10 +2294,11 @@ namespace VerifiedXCore.P2P
         }
 
         /// <summary>
-        /// What the peers asked answered a relayed transaction: took it, refused it, or gave no answer in time; and how many
-        /// peers connected in to this node it was handed to (they are not asked and do not answer).
+        /// What the peers asked answered a relayed transaction: took it, refused it, or gave no answer in time; and to how
+        /// many peers connected in to this node it was pushed (they are not asked, do not answer, and whether it reached
+        /// them is not known).
         /// </summary>
-        public sealed record RelayAnswers(int Took, int Refused, int Unanswered, int GivenToInbound = 0)
+        public sealed record RelayAnswers(int Took, int Refused, int Unanswered, int PushedToInbound = 0)
         {
             public int Asked => Took + Refused + Unanswered;
 
@@ -2309,7 +2310,7 @@ namespace VerifiedXCore.P2P
             public string? NoneTookReason()
             {
                 if (Took > 0) return null;
-                var inbound = GivenToInbound > 0 ? $"it was handed to {GivenToInbound} peer(s) connected in to this node, which do not answer" : null;
+                var inbound = PushedToInbound > 0 ? $"it was pushed to {PushedToInbound} peer(s) connected in to this node, which do not answer (whether it reached them is not known)" : null;
                 if (Asked == 0)
                     return inbound != null ? $"no peer this node connects to is connected; {inbound}" : "no peer is connected, so it was sent to nobody";
                 var asked = $"none of the {Asked} peers asked took it ({Refused} refused it, {Unanswered} did not answer within {RelayAnswerLimit.TotalSeconds:0} seconds)";
@@ -2390,9 +2391,11 @@ namespace VerifiedXCore.P2P
             var unanswered = asked.Count - took - refused + notAsked;
             _ = Task.WhenAll(asked).ContinueWith(_ => deadline.Dispose());
 
-            var givenToInbound = Globals.P2PPeerDict.Count + (toValidators ? Globals.P2PValDict.Count : 0);
+            // Counted: the validators connected in to the validator hub it is pushed on. The ordinary push goes to the
+            // adjudicator hub, whose clients this node does not count, so it counts none.
+            var pushedToInbound = toValidators ? Globals.P2PValDict.Count : 0;
             _ = HandToInbound(txSend, toValidators);
-            return new RelayAnswers(took, refused, unanswered, givenToInbound);
+            return new RelayAnswers(took, refused, unanswered, pushedToInbound);
         }
 
         /// <summary>Hands a transaction to the peers connected in to this node, as <see cref="SendTXMempool"/> does.</summary>

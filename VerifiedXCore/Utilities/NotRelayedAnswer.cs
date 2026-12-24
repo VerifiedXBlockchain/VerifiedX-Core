@@ -9,57 +9,91 @@ using VerifiedXCore.Data;
 namespace VerifiedXCore.Utilities
 {
     /// <summary>
-    /// Marks a wallet API answer about a transaction this node sent during the request that no peer took
-    /// (TransactionData.RelayOwn), so a client can tell it from one that was relayed without reading the message:
-    /// <c>Relayed: false</c>, <c>WaitsInMempool</c> (this node's mempool has it and sends it again: it must not be sent
-    /// again), its <c>Hash</c>, and the peers' answers (<c>PeersAccepted</c>, <c>PeersRefused</c>, <c>PeersSilent</c>,
-    /// <c>GivenToInbound</c>). An answer that reads as accepted (one that waits in the mempool is answered so) also gets a
-    /// <c>Warning</c>. Called by the API filter every wallet
-    /// controller carries (Controllers.ActionFilterController); answers that name no such transaction are left as they are.
+    /// Marks a wallet API answer about a transaction this request sent that no peer took (TransactionData.RelayOwn), so a
+    /// client can tell it from one that was relayed without reading the message: <c>Relayed: false</c>,
+    /// <c>WaitsInMempool</c> (this node's mempool has it and sends it again: it must not be sent again), its <c>Hash</c>,
+    /// and the peers' answers (<c>PeersAccepted</c>, <c>PeersRefused</c>, <c>PeersSilent</c>, <c>PushedToInbound</c>). An
+    /// answer that reads as accepted (one that waits in the mempool is answered so) also gets a <c>Warning</c>. Every marked
+    /// answer also carries the headers <c>X-VFX-Relayed</c>, <c>X-VFX-Waits-In-Mempool</c> and <c>X-VFX-Tx-Hash</c>, which
+    /// is all a plain-text answer (a bare hash, say) can carry without changing it.
+    /// <para>
+    /// What is marked is scoped to the request that sent it: the API filter every wallet controller carries
+    /// (Controllers.ActionFilterController) opens a scope when the action starts, RelayOwn notes into the scope it runs in,
+    /// and only those notes mark the answer, so a request that overlaps another's send is left as it is.
+    /// </para>
     /// </summary>
     internal static class NotRelayedAnswer
     {
-        /// <summary>The HttpContext item holding when the action started, on TransactionData.NotRelayedClockMs.</summary>
-        public const string SinceKey = "NotRelayedAnswer.SinceMs";
+        /// <summary>The HttpContext item holding the request's notes.</summary>
+        public const string ScopeKey = "NotRelayedAnswer.Scope";
 
+        private static readonly AsyncLocal<List<TransactionData.NotRelayedNote>?> Current = new();
         private static readonly JsonSerializerOptions Written = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
         private static readonly JsonSerializerOptions WebNames = new(JsonSerializerDefaults.Web);
 
-        /// <summary>Notes when an action starts: only transactions sent from then on mark its answer.</summary>
-        public static void Start(HttpContext http) => http.Items[SinceKey] = TransactionData.NotRelayedClockMs();
+        /// <summary>Opens the request's scope as its action starts (the code the action runs, awaited or not, notes into it).</summary>
+        public static void Start(HttpContext http) => http.Items[ScopeKey] = Current.Value = new List<TransactionData.NotRelayedNote>();
 
-        /// <summary>Marks the action's answer when it names a transaction sent during the action that no peer took.</summary>
+        /// <summary>A scope for code a wallet filter does not wrap (the validator host's routes, the console): notes made
+        /// in what it runs, read with <see cref="Notes"/>.</summary>
+        public static List<TransactionData.NotRelayedNote> BeginScope() => Current.Value = new List<TransactionData.NotRelayedNote>();
+
+        /// <summary>The current scope's notes so far (empty outside a scope).</summary>
+        public static List<TransactionData.NotRelayedNote> Notes(List<TransactionData.NotRelayedNote> scope)
+        {
+            lock (scope) return scope.ToList();
+        }
+
+        /// <summary>Notes a transaction no peer took into the scope the code runs in, if any (TransactionData.RelayOwn).</summary>
+        internal static void Note(TransactionData.NotRelayedNote note)
+        {
+            if (Current.Value is not { } scope) return;
+            lock (scope) scope.Add(note);
+        }
+
+        /// <summary>Marks the action's answer when the action sent a transaction no peer took.</summary>
         public static void Mark(ActionExecutedContext context)
         {
-            if (!context.HttpContext.Items.TryGetValue(SinceKey, out var since) || since is not long sinceMs)
+            if (!context.HttpContext.Items.TryGetValue(ScopeKey, out var held) || held is not List<TransactionData.NotRelayedNote> scope)
                 return;
-            var notRelayed = TransactionData.NotRelayedSince(sinceMs);
+            var notRelayed = Notes(scope);
             if (notRelayed.Count == 0)
                 return;
+            TransactionData.NotRelayedNote? marked = null;
             switch (context.Result)
             {
                 case ObjectResult { Value: string text } answer:
-                    answer.Value = MarkText(text, notRelayed);
+                    (answer.Value, marked) = MarkTextFor(text, notRelayed);
                     break;
                 case ContentResult { Content: { } content } answer:
-                    answer.Content = MarkText(content, notRelayed);
+                    (answer.Content, marked) = MarkTextFor(content, notRelayed);
                     break;
                 case ObjectResult { Value: { } value } answer:
-                    if (MarkObject(value, notRelayed) is { } marked) answer.Value = marked;
+                    if (MarkObject(value, notRelayed) is { } done) (answer.Value, marked) = (done.Answer, done.Note);
                     break;
             }
+            var note = marked ?? notRelayed[0];
+            var headers = context.HttpContext.Response.Headers;
+            headers["X-VFX-Relayed"] = "false";
+            headers["X-VFX-Waits-In-Mempool"] = note.WaitsInMempool ? "true" : "false";
+            headers["X-VFX-Tx-Hash"] = note.Hash;
         }
 
+        /// <summary>The note an answer is about: the one whose hash it names, else (it names none) the request's first.</summary>
+        private static TransactionData.NotRelayedNote Pick(string text, IReadOnlyList<TransactionData.NotRelayedNote> notRelayed) =>
+            notRelayed.FirstOrDefault(x => text.Contains(x.Hash, StringComparison.Ordinal)) ?? notRelayed[0];
+
         /// <summary>
-        /// A text answer, marked when it names one of <paramref name="notRelayed"/>. A JSON object gets the fields; a plain
+        /// A text answer of a request that sent <paramref name="notRelayed"/>, marked. A JSON object gets the fields; a plain
         /// "Transaction ... was not sent: ..." message becomes <c>{ Success: false, Message, Relayed, WaitsInMempool, Hash }</c>;
-        /// any other text is left as it is.
+        /// any other text is left as it is (the headers say it).
         /// </summary>
-        public static string MarkText(string text, IReadOnlyList<TransactionData.NotRelayedNote> notRelayed)
+        public static string MarkText(string text, IReadOnlyList<TransactionData.NotRelayedNote> notRelayed) =>
+            notRelayed.Count == 0 ? text : MarkTextFor(text, notRelayed).Text;
+
+        private static (string Text, TransactionData.NotRelayedNote? Note) MarkTextFor(string text, IReadOnlyList<TransactionData.NotRelayedNote> notRelayed)
         {
-            var hit = notRelayed.FirstOrDefault(x => text.Contains(x.Hash, StringComparison.Ordinal));
-            if (hit == null)
-                return text;
+            var hit = Pick(text, notRelayed);
             JsonObject? answer = null;
             if (text.TrimStart().StartsWith('{'))
             {
@@ -69,25 +103,22 @@ namespace VerifiedXCore.Utilities
             if (answer == null)
             {
                 if (!text.Contains(" was not sent: ", StringComparison.Ordinal))
-                    return text;
+                    return (text, hit);
                 answer = new JsonObject { ["Success"] = false, ["Message"] = text };
             }
             AddFields(answer, hit);
-            return answer.ToJsonString(Written);
+            return (answer.ToJsonString(Written), hit);
         }
 
-        /// <summary>An object answer (written by the API's JSON formatter, with web names) marked when it names one of
-        /// <paramref name="notRelayed"/>; null when it names none.</summary>
-        public static JsonObject? MarkObject(object value, IReadOnlyList<TransactionData.NotRelayedNote> notRelayed)
+        /// <summary>An object answer (written by the API's JSON formatter, with web names) of a request that sent
+        /// <paramref name="notRelayed"/>, marked; null when it is not a JSON object.</summary>
+        public static (JsonObject Answer, TransactionData.NotRelayedNote Note)? MarkObject(object value, IReadOnlyList<TransactionData.NotRelayedNote> notRelayed)
         {
             if (JsonSerializer.SerializeToNode(value, value.GetType(), WebNames) is not JsonObject answer)
                 return null;
-            var text = answer.ToJsonString(Written);
-            var hit = notRelayed.FirstOrDefault(x => text.Contains(x.Hash, StringComparison.Ordinal));
-            if (hit == null)
-                return null;
+            var hit = Pick(answer.ToJsonString(Written), notRelayed);
             AddFields(answer, hit);
-            return answer;
+            return (answer, hit);
         }
 
         /// <summary>The warning an accepted answer carries for a transaction no peer took yet.</summary>
@@ -110,7 +141,7 @@ namespace VerifiedXCore.Utilities
             answer[Name("PeersAccepted")] = hit.Answers.Took;
             answer[Name("PeersRefused")] = hit.Answers.Refused;
             answer[Name("PeersSilent")] = hit.Answers.Unanswered;
-            answer[Name("GivenToInbound")] = hit.Answers.GivenToInbound;
+            answer[Name("PushedToInbound")] = hit.Answers.PushedToInbound;
             if (ReadsAsSuccess(answer))
                 answer[Name("Warning")] = Warning(hit);
         }

@@ -86,7 +86,7 @@ namespace VerifiedXCore.Services
 
                     //RWCjeJ1pcwEqRS9ksgQs3987x78WVYsaFT
                     var result = await SendTXOut(fromAddress, toAddress, amount);
-                    Console.WriteLine(result);
+                    Console.WriteLine(result); // a send no peer took says so in its Message (WalletService.SendTXOut)
                 }
 
                 else
@@ -355,7 +355,7 @@ namespace VerifiedXCore.Services
                     nTx.TransactionStatus = TransactionStatus.Pending;
                     output = await SendTransaction(nTx, account) is { } notSent
                         ? JsonConvert.SerializeObject(new { Result = "Fail", Message = TransactionData.NotSentMessage(nTx, notSent), Hash = nTx.Hash })
-                        : JsonConvert.SerializeObject(new { Result = "Success", Message = $"Transaction has been broadcasted.", Hash = nTx.Hash });
+                        : JsonConvert.SerializeObject(new { Result = "Success", Message = TransactionData.NotRelayedNoteFor(nTx.Hash) is { } waits ? NotRelayedAnswer.Warning(waits) : $"Transaction has been broadcasted.", Hash = nTx.Hash });
                 }
                 else
                 {

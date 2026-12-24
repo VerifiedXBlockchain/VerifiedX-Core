@@ -22,6 +22,7 @@ using VerifiedXCore.Data;
 using VerifiedXCore.EllipticCurve;
 using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
+using VerifiedXCore.Nodes;
 using VerifiedXCore.P2P;
 using VerifiedXCore.Services;
 using VerifiedXCore.Utilities;
@@ -63,6 +64,15 @@ namespace VerifiedXCore.Tests
                 await Release.Task;
                 return "ATMP";
             }
+
+            /// <summary>The validator hub's method: what a validator is asked when this node is a validator.</summary>
+            public Task<string> SendTxToMempoolVals(Transaction tx)
+            {
+                GotAsValidator.Enqueue(tx);
+                return Task.FromResult(Answer ?? "ATMP");
+            }
+
+            public static readonly ConcurrentQueue<Transaction> GotAsValidator = new();
         }
 
         private readonly int _priorPort = Globals.Port;
@@ -90,6 +100,7 @@ namespace VerifiedXCore.Tests
 
             PeerHub.Answer = "ATMP";
             while (PeerHub.Got.TryDequeue(out _)) { }
+            while (PeerHub.GotAsValidator.TryDequeue(out _)) { }
             PeerHub.Release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             Globals.Nodes.Clear();
             Globals.SkipPeers.Clear();
@@ -408,16 +419,17 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// Peers connected in to this node are handed the send (they do not answer): the answer counts them, does not say
-        /// it went to nobody, and accepts the send.
+        /// An ordinary node pushes its send to the adjudicator hub's clients, which it does not count: an inbound ordinary
+        /// peer is not counted as reached, and with no peer it connects to the answer says it was sent to nobody (accepted,
+        /// it waits here). The push itself still goes out.
         /// </summary>
         [Fact]
-        public async Task ASendHandedOnlyToInboundPeers_IsAccepted_AndCountsThem()
+        public async Task AnOrdinaryNodesInboundPeer_IsNotCountedAsReached()
         {
-            var handed = new ConcurrentQueue<string>();
+            var pushed = new ConcurrentQueue<string>();
             var proxy = new Mock<IClientProxy>();
             proxy.Setup(x => x.SendCoreAsync(It.IsAny<string>(), It.IsAny<object?[]>(), It.IsAny<System.Threading.CancellationToken>()))
-                .Callback<string, object?[], System.Threading.CancellationToken>((m, a, _) => handed.Enqueue($"{m}:{a[0]}"))
+                .Callback<string, object?[], System.Threading.CancellationToken>((m, a, _) => pushed.Enqueue($"{m}:{a[0]}"))
                 .Returns(Task.CompletedTask);
             var clients = new Mock<IHubClients>();
             clients.Setup(x => x.All).Returns(proxy.Object);
@@ -430,12 +442,55 @@ namespace VerifiedXCore.Tests
                 var answer = await SendThroughTheApi();
 
                 Assert.Equal("Success", (string?)answer["Result"]);
-                Assert.Equal(1, (int)answer["GivenToInbound"]!);
-                Assert.Contains("handed to 1 peer(s) connected in to this node", (string)answer["Warning"]!);
-                Assert.DoesNotContain("sent to nobody", answer.ToString());
-                Assert.True(await Within(5, () => handed.Contains("GetMessage:7777")));
+                Assert.Equal(0, (int)answer["PushedToInbound"]!);
+                Assert.Contains("sent to nobody", (string)answer["Warning"]!);
+                Assert.True(await Within(5, () => pushed.Contains("GetMessage:7777")));
             }
             finally { Globals.P2PPeerDict.TryRemove("198.51.100.7", out _); }
+        }
+
+        /// <summary>
+        /// A validator's send goes to the validators it connects to by the validator hub's method over a real connection, and
+        /// is pushed to the validators connected in to it, which the answer counts as pushed to (not as reached).
+        /// </summary>
+        [Fact]
+        public async Task AValidatorsSend_AsksItsValidators_AndCountsItsInboundValidatorsAsPushedTo()
+        {
+            var priorHubContext = ValidatorNode.HubContext;
+            var validatorPushes = new ConcurrentQueue<string>();
+            var proxy = new Mock<IClientProxy>();
+            proxy.Setup(x => x.SendCoreAsync(It.IsAny<string>(), It.IsAny<object?[]>(), It.IsAny<System.Threading.CancellationToken>()))
+                .Callback<string, object?[], System.Threading.CancellationToken>((m, a, _) => validatorPushes.Enqueue(m))
+                .Returns(Task.CompletedTask);
+            var clients = new Mock<IHubClients>();
+            clients.Setup(x => x.All).Returns(proxy.Object);
+            var hub = new Mock<IHubContext<P2PValidatorServer>>();
+            hub.Setup(x => x.Clients).Returns(clients.Object);
+            ValidatorNode.HubContext = hub.Object;
+            var connection = new HubConnectionBuilder().WithUrl($"http://127.0.0.1:{Globals.Port}/blockchain").Build();
+            await connection.StartAsync();
+            Globals.ValidatorNodes["198.51.100.10"] = new NodeInfo { Connection = connection, NodeIP = "198.51.100.10" };
+            Globals.P2PValDict["198.51.100.11"] = new Mock<HubCallerContext>().Object;
+            Globals.ValidatorAddress = "xValidatorOfThisNode";
+            PeerHub.Answer = "TFVP";
+            try
+            {
+                var tx = SignedTransfer();
+                var answers = await P2PClient.SendTXMempoolAndHear(tx);
+
+                Assert.Equal(tx.Hash, PeerHub.GotAsValidator.Single().Hash);
+                Assert.Equal(new P2PClient.RelayAnswers(0, 1, 0, 1), answers);
+                Assert.True(answers.EveryAnswerRefused);
+                Assert.True(await Within(5, () => validatorPushes.Contains("GetValMessage")));
+            }
+            finally
+            {
+                Globals.ValidatorAddress = "";
+                Globals.ValidatorNodes.TryRemove("198.51.100.10", out _);
+                Globals.P2PValDict.TryRemove("198.51.100.11", out _);
+                await NodeInfo.DisposeQuietly(connection);
+                ValidatorNode.HubContext = priorHubContext;
+            }
         }
 
         /// <summary>One peer takes the send at once and another holds it: the endpoint answers when the first takes it.</summary>
@@ -577,14 +632,15 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public async Task AShieldedSendNoPeerTookYet_KeepsItsSuccessAnswer_WithTheFieldsAndAWarning()
+        public async Task TheShieldedRoutesBroadcastStep_NoPeerTookYet_KeepsItsSuccessAnswer_WithTheFieldsAndAWarning()
         {
             await ConnectPeer();
             PeerHub.Answer = null;
             P2PClient.RelayAnswerLimit = TimeSpan.FromSeconds(1);
             var tx = SignedTransfer();
 
-            // The send step every shielded route ends with, and the answer the privacy routes return as it is.
+            // The broadcast step every shielded route ends with (PrivacyApiHelper.BroadcastVerifiedPrivateTxAsync), driven with
+            // a transparent transfer: building a shielded proof is outside these tests, and the step treats both alike.
             var result = await ThroughTheApiFilter("PrivacyV1", "PrivateTransfer", async () => new ObjectResult((await VerifiedXCore.Privacy.PrivacyApiHelper.BroadcastVerifiedPrivateTxAsync(tx)).json));
 
             var answer = JObject.Parse((string)((ObjectResult)result).Value!);
@@ -599,7 +655,7 @@ namespace VerifiedXCore.Tests
 
         /// <summary>Every peer refuses a shielded send: its success answer is kept (so its route does not roll the spend back) and it stays pooled.</summary>
         [Fact]
-        public async Task AShieldedSendEveryPeerRefuses_KeepsItsSuccessAnswer_AndStaysPooled()
+        public async Task TheShieldedRoutesBroadcastStep_EveryPeerRefuses_KeepsItsSuccessAnswer_AndStaysPooled()
         {
             await ConnectPeer();
             PeerHub.Answer = "TFVP";
@@ -612,7 +668,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public async Task AShieldedSendAPeerTakes_IsAnsweredAsBefore()
+        public async Task TheShieldedRoutesBroadcastStep_APeerTakes_IsAnsweredAsBefore()
         {
             await ConnectPeer();
             var tx = SignedTransfer();
@@ -640,11 +696,14 @@ namespace VerifiedXCore.Tests
             Assert.Equal(hash, (string?)marked["Hash"]);
             Assert.Null(marked["Warning"]);
             Assert.Equal($"Smart contract {hash} has been published", NotRelayedAnswer.MarkText($"Smart contract {hash} has been published", notRelayed));
-            Assert.Equal("{\"Success\":true}", NotRelayedAnswer.MarkText("{\"Success\":true}", notRelayed));
+            // A JSON answer of the request that sent it is marked though it names no hash (the request's own note).
+            var unnamed = JObject.Parse(NotRelayedAnswer.MarkText("{\"Success\":true}", notRelayed));
+            Assert.Equal(hash, (string?)unnamed["Hash"]);
+            Assert.False((bool)unnamed["Relayed"]!);
         }
 
         [Fact]
-        public async Task AnAnswerNamingATransactionNoPeerTookBeforeTheActionStarted_IsLeftAsItIs()
+        public async Task AnAnswerOfARequestThatSentNothing_IsLeftAsItIs_ThoughItNamesAnotherSendNoPeerTook()
         {
             await ConnectPeer();
             PeerHub.Answer = "TFVP";
@@ -655,6 +714,27 @@ namespace VerifiedXCore.Tests
             var result = await ThroughTheApiFilter("TXV1", "GetTxByHash", () => Task.FromResult<IActionResult>(new ObjectResult(JsonConvert.SerializeObject(new { Hash = earlier.Hash }))));
 
             Assert.Equal(JsonConvert.SerializeObject(new { Hash = earlier.Hash }), (string)((ObjectResult)result).Value!);
+        }
+
+        /// <summary>
+        /// A request that overlaps another's send and answers with that send's hash (a history read, say) is left as it is:
+        /// only the request that sent it is marked.
+        /// </summary>
+        [Fact]
+        public async Task ARequestOverlappingAnothersSend_IsNotMarkedWithIt()
+        {
+            await ConnectPeer();
+            PeerHub.Answer = "TFVP";
+            var sendDone = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var reading = ThroughTheApiFilter("TXV1", "GetAllLocalTX", async () =>
+                new ObjectResult(JsonConvert.SerializeObject(new { Hash = await sendDone.Task })));
+
+            var sent = await SendThroughTheApi();
+            sendDone.SetResult((string)sent["Hash"]!);
+            var read = (string)((ObjectResult)await reading).Value!;
+
+            Assert.False((bool)sent["Relayed"]!);
+            Assert.Equal(JsonConvert.SerializeObject(new { Hash = (string)sent["Hash"]! }), read);
         }
 
         private const string ReservePassword = "reserve pw 1234";

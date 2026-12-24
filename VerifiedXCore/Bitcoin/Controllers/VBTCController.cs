@@ -2128,14 +2128,16 @@ namespace VerifiedXCore.Bitcoin.Controllers
 
                 var (ok, result) = await Services.VBTCCancellationVoteService.CastVote(cancellation, payload.Approve,
                     payload.Approve ? null : signedTxId,
-                    payload.Approve ? reason : $"operator reject; {reason}");
+                    payload.Approve ? reason : $"operator reject; {reason}", waitForAPeer: true);
                 if (!ok)
                     return JsonConvert.SerializeObject(new { Success = false, Message = result });
 
                 return JsonConvert.SerializeObject(new
                 {
                     Success = true,
-                    Message = "Vote transaction broadcast. It counts once it is mined.",
+                    Message = TransactionData.NotRelayedNoteFor(result) is { } waits
+                        ? $"Vote transaction accepted by this node. It counts once it is mined. {NotRelayedAnswer.Warning(waits)}"
+                        : "Vote transaction broadcast. It counts once it is mined.",
                     VoteTxHash = result,
                     CancellationUID = payload.CancellationUID,
                     Approve = payload.Approve,

@@ -110,7 +110,7 @@ namespace VerifiedXCore.Services
                         return (false, TransactionData.NotSentMessage(tokenTx, notSent));
 
                     SCLogUtility.Log($"TX Success. SCUID: {sc.SmartContractUID}", "TokenContractService.TransferToken()");
-                    return (true, $"TX Success. SCUID: {sc.SmartContractUID}");
+                    return (true, $"TX Success. SCUID: {sc.SmartContractUID}. Hash: {tokenTx.Hash}");
                 }
                 else
                 {
@@ -216,7 +216,7 @@ namespace VerifiedXCore.Services
                         return (false, TransactionData.NotSentMessage(tokenTx, notSent));
 
                     SCLogUtility.Log($"TX Success. SCUID: {sc.SmartContractUID}", "TokenContractService.TokenMint()");
-                    return (true, $"TX Success. SCUID: {sc.SmartContractUID}");
+                    return (true, $"TX Success. SCUID: {sc.SmartContractUID}. Hash: {tokenTx.Hash}");
                 }
                 else
                 {
@@ -327,7 +327,7 @@ namespace VerifiedXCore.Services
                         return (false, TransactionData.NotSentMessage(tokenTx, notSent));
 
                     SCLogUtility.Log($"TX Success. SCUID: {sc.SmartContractUID}", "TokenContractService.BurnToken()");
-                    return (true, $"TX Success. SCUID: {sc.SmartContractUID}");
+                    return (true, $"TX Success. SCUID: {sc.SmartContractUID}. Hash: {tokenTx.Hash}");
                 }
                 else
                 {
@@ -429,7 +429,7 @@ namespace VerifiedXCore.Services
                         return (false, TransactionData.NotSentMessage(tokenTx, notSent));
 
                     SCLogUtility.Log($"TX Success. SCUID: {sc.SmartContractUID}", "TokenContractService.BanAddress()");
-                    return (true, $"TX Success. SCUID: {sc.SmartContractUID}");
+                    return (true, $"TX Success. SCUID: {sc.SmartContractUID}. Hash: {tokenTx.Hash}");
                 }
                 else
                 {
@@ -554,7 +554,7 @@ namespace VerifiedXCore.Services
                         return (false, TransactionData.NotSentMessage(tokenTx, notSent));
 
                     SCLogUtility.Log($"TX Success. SCUID: {sc.SmartContractUID}", "TokenContractService.ChangeTokenContractOwnership()");
-                    return (true, $"TX Success. SCUID: {sc.SmartContractUID}");
+                    return (true, $"TX Success. SCUID: {sc.SmartContractUID}. Hash: {tokenTx.Hash}");
                 }
                 else
                 {
@@ -657,7 +657,7 @@ namespace VerifiedXCore.Services
                         return (false, TransactionData.NotSentMessage(tokenTx, notSent));
 
                     SCLogUtility.Log($"TX Success. SCUID: {sc.SmartContractUID}", "TokenContractService.PauseTokenContract()");
-                    return (true, $"TX Success. SCUID: {sc.SmartContractUID}");
+                    return (true, $"TX Success. SCUID: {sc.SmartContractUID}. Hash: {tokenTx.Hash}");
                 }
                 else
                 {
@@ -759,7 +759,7 @@ namespace VerifiedXCore.Services
                         return (false, TransactionData.NotSentMessage(tokenTx, notSent));
 
                     SCLogUtility.Log($"TX Success. SCUID: {sc.SmartContractUID}", "TokenContractService.CreateTokenVoteTopic()");
-                    return (true, $"TX Success. SCUID: {sc.SmartContractUID}");
+                    return (true, $"TX Success. SCUID: {sc.SmartContractUID}. Hash: {tokenTx.Hash}");
                 }
                 else
                 {
@@ -870,7 +870,7 @@ namespace VerifiedXCore.Services
                         return (false, TransactionData.NotSentMessage(tokenTx, notSent));
 
                     SCLogUtility.Log($"TX Success. SCUID: {sc.SmartContractUID}", "TokenContractService.CastTokenVoteTopic()");
-                    return (true, $"TX Success. SCUID: {sc.SmartContractUID}");
+                    return (true, $"TX Success. SCUID: {sc.SmartContractUID}. Hash: {tokenTx.Hash}");
                 }
                 else
                 {

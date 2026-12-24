@@ -1184,8 +1184,12 @@ namespace VerifiedXCore.Controllers
                         }
 
                         VerifiedXCore.Models.DST.Bid.MarkUsedByCompletion(transaction);   // a sale completion sent raw uses this wallet's bid, as one built here does
-                        output = await TransactionData.RelayOwn(transaction, pooled: true) is { } notSent
-                            ? JsonConvert.SerializeObject(new { Result = "Fail", Message = TransactionData.NotSentMessage(transaction, notSent), Hash = transaction.Hash })
+                        // A reserve's Recover() sent raw is answered as the Recover endpoint answers one (RelayOwnRecover).
+                        var notSent = SameBlockDebitGuard.IsReserveRecover(transaction)
+                            ? (await TransactionData.RelayOwnRecover(transaction) is { } recoverNotSent ? $"Recover() {transaction.Hash} was not sent: {recoverNotSent}." : null)
+                            : await TransactionData.RelayOwn(transaction, pooled: true) is { } why ? TransactionData.NotSentMessage(transaction, why) : null;
+                        output = notSent != null
+                            ? JsonConvert.SerializeObject(new { Result = "Fail", Message = notSent, Hash = transaction.Hash })
                             : JsonConvert.SerializeObject(new { Result = "Success", Message = $"Transaction has been broadcasted.", Hash = transaction.Hash });
                     }
                     else
