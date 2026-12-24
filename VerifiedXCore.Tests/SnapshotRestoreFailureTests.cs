@@ -97,6 +97,45 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A restore or a rebuild whose last write to one store is not on disk is not marked synced: a node that ended then
+        /// would come back with a state marked whole that lacks it.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ARepairedState_IsNotMarkedSynced_WhileAStoreOwesAWrite(bool restore)
+        {
+            await ChainWithSlotAt45_ThatFailsToReplay();
+            Globals.ValidatorBondHeight = _priorBondHeight;
+            BlockchainData.GetBlocks().DeleteManySafe(x => x.Height > 45);
+            for (long h = 46; h <= 48; h++) AddBlock(h);
+            var (priorDurable, priorRepair) = (StoreCheckpoint.DurableWait, StoreCheckpoint.RepairWait);
+            StoreCheckpoint.DurableWait = StoreCheckpoint.RepairWait = TimeSpan.FromMilliseconds(200);
+            Action? release = null;
+            StateData.ApplyStepForTests = h =>
+            {
+                if (h != 48) return;
+                DbContext.DB_DNR.GetCollection("rows").Insert(new LiteDB.BsonDocument());
+                release = StoreCheckpointTests.HoldTheLogWriter(DbContext.DB_DNR);
+                DbContext.DB_DNR.GetCollection("rows").Insert(new LiteDB.BsonDocument());
+            };
+            try
+            {
+                Assert.False(restore ? await SnapshotRestoreUtility.TryRestoreAsync(48) : await BlockRollbackUtility.ResetTreis());
+                Assert.NotNull(release);
+                Assert.False(StateTreiStatusService.IsSynced());
+            }
+            finally
+            {
+                StateData.ApplyStepForTests = null;
+                (StoreCheckpoint.DurableWait, StoreCheckpoint.RepairWait) = (priorDurable, priorRepair);
+                release?.Invoke();
+            }
+            Assert.True(restore ? await SnapshotRestoreUtility.TryRestoreAsync(48) : await BlockRollbackUtility.ResetTreis());
+            Assert.True(StateTreiStatusService.IsSynced());
+        }
+
+        /// <summary>
         /// A restore brings the withdrawal store back as the slot held it: it does not clear a rebuild left unfinished
         /// (blocks stay held until a rebuild finishes).
         /// </summary>

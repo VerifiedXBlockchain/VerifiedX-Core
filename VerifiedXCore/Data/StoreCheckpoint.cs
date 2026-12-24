@@ -306,7 +306,25 @@ namespace VerifiedXCore.Data
             if (Secure(db) is { } why) throw new IOException($"The write is not known to be on disk: {why}.");
         }
 
-        /// <summary>Rebuilds a store's file (at the start only, before anything else uses it).</summary>
+        /// <summary>How long a state that was restored or rebuilt waits for its last writes before it is not taken for whole.</summary>
+        internal static TimeSpan RepairWait = TimeSpan.FromSeconds(60);
+
+        /// <summary>
+        /// Returns once every commit made so far to any store is on disk, as <see cref="OnDisk"/>, within <paramref name="wait"/>
+        /// for all of them together. Null when they are there, or the first store for which that is not known.
+        /// </summary>
+        internal static string? AllOnDisk(TimeSpan wait)
+        {
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            foreach (var store in DbContext.Stores())
+                if (OnDisk(store.Db, wait > clock.Elapsed ? wait - clock.Elapsed : TimeSpan.Zero) is { } why) return why;
+            return null;
+        }
+
+        /// <summary>
+        /// Rebuilds a store's file (at the start only, before anything else uses it). When it throws, what the store holds in
+        /// memory no longer goes with its file: the caller closes it and opens the file again (DbContext.RebuildWallet).
+        /// </summary>
         internal static void Rebuild(ILiteDatabase db)
         {
             Require(db as LiteDatabase);

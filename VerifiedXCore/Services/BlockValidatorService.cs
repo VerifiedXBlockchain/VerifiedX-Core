@@ -269,9 +269,8 @@ namespace VerifiedXCore.Services
             {
                 _cleanBlockStreak = 0;
             }
-            else if (++_cleanBlockStreak >= STATE_PROBATION_BLOCKS)
+            else if (++_cleanBlockStreak >= STATE_PROBATION_BLOCKS && StateTreiStatusService.SetSynced(block.Height)) // not marked: asked again at the next block
             {
-                StateTreiStatusService.SetSynced(block.Height);
                 _stateStatusVerified = true;
                 LogUtility.Log(
                     $"[ValidateBlock] STATE-PROBATION-PASSED: {STATE_PROBATION_BLOCKS} consecutive blocks applied cleanly on an " +

@@ -67,7 +67,7 @@ namespace VerifiedXCore.Tests
         private static object Disk(LiteDatabase db) => Get(Get(db, "_engine"), "_disk");
 
         /// <summary>The store's log writer is held up: what is committed from here on stays queued until the returned action.</summary>
-        private static Action HoldTheLogWriter(LiteDatabase db)
+        internal static Action HoldTheLogWriter(LiteDatabase db)
         {
             var queue = Get(Disk(db), "Queue");
             var running = queue.GetType().GetField("_running", Any)!;

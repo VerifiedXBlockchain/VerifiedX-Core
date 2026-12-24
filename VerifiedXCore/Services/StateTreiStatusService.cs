@@ -51,13 +51,22 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// Marks the state trie as fully synced after a successful rebuild.
         /// Called at the END of ResetTreis() after all blocks have been replayed.
+        ///
+        /// Only once what every store was given is on disk: the record is kept in one of them, and a node that ended while
+        /// another still owed writes would come back with a state marked whole that lacks them. False when that is not known
+        /// after <paramref name="wait"/>, or when the record could not be written: the state stays marked as it was.
         /// </summary>
-        public static void SetSynced(long height)
+        public static bool SetSynced(long height, TimeSpan? wait = null)
         {
             try
             {
                 var db = DbContext.DB_AccountStateTrei;
-                if (db == null) return;
+                if (db == null) return false;
+                if (StoreCheckpoint.AllOnDisk(wait ?? StoreCheckpoint.DurableWait) is { } why)
+                {
+                    ErrorLogUtility.LogError($"The state at height {height} is not marked synced: {why}.", "StateTreiStatusService.SetSynced");
+                    return false;
+                }
 
                 var col = db.GetCollection<StateTreiStatus>(COLLECTION_NAME);
                 
@@ -83,10 +92,12 @@ namespace VerifiedXCore.Services
                 LogUtility.Log(
                     $"[StateTreiStatusService] State trie marked as SYNCED at height {height}.",
                     "StateTreiStatusService.SetSynced");
+                return true;
             }
             catch (Exception ex)
             {
-                LogUtility.Log($"[StateTreiStatusService] Error setting synced status: {ex.Message}", "StateTreiStatusService.SetSynced");
+                ErrorLogUtility.LogError($"[StateTreiStatusService] Error setting synced status: {ex.Message}", "StateTreiStatusService.SetSynced");
+                return false;
             }
         }
 

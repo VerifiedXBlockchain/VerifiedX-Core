@@ -305,7 +305,8 @@ namespace VerifiedXCore.Utilities
                 }
 
                 // 8) State is verified consistent up to the target (slots above it were invalidated at step 4).
-                StateTreiStatusService.SetSynced(targetHeight);
+                if (!StateTreiStatusService.SetSynced(targetHeight, StoreCheckpoint.RepairWait))
+                    throw new IOException("what was restored is not known to be on disk in full.");
                 // The withdrawal store was wiped, restored and replayed with the rest of the state.
                 VerifiedXCore.Bitcoin.Services.VBTCWithdrawalStoreRebuildService.StateRestoredFromSnapshot();
 

@@ -1519,11 +1519,11 @@ namespace VerifiedXCore.Services
 
                                 if (stateRecordCount > 0)
                                 {
-                                    StateTreiStatusService.SetSynced(Globals.LastBlock.Height);
-                                    ConsoleWriterService.Output(
+                                    var recorded = StateTreiStatusService.SetSynced(Globals.LastBlock.Height, StoreCheckpoint.RepairWait); // if not, asked again at the next start
+                                    if (recorded) ConsoleWriterService.Output(
                                         $"[STARTUP] No StateTreiStatus record (first boot after update) — previous shutdown was clean and " +
                                         $"state trie is populated ({stateRecordCount:N0} accounts). Trusting existing state; baseline recorded at height {Globals.LastBlock.Height}.");
-                                    LogUtility.Log(
+                                    if (recorded) LogUtility.Log(
                                         $"[STARTUP] TRUST-ON-UPGRADE: StateTreiStatus baseline recorded at height {Globals.LastBlock.Height} " +
                                         $"({stateRecordCount:N0} state records). Skipping rebuild.",
                                         "StartupService.DownloadBlocksOnStart");
@@ -1625,9 +1625,8 @@ namespace VerifiedXCore.Services
                     // full validation is as trustworthy as a replay — record the baseline now.
                     // (Never overwrites a Failed record: the startup gate resolved that before
                     // block downloads began.)
-                    if (StateTreiStatusService.GetStatus() == null && Globals.LastBlock.Height > 0)
+                    if (StateTreiStatusService.GetStatus() == null && Globals.LastBlock.Height > 0 && StateTreiStatusService.SetSynced(Globals.LastBlock.Height, StoreCheckpoint.RepairWait))
                     {
-                        StateTreiStatusService.SetSynced(Globals.LastBlock.Height);
                         LogUtility.Log(
                             $"[STARTUP] Fresh-synced chain — StateTreiStatus baseline recorded at height {Globals.LastBlock.Height}.",
                             "StartupService.DownloadBlocksOnStart");

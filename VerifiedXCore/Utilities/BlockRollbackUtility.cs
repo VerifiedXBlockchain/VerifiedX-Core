@@ -1171,9 +1171,13 @@ namespace VerifiedXCore.Utilities
                 // If the node crashes before this point, the flag stays missing,
                 // and the next startup will detect the dirty state and re-run ResetTreis.
                 // ═══════════════════════════════════════════════════════════════
+                if (failCount == 0 && !StateTreiStatusService.SetSynced(Globals.LastBlock.Height, StoreCheckpoint.RepairWait))
+                {
+                    failCount++;
+                    localFaultCount++; // this node's storage: what was replayed is not known to be on disk in full
+                }
                 if (failCount == 0)
                 {
-                    StateTreiStatusService.SetSynced(Globals.LastBlock.Height);
                     SnapshotRestoreUtility.ClearStateDestroyed();
                     VerifiedXCore.Bitcoin.Services.VBTCWithdrawalStoreRebuildService.StoreRewrittenFromChain();
                     Console.WriteLine($"[ResetTreis] Step 5: StateTreiStatus set to SYNCED at height {Globals.LastBlock.Height}.");
