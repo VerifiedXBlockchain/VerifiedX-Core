@@ -610,6 +610,13 @@ namespace VerifiedXCore.Tests
                 var key = CheckpointCommitment.NaturalKeyOf(tag) ?? "_id";
                 Assert.StartsWith("INDEX SCAN(LastModifiedHeight >", Plan(db, coll, "LastModifiedHeight > @0", 5));
                 Assert.StartsWith($"INDEX SEEK({key} =", Plan(db, coll, $"{key} = @0", "x"));
+                // The folds' and the checkpoint's reads in the folds' order: from a place, after one, and between two.
+                var from = Gate.ToString("D20");
+                foreach (var where in new[] { CheckpointAccumulator.FoldOrder + " >= @0", CheckpointAccumulator.FoldOrder + " > @0" })
+                    Assert.Matches("^INDEX (RANGE )?SCAN\\(FoldPlace ", Plan(db, coll, where, from));
+                var between = db.Execute($"EXPLAIN SELECT $ FROM {coll} WHERE {CheckpointAccumulator.FoldOrder} BETWEEN @0 AND @1",
+                    new BsonDocument { ["0"] = from, ["1"] = (Gate + 5).ToString("D20") }).ToList().Single()["index"]["mode"].AsString;
+                Assert.StartsWith("INDEX RANGE SCAN(FoldPlace BETWEEN", between);
             }
             foreach (var coll in new[] { CheckpointAccumulator.ElementsCollection, CheckpointAccumulator.FoldsCollection })
                 Assert.StartsWith("INDEX SEEK(_id =", Plan(DbContext.DB_BtcAttest, coll, "_id = @0", "x"));
@@ -859,6 +866,45 @@ namespace VerifiedXCore.Tests
                 results.Add(Run(store));
             }
             Assert.Single(results.Distinct());
+        }
+
+        /// <summary>
+        /// Two nodes that reached one state by different routes and so hold different commitments for the last checkpoint below
+        /// the fold height (one an upgraded node, the other rebuilt), and a vote on that checkpoint carried by a block, which
+        /// each counted against its own commitment there: the first commitment from the fold height depends on neither (it
+        /// chains from nothing, and hashes only the votes on checkpoints from the height), so they are the same, and so is the
+        /// next one.
+        /// </summary>
+        [Fact]
+        public void TwoNodesThatDifferBelowTheFoldHeight_AndAVoteCountedThere_GiveOneCommitmentFromIt()
+        {
+            Globals.CheckpointFoldHeight = Gate + 10;
+            var mine = Checkpoint(Gate).Commitment;
+            (string First, string Next) Run(bool upgraded)
+            {
+                Checkpoint(Gate);
+                var below = upgraded ? new string('e', 64) : mine;                               // the commitment this node holds there
+                if (upgraded)
+                    VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Db!.GetCollection<CheckpointCommitmentRow>(CheckpointCommitment.Collection)
+                        .Upsert(new CheckpointCommitmentRow { Height = Gate, Commitment = below, Previous = "", LastModifiedHeight = Gate + 1 });
+                var voter = "xVoter01";
+                VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Db!.GetCollection<FinalityVoteRow>(Finality.VotesCollection).Insert(new FinalityVoteRow
+                {
+                    Id = $"{FinalityVote.EpochOf(Gate)}|{voter}", Voter = voter, SourceEpoch = FinalityVote.EpochOf(Gate) - 1, SourceHash = "src",
+                    TargetEpoch = FinalityVote.EpochOf(Gate), TargetHash = "tgt", Commitment = mine, Text = "vote", Signature = "sig",
+                    Counted = below == mine, IncludedAtHeight = Gate + 3, LastModifiedHeight = Gate + 3,
+                });
+                for (var b = 1; b <= 9; b++) At(Gate + b, () => { var a = Account($"xA{b:D3}"); a.Balance += 1M; StateData.GetAccountStateTrei().UpdateSafe(a); });
+                var first = Checkpoint(Gate + 10);
+                At(Gate + 12, () => { var a = Account("xA012"); a.Balance += 1M; StateData.GetAccountStateTrei().UpdateSafe(a); });
+                for (var b = 11; b <= 19; b++) Start(Gate + b);
+                return (first.Commitment, Checkpoint(Gate + 20).Commitment);
+            }
+            Fresh();
+            var rebuilt = Run(upgraded: false);
+            Fresh();
+            var upgradedNode = Run(upgraded: true);
+            Assert.Equal(rebuilt, upgradedNode);
         }
 
         /// <summary>

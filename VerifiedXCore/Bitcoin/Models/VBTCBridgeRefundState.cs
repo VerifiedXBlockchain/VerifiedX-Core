@@ -120,7 +120,7 @@ namespace VerifiedXCore.Bitcoin.Models
             {
                 var c = GetCollection();
                 if (c.FindById(refund.RefundId) != null) return false;
-                refund.LastModifiedHeight = StateWriteContext.StampHeight;
+                refund.LastModifiedHeight = StateWriteContext.WriteHeight;
                 c.Insert(refund);
                 return true;
             }

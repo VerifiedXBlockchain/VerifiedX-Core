@@ -241,7 +241,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     var stale = headers.FindById(h);
                     if (stale == null || !stale.Active) continue;
                     stale.Active = false;
-                    stale.LastModifiedHeight = StateWriteContext.StampHeight;
+                    stale.LastModifiedHeight = StateWriteContext.WriteHeight;
                     headers.Update(stale);
                 }
             }
@@ -417,7 +417,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var stale = headers.FindById(h);
                 if (stale == null || !stale.Active) continue;
                 stale.Active = false;
-                stale.LastModifiedHeight = StateWriteContext.StampHeight;
+                stale.LastModifiedHeight = StateWriteContext.WriteHeight;
                 headers.Update(stale);
             }
 

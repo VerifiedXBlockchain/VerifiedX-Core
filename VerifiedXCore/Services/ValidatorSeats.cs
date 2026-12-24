@@ -293,7 +293,7 @@ namespace VerifiedXCore.Services
 
         private static void Save(ValidatorSeatRow row, LiteDatabase? db)
         {
-            row.LastModifiedHeight = StateWriteContext.StampHeight;
+            row.LastModifiedHeight = StateWriteContext.WriteHeight;
             Rows(db).Upsert(row);
         }
 
@@ -631,7 +631,7 @@ namespace VerifiedXCore.Services
             // once, outside the pace (0 below Globals.SlashBurnHeight): previous - LeavesAt(n) + new seats - ejected.
             var counted = rows.Count(InReference);
             var reference = Math.Max(counted, (SetInForceAt(height, db)?.Reference ?? 0) - LeavesAt(n) + newSeats - ejected);
-            Sets(db).Upsert(new SeatSetRow { ChangePointHeight = height, Members = members, Reference = reference, LastModifiedHeight = StateWriteContext.StampHeight });
+            Sets(db).Upsert(new SeatSetRow { ChangePointHeight = height, Members = members, Reference = reference, LastModifiedHeight = StateWriteContext.WriteHeight });
         }
 
         /// <summary>

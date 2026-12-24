@@ -86,12 +86,21 @@ namespace VerifiedXCore.Services
             Rows(db).Upsert(new CheckpointCommitmentRow
             {
                 Height = checkpoint, Commitment = commitment, Previous = previous, Rows = rows,
-                LastModifiedHeight = StateWriteContext.StampHeight,
+                LastModifiedHeight = StateWriteContext.WriteHeight,
             });
             // From the format that hashes live votes only, the others are read by nothing: they go, so the votes kept stay
             // bounded by the seats and the epochs a rule reads, not by every vote ever carried.
             if (checkpoint >= Globals.CommitmentFormatV3Height)
                 Finality.PruneVotesBelow(Finality.LiveVoteFloor(checkpoint, db), db);
+        }
+
+        /// <summary>The lowest target epoch of the votes a commitment hashes (see ComposeV4).</summary>
+        private static long VoteFloor(long checkpoint, LiteDatabase db)
+        {
+            var floor = Finality.LiveVoteFloor(checkpoint, db);
+            if (checkpoint < Globals.CheckpointFoldHeight || Globals.FinalityEpochBlocks <= 0) return floor;
+            var first = (Globals.CheckpointFoldHeight + Globals.FinalityEpochBlocks - 1) / Globals.FinalityEpochBlocks;   // the first checkpoint's epoch from it
+            return Math.Max(floor, first);
         }
 
         /// <summary>
@@ -168,6 +177,9 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// From Globals.CommitmentAccumulatorHeight: the domain, the checkpoint, <paramref name="previous"/>, the kept collections'
         /// set hash and element count, then each collection hashed whole (CheckpointAccumulator.WholeTags) as below the height.
+        /// From Globals.CheckpointFoldHeight the votes hashed are those that target a checkpoint from that height on: a vote
+        /// on an earlier checkpoint was counted against this node's commitment there, which nodes that reached one state by
+        /// different routes may hold differently (see FormatHeights), so its Counted field would carry that into the new chain.
         /// </summary>
         private static (string Commitment, int Rows) ComposeV4(long checkpoint, string previous, (string Digest, long Count) kept)
         {
@@ -184,7 +196,7 @@ namespace VerifiedXCore.Services
                 var db = sourceDb() ?? throw new NodeStateFaultException($"the state database of '{tag}' is not open, so checkpoint {checkpoint}'s commitment cannot be computed");
                 var defaults = DefaultFields(tag, db);
                 var source = tag == "fnvotes"
-                    ? db.GetCollection(coll).Find(Query.GTE(nameof(FinalityVoteRow.TargetEpoch), Finality.LiveVoteFloor(checkpoint, db)))
+                    ? db.GetCollection(coll).Find(Query.GTE(nameof(FinalityVoteRow.TargetEpoch), VoteFloor(checkpoint, db)))
                     : db.GetCollection(coll).FindAll();
                 Add(tag);
                 foreach (var (key, row) in source.Select(doc => (Key: Canonical(doc["_id"]), Row: CanonicalRow(doc, dropId: false, defaults, PathFieldsOf(tag))))

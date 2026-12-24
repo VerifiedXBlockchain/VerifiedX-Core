@@ -92,7 +92,7 @@ namespace VerifiedXCore.Bitcoin.Models
         private static bool Write(ILiteCollection<VBTCBridgeLockState> col, VBTCBridgeLockState rec, bool insert = false)
         {
             var before = !insert && VerifiedXCore.Bitcoin.Attestation.VaultFigures.Built() ? col.FindById(rec.LockId) : null;
-            rec.LastModifiedHeight = StateWriteContext.StampHeight; // the snapshot copies the rows changed since a slot's height
+            rec.LastModifiedHeight = StateWriteContext.WriteHeight; // the snapshot copies the rows changed since a slot's height
             try
             {
                 var written = insert ? col.Insert(rec) != null : col.Update(rec);
