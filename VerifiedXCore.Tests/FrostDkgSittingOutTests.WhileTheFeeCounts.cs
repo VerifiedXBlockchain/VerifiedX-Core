@@ -104,11 +104,12 @@ namespace VerifiedXCore.Tests
                 return Task.FromResult(attempt);
             }
 
-            public Task<FrostMPCService.FrostDkgRun> Create()
+            /// <summary>Runs the creation; <paramref name="signed"/>: with as many attempts as a web wallet's owner signed.</summary>
+            public Task<FrostMPCService.FrostDkgRun> Create(int? signed = null)
             {
                 FrostMPCService.AttemptRunnerForTests = Run;
                 FrostMPCService.PlacesHeldForTests = held => Held.Add(held.Select(v => v.ValidatorAddress).ToHashSet(StringComparer.Ordinal));
-                return FrostMPCService.CoordinateDKGCeremony("c", "xOwner", All, 51, participantShortfall: k => k >= Needed ? null : $"Only {k} of the {Needed} needed",
+                return FrostMPCService.CoordinateDKGCeremony("c", "xOwner", All, 51, preSignedAuths: signed is { } count ? Delegated(count) : null, participantShortfall: k => k >= Needed ? null : $"Only {k} of the {Needed} needed",
                     payPriorityFee: () =>
                     {
                         Paid++;
@@ -227,6 +228,30 @@ namespace VerifiedXCore.Tests
             Assert.Equal((35, 1, true), (run.Attempts, network.Paid, run.Result!.ParticipantAddresses.Contains(full)));
             Assert.Equal(new[] { 33 }, Enumerable.Range(0, run.Attempts).Where(i => network.Asked[i].Contains(known)));
             Assert.Equal((false, true), (network.Asked[33].Contains(full), network.Held[33].Contains(full)));
+        }
+
+        /// <summary>
+        /// Where the attempts are few, no more of those that stayed full come back than the floor needs: each in its turn. One of them is full for good,
+        /// and asked alone it would take all the attempts that the other completes the creation in.
+        /// </summary>
+        [Theory]
+        [InlineData(20, 6)]
+        [InlineData(40, 7)]
+        [InlineData(40, 8)]
+        [InlineData(162, 18)]
+        [InlineData(512, 54)]
+        public async Task WhereTheAttemptsAreFew_ThoseThatStayFull_TakeTurns(int n, int signed)
+        {
+            using var network = new Timed(n, slow: 0);
+            var spare = n - network.Needed;
+            network.NoRoomIn[network.All[0].ValidatorAddress] = new[] { 1, 2 };                       // dropped by the time the fee is paid
+            network.NoRoomIn[network.All[1].ValidatorAddress] = new[] { 1 };                          // the fee waits for it
+            network.NoRoomIn[network.All[2].ValidatorAddress] = Enumerable.Range(3, 64).ToArray();
+            foreach (var v in network.All.TakeLast(spare)) network.Silent.Add(v.ValidatorAddress);
+            network.Silent.Remove(network.All[^1].ValidatorAddress);
+            var run = await network.Create(signed);
+            Assert.True(run.Result != null, $"{run.Error} after {run.Attempts} attempts");
+            Assert.Equal((network.Needed, 1), (run.Result!.ParticipantAddresses.Count, network.Paid));
         }
 
         /// <summary>
