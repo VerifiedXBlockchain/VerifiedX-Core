@@ -732,7 +732,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var col = (db ?? Db).GetCollection<VaultCoinRow>(Coins);
             var found = new Dictionary<string, VaultCoinRow>(StringComparer.OrdinalIgnoreCase);
             foreach (var some in outpoints.Where(o => !string.IsNullOrEmpty(o)).Select(o => o.ToLowerInvariant()).Distinct(StringComparer.Ordinal).Chunk(1_000))
-                foreach (var coin in col.Find(LiteDB.Query.In("_id", some.Select(o => new BsonValue(o)))))
+                foreach (var coin in col.Find(DbQuery.In("_id", some.Select(o => new BsonValue(o)))))
                     found[coin.Outpoint] = coin;
             return found;
         }
@@ -781,7 +781,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var col = (db ?? Db).GetCollection<VaultCoinRow>(Coins);
             var last = (9_000_000_000_000_000_000 - Math.Max(1, fromSats)).ToString("D19", System.Globalization.CultureInfo.InvariantCulture);
             IEnumerable<VaultCoinRow> Of(string key, string? script) =>
-                col.Find(LiteDB.Query.Between(FreeCoinsLargestIndexExpression, key + "|", key + "|" + last + "|" + new string('9', 20)))
+                col.Find(DbQuery.Between(FreeCoinsLargestIndexExpression, key + "|", key + "|" + last + "|" + new string('9', 20)))
                     .Where(c => c.Status == VaultCoinStatus.Unspent && c.ValueSats >= fromSats && c.SmartContractUID == scUID && string.Equals(c.ScriptHex, script, StringComparison.Ordinal));
             var found = Of(scriptHex.Length <= 200 ? scriptHex : "|long", scriptHex);
             if (withScriptless) found = found.Concat(Of(scUID.Length <= 200 ? "?" + scUID : "?|long", null));
@@ -813,7 +813,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 // whose key the database takes for this one is passed over and not counted.
                 for (long limit = Math.Max(want, 4); ; limit = limit <= most && limit * 8 > most ? most + 1L : limit * 8)
                 {
-                    var rows = col.Query().Where(LiteDB.Query.Between(expression, key + "|" + start, key + "|" + new string('9', 20)))
+                    var rows = col.Query().Where(DbQuery.Between(expression, key + "|" + start, key + "|" + new string('9', 20)))
                         .OrderBy(BsonExpression.Create(expression)).Limit((int)Math.Min(limit, int.MaxValue)).ToList();
                     foreach (var coin in rows.Skip(seen))
                     {
@@ -944,7 +944,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // One range on the indexed field: the rows with nothing waiting (0, nearly all of them) are never read.
             bitcoinHeight < 1 ? new List<VaultWithdrawalRow>()
                 : (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals)
-                    .Find(LiteDB.Query.Between(nameof(VaultWithdrawalRow.ShareReturnDueBitcoinHeight), 1L, bitcoinHeight)).ToList();
+                    .Find(DbQuery.Between(nameof(VaultWithdrawalRow.ShareReturnDueBitcoinHeight), 1L, bitcoinHeight)).ToList();
 
         public static void AddSweepFee(string scUID, long sats, LiteDatabase? db = null)
         {
@@ -1032,8 +1032,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (string.IsNullOrEmpty(scUID)) return col.Find(x => x.SmartContractUID == scUID && x.State == state).ToList();
             var collation = d.Collation;
             // A row without a UID is stored without the field, and never equalled a UID asked for.
-            return col.Find(LiteDB.Query.EQ(VaultStateIndexExpression, scUID + "|" + state))
-                .Concat(col.Find(LiteDB.Query.EQ(VaultStateIndexExpression, scUID)))
+            return col.Find(DbQuery.EQ(VaultStateIndexExpression, scUID + "|" + state))
+                .Concat(col.Find(DbQuery.EQ(VaultStateIndexExpression, scUID)))
                 .Where(x => x.State == state && !string.IsNullOrEmpty(x.SmartContractUID) && collation.Compare(x.SmartContractUID, scUID) == 0)
                 .GroupBy(x => x.Ref, StringComparer.Ordinal).Select(g => g.First())
                 .ToList();
@@ -1059,8 +1059,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var collation = d.Collation;
             var col = d.GetCollection<VaultWithdrawalRow>(Withdrawals);
             var candidates = string.IsNullOrEmpty(scUID) || scUID.Length > 200
-                ? col.Find(LiteDB.Query.GT(nameof(VaultWithdrawalRow.ShareReturnDueBitcoinHeight), 0L))
-                : col.Find(LiteDB.Query.EQ(OwedShareIndexExpression, scUID)).Concat(col.Find(LiteDB.Query.EQ(OwedShareIndexExpression, "|long")));
+                ? col.Find(DbQuery.GT(nameof(VaultWithdrawalRow.ShareReturnDueBitcoinHeight), 0L))
+                : col.Find(DbQuery.EQ(OwedShareIndexExpression, scUID)).Concat(col.Find(DbQuery.EQ(OwedShareIndexExpression, "|long")));
             return candidates
                 .GroupBy(x => x.Ref, StringComparer.Ordinal).Select(g => g.First())
                 .Where(x => x.ShareReturnDueBitcoinHeight > 0 && x.State == VaultWithdrawalState.Settled && x.ShareReturnSats > 0 && x.ShareReturnedAtVfxHeight == 0
@@ -1080,7 +1080,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// no other row is loaded. The same rows whether or not this node's index exists.
         /// </summary>
         public static List<VaultWithdrawalRow> WithdrawalsHeldByPinBudget(LiteDatabase? db = null) =>
-            (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals).Find(LiteDB.Query.EQ(PinBudgetHeldIndexExpression, "held"))
+            (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals).Find(DbQuery.EQ(PinBudgetHeldIndexExpression, "held"))
                 .Where(x => x.State == VaultWithdrawalState.Waiting && x.WaitingReason == BtcWithdrawals.PinBudgetWaitingReason)
                 .GroupBy(x => x.Ref, StringComparer.Ordinal).Select(g => g.First())
                 .ToList();
@@ -1100,8 +1100,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         internal static List<VaultWithdrawalRow> WithdrawalsWithCoinsToNote(int most, LiteDatabase? db = null)
         {
             var col = (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals);
-            var due = col.Query().Where(LiteDB.Query.GTE(CoinsToNoteIndexExpression, 0L)).OrderBy(BsonExpression.Create(CoinsToNoteIndexExpression)).Limit(most).ToList();
-            if (due.Count == most) due.AddRange(col.Find(LiteDB.Query.EQ(CoinsToNoteIndexExpression, due[^1].RequestVfxHeight)));
+            var due = col.Query().Where(DbQuery.GTE(CoinsToNoteIndexExpression, 0L)).OrderBy(BsonExpression.Create(CoinsToNoteIndexExpression)).Limit(most).ToList();
+            if (due.Count == most) due.AddRange(col.Find(DbQuery.EQ(CoinsToNoteIndexExpression, due[^1].RequestVfxHeight)));
             return due.Where(x => x.State == VaultWithdrawalState.Pinned && x.CoinSats == null)
                 .GroupBy(x => x.Ref, StringComparer.Ordinal).Select(g => g.First())
                 .OrderBy(x => x.RequestVfxHeight).ThenBy(x => x.Ref, StringComparer.Ordinal).ToList();
@@ -1169,8 +1169,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             static string To(string vault) => vault + "|" + new string('9', 20);
             var from = scUID + "|" + aboveHeight.ToString("D19", System.Globalization.CultureInfo.InvariantCulture);
             var fromLong = "|long|" + aboveHeight.ToString("D19", System.Globalization.CultureInfo.InvariantCulture);
-            return col.Find(LiteDB.Query.Between(CoinVaultCreatedIndexExpression, from, To(scUID)))
-                .Concat(col.Find(LiteDB.Query.Between(CoinVaultCreatedIndexExpression, fromLong, To("|long"))))
+            return col.Find(DbQuery.Between(CoinVaultCreatedIndexExpression, from, To(scUID)))
+                .Concat(col.Find(DbQuery.Between(CoinVaultCreatedIndexExpression, fromLong, To("|long"))))
                 .GroupBy(c => c.Outpoint, StringComparer.Ordinal).Select(g => g.First())
                 .Where(c => c.CreatedInHeight > aboveHeight && string.Equals(c.SmartContractUID, scUID, StringComparison.Ordinal))
                 .ToList();
@@ -1204,8 +1204,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // applied below, row by row.
             static string From(string vault, long height) => height <= 0 ? vault + "|" : vault + "|" + (height - 1).ToString("D19", System.Globalization.CultureInfo.InvariantCulture);
             static string To(string vault) => vault + "|" + new string('9', 20);
-            return col.Find(LiteDB.Query.Between(PaymentSeenIndexExpression, From(scUID, seenFrom), To(scUID)))
-                .Concat(col.Find(LiteDB.Query.Between(PaymentSeenIndexExpression, From("|long", seenFrom), To("|long"))))
+            return col.Find(DbQuery.Between(PaymentSeenIndexExpression, From(scUID, seenFrom), To(scUID)))
+                .Concat(col.Find(DbQuery.Between(PaymentSeenIndexExpression, From("|long", seenFrom), To("|long"))))
                 .GroupBy(x => x.Id, StringComparer.Ordinal).Select(g => g.First())
                 .Where(x => x.SeenAtVfxHeight >= seenFrom && !string.IsNullOrEmpty(x.SmartContractUID) && collation.Compare(x.SmartContractUID, scUID) == 0)
                 .ToList();
