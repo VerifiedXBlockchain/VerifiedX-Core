@@ -976,7 +976,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public async Task KeptPaymentsKeptInMemory_AreReadAgainAfterARollbackOrAWipe()
+        public async Task KeptPaymentsKeptInMemory_AreReadAgainAfterARollbackARestoreOrAWipe()
         {
             await Start();
             var vault = await CreateVault(Tip + 1, keyHolders: Signers);
@@ -998,6 +998,17 @@ namespace VerifiedXCore.Tests
             VerifiedXCore.Data.DbContext.Rollback("test", "a block's writes taken back");
             Assert.Null(ClaimOf(KeptPaymentsCache.SeenSince(vault.Uid, from, Tip + 1, null)));
             Assert.Null(BtcAttestStore.PaymentsOf(vault.Uid).Single().ClaimedByRef);
+            // A snapshot restore, as the node makes one (SnapshotRestoreUtility: the chain's state wiped, then the slot copied back): a
+            // claim written after the snapshot is gone from what is kept too.
+            await VerifiedXCore.Services.StateSnapshotService.UpdateCycleAsync(Tip);
+            var slot = VerifiedXCore.Services.StateSnapshotService.GetSlots().First(x => x.Height == Tip);
+            var later = BtcAttestStore.PaymentsOf(vault.Uid).Single();
+            later.ClaimedByRef = "after-the-snapshot";
+            BtcAttestStore.SavePayment(later);
+            Assert.Equal("after-the-snapshot", ClaimOf(KeptPaymentsCache.SeenSince(vault.Uid, from, Tip + 1, null)));
+            VerifiedXCore.Utilities.BlockRollbackUtility.WipeChainDerivedState();
+            Assert.True(VerifiedXCore.Services.StateSnapshotService.RestoreSlotToLive(slot.SlotId));
+            Assert.Null(ClaimOf(KeptPaymentsCache.SeenSince(vault.Uid, from, Tip + 1, null)));
             // And a wipe.
             await MineAndReport(Pay(vault.Script, 200_000));
             await MineAndReport(BtcAttestStore.FreeCoinsOf(vault.Uid).Select(c => PaysTheAddress(c, vault.Script, 10_000)).ToArray());
