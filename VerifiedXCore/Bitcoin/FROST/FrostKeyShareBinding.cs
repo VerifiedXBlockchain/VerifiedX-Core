@@ -1,5 +1,6 @@
 using VerifiedXCore.Bitcoin.FROST.Models;
 using VerifiedXCore.Bitcoin.Services;
+using VerifiedXCore.Data;
 using VerifiedXCore.Models;
 using VerifiedXCore.Utilities;
 
@@ -304,13 +305,14 @@ namespace VerifiedXCore.Bitcoin.FROST
                     await Task.Delay(pollMilliseconds, cancellationToken).ConfigureAwait(false);
                 if (Interlocked.Exchange(ref _ran, 1) == 1)
                     return null;
-                BindResult result;
-                for (var waits = 0; (result = BindSessionShares()).ContractsNotReadYet; waits++)
+                BindResult? result = null;
+                // Each try inside DbBackgroundWork, so closing the stores waits for it; one that was not let in is made again.
+                for (var waits = 0; !DbBackgroundWork.Run(() => result = BindSessionShares()) || result!.ContractsNotReadYet; waits++)
                 {
-                    if (waits == 0) LogUtility.Log($"[FROST KeyStore] Session-id key shares are bound once every contract on chain has been looked at: {string.Join("; ", result.Notes)}", "FrostKeyShareBinding.RunOnceWhenSyncedAsync()");
+                    if (waits == 0) LogUtility.Log($"[FROST KeyStore] Session-id key shares are bound once every contract on chain has been looked at: {string.Join("; ", result?.Notes ?? new())}", "FrostKeyShareBinding.RunOnceWhenSyncedAsync()");
                     await Task.Delay(pollMilliseconds, cancellationToken).ConfigureAwait(false);
                 }
-                LogVerdict();
+                DbBackgroundWork.Run(LogVerdict);
                 return result;
             }
             catch (OperationCanceledException) { return null; }

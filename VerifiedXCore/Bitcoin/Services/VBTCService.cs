@@ -834,7 +834,8 @@ namespace VerifiedXCore.Bitcoin.Services
         /// record), or when no server answers the last known value with Stale set. A failed lookup used to be shown,
         /// and saved, as zero.
         /// </summary>
-        public static async Task<(decimal Balance, bool Stale)> GetDepositBalanceForDisplay(string depositAddress, VBTCContractV2? local, string? scUID = null)
+        /// <param name="share">For a pass over vaults: its share, in which the wait for a Bitcoin server does not count.</param>
+        public static async Task<(decimal Balance, bool Stale)> GetDepositBalanceForDisplay(string depositAddress, VBTCContractV2? local, string? scUID = null, VBTCChainView.PassShare? share = null)
         {
             // A vault the chain watches: what is shown is what consensus counts, the vault's attested coins. No
             // Electrum server is asked, and the figure is never stale (it is the chain's own).
@@ -849,7 +850,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 return (attested, false);
             }
 
-            var answer = await DepositBalanceLookup.GetConfirmedBalanceAsync(depositAddress);
+            var asked = DepositBalanceLookup.GetConfirmedBalanceAsync(depositAddress);
+            var answer = await (share?.NotCounting(asked) ?? asked);
             if (!answer.Answered)
                 return (DepositBalanceLookup.LastKnownBalance(depositAddress) ?? local?.Balance ?? 0M, true);
 

@@ -181,7 +181,6 @@ namespace VerifiedXCore.Bitcoin.FROST
                     one = true;
                 }
                 // Those that failed: at once while there is no answer without them, the others when they are due.
-                bool Due() => _failed.TryPeek(out _, out var due) && due <= ClockMs();
                 while (Due() && (_holdingUp > 0 || !resting) && Another())
                 {
                     TryAgain(_failed.Dequeue());
@@ -193,6 +192,9 @@ namespace VerifiedXCore.Bitcoin.FROST
             }
             finally { if (_more) _restUntil = Math.Max(_restUntil, ClockMs() + RestFactor * (ClockMs() - from)); }
         }
+
+        /// <summary>The time of a later try of a contract that failed has come.</summary>
+        private static bool Due() => _failed.TryPeek(out _, out var due) && due <= ClockMs();
 
         private static void TryAgain((string ScUid, int Tries, bool HoldsUp) contract)
         {
@@ -231,7 +233,8 @@ namespace VerifiedXCore.Bitcoin.FROST
         }
 
         /// <summary>
-        /// Goes on with what a question began (<see cref="Read"/>) until every contract has been looked at, a step at a time with its rest.
+        /// Goes on with what a question began (<see cref="Read"/>) until every contract has been looked at, a step at a time with its rest,
+        /// and then tries those that failed again as their times come: a question has time for a few of them only.
         /// A node nobody asks (it holds no key share) reads nothing.
         /// </summary>
         public static async Task KeepReadingAsync(CancellationToken cancellationToken = default)
@@ -239,15 +242,16 @@ namespace VerifiedXCore.Bitcoin.FROST
             while (!cancellationToken.IsCancellationRequested)
             {
                 var wait = 5_000L;
-                if (Volatile.Read(ref _more))
+                try
                 {
-                    try
+                    DbBackgroundWork.Run(() => // (all that is read of the stores: closing them waits for it)
                     {
-                        DbBackgroundWork.Run(() => { try { Read(); } catch (NotReadYetException) { } });
+                        lock (Gate) if (!_more && !Due()) return;
+                        try { Read(); } catch (NotReadYetException) { }
                         if (Volatile.Read(ref _more) && !StateIsPartial()) wait = Math.Clamp(Volatile.Read(ref _restUntil) - ClockMs(), StepMs, wait);
-                    }
-                    catch (Exception ex) { ErrorLogUtility.LogError($"The vaults' group keys could not be read: {ex.Message}", "VaultKeyDirectory.KeepReadingAsync()"); }
+                    });
                 }
+                catch (Exception ex) { ErrorLogUtility.LogError($"The vaults' group keys could not be read: {ex.Message}", "VaultKeyDirectory.KeepReadingAsync()"); }
                 try { await Task.Delay((int)wait, cancellationToken); } catch (OperationCanceledException) { return; }
             }
         }

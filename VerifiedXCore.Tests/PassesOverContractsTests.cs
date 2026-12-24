@@ -605,6 +605,30 @@ namespace VerifiedXCore.Tests
             Assert.True((await VBTCService.BuildWithdrawalAllocationPlan(owner, 15M)).Ok);
         }
 
+        /// <summary>Of a vault's balance only the wait for a Bitcoin server is left out: that this node then writes it to its own record of the vault counts.</summary>
+        [Fact]
+        public async Task WhatABalanceAnswerWritesOnceAServerAnswered_CountsInItsShare()
+        {
+            await Start();
+            var owner = Casters[2].Address;
+            var vaults = Enumerable.Range(0, 15).Select(_ => StoredVault(owner)).ToList();
+            foreach (var vault in vaults) VBTCContractV2.GetDb().Insert(new VBTCContractV2 { SmartContractUID = vault, OwnerAddress = owner, DepositAddress = "bc1q" + vault[..32].PadLeft(38, '4') });
+            for (var (complete, asks) = (false, 0); !complete; Assert.True(++asks < 20)) VBTCChainView.VaultsFor(owner, out complete);
+            DbContext.DB_vBTC = WatchedStore.InPlaceOf(DbContext.DB_vBTC, DbContext.RSRV_DB_VBTC, (call, collection) =>
+            {
+                if ((call, collection) == ("Update", DbContext.RSRV_VBTC_V2_CONTRACTS)) Interlocked.Add(ref _now, VBTCChainView.PassShare.MostMsItsVaults / 10);
+            });
+            using var server = new FakeElectrum(("a", true, 1M));
+            var answer = DepositBalanceLookup.QueryServer;
+            DepositBalanceLookup.QueryServer = async (s, address) => { await Task.Delay(5); Interlocked.Add(ref _now, 2_000); return await answer(s, address); };
+            var first = await Balances(owner);
+            Assert.Equal((10, false), (Listed(first).Count, (bool)first["Complete"]!));
+            var rest = await Balances(owner, (string)first["Next"]!);
+            Assert.True((bool)rest["Complete"]!);
+            Assert.Equal(vaults.OrderBy(u => u, StringComparer.Ordinal), Listed(first).Concat(Listed(rest)));
+            Assert.All(vaults, vault => Assert.Equal(1M, VBTCContractV2.GetContract(vault)!.Balance));
+        }
+
         /// <summary>
         /// What this node does itself for each vault once a server answered is part of a plan's time, so the same plan goes over the same
         /// vaults whether the servers are asked or their answers are kept; and it reads the bridge exits once, not for every vault.
@@ -1021,6 +1045,72 @@ namespace VerifiedXCore.Tests
             stop.Cancel();
             await reading;
             Assert.Empty(FrostKeyShareBinding.VaultsCarrying(Key('7')));
+        }
+
+        /// <summary>Once every contract was looked at, those whose code failed are tried again as their times come, asked or not: a question alone has time for a few.</summary>
+        [Fact]
+        public async Task CodeThatFailed_IsTriedAgainWithNobodyAsking()
+        {
+            await Start();
+            var vault = StoredVault(Casters[0].Address, groupKey: Key('7'));
+            var body = BodyOf(vault);
+            _failing.Add(body);
+            Share(Key('7'));
+            AskUntilAllAreRead();
+            Assert.Equal(VaultKeyDirectory.TriesAtOnce, _reads[body]);
+            await GoesOnByItself(() => false, 300);
+            Assert.Equal(VaultKeyDirectory.TriesAtOnce, _reads[body]);                 // not before its time
+            lock (_failing) _failing.Clear();                                          // the fault has passed
+            Interlocked.Add(ref _now, 60_001);
+            await GoesOnByItself(() => _reads[body] > VaultKeyDirectory.TriesAtOnce, 30_000);
+            var before = Reads;
+            Assert.Equal(vault, Assert.Single(FrostKeyShareBinding.VaultsCarrying(Key('7'))));
+            Assert.Equal(before, Reads);                                               // known before it was asked for
+        }
+
+        private static async Task GoesOnByItself(Func<bool> until, int mostMs)
+        {
+            using var stop = new CancellationTokenSource(mostMs);
+            var reading = Task.Run(() => VaultKeyDirectory.KeepReadingAsync(stop.Token));
+            while (!stop.IsCancellationRequested && !until()) await Task.Delay(20);
+            stop.Cancel();
+            await reading;
+        }
+
+        /// <summary>
+        /// A database closed under a read that nobody waits for ends the process later. So what runs by itself (the pass, and the binding
+        /// after a start) reads only where closing the databases waits for it.
+        /// </summary>
+        [Fact]
+        public async Task WhatRunsByItself_ReadsOnlyWhereACloseWaitsForIt()
+        {
+            await Start();
+            for (var i = 0; i < 6; i++) StoredVault(Casters[0].Address);
+            // (Not saved as a ceremony does, and of no vault's key: either would send a backup, which reads by itself and which nobody waits for.)
+            DbContext.DB_vBTC.GetCollection<FrostValidatorKeyStore>("rsrv_frost_validator_keys").Insert(new FrostValidatorKeyStore { SmartContractUID = Guid.NewGuid().ToString(), ValidatorAddress = Me, KeyPackage = "share", PubkeyPackage = "p", GroupPublicKey = Key('9') });
+            var (byItself, waitedFor, others) = (new AsyncLocal<bool>(), new ConcurrentBag<string>(), new ConcurrentBag<string>());
+            void Called(string call, string? collection) { if (byItself.Value && call == "Query") (DbBackgroundWork.InsideForTests > 0 ? waitedFor : others).Add(collection!); }
+            DbContext.DB_AccountStateTrei = WatchedStore.InPlaceOf(DbContext.DB_AccountStateTrei, DbContext.RSRV_DB_ASTATE_TREI, Called);
+            DbContext.DB_SmartContractStateTrei = WatchedStore.InPlaceOf(DbContext.DB_SmartContractStateTrei, DbContext.RSRV_DB_SCSTATE_TREI, Called);
+            VaultKeyDirectory.ClockMs = () => Interlocked.Add(ref _now, 100);           // a contract or two a step
+            Globals.IsChainSynced = true;
+            using var stop = new CancellationTokenSource(60_000);
+            var result = await ByItself(() => FrostKeyShareBinding.RunOnceWhenSyncedAsync(stop.Token, pollMilliseconds: 1));
+            Assert.Equal((1, false), (result!.NoVault, result.ContractsNotReadYet));
+            Assert.Contains(DbContext.RSRV_SCSTATE_TREI, waitedFor);
+
+            FrostKeyShareBinding.ResetForTests();
+            waitedFor.Clear();
+            Assert.Throws<VaultKeyDirectory.NotReadYetException>(() => FrostKeyShareBinding.VaultsCarrying(Key('7')));
+            var reading = ByItself(async () => { await VaultKeyDirectory.KeepReadingAsync(stop.Token); return 0; });
+            while (!stop.IsCancellationRequested && waitedFor.Count(c => c == DbContext.RSRV_SCSTATE_TREI) < 2) await Task.Delay(20); // two steps, and the rests between
+            Assert.False(stop.IsCancellationRequested);
+            stop.Cancel();
+            await reading;
+            Assert.Contains("state_trei_status", waitedFor);
+
+            Task<R> ByItself<R>(Func<Task<R>> work) => Task.Run(() => { byItself.Value = true; return work(); });
+            Assert.Empty(others);
         }
 
         [Fact]

@@ -4997,7 +4997,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
 
                         if (isOwner && !string.IsNullOrEmpty(depositAddress))
                         {
-                            (depositBalance, depositStale) = await share.NotCounting(Services.VBTCService.GetDepositBalanceForDisplay(depositAddress, local, scUID));
+                            (depositBalance, depositStale) = await Services.VBTCService.GetDepositBalanceForDisplay(depositAddress, local, scUID, share);
                         }
 
                         decimal contractBalance = isOwner ? depositBalance + ledgerBalance : ledgerBalance;
