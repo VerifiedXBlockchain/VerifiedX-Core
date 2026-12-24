@@ -63,7 +63,7 @@ namespace VerifiedXCore.Tests
             Set("SeatPopulationHeight", Seats); Set("SeatAnchorHeight", 250L); Set("SeatAgeBlocks", 300L);
             Set("SeatChangePointBlocks", Day); Set("SeatSignOfLifeBlocks", 3 * Day); Set("SeatSuspendBlocks", 3 * Day); Set("SeatSuspendedExitBlocks", 28 * Day);
             foreach (var h in new[] { "TrustModelRepairHeight", "KeptSeatsHoldJoinsHeight", "BaseListReferenceRuleHeight", "CeremonyLivenessHeight", "ClockedReturnReferenceHeight",
-                         "OutageRowsBoundHeight", "SeatReturnsUnpacedHeight", "BaseBridgeV6Height", "SeatRolesHeight" }) Set(h, Seats);
+                         "ExitClockTimeAwayHeight", "OutageRowsBoundHeight", "SeatReturnsUnpacedHeight", "BaseBridgeV6Height", "SeatRolesHeight" }) Set(h, Seats);
             Globals.LastBlock = new Block { Height = 148 };
             BaseBridgeService.ContractAddress = Address;
             BaseBridgeService.BaseChainId = 8453;
@@ -417,6 +417,158 @@ namespace VerifiedXCore.Tests
             await Loops(honest, hours: 1);
             Assert.Empty(_contract.Calls);
             Assert.Equal(100, _contract.Validators.Count);
+            Assert.True(Independent(group));
+        }
+
+        /// <summary>
+        /// Two seats suspended together and back a day later are silent again four weeks on, for four days. The days they served in
+        /// between are no part of their exit time: they are suspended as they were the first time, still a seat each, and the list is
+        /// all the seats throughout. Below the height they are out at once, and the list goes on without them.
+        /// </summary>
+        [Theory]
+        [InlineData(67, 33, 0)]
+        [InlineData(7, 3, 0)]
+        [InlineData(7, 3, 20)]                                         // the height comes while their exit clocks run
+        [InlineData(7, 3, -1)]                                         // it does not come
+        public async Task SeatsSilentAgainWeeksLater_NeverLeaveTheList_FromTheHeight(int others, int inGroup, int fromDay)
+        {
+            var rule = fromDay >= 0;
+            Set("ExitClockTimeAwayHeight", rule ? Seats + fromDay * Day : long.MaxValue);
+            var (honest, group) = (New(others), New(inGroup));
+            await Start(_all.ToList());
+            var away = honest.Take(2).ToList();
+            var there = _all.Except(away).ToList();
+            for (var i = 0; i < 3; i++) await NextChangePoint(there);
+            Assert.All(away, v => Assert.Equal(SeatState.Suspended, Row(v).State));
+            for (var i = 0; i < 24; i++) await NextChangePoint(_all);
+            Assert.All(away, v => Assert.Equal(SeatState.Seat, Row(v).State));
+
+            var days = new List<string>();
+            for (var i = 0; i < 12; i++)
+            {
+                await OneDay(_all, group, i < 4 ? away : Array.Empty<V>(), OnlyWhatServes(group));
+                days.Add($"{Row(away[0]).State}, list {_contract.Validators.Count}, pending -{_contract.Remove.Count}");
+                if (rule) Assert.True(_contract.Validators.Count == _all.Count && _contract.Remove.Count == 0, string.Join("; ", days));
+            }
+            Assert.All(away, v => Assert.Equal(SeatState.Seat, Row(v).State));
+            Assert.Equal(_all.Count, P().Count);
+            Assert.Equal(rule, Independent(group));
+        }
+
+        /// <summary>
+        /// Two seats were suspended twice for a day, four weeks apart, before the height comes. What their exit clocks ran through
+        /// until then is not held against them: silent for four days once more, they are still seats and the list keeps them.
+        /// </summary>
+        [Fact]
+        public async Task SeatsAwayBeforeTheHeight_NeverLeaveTheListFromIt()
+        {
+            var (honest, group) = (New(7), New(3));
+            Set("ExitClockTimeAwayHeight", Seats + 31 * Day);
+            Set("SeatSuspendedExitBlocks", 29 * Day);
+            await Start(_all.ToList());
+            var away = honest.Take(2).ToList();
+            var there = _all.Except(away).ToList();
+            async Task Days(int until, List<V> live) { while (ValidatorSeats.ChangePointAtOrBelow(Tip) < Seats + until * Day) await NextChangePoint(live); }
+            await Days(3, there);
+            await Days(26, _all);
+            await Days(29, there);
+            Assert.All(away, v => Assert.Equal(SeatState.Suspended, Row(v).State));
+            await Days(47, _all);
+            Assert.All(away, v => Assert.Equal((SeatState.Seat, (long?)(Seats + 3 * Day)), (Row(v).State, Row(v).ExitClockFromHeight)));
+            for (var i = 0; i < 10; i++)
+            {
+                await OneDay(_all, group, i < 4 ? away : Array.Empty<V>(), OnlyWhatServes(group));
+                if (i is 2 or 3) Assert.All(away, v => Assert.Equal(SeatState.Suspended, Row(v).State));
+                Assert.Equal((_all.Count, 0), (_contract.Validators.Count, _contract.Remove.Count));
+            }
+            Assert.Equal(_all.Count, P().Count);
+            Assert.True(Independent(group));
+        }
+
+        /// <summary>
+        /// Three seats suspended a second time, four weeks after the first, all with a sign of life before the next change point: they
+        /// are back at it together, not queued as new seats that enter one at a time and are off the list until they do.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]                                            // below SeatReturnsUnpacedHeight they come back into P one at a time
+        public async Task SeatsBackAtOnceFromASecondSuspension_NeverLeaveTheList(bool returnsUnpaced)
+        {
+            if (!returnsUnpaced) Set("SeatReturnsUnpacedHeight", long.MaxValue);
+            var (honest, group) = (New(15), New(7));
+            await Start(_all.ToList());
+            var away = honest.Take(3).ToList();
+            var there = _all.Except(away).ToList();
+            for (var i = 0; i < 3; i++) await NextChangePoint(there);
+            for (var i = 0; i < 24; i++) await NextChangePoint(_all);
+            Assert.Equal(_all.Count, P().Count);
+
+            for (var i = 0; i < 3; i++) await OneDay(_all, group, away, OnlyWhatServes(group));
+            Assert.All(away, v => Assert.Equal(SeatState.Suspended, Row(v).State));
+            for (var i = 0; i < 8; i++)
+            {
+                await OneDay(_all, group, Array.Empty<V>(), OnlyWhatServes(group));
+                Assert.Equal((_all.Count, 0), (_contract.Validators.Count, _contract.Remove.Count));
+            }
+            Assert.Equal(_all.Count, P().Count);
+            Assert.True(Independent(group));
+        }
+
+        /// <summary>
+        /// Four seats past their exit clocks show life again and take turns to enter P. A removal by hand that names one of them is not
+        /// signed from its sign of life on, also while it waits its turn. One whose bond exits meanwhile is let go.
+        /// </summary>
+        [Fact]
+        public async Task SeatsThatWaitTheirTurn_AreKeptFromARemovalByHand()
+        {
+            var honest = New(15);
+            await Start(honest);
+            var away = honest.Take(4).ToList();
+            var there = honest.Skip(4).ToList();
+            for (var i = 0; i < 3; i++) await NextChangePoint(there);
+            for (var i = 0; i < 24; i++) await NextChangePoint(honest);
+            for (var i = 0; i < 4; i++) await NextChangePoint(there);
+            Assert.All(away, v => Assert.Equal(SeatState.Suspended, Row(v).State));
+            Assert.Empty(BaseSignerSetPolicy.KeptForRemovalV6At(Tip).Intersect(Bases(away)));
+            await Apply(Tip + 5, Life(honest));
+            Assert.Equal(4, BaseSignerSetPolicy.KeptForRemovalV6At(Tip).Intersect(Bases(away)).Count());
+            for (var waiting = 3; waiting >= 0; waiting--)
+            {
+                await NextChangePoint(honest);
+                Assert.Equal(waiting, away.Count(v => Row(v) is { State: SeatState.Queued, Returning: true }));
+                Assert.Equal(4, BaseSignerSetPolicy.KeptForRemovalV6At(Tip).Intersect(Bases(away)).Count());
+                if (waiting != 1) continue;
+                var last = away.Single(v => Row(v).State == SeatState.Queued);
+                var bonds = DbContext.DB_BtcAttest.GetCollection<ValidatorBondRow>(ValidatorBond.Collection);
+                var bond = ValidatorBond.Row(Row(last).Address)!;
+                bond.ExitHeight = Tip;
+                bonds.Update(bond);
+                Assert.Equal(Bases(away.Where(v => v != last)), BaseSignerSetPolicy.KeptForRemovalV6At(Tip).Intersect(Bases(away)).OrderBy(a => a, StringComparer.Ordinal));
+                bond.ExitHeight = 0;
+                bonds.Update(bond);
+            }
+        }
+
+        /// <summary>
+        /// Two thirds of the seats are away for a day and back, but enter P one a day (below SeatReturnsUnpacedHeight), so the last wait
+        /// longer than an exit time. They are there all along: a wait is no time away, and the list keeps them.
+        /// </summary>
+        [Fact]
+        public async Task SeatsThatWaitLongForTheirTurn_NeverLeaveTheList()
+        {
+            Set("SeatReturnsUnpacedHeight", long.MaxValue);
+            var (honest, group) = (New(35), New(16));
+            await Start(_all.ToList());
+            var there = _all.Except(honest.Take(33)).ToList();
+            for (var i = 0; i < 3; i++) await NextChangePoint(there);
+            Assert.Equal(18, P().Count);
+            for (var i = 0; i < 26; i++) await NextChangePoint(_all);
+            for (var i = 0; i < 8; i++)
+            {
+                await OneDay(_all, group, Array.Empty<V>(), OnlyWhatServes(group));
+                Assert.Equal((_all.Count, 0), (_contract.Validators.Count, _contract.Remove.Count));
+            }
+            Assert.Equal(_all.Count, P().Count);
             Assert.True(Independent(group));
         }
 
