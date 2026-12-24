@@ -465,7 +465,7 @@ namespace VerifiedXCore.Bitcoin.Services
             var vaults = pool.Select(l => l.SmartContractUID).Distinct(StringComparer.Ordinal).ToList();
             var cannotSignAt = new Attestation.BtcVaultKeys.CannotSignAt(height);
             var leftOut = vaults
-                .Where(c => Attestation.BtcLegacyFreeze.Active(height) && Attestation.BtcLegacyFreeze.IsLegacyVault(c)
+                .Where(c => Attestation.BtcLegacyFreeze.IsFrozen(c, height)
                     || destination != null && Attestation.BtcVaultLedger.CreditRefusal(SmartContractStateTrei.GetSmartContractState(c), destination) != null
                     || cannotSignAt.Refusal(c) != null)
                 .ToHashSet(StringComparer.Ordinal);
@@ -520,7 +520,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 return PlanCandidates(exitAmountBtc, excludeContractUIDs, pool, keep).FirstOrDefault(p => p != null);
 
             var contracts = pool.Select(l => l.SmartContractUID).Distinct(StringComparer.Ordinal).ToList();
-            var watched = contracts.Where(c => Attestation.BtcAttestBalance.IsAttestedVault(c)).ToHashSet(StringComparer.Ordinal);
+            // (One frozen for its code is passed over with the older ones: consensus refuses an exit that draws on it.)
+            var watched = contracts.Where(c => Attestation.BtcAttestBalance.IsAttestedVault(c) && !Attestation.BtcLegacyFreeze.IsFrozenForItsCode(c, height)).ToHashSet(StringComparer.Ordinal);
             var older = contracts.Where(c => !watched.Contains(c)).ToHashSet(StringComparer.Ordinal);
             var paidTo = new HashSet<string>(StringComparer.Ordinal);
             if (!string.IsNullOrWhiteSpace(btcDestination) && Attestation.BtcCanonicalWithdrawal.TryDestinationScript(btcDestination, out var script))

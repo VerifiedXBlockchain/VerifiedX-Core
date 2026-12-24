@@ -161,14 +161,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             if (vfxHeight < Globals.SharedCoinReplacementHeight) return null;
             var others = new SortedDictionary<string, List<VaultPin>>(StringComparer.Ordinal);
-            foreach (var outpoint in replacement.Inputs)
-            {
-                var coin = BtcAttestStore.Coin(outpoint, db);
-                if (coin == null) continue;
-                foreach (var holder in HoldersOf(coin, db))
-                    if (holder.Ref != row.Ref && !others.ContainsKey(holder.Ref))
+            // HoldersOf each coin, the withdrawal's own row passed over and every other's read once: a row of many coins was read
+            // again for each of them.
+            var rows = new Dictionary<string, VaultWithdrawalRow?>(StringComparer.Ordinal);
+            foreach (var coin in BtcAttestStore.CoinsAt(replacement.Inputs, db).Values)
+                foreach (var reference in RefsOn(coin))
+                {
+                    if (string.IsNullOrEmpty(reference) || reference == row.Ref || others.ContainsKey(reference)) continue;
+                    if (!rows.TryGetValue(reference, out var holder)) rows[reference] = holder = BtcAttestStore.Withdrawal(reference, db);
+                    if (holder is { State: VaultWithdrawalState.Pinned } && holder.Ref != row.Ref && holder.Pins.Any(p => !p.Dead && p.Inputs.Contains(coin.Outpoint)))
                         others[holder.Ref] = holder.Pins.Where(p => !p.Dead && p.Inputs.Any(replacement.Inputs.Contains)).ToList();
-            }
+                }
             if (others.Count == 0) return null;
 
             var theirs = others.Values.SelectMany(pins => pins).ToList();
