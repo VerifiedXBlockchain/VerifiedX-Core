@@ -315,7 +315,8 @@ namespace VerifiedXCore.Bitcoin.Services
         /// attempt spent on asking the latter once more is one the ceremony may lack in the end. For the same reason no more of them
         /// come back there than the floor needs, those that sat out last first (of those that stayed full, the ones not asked for longest).
         /// Where the attempts are enough, those that stayed full come back a few at a time too, as each of them may cost an attempt again:
-        /// the ones that had no room the fewest times since the fee was paid first, and of those the last to say so.
+        /// the ones that had no room the fewest times when they were asked again for the fee that was paid, and of those the last to say so.
+        /// While the ceremony waits for a place at another, they come back together.
         /// </summary>
         private enum DkgSitsOut
         {
@@ -365,7 +366,7 @@ namespace VerifiedXCore.Bitcoin.Services
         /// </summary>
         public static int MaxDkgAttempts(int spare) => Math.Max(LeastDkgAttempts, 3 * Math.Min(spare, MostToSpare) + 12);
 
-        /// <summary>The attempts a ceremony has at the least, and those after which a creation asks for the priority fee where it may need it.</summary>
+        /// <summary>The attempts a ceremony has at the least. A creation asks for the priority fee once so many would leave it none to spare, however many it has.</summary>
         private const int LeastDkgAttempts = 64;
 
         /// <summary>The most that any floor can spare: of as many participants as a ceremony takes, by a re-key's lowest floor.</summary>
@@ -745,9 +746,13 @@ namespace VerifiedXCore.Bitcoin.Services
             var fewAttempts = attempts - 1 - spare < 4;
             var order = fewAttempts ? new[] { DkgSitsOut.UploadBudget, DkgSitsOut.AskedForFee, DkgSitsOut.NoRoom, DkgSitsOut.FailedLately, DkgSitsOut.StayedFull } : Enum.GetValues<DkgSitsOut>();
             // When one that sits out comes back, the lowest first (DkgSitsOut).
-            (int Turn, int Times, int Since) ComesBack(string address, DkgSitsOut why, int since) => (Array.IndexOf(order, why),
-                !fewAttempts && why == DkgSitsOut.StayedFull ? stayedFull.GetValueOrDefault(address) : 0,
-                why == DkgSitsOut.StayedFull ? (fewAttempts ? since : -since) : fewAttempts ? -since : 0);
+            (int Turn, int Times, int Since) ComesBack(string address, DkgSitsOut why, int since)
+            {
+                var full = why == DkgSitsOut.StayedFull;
+                if (fewAttempts) return (Array.IndexOf(order, why), 0, full ? since : -since);
+                // All together while another is waited for: asked one by one between two waits, they used up the attempts before its place came free.
+                return full && atItsMost.Count == 0 ? (Array.IndexOf(order, why), stayedFull.GetValueOrDefault(address), -since) : (Array.IndexOf(order, why), 0, 0);
+            }
             // Not past the time its owner's signatures are good for, nor once the fee it paid counts no more: neither start would be taken.
             var startsGoodUntil = StartsGoodUntil(preSignedAuths);
             double LeftToWait() => feePaid && PaidAlready() <= 0M ? 0 : Math.Min(WaitForPlacesSeconds - waited, (startsGoodUntil - 30 - TimeUtil.GetTime()) ?? double.MaxValue);

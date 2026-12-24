@@ -157,21 +157,27 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// One validator asks for the fee, and each attempt after that finds another without room for a moment. When 64 attempts would leave none to
-        /// spare, the fee is paid, though the floor holds without the one that asked, and though it needs some then that had no room.
+        /// spare, the fee is paid, though the floor holds without the one that asked, and though it needs some then that had no room. One left out
+        /// for the upload budget meanwhile stays out unless it is needed: there are attempts to spare for that.
         /// </summary>
         [Theory]
-        [InlineData(350)]
-        [InlineData(512)]
-        public async Task TheFeeIsPaidWhenItIsDue_BesideOthersThatHadNoRoom(int n)
+        [InlineData(350, true)]
+        [InlineData(512, true)]
+        [InlineData(350, false)]
+        [InlineData(512, false)]
+        public async Task TheFeeIsPaidWhenItIsDue_BesideOthersThatHadNoRoom(int n, bool othersNeeded)
         {
             var (all, spare, ran, paidAfter) = (Validators(n).Select(v => v.ValidatorAddress).ToList(), n - Needed(n), 0, 0);
             var due = 64 - 1 - 2 - spare; // one to finish with, two for the fee, one for each the floor can lose
-            FrostMPCService.AttemptRunnerForTests = (uid, _, participants, _, _) =>
+            var (overBudget, sentWhole) = (all[^1], false);
+            FrostMPCService.AttemptRunnerForTests = (uid, _, participants, _, wholeSet) =>
             {
                 ran++;
-                var attempt = new FrostMPCService.DkgAttempt { Error = "failed" };
+                sentWhole |= wholeSet;
+                var attempt = new FrostMPCService.DkgAttempt { Error = "failed", Began = ran == 2 };
                 var here = participants.Select(p => p.ValidatorAddress).ToHashSet(StringComparer.Ordinal);
-                var full = ran == 1 ? all.Take(1) : ran < due ? all.Skip(ran).Take(1) : ran == due ? all.Skip(ran).Take(spare + 1) : Enumerable.Empty<string>();
+                if (ran == 2) attempt.Failed[overBudget] = FrostMPCService.UploadBudgetLeftOutFailure;
+                var full = ran == 1 ? all.Take(1) : ran == 2 || ran > due ? Enumerable.Empty<string>() : all.Skip(ran).Take(ran == due && othersNeeded ? spare + 1 : 1);
                 foreach (var a in full.Where(here.Contains))
                 {
                     attempt.Failed[a] = ran == 1 ? FrostMPCService.PriorityFeeNeededFailure : "refused the DKG start (HTTP 429)";
@@ -183,7 +189,8 @@ namespace VerifiedXCore.Tests
             var run = await FrostMPCService.CoordinateDKGCeremony("c", "xOwner", Validators(n), 51, preSignedAuths: Delegated(FrostMPCService.PreSignedAttemptsFor(true, n)),
                 participantShortfall: k => k >= Needed(n) ? null : $"Only {k} of the {Needed(n)} needed", payPriorityFee: () => { paidAfter = ran; return Task.FromResult(true); });
             Assert.True(run.Result != null, $"{run.Error} after {run.Attempts} attempts");
-            Assert.Equal((due, due + 1, n), (paidAfter, run.Attempts, run.Result!.ParticipantAddresses.Count));
+            Assert.Equal((due, due + 1, othersNeeded ? n : n - (due - 1)), (paidAfter, run.Attempts, run.Result!.ParticipantAddresses.Count));
+            Assert.Equal((othersNeeded, othersNeeded), (sentWhole, run.Result.ParticipantAddresses.Contains(overBudget)));
         }
 
         /// <summary>
@@ -258,6 +265,89 @@ namespace VerifiedXCore.Tests
                 Assert.True(run.Attempts <= attempts, $"{run.Attempts} attempts");
             }
             finally { FrostSessionStorage.TicketFeesForTests = null; }
+        }
+
+        /// <summary>
+        /// The fee is paid. 48 of the 51 validators the floor can spare each give the place away, then say that they have no room, then fail slowly, one
+        /// after another; each of the others has no room for a moment in one start of a thousand. Of those that said so as often, the last one comes
+        /// back first: with the one that waits longest first, a creation in six used up its attempts.
+        /// </summary>
+        [Fact]
+        public async Task OfThoseThatStayFull_TheLastToSaySoComesBackFirst()
+        {
+            const int n = 512;
+            for (var seed = 1; seed <= 24; seed++)
+            {
+                ForgetFailures();
+                var (all, random, paid) = (Validators(n), new Random(seed), false);
+                var acts = all.TakeLast(48).Select(v => v.ValidatorAddress).ToDictionary(a => a, _ => 0, StringComparer.Ordinal);
+                FrostMPCService.AttemptRunnerForTests = (uid, _, participants, _, _) =>
+                {
+                    var attempt = new FrostMPCService.DkgAttempt { Error = "failed" };
+                    var here = participants.Select(p => p.ValidatorAddress).ToList();
+                    attempt.KeepPlaces.UnionWith(here);
+                    void Refuses(string address, string reason) { attempt.Failed[address] = reason; attempt.Busy.Add(address); }
+                    if (!paid) here.ForEach(a => Refuses(a, FrostMPCService.PriorityFeeNeededFailure));
+                    else here.Where(a => !acts.ContainsKey(a) && random.Next(1_000) == 0).ToList().ForEach(a => Refuses(a, "refused the DKG start (HTTP 429)"));
+                    var next = paid ? here.Where(acts.ContainsKey).OrderBy(a => acts[a]).FirstOrDefault() : null;
+                    var act = next == null ? -1 : acts[next]++;
+                    if (act == 1) Refuses(next!, "refused the DKG start (HTTP 429)");
+                    if (attempt.Failed.Count > 0) return Task.FromResult(attempt);
+                    attempt.Began = true;
+                    if (act == 0) { Refuses(next!, "did not generate Round 2 shares"); attempt.LostPlace.Add(next!); }
+                    else if (act > 1) attempt.Failed[next!] = "did not finish the key ceremony";
+                    else attempt.Result = new FrostDKGResult { TaprootAddress = "tb1q" + uid, ParticipantAddresses = here };
+                    return Task.FromResult(attempt);
+                };
+                var run = await FrostMPCService.CoordinateDKGCeremony("c", "xOwner", all, 51, participantShortfall: k => k >= Needed(n) ? null : $"Only {k} of the {Needed(n)} needed", payPriorityFee: () => Task.FromResult(paid = true));
+                Assert.True(run.Result != null, $"seed {seed}: {run.Error} after {run.Attempts} attempts");
+            }
+        }
+
+        /// <summary>
+        /// The fee is paid, and one validator that is needed has as many ceremonies of this network as it may until some time after. As many as the
+        /// floor can spare see the fee an attempt late, and are full from then on, one more with each attempt. Asked one by one between two waits
+        /// for the first, they used up the attempts before a place came free there.
+        /// </summary>
+        [Theory]
+        [InlineData(162, 600, 2)]
+        [InlineData(200, 540, 2)]
+        [InlineData(350, 480, 2)]
+        [InlineData(350, 600, 5)]
+        public async Task WhileOneIsWaitedFor_ThoseThatStayFullComeBackTogether(int n, int freeAfter, int refusedAttempt)
+        {
+            var prior = FrostMPCService.WaitBetweenAttempts;
+            try
+            {
+                for (var again = 0; again < 4; again++) // the waits are random by a quarter
+                {
+                    ForgetFailures();
+                    var (all, spare, ran, paidBefore, now, paidAt) = (Validators(n), n - Needed(n), 0, 0, 0.0, double.MaxValue);
+                    var full = all.TakeLast(spare).Select((v, i) => (v.ValidatorAddress, i)).ToDictionary(v => v.ValidatorAddress, v => v.i, StringComparer.Ordinal);
+                    FrostMPCService.WaitBetweenAttempts = time => { now += time.TotalSeconds; return Task.CompletedTask; };
+                    FrostSessionStorage.TicketFeesForTests = _ => now >= paidAt && now < paidAt + 600 ? FrostSessionStorage.DkgPriorityFeePerPlace : 0M;
+                    FrostMPCService.AttemptRunnerForTests = (uid, _, participants, _, _) =>
+                    {
+                        ran++;
+                        var attempt = new FrostMPCService.DkgAttempt { Error = "failed" };
+                        var here = participants.Select(p => p.ValidatorAddress).ToList();
+                        attempt.KeepPlaces.UnionWith(here);
+                        void Refuses(string address, string reason) { attempt.Failed[address] = reason; attempt.Busy.Add(address); }
+                        foreach (var a in here)
+                            if (a == all[0].ValidatorAddress) { if (now < paidAt + freeAfter || paidBefore == 0) { Refuses(a, "refused the DKG start (HTTP 429)"); attempt.AtItsMost.Add(a); } }
+                            else if (paidBefore == 0 || (ran == paidBefore + 1 && full.ContainsKey(a))) Refuses(a, FrostMPCService.PriorityFeeNeededFailure);
+                            else if (full.TryGetValue(a, out var i) && ran > paidBefore + 1 + i) Refuses(a, "refused the DKG start (HTTP 429)");
+                        now += refusedAttempt;
+                        if (attempt.Failed.Count == 0) attempt.Result = new FrostDKGResult { TaprootAddress = "tb1q" + uid, ParticipantAddresses = here };
+                        return Task.FromResult(attempt);
+                    };
+                    var run = await FrostMPCService.CoordinateDKGCeremony("c", "xOwner", all, 51, participantShortfall: k => k >= Needed(n) ? null : $"Only {k} of the {Needed(n)} needed",
+                        payPriorityFee: () => { (paidBefore, now) = (ran, now + 24); paidAt = now; return Task.FromResult(true); });
+                    Assert.True(run.Result != null, $"{run.Error} after {run.Attempts} attempts and {now:0} s");
+                    Assert.True(paidBefore > 0);
+                }
+            }
+            finally { (FrostMPCService.WaitBetweenAttempts, FrostSessionStorage.TicketFeesForTests) = (prior, null); }
         }
 
         /// <summary>The attempts follow what the floor can spare: as many as ever for a small ceremony, enough at every size, and never more than a ceremony of 512 has.</summary>
