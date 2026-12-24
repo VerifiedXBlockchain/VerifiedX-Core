@@ -36,60 +36,122 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// false in block validation. Only admission reads the mempool.</param>
 
         /// <summary>
-        /// The most characters of Data a mempool and a proposal take for each attestation kind; null for a Bitcoin report, a
-        /// rewind and a stalled report, which are up to BtcAttestRules.MaxReportTxBytes and take their room from the whole
-        /// block (MempoolSizeUtility.TakenBeforeTheParts). Every other kind is taken within the priority lane's part:
+        /// The most characters of Data a mempool and a proposal take for an attestation transaction in its canonical form
+        /// (<see cref="FormRefusal"/>); null for a Bitcoin report, a rewind and a stalled report, which are up to
+        /// BtcAttestRules.MaxReportTxBytes and take their room from the whole block (MempoolSizeUtility.TakenBeforeTheParts).
+        /// Every other kind is taken within the priority lane's part:
         /// <list type="bullet">
-        /// <item>a vault re-key: a key ceremony's proof of up to FrostDkgAttestation.MaxParticipants (512, about 221 KB), so
-        /// Globals.MaxVbtcVaultTxSizeBytes (256 KB);</item>
-        /// <item>a payment booking: the withdrawal request's text (a 30 KB transaction at most) and the validators'
-        /// attestations, 64 KB;</item>
-        /// <item>a burn attestation: the claim and one signature of each seat, about 220 characters each, for up to 512
-        /// seats, 128 KB;</item>
-        /// <item>finality votes: Globals.FinalityTxMaxChars (32 KB), which the votes' reader holds them to already;</item>
-        /// <item>an exit control: 1,024 characters, which its reader holds it to already.</item>
+        /// <item>finality votes: <see cref="MostCharsPerVote"/> for each vote it carries (a vote's text is at most 512
+        /// characters, its signature about 140), and never more than Globals.FinalityTxMaxChars;</item>
+        /// <item>a burn attestation: <see cref="MostCharsOfABurnClaim"/> for the claim and <see cref="MostCharsPerSeatSignature"/>
+        /// for each seat's signature it carries;</item>
+        /// <item>an exit control: 512 characters (a burn's hash, an action, a fee rate and one EVM signature);</item>
+        /// <item>a payment booking: 64 KB (the withdrawal request's text, a 30 KB transaction at most, and the validators'
+        /// attestations);</item>
+        /// <item>a vault re-key: Globals.MaxVbtcVaultTxSizeBytes (256 KB: a key ceremony's proof of up to
+        /// FrostDkgAttestation.MaxParticipants, about 221 KB).</item>
         /// </list>
         /// Node-local: a block is judged as before.
         /// </summary>
+        public static int? MostDataChars(Transaction tx)
+        {
+            switch (tx.TransactionType)
+            {
+                case TransactionType.FINALITY_VOTES:
+                    var votes = VerifiedXCore.Services.Finality.Parse(tx.Data, (Globals.LastBlock?.Height ?? 0) + 1)?.Count ?? 1;
+                    return Math.Min(Globals.FinalityTxMaxChars, 16 + votes * MostCharsPerVote);
+                case TransactionType.VBTC_V2_BURN_ATTESTATION:
+                    var signatures = VerifiedXCore.Bitcoin.Services.BurnAttestations.Parse(tx.Data, (Globals.LastBlock?.Height ?? 0) + 1)?.Signatures.Count ?? 0;
+                    return MostCharsOfABurnClaim + signatures * MostCharsPerSeatSignature;
+                default:
+                    return MostDataChars(tx.TransactionType);
+            }
+        }
+
+        /// <summary>The most characters of Data for a kind whose most size does not depend on what it carries; see <see cref="MostDataChars(Transaction)"/>.</summary>
         public static int? MostDataChars(TransactionType type) => type switch
         {
             TransactionType.VBTC_V2_BTC_REPORT or TransactionType.VBTC_V2_BTC_REORG or TransactionType.VBTC_V2_BTC_STALLED_REPORT => null,
             TransactionType.VBTC_V2_VAULT_REKEY => Globals.MaxVbtcVaultTxSizeBytes,
             TransactionType.VBTC_V2_PAYMENT_BOOKED => 64 * 1024,
-            TransactionType.VBTC_V2_BURN_ATTESTATION => 128 * 1024,
+            TransactionType.VBTC_V2_BURN_ATTESTATION => MostCharsOfABurnClaim + 512 * MostCharsPerSeatSignature,
             TransactionType.FINALITY_VOTES => Globals.FinalityTxMaxChars,
-            TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL => 1_024,
+            TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL => 512,
             _ => null,
         };
 
+        /// <summary>A finality vote in a votes transaction: its text (at most 512 characters), its signature and their field names.</summary>
+        public const int MostCharsPerVote = 768;
+        /// <summary>A burn attestation's claim, epoch and field names.</summary>
+        public const int MostCharsOfABurnClaim = 768;
+        /// <summary>A seat's address and signature in a burn attestation, with their field names.</summary>
+        public const int MostCharsPerSeatSignature = 320;
+
         /// <summary>
-        /// Why a mempool or a proposal does not take an attestation transaction in the form it has, or null: its Data is over its
-        /// kind's size (<see cref="MostDataChars"/>), or it is not the canonical text of what it reads to. Reports, rewinds,
-        /// re-keys and payment bookings are read only in their canonical form anyway; a burn attestation, finality votes and an
-        /// exit control are read with fields or spaces their canonical text does not have, which a copy padded by anyone keeps
-        /// valid in a block. Node-local: a block is judged as before.
+        /// Why a mempool or a proposal does not take an attestation transaction in the form it has, or null: its Data is not
+        /// exactly the text the kind's own writer gives for what it reads to, a signature it carries is not in its one spelling
+        /// (SignatureSpelling.IsCanonical), or it is over its kind's size (<see cref="MostDataChars(Transaction)"/>). The writers:
+        /// BurnAttestations.ToData, Finality.ToData, BtcWithdrawals.ExitControlData, BtcPaymentBooking.ToCanonicalJson with its
+        /// request as BtcPaymentBooking.RequestText writes it, and a re-key's proof as FrostDkgAttestation.Encode writes it
+        /// (FrostDkgAttestation.RekeyProofSpellingRefusal). Each is held here whatever the height; blocks hold some of them only
+        /// from Globals.CanonicalReadsHeight or Globals.CanonicalSignatureHeight, and a block is judged as before.
         /// </summary>
         public static string? FormRefusal(Transaction tx, long height)
         {
             if (tx?.Data == null || !BtcAttestTx.IsAttestationType(tx.TransactionType)) return null;
-            if (MostDataChars(tx.TransactionType) is int most && tx.Data.Length > most)
-                return $"A {tx.TransactionType} transaction carries at most {most} characters of data.";
-            var canonical = tx.TransactionType switch
+            static bool Spelled(string? signature) =>
+                signature?.Split('.', 2) is { Length: 2 } halves && VerifiedXCore.Services.SignatureSpelling.IsCanonical(halves[0], halves[1]);
+            string? NotCanonical() => $"A {tx.TransactionType} transaction is taken only in the text its writer gives.";
+            string? Unspelled() => $"A {tx.TransactionType} transaction is taken only with each signature in its one spelling.";
+            switch (tx.TransactionType)
             {
-                TransactionType.VBTC_V2_BURN_ATTESTATION => VerifiedXCore.Bitcoin.Services.BurnAttestations.Parse(tx.Data, height) is { } a
-                    ? VerifiedXCore.Bitcoin.Services.BurnAttestations.ToData(a.Claim, a.Epoch, a.Signatures) : null,
-                TransactionType.FINALITY_VOTES => VerifiedXCore.Services.Finality.Parse(tx.Data, height) is { } votes
-                    ? Newtonsoft.Json.JsonConvert.SerializeObject(new
+                case TransactionType.VBTC_V2_BURN_ATTESTATION:
+                    if (VerifiedXCore.Bitcoin.Services.BurnAttestations.Parse(tx.Data, height) is { } a)
                     {
-                        Votes = votes.OrderBy(v => v.Vote.TargetEpoch).ThenBy(v => v.Vote.Voter, StringComparer.Ordinal).Select(v => new { v.Vote.Text, v.Signature }).ToList(),
-                    }) : null,
-                TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL => BtcWithdrawals.ParseExitControl(tx.Data, height) is { } control
-                    ? BtcWithdrawals.ExitControlData(control) : null,
-                _ => null,
-            };
+                        if (!string.Equals(VerifiedXCore.Bitcoin.Services.BurnAttestations.ToData(a.Claim, a.Epoch, a.Signatures), tx.Data, StringComparison.Ordinal)) return NotCanonical();
+                        if (a.Signatures.Any(x => !Spelled(x.Signature))) return Unspelled();
+                    }
+                    break;
+                case TransactionType.FINALITY_VOTES:
+                    if (VerifiedXCore.Services.Finality.Parse(tx.Data, height) is { } votes)
+                    {
+                        var written = Newtonsoft.Json.JsonConvert.SerializeObject(new
+                        {
+                            Votes = votes.OrderBy(v => v.Vote.TargetEpoch).ThenBy(v => v.Vote.Voter, StringComparer.Ordinal).Select(v => new { v.Vote.Text, v.Signature }).ToList(),
+                        });
+                        if (!string.Equals(written, tx.Data, StringComparison.Ordinal)) return NotCanonical();
+                        if (votes.Any(v => !Spelled(v.Signature))) return Unspelled();
+                    }
+                    break;
+                case TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL:
+                    if (BtcWithdrawals.ParseExitControl(tx.Data, height) is { } control && !string.Equals(BtcWithdrawals.ExitControlData(control), tx.Data, StringComparison.Ordinal))
+                        return NotCanonical();
+                    break;
+                case TransactionType.VBTC_V2_PAYMENT_BOOKED:
+                    if (BtcPaymentBooking.TryParse(tx.Data, out var booking, out _) && booking != null)
+                    {
+                        if (ConsensusData.TryRead(booking.Request, out var token, out _) && token is Newtonsoft.Json.Linq.JObject)
+                        {
+                            Transaction? request = null;
+                            try { request = ConsensusData.ToObject<Transaction>(token); }
+                            catch (Exception) { }
+                            if (request != null && !string.Equals(BtcPaymentBooking.RequestText(request), booking.Request, StringComparison.Ordinal))
+                                return "Payment booking refused: the booked request is not in its canonical form"; // as a block says it from Globals.CanonicalReadsHeight
+                        }
+                        if (booking.Attestations.Any(x => !Spelled(x.Signature))) return Unspelled();
+                    }
+                    break;
+                case TransactionType.VBTC_V2_VAULT_REKEY:
+                    if (BtcRekey.TryParse(tx.Data, out var rekey, out _) && rekey != null
+                        && VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.ParseProof(rekey.DKGProof) is { } proof
+                        && VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.RekeyProofSpellingRefusal(proof, rekey.DKGProof, proof.Round1Proofs != null) is { } spelling)
+                        return $"Re-key refused: {spelling}"; // as a block says it from Globals.CanonicalReadsHeight
+                    break;
+            }
             // One that does not read at all is refused by its kind's own rules.
-            return canonical != null && !string.Equals(canonical, tx.Data, StringComparison.Ordinal)
-                ? $"A {tx.TransactionType} transaction is taken only in its canonical form." : null;
+            if (MostDataChars(tx) is int most && tx.Data.Length > most)
+                return $"A {tx.TransactionType} transaction carries at most {most} characters of data.";
+            return null;
         }
 
         /// <summary>The envelope every attestation transaction has: no sender, no value, no fee, the sentinel signature. Null when it has it.</summary>

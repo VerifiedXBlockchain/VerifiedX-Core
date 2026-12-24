@@ -358,16 +358,31 @@ namespace VerifiedXCore.Utilities
                 // Evidence first and bounded (TakeEvidence); evidence it does not take waits for the next block. Then one priority
                 // place per sender (the Bitcoin attestation's sender-less transactions are bounded by their one-per-block rules
                 // and validator signatures); a sender's further ones are among the rest.
-                // Of the third rank, the casters' bridge transactions first, then the Recover()s a reserve at a time, starting at a
-                // reserve that the previous block's hash chooses: none waits behind the same others in every block.
-                var recovers = laneOrder.Where(x => x.TransactionType == TransactionType.RESERVE && IsRecover(x)).ToList();
-                var reserves = recovers.Select(x => x.FromAddress ?? "").Distinct(StringComparer.Ordinal).OrderBy(r => r, StringComparer.Ordinal).ToList();
-                var firstReserve = StartOf(seed, "recover", reserves.Count);
-                var reserveTurn = reserves.Select((r, i) => (r, i)).ToDictionary(x => x.r, x => (x.i - firstReserve + reserves.Count) % reserves.Count, StringComparer.Ordinal);
-                var inTurn = new HashSet<Transaction>(recovers, ReferenceEqualityComparer.Instance);
-                laneOrder = laneOrder.Where(x => !inTurn.Contains(x) && PriorityLaneRank(x) <= 3)
-                    .Concat(recovers.OrderBy(x => reserveTurn[x.FromAddress ?? ""]).ThenBy(x => x.Timestamp))
-                    .Concat(laneOrder.Where(x => !inTurn.Contains(x) && PriorityLaneRank(x) > 3)).ToList();
+                // Of the third rank, the casters' bridge transactions and the Recover()s take turns by kind (one of each in turn),
+                // and within a kind the bridge transactions a vault at a time and the Recover()s a reserve at a time, starting at
+                // a vault and a reserve that the previous block's hash chooses: none waits behind the same others in every block.
+                static bool RecoverRow(Transaction x) => x.TransactionType == TransactionType.RESERVE && IsRecover(x);
+                List<Transaction> InTurns(List<Transaction> rows, Func<Transaction, string> keyOf, string kind)
+                {
+                    var keys = rows.Select(keyOf).Distinct(StringComparer.Ordinal).OrderBy(k => k, StringComparer.Ordinal).ToList();
+                    var first = StartOf(seed, kind, keys.Count);
+                    var turnOf = keys.Select((k, i) => (k, i)).ToDictionary(x => x.k, x => (x.i - first + keys.Count) % keys.Count, StringComparer.Ordinal);
+                    // A key's rows one after another would let one vault or reserve take every turn: each key's first, then each one's second.
+                    var nth = new Dictionary<string, int>(StringComparer.Ordinal);
+                    return rows.OrderBy(x => x.Timestamp)
+                        .Select(x => { var k = keyOf(x); var n = nth.GetValueOrDefault(k); nth[k] = n + 1; return (Tx: x, N: n, Turn: turnOf[k]); })
+                        .OrderBy(t => t.N).ThenBy(t => t.Turn).Select(t => t.Tx).ToList();
+                }
+                var thirdRank = laneOrder.Where(x => PriorityLaneRank(x) == 3).ToList();
+                var recovers = InTurns(thirdRank.Where(RecoverRow).ToList(), x => x.FromAddress ?? "", "recover");
+                var exits = InTurns(thirdRank.Where(x => !RecoverRow(x)).ToList(), x => GroupsOf(x, next)[0], "bridge");
+                var byKind = new List<Transaction>(thirdRank.Count);
+                for (var i = 0; i < Math.Max(recovers.Count, exits.Count); i++)
+                {
+                    if (i < exits.Count) byKind.Add(exits[i]);
+                    if (i < recovers.Count) byKind.Add(recovers[i]);
+                }
+                laneOrder = laneOrder.Where(x => PriorityLaneRank(x) < 3).Concat(byKind).Concat(laneOrder.Where(x => PriorityLaneRank(x) > 3)).ToList();
                 var priority = TakeEvidence(eligible, PartOf(PriorityLaneBytes, Lane.Priority), out _);
                 var placed = new HashSet<string>(StringComparer.Ordinal);
                 foreach (var tx in laneOrder)

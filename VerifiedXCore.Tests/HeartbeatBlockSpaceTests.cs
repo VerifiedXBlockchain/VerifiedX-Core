@@ -137,7 +137,7 @@ namespace VerifiedXCore.Tests
             var sized = MempoolSizeUtility.SizeMempoolDown(pool);
 
             var lane = sized.TakeWhile(MempoolSizeUtility.InPriorityLane).Select(t => t.Hash).ToList();
-            Assert.Equal(Enumerable.Range(0, bridge.Length).Select(i => $"bridge-{i}"), lane);
+            Assert.Equal(Enumerable.Range(0, bridge.Length).Select(i => $"bridge-{i}"), lane.OrderBy(h => h, StringComparer.Ordinal)); // they take turns by vault
             Assert.False(MempoolSizeUtility.InPriorityLane(pool.Single(t => t.Hash == "lock"))); // it takes its turn by rating and time
         }
 
