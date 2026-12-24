@@ -576,8 +576,9 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// The owner signs every attempt of a creation at once, so the last one runs after the others: this covers the hour
         /// the coordinating node waits for those signatures and a slow creation among as many validators as a ceremony takes:
         /// up to ten minutes for each validator its floor can spare (51 of 512) and for the last attempt, and half a minute for
-        /// each of the others, which end at their start. Without it, the starts a coordinating node kept from one creation could
-        /// be sent at any later time.
+        /// each of the others, if these end at their start as nearly all that lose nobody do. It does not cover every attempt
+        /// ending late: a creation whose owner's signatures are out of date before that is prepared and signed anew. Without this
+        /// limit, the starts a coordinating node kept from one creation could be sent at any later time.
         /// </summary>
         public const int DKG_DELEGATED_OWNER_SIGNATURE_MAX_AGE_SECONDS = 12 * 3600;
 
@@ -606,8 +607,9 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
 
         /// <summary>
         /// Most kept starts of one leader (those of the last two start ages). Their ids cannot be dropped while in date, so
-        /// past this the leader's new start is refused until its oldest are past their time; no other leader's is. A vault's
-        /// ceremony is started a few times at most, so this is many vaults an hour. Settable for tests only.
+        /// past this the leader's new start is refused until its oldest are past their time; no other leader's is. Nearly every
+        /// ceremony is started a few times, so this is many vaults an hour. One that loses all its floor can spare may be started
+        /// some hundred times (FrostMPCService.MaxDkgAttempts), and there is room for two of those. Settable for tests only.
         /// </summary>
         internal static int MaxSeenDkgStartsPerLeader = 1_000;
 
@@ -1583,7 +1585,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         private static (long Tip, int Count)? _ceremonyValidators;
 
         /// <summary>How many validators may take part in a key ceremony now (<see cref="FrostDkgAttestation.EligibleAtTip"/>), read once per block.</summary>
-        private static int CeremonyValidatorsNow()
+        internal static int CeremonyValidatorsNow()
         {
             if (CeremonyValidatorsForTests != null) return CeremonyValidatorsForTests();
             var tip = Globals.LastBlock?.Height ?? 0;

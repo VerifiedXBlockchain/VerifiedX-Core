@@ -314,6 +314,8 @@ namespace VerifiedXCore.Bitcoin.Services
         /// attempts are few (an owner's six signed ones), those that asked for the fee come before those that had no room: an
         /// attempt spent on asking the latter once more is one the ceremony may lack in the end. For the same reason no more of them
         /// come back there than the floor needs, those that sat out last first (of those that stayed full, the ones not asked for longest).
+        /// Where the attempts are enough, those that stayed full come back a few at a time too, as each of them may cost an attempt again:
+        /// the ones that had no room the fewest times first, and of those the last to say so.
         /// </summary>
         private enum DkgSitsOut
         {
@@ -361,7 +363,10 @@ namespace VerifiedXCore.Bitcoin.Services
         /// refuse a start the larger the ceremony is.
         /// </para>
         /// </summary>
-        public static int MaxDkgAttempts(int spare) => Math.Max(64, 3 * Math.Min(spare, MostToSpare) + 12);
+        public static int MaxDkgAttempts(int spare) => Math.Max(LeastDkgAttempts, 3 * Math.Min(spare, MostToSpare) + 12);
+
+        /// <summary>The attempts a ceremony has at the least, and those a creation reckons with while it may need the priority fee and has not asked for it.</summary>
+        private const int LeastDkgAttempts = 64;
 
         /// <summary>The most that any floor can spare: of as many participants as a ceremony takes, by a re-key's lowest floor.</summary>
         private static int MostToSpare => FrostDkgAttestation.MaxParticipants
@@ -728,6 +733,8 @@ namespace VerifiedXCore.Bitcoin.Services
             var keepPlaces = new HashSet<string>(StringComparer.Ordinal);  // said that a place the fee was paid for stays the ceremony's when it counts no more
             var tookPlace = new Dictionary<string, (string SessionId, PreSignedLeaderAuth? Auth)>(StringComparer.Ordinal); // the last start of a failed attempt that each of those took
             var (feeWanted, feeNotPaid) = (false, false);                  // validators it wins a place at were met; it was asked, and could not be paid
+            var placeGivenAway = false;                                    // some validator gave the ceremony's place to a leader that paid or holds more
+            var refusals = new Dictionary<string, int>(StringComparer.Ordinal); // how often each had no room
             string? ShortfallOf(int count) => count < FrostDkgAttestation.MinParticipants
                 ? $"Only {count} validator(s) remain; a key ceremony needs at least {FrostDkgAttestation.MinParticipants}."
                 : participantShortfall?.Invoke(count);
@@ -737,6 +744,10 @@ namespace VerifiedXCore.Bitcoin.Services
             // ones), they are used as they come.
             var fewAttempts = attempts - 1 - spare < 4;
             var order = fewAttempts ? new[] { DkgSitsOut.UploadBudget, DkgSitsOut.AskedForFee, DkgSitsOut.NoRoom, DkgSitsOut.FailedLately, DkgSitsOut.StayedFull } : Enum.GetValues<DkgSitsOut>();
+            // When one that sits out comes back, the lowest first (DkgSitsOut).
+            (int Turn, int Refusals, int Since) ComesBack(string address, DkgSitsOut why, int since) => (Array.IndexOf(order, why),
+                !fewAttempts && why == DkgSitsOut.StayedFull ? refusals.GetValueOrDefault(address) : 0,
+                why == DkgSitsOut.StayedFull ? (fewAttempts ? since : -since) : fewAttempts ? -since : 0);
             // Not past the time its owner's signatures are good for, nor once the fee it paid counts no more: neither start would be taken.
             var startsGoodUntil = StartsGoodUntil(preSignedAuths);
             double LeftToWait() => feePaid && PaidAlready() <= 0M ? 0 : Math.Min(WaitForPlacesSeconds - waited, (startsGoodUntil - 30 - TimeUtil.GetTime()) ?? double.MaxValue);
@@ -750,7 +761,10 @@ namespace VerifiedXCore.Bitcoin.Services
             // Few starts signed beforehand: none is spent on asking a validator again at once that said its network has too many, if it can be waited for.
             var fewSigned = attempts <= MaxPreSignedDkgAttempts;
             bool CountsAsLost(string address) => sittingOut.TryGetValue(address, out var sits) && sits.Why == DkgSitsOut.StayedFull;
-            int ToSpare() => attempts - run.Attempts - 1 - Math.Max(0, spare - run.Excluded.Count - sittingOut.Keys.Count(CountsAsLost));
+            // Where a fee may be needed, it is asked for as soon as in a ceremony of 64 attempts: reckoned with all that a large one has, it was asked
+            // for after a hundred of them, when one that its owner signed beforehand is no longer good.
+            int ToSpare() => (!feeAsked && (feeWanted || placeGivenAway) ? Math.Min(attempts, LeastDkgAttempts) : attempts)
+                - run.Attempts - 1 - Math.Max(0, spare - run.Excluded.Count - sittingOut.Keys.Count(CountsAsLost));
             bool NoneToSpare() => !fewAttempts && ToSpare() <= (feeAsked ? 0 : 2);
             // Missing in the end, or as often as it is asked, because its network has as many there as it may: no fee wins a place then.
             bool FullForItsNetwork(string address) => saidAtItsMost.Contains(address) && (run.Excluded.ContainsKey(address) || CountsAsLost(address));
@@ -779,7 +793,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 participants = participants.Where(v => !run.Excluded.ContainsKey(v.ValidatorAddress)).ToList();
                 var back = new List<KeyValuePair<string, (DkgSitsOut Why, string Reason, int Attempt)>>();
                 var shortfall = ShortfallOf(participants.Count - sittingOut.Count);
-                foreach (var next in sittingOut.Where(sits => !atItsMost.ContainsKey(sits.Key)).GroupBy(sits => (Turn: Array.IndexOf(order, sits.Value.Why), Since: !fewAttempts ? 0 : sits.Value.Why == DkgSitsOut.StayedFull ? sits.Value.Attempt : -sits.Value.Attempt)).OrderBy(group => group.Key).ToList())
+                foreach (var next in sittingOut.Where(sits => !atItsMost.ContainsKey(sits.Key)).GroupBy(sits => ComesBack(sits.Key, sits.Value.Why, sits.Value.Attempt)).OrderBy(group => group.Key).ToList())
                 {
                     if (shortfall == null) break;
                     back.AddRange(next);
@@ -974,6 +988,8 @@ namespace VerifiedXCore.Bitcoin.Services
                     var asks = feePaid && !named && says == PriorityFeeNeededFailure;
                     if (asks || !feeLapsed || says == null || !SaidNoRoom(address, says)) { gavePlaceAway.Remove(address); asksAgain.Remove(address); }
                     if (lostPlace) gavePlaceAway.Add(address);
+                    placeGivenAway |= lostPlace;
+                    if (says != null && SaidNoRoom(address, says)) refusals[address] = refusals.GetValueOrDefault(address) + 1;
                     if (asks) asksAgain.Add(address);
                 }
                 var (paidAlready, paidWithTheFee) = outcome.FeeThatWins.Count > 0 ? (PaidAlready(), PaidWithTheFee()) : (0M, 0M);

@@ -43,6 +43,7 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// Prepare and execute, as a web wallet calls them: as many validators as the floor can spare fail one after another, and before each of
         /// them another has no room for a moment. The ceremony completes, each attempt under a session, a vault UID and a delegation of its own.
+        /// One session more than it was given to sign is not looked at.
         /// </summary>
         [Theory]
         [InlineData(40, 64)]
@@ -97,7 +98,7 @@ namespace VerifiedXCore.Tests
                         SessionId = (string)r["SessionId"]!, StartTimestamp = (long)r["StartTimestamp"]!, StartSignature = Sign((string)r["StartMessage"]!),
                         ShareDistributionTimestamp = (long)r["ShareDistributionTimestamp"]!, ShareDistributionSignature = Sign((string)r["ShareDistributionMessage"]!),
                         ContractUid = (string)r["ContractUid"]!, DelegationSignature = Sign((string)r["DelegationMessage"]!),
-                    }).ToList(),
+                    }).Append(new RawCeremonySession { SessionId = "one more than it was given", StartSignature = "not looked at" }).ToList(),
                 });
                 var begun = JObject.Parse(await controller.ExecuteMPCCeremonyRaw(JsonConvert.DeserializeObject<ExecuteMPCCeremonyRawPayload>(payload)!));
                 Assert.True((bool)begun["Success"]!, begun.ToString());
