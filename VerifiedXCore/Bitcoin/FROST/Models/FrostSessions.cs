@@ -1136,6 +1136,22 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         public static DKGSession? DkgPlaceToTake(IEnumerable<DKGSession> sessions, long nowSeconds, string? leaderAddress, Func<string, decimal>? balanceOf = null, Func<string, decimal>? ticketOf = null)
         {
             if (string.IsNullOrEmpty(leaderAddress)) return null;
+            var (lowest, mine, _) = LowestDkgPlace(sessions, nowSeconds, leaderAddress, balanceOf, ticketOf);
+            // A full room's place goes only to a leader that paid the priority fee for each place it would hold.
+            if (mine.Ticket < DkgPriorityFeePerPlace) return null;
+            return lowest.Session != null && RanksAbove(mine, lowest.Each) ? lowest.Session : null;
+        }
+
+        private static bool RanksAbove((decimal Ticket, decimal Balance) a, (decimal Ticket, decimal Balance) b) =>
+            a.Ticket > b.Ticket || (a.Ticket == b.Ticket && a.Balance > b.Balance);
+
+        /// <summary>
+        /// The creation that would give its place first to a start led by <paramref name="leaderAddress"/> (null when none may), what
+        /// its leader spent and holds for each place, the same for this leader with one place more, and how many it would then hold.
+        /// </summary>
+        private static ((DKGSession? Session, (decimal Ticket, decimal Balance) Each) Lowest, (decimal Ticket, decimal Balance) Mine, int Places) LowestDkgPlace(
+            IEnumerable<DKGSession> sessions, long nowSeconds, string leaderAddress, Func<string, decimal>? balanceOf, Func<string, decimal>? ticketOf)
+        {
             var read = balanceOf ?? (a => LeaderBalanceNow(a, nowSeconds));
             var spent = ticketOf ?? LeaderTicketNow;
             var places = sessions.Where(s => DkgIsUnderWay(s, nowSeconds) && string.IsNullOrEmpty(s.RekeyOf)).ToList();
@@ -1146,20 +1162,43 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 if (!known.TryGetValue(leader, out var of)) known[leader] = of = leader.Length == 0 ? (0M, 0M) : (spent(leader), read(leader));
                 return (of.Ticket / Math.Max(1, count), of.Balance / Math.Max(1, count));
             }
-            static bool Above((decimal Ticket, decimal Balance) a, (decimal Ticket, decimal Balance) b) =>
-                a.Ticket > b.Ticket || (a.Ticket == b.Ticket && a.Balance > b.Balance);
-            var mine = Each(leaderAddress, (held.TryGetValue(leaderAddress, out var own) ? own : 0) + 1);
-            // A full room's place goes only to a leader that paid the priority fee for each place it would hold.
-            if (mine.Ticket < DkgPriorityFeePerPlace) return null;
             var paidAt = new Dictionary<string, long>(StringComparer.Ordinal);
             foreach (var p in KeptDkgPlaces) paidAt[p.TakenBy] = p.PaidAt;
             long PaidAt(DKGSession s) => s is KeptDkgPlace kept ? kept.PaidAt : s.SessionId != null && paidAt.TryGetValue(s.SessionId, out var at) ? at : 0;
+            var mine = (held.TryGetValue(leaderAddress, out var own) ? own : 0) + 1;
             var lowest = places.Where(s => !string.Equals(s.LeaderAddress, leaderAddress, StringComparison.Ordinal) && !HoldsItsShares(s))
-                .Select(s => (Session: s, Each: Each(s.LeaderAddress ?? "", held[s.LeaderAddress ?? ""]), PaidAt: PaidAt(s)))
-                .OrderBy(x => x.Each.Ticket >= DkgPriorityFeePerPlace ? (x.Each.Ticket, 0L) : (0M, x.PaidAt)).ThenBy(x => x.Each.Ticket).ThenBy(x => x.Each.Balance).ThenBy(x => x.Session.Stage).ThenByDescending(x => x.Session.StartTimestamp).ThenBy(x => x.Session.SessionId, StringComparer.Ordinal)
+                .Select(s => (Session: (DKGSession?)s, Each: Each(s.LeaderAddress ?? "", held[s.LeaderAddress ?? ""])))
+                .OrderBy(x => x.Each.Ticket >= DkgPriorityFeePerPlace ? (x.Each.Ticket, 0L) : (0M, PaidAt(x.Session!))).ThenBy(x => x.Each.Ticket).ThenBy(x => x.Each.Balance).ThenBy(x => x.Session!.Stage).ThenByDescending(x => x.Session!.StartTimestamp).ThenBy(x => x.Session!.SessionId, StringComparer.Ordinal)
                 .FirstOrDefault();
-            return lowest.Session != null && Above(mine, lowest.Each) ? lowest.Session : null;
+            return (lowest, Each(leaderAddress, mine), mine);
         }
+
+        /// <summary>The fees that win a place are named in steps of this many VFX.</summary>
+        internal const decimal DkgFeeStep = 0.01M;
+
+        /// <summary>
+        /// The least that <paramref name="leaderAddress"/> must have paid in fees over the last <see cref="DkgTicketBlocks"/> blocks, all
+        /// of them together, for a start of its own to take a place of a full room as it is now (<see cref="DkgPlaceToTake"/>); null when no fee
+        /// wins one, as every ceremony it could take the place of has its shares and ends shortly.
+        /// </summary>
+        public static decimal? DkgFeeThatWins(IEnumerable<DKGSession> sessions, long nowSeconds, string leaderAddress, Func<string, decimal>? balanceOf = null, Func<string, decimal>? ticketOf = null)
+        {
+            var (lowest, mine, places) = LowestDkgPlace(sessions, nowSeconds, leaderAddress, balanceOf, ticketOf);
+            if (lowest.Session == null) return null;
+            // As much for each place as the lowest paid is enough for a leader that then still holds more; else a step above it.
+            // (Rounded as a fee is: what each place comes to may have no last decimal, and as many times it is a little more than was paid.)
+            var fee = Math.Ceiling(Math.Round(Math.Max(lowest.Each.Ticket, DkgPriorityFeePerPlace) * places, 8) / DkgFeeStep) * DkgFeeStep;
+            var left = mine.Balance - Math.Max(0M, fee / places - mine.Ticket);
+            return RanksAbove((fee / places, left), lowest.Each) ? fee : fee + DkgFeeStep;
+        }
+
+        /// <summary>
+        /// The most that <see cref="DkgFeeThatWins"/> can be anywhere, by the blocks this node holds: no leader paid more for a place than the
+        /// address that paid most, and none holds more places than its cap, its signed starts and its unsigned ones each. A validator's
+        /// word is held to it: a fee nobody could have to pay is not passed on to an owner.
+        /// </summary>
+        public static decimal MostDkgFeeThatWins() =>
+            Math.Max(TicketsNow().Values.DefaultIfEmpty().Max(), DkgPriorityFeePerPlace) * 2 * MAX_DKG_SESSIONS_PER_LEADER + DkgFeeStep;
 
         /// <summary>How many blocks back the fees a creation's leader paid count for its place in a full room.</summary>
         public const int DkgTicketBlocks = 50;
@@ -1176,17 +1215,21 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// <summary>
         /// Why a creation's start finds no place in a full room: the priority fee (<see cref="DkgPriorityFee.Marker"/>, which a
         /// coordinator holding the owner's signed fee answers by sending it) when this leader paid less than it for each place
-        /// it would hold, else <see cref="DkgRoomFullReason"/>.
+        /// it would hold, else <see cref="DkgRoomFullReason"/>: it paid, and those holding the places paid or hold more. With it, the fee that
+        /// would win a place now, if one does (<see cref="DkgFeeThatWins"/>). A leader outbid was told only that the room is full, and its owner
+        /// never learned that a higher fee would get it in.
         /// </summary>
-        public static string DkgFullRoomRefusal(IEnumerable<DKGSession> sessions, long nowSeconds, string? leaderAddress, Func<string, decimal>? ticketOf = null)
+        public static (string Why, decimal? FeeThatWins) DkgFullRoomRefusal(IEnumerable<DKGSession> sessions, long nowSeconds, string? leaderAddress, Func<string, decimal>? ticketOf = null, Func<string, decimal>? balanceOf = null)
         {
-            if (string.IsNullOrEmpty(leaderAddress)) return DkgRoomFullReason;
+            if (string.IsNullOrEmpty(leaderAddress)) return (DkgRoomFullReason, null);
             var held = sessions.Count(s => DkgIsUnderWay(s, nowSeconds) && string.IsNullOrEmpty(s.RekeyOf) && string.Equals(s.LeaderAddress, leaderAddress, StringComparison.Ordinal));
             var paid = (ticketOf ?? LeaderTicketNow)(leaderAddress);
             var needed = DkgPriorityFeePerPlace * (held + 1);
-            return paid < needed
-                ? $"{DkgPriorityFee.Marker}: every key ceremony place here is taken; a place goes to a leader that paid at least {DkgPriorityFeePerPlace} VFX in fees for each place it holds over the last {DkgTicketBlocks} blocks ({needed} VFX for this one, {paid} VFX paid)."
-                : DkgRoomFullReason;
+            var wins = DkgFeeThatWins(sessions, nowSeconds, leaderAddress, balanceOf, ticketOf);
+            var now = wins == null ? "" : $" As the places are held now, {wins} VFX in fees over the last {DkgTicketBlocks} blocks would win one ({paid} VFX paid).";
+            return (paid < needed
+                ? $"{DkgPriorityFee.Marker}: every key ceremony place here is taken; a place goes to a leader that paid at least {DkgPriorityFeePerPlace} VFX in fees for each place it holds over the last {DkgTicketBlocks} blocks ({needed} VFX for this one, {paid} VFX paid).{now}"
+                : DkgRoomFullReason + now, wins);
         }
         private static readonly object TicketGate = new();
         private static (long Tip, Dictionary<string, decimal> Fees)? _ticketFees;
@@ -1201,23 +1244,54 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         public static decimal LeaderTicketNow(string leader)
         {
             if (TicketFeesForTests != null) return TicketFeesForTests(leader);
+            return TicketsNow().TryGetValue(leader, out var paid) ? paid : 0M;
+        }
+
+        /// <summary>What of it still counts <paramref name="ahead"/> blocks from now: what an owner about to pay a fee need not pay again.</summary>
+        public static decimal LeaderTicketAhead(string leader, int ahead)
+        {
+            if (TicketFeesForTests != null) return TicketFeesForTests(leader);
+            var tip = Globals.LastBlock?.Height ?? 0;
+            return FeesPaid(leader, tip - DkgTicketBlocks + 1 + ahead, tip);
+        }
+
+        /// <summary>The same, and what still counts after each later block in which some of it stops counting: less each time, and nothing at the last.</summary>
+        public static List<decimal> LeaderTicketsAhead(string leader, int ahead)
+        {
+            if (TicketFeesForTests != null) return new() { TicketFeesForTests(leader), 0M };
+            var tip = Globals.LastBlock?.Height ?? 0;
+            var counts = new List<decimal> { 0M };
+            for (var h = tip; h > tip - DkgTicketBlocks + ahead; h--)
+                if (FeesPaid(leader, h, h) is > 0M and var paid) counts.Insert(0, counts[0] + paid);
+            return counts;
+        }
+
+        /// <summary>The fees <paramref name="address"/> paid in the blocks from <paramref name="from"/> to <paramref name="to"/> that this node holds.</summary>
+        internal static decimal FeesPaid(string address, long from, long to) => FeesPaid(from, to).TryGetValue(address, out var paid) ? paid : 0M;
+
+        private static Dictionary<string, decimal> FeesPaid(long from, long to)
+        {
+            var fees = new Dictionary<string, decimal>(StringComparer.Ordinal);
+            try
+            {
+                for (var h = Math.Max(0, from); h <= to; h++)
+                    foreach (var tx in VerifiedXCore.Data.BlockchainData.GetBlockByHeight(h)?.Transactions ?? new List<VerifiedXCore.Models.Transaction>())
+                        if (!string.IsNullOrEmpty(tx.FromAddress) && tx.Fee > 0)
+                            fees[tx.FromAddress] = (fees.TryGetValue(tx.FromAddress, out var sum) ? sum : 0M) + tx.Fee;
+            }
+            catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"The fees of recent blocks could not be read: {ex.Message}", "FrostSessionStorage.LeaderTicketNow"); }
+            return fees;
+        }
+
+        /// <summary>The fees each address paid in the blocks that count now. Not changed once given out.</summary>
+        private static Dictionary<string, decimal> TicketsNow()
+        {
             var tip = Globals.LastBlock?.Height ?? 0;
             lock (TicketGate)
             {
                 if (_ticketFees is not { } known || known.Tip != tip)
-                {
-                    var fees = new Dictionary<string, decimal>(StringComparer.Ordinal);
-                    try
-                    {
-                        for (var h = Math.Max(0, tip - DkgTicketBlocks + 1); h <= tip; h++)
-                            foreach (var tx in VerifiedXCore.Data.BlockchainData.GetBlockByHeight(h)?.Transactions ?? new List<VerifiedXCore.Models.Transaction>())
-                                if (!string.IsNullOrEmpty(tx.FromAddress) && tx.Fee > 0)
-                                    fees[tx.FromAddress] = (fees.TryGetValue(tx.FromAddress, out var sum) ? sum : 0M) + tx.Fee;
-                    }
-                    catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"The fees of recent blocks could not be read: {ex.Message}", "FrostSessionStorage.LeaderTicketNow"); }
-                    _ticketFees = known = (tip, fees);
-                }
-                return known.Fees.TryGetValue(leader, out var paid) ? paid : 0M;
+                    _ticketFees = known = (tip, FeesPaid(tip - DkgTicketBlocks + 1, tip));
+                return known.Fees;
             }
         }
 

@@ -33,6 +33,8 @@ namespace VerifiedXCore.Tests
             public readonly Dictionary<string, int> Behind = new(StringComparer.Ordinal);
             /// <summary>The attempts a validator has no room in, for a reason no fee answers.</summary>
             public readonly Dictionary<string, int[]> NoRoomIn = new(StringComparer.Ordinal);
+            /// <summary>The fee a validator without room says would win a place.</summary>
+            public readonly Dictionary<string, decimal> Names = new(StringComparer.Ordinal);
             /// <summary>These keep no place, as validators of an older version do not.</summary>
             public readonly HashSet<string> Older = new(StringComparer.Ordinal);
             /// <summary>These have places free, and need no fee.</summary>
@@ -78,6 +80,7 @@ namespace VerifiedXCore.Tests
                     {
                         attempt.Failed[a] = why;
                         attempt.Busy.Add(a);
+                        if (why != FrostMPCService.PriorityFeeNeededFailure && Names.TryGetValue(a, out var wins)) attempt.FeeThatWins[a] = wins;
                     }
                 // Asked once the others have answered: for a few seconds after a refusal, else for half a minute. Later in the attempt a start
                 // refused for want of a place is not taken any more (FrostSessionStorage.DKG_FEE_ASKED_SECONDS): only one that has the
@@ -171,6 +174,23 @@ namespace VerifiedXCore.Tests
             var run = await network.Create();
             Assert.True(done == (run.Result != null), $"{run.Error} after {run.Attempts} attempts");
             Assert.Equal(attempts, run.Attempts);
+        }
+
+        /// <summary>
+        /// One that has no room after the fee and names what would win a place: asked again and again where the fee that was paid is enough for
+        /// it, once more only where it is not, and the owner is told.
+        /// </summary>
+        [Theory]
+        [InlineData(1.00, true, 32)]
+        [InlineData(1.01, false, 3)]
+        public async Task OneThatNamesAHigherFeeThanWasPaid_IsAskedOnceMoreOnly(double names, bool done, int attempts)
+        {
+            using var network = new Timed(5);
+            var a = network.All[0].ValidatorAddress;
+            (network.NoRoomIn[a], network.Names[a]) = (Enumerable.Range(2, 30).ToArray(), (decimal)names);
+            var run = await network.Create();
+            Assert.True(done == (run.Result != null), $"{run.Error} after {run.Attempts} attempts");
+            Assert.Equal((attempts, 1, done ? null : (decimal?)names), (run.Attempts, network.Paid, run.PriorityFeeThatWins));
         }
 
         /// <summary>Where every validator is needed, one that sees the fee's block many blocks after the coordinator is asked until it does.</summary>

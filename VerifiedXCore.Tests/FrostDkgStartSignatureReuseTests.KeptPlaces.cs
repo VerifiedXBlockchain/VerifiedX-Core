@@ -335,6 +335,40 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A leader refused where the one place that can be won is kept for another's creation, whose fee counts no more, is told the priority fee,
+        /// and wins the place with it, though the other holds more. While that fee counts it is told a step more, which wins it as well.
+        /// </summary>
+        [Theory]
+        [InlineData(false, 1.00)]
+        [InlineData(true, 1.01)]
+        public async Task TheFeeNamedForAKeptPlace_WinsIt(bool counts, double named)
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            var (owner, payer) = (FundedKey(1_000_000M), FundedKey());
+            var paid = new Dictionary<string, decimal> { [owner.Address] = FrostSessionStorage.DkgPriorityFeePerPlace };
+            using var room = new FewPlaces(owner.Address);
+            FrostSessionStorage.TicketFeesForTests = a => paid.TryGetValue(a, out var fee) ? fee : 0M;
+            OthersTakeEveryFreePlace();
+            foreach (var s in FrostSessionStorage.DKGSessions.Values) s.Stage = FrostSessionStorage.DkgStage.SharesIn;
+            FrostSessionStorage.DKGSessions.TryRemove(FrostSessionStorage.DKGSessions.Values.First().SessionId, out _);
+            var (start, sign) = NextStart(true, owner);
+            await Taken(server, start);
+            if (!counts) { paid.Clear(); await Abort(server, AbortOf(start, sign)); }
+
+            var (status, body) = await TryStart(server, StartedFrom, NextStart(true, payer).Start);
+            Assert.Equal((HttpStatusCode.TooManyRequests, (decimal?)named), (status, FrostMPCService.FeeThatWinsIn(body)));
+            if (counts)
+            {
+                paid[payer.Address] = FrostSessionStorage.DkgPriorityFeePerPlace;
+                Assert.Equal(HttpStatusCode.TooManyRequests, (await TryStart(server, StartedFrom, NextStart(true, payer).Start)).Status);
+            }
+            paid[payer.Address] = (decimal)named;
+            await Taken(server, NextStart(true, payer).Start);
+        }
+
+        /// <summary>
         /// Among leaders whose fees count now, all as much for each place, the one that holds least gives way to one that holds more, as before:
         /// which of them paid first says nothing there.
         /// </summary>

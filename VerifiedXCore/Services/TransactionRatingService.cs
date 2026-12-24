@@ -510,6 +510,9 @@ namespace VerifiedXCore.Services
 
             return rating;
         }
+        /// <summary>The most other plain transfers of a sender's that wait when one more of it is taken: past them it is rated F.</summary>
+        internal const int MostTransfersWaiting = 50;
+
         private static async Task<TransactionRating> TXRating(Transaction tx)
         {
             TransactionRating rating = TransactionRating.A;
@@ -540,7 +543,7 @@ namespace VerifiedXCore.Services
                 if (pool.Count() > 50)
                 {
                     var waiting = TransactionData.WaitingRows(pool, x => x.Hash != tx.Hash && x.FromAddress == tx.FromAddress && x.TransactionType == TransactionType.TX);
-                    if (waiting.Count > 50)
+                    if (waiting.Count > MostTransfersWaiting)
                     {
                         rating = TransactionRating.F; // Fail. Too many tx's being broadcasted from that address. 
                         // Read whole only to lower their rating, and only those not lowered yet.
