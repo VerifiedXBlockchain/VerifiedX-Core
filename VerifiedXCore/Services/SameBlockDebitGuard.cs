@@ -739,11 +739,11 @@ namespace VerifiedXCore.Services
             return RecoverSignatureTime(incoming) is { } incomingSigned && incomingSigned > waitingSigned.Value;
         }
 
-        /// <summary>A Recover()'s SignatureTime, null when it has none it can be read as.</summary>
+        /// <summary>A Recover()'s SignatureTime as VerifyTX reads it, null when it has none it can be read as.</summary>
         internal static long? RecoverSignatureTime(Transaction tx)
         {
             if (string.IsNullOrEmpty(tx?.Data)) return null;
-            try { return JObject.Parse(tx.Data)["SignatureTime"]?.ToObject<long?>(); }
+            try { return ConsensusData.ParseObjectNoDates(tx.Data)["SignatureTime"]?.ToObject<long?>(); }
             catch (Exception) { return null; }
         }
 
