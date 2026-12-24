@@ -130,8 +130,10 @@ namespace VerifiedXCore.Tests
             Assert.False(FrostSessionStorage.DKGSessions[real.SessionId].IsAborted);
         }
 
-        [Fact]
-        public async Task ALeadersAbortSignature_IsNotAKeyCeremonyStart()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ALeadersAbortSignature_IsNoCeremonysStart(bool finished)
         {
             var client = await Participant();
             var uid = "vault-" + Guid.NewGuid().ToString("N");
@@ -139,17 +141,34 @@ namespace VerifiedXCore.Tests
             Assert.Equal(HttpStatusCode.OK, (await Post(client, real)).Status);
 
             // The leader's abort of an earlier attempt S is signed over "ABORT.{S}.{leader}.{t}": the leader message of a
-            // start under the session id "ABORT.{S}".
+            // start under the session id "ABORT.{S}". Its word that the creation has its key ends with a validator's address: no start's does.
+            var (prefix, why) = finished ? ("FINISHED.", "leader signature") : ("ABORT.", "reserved");
             var earlier = FrostDkgLeaderAuth.NewSessionId(Leader.Address);
             var t = TimeUtil.GetTime();
-            var abortSignature = SignedBy(Leader, FrostDKGAbortRequest.Message(earlier, Leader.Address, t));
-            var forged = UnsignedStart("ABORT." + earlier, uid, Leader, abortSignature, t);
+            var abortSignature = SignedBy(Leader, FrostDKGAbortRequest.Message(earlier, Leader.Address, t, finished ? Globals.ValidatorAddress : null));
+            var forged = UnsignedStart(prefix + earlier, uid, Leader, abortSignature, t);
 
             var (status, body) = await Post(client, forged);
 
             Assert.Equal(HttpStatusCode.Forbidden, status);
-            Assert.Contains("reserved", body);
+            Assert.Contains(why, body);
             Assert.True(FrostSessionStorage.DKGSessions.ContainsKey(real.SessionId));
+
+            // Nor a signing session's, whose start carries the same leader message.
+            var signing = new FrostSigningStartRequest { SessionId = prefix + earlier, SmartContractUID = uid, LeaderAddress = Leader.Address, Timestamp = t, LeaderSignature = abortSignature, SignerAddresses = new List<string> { Leader.Address }, RequiredThreshold = 51 };
+            using var request = new HttpRequestMessage(HttpMethod.Post, "/frost/sign/start") { Content = new StringContent(JsonConvert.SerializeObject(signing), Encoding.UTF8, "application/json") };
+            var answer = await client.SendAsync(request);
+            Assert.Equal(HttpStatusCode.Forbidden, answer.StatusCode);
+            Assert.Contains(why, await answer.Content.ReadAsStringAsync());
+            if (finished) return;
+
+            // Whose headers are refused before a large body is read.
+            FrostSigningPreAuth.Add(request, signing);
+            var large = new Microsoft.AspNetCore.Http.DefaultHttpContext();
+            large.Connection.RemoteIpAddress = IPAddress.Parse("203.0.113.9");
+            large.Request.Path = "/frost/sign/start";
+            foreach (var header in request.Headers) large.Request.Headers[header.Key] = header.Value.Single();
+            Assert.Contains("not a signing session's", FrostSigningPreAuth.Check(large, "203.0.113.0").Refusal);
         }
 
         [Fact]
