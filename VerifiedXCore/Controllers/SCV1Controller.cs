@@ -212,18 +212,30 @@ namespace VerifiedXCore.Controllers
             return output;
         }
 
+        /// <summary>The ids of the wallet's vault records and V1 records, ids only (no record is built).</summary>
+        internal static HashSet<string> VaultRecordIds()
+        {
+            var ids = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var uid in VerifiedXCore.Bitcoin.Models.VBTCContractV2.GetDb().Query().Select(x => x.SmartContractUID).ToEnumerable())
+                if (uid != null) ids.Add(uid);
+            if (VerifiedXCore.Bitcoin.Models.TokenizedBitcoin.GetDb() is { } v1)
+                foreach (var uid in v1.Query().Select(x => x.SmartContractUID).ToEnumerable())
+                    if (uid != null) ids.Add(uid);
+            return ids;
+        }
+
         /// <summary>
         /// Whether a copy that names no vault feature is a vault's all the same, which the NFT list leaves out: a copy an ownership
         /// transfer left without its features, or one kept without texts. What the wallet already holds answers first (its
         /// vault record or V1 record, or the chain's watch of the vault); a copy that has its texts runs no code. Only a copy kept
         /// without texts, which names nothing of itself, is asked of the chain's contract.
         /// </summary>
-        internal static bool NamesNoFeatureButIsAVault(SmartContractMain copy, SmartContractStateTrei state)
+        internal static bool NamesNoFeatureButIsAVault(SmartContractMain copy, SmartContractStateTrei state, Lazy<HashSet<string>> recordIds)
         {
             if (!copy.TextsOnChain && copy.Features is { Count: > 0 }) return false; // its features say what it is
             var uid = state.SmartContractUID;
-            if (VerifiedXCore.Bitcoin.Models.VBTCContractV2.GetContract(uid) != null || VerifiedXCore.Bitcoin.Models.TokenizedBitcoin.GetTokenContract(uid) != null
-                || VerifiedXCore.Bitcoin.Attestation.BtcAttestBalance.IsAttestedVault(uid))
+            // recordIds: the ids of the wallet's vault and V1 records (VaultRecordIds), read once a request.
+            if (recordIds.Value.Contains(uid) || VerifiedXCore.Bitcoin.Attestation.BtcAttestBalance.IsAttestedVault(uid))
                 return true;
             return copy.TextsOnChain
                 && (VerifiedXCore.Bitcoin.Services.VBTCService.IsVbtcV2Contract(state) || VerifiedXCore.Bitcoin.Services.VBTCService.IsVbtcV1Contract(state));
@@ -279,6 +291,7 @@ namespace VerifiedXCore.Controllers
 
                 var scStateTrei = SmartContractStateTrei.GetSCST();
                 var accounts = AccountData.GetAccounts().FindAll().ToList();
+                var recordIds = new Lazy<HashSet<string>>(VaultRecordIds); // once a request, when first needed
 
                 foreach (var sc in scs)
                 {
@@ -294,7 +307,7 @@ namespace VerifiedXCore.Controllers
                         }
                         if (rExist)
                             rExist = scState.NextOwner != null ? ReserveAccount.GetReserveAccountSingle(scState.NextOwner) != null ? true : false : true;
-                        if (!(exist || rExist) || NamesNoFeatureButIsAVault(sc, scState))
+                        if (!(exist || rExist) || NamesNoFeatureButIsAVault(sc, scState, recordIds))
                             continue;
 
                         var isToken = scState.IsToken != null ? scState.IsToken.Value : false;

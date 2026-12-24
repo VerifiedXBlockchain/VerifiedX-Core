@@ -2238,6 +2238,26 @@ namespace VerifiedXCore.Tests
             Assert.True(decompiles <= ((JArray)page["Results"]!).Count, $"{decompiles} decompiles for a page of {((JArray)page["Results"]!).Count}");
         }
 
+        /// <summary>The NFT list reads the ids of the wallet's vault and V1 records once a request, and finds both kinds in them.</summary>
+        [Fact]
+        public async Task TheNftList_ReadsTheIdsOfVaultAndV1RecordsOnce()
+        {
+            Globals.PathAuditRulesHeight = 0;
+            LocalOwner();
+            var vault = NewUid();
+            var body = VbtcTestContracts.VaultContractData(vault, "xSender", "tb1qfixture");
+            State(vault, body);
+            await Receive(Transfer(_owner, vault, body));
+            var v1 = NewUid();
+            TokenizedBitcoin.GetDb()!.Insert(new TokenizedBitcoin { SmartContractUID = v1, RBXAddress = _owner, TokenName = "v1", TokenDescription = "" });
+
+            var ids = VerifiedXCore.Controllers.SCV1Controller.VaultRecordIds();
+
+            Assert.Contains(vault, ids);
+            Assert.Contains(v1, ids);
+            Assert.Equal(2, ids.Count);
+        }
+
         /// <summary>A V1 record an earlier build wrote with overlong texts is brought to the bound once, at the start pass.</summary>
         [Fact]
         public async Task AV1RecordWrittenLong_IsCutOnce_AtTheStartPass()
