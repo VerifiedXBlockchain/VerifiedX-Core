@@ -725,6 +725,7 @@ namespace VerifiedXCore.Bitcoin.Services
             var (waited, waitedLast) = (0.0, false);                         // for places there, in seconds; and before the attempt to come
             var waitedFor = new HashSet<string>(StringComparer.Ordinal);     // came back after such a wait: asked once more if busy for another reason
             var tookPartLast = new HashSet<string>(StringComparer.Ordinal);  // in the last attempt
+            var heldLast = new HashSet<string>(StringComparer.Ordinal);      // has a place for the ceremony since then
             int? refusedSinceAWait = null;                                   // starts refused since the first wait for a place there; none once one began
             // What the owner paid that validators still count once a fee sent now is mined, and what they count with that fee.
             decimal PaidAlready() => VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.LeaderTicketAhead(ownerAddress, DkgPriorityFee.MinedWithinBlocks);
@@ -807,9 +808,10 @@ namespace VerifiedXCore.Bitcoin.Services
                     shortfall = ShortfallOf(participants.Count - sittingOut.Count + back.Count);
                 }
                 // One that stayed full is asked in turns with those at their most, where these would do too: asked alone for as long as it stays full,
-                // it used up the attempts before a place came free at the others. One that sat the last attempt out is asked at once: it may have
-                // room, or hold a place for the ceremony.
-                if (shortfall == null && atItsMost.Count > 0 && back.Any(sits => sits.Value.Why == DkgSitsOut.StayedFull && tookPartLast.Contains(sits.Key))
+                // it used up the attempts before a place came free at the others. One that came back with the fee sat that attempt out, and is asked
+                // at once: it may have room. Where few starts are signed, only if it has a place: it was asked for one beside the attempt.
+                if (shortfall == null && atItsMost.Count > 0 && back.Any(sits => sits.Value.Why == DkgSitsOut.StayedFull && sits.Value.Attempt == run.Attempts
+                        && (tookPartLast.Contains(sits.Key) || (fewSigned && !heldLast.Contains(sits.Key))))
                     && ShortfallOf(participants.Count - sittingOut.Count + back.Count(sits => sits.Value.Why != DkgSitsOut.StayedFull) + atItsMost.Count) == null)
                 {
                     back.RemoveAll(sits => sits.Value.Why == DkgSitsOut.StayedFull);
@@ -946,6 +948,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     ? await AttemptRunnerForTests(contractUid, sessionId, running, auth, sendWholeSet)
                     : await RunDkgAttempt(contractUid, sessionId, leaderAddress, running, threshold, progressCallback, auth, rekeyOf, participantShortfall, sendWholeSet, holdPlaceAt);
                 keepPlaces.UnionWith(outcome.KeepPlaces);
+                heldLast = outcome.TookPlace.ToHashSet(StringComparer.Ordinal);
                 if (outcome.Result != null)
                 {
                     // One that was dropped, or sat the last attempt out, keeps the place of the last start it took: that is free now too. Each is

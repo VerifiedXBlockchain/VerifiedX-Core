@@ -582,7 +582,10 @@ namespace VerifiedXCore.Tests
         [InlineData(300, 1, false)]
         [InlineData(100, 1, true)]
         [InlineData(100, 3, true)]
-        public async Task OneAtItsMost_AndThoseThatStayFull_AreAskedInTurns(int hasRoomAt, int stayFull, bool fullOnesHaveRoom)
+        [InlineData(20, 1, true, 6)]
+        [InlineData(60, 1, true, 6)]
+        [InlineData(100, 1, true, 6)]
+        public async Task OneAtItsMost_AndThoseThatStayFull_AreAskedInTurns(int hasRoomAt, int stayFull, bool fullOnesHaveRoom, int starts = 0)
         {
             var owner = FundedKey();
             using var room = new FewPlaces(owner.Address) { Paid = 0M };
@@ -605,17 +608,19 @@ namespace VerifiedXCore.Tests
                 over = waits.Seconds + 9 * n;                                      // a refused attempt is over in seconds
                 return attempt.Failed.Count == 0 ? null : attempt;
             });
-            var run = await FrostMPCService.CoordinateDKGCeremony(FrostDkgAttestation.NewContractUid(owner.Address), owner.Address, all, 51,
-                participantShortfall: n => n >= needed ? null : $"Only {n} of {needed}", payPriorityFee: () => { paid++; room.Paid = FrostSessionStorage.DkgPriorityFeePerPlace; return Task.FromResult(true); });
-            Assert.True(run.Result != null, run.Error);
+            var uid = FrostDkgAttestation.NewContractUid(owner.Address);
+            var run = await FrostMPCService.CoordinateDKGCeremony(uid, owner.Address, all, 51,
+                participantShortfall: n => n >= needed ? null : $"Only {n} of {needed}", payPriorityFee: () => { paid++; room.Paid = FrostSessionStorage.DkgPriorityFeePerPlace; return Task.FromResult(true); },
+                preSignedAuths: starts == 0 ? null : SignedBeforehand(owner, uid, CoordinatorKeyFor(uid)).Take(starts).ToList());
+            Assert.True(run.Result != null, $"{run.Error} {string.Join(" | ", attempts.Asked.Select(a => string.Join(",", a.Select(x => x[2..]))))} waited {waits.Seconds:0}");
             Assert.Equal((1, fullOnesHaveRoom), (paid, !run.Result!.ParticipantAddresses.Contains("xT00")));
             Assert.InRange(over, hasRoomAt, hasRoomAt + 200);                      // well before the fee counts no more
         }
 
         /// <summary>
         /// Validators that are dropped for want of a place come back when the fee is paid, and sit the next attempt out as the floor holds without
-        /// them. When one of them is needed after that, it is asked at once, whoever else is at its network's most: it was not asked since the
-        /// fee was paid, and may hold a place for the ceremony (<paramref name="holdsAPlace"/>).
+        /// them. When one of them is needed after that, it is asked at once, though another is at its network's most: it may have room. Where few
+        /// starts are signed, only as it holds a place for the ceremony (<paramref name="holdsAPlace"/>).
         /// </summary>
         [Theory]
         [InlineData(64, false)]
@@ -652,6 +657,49 @@ namespace VerifiedXCore.Tests
                 Assert.True(run.Result != null, run.Error);
                 Assert.Equal((1, 0.0), (paid, waits.Seconds));
                 Assert.Equal(new[] { "xS0", "xS3", "xS4", "xS5", "xS6", "xS7" }, run.Result!.ParticipantAddresses.OrderBy(a => a, StringComparer.Ordinal));
+            }
+            finally { FrostMPCService.PlacesHeldForTests = null; }
+        }
+
+        /// <summary>
+        /// Eight validators, seven needed, every place taken. xS0 names more than the fee: it is dropped before that is paid, and has no room after
+        /// it. xS2 is at its network's most in the first start after the fee, and has room from then on. The few starts an owner signed are not
+        /// spent on asking xS0 again: it was asked for a place beside that start, and gave none.
+        /// </summary>
+        [Theory]
+        [InlineData(6)]
+        [InlineData(64)]
+        public async Task StartsSignedBeforehand_AreNotSpentOnOneThatIsOutbid(int starts)
+        {
+            var owner = FundedKey();
+            using var room = new FewPlaces(owner.Address) { Paid = 0M };
+            using var waits = new Waits();
+            var all = Enumerable.Range(0, 8).Select(i => new VBTCValidator { ValidatorAddress = $"xS{i}", IPAddress = "127.0.0.1" }).ToList();
+            var (paid, paidAt, held) = (0, 0, new List<string>());
+            FrostMPCService.PlacesHeldForTests = at => held = at.Select(v => v.ValidatorAddress).ToList();
+            try
+            {
+                using var attempts = new EachAttempt((n, participants) =>
+                {
+                    if (paid > 0 && paidAt == 0) paidAt = n;
+                    var attempt = new FrostMPCService.DkgAttempt { Error = "start" };
+                    var hasRoom = paid > 0 && (n > paidAt || waits.Seconds > 0);
+                    if (hasRoom && held.Contains("xS2")) attempt.TookPlace.Add("xS2");
+                    foreach (var address in participants.Select(p => p.ValidatorAddress))
+                    {
+                        attempt.KeepPlaces.Add(address);
+                        if (address == "xS2" && paid > 0 && !hasRoom) { attempt.Failed[address] = "refused the DKG start (HTTP 429)"; attempt.AtItsMost.Add(address); }
+                        else if (paid == 0 || address == "xS0") { attempt.Failed[address] = FrostMPCService.PriorityFeeNeededFailure; attempt.FeeThatWins[address] = address == "xS0" ? 1.01M : 1M; }
+                        else attempt.TookPlace.Add(address);
+                        if (attempt.Failed.ContainsKey(address)) attempt.Busy.Add(address);
+                    }
+                    return attempt.Failed.Count == 0 ? null : attempt;
+                });
+                var uid = FrostDkgAttestation.NewContractUid(owner.Address);
+                var run = await FrostMPCService.CoordinateDKGCeremony(uid, owner.Address, all, 51, participantShortfall: n => n >= 7 ? null : $"Only {n} of 7",
+                    payPriorityFee: () => { paid++; room.Paid = FrostSessionStorage.DkgPriorityFeePerPlace; return Task.FromResult(true); },
+                    preSignedAuths: SignedBeforehand(owner, uid, CoordinatorKeyFor(uid)).Take(starts).ToList());
+                Assert.True(run.Result != null, $"paid {paid}, waited {waits.Seconds:0} s; asked: {string.Join(" | ", attempts.Asked.Select(a => string.Join(",", a.Select(x => x[2..]))))}; {run.Error}");
             }
             finally { FrostMPCService.PlacesHeldForTests = null; }
         }
