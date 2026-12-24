@@ -240,10 +240,9 @@ namespace VerifiedXCore.Tests
         [Fact]
         public async Task AWaitingRecoverPastItsTime_GivesWayToTheOwnersNewOne()
         {
-            // A Recover() around a recovery signature 700 s old, waiting in the pool (one that aged there, or an older node's
-            // admission).
+            // As a node takes it while it downloads blocks (no age check then): a Recover() around a recovery signature 700 s old.
             var dead = Recover(0, signedAt: TimeUtil.GetTime() - 700);
-            Assert.NotNull(TransactionData.GetPool().InsertSafe(dead));
+            Waiting(dead);
 
             var fresh = Recover(1);
             Assert.True(await PeerTakes(fresh));

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Net;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.SignalR;
@@ -21,10 +22,11 @@ namespace VerifiedXCore.Tests
 {
     /// <summary>
     /// Whole blocks, crafted by BlockchainData.CraftBlock_V5 as a validator crafts them and taken by a peer
-    /// (BlockValidatorService.ValidateBlock): the room of every candidate the block does not keep is filled from the rest of the
-    /// pool, so that an ordinary payment and a reserve's Recover() are not kept out by candidates that fail when checked, wait
-    /// for the block's contract read allowance, or are left out by the proposal's closing passes. Every transaction but the
-    /// failed Recover()s enters through the hub method peers call. Node-local: block validity is unchanged.
+    /// (BlockValidatorService.ValidateBlock): room is taken only by what the producer approves, each lane from its own part
+    /// (MempoolSizeUtility.Lane), and room the closing passes free is filled again, so that an ordinary payment and a reserve's
+    /// Recover() are not kept out by candidates that fail when checked, wait for the block's contract read allowance, or are
+    /// left out by the proposal's closing passes. Transactions enter through the hub method peers call unless a test says
+    /// otherwise. Node-local: block validity is unchanged.
     /// </summary>
     [Collection("DbContextSequential")]
     public class ProducerBlockRoomTests : MembershipChainTestBase
@@ -177,12 +179,12 @@ namespace VerifiedXCore.Tests
         private static long PoolBytes() => TransactionData.GetPool().FindAll().Sum(MempoolSizeUtility.CandidateBytes);
 
         /// <summary>
-        /// Failed Recover()s of other reserves fill the first cut's priority lane (they sort first and the owner's does not fit),
-        /// and ordinary payments, older than the owner's Recover(), are more than the rest of the 1 MB. The refill gives the
-        /// owner's Recover() the priority place the failed ones held, ahead of the payments.
+        /// Recover()s of other reserves past their time, together the whole 1 MB, sort ahead of the owner's in the priority lane,
+        /// and ordinary payments, older than the owner's Recover(), are more than the 1 MB. The dead ones take no room, so the
+        /// owner's Recover() is proposed, and the payments in their own lane.
         /// </summary>
         [Fact]
-        public async Task ARecoverThatDidNotFitTheFirstCut_GetsItsPriorityPlaceInTheRefill()
+        public async Task ARecoverBehindDeadOnes_IsProposed_BesideThePayments()
         {
             await Start();
             var now = Now;
@@ -244,8 +246,7 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// Below Globals.TypeDefinedFieldsHeight RESERVE transactions naming Mint() of one contract count as creations of it, and
         /// a block keeps one: the others wait for a later block before their full check (ProposalPrecheck), and their room goes
-        /// to the payments. (The refill of room the closing passes leave is BridgeLockCeilingTests'
-        /// ALockTheClosingPassesLeaveOut_GivesBackItsRoomUnderTheCeiling, which fails without the refill.)
+        /// to the payments. (Room the closing passes free is filled again: RoomTheClosingPassesFree_IsFilledAgain.)
         /// </summary>
         [Fact]
         public async Task SecondCreationsOfAContract_GiveTheirRoomToTheRest()
@@ -269,13 +270,13 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// Below Globals.TypeDefinedFieldsHeight, with three reserves in the order a block is validated in (A, B, C): B's rows
-        /// create X and then Y, and C's creates Y, so the first pass leaves C's out. A's creation of X comes in a refill (failed
-        /// candidates held the first cut). C's, left out before and its room refilled, does not come back, and A's waits: the
-        /// block holds no more than its room.
+        /// Below Globals.TypeDefinedFieldsHeight, three reserves' rows create contracts X and Y: B's create X and then Y, C's
+        /// creates Y, A's creates X, beside a block's worth of failed Recover()s and more than a block of payments. Whichever
+        /// comes first of each contract is proposed and the other waits: the block holds one creation of each contract and no
+        /// more than its room. (Room the closing passes free is filled again: RoomTheClosingPassesFree_IsFilledAgain.)
         /// </summary>
         [Fact]
-        public async Task ATransactionTheClosingPassesLeftOut_DoesNotComeBackAfterItsRoomWasRefilled()
+        public async Task CreationsOfOneContractByTwoReserves_OneIsProposed_WithinTheRoom()
         {
             Globals.TypeDefinedFieldsHeight = long.MaxValue;
             await Start();
@@ -293,7 +294,7 @@ namespace VerifiedXCore.Tests
                 row.TransactionRating = TransactionRating.A;
                 Assert.NotNull(TransactionData.GetPool().InsertSafe(row));
             }
-            // Past their time, as ones that aged in the pool: they fill the lane of the first cut, so A's row is left to a refill.
+            // Past their time, as ones that aged in the pool.
             var lane = MempoolSizeUtility.PriorityLaneBytes - 350 - PooledBytes(bX) - PooledBytes(bY) - PooledBytes(cY);
             for (var i = 0; i < 34; i++)
             {
@@ -308,12 +309,11 @@ namespace VerifiedXCore.Tests
 
             var block = await CraftAndRelay();
 
-            // B's creation of X came first, so A's waits for a later block unchecked (ProposalPrecheck: the block creates that
-            // contract already); the block holds one creation of each contract.
+            // The later creation of each waits for a later block unchecked (ProposalPrecheck: the block creates that contract
+            // already), or the closing passes leave it out.
             var hashes = block.Transactions.Select(t => t.Hash).ToHashSet();
-            Assert.Contains(bX.Hash, hashes);
+            Assert.Single(new[] { aX, bX }, t => hashes.Contains(t.Hash)); // one creation of X
             Assert.Single(new[] { bY, cY }, t => hashes.Contains(t.Hash)); // one creation of Y
-            Assert.DoesNotContain(aX.Hash, hashes);
             var bytes = block.Transactions.Where(t => t.FromAddress != "Coinbase_BlkRwd").Sum(PooledBytes); // without the reward
             Assert.True(bytes <= MempoolSizeUtility.PriorityLaneBytes * 1.005M, $"{bytes} bytes");
         }
@@ -413,6 +413,386 @@ namespace VerifiedXCore.Tests
             Assert.Contains(owners.Hash, hashes);
             Assert.Contains(payment.Hash, hashes);
             Assert.True(held.Count(t => !hashes.Contains(t.Hash)) > 0); // some waited for the allowance
+        }
+
+        // ── Lanes: what one lane's candidates fail or wait for costs no other lane ─────────────────────────────────────────
+
+        private readonly (int, int, long, long, long) _priorLanes =
+            (MempoolSizeUtility.MaxCandidatesCheckedPerBlock, MempoolSizeUtility.MaxRowsLookedAtPerBlock,
+             Globals.CsReportV3RulesHeight, Globals.TokenEntryBoundHeight, Globals.RecoveryTokensNamedHeight);
+
+        private readonly Func<long> _priorClock = TransactionData.ProposalMilliseconds;
+
+        /// <summary>The proposal's clock stands still: on a loaded machine its time would end a lane before its room or checks.</summary>
+        private static void ClockStandsStill() => TransactionData.ProposalMilliseconds = () => 0;
+
+        private void RestoreLanes()
+        {
+            (MempoolSizeUtility.MaxCandidatesCheckedPerBlock, MempoolSizeUtility.MaxRowsLookedAtPerBlock,
+             Globals.CsReportV3RulesHeight, Globals.TokenEntryBoundHeight, Globals.RecoveryTokensNamedHeight) = _priorLanes;
+            TransactionData.FullCheckRefusalForTests = null;
+            TransactionData.ProposalMilliseconds = _priorClock;
+        }
+
+        private static void Pooled(Transaction tx)
+        {
+            tx.TransactionRating = TransactionRating.A;
+            Assert.NotNull(TransactionData.GetPool().InsertSafe(tx));
+        }
+
+        private static bool InPool(Transaction tx) => TransactionData.GetPool().Exists(x => x.Hash == tx.Hash);
+
+        private static async Task<List<Transaction>> Payments(int count = 5)
+        {
+            var list = Enumerable.Range(0, count).Select(_ => Pay(Funded(), 0)).ToList();
+            foreach (var p in list) Assert.True(await PeerTakes(p));
+            return list;
+        }
+
+        /// <summary>A token contract, its transfers counted from <see cref="TokenEntryRules"/>.</summary>
+        private void Token(string uid) => SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
+        {
+            SmartContractUID = uid, OwnerAddress = Producer.Address, MinterAddress = Producer.Address, ContractData = "x", Nonce = 0,
+            TokenDetails = new VerifiedXCore.Models.SmartContracts.TokenDetails { TokenName = "T", TokenTicker = "T", ContractOwner = Producer.Address, TokenMintable = true, DecimalPlaces = 2 },
+        });
+
+        private static string TokenUid(int i) => $"0123456789abcdef0123456789ab{i:x4}:1790600001";
+
+        /// <summary>From the next block, a Recover() may name tokens to leave its recovery address (RecoveryTokens).</summary>
+        private static void TokenEntryRules() => Globals.CsReportV3RulesHeight = Globals.TokenEntryBoundHeight = Globals.RecoveryTokensNamedHeight = Tip + 1;
+
+        private static Key Holder(params string[] tokens)
+        {
+            var k = AKey();
+            StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei
+            {
+                Key = k.Address, Balance = 1M, Nonce = 0,
+                TokenAccounts = tokens.Select(t => TokenAccount.CreateTokenAccount(t, "T", "T", 10M, 2, 0)).ToList(),
+            });
+            return k;
+        }
+
+        /// <summary>A transfer of a token as the wallet builds it (TokenContractService), grown to <paramref name="size"/> pooled bytes (0: as built).</summary>
+        private static Transaction Transfer(Key from, string token, string to, long timestamp, int size = 0) => Sized(pad => Sign(new Transaction
+        {
+            FromAddress = from.Address, ToAddress = to, Amount = 0.0M, Nonce = 0, TransactionType = TransactionType.FTKN_TX,
+            Data = pad == 0 ? JsonConvert.SerializeObject(new { Function = "TokenTransfer()", ContractUID = token, FromAddress = from.Address, ToAddress = to, Amount = 1M })
+                : JsonConvert.SerializeObject(new { Function = "TokenTransfer()", ContractUID = token, FromAddress = from.Address, ToAddress = to, Amount = 1M, Pad = new string('p', pad) }),
+        }, from, timestamp), size);
+
+        /// <summary>A Recover() that names <paramref name="leave"/> to stay on the reserve (RecoveryTokens).</summary>
+        private static Transaction RecoverLeaving(Reserve r, string[] leave, long timestamp)
+        {
+            var now = Now;
+            var named = new RecoveryTokens(new[] { "ffffffffffffffffffffffffffffff01:1790600002" }, leave);
+            var sig = SignatureService.CreateSignature(RecoveryTokens.SignedMessage(now, r.Recovery.Address, r.Address, named), r.Recovery.Priv, r.Recovery.Pub);
+            return Sign(new Transaction
+            {
+                FromAddress = r.Address, ToAddress = "Reserve_Base", Amount = 0.0M, Nonce = 0, TransactionType = TransactionType.RESERVE,
+                Data = JsonConvert.SerializeObject(new { Function = "Recover()", RecoveryAddress = r.Recovery.Address, RecoverySigScript = sig, SignatureTime = now, Tokens = new { named.Take, named.Leave } }),
+            }, r.Vault, timestamp);
+        }
+
+        /// <summary>Counts the full checks of <paramref name="of"/> that the check's own rules passed.</summary>
+        private static Func<int> CountFullChecks(Func<Transaction, bool> of)
+        {
+            var count = 0;
+            TransactionData.FullCheckRefusalForTests = tx => { if (of(tx)) Interlocked.Increment(ref count); return null; };
+            return () => count;
+        }
+
+        /// <summary>
+        /// Payments of 29 KB, together more than the block, past their hour in the pool: each leaves the pool when its turn
+        /// comes and takes no room, so the payments after them are proposed.
+        /// </summary>
+        [Fact]
+        public async Task PaymentsPastTheirHour_TakeNoRoom()
+        {
+            try
+            {
+                ClockStandsStill();
+                await Start();
+                var now = Now;
+                var aged = Enumerable.Range(0, 40).Select(i => Pay(Funded(1.01M), 0, timestamp: now - Globals.MaxTxAgeSeconds - 60 + i, size: 29_000)).ToList();
+                foreach (var tx in aged) Pooled(tx);
+                Assert.True(PoolBytes() > MempoolSizeUtility.PriorityLaneBytes);
+                var payments = await Payments();
+
+                var block = await CraftAndRelay();
+
+                var hashes = block.Transactions.Select(t => t.Hash).ToHashSet();
+                Assert.All(payments, p => Assert.Contains(p.Hash, hashes));
+                Assert.All(aged, tx => Assert.False(InPool(tx)));
+            }
+            finally { RestoreLanes(); }
+        }
+
+        /// <summary>
+        /// Mints of a contract already minted, 29 KB each and together more than the block, leave the pool unchecked and take
+        /// no room. With the rows a proposal looks at lowered so that the mints use up the rest lane's part, the payments,
+        /// whose lane has its own part, are still proposed.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task MintsOfAMintedContract_TakeNoRoom_AndCostNoOtherLane(bool fewRows)
+        {
+            try
+            {
+                ClockStandsStill();
+                Globals.TypeDefinedFieldsHeight = long.MaxValue;
+                if (fewRows) MempoolSizeUtility.MaxRowsLookedAtPerBlock = 40; // the rest lane looks at 15
+                await Start();
+                const string minted = "ef:3";
+                SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei { SmartContractUID = minted, MinterAddress = Producer.Address, OwnerAddress = Producer.Address, ContractData = "x" });
+                var now = Now;
+                var mints = Enumerable.Range(0, 40).Select(i =>
+                {
+                    var k = Funded();
+                    return Sized(pad => Sign(new Transaction
+                    {
+                        FromAddress = k.Address, ToAddress = k.Address, Amount = 0.0M, Nonce = 0, TransactionType = TransactionType.NFT_MINT,
+                        Data = JsonConvert.SerializeObject(new[] { new { Function = "Mint()", ContractUID = minted, Data = new string('p', pad), MD5List = "" } }),
+                    }, k, now - 3000 + i), 29_000);
+                }).ToList();
+                foreach (var tx in mints) Pooled(tx);
+                var payments = await Payments();
+
+                var block = await CraftAndRelay();
+
+                var hashes = block.Transactions.Select(t => t.Hash).ToHashSet();
+                Assert.All(payments, p => Assert.Contains(p.Hash, hashes));
+                Assert.DoesNotContain(mints, m => hashes.Contains(m.Hash));
+                if (fewRows) Assert.Contains(mints, InPool); // looked at in a later block
+                else Assert.All(mints, m => Assert.False(InPool(m)));
+            }
+            finally { RestoreLanes(); }
+        }
+
+        /// <summary>
+        /// Transfers of tokens a Recover() in the block names to leave its recovery address, to that address: they wait for a
+        /// later block before their full check (SameBlockDebitGuard.TouchesEntryARecoverLeaves), however many tokens the
+        /// Recover() names and however large they are. The Recover() and the payments are proposed.
+        /// </summary>
+        [Theory]
+        [InlineData(1, 40, 29_000)]  // one token, transfers together more than the block
+        [InlineData(9, 21, 0)]       // nine tokens, 21 small transfers of each
+        [InlineData(7, 20, 0)]       // seven tokens, 20 of each, with few full checks
+        public async Task TransfersOfTokensARecoverNames_WaitUnchecked(int tokens, int each, int size)
+        {
+            try
+            {
+                ClockStandsStill();
+                if (tokens == 7) MempoolSizeUtility.MaxCandidatesCheckedPerBlock = 141;
+                await Start();
+                TokenEntryRules();
+                var uids = Enumerable.Range(1, tokens).Select(TokenUid).ToArray();
+                foreach (var u in uids) Token(u);
+                var reserve = AReserve(1M);
+                var now = Now;
+                var recover = RecoverLeaving(reserve, uids, now - 3200);
+                Assert.True(await PeerTakes(recover));
+                var transfers = new List<Transaction>();
+                foreach (var u in uids)
+                    for (var i = 0; i < each; i++)
+                    {
+                        var tx = Transfer(Holder(u), u, reserve.Recovery.Address, now - 3000 + transfers.Count, size);
+                        Assert.True(await PeerTakes(tx));
+                        transfers.Add(tx);
+                    }
+                var payments = await Payments();
+                var transferHashes = transfers.Select(t => t.Hash).ToHashSet();
+                var checkedInFull = CountFullChecks(tx => transferHashes.Contains(tx.Hash));
+
+                var block = await CraftAndRelay();
+
+                var hashes = block.Transactions.Select(t => t.Hash).ToHashSet();
+                Assert.Contains(recover.Hash, hashes);
+                Assert.All(payments, p => Assert.Contains(p.Hash, hashes));
+                Assert.Equal(0, checkedInFull());
+                Assert.All(transfers, t => Assert.True(InPool(t))); // valid: they wait for a later block
+            }
+            finally { RestoreLanes(); }
+        }
+
+        /// <summary>
+        /// An ordinary transfer of a token, to somebody else, beside many transfers of the same token to the address a
+        /// Recover() names it to leave: it is proposed, also with more than a block of others' valid payments waiting, all
+        /// newer than it.
+        /// </summary>
+        [Theory]
+        [InlineData(130, false)]
+        [InlineData(25, true)]
+        public async Task AnOrdinaryTransferOfAToken_IsProposed_BesideTransfersARecoverLeavesOut(int toTheRecovery, bool fullPool)
+        {
+            try
+            {
+                ClockStandsStill();
+                await Start();
+                TokenEntryRules();
+                var uid = TokenUid(1);
+                Token(uid);
+                var reserve = AReserve(1M);
+                var now = Now;
+                Assert.True(await PeerTakes(RecoverLeaving(reserve, new[] { uid }, now - 3200)));
+                for (var i = 0; i < toTheRecovery; i++)
+                    Assert.True(await PeerTakes(Transfer(Holder(uid), uid, reserve.Recovery.Address, now - 3000 + i)));
+                var ordinary = Transfer(Holder(uid), uid, AKey().Address, now - 1000, 5_000); // larger than any corner the payments leave
+                Assert.True(await PeerTakes(ordinary));
+                if (fullPool)
+                {
+                    for (var i = 0; i < 45; i++) Assert.True(await PeerTakes(Pay(Funded(), 0, timestamp: now - 500 + i, size: 27_000)));
+                    // Small payments, enough to fill the corners the large ones leave.
+                    for (var i = 0; i < 120; i++) Assert.True(await PeerTakes(Pay(Funded(), 0, timestamp: now - 400 + i)));
+                    Assert.True(PoolBytes() > MempoolSizeUtility.PriorityLaneBytes);
+                }
+
+                var block = await CraftAndRelay();
+
+                Assert.Contains(block.Transactions, t => t.Hash == ordinary.Hash);
+            }
+            finally { RestoreLanes(); }
+        }
+
+        /// <summary>
+        /// Valid transfers of one token that the full check refuses for a reason no precheck knows (a rule made up here, through
+        /// TransactionData.FullCheckRefusalForTests), more than the block's full checks: they use the rest lane's checks only.
+        /// The payments are proposed, and so is a transfer of another token, which takes its turns beside them.
+        /// </summary>
+        [Fact]
+        public async Task CandidatesRefusedForAReasonNoPrecheckKnows_CostOnlyTheirLane()
+        {
+            try
+            {
+                ClockStandsStill();
+                MempoolSizeUtility.MaxCandidatesCheckedPerBlock = 40; // the rest lane checks 15 in its own part
+                await Start();
+                var (refused, other) = (TokenUid(1), TokenUid(2));
+                Token(refused);
+                Token(other);
+                var now = Now;
+                var transfers = new List<Transaction>();
+                for (var i = 0; i < 60; i++)
+                {
+                    var tx = Transfer(Holder(refused), refused, AKey().Address, now - 3000 + i);
+                    Assert.True(await PeerTakes(tx));
+                    transfers.Add(tx);
+                }
+                var otherTransfer = Transfer(Holder(other), other, AKey().Address, now - 100);
+                Assert.True(await PeerTakes(otherTransfer));
+                var payments = await Payments();
+                var refusedHashes = transfers.Select(t => t.Hash).ToHashSet();
+                var refusals = 0;
+                TransactionData.FullCheckRefusalForTests = tx => refusedHashes.Contains(tx.Hash) && Interlocked.Increment(ref refusals) > 0 ? "refused by a rule of the test" : null;
+
+                var block = await CraftAndRelay();
+
+                var hashes = block.Transactions.Select(t => t.Hash).ToHashSet();
+                Assert.All(payments, p => Assert.Contains(p.Hash, hashes));
+                Assert.Contains(otherTransfer.Hash, hashes);
+                Assert.InRange(refusals, 1, MempoolSizeUtility.MaxCandidatesCheckedPerBlock - payments.Count - 1);
+                Assert.All(transfers, t => Assert.True(InPool(t)));
+            }
+            finally { RestoreLanes(); }
+        }
+
+        /// <summary>
+        /// Pairs of a Transfer() and an Update() of one contract by its holder, which a block cannot carry together
+        /// (DropContractSiblingConflicts leaves one out), half as many as the block's full checks: they cost the rest lane alone.
+        /// A sender's two payments and a payment of 0.05 VFX are proposed.
+        /// </summary>
+        [Fact]
+        public async Task PairsTheClosingPassesLeaveOneOf_CostOnlyTheirLane()
+        {
+            try
+            {
+                ClockStandsStill();
+                Globals.TypeDefinedFieldsHeight = long.MaxValue;
+                MempoolSizeUtility.MaxCandidatesCheckedPerBlock = 100;
+                await Start();
+                var now = Now;
+                Transaction Call(Key from, object call, long nonce, long timestamp, string? to = null) => Sign(new Transaction
+                {
+                    FromAddress = from.Address, ToAddress = to ?? from.Address, Amount = 0M, Nonce = nonce, TransactionType = TransactionType.NFT_TX,
+                    Data = JsonConvert.SerializeObject(new[] { call }),
+                }, from, timestamp);
+                var pairs = new List<Transaction>();
+                for (var i = 0; i < 50; i++)
+                {
+                    var k = Funded(0.01M);
+                    var uid = Guid.NewGuid().ToString("N") + ":" + (now - 100);
+                    SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
+                    {
+                        SmartContractUID = uid, ContractData = VbtcTestContracts.BuildContractData(uid, k.Address, null), MinterAddress = k.Address, OwnerAddress = k.Address, Nonce = 0,
+                    });
+                    var to = AKey().Address;
+                    var move = Call(k, new { Function = "Transfer()", ContractUID = uid, ToAddress = to, Data = "", Locators = "", MD5List = "" }, 0, now - 3000 + i, to);
+                    var update = Call(k, new { Function = "Update()", ContractUID = uid, Data = "" }, 1, now - 2990 + i);
+                    foreach (var tx in new[] { move, update })
+                        if (await PeerTakes(tx)) pairs.Add(tx);
+                }
+                Assert.True(pairs.Count >= 50);
+                var payer = Funded();
+                var smallPayer = Funded();
+                var (first, second) = (Pay(payer, 0), Pay(payer, 1));
+                var small = Sign(new Transaction
+                {
+                    FromAddress = smallPayer.Address, ToAddress = AKey().Address, Amount = (0.05M).ToNormalizeDecimal(), Nonce = 0, TransactionType = TransactionType.TX,
+                }, smallPayer);
+                foreach (var p in new[] { first, second, small }) Assert.True(await PeerTakes(p));
+
+                var block = await CraftAndRelay();
+
+                var hashes = block.Transactions.Select(t => t.Hash).ToHashSet();
+                Assert.Contains(first.Hash, hashes);
+                Assert.Contains(second.Hash, hashes);
+                Assert.Contains(small.Hash, hashes);
+            }
+            finally { RestoreLanes(); }
+        }
+
+        /// <summary>
+        /// A transaction the closing passes leave out gives its room back, and the room is filled again in the same proposal: a
+        /// holder's two transfers of a token that its balance covers only one of are both approved (each alone is valid), the
+        /// closing passes leave the second out (SameBlockDebitGuard.DropSameBlockOverspends), and the last of the other
+        /// transfers, which did not fit before, is proposed in its room.
+        /// </summary>
+        [Fact]
+        public async Task RoomTheClosingPassesFree_IsFilledAgain()
+        {
+            try
+            {
+                ClockStandsStill();
+                await Start();
+                var (spentToken, laterToken, othersToken) = (TokenUid(1), TokenUid(2), TokenUid(3));
+                foreach (var u in new[] { spentToken, laterToken, othersToken }) Token(u);
+                var now = Now;
+                const int size = 29_500; // 35 fit the block, 36 do not
+                Assert.True(35 * (long)size < 1_053_800 && 36 * (long)size > 1_053_800);
+                var spender = AKey();
+                StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei
+                {
+                    Key = spender.Address, Balance = 1M, Nonce = 0,
+                    TokenAccounts = new List<TokenAccount> { TokenAccount.CreateTokenAccount(spentToken, "T", "T", 1.5M, 2, 0) }, // one transfer and a half
+                });
+                var (spent, overspent) = (Transfer(spender, spentToken, AKey().Address, now - 300, size), Transfer(spender, spentToken, AKey().Address, now - 299, size));
+                var later = Holder(laterToken);
+                var (laterFirst, laterSecond) = (Transfer(later, laterToken, AKey().Address, now - 298, size), Transfer(later, laterToken, AKey().Address, now - 297, size));
+                var others = Enumerable.Range(0, 32).Select(i => Transfer(Holder(othersToken), othersToken, AKey().Address, now - 250 + i, size)).ToList();
+                Assert.True(await PeerTakes(spent));
+                // An older node's pool holds the holder's second; admission here takes none its holder cannot cover beside its first.
+                Pooled(overspent);
+                foreach (var tx in new[] { laterFirst, laterSecond }.Concat(others)) Assert.True(await PeerTakes(tx));
+
+                var block = await CraftAndRelay();
+
+                var hashes = block.Transactions.Select(t => t.Hash).ToHashSet();
+                Assert.Contains(spent.Hash, hashes);
+                Assert.DoesNotContain(overspent.Hash, hashes);
+                Assert.True(InPool(overspent)); // left for a later block
+                Assert.All(others.Concat(new[] { laterFirst, laterSecond }), t => Assert.Contains(t.Hash, hashes)); // the last in the room the second left
+            }
+            finally { RestoreLanes(); }
         }
     }
 }

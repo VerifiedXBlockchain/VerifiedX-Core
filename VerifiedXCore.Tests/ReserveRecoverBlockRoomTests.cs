@@ -20,8 +20,8 @@ using Xunit;
 namespace VerifiedXCore.Tests
 {
     /// <summary>
-    /// A producer's block is not left empty by pool transactions that fail when it checks them: the room they held in its
-    /// 1 MB cut is filled from the rest of the pool (TransactionData.ProcessTxPool, MempoolSizeUtility.Refill). A reserve's
+    /// A producer's block is not left empty by pool transactions that fail when it checks them: room is taken only by what it
+    /// approves, each lane from its own part (TransactionData.ProcessTxPool, MempoolSizeUtility.Lane). A reserve's
     /// Recover() enters a pool only with time left for the next blocks to take it, the pool's upkeep removes one past its
     /// time, and the proposal's closing passes cannot drop a Recover() for what another transaction of its reserve carries.
     /// All node-local: block validity is unchanged.
@@ -159,9 +159,9 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// Recover()s of other reserves past their time fill the producer's whole 1 MB cut, and sort ahead of the owner's
-        /// (older timestamps, the same priority place). Checked, they fail and leave the pool; the room they held is filled
-        /// from the rest, so the block carries the owner's valid Recover() and an ordinary payment.
+        /// Recover()s of other reserves past their time, together a whole 1 MB, sort ahead of the owner's (older timestamps, the
+        /// same priority place). Each leaves the pool when its turn comes and takes no room, so the block carries the owner's
+        /// valid Recover() and an ordinary payment.
         /// </summary>
         [Fact]
         public async Task CandidatesThatFailWhenChecked_GiveTheirRoomToTheRestOfThePool()
@@ -191,7 +191,6 @@ namespace VerifiedXCore.Tests
             Assert.True(await PeerTakes(owners));
             var payment = OtherSend(0);
             Assert.True(await PeerTakes(payment));
-            Assert.DoesNotContain(MempoolSizeUtility.SizeMempoolDown(TransactionData.GetPool().FindAll().ToList()), x => x.Hash == owners.Hash);
 
             var chosen = await TransactionData.ProcessTxPool();
 
@@ -212,33 +211,55 @@ namespace VerifiedXCore.Tests
             Assert.Equal(payments.Append(owners).Select(x => x.Hash).OrderBy(h => h, StringComparer.Ordinal), chosen.Select(x => x.Hash).OrderBy(h => h, StringComparer.Ordinal));
         }
 
+        /// <summary>
+        /// Each candidate is in one lane: a reserve's Recover() in the priority lane, one place per sender (the same sender's
+        /// second goes among the rest); an ordinary payment among the payments.
+        /// </summary>
         [Fact]
-        public void TheRefillTakesNoEvidence_NoSecondPriorityPlaceForASender_AndNothingOfferedBefore()
+        public void TheCut_PutsEachCandidateInItsLane_OnePriorityPlaceASender()
         {
             var now = TimeUtil.GetTime();
             Transaction Rated(Transaction tx) { tx.TransactionRating = TransactionRating.A; return tx; }
             var owners = Rated(Recover(_owner, 0, timestamp: now - 10));
             var second = Rated(Recover(_owner, 1, timestamp: now));   // the same sender's, later
             var payment = Rated(OtherSend(0));
-            payment.Timestamp = now - 5;                               // ordinary, between the two
-            // Evidence the lane would rank (rank 4) if a refill offered evidence at all.
-            var evidence = new Transaction { FromAddress = "xEvidence", TransactionType = TransactionType.VALIDATOR_EVIDENCE, TransactionRating = TransactionRating.A, Hash = "e", Timestamp = 1 };
 
-            var cut = new MempoolSizeUtility.BlockCut(new List<Transaction> { evidence, second, owners, payment });
-            Assert.Equal(new[] { owners.Hash }, cut.Refill(1000, 1).Select(x => x.Hash)); // at most the rows asked for: the lane's first
-            // The next refill, the block having kept the owner's first: no evidence, and no second priority place for the sender
-            // (it would come first).
-            Assert.Equal(new[] { payment.Hash, second.Hash }, cut.Refill(1000, 10, served: new HashSet<string> { _owner.Address }).Select(x => x.Hash));
-            Assert.Empty(cut.Refill(0, 10)); // each is offered once
+            var cut = new MempoolSizeUtility.BlockCut(new List<Transaction> { second, owners, payment });
 
-            // A sender whose priority place the block did not keep (its first failed) gets one in the refill.
-            var again = new MempoolSizeUtility.BlockCut(new List<Transaction> { evidence, second, owners, payment });
-            Assert.Equal(new[] { owners.Hash }, again.Refill(1000, 1).Select(x => x.Hash));
-            Assert.Equal(new[] { second.Hash, payment.Hash }, again.Refill(1000, 10, served: new HashSet<string>()).Select(x => x.Hash));
+            Assert.Equal(new[] { owners.Hash }, cut.Order(MempoolSizeUtility.Lane.Priority).Select(x => x.Hash));
+            Assert.Equal(new[] { payment.Hash }, cut.Order(MempoolSizeUtility.Lane.Payments).Select(x => x.Hash));
+            Assert.Equal(new[] { second.Hash }, cut.Order(MempoolSizeUtility.Lane.Rest).Select(x => x.Hash));
+            Assert.Equal(new[] { owners.Hash, payment.Hash, second.Hash }, cut.First().Select(x => x.Hash));
+        }
 
-            var first = new MempoolSizeUtility.BlockCut(new List<Transaction> { evidence, second, owners, payment }).First();
-            Assert.Equal(new[] { owners.Hash, payment.Hash, second.Hash }, first.Select(x => x.Hash)); // the first cut alike
-            Assert.Empty(new MempoolSizeUtility.BlockCut(new List<Transaction> { second }).Refill(MempoolSizeUtility.PriorityLaneBytes + 10_000, 10));
+        /// <summary>
+        /// The rest lane takes its candidates a group at a time (the contract or token each calls) and, in a group, a sender at a
+        /// time: each group's first comes before any group's second. Where the turns start is read from the previous block's
+        /// hash, so that the same group does not come first in every block. A plain payment's Data names no group.
+        /// </summary>
+        [Fact]
+        public void TheRestLane_TakesGroupsInTurns_StartingWhereThePreviousBlockSays()
+        {
+            var now = TimeUtil.GetTime();
+            var height = Globals.LastBlock.Height + 1;
+            var rows = new List<Transaction>();
+            foreach (var token in new[] { "aa:1", "bb:1", "cc:1" })
+                for (var i = 0; i < 3; i++)
+                    rows.Add(TokenCall(Funded(), token, "xSomeone", now - 100 + rows.Count)); // each group's rows one after another
+
+            var firstGroups = new HashSet<string>();
+            for (var seed = 0; seed < 20; seed++)
+            {
+                var order = MempoolSizeUtility.TakeInTurns(rows, height, $"hash{seed}");
+                Assert.Equal(rows.Count, order.Count);
+                Assert.Equal(3, order.Take(3).Select(t => MempoolSizeUtility.GroupsOf(t, height).Single()).Distinct().Count()); // one of each group first
+                firstGroups.Add(MempoolSizeUtility.GroupsOf(order[0], height).Single());
+            }
+            Assert.True(firstGroups.Count > 1);
+
+            var payment = OtherSend(0);
+            payment.Data = JsonConvert.SerializeObject(new { ContractUID = "aa:1" });
+            Assert.Equal(new[] { "type TX" }, MempoolSizeUtility.GroupsOf(payment, height));
         }
 
         /// <summary>
@@ -367,8 +388,8 @@ namespace VerifiedXCore.Tests
             MempoolSizeUtility.MaxCandidatesCheckedPerBlock = 50;
             try
             {
-                // 30 KB each: about 34 in the first cut, the rest of the 50 in refills. Each fails only its full check (its
-                // signature), so each costs one of the checks.
+                // 30 KB each, more than the block. Each fails only its full check (its signature), so each costs one of the
+                // checks.
                 var now = TimeUtil.GetTime();
                 var dead = Enumerable.Range(0, 80).Select(i => BadlySigned(Funded(), 0, now - 3000 + i, 30_000)).ToList();
                 TransactionData.GetPool().InsertBulk(dead);
@@ -459,8 +480,8 @@ namespace VerifiedXCore.Tests
                     tx.TransactionRating = TransactionRating.A;
                     return tx;
                 }
-                // Each about 26 KB: those of one kind are more than a cut, so the payment is past the first cut and gets in only
-                // if none of them used a check.
+                // Each about 26 KB: those of one kind are more than a block, and the payment, after them, gets in only if none
+                // of them used a check.
                 var pad = new string('p', 26_000);
                 var broke = Enumerable.Range(0, 40).Select(i => Payment(Funded(0M), now - 3000 + i, new { Pad = pad })).ToList();
                 var creations = Enumerable.Range(0, 40).Select(i => Payment(Funded(), now - 2900 + i, new { Function = "Mint()", ContractUID = "ab:1", Pad = pad })).ToList();
@@ -482,8 +503,7 @@ namespace VerifiedXCore.Tests
                     return Recover(r, 0, timestamp: now - 3100 + i, padding: 26_000);
                 }).ToList();
                 broke.AddRange(swept);
-                // Then small ones of senders with nothing to pay with, still older than the payment, which fill the corners of
-                // the first cut: without them the payment fitted what the large ones left of it.
+                // Then small ones of senders with nothing to pay with, still older than the payment.
                 broke.AddRange(Enumerable.Range(0, 60).Select(i => Payment(Funded(0M), now - 2700 + i)));
                 foreach (var tx in broke.Concat(creations).Concat(paused)) Pooled(tx);
                 Assert.True(broke.Sum(MempoolSizeUtility.CandidateBytes) > MempoolSizeUtility.PriorityLaneBytes);
@@ -773,12 +793,14 @@ namespace VerifiedXCore.Tests
             Assert.Equal(real, MempoolEvictionUtility.GetAdmissionStats().sizeBytes);
         }
 
-        private Transaction TokenCall((PrivateKey Key, string Pub, string Address) from, string contract, string to, long timestamp, TransactionType type = TransactionType.FTKN_TX, string function = "TokenTransfer()")
+        /// <summary>A contract call: its Data an object, as the wallet builds a token call (TokenContractService), or with <paramref name="asArray"/> a one-element array.</summary>
+        private Transaction TokenCall((PrivateKey Key, string Pub, string Address) from, string contract, string to, long timestamp, TransactionType type = TransactionType.FTKN_TX, string function = "TokenTransfer()", bool asArray = false)
         {
+            var call = new { Function = function, ContractUID = contract, FromAddress = from.Address, ToAddress = to, Amount = 1M };
             var tx = new Transaction
             {
                 FromAddress = from.Address, ToAddress = type == TransactionType.FTKN_TX ? to : from.Address, Amount = 0.0M, Nonce = 0, TransactionType = type, Timestamp = timestamp,
-                Data = JsonConvert.SerializeObject(new[] { new { Function = function, ContractUID = contract, FromAddress = from.Address, ToAddress = to, Amount = 1M } }),
+                Data = asArray ? JsonConvert.SerializeObject(new[] { call }) : JsonConvert.SerializeObject(call),
             };
             tx.Fee = FeeCalcService.CalculateTXFee(tx);
             tx.Build();
@@ -788,13 +810,15 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// The general rule: candidates that name one contract and fail their full check for a reason the precheck does not know
-        /// (here, token transfers from senders holding none of the token). With room for 25 checks, after 20 of the group failed
-        /// the rest of it goes behind every other candidate, and an ordinary payment after them is still checked and taken; the
-        /// group is not dropped, only put back.
+        /// Token transfers that fail their full check for a reason the precheck does not know, older than an ordinary payment and
+        /// more than the block's 25 full checks: transfers from senders holding none of the token (their Data an object, as the
+        /// wallet builds it), or with Data the transfer cannot read (an array). They use the rest lane's checks and what the
+        /// other lanes left; the payment is checked in its own lane's part and proposed, and the transfers not reached wait.
         /// </summary>
-        [Fact]
-        public async Task AGroupWhoseCandidatesKeepFailing_GoesBehindTheOthers_AfterItsShare()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task TransfersThatFailTheirFullCheck_LeaveThePaymentsTheirChecks(bool unreadable)
         {
             var prior = MempoolSizeUtility.MaxCandidatesCheckedPerBlock;
             MempoolSizeUtility.MaxCandidatesCheckedPerBlock = 25;
@@ -807,9 +831,11 @@ namespace VerifiedXCore.Tests
                     TokenDetails = new VerifiedXCore.Models.SmartContracts.TokenDetails { ContractOwner = _otherAddress, TokenName = "T", TokenTicker = "T" },
                 });
                 var now = TimeUtil.GetTime();
-                var group = Enumerable.Range(0, 30).Select(i => TokenCall(Funded(), token, AccountData.GetHumanAddress(NewKey().Pub), now - 3000 + i)).ToList();
+                var group = Enumerable.Range(0, 30).Select(i => TokenCall(Funded(), token, AccountData.GetHumanAddress(NewKey().Pub), now - 3000 + i, asArray: unreadable)).ToList();
                 var precheck = new ProposalPrecheck(Globals.LastBlock.Height + 1);
                 Assert.All(group, tx => Assert.Null(precheck.DeadReason(tx))); // a reason the precheck does not know
+                var refusal = (await TransactionValidatorService.VerifyTX(group[0])).Item2;
+                Assert.Contains(unreadable ? "could not be parsed" : "No tokens exist for this account", refusal, StringComparison.OrdinalIgnoreCase);
                 foreach (var tx in group) Pooled(tx);
                 var payment = OtherSend(0);
                 Assert.True(await PeerTakes(payment));
@@ -817,52 +843,11 @@ namespace VerifiedXCore.Tests
                 var chosen = await TransactionData.ProcessTxPool();
 
                 Assert.Contains(chosen, x => x.Hash == payment.Hash);
-                Assert.True(group.Count(InPool) > 0); // put back, not all checked
+                Assert.InRange(group.Count(InPool), 30 - (MempoolSizeUtility.MaxCandidatesCheckedPerBlock - 1), 29); // checked ones left the pool
             }
             finally
             {
                 MempoolSizeUtility.MaxCandidatesCheckedPerBlock = prior;
-            }
-        }
-
-        /// <summary>
-        /// Candidates put back for their group share a few checks of their own, taken a group at a time: with room for 6 such
-        /// checks, three groups of 25 failing token transfers each have 20 checked, then 2 more each, and the last 3 of each
-        /// wait in the pool for a later block; the payment after them is taken.
-        /// </summary>
-        [Fact]
-        public async Task CandidatesPutBackForTheirGroup_ShareAFewChecks_ATurnPerGroup()
-        {
-            var prior = MempoolSizeUtility.MaxDeferredChecksPerBlock;
-            MempoolSizeUtility.MaxDeferredChecksPerBlock = 6;
-            try
-            {
-                var now = TimeUtil.GetTime();
-                var groups = new List<List<Transaction>>();
-                for (var g = 0; g < 3; g++)
-                {
-                    var token = $"cd:{10 + g}";
-                    SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
-                    {
-                        SmartContractUID = token, MinterAddress = _otherAddress, OwnerAddress = _otherAddress, ContractData = "x",
-                        TokenDetails = new VerifiedXCore.Models.SmartContracts.TokenDetails { ContractOwner = _otherAddress, TokenName = "T", TokenTicker = "T" },
-                    });
-                    // The groups' candidates come one after another in the pool's order, the last group's last.
-                    var group = Enumerable.Range(0, 25).Select(i => TokenCall(Funded(), token, AccountData.GetHumanAddress(NewKey().Pub), now - 3000 + g * 100 + i)).ToList();
-                    foreach (var tx in group) Pooled(tx);
-                    groups.Add(group);
-                }
-                var payment = OtherSend(0);
-                Assert.True(await PeerTakes(payment));
-
-                var chosen = await TransactionData.ProcessTxPool();
-
-                Assert.Equal(new[] { payment.Hash }, chosen.Select(x => x.Hash));
-                Assert.All(groups, group => Assert.Equal(25 - MempoolSizeUtility.MaxLeftOutPerGroupPerBlock - 2, group.Count(InPool)));
-            }
-            finally
-            {
-                MempoolSizeUtility.MaxDeferredChecksPerBlock = prior;
             }
         }
 
@@ -874,39 +859,44 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// Once checking has taken a third of a block's time, the producer starts no refill: what it approved goes through the
-        /// closing passes and is proposed, and the payment a refill would have brought waits. With time left, the refill takes it.
+        /// Each lane has its own part of the proposal's time: a Recover() whose full check takes all of it ends the priority lane,
+        /// not the proposal. The payments are still checked in their own part, and take their part of the room; with time left
+        /// once each lane had its part, they take the rest of the room too.
         /// </summary>
         [Theory]
         [InlineData(false)]
         [InlineData(true)]
-        public async Task AProposalOutOfTime_StartsNoRefill_AndProposesWhatItApproved(bool outOfTime)
+        public async Task AFirstLaneThatTakesAllTheTime_LeavesThePaymentsTheirPart(bool slow)
         {
-            var prior = TransactionData.ProposalMilliseconds;
-            var calls = 0;
-            TransactionData.ProposalMilliseconds = () => calls++ == 0 || !outOfTime ? 0 : Globals.BlockTime / 3;
+            var (priorClock, priorRefusal) = (TransactionData.ProposalMilliseconds, TransactionData.FullCheckRefusalForTests);
+            long clock = 0;
+            TransactionData.ProposalMilliseconds = () => clock;
+            var owners = Recover(_owner, 0);
+            TransactionData.FullCheckRefusalForTests = tx =>
+            {
+                if (slow && tx.Hash == owners.Hash) clock += MempoolSizeUtility.ProposalTimeMs; // its check takes the whole time
+                return null;
+            };
             try
             {
+                Assert.True(await PeerTakes(owners));
                 var now = TimeUtil.GetTime();
-                var early = Paying(Funded(), now - 60);
-                Pooled(early);
-                var failing = Enumerable.Range(0, 40).Select(i => BadlySigned(Funded(), 0, now - 50 + i, 27_000)).ToList();
-                foreach (var tx in failing) Pooled(tx);
-                var late = Paying(Funded(), now, 27_000); // too large for what the cut leaves
-                Pooled(late);
-                var cut = MempoolSizeUtility.SizeMempoolDown(TransactionData.GetPool().FindAll().ToList());
-                Assert.Contains(cut, x => x.Hash == early.Hash);
-                Assert.DoesNotContain(cut, x => x.Hash == late.Hash);
+                var payments = Enumerable.Range(0, 30).Select(i => Paying(Funded(), now - 50 + i, 27_000)).ToList();
+                foreach (var p in payments) Pooled(p);
+                var firstHash = payments[0].Hash;
+                var size = MempoolSizeUtility.CandidateBytes(TransactionData.GetPool().FindOne(x => x.Hash == firstHash));
+                var inTheirPart = (int)(MempoolSizeUtility.PartOf(MempoolSizeUtility.PriorityLaneBytes, MempoolSizeUtility.Lane.Payments) / size);
+                Assert.InRange(inTheirPart, 1, payments.Count - 1); // their part holds fewer than the block
 
                 var chosen = await TransactionData.ProcessTxPool();
 
-                var expected = outOfTime ? new[] { early.Hash } : new[] { early.Hash, late.Hash };
-                Assert.Equal(expected.OrderBy(h => h, StringComparer.Ordinal), chosen.Select(x => x.Hash).OrderBy(h => h, StringComparer.Ordinal));
-                Assert.True(InPool(late)); // proposed or waiting, it stays in the pool until a block takes it
+                var hashes = chosen.Select(x => x.Hash).ToHashSet();
+                Assert.Contains(owners.Hash, hashes);
+                Assert.Equal(slow ? inTheirPart : payments.Count, payments.Count(p => hashes.Contains(p.Hash)));
             }
             finally
             {
-                TransactionData.ProposalMilliseconds = prior;
+                (TransactionData.ProposalMilliseconds, TransactionData.FullCheckRefusalForTests) = (priorClock, priorRefusal);
             }
         }
 
@@ -924,7 +914,7 @@ namespace VerifiedXCore.Tests
                 const string minted = "ef:3";
                 SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei { SmartContractUID = minted, MinterAddress = _otherAddress, OwnerAddress = _otherAddress, ContractData = "x" });
                 var now = TimeUtil.GetTime();
-                var mints = Enumerable.Range(0, 30).Select(i => TokenCall(Funded(), minted, "x", now - 3000 + i, TransactionType.NFT_MINT, "Mint()")).ToList();
+                var mints = Enumerable.Range(0, 30).Select(i => TokenCall(Funded(), minted, "x", now - 3000 + i, TransactionType.NFT_MINT, "Mint()", asArray: true)).ToList();
                 Assert.All(mints, tx => Assert.NotNull(new ProposalPrecheck(Globals.LastBlock.Height + 1).DeadReason(tx)));
                 foreach (var tx in mints) Pooled(tx);
                 var payment = OtherSend(0);

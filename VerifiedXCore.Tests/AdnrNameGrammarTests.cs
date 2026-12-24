@@ -67,10 +67,10 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public void UnderLoad_ABackdatedRegistration_DoesNotWinOverAnEarlierOneTheSizeCutDrops()
+        public void UnderLoad_ABackdatedRegistration_DoesNotWinOverAnEarlierOne()
         {
-            // The earlier registration carries a later Timestamp, so the 1 MB cut (Timestamp order) drops it; the backdated
-            // one, seen second, sorts first. Only the earliest seen per name goes to the cut, so neither is proposed.
+            // The earlier registration carries a later Timestamp; the backdated one, seen second, sorts first. Only the earliest
+            // seen per name is a candidate, and a flood of payments does not take the room of its lane.
             var earlier = new Transaction { Hash = "earlier", Id = new ObjectId(1, 1, 1, 1), Timestamp = 9_000_000, TransactionType = TransactionType.ADNR, TransactionRating = TransactionRating.A, Data = "{\"Function\":\"AdnrCreate()\",\"Name\":\"alice\"}", Signature = new string('s', 4_000) }; // larger than any gap the cut leaves
             var backdated = new Transaction { Hash = "backdated", Id = new ObjectId(2, 1, 1, 2), Timestamp = 1, TransactionType = TransactionType.ADNR, TransactionRating = TransactionRating.A, Data = "{\"Function\":\"AdnrCreate()\",\"Name\":\"Alice\"}" };
             var filler = Enumerable.Range(0, 3_000).Select(i => new Transaction
@@ -81,8 +81,8 @@ namespace VerifiedXCore.Tests
             pool.AddRange(filler);
 
             var proposed = MempoolSizeUtility.SizeMempoolDown(TransactionData.EarliestRegistrationPerName(pool));
-            Assert.DoesNotContain(proposed, t => t.Hash == "earlier");   // cut by size, as before
-            Assert.DoesNotContain(proposed, t => t.Hash == "backdated"); // never reaches the cut
+            Assert.Contains(proposed, t => t.Hash == "earlier");         // in its lane's part of the room
+            Assert.DoesNotContain(proposed, t => t.Hash == "backdated"); // never a candidate
             Assert.True(proposed.Count < pool.Count);
 
             Assert.Equal(new[] { "earlier" }, TransactionData.EarliestRegistrationPerName(new List<Transaction> { backdated, earlier }).Select(t => t.Hash));

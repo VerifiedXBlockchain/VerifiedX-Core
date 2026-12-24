@@ -597,6 +597,19 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
+        /// Proposal: whether a transaction debits or credits a token entry that a Recover() already taken names to leave its row
+        /// (<paramref name="taken"/>'s <see cref="State.Leaving"/>, from RecoveryTokens.Leaving). Such a transaction and the
+        /// Recover() do not share a block (<see cref="DropSameBlockOverspends"/>), so it waits for a later block.
+        /// </summary>
+        internal static bool TouchesEntryARecoverLeaves(Transaction tx, State taken, long height)
+        {
+            if (taken.Leaving.Count == 0 || tx == null) return false;
+            if (GetDebits(tx, height).Any(d => taken.Leaving.Contains(Canonical(d.Key, taken.CanonicalUids))))
+                return true;
+            return TokenCredit(tx, height) is { } entry && taken.LeavesTheRow(entry);
+        }
+
+        /// <summary>
         /// The token entry a transaction's apply credits, read as the apply reads it (StateData.TokenTransfer and TokenMint): a
         /// transfer's payee's, a mint's owner's. From the height a recovery names tokens (RecoveryTokens.Active); null below it and
         /// for every other transaction (a token deploy credits a contract no row holds yet).

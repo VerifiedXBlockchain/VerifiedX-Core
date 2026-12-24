@@ -405,7 +405,10 @@ function NftMain(q : string) : string {{ if q == ""getroyaltydata"" {{ return ""
             Assert.Equal(tip + 1, Tip);
         }
 
-        /// <summary>One that does not fit what is left leaves out only itself and its sender's later ones; it is not read for the pass that leaves it out.</summary>
+        /// <summary>
+        /// One that does not fit what is left leaves out only itself and what its sender sends after it in its lane; it is not
+        /// read for the pass that leaves it out. Its sender's later payment, in the payments' lane, is proposed.
+        /// </summary>
         [Fact]
         public async Task OneThatDoesNotFitWhatIsLeft_WaitsAlone_AndIsNotReadAgain()
         {
@@ -423,9 +426,9 @@ function NftMain(q : string) : string {{ if q == ""getroyaltydata"" {{ return ""
             var reads = new System.Collections.Concurrent.ConcurrentDictionary<string, int>();
             SmartContractMain.DecompileForTests = body => reads.AddOrUpdate(body, 1, (_, n) => n + 1);
             var chosen = await Chosen();
-            Assert.Equal(Hashes(new[] { first, small }), Hashes(chosen));
+            Assert.Equal(Hashes(new[] { first, small, largeSendersNext }).OrderBy(h => h, StringComparer.Ordinal), Hashes(chosen).OrderBy(h => h, StringComparer.Ordinal));
             Assert.False(reads.ContainsKey(bodies["large"]));
-            Assert.True(Pooled(large) && Pooled(largeSendersNext));
+            Assert.True(Pooled(large));
         }
 
         /// <summary>

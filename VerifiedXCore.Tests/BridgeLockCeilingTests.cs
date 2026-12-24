@@ -207,8 +207,8 @@ namespace VerifiedXCore.Tests
         /// that room, is then proposed. Driven through ProcessTxPool.
         /// </summary>
         [Theory]
-        [InlineData(false)] // the other lock checked in the same cut, held back for the claim
-        [InlineData(true)]  // the other lock offered by a refill: failing candidates hold the first cut
+        [InlineData(false)]
+        [InlineData(true)]  // with a block's worth of payments that fail their full check besides
         public async Task ALockTheClosingPassesLeaveOut_GivesBackItsRoomUnderTheCeiling(bool inARefill)
         {
             var priorTypeDefined = Globals.TypeDefinedFieldsHeight;
@@ -257,9 +257,8 @@ namespace VerifiedXCore.Tests
                     TransactionData.GetPool().InsertSafe(tx);
                 if (inARefill)
                 {
-                    // Payments that fail their full check (a signature of nobody's), older than the rest: they fill the first cut
-                    // to leave room for the four before the other lock, and one more, the second of one of their senders, what
-                    // the cut's rounding to 1.00 MB leaves.
+                    // Payments that fail their full check (a signature of nobody's), older than the rest, together the block's room
+                    // but for the four, and one more, the second of one of their senders.
                     static long Size(Transaction t) => VerifiedXCore.Utilities.MempoolSizeUtility.CandidateBytes(t);
                     var four = new[] { holderTransfer, otherPayment, holderLock }.Sum(t => Size(TransactionData.GetPool().FindOne(x => x.Hash == t.Hash)));
                     var failingSenders = Enumerable.Range(0, 35).Select(_ => NewSender(_ => true).Address).ToList();
@@ -277,7 +276,6 @@ namespace VerifiedXCore.Tests
                     for (var i = 0; i < 35; i++)
                         TransactionData.GetPool().InsertSafe(Failing(i, now - 100 + i, fill / 35, i));
                     TransactionData.GetPool().InsertSafe(Failing(99, now - 15, 5_300, 34));
-                    Assert.DoesNotContain(VerifiedXCore.Utilities.MempoolSizeUtility.SizeMempoolDown(TransactionData.GetPool().FindAll().ToList()), x => x.Hash == otherLock.Hash);
                 }
 
                 var proposed = await TransactionData.ProcessTxPool();
@@ -320,7 +318,7 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// From Globals.BridgeLockIdClaimHeight a block takes one lock of an id. Locks of one id from many senders wait without a
-        /// full check of each, so they use none of the block's checks and their room goes to the rest, also past the first cut.
+        /// full check of each, so they use none of the block's checks and take no room.
         /// </summary>
         [Fact]
         public async Task LocksOfOneId_UseNoneOfTheBlocksChecks()
@@ -360,9 +358,9 @@ namespace VerifiedXCore.Tests
                 }
                 var locks = senders.Select((s, i) => LockOfId(s, now - 100 + i)).ToList();
                 foreach (var l in locks) TransactionData.GetPool().InsertSafe(l);
-                // Payments of senders with nothing to pay with, about 26 KB each and more than a cut, older than the honest
-                // payment: it is past the first cut, and gets in only if neither they nor the locks used a check.
-                for (var i = 0; i < 42 + 60; i++) // then 60 small ones, which fill the corners of the cut
+                // Payments of senders with nothing to pay with, about 26 KB each and more than a block, older than the honest
+                // payment: it gets in only if neither they nor the locks used a check.
+                for (var i = 0; i < 42 + 60; i++) // then 60 small ones
                 {
                     var k = new PrivateKey("secp256k1");
                     var pub = "04" + Convert.ToHexString(k.publicKey().toString()).ToLowerInvariant();

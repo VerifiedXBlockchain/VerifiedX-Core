@@ -1,13 +1,14 @@
 ﻿using Newtonsoft.Json;
 using VerifiedXCore.Models;
+using VerifiedXCore.Services;
 
 namespace VerifiedXCore.Utilities
 {
     public class MempoolSizeUtility
     {
         /// <summary>
-        /// Block space the priority lane may take. It is taken first, out of the same 1 MB as the rest of the pool, so a
-        /// block stays within the size peers take a broadcast block at.
+        /// The block's room, which the lanes divide (<see cref="Lane"/>): 1 MB, so a block stays within the size peers take a
+        /// broadcast block at.
         /// </summary>
         public const long PriorityLaneBytes = 1024 * 1024;
 
@@ -89,74 +90,223 @@ namespace VerifiedXCore.Utilities
             catch (JsonException) { return false; }
         }
 
+
         /// <summary>
-        /// The most candidates a producer checks for one block, the first cut and its refills together (<see cref="BlockCut"/>):
-        /// what one 1 MB cut of the smallest transactions holds, so that refilling the room of candidates that failed adds no
-        /// more checking work than one cut of small transactions already costs. Node-local: a block is judged as before.
-        /// Replaceable for tests.
+        /// The most candidates a producer checks in full for one block, all lanes together (<see cref="LaneBudget"/>): what one
+        /// 1 MB block of the smallest transactions holds. Node-local: a block is judged as before. Replaceable for tests.
         /// </summary>
         internal static int MaxCandidatesCheckedPerBlock = 2_000;
 
         /// <summary>
-        /// How many of a sender's candidates one proposal may check and not take (they failed and left the pool, wait for a
-        /// later block, or were left out by the closing passes) before its later ones wait for the next block unchecked: a
-        /// sender whose transactions fail (its balance spent by the block before, its reserve swept) or cannot share a block
-        /// costs the producer this many checks, not one for every transaction it sent. Node-local.
+        /// The most candidates a producer looks at for one block, all lanes together: each is prechecked (the transaction, the
+        /// clock and a state row or two are read), and then checked in full or not. Node-local. Replaceable for tests.
+        /// </summary>
+        internal static int MaxRowsLookedAtPerBlock = 50_000;
+
+        /// <summary>The time one proposal's checking may take, all lanes together: a third of the block time, on this node's clock. Node-local.</summary>
+        public static long ProposalTimeMs => Globals.BlockTime / 3;
+
+        /// <summary>How many times one proposal fills again the room its closing passes freed; it ends with them once more. Node-local.</summary>
+        public const int MaxRefillRoundsPerBlock = 2;
+
+        /// <summary>
+        /// How many of a sender's candidates one proposal may check and not take (they failed and left the pool, or were left
+        /// out by the closing passes) before its later ones wait for the next block unchecked: a sender whose transactions fail
+        /// (its balance spent by the block before, its reserve swept) or cannot share a block costs the producer this many
+        /// checks, not one for every transaction it sent. Node-local.
         /// </summary>
         public const int MaxLeftOutPerSenderPerBlock = 3;
-
-        /// <summary>
-        /// How many of a group's candidates (those naming one contract or token, TransactionData.ProcessTxPool) one proposal may
-        /// check and not take before the rest of the group goes behind every candidate of another group: about a hundred
-        /// groups, each its own paid contract, to use up <see cref="MaxCandidatesCheckedPerBlock"/>. Node-local.
-        /// </summary>
-        public const int MaxLeftOutPerGroupPerBlock = 20;
-
-        /// <summary>
-        /// The most full checks one proposal gives the candidates put back for their group, all groups together; the rest wait
-        /// for a later block. Node-local. Replaceable for tests.
-        /// </summary>
-        internal static int MaxDeferredChecksPerBlock = 100;
-
-        /// <summary>How many times one proposal refills its cut: its work does not grow with the number of small rows that wait. Node-local.</summary>
-        public const int MaxRefillsPerBlock = 16;
-
-        /// <summary>How many times one proposal reads its closing passes between refills; it ends with them once more. Node-local.</summary>
-        public const int MaxClosingRunsPerBlock = 8;
 
         /// <summary>The size a candidate counts for, as the cut measures it.</summary>
         public static long CandidateBytes(Transaction tx) => JsonConvert.SerializeObject(tx).Length;
 
-        public static List<Transaction> SizeMempoolDown(List<Transaction> mempoolTxs) => new BlockCut(mempoolTxs).First();
+        /// <summary>Fewer bytes than any transaction counts for (<see cref="CandidateBytes"/>: every field of it is written).</summary>
+        private const long SmallestRowBytes = 200;
 
         /// <summary>
-        /// One block's cut of the pool, ordered and measured once. <see cref="First"/> is the 1 MB the block is built from;
-        /// <see cref="Refill"/> gives, from the transactions not yet offered and in the same order, more candidates for the
-        /// room left once those offered were checked. Each transaction is offered at most once, evidence only in the first
-        /// cut (a block takes at most <see cref="MaxEvidencePerBlock"/>), and a sender at most one priority place, counted
-        /// only where the place was given (a refill is told which senders' places the block kept).
+        /// The lanes a proposal fills (TransactionData.ProcessTxPool), each from its own part of the block's room, of the full
+        /// checks, of the rows looked at and of the time (<see cref="PartOf"/>). What a lane does not use goes to the others once
+        /// each has had its part; no lane takes another's. So what fails, waits or is left out in one lane, for whatever reason,
+        /// costs that lane alone.
+        /// </summary>
+        public enum Lane
+        {
+            /// <summary>What has priority (<see cref="PriorityLaneRank"/>), a reserve's Recover() among it: one place per sender.</summary>
+            Priority = 0,
+            /// <summary>Ordinary payments (TransactionType.TX): they call no contract, claim no name, and the chain acts on no Data of theirs.</summary>
+            Payments = 1,
+            /// <summary>Everything else, taken a group at a time (<see cref="GroupsOf"/>).</summary>
+            Rest = 2,
+        }
+
+        /// <summary>The lanes in the order a proposal fills them.</summary>
+        public static readonly Lane[] Lanes = { Lane.Priority, Lane.Payments, Lane.Rest };
+
+        /// <summary>Each lane's part, in eighths, of the block's room, the full checks, the rows looked at and the time.</summary>
+        private static readonly int[] LaneEighths = { 1, 4, 3 };
+
+        /// <summary>A lane's part of <paramref name="whole"/>.</summary>
+        public static long PartOf(long whole, Lane lane) => whole * LaneEighths[(int)lane] / 8;
+
+        /// <summary>
+        /// The Bitcoin attestation's own transactions (a report of up to BtcAttestRules.MaxReportTxBytes, finality votes, vault
+        /// re-keys): signed by the validators, bounded by their one-per-block rules, and what the chain's view of Bitcoin and its
+        /// finality wait on. They are the priority lane's first and take their room from the whole block, not from the lane's
+        /// part; the parts divide what they leave. Nor do the lane's parts of the checks and time hold them back.
+        /// </summary>
+        public static bool TakenBeforeTheParts(Transaction tx) => VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType);
+
+        /// <summary>
+        /// The groups a candidate of the rest lane takes its turns in: the contract or token it calls, read only for the types
+        /// that call one (LedgerIntegrityRules.ContractCallTypes), and the one it creates; for a vBTC V2 transaction, each
+        /// contract it draws on; otherwise its type.
+        /// </summary>
+        public static List<string> GroupsOf(Transaction tx, long height)
+        {
+            var keys = new List<string>(2);
+            void Add(string? key)
+            {
+                if (!string.IsNullOrEmpty(key) && !keys.Contains(key, StringComparer.OrdinalIgnoreCase)) keys.Add(key); // LiteDB lookups ignore case
+            }
+            try
+            {
+                if (LedgerIntegrityRules.ContractCallTypes.Contains(tx.TransactionType))
+                {
+                    Add(LedgerIntegrityRules.DispatchedCall(tx.Data, height).ContractUID);
+                    Add(LedgerIntegrityRules.CreatedContractUid(tx, height));
+                }
+                else if (tx.TransactionType.ToString().StartsWith("VBTC_V2_", StringComparison.Ordinal))
+                {
+                    foreach (var (key, _) in SameBlockDebitGuard.GetDebits(tx, height))
+                        if (key.Kind != SameBlockDebitGuard.LedgerKind.Native) Add(key.ContractUid);
+                }
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"Reading the groups of {tx.Hash} failed: {ex.Message}", "MempoolSizeUtility.GroupsOf()");
+            }
+            if (keys.Count == 0) keys.Add("type " + tx.TransactionType);
+            return keys;
+        }
+
+        /// <summary>A place to start at among <paramref name="count"/>, different for each block: read from <paramref name="seed"/> (the previous block's hash) and <paramref name="key"/>.</summary>
+        internal static int StartOf(string? seed, string key, int count)
+        {
+            if (count <= 1) return 0;
+            var hash = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes((seed ?? "") + "\u001f" + key));
+            return (int)(BitConverter.ToUInt32(hash, 0) % (uint)count);
+        }
+
+        /// <summary>
+        /// <paramref name="rows"/> a group at a time (<see cref="GroupsOf"/>) and, in each group, a sender at a time (each sender's
+        /// first, then each one's second, and so on), starting with a group, and in each group with a sender, that
+        /// <paramref name="seed"/> chooses: the same rows do not come first in every block, and no group goes behind another.
+        /// A row of several groups comes at its first turn; a sender's rows keep their order.
+        /// </summary>
+        internal static List<Transaction> TakeInTurns(List<Transaction> rows, long height, string? seed)
+        {
+            static List<T> Rotated<T>(List<T> list, int start) => list.Skip(start).Concat(list.Take(start)).ToList();
+            static List<Transaction> Interleaved(List<List<Transaction>> queues)
+            {
+                var result = new List<Transaction>();
+                var active = queues.Where(q => q.Count > 0).ToList();
+                for (var turn = 0; active.Count > 0; turn++)
+                {
+                    foreach (var q in active) result.Add(q[turn]);
+                    active = active.Where(q => q.Count > turn + 1).ToList();
+                }
+                return result;
+            }
+
+            var groups = new Dictionary<string, List<Transaction>>(StringComparer.OrdinalIgnoreCase);
+            foreach (var tx in rows)
+                foreach (var key in GroupsOf(tx, height))
+                    (groups.TryGetValue(key, out var list) ? list : groups[key] = new List<Transaction>()).Add(tx);
+            var keys = groups.Keys.OrderBy(k => k, StringComparer.OrdinalIgnoreCase).ToList();
+            var queues = Rotated(keys, StartOf(seed, "", keys.Count)).Select(key =>
+            {
+                var senders = groups[key].GroupBy(t => Privacy.PrivateTransactionTypes.CutSender(t) ?? "#" + t.Hash, StringComparer.Ordinal)
+                    .Select(g => g.ToList()).ToList();
+                return Interleaved(Rotated(senders, StartOf(seed, key, senders.Count)));
+            }).ToList();
+            var taken = new HashSet<Transaction>(ReferenceEqualityComparer.Instance);
+            return Interleaved(queues).Where(taken.Add).ToList();
+        }
+
+        public static List<Transaction> SizeMempoolDown(List<Transaction> mempoolTxs) => new BlockCut(mempoolTxs, Globals.LastBlock?.Hash).First();
+
+        /// <summary>One proposal's use of each lane's part (<see cref="Lane"/>): the room its approved rows hold, rows looked at, full checks, time.</summary>
+        public sealed class LaneBudget
+        {
+            private readonly long[] _bytes = new long[3], _rows = new long[3], _checks = new long[3], _ms = new long[3];
+            private long _totalBytes, _beforeTheParts;
+
+            public long Checks(Lane lane) => _checks[(int)lane];
+
+            /// <summary>Whether a lane may look at no more candidates: in its own part, or (<paramref name="ownPart"/> false) in what all lanes left.</summary>
+            public bool Spent(Lane lane, bool ownPart)
+            {
+                var i = (int)lane;
+                return ownPart
+                    ? _checks[i] >= PartOf(MaxCandidatesCheckedPerBlock, lane) || _rows[i] >= PartOf(MaxRowsLookedAtPerBlock, lane) || _ms[i] >= PartOf(ProposalTimeMs, lane)
+                    : _checks.Sum() >= MaxCandidatesCheckedPerBlock || _rows.Sum() >= MaxRowsLookedAtPerBlock || _ms.Sum() >= ProposalTimeMs;
+            }
+
+            /// <summary>
+            /// Whether <paramref name="size"/> more bytes fit the block and, in its own part, the lane's room: its part of what
+            /// the transactions taken before the parts (<see cref="TakenBeforeTheParts"/>) leave of the block.
+            /// </summary>
+            public bool HasRoom(Lane lane, long size, bool ownPart, bool beforeTheParts = false) =>
+                FitsTheCut(_totalBytes, size) && (!ownPart || beforeTheParts || _bytes[(int)lane] + size <= PartOf(PriorityLaneBytes - _beforeTheParts, lane));
+
+            /// <summary>Whether not even the smallest transaction fits (<see cref="HasRoom"/>): the lane need look no further.</summary>
+            public bool IsFull(Lane lane, bool ownPart) => !HasRoom(lane, SmallestRowBytes, ownPart);
+
+            public void LookedAt(Lane lane) => _rows[(int)lane]++;
+            public void Checked(Lane lane) => _checks[(int)lane]++;
+            public void Took(Lane lane, long ms) => _ms[(int)lane] += Math.Max(0, ms);
+            public void Add(Lane lane, long size, bool beforeTheParts = false)
+            {
+                if (beforeTheParts) _beforeTheParts += size; else _bytes[(int)lane] += size;
+                _totalBytes += size;
+            }
+
+            /// <summary>The room taken is what <paramref name="rows"/> hold, each in its lane.</summary>
+            public void Holds(IEnumerable<Transaction> rows, Func<Transaction, Lane> laneOf, Func<Transaction, long> sizeOf)
+            {
+                Array.Clear(_bytes);
+                _totalBytes = _beforeTheParts = 0;
+                foreach (var tx in rows) Add(laneOf(tx), sizeOf(tx), TakenBeforeTheParts(tx));
+            }
+        }
+
+        /// <summary>
+        /// One block's candidates, each in its lane (<see cref="Lane"/>) and ordered once: the evidence a block takes
+        /// (<see cref="MaxEvidencePerBlock"/>) and the priority lane's order, one place per sender; the ordinary payments a sender
+        /// at a time (each sender's first, then each one's second, and so on, within a turn by rating and then by date
+        /// received); the rest a group at a time (<see cref="TakeInTurns"/>), those that may read contract code last, the best
+        /// paid first (TransactionData.BestPaidReadsFirst). Each transaction is offered at most once (<see cref="Offered"/>).
         /// <para>A reserve with a Recover() waiting offers its Recover() alone: a block carries a Recover() as its reserve's only
         /// transaction, so the reserve's other transactions would only hold room the proposal then leaves empty. They wait.</para>
         /// </summary>
         public sealed class BlockCut
         {
-            private readonly List<Transaction> _eligible;
-            private readonly List<Transaction> _laneOrder;
-            private readonly List<Transaction> _restOrder;
+            private readonly Dictionary<Transaction, Lane> _lanes = new(ReferenceEqualityComparer.Instance);
+            private readonly List<Transaction>[] _orders = { new(), new(), new() };
             private readonly Dictionary<Transaction, long> _sizes = new(ReferenceEqualityComparer.Instance);
             private readonly HashSet<Transaction> _offered = new(ReferenceEqualityComparer.Instance);
             /// <summary>The other transactions of reserves with a Recover() waiting, not offered while that Recover() may be taken (<see cref="Release"/>).</summary>
             private readonly Dictionary<string, List<Transaction>> _besideRecover = new(StringComparer.Ordinal);
             private readonly HashSet<Transaction> _withheld = new(ReferenceEqualityComparer.Instance);
 
-            public BlockCut(List<Transaction> mempoolTxs)
+            /// <param name="seed">What the rest lane's turns start from (<see cref="TakeInTurns"/>): the previous block's hash.</param>
+            public BlockCut(List<Transaction> mempoolTxs, string? seed = null)
             {
                 var next = (Globals.LastBlock?.Height ?? 0) + 1;
-                _eligible = mempoolTxs.Where(x => x.TransactionRating != null && x.TransactionRating != TransactionRating.F).ToList();
-                // Of vault withdrawals no more than the block may carry, before they take its space (Globals.CoinsInValueOrderHeight):
-                // the first cut and every refill offer only these.
-                _eligible = VerifiedXCore.Services.BlockWithdrawalCap.WithinPool(_eligible, next);
-                var rest = _eligible.Where(x => x.TransactionType != TransactionType.VALIDATOR_EVIDENCE).ToList();
+                var eligible = mempoolTxs.Where(x => x.TransactionRating != null && x.TransactionRating != TransactionRating.F).ToList();
+                // Of vault withdrawals no more than the block may carry, before they take its space (Globals.CoinsInValueOrderHeight).
+                eligible = VerifiedXCore.Services.BlockWithdrawalCap.WithinPool(eligible, next);
+                var rest = eligible.Where(x => x.TransactionType != TransactionType.VALIDATOR_EVIDENCE).ToList();
                 var recovering = new HashSet<string>(rest.Where(x => x.TransactionType == TransactionType.RESERVE && IsRecover(x)).Select(x => x.FromAddress ?? ""), StringComparer.Ordinal);
                 foreach (var tx in rest.Where(x => x.FromAddress != null && recovering.Contains(x.FromAddress) && !(x.TransactionType == TransactionType.RESERVE && IsRecover(x))))
                 {
@@ -167,16 +317,27 @@ namespace VerifiedXCore.Utilities
                 // timestamp their sender chose.
                 var stalledOrder = rest.Where(x => x.TransactionType == TransactionType.VBTC_V2_BTC_STALLED_REPORT)
                     .ToDictionary(x => x, x => StalledOrder(x, next), ReferenceEqualityComparer.Instance);
-                _laneOrder = rest.Where(InPriorityLane).OrderBy(x => PriorityLaneRank(x))
+                var laneOrder = rest.Where(InPriorityLane).OrderBy(x => PriorityLaneRank(x))
                     .ThenByDescending(x => stalledOrder.TryGetValue(x, out var o) ? o.Fresh : 0)
                     .ThenBy(x => stalledOrder.TryGetValue(x, out var o) ? o.Hash : "", StringComparer.Ordinal)
                     .ThenBy(x => x.Timestamp).ToList();
-                // The rest of the pool taken a sender at a time: each sender's first, then each one's second, and so on, and
-                // within a turn by rating and then by date received, so that no sender's second (one of a pair the block
-                // cannot take together, a backlog of the earliest dates) comes before another sender's first of any rating.
-                // Each private transaction counts as its own sender.
+                // Evidence first and bounded (TakeEvidence); evidence it does not take waits for the next block. Then one priority
+                // place per sender (the Bitcoin attestation's sender-less transactions are bounded by their one-per-block rules
+                // and validator signatures); a sender's further ones are among the rest.
+                var priority = TakeEvidence(eligible, PartOf(PriorityLaneBytes, Lane.Priority), out _);
+                var placed = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var tx in laneOrder)
+                    if (TakenBeforeTheParts(tx) || placed.Add(tx.FromAddress ?? ""))
+                        priority.Add(tx);
+                priority.AddRange(rest.Where(x => TakenBeforeTheParts(x) && !InPriorityLane(x)).OrderBy(x => x.Timestamp));
+                var inPriority = new HashSet<Transaction>(priority, ReferenceEqualityComparer.Instance);
+                // A sender at a time: each sender's first, then each one's second, and so on, and within a turn by rating and
+                // then by date received, so that no sender's second (one of a pair the block cannot take together, a backlog of
+                // the earliest dates) comes before another sender's first of any rating. Each private transaction counts as its
+                // own sender. Name and shop registrations in the order this node saw them.
                 var turns = new Dictionary<string, int>(StringComparer.Ordinal);
-                _restOrder = rest.OrderBy(x => x.TransactionRating).ThenBy(x => x.Timestamp)
+                var others = Data.TransactionData.RegistrationsInArrivalOrder(rest.Where(x => !inPriority.Contains(x))
+                    .OrderBy(x => x.TransactionRating).ThenBy(x => x.Timestamp)
                     .Select((x, i) =>
                     {
                         var key = Privacy.PrivateTransactionTypes.CutSender(x) ?? ("#" + x.Hash);
@@ -185,12 +346,47 @@ namespace VerifiedXCore.Utilities
                         return (Tx: x, Turn: turn, Index: i);
                     })
                     .OrderBy(t => t.Turn).ThenBy(t => t.Tx.TransactionRating).ThenBy(t => t.Index)
-                    .Select(t => t.Tx).ToList();
+                    .Select(t => t.Tx).ToList());
+                var payments = others.Where(x => x.TransactionType == TransactionType.TX).ToList();
+                var readsCode = new HashSet<Transaction>(others.Where(x => x.TransactionType != TransactionType.TX
+                    && next >= Globals.ContractBlockReadBudgetHeight && LedgerIntegrityRules.MayReadContractCode(x, next)), ReferenceEqualityComparer.Instance);
+                var inTurns = TakeInTurns(others.Where(x => x.TransactionType != TransactionType.TX && !readsCode.Contains(x)).ToList(), next, seed);
+                var bestPaid = Data.TransactionData.BestPaidReadsFirst(others.Where(readsCode.Contains).ToList(), next);
+                Assign(Lane.Priority, priority);
+                Assign(Lane.Payments, payments);
+                Assign(Lane.Rest, inTurns.Concat(bestPaid));
             }
+
+            private void Assign(Lane lane, IEnumerable<Transaction> rows)
+            {
+                foreach (var tx in rows)
+                {
+                    _lanes[tx] = lane;
+                    _orders[(int)lane].Add(tx);
+                }
+            }
+
+            /// <summary>Whether the block has no candidate at all.</summary>
+            public bool IsEmpty => _orders.All(o => o.Count == 0);
+
+            /// <summary>A lane's candidates, in the order it takes them (those offered or withheld among them: <see cref="IsOpen"/>).</summary>
+            public IReadOnlyList<Transaction> Order(Lane lane) => _orders[(int)lane];
+
+            /// <summary>The lane a transaction is a candidate of; one the cut was not made with, by its type.</summary>
+            public Lane LaneOf(Transaction tx) => _lanes.TryGetValue(tx, out var lane) ? lane
+                : tx.TransactionType == TransactionType.TX ? Lane.Payments : InPriorityLane(tx) || TakenBeforeTheParts(tx) ? Lane.Priority : Lane.Rest;
+
+            /// <summary>Whether a candidate may still be offered: not offered yet, and not withheld beside its reserve's Recover().</summary>
+            public bool IsOpen(Transaction tx) => !_offered.Contains(tx) && !_withheld.Contains(tx);
+
+            public void Offered(Transaction tx) => _offered.Add(tx);
+
+            /// <summary>A candidate held for a claim that has since been given back: it may be offered again.</summary>
+            public void OfferAgain(Transaction tx) => _offered.Remove(tx);
 
             /// <summary>
             /// The reserve's Recover() will not be taken (it failed, or can no longer be valid): its other transactions, withheld
-            /// beside it, are offered by later refills as any others.
+            /// beside it, are candidates as any others.
             /// </summary>
             public void Release(string reserve)
             {
@@ -206,57 +402,27 @@ namespace VerifiedXCore.Utilities
                 return size;
             }
 
-            public List<Transaction> First() => Cut(0, int.MaxValue, withEvidence: true, served: null);
-
             /// <summary>
-            /// Candidates not yet offered for the room <paramref name="bytesTaken"/> leaves of the 1 MB, at most
-            /// <paramref name="maxRows"/>. A sender of <paramref name="served"/> (one whose priority place the block kept) gets
-            /// no second one; any other sender may have one, also when an earlier cut offered it one that the block did not keep.
+            /// What the block holds if every candidate is valid: each lane's part of the room, then what the lanes left, in lane
+            /// order. Nothing is offered by it.
             /// </summary>
-            public List<Transaction> Refill(long bytesTaken, int maxRows, ISet<string>? served = null) =>
-                maxRows <= 0 ? new List<Transaction>() : Cut(bytesTaken, maxRows, withEvidence: false, served);
-
-            private List<Transaction> Cut(long bytesTaken, int maxRows, bool withEvidence, ISet<string>? served)
+            public List<Transaction> First()
             {
-                var laneSenders = new HashSet<string>(served ?? (IEnumerable<string>)Array.Empty<string>(), StringComparer.Ordinal);
-                // The priority lane first, from the same space: within a rating the pool is taken oldest first, and a sender
-                // chooses its timestamp, so these could otherwise be kept out of blocks. One per sender (the Bitcoin
-                // attestation's sender-less transactions are bounded by their one-per-block rules and validator signatures);
-                // what the lane has no room for joins the rest of the pool.
-                // Evidence first and bounded (TakeEvidence); evidence it does not take waits for the next block, never joins the
-                // rest of the pool.
-                long laneBytes = 0;
-                var lane = withEvidence ? TakeEvidence(_eligible, PriorityLaneBytes, out laneBytes) : new List<Transaction>();
-                laneBytes += bytesTaken;
-                foreach (var tx in _laneOrder)
-                {
-                    if (lane.Count >= maxRows) break;
-                    if (_offered.Contains(tx) || _withheld.Contains(tx)) continue;
-                    var oneASender = !VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType);
-                    if (oneASender && laneSenders.Contains(tx.FromAddress ?? ""))
-                        continue;
-                    var size = SizeOf(tx);
-                    if (laneBytes + size > PriorityLaneBytes)
-                        continue;
-                    if (oneASender) laneSenders.Add(tx.FromAddress ?? "");
-                    lane.Add(tx);
-                    _offered.Add(tx);
-                    laneBytes += size;
-                }
-                var sizeCount = laneBytes; // the rest of the pool fills what the lane left of the 1 MB
-                var txList = new List<Transaction>();
-                foreach (var tx in _restOrder)
-                {
-                    if (lane.Count + txList.Count >= maxRows) break;
-                    if (_offered.Contains(tx) || _withheld.Contains(tx)) continue;
-                    var size = SizeOf(tx);
-                    if (!FitsTheCut(sizeCount, size)) continue;
-                    txList.Add(tx);
-                    _offered.Add(tx);
-                    sizeCount += size;
-                }
-                foreach (var tx in lane) _offered.Add(tx); // evidence taken
-                return lane.Concat(txList).ToList();
+                var budget = new LaneBudget();
+                var taken = new List<Transaction>();
+                var took = new HashSet<Transaction>(ReferenceEqualityComparer.Instance);
+                foreach (var ownPart in new[] { true, false })
+                    foreach (var lane in Lanes)
+                        foreach (var tx in Order(lane))
+                        {
+                            if (!IsOpen(tx) || took.Contains(tx)) continue;
+                            var size = SizeOf(tx);
+                            if (!budget.HasRoom(lane, size, ownPart, TakenBeforeTheParts(tx))) continue;
+                            took.Add(tx);
+                            taken.Add(tx);
+                            budget.Add(lane, size, TakenBeforeTheParts(tx));
+                        }
+                return taken;
             }
         }
 
