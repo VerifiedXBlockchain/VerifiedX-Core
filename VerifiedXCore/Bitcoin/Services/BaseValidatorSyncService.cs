@@ -1135,16 +1135,22 @@ namespace VerifiedXCore.Bitcoin.Services
 
             async Task<bool> SendAsync(string[] list, string[] remove, System.Collections.Concurrent.ConcurrentDictionary<string, string>? handedBack)
             {
-                if (list.Length + remove.Length == 0) return false;
                 // A list that would leave the contract below its minimum is not sent; while newcomers are missing from it,
                 // the validators are still asked, for the seat signatures they hand back (they check the newcomers left out
-                // before they judge the minimum), so the change can be sent with them.
-                var belowMinimum = BaseSignerSetPolicy.LeftAfter(view.Validators, remove, list.Length, alsoLeaving) < BaseSignerSetPolicy.MinValidators;
+                // before they judge the minimum), so the change can be sent with them. So they are when all that signed have to
+                // wait: asked about those, they check the others first too. That can last for weeks, so not on every pass.
                 var gathering = handedBack != null && list.Length < full.Length;
+                var allWait = list.Length + remove.Length == 0;
+                if (allWait && gathering && seats.Count < full.Length) list = full.Where(seats.ContainsKey).ToArray();
+                if (list.Length + remove.Length == 0) return false;
+                var those = $"{myBase}|{changePoint}|{nonce}|{string.Join(",", list)}";
+                if (allWait && !MayAskAboutThoseThatWait(those)) return false;
+                var belowMinimum = BaseSignerSetPolicy.LeftAfter(view.Validators, remove, list.Length, alsoLeaving) < BaseSignerSetPolicy.MinValidators;
                 if (belowMinimum && !gathering) return false;
                 var memberSigs = await CollectAsync("CHANGE", list, changePoint, nonce, members, ipOf, myBase, view, ChangeDigest(list, remove), remove,
                     leftOutSigned: gathering ? handedBack : null, handedBackOver: SeatDigest);
-                if (belowMinimum) return false;
+                if (allWait && !handedBack!.IsEmpty) _thoseThatWaitAsked.TryRemove(those, out _);   // it was worth asking: if the change then does not go, ask again on the next pass
+                if (belowMinimum || allWait) return false;
                 if (!UserBridgeMintService.Enough(view, view.RequiredMintSignatures, memberSigs.Keys))
                 {
                     LogUtility.Log($"[BaseValidatorSync] V6 change at {changePoint} ({list.Length} added, {remove.Length} removed): {view.Validators.Count(memberSigs.ContainsKey)}/{view.RequiredMintSignatures} validator signatures.", "BaseValidatorSyncService");
@@ -1157,6 +1163,20 @@ namespace VerifiedXCore.Bitcoin.Services
                 }, BaseBridgeService.CONTRACT_ABI_V6);
                 return true;
             }
+        }
+
+        /// <summary>How long a sender waits before it asks the validators again about the same new ones that all have to wait.</summary>
+        private static readonly TimeSpan ThoseThatWaitAskedAgain = TimeSpan.FromMinutes(30);
+
+        /// <summary>By sender, change point, nonce and those that signed: when the validators were last asked about them.</summary>
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTime> _thoseThatWaitAsked = new(StringComparer.Ordinal);
+
+        /// <summary>Whether the validators were not asked about these in the last <see cref="ThoseThatWaitAskedAgain"/>; they count as asked now.</summary>
+        private static bool MayAskAboutThoseThatWait(string these)
+        {
+            var now = Clock();
+            foreach (var past in _thoseThatWaitAsked.Where(a => now - a.Value >= ThoseThatWaitAskedAgain).ToList()) _thoseThatWaitAsked.TryRemove(past);
+            return _thoseThatWaitAsked.TryAdd(these, now);
         }
 
         /// <summary>

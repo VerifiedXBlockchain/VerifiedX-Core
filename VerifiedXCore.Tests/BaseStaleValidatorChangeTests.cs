@@ -445,6 +445,62 @@ namespace VerifiedXCore.Tests
             Assert.Equal(Bases(_all), _contract.Validators.OrderBy(a => a, StringComparer.Ordinal));
         }
 
+        /// <summary>
+        /// Seven validators and three new seats: one signs for the sender, one for the other validators that check but never for the sender, and
+        /// one for nobody. The first alone would have to wait. The sender still asks the validators, is handed the second one's signature, and
+        /// both go; at first too few validators sign that, and it is sent on the next pass.
+        /// </summary>
+        [Fact]
+        public async Task WhenAllThatSignedHaveToWait_TheSenderStillAsksForTheOthers()
+        {
+            var (honest, late) = (New(7), New(3));
+            await Start(honest, late);
+            for (var day = 0; day < 3; day++) await NextChangePoint(honest.Concat(late.Take(day + 1)));
+            Assert.Empty(RuleNow().Goes(new[] { late[0].Base }).Add);
+            Down(late.Skip(2));
+            _network.Refuses = (ip, _) => ip == late[1].Ip && !BaseSignerSetTests.ValidatorNetwork.AskedWhileAnswering;
+            var sender = SenderOf(honest);
+            Down(honest.Where(v => v != sender).Take(3).Append(late[2]));
+            await Loops(new[] { sender }, hours: 0);
+            Assert.Empty(_contract.Calls);
+            Down(late.Skip(2));
+            await Loops(new[] { sender }, hours: 0);
+            Assert.Equal(new[] { "proposeValidatorChange" }, _contract.Calls);
+            Assert.Equal(Bases(late.Take(2)), _contract.Add);
+        }
+
+        /// <summary>
+        /// Seven validators and three new seats, one of which signs and has to wait while the other two answer nobody. The sender asks the
+        /// validators about it once, and again only half an hour later, or once the contract's nonce has moved. When another one signs too, both go.
+        /// </summary>
+        [Fact]
+        public async Task WhileAllThatSignedHaveToWait_TheSenderAsksTheValidatorsNowAndThen()
+        {
+            var (honest, late) = (New(7), New(3));
+            await Start(honest, late);
+            for (var day = 0; day < 3; day++) await NextChangePoint(honest.Concat(late.Take(day + 1)));
+            Down(late.Skip(1));
+            var asked = 0;
+            _network.Refuses = (ip, _) => { if (honest.Any(v => v.Ip == ip)) System.Threading.Interlocked.Increment(ref asked); return false; };
+            async Task<bool> Asks()
+            {
+                asked = 0;
+                await Loops(new[] { SenderOf(honest) }, hours: 0);        // ten minutes go by after it
+                return asked > 0;
+            }
+            Assert.Equal(new[] { true, false, false, true, false }, new[] { await Asks(), await Asks(), await Asks(), await Asks(), await Asks() });
+            _contract.Nonce++;
+            Assert.Equal(new[] { true, false }, new[] { await Asks(), await Asks() });
+            Assert.Empty(_contract.Calls);
+            Down(late.Skip(2));
+            Assert.True(await Asks());
+            Assert.Equal(Bases(late.Take(2)), _contract.Add);
+        }
+
+        /// <summary>The validator whose turn to send comes first at the change point.</summary>
+        private static V SenderOf(IEnumerable<V> listed) =>
+            listed.OrderBy(v => BaseSignerSetPolicy.RankOf(VrfSeed.SeedMaterialAt(ValidatorSeats.ChangePointAtOrBelow(Tip))!, v.Base), StringComparer.Ordinal).First();
+
         /// <summary>One new seat that does not answer holds nobody back: the one that does goes on at the change point it enters at.</summary>
         [Theory]
         [InlineData(6, 2)]
@@ -593,7 +649,7 @@ namespace VerifiedXCore.Tests
             await NextChangePoint(_all.Skip(1));
             var changePoint = ValidatorSeats.ChangePointAtOrBelow(Tip);
             var drawn = InDrawOrder(late.Skip(3))[0];
-            var sender = honest.Skip(1).OrderBy(v => BaseSignerSetPolicy.RankOf(VrfSeed.SeedMaterialAt(changePoint)!, v.Base), StringComparer.Ordinal).First();
+            var sender = SenderOf(honest.Skip(1));
             Down(late.Take(3));
             var asked = 0;
             _network.Refuses = (ip, _) => ip == drawn.Ip && System.Threading.Interlocked.Increment(ref asked) == 1;
