@@ -1050,6 +1050,15 @@ namespace VerifiedXCore.Bitcoin.FROST
                             ushort maxSigners = (ushort)request.ParticipantAddresses.Count;
                             ushort minSigners = (ushort)FrostDkgAttestation.CeremonyThreshold(maxSigners, request.RequiredThreshold, request.RekeyOf);
 
+                            // Remembered before its Round 1 is made: its coordinator, giving the start up while it is worked on here, finds it, and
+                            // it is not kept then. Given up before this, it has a sender that waits for the answer no more. Kept all the
+                            // same, either would hold its place for two minutes with nobody to go on with it.
+                            if (leaderSignedStart)
+                            {
+                                FrostSessionStorage.NoteDkgStartAskedForFee(request.SessionId, dkgNow, request.LeaderAddress, contentSigner);
+                                if (context.RequestAborted.IsCancellationRequested) return;
+                            }
+
                             // FIND-024 Fix: Call FROST native library for DKG Round 1
                             var (commitment, secretPackage, errorCode) = FrostNative.DKGRound1Generate(
                                 myParticipantId, maxSigners, minSigners);
@@ -1114,12 +1123,11 @@ namespace VerifiedXCore.Bitcoin.FROST
                             // leader's own copy of it is taken when another copy of it was not.
                             if (StartStepForTests is { } beforeNote) await beforeNote("before-note", request.SessionId);
                             bool Settles(DKGSession kept) => SettleDkgPlace(dkgPlaceTaken, kept, request.LeaderAddress);
-                            var outcome = FrostSessionStorage.KeepDkgStart(session, Settles, dkgNow, out var superseded, context.RequestAborted);
-                            if (outcome == FrostSessionStorage.DkgKeep.SenderGone) return;
+                            var outcome = FrostSessionStorage.KeepDkgStart(session, Settles, dkgNow, out var superseded);
                             // A copy with other content, unsigned and under this leader, that got here first: the signed start,
                             // every check passed, takes its place.
                             if (outcome == FrostSessionStorage.DkgKeep.HeldAlready && leaderSignedStart
-                                && FrostSessionStorage.ReplaceWithSignedStart(session, startBodyHash, Settles, dkgNow, out var overLeaderPlaces, context.RequestAborted) is { } replaced)
+                                && FrostSessionStorage.ReplaceWithSignedStart(session, startBodyHash, Settles, dkgNow, out var overLeaderPlaces) is { } replaced)
                                 outcome = replaced ? FrostSessionStorage.DkgKeep.Kept : overLeaderPlaces ? FrostSessionStorage.DkgKeep.LeaderPlacesFull : FrostSessionStorage.DkgKeep.RoomFull;
                             if (outcome != FrostSessionStorage.DkgKeep.Kept)
                             {

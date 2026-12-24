@@ -461,7 +461,7 @@ namespace VerifiedXCore.Tests
             await Abort(server, AbortOf(second, signSecond));
             Assert.Equal(second.SessionId, Assert.Single(KeptPlaces()).TakenBy);
 
-            Assert.Equal(HttpStatusCode.NotFound, (await Abort(server, Told(first, signFirst, finished: true))).Status);
+            await Abort(server, Told(first, signFirst, finished: true));
             Assert.Single(KeptPlaces());
             Assert.Equal(HttpStatusCode.OK, (await Abort(server, Told(second, signSecond, finished: true))).Status);
             Assert.Empty(KeptPlaces());
@@ -593,7 +593,7 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A participant's copy of the start without its full signature that comes first, there being room, costs the creation nothing: once the
-        /// start itself is here the place is kept as if it had come alone, a place that waited for it too.
+        /// start itself is here the place is kept as if it had come alone, a place that waited for it too. And given back once the creation has its key.
         /// </summary>
         [Theory]
         [InlineData(false)]
@@ -623,7 +623,9 @@ namespace VerifiedXCore.Tests
             room.Paid = 0M;
             await Abort(server, AbortOf(start, m => SignedBy(owner, m)));
             TimePasses(SlowAttemptSeconds);
-            await Taken(server, NextStart(false, owner).Start);
+            if (onePlaceWaits) await Taken(server, NextStart(false, owner).Start);
+            else await Abort(server, Told(start, m => SignedBy(owner, m), finished: true));
+            Assert.Equal(onePlaceWaits, KeptPlaces().Any());
         }
 
         /// <summary>A start refused after it was given the kept place leaves the place as it was, for the one after it.</summary>
@@ -1024,14 +1026,15 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// A start to hold a place is still being looked at when the attempt is over: the word that gives it up finds nothing there, so the start
-        /// must not take its place after that. The fee pays for one, and the creation's next start would be asked for a second. Nor where the
-        /// start only waits for its turn to be kept, every start being kept one at a time.
+        /// A start to hold a place is still being looked at when the attempt is over and the start is given up: it must not take its place after
+        /// that. The fee pays for one, and the creation's next start would be asked for a second. Given up before anything is known of it,
+        /// while its Round 1 is made, or when it only waits for its turn to be kept, every start being kept one at a time.
         /// </summary>
         [Theory]
-        [InlineData(false)]
-        [InlineData(true)]
-        public async Task APlaceIsNotHeld_OnceTheAttemptIsOver(bool waitsItsTurn)
+        [InlineData("past-open-check", false)]
+        [InlineData("before-note", false)]
+        [InlineData("before-note", true)]
+        public async Task APlaceIsNotHeld_OnceTheAttemptIsOver(string step, bool waitsItsTurn)
         {
             using var server = await ParticipantServer();
             using var gate = Gate(atTheHeight: true);
@@ -1055,24 +1058,63 @@ namespace VerifiedXCore.Tests
                 var way = new ToTheServer(server, older: false);
                 FrostMPCService.SigningHttpForTests = new HttpClient(way);
                 var here = validators.Where(v => v.ValidatorAddress == Globals.ValidatorAddress).ToList();
-                steps.Hold("before-note", 1);
+                steps.Hold(step, 1);
                 var letGo = FrostMPCService.HoldPlaces(from.SessionId, uid, owner.Address, validators.Except(here).ToList(), here, 51, signed);
-                await steps.Reached("before-note", 1);
+                await steps.Reached(step, 1);
                 if (waitsItsTurn)
                 {
                     another.Start();
                     anothersTurn.Wait();
-                    steps.Release("before-note", 1);
+                    steps.Release(step, 1);
                     await Task.Delay(300);
                 }
-                await letGo(false);
-                Assert.Equal(1, way.Answered("abort", HttpStatusCode.NotFound));
-                if (waitsItsTurn) itsTurn.Set();
-                else steps.Release("before-note", 1);
+                var over = letGo(false);
+                if (waitsItsTurn)
+                {
+                    await Task.WhenAny(over, Task.Delay(6000)); // the start has five seconds to answer, and is given up then
+                    itsTurn.Set();
+                }
+                await over;
+                Assert.Equal(1, way.Answered("abort", step == "before-note" ? HttpStatusCode.OK : HttpStatusCode.NotFound));
+                if (!waitsItsTurn) steps.Release(step, 1);
                 Assert.False(SpinWait.SpinUntil(() => FrostSessionStorage.DKGSessions.ContainsKey(from.SessionId), TimeSpan.FromSeconds(1)));
                 await Taken(server, NextStart(true, owner).Start);
             }
             finally { itsTurn.Set(); FrostMPCService.SigningHttpForTests = prior; }
+        }
+
+        /// <summary>
+        /// A start whose sender hangs up is not worked on again each time it is sent: before its Round 1 is made it costs none, and after that it
+        /// is kept, and any copy of it answered as open. Otherwise one signed start, sent on by anybody, cost a validator a Round 1 each time.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AStartWhoseSenderHangsUp_IsWorkedOnOnceAtMost(bool whileRound1IsMade)
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            using var steps = new StartSteps();
+            var owner = Signers[3];
+            using var room = new FewPlaces(owner.Address);
+            var (start, _) = NextStart(true, owner);
+            var body = System.Text.Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(start));
+            var made = 0;
+            for (var i = 0; i < 3; i++)
+            {
+                using var hangsUp = new CancellationTokenSource();
+                if (!whileRound1IsMade) hangsUp.Cancel();
+                steps.OnReach = (step, _) => { if (step == "before-note") { made++; hangsUp.Cancel(); } };
+                await server.SendAsync(c =>
+                {
+                    (c.Request.Method, c.Request.Path, c.Connection.RemoteIpAddress) = ("POST", "/frost/dkg/start", IPAddress.Parse(StartedFrom));
+                    (c.Request.Body, c.Request.ContentLength, c.Request.ContentType, c.RequestAborted) = (new System.IO.MemoryStream(body), body.Length, "application/json", hangsUp.Token);
+                });
+            }
+            steps.OnReach = null;
+            Assert.Equal((whileRound1IsMade ? 1 : 0, whileRound1IsMade), (made, FrostSessionStorage.DKGSessions.ContainsKey(start.SessionId)));
+            await Taken(server, start); // its sender, asking again, has it
         }
 
         /// <summary>The coordinator's own start, sent to this validator's own route: the answer says that it keeps places, a repeated start's and a refusal's too.</summary>

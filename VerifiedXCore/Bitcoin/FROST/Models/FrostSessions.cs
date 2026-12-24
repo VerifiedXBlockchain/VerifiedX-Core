@@ -673,7 +673,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
 
         /// <summary>
         /// Records a start refused here for want of the priority fee (<see cref="DkgPriorityFee"/>), or of a place its leader or its
-        /// network may still hold. Its coordinator gives that attempt
+        /// network may still hold; and one about to be kept, which may be given up before it is. A refused one's coordinator gives that attempt
         /// up, pays, and comes back with a new start; with nothing kept of the first, a copy of it sent on by a participant
         /// once the fee was mined took the place the fee was paid for, and the new start was asked for a second fee. The start may
         /// be asked again for <see cref="DKG_FEE_ASKED_SECONDS"/>, and is used after that, or once its coordinator gives it up
@@ -791,9 +791,9 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// its room place. The swap, the settlements and the putting back of the held session on a refusal are one step under the lock
         /// every place settles under: no other start settles against the place the held session gives up meanwhile, and the
         /// held session is never put back beside a start that took its place. <paramref name="overLeaderPlaces"/> is true when
-        /// the start was refused for its leader's or its network's places. Null as well when its sender is gone, as there.
+        /// the start was refused for its leader's or its network's places.
         /// </summary>
-        public static bool? ReplaceWithSignedStart(DKGSession kept, string signedHash, Func<DKGSession, bool> settle, long nowSeconds, out bool overLeaderPlaces, CancellationToken senderGone = default)
+        public static bool? ReplaceWithSignedStart(DKGSession kept, string signedHash, Func<DKGSession, bool> settle, long nowSeconds, out bool overLeaderPlaces)
         {
             overLeaderPlaces = false;
             if (!DKGSessions.TryGetValue(kept.SessionId, out var held)) return null;
@@ -805,7 +805,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 if (!SignedStartReplaces(held, signedHash, kept.LeaderAddress)) return null;
                 lock (DkgPlaceGate)
                 {
-                    if (senderGone.IsCancellationRequested || !DKGSessions.TryUpdate(kept.SessionId, kept, held)) return null;
+                    if (!DKGSessions.TryUpdate(kept.SessionId, kept, held)) return null;
                     var outcome = DkgKeep.RoomFull;
                     try { outcome = SettleKept(kept, settle, nowSeconds, out _); }
                     finally
@@ -838,8 +838,6 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             LeaderPlacesFull,
             /// <summary>No place of its room was left to take.</summary>
             RoomFull,
-            /// <summary>Its sender waits for no answer any more.</summary>
-            SenderGone,
         }
 
         /// <summary>
@@ -849,16 +847,12 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// as used. One refused leaves everything as it was: a copy of the leader's start, sent on by a participant from a
         /// network whose places were taken, had its id recorded and was then refused, and the leader's own start was refused as
         /// used for an hour. Nobody sees a session here before it is settled (<see cref="HeldDkg"/>).
-        /// One whose sender waits for the answer no more (<paramref name="senderGone"/>) has been given up (POST /frost/dkg/abort), which
-        /// found nothing to end here yet: kept now, it would hold its place for two minutes with nobody to go on with it. Looked at once
-        /// it is this start's turn: one refused or kept before it took its time.
         /// </summary>
-        public static DkgKeep KeepDkgStart(DKGSession kept, Func<DKGSession, bool> settle, long nowSeconds, out int superseded, CancellationToken senderGone = default)
+        public static DkgKeep KeepDkgStart(DKGSession kept, Func<DKGSession, bool> settle, long nowSeconds, out int superseded)
         {
             superseded = 0;
             lock (DkgPlaceGate)
             {
-                if (senderGone.IsCancellationRequested) return DkgKeep.SenderGone;
                 if (DKGSessions.ContainsKey(kept.SessionId)) return DkgKeep.HeldAlready;
                 if (DkgStartWasSeen(kept.SessionId, kept.LeaderAddress, nowSeconds)) return DkgKeep.UsedBefore;
                 if (DkgStartRecordRefusal(kept.LeaderAddress, nowSeconds) != null) return DkgKeep.LeaderRecordFull;
