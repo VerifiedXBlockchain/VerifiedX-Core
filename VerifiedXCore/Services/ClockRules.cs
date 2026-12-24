@@ -118,8 +118,8 @@ namespace VerifiedXCore.Services
                     && BtcAcceptanceTooOld(accepted, null, false))
                     return "The receiving BTC address's signature is too old. Please sign again.";
             }
-            if (tx.TransactionType == TransactionType.VOTE && function == "TopicVote()" && data?["Vote"]?["TopicUID"]?.Type == JTokenType.String
-                && TopicTrei.GetSpecificTopic((string)data["Vote"]!["TopicUID"]!) is { } topic
+            if (tx.TransactionType == TransactionType.VOTE && function == "TopicVote()" && data != null
+                && ReadVote(data)?.TopicUID is { } topicUid && TopicTrei.GetSpecificTopic(topicUid) is { } topic
                 && TopicVotingEnded(topic.VotingEndDate, next >= Globals.PathAuditRulesHeight, null))
                 return "Voting for this topic has ended.";
             if (MempoolEvictionUtility.CallBackDeadline(tx) is { } settles && CallBackPassed(settles, null))
@@ -127,6 +127,21 @@ namespace VerifiedXCore.Services
             if (SameBlockDebitGuard.IsReserveRecover(tx) && SameBlockDebitGuard.RecoverSignatureTime(tx) is { } signedAt && RecoverExpired(signedAt, null))
                 return "Recover request has expired.";
             return null;
+        }
+
+        /// <summary>
+        /// A TopicVote()'s vote, read from its Data as VerifyTX reads it (property names without regard to case, a number as
+        /// text). Throws as VerifyTX's read throws, for VerifyTX to refuse the transaction.
+        /// </summary>
+        internal static Vote TopicVoteOf(JObject data) => data["Vote"]!.ToObject<Vote>()!;
+
+        /// <summary><see cref="TopicVoteOf"/>, or null where it would throw: such a vote is refused by its full check, not by the clock.</summary>
+        private static Vote? ReadVote(JObject data)
+        {
+            try { return TopicVoteOf(data); }
+            catch (Exception ex) when (ex is Newtonsoft.Json.JsonException or ArgumentException or InvalidCastException or FormatException
+                                           or InvalidOperationException or NullReferenceException)
+            { return null; }
         }
 
         /// <summary>The function a transaction's Data names when it is an object, read as VerifyTX reads it; null otherwise.</summary>

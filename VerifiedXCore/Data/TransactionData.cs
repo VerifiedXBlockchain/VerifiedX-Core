@@ -1015,7 +1015,15 @@ namespace VerifiedXCore.Data
                         var sender = SenderOf(tx);
                         if (sender != null && leftOut.TryGetValue(sender, out var count) && count >= MempoolSizeUtility.MaxLeftOutPerSenderPerBlock)
                             continue; // its later candidates wait for the next block, unchecked
-                        switch (Precheck(tx))
+                        ProposalPrecheck.Verdict verdict;
+                        try { verdict = Precheck(tx); }
+                        catch (Exception ex)
+                        {
+                            // A precheck that cannot judge a candidate leaves it to its full check; it never costs the proposal.
+                            ErrorLogUtility.LogError($"Prechecking {tx.Hash} failed: {ex.Message}", "TransactionData.ProcessTxPool()");
+                            verdict = ProposalPrecheck.Verdict.Check;
+                        }
+                        switch (verdict)
                         {
                             case ProposalPrecheck.Verdict.Dead:
                                 collection.DeleteManySafe(x => x.Hash == tx.Hash);

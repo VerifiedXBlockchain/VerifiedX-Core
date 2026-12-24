@@ -482,6 +482,9 @@ namespace VerifiedXCore.Tests
                     return Recover(r, 0, timestamp: now - 3100 + i, padding: 26_000);
                 }).ToList();
                 broke.AddRange(swept);
+                // Then small ones of senders with nothing to pay with, still older than the payment, which fill the corners of
+                // the first cut: without them the payment fitted what the large ones left of it.
+                broke.AddRange(Enumerable.Range(0, 60).Select(i => Payment(Funded(0M), now - 2700 + i)));
                 foreach (var tx in broke.Concat(creations).Concat(paused)) Pooled(tx);
                 Assert.True(broke.Sum(MempoolSizeUtility.CandidateBytes) > MempoolSizeUtility.PriorityLaneBytes);
                 var owners = Recover(_owner, 0);
@@ -613,6 +616,54 @@ namespace VerifiedXCore.Tests
             {
                 MempoolEvictionUtility.AdmissionSizeCacheTtl = priorTtl;
             }
+        }
+
+        /// <summary>
+        /// The producer reads a TopicVote()'s topic as its full check reads it: a vote on an ended topic is found whether its
+        /// topic id is written in another case or as a number, and a vote that is not an object is left to its full check.
+        /// The Recover() and CallBack() clock rules through the same entry point.
+        /// </summary>
+        [Fact]
+        public void TheProducersClockRules_ReadAVoteAsItsFullCheckDoes_AndNeverThrow()
+        {
+            const string ended = "12345";
+            Assert.True(TopicTrei.SaveTopic(new TopicTrei { TopicUID = ended, TopicName = "t", TopicDescription = "d", VotingEndDate = DateTime.UtcNow.AddHours(-1) }));
+            Transaction Vote(string voteJson) => new()
+            {
+                FromAddress = _otherAddress, ToAddress = "Vote_Base", TransactionType = TransactionType.VOTE, Timestamp = TimeUtil.GetTime(),
+                Data = "{\"Function\":\"TopicVote()\",\"Vote\":" + voteJson + "}",
+            };
+            Assert.NotNull(ClockRules.ProducerRefusal(Vote("{\"TopicUID\":\"12345\"}")));
+            Assert.NotNull(ClockRules.ProducerRefusal(Vote("{\"topicuid\":\"12345\"}")));
+            Assert.NotNull(ClockRules.ProducerRefusal(Vote("{\"TopicUID\":12345}")));
+            foreach (var notAnObject in new[] { "\"x\"", "null", "5", "[1]" })
+                Assert.Null(ClockRules.ProducerRefusal(Vote(notAnObject)));
+
+            Assert.NotNull(ClockRules.ProducerRefusal(Recover(_owner, 0, signedAt: TimeUtil.GetTime() - 601)));
+            Assert.Null(ClockRules.ProducerRefusal(Recover(_owner, 0, signedAt: TimeUtil.GetTime() - 590)));
+            Assert.NotNull(ClockRules.ProducerRefusal(CallBackOfAPaymentSettlingAt(TimeUtil.GetTime())));
+            Assert.Null(ClockRules.ProducerRefusal(CallBackOfAPaymentSettlingAt(TimeUtil.GetTime() + 60, nonce: 1)));
+        }
+
+        /// <summary>A private transaction the producer removes before its full check gives back the nullifiers it claimed in the pool.</summary>
+        [Fact]
+        public async Task APrivateTransactionRemovedBeforeItsFullCheck_GivesBackItsNullifierClaims()
+        {
+            var stale = new Transaction
+            {
+                Hash = "stale-private-transfer", FromAddress = "Shielded_Pool", ToAddress = "Shielded_Pool", TransactionType = TransactionType.VFX_PRIVATE_TRANSFER,
+                Timestamp = TimeUtil.GetTime() - Globals.MaxTxAgeSeconds - 60, Signature = "s", Data = "{}",
+            };
+            Pooled(stale);
+            const string nullifier = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+            Assert.True(VerifiedXCore.Privacy.MempoolNullifierTracker.TryRegisterForMempool(stale.Hash, "VFX", new[] { nullifier }, out var why), why);
+            var key = VerifiedXCore.Privacy.MempoolNullifierTracker.MakeKey("VFX", nullifier);
+            Assert.True(VerifiedXCore.Privacy.MempoolNullifierTracker.IsClaimedByPendingTx(key));
+
+            await TransactionData.ProcessTxPool();
+
+            Assert.False(InPool(stale));
+            Assert.False(VerifiedXCore.Privacy.MempoolNullifierTracker.IsClaimedByPendingTx(key));
         }
 
         /// <summary>The rest of the pool is taken a sender at a time: one sender's backlog of earlier dates does not all come first.</summary>

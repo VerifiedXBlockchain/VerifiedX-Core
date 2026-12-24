@@ -2947,7 +2947,7 @@ namespace VerifiedXCore.Services
                             if (jobj != null)
                             {
                                 var function = (string)jobj["Function"];
-                                Vote vote = jobj["Vote"].ToObject<Vote>();//review this to ensure deserialization works.
+                                Vote vote = ClockRules.TopicVoteOf(jobj);
                                 if (function == "TopicVote()")
                                 {
                                     if (vote == null)

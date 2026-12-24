@@ -398,6 +398,52 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        /// <summary>
+        /// With nonces enforced (Globals.TXHeightRule4), a replacement at a sender's nonce gives back the replaced lock's room; a
+        /// lock the proposal held for that room before its full check is taken only with that check. Badly signed, it is refused
+        /// and removed, not proposed.
+        /// </summary>
+        [Fact]
+        public async Task ALockHeldBeforeItsFullCheck_IsNotTakenUncheckedWhenAReplacementFreesItsRoom()
+        {
+            var prior = Globals.TXHeightRule4;
+            Globals.TXHeightRule4 = Height - 1;
+            try
+            {
+                var now = TimeUtil.GetTime();
+                var contract = SmartContractStateTrei.GetSmartContractState(Contract)!;
+                var k = new PrivateKey("secp256k1");
+                var pub = "04" + Convert.ToHexString(k.publicKey().toString()).ToLowerInvariant();
+                var other = AccountData.GetHumanAddress(pub);
+                StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = other, Balance = 100M, Nonce = 0 });
+                contract.SCStateTreiTokenizationTXes!.Add(new SmartContractStateTreiTokenizationTX { FromAddress = "+", ToAddress = other, Amount = 5.0M });
+                SmartContractStateTrei.UpdateSmartContract(contract);
+
+                var holderLock = LockFrom(_key, _pub, _holder, 50_000_000, nonce: 0, timestamp: now - 30);   // 1.5 + 0.5: the ceiling
+                var stranger = new PrivateKey("secp256k1");
+                var badlySigned = LockFrom(k, pub, other, 40_000_000, nonce: 0, timestamp: now - 20);        // held for that room
+                badlySigned.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(badlySigned.Hash, stranger,
+                    "04" + Convert.ToHexString(stranger.publicKey().toString()).ToLowerInvariant());
+                var replacement = new Transaction
+                {
+                    Timestamp = now - 10, FromAddress = _holder, ToAddress = other, Amount = (0.1M).ToNormalizeDecimal(), Fee = 0.001M, Nonce = 0, TransactionType = TransactionType.TX,
+                };
+                replacement.Build();
+                replacement.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(replacement.Hash, _key, _pub);
+                replacement.TransactionRating = TransactionRating.A;
+                foreach (var tx in new[] { holderLock, badlySigned, replacement }) TransactionData.GetPool().InsertSafe(tx);
+
+                var proposed = await TransactionData.ProcessTxPool();
+
+                Assert.Contains(proposed, x => x.Hash == replacement.Hash);
+                Assert.DoesNotContain(proposed, x => x.Hash == badlySigned.Hash);
+            }
+            finally
+            {
+                Globals.TXHeightRule4 = prior;
+            }
+        }
+
         [Fact]
         public async Task ALockOverTheCeilingOnItsOwn_StaysInThePool()
         {
