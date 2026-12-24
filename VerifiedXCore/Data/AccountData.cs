@@ -376,6 +376,9 @@ namespace VerifiedXCore.Data
 							if (SmartContractMain.SmartContractData.SaveReadCopy(scMain, sc.SmartContractUID, sc.ContractData) is not { } kept) continue;
 							scMain = kept;
 						}
+						// A copy kept without its texts has no features: what the V1 record needs is read from the chain's contract.
+						if (scMain.TextsOnChain && VerifiedXCore.Bitcoin.Services.VBTCService.IsVbtcV1Contract(sc))
+							scMain = SmartContractMain.SmartContractData.ForV1Record(ReadForRestore(sc.SmartContractUID, sc.ContractData), sc.SmartContractUID);
 
 						if (scMain.Features != null)
 						{

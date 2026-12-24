@@ -1222,6 +1222,80 @@ namespace VerifiedXCore.Tests
             finally { SetReceivedBudget(prior); }
         }
 
+        /// <summary>
+        /// The copies of vaults sent here whose texts were cut are counted, so they can be kept without texts too: cut vault copies
+        /// that fill the budget give way to a later copy (the oldest is reduced), they do not hold the budget for good.
+        /// </summary>
+        [Fact]
+        public async Task CutVaultCopiesThatFillTheBudget_GiveWayToALaterCopy()
+        {
+            var prior = (long)typeof(SmartContractMain.SmartContractData).GetProperty("ReceivedCopiesBudgetBytes")!.GetValue(null)!;
+            try
+            {
+                Globals.PathAuditRulesHeight = 0;
+                LocalOwner();
+                string CutVault(string uid) => Pack(Source(VbtcTestContracts.VaultContractData(uid, "xSender", "tb1qfixture")).Replace("let Name = \"vBTC\"", $"let Name = \"{new string('v', 160_000)}\""));
+                var vaults = new List<string>();
+                long each = 0;
+                for (var i = 0; i < 3; i++)
+                {
+                    var uid = NewUid();
+                    State(uid, CutVault(uid));
+                    if (i == 0)
+                    {
+                        await Receive(Transfer(_owner, uid, CutVault(uid)));
+                        var first = Assert.Single(Copies());
+                        Assert.Equal(1_024, first.Name.Length); // cut
+                        each = ReceivedBytes(first) ?? 0;
+                        Assert.True(each > 0, "a cut vault's copy is counted");
+                        SetReceivedBudget(each * 3 + 100); // three cut vaults fill it
+                    }
+                    else await Receive(Transfer(_owner, uid, CutVault(uid)));
+                    vaults.Add(uid);
+                }
+                var later = NewUid();
+                State(later, Plain(later, "a later ordinary copy"));
+                await Receive(Transfer(_owner, later, Plain(later, "a later ordinary copy")));
+
+                var copies = Copies().ToDictionary(c => c.SmartContractUID);
+                Assert.False(KeepsNoTexts(copies[later])); // the later copy keeps its texts
+                Assert.Null(ReceivedBytes(copies[vaults[0]])); // the oldest cut vault gave way: it counts nothing now
+                Assert.Empty(copies[vaults[0]].Description ?? "");
+                Assert.True(Stored(copies[later]) < each, $"{Stored(copies[later])} against {each}"); // it needs the room a vault took
+                Assert.True(copies.Values.Sum(c => ReceivedBytes(c) ?? 0) <= each * 3 + 100);
+            }
+            finally { SetReceivedBudget(prior); }
+        }
+
+        /// <summary>
+        /// A holder of a V1 balance whose copy is kept without its texts (no room for it) still gets the V1 record, read from the
+        /// chain's contract.
+        /// </summary>
+        [Fact]
+        public async Task AV1BalanceHolder_WhoseCopyKeepsNoTexts_StillGetsTheRecord()
+        {
+            var prior = (long)typeof(SmartContractMain.SmartContractData).GetProperty("ReceivedCopiesBudgetBytes")!.GetValue(null)!;
+            SetReceivedBudget(1); // no room for any counted copy: every copy sent here keeps no texts
+            try
+            {
+                Globals.VbtcV1RetirementHeight = 50;
+                LocalOwner();
+                var held = NewUid();
+                var state = new SmartContractStateTrei { SmartContractUID = held, ContractData = VbtcTestContracts.BuildContractData(held, Minter, new List<SmartContractFeatures> { V1Feature() }), MinterAddress = Minter, OwnerAddress = "xSomeoneElse", IsLocked = false, Nonce = 0 };
+                VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Append(state, new SmartContractStateTreiTokenizationTX { FromAddress = "+", ToAddress = "xSomeoneElse", Amount = 1M });
+                VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Append(state, new SmartContractStateTreiTokenizationTX { FromAddress = "xSomeoneElse", ToAddress = _owner, Amount = 0.25M });
+                SmartContractStateTrei.SaveSmartContract(state);
+
+                await AccountData.RestoreSmartContractsForAddress(_owner);
+
+                Assert.True(KeepsNoTexts(Assert.Single(Copies())));
+                var record = Assert.Single(TokenizedBitcoin.GetDb()!.FindAll().ToList());
+                Assert.Equal(held, record.SmartContractUID);
+                Assert.False(string.IsNullOrEmpty(record.DepositAddress));
+            }
+            finally { SetReceivedBudget(prior); }
+        }
+
         /// <summary>A draft made here and not minted yet is never removed by the start pass, whatever the length of its id.</summary>
         [Fact]
         public async Task TheStartPass_KeepsADraftMadeHere_WhateverItsIdsLength()

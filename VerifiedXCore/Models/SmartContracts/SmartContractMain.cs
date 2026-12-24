@@ -372,7 +372,9 @@ namespace VerifiedXCore.Models.SmartContracts
                 foreach (var sc in GetSCs().FindAll()) // the oldest first
                 {
                     if (total - planned <= target) break;
-                    if (sc.ReceivedTextBytes is not > 0 || sc.TextsOnChain || sc.Id == exceptId) continue;
+                    // Counted is reducible: any copy with a count above zero, a vault's cut copy too. A copy without texts counts
+                    // nothing and is never picked again.
+                    if (sc.ReceivedTextBytes is not > 0 || sc.Id == exceptId) continue;
                     stubs.Add(Stub(sc, sc.SmartContractUID));
                     counts[sc.Id] = sc.ReceivedTextBytes.Value;
                     planned += sc.ReceivedTextBytes.Value;
@@ -480,6 +482,19 @@ namespace VerifiedXCore.Models.SmartContracts
                 return keep;
             }
 
+            /// <summary>
+            /// What a V1 record of the contract read from <paramref name="read"/> needs, with its texts cut as a copy without texts
+            /// keeps them: the id, minter, name, description and the Tokenization feature (its deposit address).
+            /// </summary>
+            internal static SmartContractMain ForV1Record(SmartContractMain read, string chainUid) => new SmartContractMain
+            {
+                SmartContractUID = chainUid,
+                Name = Short(read.Name),
+                Description = Short(read.Description),
+                MinterAddress = Short(read.MinterAddress),
+                Features = read.Features?.Where(f => f?.FeatureName == FeatureName.Tokenization).Take(1).ToList(),
+            };
+
             /// <summary>Keeps <paramref name="held"/> without its texts (<see cref="Stub"/>), under its record.</summary>
             internal static void KeepWithoutTexts(SmartContractMain held)
             {
@@ -513,7 +528,7 @@ namespace VerifiedXCore.Models.SmartContracts
                     if (!scMain.TextsOnChain && stored is { TextsOnChain: true }) return false;
                     // One only sent here and not counted yet (kept before the budget existed) is counted from now on.
                     var counted = scMain.ReceivedTextBytes ?? (!scMain.TextsOnChain && OnlySentHere(scMain) ? 0 : (long?)null);
-                    if (counted is long before && !scMain.TextsOnChain)
+                    if (counted is long before) // a counted copy, a vault's cut copy too, is measured again; a copy without texts counts nothing
                     {
                         long now;
                         try { now = StoredLength(scMain); } catch { now = before; }
