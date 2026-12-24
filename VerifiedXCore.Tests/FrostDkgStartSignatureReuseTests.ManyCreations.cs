@@ -727,15 +727,32 @@ namespace VerifiedXCore.Tests
             FrostMPCService.AttemptRunnerForTests = async (uid, session, participants, auth, wholeSet) =>
             {
                 var (attempt, mine) = (new FrostMPCService.DkgAttempt { Error = "start" }, new List<double[]>());
-                foreach (var a in participants.Select(p => p.ValidatorAddress))
+                bool Takes(string a)
                 {
-                    if (Now() > signaturesEnd) { attempt.Failed[a] = "refused the DKG start (HTTP 403)"; attempt.RefusedStart.Add(a); continue; }
-                    if (names.IndexOf(a) < refusing) { attempt.Failed[a] = "refused the DKG start (HTTP 409)"; attempt.RefusedStart.Add(a); continue; }
                     lock (held[a])
                     {
                         held[a].RemoveAll(s => Now() - s[0] > FrostSessionStorage.DKG_UNPROGRESSED_SECONDS);
-                        if (held[a].Count < FrostSessionStorage.MAX_DKG_SESSIONS_PER_SOURCE) { held[a].Add(new[] { Now() }); mine.Add(held[a][^1]); continue; }
+                        if (held[a].Count >= FrostSessionStorage.MAX_DKG_SESSIONS_PER_SOURCE) return false;
+                        held[a].Add(new[] { Now() });
+                        mine.Add(held[a][^1]);
+                        return true;
                     }
+                }
+                var atTheirMost = new List<string>();
+                foreach (var a in participants.Select(p => p.ValidatorAddress))
+                {
+                    if (Now() > signaturesEnd) { attempt.Failed[a] = "refused the DKG start (HTTP 429)"; attempt.Busy.Add(a); continue; }
+                    if (names.IndexOf(a) < refusing) { attempt.Failed[a] = "refused the DKG start (HTTP 409)"; attempt.RefusedStart.Add(a); continue; }
+                    if (!Takes(a)) atTheirMost.Add(a);
+                }
+                // Asked three times in all, two seconds apart (FrostMPCService.SendRetryingBusy).
+                for (var again = 0; again < 2 && atTheirMost.Count > 0; again++)
+                {
+                    await Pass(2);
+                    atTheirMost.RemoveAll(Takes);
+                }
+                foreach (var a in atTheirMost)
+                {
                     attempt.Failed[a] = "refused the DKG start (HTTP 429)";
                     attempt.Busy.Add(a);
                     attempt.AtItsMost.Add(a);
