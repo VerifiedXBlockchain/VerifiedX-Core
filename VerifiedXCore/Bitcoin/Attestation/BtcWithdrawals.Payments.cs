@@ -876,9 +876,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 // The row is settled: what a retry pass kept of its vault is not read again (of other vaults, see SettleInPass).
                 SettleInPass(row, db, () =>
                 {
-                    payment.ClaimedByRef = row.Ref;
-                    BtcAttestStore.SavePayment(payment, db);
-                    SettleByPayment(row, payment.Txid, payment.TxHex, payment.Inputs, payment.InputSats, payment.Outputs, paid, report, vfxHeight, db);
+                    ClaimKept(row, payment, paid, report, vfxHeight, db);
                 });
                 return true;
             }
@@ -913,6 +911,25 @@ namespace VerifiedXCore.Bitcoin.Attestation
             && row.State == VaultWithdrawalState.Waiting && !row.IsSweep && !string.IsNullOrEmpty(row.DestinationScriptHex);
 
         /// <summary>
+        /// A waiting row takes a kept payment that pays it: the payment is claimed by it and settles it. One matched as a view
+        /// (KeptPaymentsCache) is read whole again first: what is written, and what the settlement records, is the payment whole.
+        /// </summary>
+        private static void ClaimKept(VaultWithdrawalRow row, VaultPaymentRow payment, BtcTxOutput paid, Transaction? report, long vfxHeight, LiteDatabase? db)
+        {
+            var whole = payment;
+            if (payment.IsMatchingView)
+            {
+                whole = BtcAttestStore.Payment(payment.Txid, payment.SmartContractUID, db)
+                    ?? throw new System.IO.IOException($"Kept payment {payment.Id} matched to withdrawal {row.Ref} is gone from the store.");
+                paid = KeptPaymentsCache.WholeOutputOf(payment, whole, paid);
+                payment.ClaimedByRef = row.Ref; // the view, as the pass holds it
+            }
+            whole.ClaimedByRef = row.Ref;
+            BtcAttestStore.SavePayment(whole, db);
+            SettleByPayment(row, whole.Txid, whole.TxHex, whole.Inputs, whole.InputSats, whole.Outputs, paid, report, vfxHeight, db);
+        }
+
+        /// <summary>
         /// What reading a vault's kept payments counts for the vault's share of the block's budget (<see cref="ChargeMatch"/>): one for
         /// each payment, and one for each <see cref="OutputsPerUnit"/> of their outputs and coins, as all of them are read, however
         /// many. A read larger than the share spends it, and the vault's rows after it wait for the next block (MatchHeldBack);
@@ -921,7 +938,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static int SizeOf(List<VaultPaymentRow> kept)
         {
             long outputs = 0;
-            foreach (var payment in kept) outputs += (payment.Outputs?.Count ?? 0) + (payment.Inputs?.Count ?? 0);
+            foreach (var payment in kept) outputs += (payment.WholeOutputCount ?? payment.Outputs?.Count ?? 0) + (payment.Inputs?.Count ?? 0); // as read whole
             return (int)Math.Min(kept.Count + (outputs + OutputsPerUnit - 1) / OutputsPerUnit, int.MaxValue);
         }
 
@@ -1093,9 +1110,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     index.Claimed(payment);
                     SettleInPass(row, db, () =>
                     {
-                        payment.ClaimedByRef = row.Ref;
-                        BtcAttestStore.SavePayment(payment, db);
-                        SettleByPayment(row, payment.Txid, payment.TxHex, payment.Inputs, payment.InputSats, payment.Outputs!, paid, report, vfxHeight, db);
+                        ClaimKept(row, payment, paid, report, vfxHeight, db);
                     });
                     return true;
                 }
@@ -1197,9 +1212,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 index.Claimed(payment);
                 SettleInPass(row, db, () =>
                 {
-                    payment.ClaimedByRef = row.Ref;
-                    BtcAttestStore.SavePayment(payment, db);
-                    SettleByPayment(row, payment.Txid, payment.TxHex, payment.Inputs, payment.InputSats, payment.Outputs, paid, report, vfxHeight, db);
+                    ClaimKept(row, payment, paid, report, vfxHeight, db);
                 });
                 amounts.TakeOut(at);
                 return true;
@@ -1217,10 +1230,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             row.ShortfallShareSats = ShareLeftUnpaid(row, vfxHeight, db);
             var paid = PaidOutput(row, payment.Outputs, payment.InputSats, vfxHeight, db);
             if (paid == null) return false;
-            payment.ClaimedByRef = row.Ref;
-            BtcAttestStore.SavePayment(payment, db);
             var report = payment.ReportHash == null ? null : new Transaction { Hash = payment.ReportHash, Timestamp = payment.ReportTimestamp };
-            SettleByPayment(row, payment.Txid, payment.TxHex, payment.Inputs, payment.InputSats, payment.Outputs, paid, report, vfxHeight, db);
+            ClaimKept(row, payment, paid, report, vfxHeight, db);
             return true;
         }
 

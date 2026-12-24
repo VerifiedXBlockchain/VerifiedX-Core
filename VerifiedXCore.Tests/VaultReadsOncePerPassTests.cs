@@ -654,10 +654,11 @@ namespace VerifiedXCore.Tests
                 if (!tight) Assert.True(keeping.HeldReads >= rounds, $"{keeping.HeldReads} reads of B's fixed withdrawals");
                 Assert.True(keeping.HeldRows > 0);
                 Assert.Empty(BtcWithdrawals.KeptTakeableMismatchesForTests);
-                // A's kept payments were read once, not again after each settlement of its own.
+                // A's kept payments were read once, not again after each settlement of its own (each settling payment is read whole
+                // once more, to be claimed: what is matched is a view of it, KeptPaymentsCache).
                 if (!tight)
                 {
-                    Assert.True(keeping.PaymentRows <= rounds, $"{keeping.PaymentRows} payment rows read");
+                    Assert.True(keeping.PaymentRows <= 2 * rounds, $"{keeping.PaymentRows} payment rows read");
                     Assert.True(readingAgain.PaymentRows > keeping.PaymentRows, $"{readingAgain.PaymentRows} payment rows read again");
                 }
             }

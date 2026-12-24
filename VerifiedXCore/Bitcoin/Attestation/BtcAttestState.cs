@@ -490,6 +490,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public bool Dropped { get; set; }
         public long LastModifiedHeight { get; set; }
 
+        /// <summary>Node-local, never stored: a view of the payment as matching reads it (KeptPaymentsCache), not the payment whole.</summary>
+        [BsonIgnore] internal bool IsMatchingView { get; set; }
+        /// <summary>Node-local, never stored: of a matching view, how many outputs the payment has whole (what reading it counts).</summary>
+        [BsonIgnore] internal int? WholeOutputCount { get; set; }
+
         public static string IdOf(string txid, string scUID) => $"{txid}|{scUID}";
     }
 
@@ -1209,10 +1214,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         public static void SavePayment(VaultPaymentRow row, LiteDatabase? db = null)
         {
+            if (row.IsMatchingView) throw new InvalidOperationException($"Kept payment {row.Id}: a matching view is never written (read it whole).");
+            KeptPaymentsCache.NoteWritten(row.SmartContractUID, db);
             row.Id = VaultPaymentRow.IdOf(row.Txid, row.SmartContractUID);
             row.LastModifiedHeight = StateWriteContext.StampHeight;
             NoteWritten();
             (db ?? Db).GetCollection<VaultPaymentRow>(Payments).Upsert(row);
+            KeptPaymentsCache.NoteWritten(row.SmartContractUID, db); // and after: a read between the two is not kept
             NoteWritten(); // and after, as for a coin
         }
 

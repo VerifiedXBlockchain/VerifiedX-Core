@@ -200,10 +200,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>The vault's kept payments seen from <paramref name="seenFrom"/> (<see cref="BtcAttestStore.PaymentsOfSeenSince"/>), read once per pass.</summary>
         private static List<VaultPaymentRow> PaymentsSeenSince(string scUID, long seenFrom, LiteDatabase? db)
         {
-            if (RetryReadsOf(scUID, db) is not { } reads) return BtcAttestStore.PaymentsOfSeenSince(scUID, seenFrom, db);
+            if (RetryReadsOf(scUID, db) is not { } reads) return KeptPaymentsCache.SeenSince(scUID, seenFrom, db);
             if (reads.Payments == null || reads.PaymentsFrom != seenFrom)
             {
-                reads.Payments = BtcAttestStore.PaymentsOfSeenSince(scUID, seenFrom, db);
+                reads.Payments = KeptPaymentsCache.SeenSince(scUID, seenFrom, db); // kept from block to block, as matching reads them
                 reads.PaymentsFrom = seenFrom;
             }
             return reads.Payments;
