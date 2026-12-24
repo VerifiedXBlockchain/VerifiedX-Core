@@ -2283,6 +2283,96 @@ namespace VerifiedXCore.Tests
             Assert.True(record.IsPublished);
         }
 
+        private static string EvolvingAndAssets(string uid, bool evolving, bool assets)
+        {
+            var features = new List<SmartContractFeatures>();
+            if (evolving)
+                features.Add(new() { FeatureName = FeatureName.Evolving, FeatureFeatures = JArray.FromObject(Enumerable.Range(1, 3).Select(i => new EvolvingFeature
+                {
+                    EvolutionState = i, Name = "state" + i, Description = "state " + i, IsDynamic = false,
+                    Properties = new Dictionary<string, string> { ["color"] = "blue" + i },
+                    SmartContractAsset = new SmartContractAsset { Name = "asset" + i + ".png", Location = "", AssetAuthorName = "artist", FileSize = 1000 + i, Extension = ".png" },
+                })) });
+            if (assets)
+                features.Add(new() { FeatureName = FeatureName.MultiAsset, FeatureFeatures = JArray.FromObject(Enumerable.Range(1, 3).Select(i => new MultiAssetFeature
+                {
+                    AssetId = new Guid(i, 0, 0, new byte[8]), AssetAuthorName = "artist", FileName = "extra" + i + ".png", Location = "Asset Folder", Extension = ".png", FileSize = 2000 + i,
+                })) });
+            return VbtcTestContracts.BuildContractData(uid, Minter, features, name: "Evolving and assets");
+        }
+
+        /// <summary>
+        /// The single-contract route shows a reduced copy of an evolving, a multi-asset and a combined contract as it shows the
+        /// whole copy: the same contract and the same code. Only what is the copy's own may differ: its store id and whether it
+        /// keeps its texts and is counted.
+        /// </summary>
+        [Theory]
+        [InlineData(true, false)]
+        [InlineData(false, true)]
+        [InlineData(true, true)]
+        public async Task TheSingleContractRoute_ShowsAReducedEvolvingOrMultiAssetCopy_AsTheWholeCopy(bool evolving, bool assets)
+        {
+            var prior = (long)typeof(SmartContractMain.SmartContractData).GetProperty("ReceivedCopiesBudgetBytes")!.GetValue(null)!;
+            try
+            {
+                LocalOwner();
+                var uid = NewUid();
+                var body = EvolvingAndAssets(uid, evolving, assets);
+                State(uid, body);
+                var route = new VerifiedXCore.Controllers.SCV1Controller();
+
+                await Receive(Transfer(_owner, uid, body));
+                Assert.False(KeepsNoTexts(Assert.Single(Copies())));
+                var whole = JArray.Parse(await route.GetSingleSmartContract(uid));
+
+                SmartContractMain.SmartContractData.DeleteSmartContract(uid);
+                SetReceivedBudget(1); // the same contract sent again keeps no texts
+                await Receive(Transfer(_owner, uid, body));
+                Assert.True(KeepsNoTexts(Assert.Single(Copies())));
+                var reduced = JArray.Parse(await route.GetSingleSmartContract(uid));
+
+                // The copy's own: its store id, whether it keeps its texts and is counted. And the asset ids, which each read of the
+                // code gives anew (the code names no asset id), so two reads of one contract differ in them.
+                foreach (var answer in new[] { whole, reduced })
+                {
+                    foreach (var own in new[] { "Id", "TextsOnChain", "ReceivedTextBytes", "KeptOnRequest" })
+                        ((JObject)answer[0]["SmartContract"]!).Remove(own);
+                    foreach (var assetId in answer.Descendants().OfType<JProperty>().Where(p => p.Name == "AssetId").ToList())
+                        assetId.Remove();
+                    // And an empty text, which the store gives back as null (its mapper keeps no empty strings).
+                    foreach (var empty in answer.Descendants().OfType<JValue>().Where(v => v.Type == JTokenType.Null || (v.Type == JTokenType.String && (string?)v == "")).ToList())
+                        empty.Value = "";
+                }
+                Assert.Equal(whole.ToString(), reduced.ToString());
+                Assert.False(string.IsNullOrEmpty((string?)whole[0]["SmartContractCode"]));
+            }
+            finally { SetReceivedBudget(prior); }
+        }
+
+        /// <summary>
+        /// The reader writes the same code from a copy read back from the store (its evolving and multi-asset entries an object[])
+        /// as from the contract read from its code (a typed list).
+        /// </summary>
+        [Fact]
+        public async Task TheReader_WritesTheSameCode_FromAStoredCopyAndFromARead()
+        {
+            LocalOwner();
+            var uid = NewUid();
+            var body = EvolvingAndAssets(uid, true, true);
+            State(uid, body);
+            await Receive(Transfer(_owner, uid, body));
+            var stored = SmartContractMain.SmartContractData.GetSmartContract(uid)!;
+            Assert.All(stored.Features!.Where(f => f.FeatureName is FeatureName.Evolving or FeatureName.MultiAsset), f => Assert.IsType<object[]>(f.FeatureFeatures));
+            var read = SmartContractMain.ReadStored(uid, body);
+            Assert.All(read.Features!.Where(f => f.FeatureName is FeatureName.Evolving or FeatureName.MultiAsset), f => Assert.IsNotType<object[]>(f.FeatureFeatures));
+
+            var fromStored = (await SmartContractReaderService.ReadSmartContract(stored)).Item1;
+            var fromRead = (await SmartContractReaderService.ReadSmartContract(read)).Item1;
+
+            Assert.False(string.IsNullOrEmpty(fromStored));
+            Assert.Equal(fromStored, fromRead);
+        }
+
         /// <summary>The single-contract route shows a copy kept without texts as a whole copy is: its texts and its code, from the chain's contract.</summary>
         [Fact]
         public async Task TheSingleContractRoute_ShowsACopyWithoutTexts_WithTheChainsCode()
