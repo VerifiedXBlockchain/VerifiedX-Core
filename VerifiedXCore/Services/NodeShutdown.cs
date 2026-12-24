@@ -32,6 +32,22 @@ namespace VerifiedXCore.Services
         internal static Action<int> EndProcess = Environment.Exit;
         /// <summary>Test seam: how it ends at the hard limit, with nothing of its own run any more.</summary>
         internal static Action<int> EndProcessNow = EndNow;
+        /// <summary>
+        /// For the next process, with the value of the user's VFX-Restart variable: the id of the process that started it.
+        /// Returns once that one has ended, so its port and its stores are free, or after <paramref name="wait"/>. True when it
+        /// has ended. An id that belongs to another program by now is not waited for.
+        /// </summary>
+        internal static bool WaitForTheOneBefore(int id, TimeSpan wait, string? name = null)
+        {
+            try
+            {
+                using var before = Process.GetProcessById(id);
+                using var self = Process.GetCurrentProcess();
+                return before.Id == self.Id || before.ProcessName != (name ?? self.ProcessName) || before.WaitForExit((int)wait.TotalMilliseconds);
+            }
+            catch (Exception ex) when (ex is ArgumentException or InvalidOperationException) { return true; }   // it has ended
+        }
+
         /// <summary>Test seam: sets or clears the user's VFX-Restart variable, which has the next start wait for this process to end.</summary>
         internal static Action<string?> SetRestartVariable = value => Environment.SetEnvironmentVariable("VFX-Restart", value, EnvironmentVariableTarget.User);
         /// <summary>Test seam: runs once the state is at rest, before the first store is closed.</summary>
@@ -166,6 +182,13 @@ namespace VerifiedXCore.Services
         internal static int StayDownCode => Globals.IsWardenMonitoring ? 99 : 1;
 
         private static string? _unsure;
+        private static bool _stayDown;
+
+        /// <summary>
+        /// The code the process ends with: the one the exit was asked for with, unless a store was found on the way out that a
+        /// new start would not help. A warden starts a node again after any code but <see cref="StayDownCode"/>.
+        /// </summary>
+        private static int CodeAtTheEnd(int asked) { lock (Gate) return _stayDown ? StayDownCode : asked; }
 
         /// <summary>
         /// What a store holds can no longer be relied on: the node ends, and whatever the other stores do its shutdown is not
@@ -176,6 +199,7 @@ namespace VerifiedXCore.Services
         {
             lock (Gate)
             {
+                if (!restartHelps) _stayDown = true;
                 if (_unsure != null) return;
                 _unsure = why;
             }
@@ -226,7 +250,7 @@ namespace VerifiedXCore.Services
                 var say = new Thread(() => NotClean($"it had not ended after {limit.TotalSeconds:0} s")) { IsBackground = true };
                 say.Start();
                 say.Join(1000);                                                     // the log may be what hangs
-                EndProcessNow(code);
+                EndProcessNow(CodeAtTheEnd(code));
             }) { IsBackground = true, Name = "Limit of the shutdown" }.Start();
         }
 
@@ -260,7 +284,7 @@ namespace VerifiedXCore.Services
                 return false;
             }
             await CloseAsync(why, keepSeat);
-            EndProcess(code);
+            EndProcess(CodeAtTheEnd(code));
             _ended?.Set();
             return true;
         }
@@ -419,7 +443,7 @@ namespace VerifiedXCore.Services
         {
             lock (Gate)
             {
-                (_exit, _closing, _unsure) = (null, null, null);
+                (_exit, _closing, _unsure, _stayDown) = (null, null, null, false);
                 (_stopping, _sendsRefused, _sendsOver) = (false, false, false);
                 _begun = false;
                 _ended?.Set();

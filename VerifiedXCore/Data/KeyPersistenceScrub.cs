@@ -41,8 +41,9 @@ namespace VerifiedXCore.Data
         /// Scrubs the account and reserve-account collections of the wallet database; if anything was removed,
         /// rebuilds the file (LiteDB rewrites live data only) and deletes the rebuild's backup copy, which would
         /// otherwise still contain the removed values. Safe to run on every start: a clean database is untouched.
+        /// <paramref name="rebuild"/>: how the node's own wallet is rebuilt (DbContext.RebuildWallet).
         /// </summary>
-        public static int Run(ILiteDatabase walletDb, string walletDbPath)
+        public static int Run(ILiteDatabase walletDb, string walletDbPath, Action? rebuild = null)
         {
             int total = 0;
             try
@@ -52,7 +53,8 @@ namespace VerifiedXCore.Data
                 if (total == 0)
                     return 0;
 
-                StoreCheckpoint.Rebuild(walletDb);
+                if (rebuild != null) rebuild();
+                else StoreCheckpoint.Rebuild(walletDb);
 
                 // LiteDB keeps "<name>-backup<ext>" from the rebuild: it is the pre-scrub file.
                 var backup = Path.Combine(Path.GetDirectoryName(walletDbPath) ?? "",

@@ -137,6 +137,12 @@ namespace VerifiedXCore.Services
         internal static void StartupDatabase()
         {
             ConsoleWriterService.Output("Initializing VerifiedX Database...");
+            if (StoreCheckpoint.DiskFull() is { } full)
+            {
+                Console.WriteLine(full);
+                NodeShutdown.EndProcess(NodeShutdown.StayDownCode);   // nothing is open yet, so there is nothing to close
+                return;
+            }
             DbContext.Initialize();
             // One writer for what this node signs, and a node whose record is missing signs nothing slashable for a while.
             // Every start sets the restart floor pending, with the tip the block store opened at as part of its count tip.
@@ -145,7 +151,7 @@ namespace VerifiedXCore.Services
             // a block, not only once the startup restore attempt runs.
             SnapshotRestoreUtility.RecallStateDestroyed();
             // NEW-01: remove private keys that older builds wrote to the wallet database in plaintext.
-            KeyPersistenceScrub.Run(DbContext.DB_Wallet, GetPathUtility.GetDatabasePath() + DbContext.RSRV_DB_WALLET_NAME);
+            KeyPersistenceScrub.Run(DbContext.DB_Wallet, GetPathUtility.GetDatabasePath() + DbContext.RSRV_DB_WALLET_NAME, DbContext.RebuildWallet);
             var peerDb = Peers.GetAll();
             Globals.BannedIPs = new ConcurrentDictionary<string, Peers>(
                 peerDb.Find(x => x.IsBanned || x.IsPermaBanned).ToArray().ToDictionary(x => x.PeerIP, x => x));

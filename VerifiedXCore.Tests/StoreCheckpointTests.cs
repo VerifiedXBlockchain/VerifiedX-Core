@@ -589,10 +589,148 @@ namespace VerifiedXCore.Tests
             queue.GetType().GetField("_running", Any)!.SetValue(queue, 0);
         }
 
+        /// <summary>A store found dead on the way out keeps the node down, though the exit was asked for with a code that starts it again.</summary>
+        [Theory]
+        [InlineData(0, 99)]
+        [InlineData(99, 99)]
+        public async Task AWriterFoundDeadDuringAnExit_KeepsTheNodeDown(int asked, int code)
+        {
+            Globals.IsWardenMonitoring = true;
+            var db = DbContext.DB_DNR;
+            Commits(db, 5);
+            Assert.Null(StoreCheckpoint.Try(db));
+            var queue = Get(Disk(db), "Queue");
+            var stream = queue.GetType().GetField("_stream", Any)!;
+            var disk = stream.GetValue(queue);
+            stream.SetValue(queue, new FailingDisk { OnFlush = true });
+            Commits(db, 1);
+            Assert.True(SpinWait.SpinUntil(() => ((Task)queue.GetType().GetField("_task", Any)!.GetValue(queue)!).IsFaulted, 10_000));
+            Assert.False(NodeShutdown.Stopping);                     // nobody has seen it yet
+            await NodeShutdown.ExitAsync(asked, "test");
+            Assert.Equal(code, await Ended());
+            Assert.False(MarkedCleanAtTheEnd());
+            stream.SetValue(queue, disk);
+            queue.GetType().GetField("_task", Any)!.SetValue(queue, null);
+            queue.GetType().GetField("_running", Any)!.SetValue(queue, 0);
+        }
+
+        /// <summary>Every store has to have its writes on disk, not only the one that holds the mark.</summary>
         [Fact]
-        public async Task ANodeThatHasToRestore_OnADiskWithoutRoom_DoesNotStart()
+        public void TheState_IsNotMarkedSynced_WhileAnotherStoreOwesAWrite()
+        {
+            StoreCheckpoint.DurableWait = TimeSpan.FromMilliseconds(200);
+            StateTreiStatusService.SetFailed("test");
+            Commits(DbContext.DB_DNR, 1);
+            var release = HoldTheLogWriter(DbContext.DB_DNR);
+            Commits(DbContext.DB_DNR, 1);
+            Assert.False(StateTreiStatusService.SetSynced(7));
+            Assert.False(StateTreiStatusService.IsSynced());
+            release();
+            Assert.True(StateTreiStatusService.SetSynced(7));
+            Assert.True(StateTreiStatusService.IsSynced());
+        }
+
+        /// <summary>A streak of clean blocks marks nothing while a store owes a write; the next block asks again.</summary>
+        [Fact]
+        public void ProbationPasses_OnlyOnceEveryStoreIsOnDisk()
+        {
+            StoreCheckpoint.DurableWait = TimeSpan.FromMilliseconds(100);
+            BlockValidatorService.ResetProbationForTests();
+            try
+            {
+                void Clean(long h) => BlockValidatorService.AdvanceProbation(new Block { Height = h, Transactions = new List<VfxTx>() }, stateApplied: true);
+                StateTreiStatusService.SetFailed("test");
+                Commits(DbContext.DB_DNR, 1);
+                var release = HoldTheLogWriter(DbContext.DB_DNR);
+                Commits(DbContext.DB_DNR, 1);
+                for (var h = 1; h <= BlockValidatorService.STATE_PROBATION_BLOCKS + 1; h++) Clean(h);
+                Assert.False(StateTreiStatusService.IsSynced());
+                release();
+                Clean(BlockValidatorService.STATE_PROBATION_BLOCKS + 2);
+                Assert.True(StateTreiStatusService.IsSynced());
+            }
+            finally { BlockValidatorService.ResetProbationForTests(); }
+        }
+
+        /// <summary>
+        /// The privacy store's one rebuild from the chain is taken for done only once it is on disk and the snapshots from
+        /// before it are marked unusable: until then the next start does it again.
+        /// </summary>
+        [Fact]
+        public async Task ThePrivacyRebuild_IsMarkedDone_OnlyOnceItIsOnDisk()
         {
             await Start();
+            var marker = FileOf(VerifiedXCore.Privacy.PrivacyDbRebuildService.RebuiltMarkerFileName);
+            var prior = StoreCheckpoint.RepairWait;
+            StoreCheckpoint.RepairWait = TimeSpan.FromMilliseconds(200);
+            try
+            {
+                SnapshotManifest.GetManifest()!.Upsert(new SnapshotManifest { SlotId = 1, Height = Tip, Status = SnapshotSlotStatus.Valid, SchemaVersion = SnapshotManifest.CurrentSchemaVersion });
+                Commits(DbContext.DB_Privacy, 1);
+                var release = HoldTheLogWriter(DbContext.DB_Privacy);
+                Commits(DbContext.DB_Privacy, 1);                    // the chain here has nothing private: this stands for the rebuild's last write
+                await VerifiedXCore.Privacy.PrivacyDbRebuildService.EnsureRebuiltOnceAtStartupAsync(_ => { });
+                Assert.False(File.Exists(marker));
+                release();
+                await VerifiedXCore.Privacy.PrivacyDbRebuildService.EnsureRebuiltOnceAtStartupAsync(_ => { });
+                Assert.True(File.Exists(marker));
+                Assert.NotEqual(SnapshotSlotStatus.Valid, SnapshotManifest.GetManifest()!.FindById(1).Status);
+            }
+            finally { StoreCheckpoint.RepairWait = prior; }
+        }
+
+        /// <summary>A disk that is full: the node ends before it opens a store, and writes nothing.</summary>
+        [Fact]
+        public void OnAFullDisk_NoStoreIsOpened()
+        {
+            var (open, ended) = (DbContext.DB, -1);
+            NodeShutdown.EndProcess = code => ended = code;
+            StoreCheckpoint.FreeDiskBytes = _ => 1 << 20;
+            StartupService.StartupDatabase();
+            Assert.Equal(1, ended);
+            Assert.Same(open, DbContext.DB);
+        }
+
+        /// <summary>
+        /// A rebuild of the wallet's file that fails after the rows were written anew: the store is opened again from its file,
+        /// with every row, and takes writes.
+        /// </summary>
+        [Fact]
+        public void AWalletRebuildThatFails_LeavesAStoreReadFromItsFile()
+        {
+            const int count = 3_000;
+            var before = DbContext.DB_Wallet;
+            before.GetCollection("rows").InsertBulk(Enumerable.Range(1, count).Select(i => new BsonDocument { ["_id"] = i, ["Pad"] = new string('x', 2_000) }));
+            Assert.Null(StoreCheckpoint.Try(before));
+            using var stop = new ManualResetEventSlim();
+            var held = false;
+            var holder = new Thread(() =>
+            {
+                while (!stop.IsSet && !held)
+                    try { if (LogPages(FileOf(DbContext.RSRV_DB_WALLET_NAME)) > 200) { HoldAWrittenPage(before); held = true; } }
+                    catch (Exception) { }                            // the cache changes under it: again
+            }) { IsBackground = true };
+            holder.Start();
+            var failed = Xunit.Record.Exception(DbContext.RebuildWallet);
+            stop.Set();
+            holder.Join();
+            Assert.True(held);
+            Assert.NotNull(failed);
+            Assert.NotSame(before, DbContext.DB_Wallet);
+            Assert.Equal(Enumerable.Range(1, count), DbContext.DB_Wallet.GetCollection("rows").FindAll().Select(x => x["_id"].AsInt32));
+            DbContext.DB_Wallet.GetCollection("rows").Insert(new BsonDocument { ["_id"] = count + 1 });
+            Assert.Null(StoreCheckpoint.Try(DbContext.DB_Wallet));
+            Assert.Equal(count + 1, DbContext.DB_Wallet.GetCollection("rows").Count());
+        }
+
+        /// <summary>With no snapshot there is no restore, and no room is needed for one.</summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ANodeThatHasToRestore_OnADiskWithoutRoom_DoesNotStart(bool snapshot)
+        {
+            await Start();
+            if (snapshot) SnapshotManifest.GetManifest()!.Upsert(new SnapshotManifest { SlotId = 1, Height = Tip, Status = SnapshotSlotStatus.Valid, SchemaVersion = SnapshotManifest.CurrentSchemaVersion });
             Globals.IsWardenMonitoring = true;
             var rec = Settings.GetSettings()!;
             rec.CorrectShutdown = false;
@@ -602,6 +740,8 @@ namespace VerifiedXCore.Tests
             StateTreiStatusService.SetSynced(Tip);
             StoreCheckpoint.FreeDiskBytes = _ => 1 << 20;
             await StartupService.RunSettingChecks();
+            Assert.Equal(snapshot, NodeShutdown.Stopping || _ended.Task.IsCompleted);
+            if (!snapshot) { Assert.True(Settings.StartRecorded); return; }
             Assert.Equal(99, await Ended());
             Assert.False(MarkedCleanAtTheEnd());
         }

@@ -2274,7 +2274,7 @@ namespace VerifiedXCore.Controllers
             Globals.StopAllTimers = true;
             await delay;
             await NodeShutdown.ExitAsync(99, "SetRestartAndExit",
-                () => NodeShutdown.SetRestartVariable("1"));
+                () => NodeShutdown.SetRestartVariable(Environment.ProcessId.ToString()));
         }
 
         [HttpGet("SendExitComplete")]

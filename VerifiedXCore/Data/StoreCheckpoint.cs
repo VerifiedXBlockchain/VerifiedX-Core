@@ -506,6 +506,8 @@ namespace VerifiedXCore.Data
         {
             try
             {
+                // With no snapshot there is no restore: the node goes on with the state it has.
+                if (StateSnapshotService.PickSlotForRestore(Globals.LastBlock.Height) == null) return null;
                 var largest = new[] { DbContext.RSRV_DB_ASTATE_TREI, DbContext.RSRV_DB_SCSTATE_TREI, DbContext.RSRV_DB_VBTC, DbContext.RSRV_DB_VBTC_WITHDRAWAL_REQUESTS, DbContext.RSRV_DB_BTC_ATTEST, DbContext.RSRV_DB_PRIVACY }
                     .Select(x => new FileInfo(GetPathUtility.GetDatabasePath() + x)).Where(x => x.Exists).Select(x => x.Length).DefaultIfEmpty(0).Max();
                 var needed = Math.Min(largest, 1L << 30) + (64L << 20);
@@ -519,6 +521,23 @@ namespace VerifiedXCore.Data
                 return null;
             }
         }
+
+        /// <summary>
+        /// Whether the disk is as good as full, asked before the first store is opened: opening one writes to it. A service
+        /// manager that starts the node again and again then has it write nothing. Null when it is not, or when that cannot
+        /// be told; else the message for the operator.
+        /// </summary>
+        internal static string? DiskFull()
+        {
+            try
+            {
+                var free = FreeDiskBytes(GetPathUtility.GetDatabasePath());
+                return free >= LeastFreeBytes ? null : $"The disk is full ({free >> 20:N0} MB free, {LeastFreeBytes >> 20:N0} MB needed). The node does not start, and its databases were not opened. Free some space, then start it again.";
+            }
+            catch (Exception) { return null; }                          // a folder whose disk is not known is opened as before
+        }
+
+        private const long LeastFreeBytes = 64L << 20;
 
         /// <summary>Test seam.</summary>
         internal static Func<string, long> FreeDiskBytes = folder => new DriveInfo(folder).AvailableFreeSpace;

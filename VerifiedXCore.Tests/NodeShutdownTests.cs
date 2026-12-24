@@ -181,7 +181,7 @@ namespace VerifiedXCore.Tests
             Assert.Equal(code, await Ended());
             Assert.True(await applying);
             Assert.True(_markAtTheEnd);
-            Assert.Equal(way == "API restart" ? new[] { "1" } : Array.Empty<string?>(), _restartVariable);
+            Assert.Equal(way == "API restart" ? new[] { Environment.ProcessId.ToString() } : Array.Empty<string?>(), _restartVariable);
             Assert.Equal(1M, ReceivedIn(_filesAtTheEnd));                                         // the block's state is on disk with it
             Assert.Equal(block.Hash, FromFiles(_filesAtTheEnd, DbContext.RSRV_DB_NAME, db => db.GetCollection(DbContext.RSRV_BLOCKS).FindOne(BsonExpression.Create("Height = @0", block.Height))["Hash"].AsString));
             await leaving;

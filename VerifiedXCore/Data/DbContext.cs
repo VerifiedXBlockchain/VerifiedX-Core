@@ -228,6 +228,22 @@ namespace VerifiedXCore.Data
         /// <summary>Whether the config database (which holds the signing record) was on disk when <see cref="Initialize"/> opened it.</summary>
         internal static bool ConfigExistedAtOpen { get; private set; }
 
+        /// <summary>
+        /// Rebuilds the wallet's file. One that fails half way leaves pages in memory that are not the file's: the store is
+        /// closed and opened again from its file before anything uses it, and the failure is thrown on.
+        /// </summary>
+        internal static void RebuildWallet()
+        {
+            try { StoreCheckpoint.Rebuild(DB_Wallet); }
+            catch (Exception)
+            {
+                try { DB_Wallet.Dispose(); }
+                catch (Exception ex) { ErrorLogUtility.LogError($"The wallet database did not close after its rebuild failed: {ex.Message}", "DbContext.RebuildWallet()"); }
+                DB_Wallet = StoreCheckpoint.Open(GetPathUtility.GetDatabasePath() + RSRV_DB_WALLET_NAME);
+                throw;
+            }
+        }
+
         internal static void Initialize()
         {
             string path = GetPathUtility.GetDatabasePath();

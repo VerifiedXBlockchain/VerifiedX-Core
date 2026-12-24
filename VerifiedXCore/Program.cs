@@ -140,10 +140,12 @@ namespace VerifiedXCore
 
             var isRestarted = Environment.GetEnvironmentVariable("VFX-Restart", EnvironmentVariableTarget.User);
             var isUpdated = Environment.GetEnvironmentVariable("VFX-Updated", EnvironmentVariableTarget.User);
-            if (isRestarted == "1")
+            if (int.TryParse(isRestarted, out var before) && before > 0)
             {
                 Console.WriteLine("Restarted Detected!");
                 Environment.SetEnvironmentVariable("VFX-Restart", null, EnvironmentVariableTarget.User);
+                // Longer than the one before can take to end. The port below is not enough: which one the node uses is not read yet.
+                if (before > 1) NodeShutdown.WaitForTheOneBefore(before, NodeShutdown.HardLimit + TimeSpan.FromSeconds(30)); // 1: an older build's value
                 bool exit = false;
                 while(!exit)
                 {

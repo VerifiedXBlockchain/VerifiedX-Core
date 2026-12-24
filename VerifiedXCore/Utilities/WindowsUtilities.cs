@@ -57,13 +57,13 @@ namespace VerifiedXCore.Utilities
         }
 
         /// <summary>
-        /// Starts the node again: with the user's VFX-Restart variable set, the new process waits until this one no longer holds
-        /// its port (Program.Main). Throws, with the variable cleared, when it could not be started.
+        /// Starts the node again: with this process's id in the user's VFX-Restart variable, the new process waits until this
+        /// one has ended (Program.Main). Throws, with the variable cleared, when it could not be started.
         /// </summary>
         private static void StartNext()
         {
             var path = Path.Combine(Path.GetDirectoryName(Assembly.GetEntryAssembly()!.Location)!, "VerifiedXCore.exe");
-            NodeShutdown.SetRestartVariable("1");
+            NodeShutdown.SetRestartVariable(Environment.ProcessId.ToString());
             try { if (Process.Start(new ProcessStartInfo(path)) == null) throw new InvalidOperationException($"{path} did not start"); }
             catch
             {
