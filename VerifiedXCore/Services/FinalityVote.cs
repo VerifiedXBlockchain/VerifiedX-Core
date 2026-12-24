@@ -216,7 +216,6 @@ namespace VerifiedXCore.Services
             if (vote!.TargetEpoch < current - Globals.FinalityVoteKeepEpochs || vote.TargetEpoch > current + 1) return "the target epoch is outside the votes kept";
             var targetHeight = FinalityVote.HeightOf(vote.TargetEpoch);
             if (!string.Equals(vote.ChainId, ConsensusMessageFormatter.ChainIdAt(targetHeight), StringComparison.Ordinal)) return "the vote names another chain";
-            if (!IsVoter(vote.Voter, vote.SourceEpoch)) return "the voter is not one of its link's voters";
             Prune(current);
             var key = (vote.Voter, vote.TargetEpoch);
             if (Votes.TryGetValue(key, out var known))
@@ -225,6 +224,9 @@ namespace VerifiedXCore.Services
                     if (known.Any(r => r.Vote.Text == vote.Text)) return "known";
                     if (known.Count >= 2) return "two votes of this voter for this target are held already";
                 }
+            // After the look above: seats pass on votes the others hold already (SeatRollCallService.RelayOnceAsync), and this
+            // reads every voter's row.
+            if (!IsVoter(vote.Voter, vote.SourceEpoch)) return "the voter is not one of its link's voters";
             // Verified before anything is kept: a refused vote leaves no entry behind.
             if (string.IsNullOrEmpty(signature) || !SignatureService.VerifySignature(vote.Voter, vote.Text, signature)) return "the signature is not the voter's";
             var held = Votes.GetOrAdd(key, _ => new List<Received>());
@@ -234,6 +236,7 @@ namespace VerifiedXCore.Services
                 if (held.Count >= 2) return "two votes of this voter for this target are held already";
                 held.Add(new Received(vote, signature));
             }
+            SeatRollCallService.NoteVote(vote);
             // Node-local: the evidence watcher keeps it beyond the epochs kept here, for a double or surround within the window.
             EvidenceWatcher.SawFinalityVote(vote, signature);
             return null;

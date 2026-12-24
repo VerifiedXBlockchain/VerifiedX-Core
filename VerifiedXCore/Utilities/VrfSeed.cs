@@ -3,6 +3,7 @@ using System.Text;
 using VerifiedXCore.Bitcoin.Models;
 using VerifiedXCore.Bitcoin.Services;
 using VerifiedXCore.Data;
+using VerifiedXCore.Services;
 
 namespace VerifiedXCore.Utilities
 {
@@ -42,6 +43,15 @@ namespace VerifiedXCore.Utilities
                 .Where(v => v.RegistrationBlockHeight < anchor && !string.IsNullOrEmpty(v.ValidatorAddress))
                 .Select(v => v.ValidatorAddress);
 
+        /// <summary>
+        /// The producers of an epoch anchored at <paramref name="anchor"/>: <see cref="EligibleAt"/> and, for a block from
+        /// Globals.SeatRollCallHeight, the seats in force at the anchor. The registry lists who had a heartbeat carried in the blocks
+        /// before it, so a committee that left heartbeats out chose the producers of the next epoch; a seat has been bonded for
+        /// longer than any epoch, so its key cannot have been made for the seed either.
+        /// </summary>
+        private static IEnumerable<string> ProducersAt(long anchor, SeatSetRow? seats) =>
+            seats == null ? EligibleAt(anchor) : EligibleAt(anchor).Concat(seats.Members);
+
         public const string IneligibleReason = "vrf-epoch";
 
         public static bool Active(long height) => height >= Globals.VrfSeedHeight;
@@ -68,7 +78,7 @@ namespace VerifiedXCore.Utilities
         /// </summary>
         public static string? ThirdInput(long height, string prevBlockHash) => Active(height) ? SeedFor(height) : prevBlockHash;
 
-        private sealed record EligibleSet(long Anchor, string AnchorHash, HashSet<string> Addresses);
+        private sealed record EligibleSet(long Anchor, string AnchorHash, bool Seats, HashSet<string> Addresses);
         private static volatile EligibleSet? _eligibleCache;
 
         internal static void ClearCacheForTests() => _eligibleCache = null;
@@ -92,11 +102,14 @@ namespace VerifiedXCore.Utilities
             var anchorHash = BlockHashAt(anchor);
             if (string.IsNullOrEmpty(anchorHash))
                 return IneligibleReason;
+            var seats = height >= Globals.SeatRollCallHeight;
             var cached = _eligibleCache;
-            if (cached == null || cached.Anchor != anchor || cached.AnchorHash != anchorHash)
+            if (cached == null || cached.Anchor != anchor || cached.AnchorHash != anchorHash || cached.Seats != seats)
             {
-                cached = new EligibleSet(anchor, anchorHash, new HashSet<string>(EligibleAt(anchor), StringComparer.Ordinal));
-                _eligibleCache = cached;
+                var set = seats ? ValidatorSeats.SetInForceAt(anchor) : null;
+                cached = new EligibleSet(anchor, anchorHash, seats, new HashSet<string>(ProducersAt(anchor, set), StringComparer.Ordinal));
+                // Not kept while the seats of an anchor that has them cannot be read (the state is being restored).
+                if (set != null || !seats || ValidatorSeats.ChangePointAtOrBelow(anchor - 1) < 0) _eligibleCache = cached;
             }
             return cached.Addresses.Contains(address) ? null : IneligibleReason;
         }
