@@ -12,6 +12,13 @@ namespace VerifiedXCore.Models
     {
         /// <summary>A throwaway state carrying only the UID and the code, for the checks that read just those two.</summary>
         internal SmartContractStateTrei CodeOnly() => new() { Id = Id, SmartContractUID = SmartContractUID, ContractData = ContractData };
+
+        /// <summary>A throwaway state carrying all the header has, for a view that shows a contract without its ledger.</summary>
+        internal SmartContractStateTrei WithoutLedger() => new()
+        {
+            Id = Id, SmartContractUID = SmartContractUID, ContractData = ContractData, MinterAddress = MinterAddress,
+            OwnerAddress = OwnerAddress, NextOwner = NextOwner, IsLocked = IsLocked,
+        };
     }
 
     public class SmartContractStateTrei
@@ -113,6 +120,50 @@ namespace VerifiedXCore.Models
         }
 
         /// <summary>
+        /// The indexes (name and expression) contracts are read by in the order they were last changed (<see cref="ChangeOrder"/>): an
+        /// owner's, and those that keep a ledger in their document.
+        /// </summary>
+        internal const string OwnerIndexName = "OwnerByChange";
+        internal const string OwnerIndexExpression = "IIF(LENGTH($.OwnerAddress) <= 128, $.OwnerAddress + '|' + " + ChangeOrder.HeightExpression + " + '|' + FORMAT($._id, 'D19'), '')";
+        internal const string LedgerIndexName = "LedgerByChange";
+        internal const string LedgerIndexExpression = "IIF($.SCStateTreiTokenizationTXes = null, '', '" + WithLedger + "|' + " + ChangeOrder.HeightExpression + " + '|' + FORMAT($._id, 'D19'))";
+        internal const string WithLedger = "L";
+
+        /// <summary>The id of the contract made last, 0 when there is none.</summary>
+        internal static long LastId() => GetSCST()?.Query().OrderByDescending(x => x.Id).Select(x => new { x.Id }).FirstOrDefault()?.Id ?? 0;
+
+        /// <summary>
+        /// The headers of the contracts made after the one with <paramref name="id"/>, in the order they were made, read a few at a time as
+        /// they are asked for: who stops early has read no more.
+        /// </summary>
+        public static IEnumerable<SmartContractHeader> HeadersAfter(long id)
+        {
+            for (var more = true; more && GetSCST() is { } scs;)
+            {
+                more = false;
+                var from = id;
+                foreach (var h in ChangeOrder.AFew(scs.Query().Where(x => x.Id > from).OrderBy(x => x.Id)
+                    .Select(x => new { x.Id, x.SmartContractUID, x.ContractData, x.MinterAddress, x.OwnerAddress, x.NextOwner, x.IsLocked })))
+                {
+                    (id, more) = (h.Id, true);
+                    yield return new SmartContractHeader(h.Id, h.SmartContractUID, h.ContractData, h.MinterAddress, h.OwnerAddress, h.NextOwner, h.IsLocked);
+                }
+            }
+        }
+
+        /// <summary>The headers of <paramref name="owner"/>'s contracts by <see cref="ChangeOrder.After"/>, null for a contract that is another's.</summary>
+        internal static IEnumerable<(string Place, SmartContractHeader? Contract)> OwnedByChange(string owner, string place) =>
+            ChangeOrder.After(GetSCST, OwnerIndexExpression, owner, place,
+                    q => q.Select(x => new { x.Id, x.SmartContractUID, x.ContractData, x.MinterAddress, x.OwnerAddress, x.NextOwner, x.IsLocked, x.LastModifiedHeight }),
+                    h => ChangeOrder.Key(h.OwnerAddress, h.LastModifiedHeight, ChangeOrder.Number(h.Id)))
+                .Select(r => (r.Place, r.Row.OwnerAddress == owner
+                    ? new SmartContractHeader(r.Row.Id, r.Row.SmartContractUID, r.Row.ContractData, r.Row.MinterAddress, r.Row.OwnerAddress, r.Row.NextOwner, r.Row.IsLocked) : null));
+
+        /// <summary>The contracts that keep a ledger in their document, with it, by <see cref="ChangeOrder.After"/>.</summary>
+        internal static IEnumerable<(string Place, SmartContractStateTrei Contract)> WithLedgerByChange(string place) =>
+            ChangeOrder.After(GetSCST, LedgerIndexExpression, WithLedger, place, q => q, s => ChangeOrder.Key(WithLedger, s.LastModifiedHeight, ChangeOrder.Number(s.Id)));
+
+        /// <summary>
         /// How many purchase keys the contract keeps (0 when there is no contract), read from the same document as
         /// <see cref="GetSmartContractHeader"/> without building its ledger.
         /// </summary>
@@ -133,6 +184,15 @@ namespace VerifiedXCore.Models
             var row = scs.Query().Where(x => x.SmartContractUID == smartContractUID).OrderBy(x => x.Id)
                 .Select(x => new { x.Locators, x.MD5List }).FirstOrDefault();
             return (row?.Locators, row?.MD5List);
+        }
+
+        /// <summary>The token a contract keeps (null when it keeps none, or there is no contract), read from the same document without its ledger.</summary>
+        public static TokenDetails? GetTokenDetails(string smartContractUID)
+        {
+            var scs = GetSCST();
+            if (scs == null || smartContractUID == null) return null;
+            return scs.Query().Where(x => x.SmartContractUID == smartContractUID).OrderBy(x => x.Id)
+                .Select(x => new { x.TokenDetails }).FirstOrDefault()?.TokenDetails;
         }
 
         public static IEnumerable<SmartContractStateTrei>? GetSmartContractsOwnedByAddress(string address)

@@ -2,8 +2,10 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using Newtonsoft.Json;
 using VerifiedXCore.Data;
 using VerifiedXCore.Models;
+using VerifiedXCore.Models.SmartContracts;
 using Xunit;
 
 namespace VerifiedXCore.Tests
@@ -73,6 +75,37 @@ namespace VerifiedXCore.Tests
             Assert.Equal("xBuyer", older.NextOwner);
             Assert.True(older.IsLocked);
             Assert.Null(SmartContractStateTrei.GetSmartContractHeader(null!));
+        }
+
+        [Fact]
+        public void The_token_is_the_one_the_full_read_gives_and_null_where_there_is_none()
+        {
+            var scs = SmartContractStateTrei.GetSCST();
+            TokenDetails Token(string name, bool paused, params string[] barred) => new()
+            {
+                TokenName = name, TokenTicker = "TKN", StartingSupply = 21M, CurrentSupply = 20.5M, DecimalPlaces = 8, IsPaused = paused,
+                TokenBurnable = true, ContractOwner = "xOwner", AddressBlackList = barred.ToList(), TokenTopicList = new List<TokenVoteTopic> { new() { TopicUID = "topic" } },
+            };
+            // Two documents under one UID, the older first; one with a ledger beside its token; one that is no token.
+            scs.Insert(new SmartContractStateTrei { SmartContractUID = "tok:1", TokenDetails = Token("older", paused: true, "xBarred", "xBarredToo") });
+            scs.Insert(new SmartContractStateTrei { SmartContractUID = "tok:1", TokenDetails = Token("newer", paused: false) });
+            scs.Insert(new SmartContractStateTrei
+            {
+                SmartContractUID = "Tok:2", TokenDetails = Token("second", paused: false, "xBarred"),
+                SCStateTreiTokenizationTXes = new List<SmartContractStateTreiTokenizationTX> { new() { FromAddress = "+", ToAddress = "xH", Amount = 1M } },
+            });
+            scs.Insert(new SmartContractStateTrei { SmartContractUID = "nft:1", ContractData = "code" });
+
+            foreach (var uid in new[] { "tok:1", "TOK:1", "Tok:2", "tok:2", "nft:1", "no-such:1" })
+                Assert.Equal(JsonConvert.SerializeObject(SmartContractStateTrei.GetSmartContractState(uid)?.TokenDetails), JsonConvert.SerializeObject(SmartContractStateTrei.GetTokenDetails(uid)));
+
+            var token = SmartContractStateTrei.GetTokenDetails("tok:1")!;
+            Assert.Equal("older", token.TokenName);             // the oldest document of the UID, as the full read picks
+            Assert.True(token.IsPaused);
+            Assert.Equal(new[] { "xBarred", "xBarredToo" }, token.AddressBlackList);
+            Assert.Null(SmartContractStateTrei.GetTokenDetails("nft:1"));
+            Assert.Null(SmartContractStateTrei.GetTokenDetails("no-such:1"));
+            Assert.Null(SmartContractStateTrei.GetTokenDetails(null!));
         }
     }
 }
