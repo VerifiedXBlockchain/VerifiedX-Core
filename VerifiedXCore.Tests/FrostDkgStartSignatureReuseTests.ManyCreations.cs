@@ -735,7 +735,7 @@ namespace VerifiedXCore.Tests
                     attempt.Busy.Add(a);
                     attempt.AtItsMost.Add(a);
                 }
-                attempt.Begun = mine.Count > 0;
+                attempt.SomeTookTheStart = mine.Count > 0;
                 void End() { foreach (var place in mine) place[0] = double.MinValue; }
                 if (attempt.Failed.Count == 0)
                 {

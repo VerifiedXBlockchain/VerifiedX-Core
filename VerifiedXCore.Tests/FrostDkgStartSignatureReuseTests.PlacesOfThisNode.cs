@@ -23,10 +23,10 @@ namespace VerifiedXCore.Tests
             new() { Result = new FrostDKGResult { TaprootAddress = "tb1q" + uid, ParticipantAddresses = participants.Select(p => p.ValidatorAddress).ToList() } };
 
         /// <summary>One attempt after another as <paramref name="attempt"/> says (its number, its participants), from now until the result is disposed of.</summary>
-        private sealed class Attempts : IDisposable
+        private sealed class EachAttempt : IDisposable
         {
             public readonly List<List<string>> Asked = new();
-            public Attempts(Func<int, List<VBTCValidator>, FrostMPCService.DkgAttempt?> attempt)
+            public EachAttempt(Func<int, List<VBTCValidator>, FrostMPCService.DkgAttempt?> attempt)
             {
                 FrostMPCService.RecentDkgFailures.Clear();
                 FrostMPCService.AttemptRunnerForTests = (uid, session, participants, auth, wholeSet) =>
@@ -92,7 +92,7 @@ namespace VerifiedXCore.Tests
             var free = -1;
             try
             {
-                using var attempts = new Attempts((_, _) => { free = PlacesFree().Result; return null; });
+                using var attempts = new EachAttempt((_, _) => { free = PlacesFree().Result; return null; });
                 var uid = FrostDkgAttestation.NewContractUid(owner.Address);
                 var run = await FrostMPCService.CoordinateDKGCeremony(uid, owner.Address, AllFour(), 51, participantShortfall: AllOfFour, payPriorityFee: () => Task.FromResult(false),
                     preSignedAuths: held.EndsWith("key here") ? null : SignedBeforehand(owner, uid, null));
@@ -114,7 +114,7 @@ namespace VerifiedXCore.Tests
             using var waits = new Waits(seconds => { if (seconds >= 10) wanted = false; });
             try
             {
-                using var attempts = new Attempts((_, _) => null);
+                using var attempts = new EachAttempt((_, _) => null);
                 var owner = FundedKey();
                 var uid = FrostDkgAttestation.NewContractUid(owner.Address);
                 var run = await FrostMPCService.CoordinateDKGCeremony(uid, owner.Address, AllFour(), 51, participantShortfall: AllOfFour, stillWanted: () => wanted, preSignedAuths: SignedBeforehand(owner, uid, null));
@@ -141,11 +141,11 @@ namespace VerifiedXCore.Tests
             using var full = await FrostMPCService.PlaceFor("the eighth", false, null);
             try
             {
-                using var attempts = new Attempts((_, participants) =>
+                using var attempts = new EachAttempt((_, participants) =>
                 {
                     full.Dispose();
                     free = PlacesFree().Result;
-                    var attempt = new FrostMPCService.DkgAttempt { Error = "round 1", Begun = true };
+                    var attempt = new FrostMPCService.DkgAttempt { Error = "round 1", SomeTookTheStart = true };
                     attempt.Failed[participants[0].ValidatorAddress] = "did not provide a Round 1 commitment";
                     return attempt;
                 });
@@ -176,11 +176,11 @@ namespace VerifiedXCore.Tests
             FrostMPCService.WaitBetweenAttempts = time => { waits.Seconds += time.TotalSeconds; return Task.Delay(1); };
             try
             {
-                using var attempts = new Attempts((n, participants) =>
+                using var attempts = new EachAttempt((n, participants) =>
                 {
                     if (n > 1) return null;
                     // Every one of them took the start or none did, and each of them failed.
-                    var attempt = new FrostMPCService.DkgAttempt { Error = "start", Begun = begun };
+                    var attempt = new FrostMPCService.DkgAttempt { Error = "start", SomeTookTheStart = begun };
                     foreach (var p in participants) { attempt.Failed[p.ValidatorAddress] = "it had no room left for the ceremony"; attempt.Busy.Add(p.ValidatorAddress); }
                     ended.Restart();
                     return attempt;
@@ -201,7 +201,7 @@ namespace VerifiedXCore.Tests
         [InlineData(0, false)]
         [InlineData(1, true)]
         [InlineData(4, true)]
-        public async Task AStart_IsBegunWhereSomeValidatorTookIt(int taken, bool begun)
+        public async Task AStart_IsTakenWhereSomeValidatorTookIt(int taken, bool begun)
         {
             var prior = FrostMPCService.SigningHttpForTests;
             FrostMPCService.SigningHttpForTests = new HttpClient(new Handler(request => Task.FromResult(new HttpResponseMessage(
@@ -212,7 +212,7 @@ namespace VerifiedXCore.Tests
                 var uid = FrostDkgAttestation.NewContractUid(owner.Address);
                 var (attempt, auth) = (new FrostMPCService.DkgAttempt(), SignedBeforehand(owner, uid, null)[0]);
                 await FrostMPCService.BroadcastDKGStart(auth.SessionId, uid, owner.Address, AllFour(), 51, auth, attempt.Failed, null, attempt.Busy, attempt);
-                Assert.Equal((4 - taken, begun), (attempt.Failed.Count, attempt.Begun));
+                Assert.Equal((4 - taken, begun), (attempt.Failed.Count, attempt.SomeTookTheStart));
             }
             finally { FrostMPCService.SigningHttpForTests = prior; }
         }
@@ -230,7 +230,7 @@ namespace VerifiedXCore.Tests
             using var waits = new Waits();
             var busy = 0;
             var full = fewStarts ? 1 : 2;                                          // with many attempts it is asked again before it is waited for
-            using var attempts = new Attempts((n, participants) =>
+            using var attempts = new EachAttempt((n, participants) =>
                 n <= full ? Refused(participants[0].ValidatorAddress, networkFull: true) : busy++ < timesBusy ? Refused(participants[0].ValidatorAddress, networkFull: false) : null);
             var owner = FundedKey();
             var uid = FrostDkgAttestation.NewContractUid(owner.Address);
@@ -251,7 +251,7 @@ namespace VerifiedXCore.Tests
         {
             using var waits = new Waits();
             var (paid, busyAfterTheFee, full) = (0, 0, fewStarts ? 1 : 2);
-            using var attempts = new Attempts((n, participants) =>
+            using var attempts = new EachAttempt((n, participants) =>
             {
                 var needed = participants[0].ValidatorAddress;
                 if (n <= full) return Refused(needed, networkFull: true);
@@ -281,9 +281,9 @@ namespace VerifiedXCore.Tests
             FrostMPCService.WaitBetweenAttempts = time => { waits.Seconds += time.TotalSeconds; return Task.Delay(1); };
             try
             {
-                using var attempts = new Attempts((_, participants) =>
+                using var attempts = new EachAttempt((_, participants) =>
                 {
-                    var attempt = new FrostMPCService.DkgAttempt { Error = "round 1", Begun = true };
+                    var attempt = new FrostMPCService.DkgAttempt { Error = "round 1", SomeTookTheStart = true };
                     attempt.Failed[participants[0].ValidatorAddress] = "did not provide a Round 1 commitment";
                     return attempt;
                 });
@@ -322,11 +322,11 @@ namespace VerifiedXCore.Tests
             };
             try
             {
-                using var attempts = new Attempts((_, participants) =>
+                using var attempts = new EachAttempt((_, participants) =>
                 {
                     if (waits.Seconds >= hasRoomAt) return null;
                     var refused = Refused(participants[0].ValidatorAddress, networkFull: true);
-                    refused.Begun = true;                                          // the other three took it
+                    refused.SomeTookTheStart = true;                                          // the other three took it
                     left.Add((FrostMPCService.PlaceFor("its own", false, null).Result, waits.Seconds + placeLeftFor));
                     return refused;
                 });
@@ -357,7 +357,7 @@ namespace VerifiedXCore.Tests
             var all = Enumerable.Range(0, needed + 1).Select(i => new VBTCValidator { ValidatorAddress = $"xF{i}", IPAddress = "127.0.0.1" }).ToList();
             try
             {
-                using var attempts = new Attempts((n, _) =>
+                using var attempts = new EachAttempt((n, _) =>
                 {
                     if (n > 1) return null;
                     eighth = FrostMPCService.PlaceFor("another's", false, null).Result;
@@ -389,7 +389,7 @@ namespace VerifiedXCore.Tests
             var (paidAt, startedAt) = (new List<double>(), 0.0);
             try
             {
-                using var attempts = new Attempts((n, participants) =>
+                using var attempts = new EachAttempt((n, participants) =>
                 {
                     startedAt = waits.Seconds;
                     if (n > 1) return null;
@@ -419,7 +419,7 @@ namespace VerifiedXCore.Tests
             var free = int.MaxValue;
             using var waits = new Waits(_ => free = Math.Min(free, PlacesFree().Result));
             var all = Enumerable.Range(0, 5).Select(i => new VBTCValidator { ValidatorAddress = $"xW{i}", IPAddress = "127.0.0.1" }).ToList();
-            using var attempts = new Attempts((n, _) => n <= 2 ? Refused(all[n - 1].ValidatorAddress, networkFull: true) : null);
+            using var attempts = new EachAttempt((n, _) => n <= 2 ? Refused(all[n - 1].ValidatorAddress, networkFull: true) : null);
             var owner = FundedKey();
             var uid = FrostDkgAttestation.NewContractUid(owner.Address);
             var run = await FrostMPCService.CoordinateDKGCeremony(uid, owner.Address, all, 51, participantShortfall: AllOfFour, preSignedAuths: SignedBeforehand(owner, uid, null).Take(4).ToList());
@@ -443,7 +443,7 @@ namespace VerifiedXCore.Tests
             var owner = FundedKey();
             using var room = new FewPlaces(owner.Address) { Paid = 0M };
             var (paid, all) = (0, AllFour());
-            using var attempts = new Attempts((n, _) =>
+            using var attempts = new EachAttempt((n, _) =>
             {
                 if (paid > 0) return waits.Seconds > 0 ? null : Refused(all[1].ValidatorAddress, networkFull: true);
                 var asks = Refused(all[0].ValidatorAddress, networkFull: false);
