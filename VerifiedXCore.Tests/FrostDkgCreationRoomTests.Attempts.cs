@@ -38,6 +38,7 @@ namespace VerifiedXCore.Tests
                 }).ToList(),
             });
             VBTCValidatorRegistry.InvalidateCache();
+            FrostSessionStorage.CeremonyValidatorsForTests = () => FrostDkgAttestation.EligibleAtTip().Count; // else kept for the height, from the test before
         }
 
         /// <summary>
@@ -108,7 +109,7 @@ namespace VerifiedXCore.Tests
                 Assert.Equal((ran.Count, ran.Count, ran.Count), (ran.Select(r => r.Uid).Distinct().Count(), ran.Select(r => r.Session).Distinct().Count(), ran.Select(r => r.Use.Delegation).Distinct().Count()));
                 Assert.All(ran, r => Assert.Equal((string)prepared["CoordinatorAddress"]!, r.Use.Coordinator));
             }
-            finally { (FrostMPCService.AttemptRunnerForTests, (Globals.CeremonyStartSignedHeight, Globals.VbtcV2DkgAttestationHeight)) = (null, prior); }
+            finally { (FrostMPCService.AttemptRunnerForTests, FrostSessionStorage.CeremonyValidatorsForTests, (Globals.CeremonyStartSignedHeight, Globals.VbtcV2DkgAttestationHeight)) = (null, null, prior); }
         }
 
         private readonly record struct PreSignedUse(string? Coordinator, string? Delegation);

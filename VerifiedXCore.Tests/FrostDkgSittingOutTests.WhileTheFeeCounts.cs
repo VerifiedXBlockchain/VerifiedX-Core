@@ -637,8 +637,8 @@ namespace VerifiedXCore.Tests
         /// while the fee counts, one without room is not asked before the others that sit out.
         /// </summary>
         [Theory]
-        [InlineData(512, 51, 0, 40, 44)] // all that the floor can spare were dropped: every attempt is there for the one without room
-        [InlineData(40, 4, 1, 20, 6)]    // 35 that keep places and one that does not, of 36: those dropped come back with the one without room
+        [InlineData(512, 51, 0, 40, 43)] // all that the floor can spare were dropped: every attempt is there for the one without room
+        [InlineData(40, 4, 1, 20, 5)]    // 35 that keep places and one that does not, of 36: those dropped had no room less often, and come back before the one without room
         public async Task ThoseFullBeforeTheFee_CountAsLost_UntilTheyComeBack(int n, int full, int older, int refusals, int attempts)
         {
             using var network = new Timed(n, slow: 0);
