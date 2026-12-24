@@ -768,7 +768,7 @@ namespace VerifiedXCore.Services
             var named = 0;
             try
             {
-                if (JObject.Parse(tx.Data)[RecoveryTokens.Field] is JObject tokens)
+                if (ConsensusData.ParseObjectNoDates(tx.Data)[RecoveryTokens.Field] is JObject tokens)
                     foreach (var list in new[] { "Take", "Leave" })
                         if (tokens[list] is JArray ids)
                             named += ids.Take(RecoveryTokens.MaxNames).Sum(id => Math.Min(RecoveryTokens.MaxIdLength, id.ToString().Length) + 4);
