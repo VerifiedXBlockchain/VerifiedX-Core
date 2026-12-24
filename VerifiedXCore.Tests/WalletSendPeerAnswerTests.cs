@@ -26,6 +26,12 @@ using VerifiedXCore.P2P;
 using VerifiedXCore.Services;
 using VerifiedXCore.Utilities;
 using Xunit;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.Abstractions;
+using Microsoft.AspNetCore.Mvc.Controllers;
+using Microsoft.AspNetCore.Mvc.Filters;
+using Microsoft.AspNetCore.Routing;
 
 namespace VerifiedXCore.Tests
 {
@@ -197,7 +203,7 @@ namespace VerifiedXCore.Tests
             var message = (string)answer["Message"]!;
             Assert.StartsWith($"Transaction {hash} was not sent", message);
             Assert.Contains("1 refused it", message);
-            Assert.EndsWith("It waits in this node's mempool only.", message);
+            Assert.EndsWith("It waits in this node's mempool and will be sent again from this node: do not send it again.", message);
             Assert.True(Pooled(hash));
         }
 
@@ -273,7 +279,7 @@ namespace VerifiedXCore.Tests
 
             var why = await TransactionData.SubmitOwnTransaction(forEndpoint, _sender.Address, forEndpoint.Fee + forEndpoint.Amount, waitForAPeer: true);
 
-            Assert.Equal(TransactionData.NotSentMessage(forEndpoint, "none of the 1 peers asked took it (1 refused it, 0 did not answer within 5 seconds). It waits in this node's mempool only"), why);
+            Assert.Equal(TransactionData.NotSentMessage(forEndpoint, "none of the 1 peers asked took it (1 refused it, 0 did not answer within 5 seconds). It waits in this node's mempool and will be sent again from this node: do not send it again"), why);
             Assert.True(Pooled(forEndpoint.Hash));
 
             TransactionData.GetPool().DeleteManySafe(x => x.Hash == forEndpoint.Hash);
@@ -316,6 +322,160 @@ namespace VerifiedXCore.Tests
             var why = await TransactionData.RelayOwn(SignedTransfer(), pooled: false);
 
             Assert.EndsWith("1 refused it, 0 did not answer within 5 seconds), and this node's mempool did not take it either", why);
+        }
+
+        /// <summary>
+        /// Runs an action as the wallet API does, inside the filter every wallet controller carries
+        /// (ActionFilterController), and returns the answer it writes.
+        /// </summary>
+        private static async Task<IActionResult> ThroughTheApiFilter(string controller, string action, Func<Task<IActionResult>> run)
+        {
+            var context = new ActionContext(new DefaultHttpContext(), new RouteData(), new ControllerActionDescriptor { ControllerName = controller, ActionName = action });
+            var filter = new ActionFilterController();
+            var executing = new ActionExecutingContext(context, new List<IFilterMetadata>(), new Dictionary<string, object?>(), controller: new object());
+            filter.OnActionExecuting(executing);
+            Assert.Null(executing.Result); // not refused by the filter's checks
+            var executed = new ActionExecutedContext(context, new List<IFilterMetadata>(), controller: new object()) { Result = await run() };
+            filter.OnActionExecuted(executed);
+            return executed.Result!;
+        }
+
+        private async Task<JObject> SendThroughTheApi()
+        {
+            var answer = await ThroughTheApiFilter("TXV1", "SendTransaction", async () => new ObjectResult(await new TXV1Controller().SendTransaction(_sender.Address, _recipient, "1")));
+            return JObject.Parse((string)((ObjectResult)answer).Value!);
+        }
+
+        [Fact]
+        public async Task ASendEveryPeerRefuses_IsAnsweredWithFieldsSayingItWaitsHere_AndNotToSendItAgain()
+        {
+            await ConnectPeer();
+            PeerHub.Answer = "TFVP";
+
+            var answer = await SendThroughTheApi();
+
+            Assert.Equal("Fail", (string?)answer["Result"]);
+            Assert.False((bool)answer["Relayed"]!);
+            Assert.True((bool)answer["WaitsInMempool"]!);
+            Assert.Equal(PeerHub.Got.Single().Hash, (string?)answer["Hash"]);
+            Assert.Contains("will be sent again from this node: do not send it again", (string)answer["Message"]!);
+            Assert.True(Pooled((string)answer["Hash"]!));
+        }
+
+        [Fact]
+        public async Task ASendAPeerTakes_IsAnsweredAsBefore_WithoutTheFields()
+        {
+            await ConnectPeer();
+
+            var answer = await SendThroughTheApi();
+
+            Assert.Equal("Success", (string?)answer["Result"]);
+            Assert.Null(answer["Relayed"]);
+            Assert.Null(answer["WaitsInMempool"]);
+            Assert.Null(answer["Warning"]);
+        }
+
+        [Fact]
+        public async Task OnTheApiHost_ASendEveryPeerRefuses_IsAnsweredWithTheFields()
+        {
+            await ConnectPeer();
+            PeerHub.Answer = "TFVP";
+            var (priorApi, priorToken) = (Startup.APIEnabled, Globals.APIToken);
+            Startup.APIEnabled = true;
+            Globals.APIToken = null;
+            try
+            {
+                using var server = new Microsoft.AspNetCore.TestHost.TestServer(new WebHostBuilder().UseStartup<Startup>());
+                var text = await server.CreateClient().GetStringAsync($"/txapi/TXV1/SendTransaction/{_sender.Address}/{_recipient}/1");
+
+                var answer = JObject.Parse(text);
+                Assert.Equal("Fail", (string?)answer["Result"]);
+                Assert.False((bool)answer["Relayed"]!);
+                Assert.True((bool)answer["WaitsInMempool"]!);
+                Assert.Equal(PeerHub.Got.Single().Hash, (string?)answer["Hash"]);
+            }
+            finally { (Startup.APIEnabled, Globals.APIToken) = (priorApi, priorToken); }
+        }
+
+        [Fact]
+        public async Task TheBrowserWalletsSendEveryPeerRefuses_IsAnsweredWithTheFieldsInItsOwnNames()
+        {
+            await ConnectPeer();
+            PeerHub.Answer = "TFVP";
+
+            var result = await ThroughTheApiFilter("Wallet", "SendVFX", () => new WalletController().SendVFX(new SendRequest { From = _sender.Address, To = _recipient, Amount = "1" }));
+
+            var answer = JObject.Parse(((System.Text.Json.Nodes.JsonObject)((ObjectResult)result).Value!).ToJsonString());
+            Assert.False((bool)answer["success"]!);
+            Assert.False((bool)answer["relayed"]!);
+            Assert.True((bool)answer["waitsInMempool"]!);
+            Assert.Equal(PeerHub.Got.Single().Hash, (string?)answer["hash"]);
+        }
+
+        [Fact]
+        public async Task AShieldedSendNoPeerTook_KeepsItsSuccessAnswer_WithTheFieldsAndAWarning()
+        {
+            await ConnectPeer();
+            PeerHub.Answer = "TFVP";
+            var tx = SignedTransfer();
+
+            // The send step every shielded route ends with, and the answer the privacy routes return as it is.
+            var result = await ThroughTheApiFilter("PrivacyV1", "PrivateTransfer", async () => new ObjectResult((await VerifiedXCore.Privacy.PrivacyApiHelper.BroadcastVerifiedPrivateTxAsync(tx)).json));
+
+            var answer = JObject.Parse((string)((ObjectResult)result).Value!);
+            Assert.True((bool)answer["Success"]!);
+            Assert.Equal(tx.Hash, (string?)answer["Hash"]);
+            Assert.False((bool)answer["Relayed"]!);
+            Assert.True((bool)answer["WaitsInMempool"]!);
+            Assert.Equal(NotRelayedAnswer.Warning(tx.Hash, waitsInMempool: true), (string?)answer["Warning"]);
+            Assert.Contains("do not send it again", (string)answer["Warning"]!);
+            Assert.True(Pooled(tx.Hash));
+        }
+
+        [Fact]
+        public async Task AShieldedSendAPeerTakes_IsAnsweredAsBefore()
+        {
+            await ConnectPeer();
+            var tx = SignedTransfer();
+
+            var result = await ThroughTheApiFilter("PrivacyV1", "PrivateTransfer", async () => new ObjectResult((await VerifiedXCore.Privacy.PrivacyApiHelper.BroadcastVerifiedPrivateTxAsync(tx)).json));
+
+            var answer = JObject.Parse((string)((ObjectResult)result).Value!);
+            Assert.True((bool)answer["Success"]!);
+            Assert.Null(answer["Relayed"]);
+            Assert.Null(answer["Warning"]);
+            Assert.Equal(tx.Hash, PeerHub.Got.Single().Hash);
+        }
+
+        [Fact]
+        public void APlainNotSentMessage_BecomesAFailAnswerWithTheFields_AndOtherTextIsLeftAlone()
+        {
+            var hash = new string('a', 64);
+            var notRelayed = new List<(string, bool)> { (hash, false) };
+
+            var marked = JObject.Parse(NotRelayedAnswer.MarkText($"Transaction {hash} was not sent: no peer is connected, so it was sent to nobody, and this node's mempool did not take it either.", notRelayed));
+
+            Assert.False((bool)marked["Success"]!);
+            Assert.False((bool)marked["Relayed"]!);
+            Assert.False((bool)marked["WaitsInMempool"]!);
+            Assert.Equal(hash, (string?)marked["Hash"]);
+            Assert.Null(marked["Warning"]);
+            Assert.Equal($"Smart contract {hash} has been published", NotRelayedAnswer.MarkText($"Smart contract {hash} has been published", notRelayed));
+            Assert.Equal("{\"Success\":true}", NotRelayedAnswer.MarkText("{\"Success\":true}", notRelayed));
+        }
+
+        [Fact]
+        public async Task AnAnswerNamingATransactionNoPeerTookBeforeTheActionStarted_IsLeftAsItIs()
+        {
+            await ConnectPeer();
+            PeerHub.Answer = "TFVP";
+            var earlier = SignedTransfer();
+            Assert.NotNull(await TransactionData.RelayOwn(earlier, pooled: true));
+            await Task.Delay(20);
+
+            var result = await ThroughTheApiFilter("TXV1", "GetTxByHash", () => Task.FromResult<IActionResult>(new ObjectResult(JsonConvert.SerializeObject(new { Hash = earlier.Hash }))));
+
+            Assert.Equal(JsonConvert.SerializeObject(new { Hash = earlier.Hash }), (string)((ObjectResult)result).Value!);
         }
 
         private const string ReservePassword = "reserve pw 1234";

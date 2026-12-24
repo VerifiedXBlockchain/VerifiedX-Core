@@ -209,8 +209,13 @@ namespace VerifiedXCore.Privacy
             return (true, Newtonsoft.Json.JsonConvert.SerializeObject(new { Success = true, Message = "Broadcast.", Hash = tx.Hash }));
         }
 
-        /// <summary>The tail of <see cref="BroadcastVerifiedPrivateTxAsync"/>: rating, local mempool, peers. The caller has verified the transaction.</summary>
-        public static async Task BroadcastAdmittedPrivateTxAsync(Transaction tx)
+        /// <summary>
+        /// The tail of <see cref="BroadcastVerifiedPrivateTxAsync"/>: rating, local mempool, peers. The caller has verified the
+        /// transaction. Waits for the peers' answers (TransactionData.RelayOwn) and returns why none took it, or null. The
+        /// send's answer stays a success, so its wallet keeps the spend it marked: the API marks the answer with the fields
+        /// and a warning instead (NotRelayedAnswer).
+        /// </summary>
+        public static async Task<string?> BroadcastAdmittedPrivateTxAsync(Transaction tx)
         {
             if (tx.TransactionRating == null)
             {
@@ -218,8 +223,8 @@ namespace VerifiedXCore.Privacy
                 tx.TransactionRating = rating;
             }
 
-            await TransactionData.AddToPool(tx);
-            await P2PClient.SendTXMempool(tx);
+            var pooled = await TransactionData.AddToPool(tx);
+            return await TransactionData.RelayOwn(tx, pooled);
         }
 
         /// <summary>

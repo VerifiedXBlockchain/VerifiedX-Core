@@ -371,10 +371,42 @@ namespace VerifiedXCore.Data
         {
             if ((await HearPeers(transaction)).NoneTookReason() is not { } noneTook)
                 return null;
-            var why = pooled ? $"{noneTook}. It waits in this node's mempool only" : $"{noneTook}, and this node's mempool did not take it either";
+            var why = pooled ? $"{noneTook}. {WaitsHereWords}" : $"{noneTook}, and this node's mempool did not take it either";
+            NoteNotRelayed(transaction.Hash, pooled);
             ErrorLogUtility.LogError($"Transaction {transaction.Hash} of {transaction.FromAddress}: {why}.", "TransactionData.RelayOwn()");
             return why;
         }
+
+        /// <summary>What a not-sent answer says of a transaction no peer took that waits in this node's mempool: the mempool
+        /// sends it to the peers again, so a second send of it could be mined beside it.</summary>
+        public const string WaitsHereWords = "It waits in this node's mempool and will be sent again from this node: do not send it again";
+
+        /// <summary>
+        /// This node's own transactions no peer took (<see cref="RelayOwn"/>) in the last <see cref="NotRelayedKeptMs"/>: hash,
+        /// whether it waits in this node's mempool, and when it was noted. Read by the wallet API to mark its answers
+        /// (NotRelayedAnswer). At most <see cref="NotRelayedKept"/> are kept, the oldest given up first.
+        /// </summary>
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (bool WaitsInMempool, long AtMs)> NotRelayed = new();
+        internal const int NotRelayedKept = 1024;
+        internal const long NotRelayedKeptMs = 10 * 60 * 1000;
+
+        /// <summary>The clock <see cref="NotRelayed"/> is noted on, in milliseconds.</summary>
+        public static long NotRelayedClockMs() => Environment.TickCount64;
+
+        private static void NoteNotRelayed(string hash, bool waitsInMempool)
+        {
+            var now = NotRelayedClockMs();
+            NotRelayed[hash] = (waitsInMempool, now);
+            if (NotRelayed.Count <= NotRelayedKept) return;
+            foreach (var old in NotRelayed.Where(x => now - x.Value.AtMs > NotRelayedKeptMs).Select(x => x.Key).ToList())
+                NotRelayed.TryRemove(old, out _);
+            foreach (var old in NotRelayed.OrderBy(x => x.Value.AtMs).Take(Math.Max(0, NotRelayed.Count - NotRelayedKept)).Select(x => x.Key).ToList())
+                NotRelayed.TryRemove(old, out _);
+        }
+
+        /// <summary>This node's own transactions no peer took since <paramref name="sinceMs"/> (on <see cref="NotRelayedClockMs"/>).</summary>
+        public static List<(string Hash, bool WaitsInMempool)> NotRelayedSince(long sinceMs) =>
+            NotRelayed.Where(x => x.Value.AtMs >= sinceMs).Select(x => (x.Key, x.Value.WaitsInMempool)).ToList();
 
         /// <summary>Sends a transaction to the peers and hears their answers (P2PClient.SendTXMempoolAndHear). Test seam.</summary>
         internal static Func<Transaction, Task<VerifiedXCore.P2P.P2PClient.RelayAnswers>> HearPeers = VerifiedXCore.P2P.P2PClient.SendTXMempoolAndHear;
