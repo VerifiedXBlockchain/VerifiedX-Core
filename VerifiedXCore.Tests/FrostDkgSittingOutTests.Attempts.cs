@@ -156,6 +156,37 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// One validator asks for the fee, and each attempt after that finds another without room for a moment. When 64 attempts would leave none to
+        /// spare, the fee is paid, though the floor holds without the one that asked, and though it needs some then that had no room.
+        /// </summary>
+        [Theory]
+        [InlineData(350)]
+        [InlineData(512)]
+        public async Task TheFeeIsPaidWhenItIsDue_BesideOthersThatHadNoRoom(int n)
+        {
+            var (all, spare, ran, paidAfter) = (Validators(n).Select(v => v.ValidatorAddress).ToList(), n - Needed(n), 0, 0);
+            var due = 64 - 1 - 2 - spare; // one to finish with, two for the fee, one for each the floor can lose
+            FrostMPCService.AttemptRunnerForTests = (uid, _, participants, _, _) =>
+            {
+                ran++;
+                var attempt = new FrostMPCService.DkgAttempt { Error = "failed" };
+                var here = participants.Select(p => p.ValidatorAddress).ToHashSet(StringComparer.Ordinal);
+                var full = ran == 1 ? all.Take(1) : ran < due ? all.Skip(ran).Take(1) : ran == due ? all.Skip(ran).Take(spare + 1) : Enumerable.Empty<string>();
+                foreach (var a in full.Where(here.Contains))
+                {
+                    attempt.Failed[a] = ran == 1 ? FrostMPCService.PriorityFeeNeededFailure : "refused the DKG start (HTTP 429)";
+                    attempt.Busy.Add(a);
+                }
+                if (attempt.Failed.Count == 0) attempt.Result = new FrostDKGResult { TaprootAddress = "tb1q" + uid, ParticipantAddresses = here.ToList() };
+                return Task.FromResult(attempt);
+            };
+            var run = await FrostMPCService.CoordinateDKGCeremony("c", "xOwner", Validators(n), 51, preSignedAuths: Delegated(FrostMPCService.PreSignedAttemptsFor(true, n)),
+                participantShortfall: k => k >= Needed(n) ? null : $"Only {k} of the {Needed(n)} needed", payPriorityFee: () => { paidAfter = ran; return Task.FromResult(true); });
+            Assert.True(run.Result != null, $"{run.Error} after {run.Attempts} attempts");
+            Assert.Equal((due, due + 1, n), (paidAfter, run.Attempts, run.Result!.ParticipantAddresses.Count));
+        }
+
+        /// <summary>
         /// One validator gives the place away once, and takes part from then on; nobody asks for the fee. When the fee is due says nothing of the
         /// others: those that have no room for a moment still come back for as long as there are attempts, while others fail one after another.
         /// </summary>
