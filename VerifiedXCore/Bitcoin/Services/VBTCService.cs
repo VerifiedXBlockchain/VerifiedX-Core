@@ -449,8 +449,9 @@ namespace VerifiedXCore.Bitcoin.Services
                 : Attestation.BtcAttestStore.ScriptRowsForVault(scUID).FirstOrDefault()?.CreatedAtVfxHeight;
 
         /// <summary>
-        /// Whether a transaction is being judged within a read budget in a block below <see cref="Globals.ContractTextReadCountHeight"/>. What
-        /// that read makes of a contract's code is the judgement there, of a watched vault's too, as it was on every node that judged it so.
+        /// Whether a transaction is being judged within a read budget in a block below <see cref="Globals.ContractTextReadCountHeight"/>. There
+        /// that read says whether a contract is a vault, a watched one too, and what <see cref="VaultFactsOf"/> gives of it, as it did on every
+        /// node that judged it so.
         /// </summary>
         internal static bool JudgedBelowTheTextCount => VerifiedXCore.Trillium.ContractReadScope.IsOpen && !VerifiedXCore.Trillium.ContractReadBudget.Holds;
 
@@ -622,8 +623,10 @@ namespace VerifiedXCore.Bitcoin.Services
         private static VaultFacts? VaultFactsOf(SmartContractStateTrei scState, bool withHolders = false)
         {
             if (RuleHeight < Globals.PathAuditRulesHeight || !IsVbtcV2Contract(scState)) return null;
-            if (!JudgedBelowTheTextCount && Attestation.BtcAttestBalance.IsAttestedVault(scState.SmartContractUID) && VBTCChainView.FromState(scState)?.Feature is { } made)
-                return new VaultFacts(false, made.IsS3C, made.DepositAddress, made.ValidatorAddressesSnapshot?.Distinct(StringComparer.Ordinal).ToArray());
+            if (!JudgedBelowTheTextCount && Attestation.BtcAttestBalance.IsAttestedVault(scState.SmartContractUID))
+                return VBTCChainView.FromState(scState)?.Feature is { } made
+                    ? new VaultFacts(false, made.IsS3C, made.DepositAddress, made.ValidatorAddressesSnapshot?.Distinct(StringComparer.Ordinal).ToArray())
+                    : new VaultFacts(false, false, null, null); // as every reader of the view takes it: its code says nothing of it
             var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(scState.ContractData)));
             var known = IsKnownVault(scState.SmartContractUID, RuleHeight);
             var (budgeted, runLimited) = (VerifiedXCore.Trillium.ContractReadScope.IsOpen, ReadIsRunLimited);
@@ -634,7 +637,8 @@ namespace VerifiedXCore.Bitcoin.Services
         // ReadAt: the chain height the code was handed when it answered (an evolving contract), or null when it was handed
         // none. An answer read at one height is not the answer at another: a block is judged at the block before it, a
         // transaction outside a block at this node's tip.
-        // The key, Budgeted, Units.PastLimit: as for the V2 cache.
+        // The key, Budgeted: as for the V2 cache. Units.PastLimit too, but that only judgements ask this check, so a block below
+        // Globals.ContractTextReadCountHeight takes such an answer.
         // Units: what the read spent, counted again when the answer is taken from here (LedgerIntegrityRules.CountStoredRead,
         // from Globals.StoredBodyReadCountHeight), so a node that kept the answer sums a block as one that reads it.
         private static readonly System.Collections.Concurrent.ConcurrentDictionary<(string Uid, bool RunLimited), (string DataDigest, long? ReadAt, bool Budgeted, bool IsV1, VerifiedXCore.Trillium.ContractReadUnits Units)> _vbtcV1ContractCache = new();

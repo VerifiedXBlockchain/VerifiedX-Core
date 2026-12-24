@@ -159,10 +159,10 @@ function getProperties(p : string) : any
         /// The vault, watched, with one of its four holders gone: of an S3C vault's key it still counts while its bond holds, of a public one's
         /// it does not, and the key is due for replacement. So a check block writes what the node takes the vault for.
         /// </summary>
-        private async Task<(string Uid, List<V> StillHere)> VaultWithAHolderGone(int texts)
+        private async Task<(string Uid, List<V> StillHere)> VaultWithAHolderGone(int texts, bool hidden = false)
         {
             await Start();
-            var create = CreationOf(texts, out var uid, out _);
+            var create = CreationOf(texts, out var uid, out _, hidden);
             await Apply(Tip + 1, create);
             Assert.NotNull(BtcAttestStore.ScriptRowForVault(uid));
             await Deposit(ScriptOf(BtcAttestStore.ScriptRowForVault(uid)!.DepositAddress), 300_000);
@@ -246,6 +246,91 @@ function getProperties(p : string) : any
             }
         }
 
+        /// <summary>
+        /// Below the height a judgement that finds no vault lets the code of a watched one be replaced, by code that reads the clock too. What
+        /// that says depends on when it is read: it is no vault's to any node, whenever it read it first.
+        /// </summary>
+        [Fact]
+        public async Task AWatchedVaultsCode_ReplacedByOneThatReadsTheClock_IsNoVaultsOnAnyNode()
+        {
+            using var gates = new KeyShareHoldGates();
+            using var heights = new ReadHeights();
+            var (uid, stillHere) = await VaultWithAHolderGone(PastWhatAJudgedReadHas, hidden: true);
+            var now = TimeUtil.GetTime();
+            var source = NEW29_ContractCodeTests.Source(VbtcTestContracts.VaultContractData(uid, Minter.Address, BtcAttestStore.ScriptRowForVault(uid)!.DepositAddress, snapshot: Signers.Select(s => s.Address)));
+            var body = NEW29_ContractCodeTests.Body(source.Replace("function GetIsStC() : string", "function NamedStC() : string")
+                + $"\nfunction GetIsStC() : string\n{{\nif(dateProc(\"{DateTimeOffset.FromUnixTimeSeconds(now - 60).UtcDateTime.Ticks}\") == true) {{ return \"true\" }}\nreturn \"false\"\n}}\n");
+            var update = SignedBy(Minter, Minter.Address, TransactionType.NFT_TX, new[] { new { Function = "Update()", ContractUID = uid, Data = body, MD5List = "NA" } });
+            var (ok, why) = await Verify(update, Tip + 1);
+            Assert.True(ok, why);
+            await Apply(Tip + 1, update);
+            Assert.Equal(body, SmartContractStateTrei.GetSmartContractState(uid)!.ContractData);
+
+            var seen = new List<(int Healthy, bool Due, string Lock)>();
+            foreach (var fromTheHeight in new[] { false, true })
+                foreach (var firstReadAt in new long?[] { now - 120, null })                                             // by a block from before the date, or not before the check
+                {
+                    await ToTheBlockBeforeACheck(stillHere);
+                    if (fromTheHeight) Globals.ContractTextReadCountHeight = Tip + 1;
+                    Restart();
+                    if (firstReadAt is long before)
+                        using (ContractClock.ForBlock(before, Tip + 1))
+                        using (ContractReadScope.Suspend())
+                            VBTCChainView.GetVault(uid);
+                    await Apply(Tip + 1);
+                    var (healthy, dueSince) = Stored(uid);
+                    seen.Add((healthy, dueSince > 0, fromTheHeight ? (await Verify(LockOf(uid), Tip + 1)).Why : ""));
+                }
+            Assert.Equal(new[] { (3, true), (3, true), (3, true), (3, true) }, seen.Select(s => (s.Healthy, s.Due)));
+            Assert.Equal(seen[2].Lock, seen[3].Lock);
+            Assert.DoesNotContain("S3C", seen[3].Lock);
+        }
+
+        /// <summary>A block that needs one such vault does not wait for another's code, and the reads no block makes are one at a time.</summary>
+        [Fact]
+        public async Task ABlock_DoesNotWaitForAnotherVaultsReadWithoutLimits()
+        {
+            using var heights = new ReadHeights();
+            ReadHeights.All(long.MaxValue);
+            await Start();
+            var bodies = new List<string>();
+            var uids = new List<string>();
+            for (var i = 0; i < 3; i++)
+            {
+                await Apply(Tip + 1, CreationOf(1, out var uid, out var body));
+                (uids, bodies) = (uids.Append(uid).ToList(), bodies.Append(body).ToList());
+            }
+            ReadHeights.All(Tip + 1);
+            Restart();
+            using var held = new System.Threading.ManualResetEventSlim();
+            using var started = new System.Threading.ManualResetEventSlim();
+            var secondRead = 0;
+            try
+            {
+                SmartContractMain.DecompileForTests = read =>
+                {
+                    if (read == bodies[0]) { started.Set(); held.Wait(20_000); }
+                    if (read == bodies[1]) System.Threading.Interlocked.Increment(ref secondRead);
+                };
+                Task<bool> Own(string uid) => Task.Factory.StartNew(() => VBTCChainView.GetVault(uid) != null, TaskCreationOptions.LongRunning);
+                var own = Own(uids[0]);
+                Assert.True(started.Wait(20_000));
+                var next = Own(uids[1]);
+                var block = Task.Factory.StartNew(() =>
+                {
+                    using (ContractClock.ForBlock(TimeUtil.GetTime(), Tip + 1))
+                    using (ContractReadScope.Suspend()) return VBTCChainView.GetVault(uids[2]) != null;
+                }, TaskCreationOptions.LongRunning);
+                Assert.Same(block, await Task.WhenAny(block, Task.Delay(15_000)));
+                Assert.True(await block);
+                Assert.False(own.IsCompleted);
+                Assert.Equal(0, secondRead);
+                held.Set();
+                Assert.True(await own && await next);
+            }
+            finally { held.Set(); SmartContractMain.DecompileForTests = null; }
+        }
+
         /// <summary>Such code runs without limits: once, however many requests ask for the vault after a start.</summary>
         [Fact]
         public async Task AVaultMadeBeforeTheRunLimits_IsReadOnce_HoweverManyAskAtOnce()
@@ -314,6 +399,25 @@ function getProperties(p : string) : any
             await Apply(Tip + 1, create);
             Assert.Equal((made!.ScriptHex, made.MinSigners), (BtcAttestStore.ScriptRowForVault(uid)?.ScriptHex, BtcAttestStore.ScriptRowForVault(uid)?.MinSigners));
             await Refused(TransferOf(uid), "is not a vBTC V2 contract");                                              // and the judgement not the apply's
+        }
+
+        /// <summary>A read a node makes for itself can fail for its own reasons (its memory, say), three times in a row too: no block takes that for the vault's.</summary>
+        [Fact]
+        public async Task ReadsOfTheNodeItselfThatFail_DoNotDecideWhatABlockStores()
+        {
+            using var gates = new KeyShareHoldGates();
+            using var heights = new ReadHeights();
+            var (uid, stillHere) = await VaultWithAHolderGone(PastWhatAJudgedReadHas);
+            await ToTheBlockBeforeACheck(stillHere);
+            Restart();
+            try
+            {
+                SmartContractMain.DecompileForTests = _ => throw new OutOfMemoryException();
+                for (var i = 0; i < 4; i++) Assert.Null(VBTCChainView.GetVault(uid));
+            }
+            finally { SmartContractMain.DecompileForTests = null; }
+            await Apply(Tip + 1);
+            Assert.Equal((4, 0), Stored(uid));
         }
 
         /// <summary>A vault whose code answers alike is one read for every reader of it, before the height and from it.</summary>

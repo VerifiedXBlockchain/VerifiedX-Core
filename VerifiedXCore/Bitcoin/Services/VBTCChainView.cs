@@ -33,10 +33,13 @@ namespace VerifiedXCore.Bitcoin.Services
         private static readonly ConcurrentDictionary<(string Uid, bool RunLimited), (string Digest, TokenizationV2Feature? Feature, string Name, string Description)> _cache = new();
 
         /// <summary>
-        /// Held while code is run without run limits, as the apply of a vault made before Globals.ContractRunLimitsHeight ran it: one at a
-        /// time, and what it answered is then there for all who waited, however many ask at once after a start.
+        /// By contract, held while its code is run without run limits, as the apply of a vault made before Globals.ContractRunLimitsHeight ran
+        /// it: what it answered is then there for all who waited, however many ask at once after a start. A block waits for that contract alone.
         /// </summary>
-        private static readonly object _readWithoutLimits = new();
+        private static readonly ConcurrentDictionary<string, object> _readingWithoutLimits = new(StringComparer.Ordinal);
+
+        /// <summary>Held besides by such a read that no block makes: a node runs one of them at a time, whatever contracts it is asked for.</summary>
+        private static readonly object _ownReadWithoutLimits = new();
 
         /// <summary>The most characters of a vault's name, and of its description, a node keeps in memory.</summary>
         internal const int MaxDisplayChars = 4096;
@@ -82,36 +85,54 @@ namespace VerifiedXCore.Bitcoin.Services
             if ((made == null || VBTCService.JudgedBelowTheTextCount) && !VBTCService.IsVbtcV2Contract(state))
                 return null;
 
-            using var asMade = made is long height ? VerifiedXCore.Services.ContractClock.ForBlock(null, height) : null;
             var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(state.ContractData)));
+            var forABlock = VerifiedXCore.Trillium.ContractReadScope.InBlock;
+            var failureKey = VBTCService.FailureKey("view", state.SmartContractUID, digest); // by who asks: a block takes no failure it did not have
+            using var asMade = made is long height ? VerifiedXCore.Services.ContractClock.ForBlock(null, height) : null;
             var key = (state.SmartContractUID, VBTCService.ReadIsRunLimited);
             if (!_cache.TryGetValue(key, out var entry) || entry.Digest != digest)
             {
                 if (key.ReadIsRunLimited)
                 {
-                    if (!ReadCode(state, key, digest, out entry)) return null;
+                    if (!ReadCode(state, key, digest, failureKey, out entry)) return null;
                 }
-                else lock (_readWithoutLimits)
-                    if ((!_cache.TryGetValue(key, out entry) || entry.Digest != digest) && !ReadCode(state, key, digest, out entry)) return null;
+                else
+                {
+                    var reading = _readingWithoutLimits.GetOrAdd(state.SmartContractUID, _ => new object());
+                    lock (forABlock ? reading : _ownReadWithoutLimits)
+                    lock (reading)
+                        if ((!_cache.TryGetValue(key, out entry) || entry.Digest != digest) && !ReadCode(state, key, digest, failureKey, out entry)) return null;
+                }
             }
 
             return entry.Feature == null ? null : new Vault { State = state, Feature = entry.Feature, Name = entry.Name, Description = entry.Description };
         }
 
-        /// <summary>Runs the vault's code and keeps what it says; false when it cannot be read now.</summary>
-        private static bool ReadCode(SmartContractStateTrei state, (string Uid, bool RunLimited) key, string digest, out (string Digest, TokenizationV2Feature? Feature, string Name, string Description) entry)
+        /// <summary>
+        /// Runs the contract's code and keeps what it says; false when it cannot be read now. It is a vault's by the rule its creation was
+        /// applied under (VBTCService.IsVbtcV2Contract), asked again here: a judgement below Globals.ContractTextReadCountHeight that found no
+        /// vault let a watched one's code be replaced. Code that reads the clock then says nothing that can be kept: it is no vault's.
+        /// </summary>
+        private static bool ReadCode(SmartContractStateTrei state, (string Uid, bool RunLimited) key, string digest, string failureKey, out (string Digest, TokenizationV2Feature? Feature, string Name, string Description) entry)
         {
             entry = default;
-            var failureKey = VBTCService.FailureKey("view", key.Uid, digest);
             if (VBTCService.DecompileFailureHeld(failureKey))
                 return false; // a settled failure, until its hold lapses
             TokenizationV2Feature? feature = null;
             string name = "", description = "";
+            var plain = VBTCService.RuleHeight >= Globals.PathAuditRulesHeight;
+            if (plain && !VerifiedXCore.Services.LedgerIntegrityRules.ContractCodeIsTimeless(state.ContractData, out var fault))
+            {
+                if (fault != null) return false;
+                entry = _cache[key] = (digest, null, "", "");
+                return true;
+            }
             try
             {
                 using var asApplied = VerifiedXCore.Trillium.ContractReadScope.InBlock ? VerifiedXCore.Trillium.ContractReadScope.Suspend() : null;
                 var sc = SmartContractMain.GenerateSmartContractInMemory(state.ContractData);
-                var raw = sc?.Features?.FirstOrDefault(f => f != null && f.FeatureName == FeatureName.TokenizationV2)?.FeatureFeatures;
+                var raw = plain && !VerifiedXCore.Services.LedgerIntegrityRules.VaultCodeIsPlain(sc) ? null
+                    : sc?.Features?.FirstOrDefault(f => f != null && f.FeatureName == FeatureName.TokenizationV2)?.FeatureFeatures;
                 feature = raw as TokenizationV2Feature ?? (raw == null ? null : JsonConvert.DeserializeObject<TokenizationV2Feature>(raw.ToString() ?? ""));
                 name = sc?.Name ?? "";
                 description = sc?.Description ?? "";
