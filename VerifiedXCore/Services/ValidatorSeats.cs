@@ -272,6 +272,13 @@ namespace VerifiedXCore.Services
             && ((r.State == SeatState.Suspended && (r.SuspendedForFinality || OutageSuspended(r, height, db)))
                 || (r.State == SeatState.Queued && r.Returning && height < Globals.SeatReturnsUnpacedHeight));
 
+        /// <summary>
+        /// A suspended seat that has shown life since its suspension and has not asked to leave: on its way back, as a rule at
+        /// the next change point.
+        /// </summary>
+        internal static bool ComesBack(ValidatorSeatRow r) =>
+            r.State == SeatState.Suspended && r.LeaveRequestedAtHeight == 0 && r.LastSignOfLifeHeight >= r.SuspendedAtHeight;
+
         private static bool OutageSuspended(ValidatorSeatRow r, long height, LiteDatabase? db) =>
             VerifiedXCore.Bitcoin.Attestation.BtcReportOutage.RowsBound(height)
                 ? VerifiedXCore.Bitcoin.Attestation.BtcReportOutage.SuspendedAt(r.Address, r.SuspendedAtHeight, db)
@@ -761,7 +768,7 @@ namespace VerifiedXCore.Services
             ValidatorBond.BurnActive(height) && ValidatorBond.SlashedBefore(bond, height);
 
         /// <summary>Whether a row counts towards the reference: a seat, a suspended seat, or one queued on its return.</summary>
-        private static bool InReference(ValidatorSeatRow row) =>
+        internal static bool InReference(ValidatorSeatRow row) =>
             row.State == SeatState.Seat || row.State == SeatState.Suspended || (row.State == SeatState.Queued && row.Returning);
 
         /// <summary>A bond that may take a seat at <paramref name="height"/>: as <see cref="Holds"/>, and aged.</summary>

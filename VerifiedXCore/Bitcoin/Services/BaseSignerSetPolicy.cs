@@ -98,9 +98,10 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>
         /// From Globals.BaseBridgeV6Height the Base list is P as of the change point <paramref name="changePoint"/>, and the seats
         /// that left P whose bond still holds the stake (their exit wait, at <paramref name="nextHeight"/>), each by the Base
-        /// address its own key gives. No cap but the contract's 1,000. Null before the seats are kept.
+        /// address its own key gives (<paramref name="contacts"/>, <see cref="SeatContactsV6"/> below that height when not given).
+        /// No cap but the contract's 1,000. Null before the seats are kept.
         /// </summary>
-        public static List<string>? TargetV6(long changePoint, long nextHeight)
+        public static List<string>? TargetV6(long changePoint, long nextHeight, IReadOnlyDictionary<string, (string PublicKey, string IPAddress)>? contacts = null)
         {
             var set = VerifiedXCore.Services.ValidatorSeats.SetInForceAt(changePoint + 1);
             if (set == null) return null;
@@ -124,7 +125,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     .Where(r => !members.Contains(r.Address) && VerifiedXCore.Services.ValidatorSeats.KeptOnBaseListOutsideP(r, changePoint))
                     .Select(r => r.Address)
                 : Enumerable.Empty<string>();
-            var contacts = SeatContactsV6(nextHeight - 1);
+            contacts ??= SeatContactsV6(nextHeight - 1);
             return members.Concat(departed).Concat(suspended)
                 .Select(a => contacts.TryGetValue(a, out var c) ? BaseAddressOf(c.PublicKey).ToLowerInvariant() : "")
                 .Where(IsAddress).Distinct().OrderBy(a => a, StringComparer.Ordinal).Take(MaxValidatorsV6).ToList();
@@ -141,10 +142,11 @@ namespace VerifiedXCore.Bitcoin.Services
             // seat on the list longer (ValidatorBond.WaitAfter), and from Globals.KeyShareHoldHeight as long as the oldest exit
             // still held (ValidatorBond.LongestWaitAt); as before below them.
             var window = Globals.SeatSignOfLifeBlocks + Globals.SeatChangePointBlocks + VerifiedXCore.Services.ValidatorBond.LongestWaitAt(tip);
-            // From the Base list rule a seat an outage suspended stays on the target until its suspension ends in an exit, and
-            // may send nothing meanwhile: its key is looked up over that much too, or it fell off the target unseen.
+            // From the Base list rule a suspended seat stays on the list until its suspension ends in an exit, and may send
+            // nothing meanwhile: its key is looked up over that much too, or it fell off the list unseen. Both ends are judged
+            // at change points, so each comes up to one later than its period.
             if (tip + 1 >= Globals.BaseListReferenceRuleHeight)
-                window = Math.Max(window, Globals.SeatSuspendedExitBlocks + Globals.SeatSignOfLifeBlocks + Globals.SeatChangePointBlocks);
+                window = Math.Max(window, Globals.SeatSuspendedExitBlocks + Math.Max(Globals.SeatSignOfLifeBlocks, Globals.SeatSuspendBlocks) + 2 * Globals.SeatChangePointBlocks);
             var latest = new Dictionary<string, (string, string)>(StringComparer.Ordinal);
             foreach (var (height, tx) in VBTCValidatorRegistry.ValidatorTxsWithin(tip, (int)Math.Min(int.MaxValue, window)))
             {
@@ -193,9 +195,17 @@ namespace VerifiedXCore.Bitcoin.Services
         /// from one proposal to the next. A removal pending on the contract (<paramref name="pendingRemoval"/>, the validators
         /// it names) takes its validators off too, whichever of the two runs first, so the minimum is kept counting them:
         /// otherwise the second to run would revert and stay pending until it lapsed.
+        /// <para>
+        /// From the Base list rule a seat off the target is taken off the contract only once the reference no longer counts it
+        /// (<see cref="CountedV6"/>, by the keys of <paramref name="contacts"/>, read at this node's tip when not given). A
+        /// suspended seat can come back at any time, in the contract's delay or after it, and then needs two thirds of the
+        /// shorter list to be put back: with it and another off, a group under a third of the seats could refuse that, and every
+        /// mint and refund. On the list it is back as soon as it signs again. Silent for good, it stops counting at
+        /// <see cref="Globals.SeatSuspendedExitBlocks"/> at the latest, and goes then.
+        /// </para>
         /// </summary>
         public static ChangeV6 ChangeTo(long changePoint, IEnumerable<string> target, IEnumerable<string> contract, string drawSeed,
-            IEnumerable<string>? pendingRemoval = null)
+            IEnumerable<string>? pendingRemoval = null, IReadOnlyDictionary<string, (string PublicKey, string IPAddress)>? contacts = null)
         {
             var want = new HashSet<string>(target.Select(a => a.ToLowerInvariant()), StringComparer.Ordinal);
             var have = new HashSet<string>(contract.Select(a => a.ToLowerInvariant()), StringComparer.Ordinal);
@@ -206,6 +216,7 @@ namespace VerifiedXCore.Bitcoin.Services
             // removal counted as gone and additions not counted (they may not land); when that bites, the removals made are
             // drawn by the seed, not taken in address order (addresses can be ground).
             var floor = FloorV6(changePoint);
+            if (floor != null && removes.Count > 0) removes.RemoveAll(CountedV6(contacts ?? SeatContactsV6(Globals.LastBlock?.Height ?? -1)).Contains);
             if (floor != null && have.Count - removes.Count - alsoLeaving.Count(a => !removes.Contains(a, StringComparer.Ordinal)) < floor)
                 removes = removes.OrderBy(a => RankOf(drawSeed, a), StringComparer.Ordinal).ThenBy(a => a, StringComparer.Ordinal).ToList();
             var r = Math.Min(removes.Count, MaxChangeV6);
@@ -218,6 +229,15 @@ namespace VerifiedXCore.Bitcoin.Services
                 : adds.OrderBy(a => RankOf(drawSeed, a), StringComparer.Ordinal).ThenBy(a => a, StringComparer.Ordinal).Take(room).OrderBy(a => a, StringComparer.Ordinal).ToList();
             return new ChangeV6(changePoint, drawn, removes.Take(r).OrderBy(a => a, StringComparer.Ordinal).ToList());
         }
+
+        /// <summary>
+        /// The Base addresses of the seats the reference counts now, in P or not (<see cref="VerifiedXCore.Services.ValidatorSeats.InReference"/>).
+        /// All from the seat rows as they stand, not from a change point's P beside them: a change point applied while a change is
+        /// being judged moves a seat from one to the other, and it must be found in either.
+        /// </summary>
+        private static HashSet<string> CountedV6(IReadOnlyDictionary<string, (string PublicKey, string IPAddress)> contacts) =>
+            VerifiedXCore.Services.ValidatorSeats.AllRows().Where(r => VerifiedXCore.Services.ValidatorSeats.InReference(r) && contacts.ContainsKey(r.Address))
+                .Select(r => BaseAddressOf(contacts[r.Address].PublicKey).ToLowerInvariant()).ToHashSet(StringComparer.Ordinal);
 
         /// <summary>
         /// From <see cref="Globals.BaseListReferenceRuleHeight"/>: the fewest validators a V6 change or removal may leave on the
@@ -484,11 +504,16 @@ namespace VerifiedXCore.Bitcoin.Services
         /// seats in their hold (<see cref="TargetV6"/> at the change point at or below the tip), less the seats ejected by
         /// evidence on this node's chain (<see cref="EjectionsAt"/>). The one V6 rule for a proposed removal: the operator's
         /// signature on a proposal (BaseAdminSigningService) and the members' veto of a pending one (BaseValidatorSyncService)
-        /// both ask it at their tip, so a node does not cancel a proposal it would sign. Empty before the seats are kept.
+        /// both ask it at their tip, so a node does not cancel a proposal it would sign. A suspended seat that has shown life is
+        /// kept from then on, not only from the change point that takes it back: a pending removal can run before that. Empty
+        /// before the seats are kept.
         /// </summary>
         public static HashSet<string> KeptForRemovalV6At(long tip)
         {
-            var kept = new HashSet<string>(TargetV6(VerifiedXCore.Services.ValidatorSeats.ChangePointAtOrBelow(tip), tip + 1) ?? new List<string>(), StringComparer.Ordinal);
+            var contacts = SeatContactsV6(tip);
+            var kept = new HashSet<string>(TargetV6(VerifiedXCore.Services.ValidatorSeats.ChangePointAtOrBelow(tip), tip + 1, contacts) ?? new List<string>(), StringComparer.Ordinal);
+            kept.UnionWith(VerifiedXCore.Services.ValidatorSeats.AllRows().Where(r => VerifiedXCore.Services.ValidatorSeats.ComesBack(r) && contacts.ContainsKey(r.Address))
+                .Select(r => BaseAddressOf(contacts[r.Address].PublicKey).ToLowerInvariant()).Where(IsAddress));
             kept.ExceptWith(EjectionsAt(tip).Keys);
             return kept;
         }
