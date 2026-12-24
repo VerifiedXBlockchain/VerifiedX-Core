@@ -401,6 +401,48 @@ namespace VerifiedXCore.Tests
             finally { (FrostMPCService.WaitBetweenAttempts, FrostSessionStorage.TicketFeesForTests) = (prior, null); }
         }
 
+        /// <summary>
+        /// Fifteen of a hundred stay full for some starts, then five of them have room and the ceremony begins. Another gives its place away in that start
+        /// and stays full for good; the other ten have room from then on. Asked first for as long as it had been full less often than those, it used up
+        /// the attempts.
+        /// </summary>
+        [Theory]
+        [InlineData(20)]
+        [InlineData(40)]
+        public async Task OneThatIsFullLate_IsNotAskedAloneForAllTheTimesTheOthersWereFull(int fullFor)
+        {
+            const int n = 100;
+            var (all, paid, ran, began, refused) = (Validators(n), false, 0, false, 0);
+            var (late, full) = (all[0].ValidatorAddress, all.Skip(1).Take(15).Select(v => v.ValidatorAddress).ToList());
+            var prior = FrostMPCService.WaitBetweenAttempts;
+            try
+            {
+                FrostMPCService.WaitBetweenAttempts = _ => Task.CompletedTask;
+                FrostSessionStorage.TicketFeesForTests = _ => paid ? FrostSessionStorage.DkgPriorityFeePerPlace : 0M;
+                FrostMPCService.AttemptRunnerForTests = (uid, _, participants, _, _) =>
+                {
+                    var attempt = new FrostMPCService.DkgAttempt { Error = "failed" };
+                    var here = participants.Select(p => p.ValidatorAddress).ToList();
+                    attempt.KeepPlaces.UnionWith(here);
+                    void Refuses(string address, string reason) { attempt.Failed[address] = reason; attempt.Busy.Add(address); }
+                    if (paid) ran++;
+                    if (!paid) here.ForEach(a => Refuses(a, FrostMPCService.PriorityFeeNeededFailure));
+                    else if (began && here.Contains(late)) { Refuses(late, "refused the DKG start (HTTP 429)"); refused++; }
+                    else if (!began) full.Skip(ran <= fullFor ? 0 : 5).Where(here.Contains).ToList().ForEach(a => Refuses(a, "refused the DKG start (HTTP 429)"));
+                    if (attempt.Failed.Count > 0) return Task.FromResult(attempt);
+                    attempt.Began = true;
+                    if (!began) { Refuses(late, "did not generate Round 2 shares"); attempt.LostPlace.Add(late); }
+                    else attempt.Result = new FrostDKGResult { TaprootAddress = "tb1q" + uid, ParticipantAddresses = here };
+                    began = true;
+                    return Task.FromResult(attempt);
+                };
+                var run = await FrostMPCService.CoordinateDKGCeremony("c", "xOwner", all, 51, participantShortfall: k => k >= Needed(n) ? null : $"Only {k} of the {Needed(n)} needed", payPriorityFee: () => Task.FromResult(paid = true));
+                Assert.True(run.Result != null, $"{run.Error} after {run.Attempts} attempts, {refused} of them refused by the one that was full late");
+                Assert.True(refused <= 3, $"it was asked {refused} times");
+            }
+            finally { (FrostMPCService.WaitBetweenAttempts, FrostSessionStorage.TicketFeesForTests) = (prior, null); }
+        }
+
         /// <summary>The attempts follow what the floor can spare: as many as ever for a small ceremony, enough at every size, and never more than a ceremony of 512 has.</summary>
         [Fact]
         public void TheAttempts_FollowWhatTheFloorCanSpare()

@@ -1015,6 +1015,9 @@ namespace VerifiedXCore.Bitcoin.Services
                 bool FeeWins(string address) => !outcome.FeeThatWins.TryGetValue(address, out var wins) || (wins <= paidWithTheFee && (!ownerChoseMore || wins > paidAlready));
                 var timeLeft = LeftToWait() > 0;                               // once an attempt: it reads the blocks the fee counts in
                 var waitsFirst = fewSigned && rekeyOf == null && timeLeft;
+                // One that is full from now on starts level with those that are already: counted from one, it was asked alone as often as those had been
+                // asked together, which used up the attempts though they had room by then.
+                var leastFull = sittingOut.Where(sits => sits.Value.Why == DkgSitsOut.StayedFull && !atItsMost.ContainsKey(sits.Key)).Select(sits => stayedFull.GetValueOrDefault(sits.Key)).DefaultIfEmpty(0).Min();
                 foreach (var (address, reason) in outcome.Failed)
                 {
                     // One that gave the place away for a fee is not asked once more for having been waited for: the fee is paid.
@@ -1034,7 +1037,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     if (why != null)
                     {
                         feeWanted |= why == DkgSitsOut.AskedForFee;
-                        if (why == DkgSitsOut.StayedFull) stayedFull[address] = stayedFull.GetValueOrDefault(address) + 1;
+                        if (why == DkgSitsOut.StayedFull) stayedFull[address] = Math.Max(stayedFull.GetValueOrDefault(address) + 1, leastFull);
                         sittingOut[address] = (why.Value, reason, attempt);
                         LogUtility.Log($"[FROST MPC] DKG attempt {attempt}: {address} sits out — {reason}", "FrostMPCService.CoordinateDKGCeremony");
                         continue;
