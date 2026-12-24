@@ -266,6 +266,22 @@ namespace VerifiedXCore.Tests
             Assert.Equal(Sorted(newer), Pooled());
         }
 
+        /// <summary>The time a waiting Recover() is ranked by is read as VerifyTX reads it, a number or a text of one; Data that gives no time gives none here, and nothing throws.</summary>
+        [Theory]
+        [InlineData("{\"SignatureTime\":1766000000}", 1766000000L)]
+        [InlineData("{\"SignatureTime\":\"1766000000\"}", 1766000000L)]
+        [InlineData("{\"SignatureTime\":\"2026-12-17T20:53:20+01:00\"}", null)] // date-shaped text stays text, in every time zone
+        [InlineData("{\"SignatureTime\":\"soon\"}", null)]
+        [InlineData("{\"SignatureTime\":[1766000000]}", null)]
+        [InlineData("{\"SignatureTime\":99999999999999999999}", null)]
+        [InlineData("{\"SignatureTime\":null}", null)]
+        [InlineData("{\"Function\":\"Recover()\"}", null)]
+        [InlineData("[1766000000]", null)]
+        [InlineData("not JSON", null)]
+        [InlineData("", null)]
+        public void ARecoversSigningTime_IsReadAsVerifyTxReadsIt(string data, long? time) =>
+            Assert.Equal(time, SameBlockDebitGuard.RecoverSignatureTime(new Transaction { TransactionType = TransactionType.RESERVE, Data = data }));
+
         [Theory]
         [InlineData(120)] // signed earlier, still valid
         [InlineData(700)] // past its time

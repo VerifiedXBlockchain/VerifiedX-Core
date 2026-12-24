@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
+using System.Text;
 using System.Threading.Tasks;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
@@ -942,6 +943,34 @@ namespace VerifiedXCore.Tests
             }
 
             Assert.Equal("tb1qfixture", VBTCContractV2.GetContract(uid)?.DepositAddress);
+        }
+
+        /// <summary>
+        /// A vault read from its code holds what it says of itself as its own class, whether the code names one feature or
+        /// several (each is read by code of its own), so nothing has to read it back from text.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void AVaultReadFromItsCode_HoldsItsFeatureAsItsOwnClass(bool namesSeveral)
+        {
+            var body = Vault(NewUid());
+            if (namesSeveral)
+            {
+                // The generator writes a vault with its one feature only; code written by hand can name more.
+                var code = Encoding.Unicode.GetString(SmartContractUtility.Decompress(body.FromBase64ToByteArray()));
+                var one = $"let Features = \"{(int)FeatureName.TokenizationV2}\"";
+                Assert.Contains(one, code);
+                body = Encoding.Unicode.GetBytes(code.Replace(one, $"let Features = \"{(int)FeatureName.TokenizationV2}:{(int)FeatureName.TokenizationV2}\"")).ToCompress().ToBase64();
+            }
+
+            var vault = SmartContractMain.GenerateSmartContractInMemory(body)!;
+
+            Assert.Equal(namesSeveral ? 2 : 1, vault.Features!.Count);
+            var said = VerifiedXCore.Bitcoin.Services.VBTCService.VaultFeature(vault);
+            Assert.NotNull(said);
+            Assert.Same(vault.Features[0].FeatureFeatures, said);
+            Assert.Equal("tb1qfixture", said!.DepositAddress);
         }
 
         /// <summary>A record that matches the chain's vault in all but the contract it links to is filled again from the vault.</summary>
