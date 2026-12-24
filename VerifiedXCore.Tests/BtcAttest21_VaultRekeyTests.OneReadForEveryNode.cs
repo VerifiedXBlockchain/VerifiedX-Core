@@ -1,0 +1,347 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading.Tasks;
+using Newtonsoft.Json;
+using VerifiedXCore.Bitcoin.Attestation;
+using VerifiedXCore.Bitcoin.FROST;
+using VerifiedXCore.Bitcoin.Services;
+using VerifiedXCore.Data;
+using VerifiedXCore.Extensions;
+using VerifiedXCore.Models;
+using VerifiedXCore.Models.SmartContracts;
+using VerifiedXCore.Services;
+using VerifiedXCore.Trillium;
+using VerifiedXCore.Utilities;
+using Xunit;
+using VfxTx = VerifiedXCore.Models.Transaction;
+
+namespace VerifiedXCore.Tests
+{
+    /// <summary>
+    /// A watched vault is what the apply of its creation read, on every node and in every block after it. Code that catches a limit can
+    /// answer otherwise to a read with other limits (one judged between Globals.StoredReadBudgetHeight and
+    /// Globals.ContractTextReadCountHeight, or any read with run limits of a vault made before Globals.ContractRunLimitsHeight): whichever
+    /// read a node happens to make first, it is not what the vault is taken for.
+    /// </summary>
+    public partial class BtcAttest21_VaultRekeyTests
+    {
+        private sealed class ReadHeights : IDisposable
+        {
+            private readonly long[] _prior = { Globals.StoredReadBudgetHeight, Globals.ContractTextReadCountHeight, Globals.ContractRunLimitsHeight, Globals.ContractReadLimitsHeight, Globals.ContractBlockReadBudgetHeight,
+                Globals.StoredReadOncePerBlockHeight, Globals.StoredBodyReadCountHeight, Globals.CeremonyLivenessHeight, Globals.CheckBlockHealthHeight };
+
+            /// <summary>As on testnet: every rule on reads but the last is in force, and the last one is to come.</summary>
+            public ReadHeights()
+            {
+                Globals.StoredReadBudgetHeight = Globals.ContractRunLimitsHeight = Globals.ContractReadLimitsHeight = Globals.ContractBlockReadBudgetHeight = Globals.StoredReadOncePerBlockHeight = Globals.StoredBodyReadCountHeight = 1;
+                Globals.ContractTextReadCountHeight = long.MaxValue;
+            }
+
+            /// <summary>As on mainnet, which gives them all one height.</summary>
+            public static void All(long height) =>
+                Globals.StoredReadBudgetHeight = Globals.ContractTextReadCountHeight = Globals.ContractRunLimitsHeight = Globals.ContractReadLimitsHeight = Globals.ContractBlockReadBudgetHeight
+                    = Globals.StoredReadOncePerBlockHeight = Globals.StoredBodyReadCountHeight = height;
+
+            public void Dispose()
+            {
+                (Globals.StoredReadBudgetHeight, Globals.ContractTextReadCountHeight, Globals.ContractRunLimitsHeight, Globals.ContractReadLimitsHeight, Globals.ContractBlockReadBudgetHeight) = (_prior[0], _prior[1], _prior[2], _prior[3], _prior[4]);
+                (Globals.StoredReadOncePerBlockHeight, Globals.StoredBodyReadCountHeight, Globals.CeremonyLivenessHeight, Globals.CheckBlockHealthHeight) = (_prior[5], _prior[6], _prior[7], _prior[8]);
+                Restart();
+            }
+        }
+
+        /// <summary>Forgets all a node keeps of contract code, as a start does.</summary>
+        private static void Restart()
+        {
+            ForgetVaults();
+            LedgerIntegrityRules.ForgetStoredFeatureReads();
+        }
+
+        /// <summary>Texts of two million characters made in one run: within a run's limits with what else a read of its own makes, not with what the runs before it made.</summary>
+        private const int PastWhatAJudgedReadHas = 15;
+
+        /// <summary>As many as one run may not make under the run limits, and may without them.</summary>
+        private const int PastARunsLimits = 17;
+
+        /// <summary>
+        /// A vault's code that makes <paramref name="texts"/> long texts where a built-in catches a limit's stop, and answers by whether it was
+        /// stopped. Not stopped it is an S3C vault; stopped, a public one, or with <paramref name="hidden"/> (which makes the texts in the read's
+        /// first run) no vault at all.
+        /// </summary>
+        private static string AnswersByALimit(string body, string minter, int texts, bool hidden = false)
+        {
+            string Repeated(string line, int times) => string.Concat(Enumerable.Repeat(line + "\n", times));
+            var source = NEW29_ContractCodeTests.Source(body);
+            void Instead(string function, string next, string code)
+            {
+                int from = source.IndexOf($"function {function}("), to = source.IndexOf($"function {next}(");
+                Assert.True(from >= 0 && to > from, function);
+                source = source[..from] + code + "\n" + source[to..];
+            }
+            var proof = JsonConvert.SerializeObject("proof|->1");
+            // Nothing after the stopped run may make a text: the read would be stopped there, and refused.
+            Instead("NftMain", "GetNFTId", $"function NftMain(data : string) : string\n{{\nreturn \"vBTC|->test fixture|->{minter}\"\n}}");
+            Instead("GetDKGProof", "GetImageBase", $"function GetDKGProof() : string\n{{\nreturn {proof}\n}}");
+            Instead("GetAssetInfo", "GetFrostGroupPublicKey", "");
+            const string work = "getTokenDetails(Heavy(), \"T\", 2, 1, false, false, \"0\", \"0\")\n";
+            if (hidden)
+            {
+                source = source.Replace("function GetNFTId() : string", "function NamedId() : string");
+                source = source.Replace("function GetNFTFeatures() : string", "function NamedFeatures() : string");
+                source += $"\nfunction GetNFTId() : string\n{{\n{work}return NamedId()\n}}\nfunction GetNFTFeatures() : string\n{{\nif finished == 1 {{ return NamedFeatures() }}\nreturn \"\"\n}}";
+            }
+            else Instead("GetIsStC", "GetLinkedContractUID", "function GetIsStC() : string\n{\nif finished == 1 { return \"true\" }\nreturn \"false\"\n}");
+            return NEW29_ContractCodeTests.Body($@"var finished = 0
+var Long = ""x""
+{Repeated("Long = Long + Long", 21)}var made = """"
+let Zero = 0
+let Properties = ""a:b""
+function Heavy() : string
+{{
+{Repeated("made = Long + \"\"", texts)}finished = 1
+return ""T""
+}}
+{source}
+function getProperties(p : string) : any
+{{
+{(hidden ? "" : work)}return getVotingRules(1 / Zero, ""a"", 1, true)
+}}
+");
+        }
+
+        private VfxTx CreationOf(int texts, out string uid, out string body, bool hidden = false)
+        {
+            uid = FrostDkgAttestation.NewContractUid();
+            body = AnswersByALimit(VbtcTestContracts.VaultContractData(uid, Minter.Address, NewTaprootAddress(), snapshot: Signers.Select(s => s.Address)), Minter.Address, texts, hidden);
+            var tx = new VfxTx
+            {
+                Timestamp = TimeUtil.GetTime(), FromAddress = Minter.Address, ToAddress = Minter.Address, TransactionType = TransactionType.VBTC_V2_CONTRACT_CREATE,
+                Data = JsonConvert.SerializeObject(new[] { new { Function = "Mint()", ContractUID = uid, Data = body, MD5List = "NA" } }),
+            };
+            tx.Build();
+            return tx;
+        }
+
+        private VfxTx LockOf(string uid) => SignedBy(Minter, Minter.Address, TransactionType.VBTC_V2_BRIDGE_LOCK,
+            new { Function = "VBTCBridgeLock()", ContractUID = uid, LockId = Guid.NewGuid().ToString("N"), Amount = 0.001M, AmountSats = 100_000L, EvmDestination = "0x" + new string('a', 40) });
+
+        private VfxTx TransferOf(string uid) => SignedBy(Minter, Signers[0].Address, TransactionType.VBTC_V2_TRANSFER,
+            new { Function = "TransferVBTCV2()", ContractUID = uid, FromAddress = Minter.Address, ToAddress = Signers[0].Address, Amount = 0.001M });
+
+        /// <summary>What <paramref name="uid"/> is to the apply of the next block, to a transaction judged for it and to the node itself.</summary>
+        private static (bool? Applied, bool? Judged, bool? Itself) IsS3C(string uid)
+        {
+            bool? View() => VBTCChainView.GetVault(uid)?.Feature.IsS3C;
+            bool? applied, judged;
+            using (ContractClock.ForBlock(TimeUtil.GetTime(), Tip + 1))
+            using (ContractReadScope.Suspend()) applied = View();
+            using (ContractClock.ForBlock(TimeUtil.GetTime(), Tip + 1))
+            using (Tip + 1 >= Globals.StoredReadBudgetHeight ? ContractReadScope.Begin(Tip + 1) : ContractReadScope.Suspend()) judged = View();
+            return (applied, judged, View());
+        }
+
+        /// <summary>The blocks to the one before the next epoch's first, a check block: <paramref name="running"/> validators announce themselves.</summary>
+        private static async Task<long> ToTheBlockBeforeACheck(IEnumerable<V> running)
+        {
+            var check = H1 + ((Tip - H1) / BtcAttestRules.EpochBlocks + 1) * BtcAttestRules.EpochBlocks;
+            var h = check - 20;
+            foreach (var v in running)
+            {
+                BlockchainData.GetBlocks().InsertSafe(new Block { Height = h, Hash = $"h{h}-{Guid.NewGuid():N}", Transactions = new List<VfxTx> { Lifecycle(v, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, h) } });
+                h++;
+            }
+            await Apply(check - 1);
+            return check;
+        }
+
+        /// <summary>
+        /// The vault, watched, with one of its four holders gone: of an S3C vault's key it still counts while its bond holds, of a public one's
+        /// it does not, and the key is due for replacement. So a check block writes what the node takes the vault for.
+        /// </summary>
+        private async Task<(string Uid, List<V> StillHere)> VaultWithAHolderGone(int texts)
+        {
+            await Start();
+            var create = CreationOf(texts, out var uid, out _);
+            await Apply(Tip + 1, create);
+            Assert.NotNull(BtcAttestStore.ScriptRowForVault(uid));
+            await Deposit(ScriptOf(BtcAttestStore.ScriptRowForVault(uid)!.DepositAddress), 300_000);
+            await BondsAndHoldsStart();
+            await Apply(Tip + 1, Lifecycle(Signers[3], TransactionType.VBTC_V2_VALIDATOR_EXIT, Tip + 1));
+            Globals.CeremonyLivenessHeight = Globals.CheckBlockHealthHeight = Tip + 1;
+            return (uid, Signers.Take(3).ToList());
+        }
+
+        private static (int Healthy, long DueSince) Stored(string uid) => BtcAttestStore.ScriptRowForVault(uid) is { } row ? (row.HealthyHolders, row.RekeyDueSinceVfxHeight) : default;
+
+        private async Task ReadFirstBy(string first, string uid)
+        {
+            Restart();
+            switch (first)
+            {
+                case "a lock's judgement": await Verify(LockOf(uid), Tip + 1); break;
+                case "a transfer's judgement": await Verify(TransferOf(uid), Tip + 1); break;
+                case "admission": await TransactionValidatorService.VerifyTX(LockOf(uid)); break;
+                case "the node itself": VBTCChainView.GetVault(uid); VBTCService.ResolveContractIsS3C(uid); break;
+                default: Assert.Equal("the apply", first); break;
+            }
+        }
+
+        [Theory]
+        [InlineData("the apply")]
+        [InlineData("a lock's judgement")]
+        [InlineData("a transfer's judgement")]
+        [InlineData("admission")]
+        [InlineData("the node itself")]
+        public async Task AVaultJudgedOtherwiseThanItWasApplied_HasTheSameRowsOnEveryNode(string first)
+        {
+            using var gates = new KeyShareHoldGates();
+            using var heights = new ReadHeights();
+            var (uid, stillHere) = await VaultWithAHolderGone(PastWhatAJudgedReadHas);
+
+            var check = await ToTheBlockBeforeACheck(stillHere);
+            await ReadFirstBy(first, uid);
+            await Apply(check);
+            Assert.Equal((4, 0), Stored(uid));
+            Assert.Equal((true, true, true), IsS3C(uid));
+
+            Globals.ContractTextReadCountHeight = await ToTheBlockBeforeACheck(stillHere);                           // from the height on, with what the node kept
+            await Apply(Tip + 1);
+            Assert.Equal((4, 0), Stored(uid));
+            Assert.Equal((true, true, true), IsS3C(uid));
+
+            await ToTheBlockBeforeACheck(stillHere);
+            await ReadFirstBy(first, uid);
+            await Apply(Tip + 1);
+            Assert.Equal((4, 0), Stored(uid));
+            Assert.Equal((true, true, true), IsS3C(uid));
+        }
+
+        /// <summary>The apply of a creation below the run limits' height ran the code without them; no read since does, but this one's.</summary>
+        [Theory]
+        [InlineData("the apply")]
+        [InlineData("the node itself")]
+        [InlineData("admission")]
+        public async Task AVaultMadeBeforeTheRunLimits_IsWhatItsCreationsApplyRead_BelowThemAndFromThem(string first)
+        {
+            using var gates = new KeyShareHoldGates();
+            using var heights = new ReadHeights();
+            ReadHeights.All(long.MaxValue);
+            var (uid, stillHere) = await VaultWithAHolderGone(PastARunsLimits);
+
+            var check = await ToTheBlockBeforeACheck(stillHere);
+            await ReadFirstBy(first, uid);
+            await Apply(check);
+            Assert.Equal((4, 0), Stored(uid));
+            Assert.Equal((true, true, true), IsS3C(uid));
+
+            foreach (var restarted in new[] { false, true })
+            {
+                ReadHeights.All(await ToTheBlockBeforeACheck(stillHere));
+                if (restarted) await ReadFirstBy(first, uid);
+                await Refused(LockOf(uid), "bridge is not available for S3C contracts");
+                await Apply(Tip + 1);
+                Assert.Equal((4, 0), Stored(uid));
+                Assert.Equal((true, true, true), IsS3C(uid));
+            }
+        }
+
+        /// <summary>Such code runs without limits: once, however many requests ask for the vault after a start.</summary>
+        [Fact]
+        public async Task AVaultMadeBeforeTheRunLimits_IsReadOnce_HoweverManyAskAtOnce()
+        {
+            using var heights = new ReadHeights();
+            ReadHeights.All(long.MaxValue);
+            await Start();
+            await Apply(Tip + 1, CreationOf(PastARunsLimits, out var uid, out var body));
+            ReadHeights.All(Tip + 1);
+            Restart();
+            int reads = 0, atOnce = 0, most = 0;
+            try
+            {
+                SmartContractMain.DecompileForTests = read =>
+                {
+                    if (read != body) return;
+                    System.Threading.Interlocked.Increment(ref reads);
+                    most = Math.Max(most, System.Threading.Interlocked.Increment(ref atOnce));
+                    System.Threading.Thread.Sleep(300);
+                    System.Threading.Interlocked.Decrement(ref atOnce);
+                };
+                var asked = await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => Task.Factory.StartNew(() => VBTCChainView.GetVault(uid)?.Feature.IsS3C, TaskCreationOptions.LongRunning)));
+                Assert.All(asked, s3c => Assert.True(s3c));
+                Assert.Equal((1, 1), (reads, most));
+            }
+            finally { SmartContractMain.DecompileForTests = null; }
+        }
+
+        /// <summary>A vault made before the read budget is never frozen for its code. Its S3C class is judged at the height as its creation was applied.</summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task FromTheHeight_ALockOfAVaultMadeBeforeTheReadBudget_IsJudgedAlike_WhateverTheNodeKept(bool restarted)
+        {
+            using var heights = new ReadHeights();
+            await Start();
+            Globals.StoredReadBudgetHeight = Tip + 2;
+            await Apply(Tip + 1, CreationOf(PastWhatAJudgedReadHas, out var uid, out _));
+            var (_, below) = await Verify(LockOf(uid), Tip + 1);                                                      // judged with a read budget, this node keeps what that read found
+            Assert.DoesNotContain("S3C", below);
+
+            Globals.ContractTextReadCountHeight = Tip + 1;
+            if (restarted) Restart();
+            Assert.False(BtcLegacyFreeze.IsFrozenForItsCode(uid, Tip + 1));
+            await Refused(LockOf(uid), "bridge is not available for S3C contracts");
+        }
+
+        /// <summary>
+        /// A block's judgement below the height can find no vault where the apply finds one. When the creation is applied again (its block was
+        /// taken back), it is watched again: the apply does not take that answer.
+        /// </summary>
+        [Fact]
+        public async Task ACreationAppliedAgain_IsWatched_ThoughAJudgedReadFoundNoVault()
+        {
+            using var heights = new ReadHeights();
+            await Start();
+            var create = CreationOf(PastWhatAJudgedReadHas, out var uid, out _, hidden: true);
+            await Apply(Tip + 1, create);
+            var made = BtcAttestStore.ScriptRowForVault(uid);
+            Assert.NotNull(made);
+            await Refused(TransferOf(uid), "is not a vBTC V2 contract");
+
+            BtcAttestStore.Db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).DeleteMany(k => k.SmartContractUID == uid);
+            SmartContractStateTrei.DeleteSmartContract(SmartContractStateTrei.GetSmartContractState(uid)!);
+            Assert.Null(BtcAttestStore.ScriptRowForVault(uid));
+            await Apply(Tip + 1, create);
+            Assert.Equal((made!.ScriptHex, made.MinSigners), (BtcAttestStore.ScriptRowForVault(uid)?.ScriptHex, BtcAttestStore.ScriptRowForVault(uid)?.MinSigners));
+            await Refused(TransferOf(uid), "is not a vBTC V2 contract");                                              // and the judgement not the apply's
+        }
+
+        /// <summary>A vault whose code answers alike is one read for every reader of it, before the height and from it.</summary>
+        [Fact]
+        public async Task AnOrdinaryVaultsCode_IsReadOnceForAllWhoAskWhatItIs()
+        {
+            using var heights = new ReadHeights();
+            await Start();
+            var vault = await CreateVault(Tip + 1, keyHolders: Signers, isS3C: true);
+            Restart();
+            var reads = 0;
+            try
+            {
+                SmartContractMain.DecompileForTests = _ => reads++;
+                using (ContractClock.ForBlock(TimeUtil.GetTime(), Tip + 1))
+                using (ContractReadScope.Suspend())
+                    for (var i = 0; i < 2; i++) Assert.True(VBTCChainView.GetVault(vault.Uid)!.Feature.IsS3C);
+                Assert.True(VBTCChainView.GetVault(vault.Uid)!.Feature.IsS3C);
+                Assert.True(VBTCService.ResolveContractIsS3C(vault.Uid));
+                Assert.Equal(1, reads);
+                Assert.Equal((true, true, true), IsS3C(vault.Uid));                                                   // a judgement below the height reads it within its budget too
+                Assert.Equal(2, reads);
+                Globals.ContractTextReadCountHeight = Tip + 1;
+                Assert.Equal((true, true, true), IsS3C(vault.Uid));
+                await Refused(LockOf(vault.Uid), "bridge is not available for S3C contracts");
+                Assert.Equal(2, reads);
+            }
+            finally { SmartContractMain.DecompileForTests = null; }
+        }
+    }
+}
