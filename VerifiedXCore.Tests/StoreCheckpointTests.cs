@@ -518,6 +518,48 @@ namespace VerifiedXCore.Tests
             Assert.Equal(1499, Rows(DbContext.DB_DNR).FindById(49)["V"].AsInt32);
         }
 
+        /// <summary>
+        /// A commit that waited for a checkpoint keeps its number, and the numbers begin again: a log can hold two transactions
+        /// of one number. The next open must still read the newest rows of each.
+        /// </summary>
+        [Fact]
+        public void ALogWithTwoTransactionsOfOneNumber_IsReadAsItWasWritten()
+        {
+            var file = Path.Combine(GetPathUtility.GetDatabasePath(), "one_number.db");
+            var db = StoreCheckpoint.Open(file);
+            var rows = db.GetCollection("rows");
+            for (var i = 0; i < 5; i++) rows.Insert(new BsonDocument { ["_id"] = i, ["V"] = 0 });
+            Assert.Null(StoreCheckpoint.Try(db));
+
+            var index = Get(Get(db, "_engine"), "_walIndex");
+            var last = index.GetType().GetField("_lastTransactionID", Any)!;
+            rows.Update(new BsonDocument { ["_id"] = 1, ["V"] = 1 });
+            var number = (int)last.GetValue(index)!;
+            rows.Update(new BsonDocument { ["_id"] = 1, ["V"] = 2 });
+            last.SetValue(index, number - 1);
+            db.GetCollection("others").Insert(new BsonDocument { ["_id"] = 1 });       // the number of the update to 1, again
+            Assert.Equal(number, (int)last.GetValue(index)!);
+            Assert.Null(StoreCheckpoint.OnDisk(db));
+
+            // As a process that ends here leaves the files.
+            string Copy(string name)
+            {
+                foreach (var (from, to) in new[] { (file, Path.Combine(GetPathUtility.GetDatabasePath(), name)), (LogOf(file), LogOf(Path.Combine(GetPathUtility.GetDatabasePath(), name))) })
+                {
+                    using var source = new FileStream(from, System.IO.FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                    using var target = File.Create(to);
+                    source.CopyTo(target);
+                }
+                return Path.Combine(GetPathUtility.GetDatabasePath(), name);
+            }
+            using (var plain = new LiteDatabase(Copy("plain.db"))) Assert.Equal(1, plain.GetCollection("rows").FindById(1)["V"].AsInt32);   // what LiteDB alone reads
+            var opened = StoreCheckpoint.Open(Copy("opened.db"));
+            Assert.Equal(2, opened.GetCollection("rows").FindById(1)["V"].AsInt32);
+            Assert.Equal(1, opened.GetCollection("others").Count());
+            Assert.Null(StoreCheckpoint.Close("the copy", opened));
+            Assert.Null(StoreCheckpoint.Close("the store", db));
+        }
+
         // ── Nothing goes around it ───────────────────────────────────────────────────────────────
 
         [Fact]

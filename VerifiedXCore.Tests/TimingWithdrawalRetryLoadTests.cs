@@ -240,11 +240,11 @@ namespace VerifiedXCore.Tests
 
         /// <summary>The index LiteDB chooses for the expiry's query, and what it filters by without one.</summary>
         private static string ExpiryPlan() => Plan(DbContext.DB_BtcAttest.GetCollection<VaultWithdrawalRow>(BtcAttestStore.Withdrawals).Query()
-            .Where(x => x.State == VaultWithdrawalState.Waiting && x.RequestVfxHeight < PlainHeight - VBTCWithdrawalRequest.EXPIRY_BLOCKS).GetPlan());
+            .Where(x => x.State == VaultWithdrawalState.Waiting && x.RequestVfxHeight < PlainHeight - VBTCWithdrawalRequest.EXPIRY_BLOCKS).PlanOf());
 
         /// <summary>The same for the query of a block's own requests (BtcAttestStore.WaitingWithdrawalsRequestedAt).</summary>
         private static string OwnRequestsPlan() => Plan(DbContext.DB_BtcAttest.GetCollection<VaultWithdrawalRow>(BtcAttestStore.Withdrawals).Query()
-            .Where(x => x.State == VaultWithdrawalState.Waiting && x.RequestVfxHeight == PlainHeight).GetPlan());
+            .Where(x => x.State == VaultWithdrawalState.Waiting && x.RequestVfxHeight == PlainHeight).PlanOf());
 
         private static string Plan(BsonDocument plan) =>
             $"index {plan["index"]?["name"]} ({plan["index"]?["expr"]}, cost {plan["index"]?["cost"]}), then filter {plan["filters"]}";

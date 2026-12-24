@@ -113,8 +113,8 @@ namespace VerifiedXCore.Models
         }
 
         /// <summary>
-        /// Marks the shutdown clean. Only NodeShutdown calls it, once every other store is closed; the write is on disk when the
-        /// settings store is closed after it (DbContext.CloseWithAllOnDisk).
+        /// Marks the shutdown clean. Only NodeShutdown calls it, once every other store is on disk; the write is on disk after
+        /// the checkpoint of the settings store that follows it there.
         /// </summary>
         internal static void MarkCleanShutdown()
         {

@@ -46,7 +46,7 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(rows.Count(inText), rows.Count(asParameter));
                 string Read(BsonExpression e)
                 {
-                    var plan = rows.Query().Where(e).GetPlan()["index"];
+                    var plan = rows.Query().Where(e).PlanOf()["index"];
                     return plan["name"].AsString + " " + plan["mode"].AsString.Split('(')[0];
                 }
                 if (read.Add(asParameter.Source)) Assert.Equal(Read(inText), Read(asParameter));          // once a condition: a plan asked for holds a read of the database

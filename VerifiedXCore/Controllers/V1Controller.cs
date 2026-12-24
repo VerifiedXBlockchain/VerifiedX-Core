@@ -534,14 +534,18 @@ namespace VerifiedXCore.Controllers
             //use Id to get specific commands
             Account account = null;
             var output = "Fail"; // this will only display if command not recognized.
-            if (Globals.HDWallet == true)
+            try
             {
-                account = await HDWallet.HDWalletData.GenerateAddress();
+                if (Globals.HDWallet == true)
+                {
+                    account = await HDWallet.HDWalletData.GenerateAddress();
+                }
+                else
+                {
+                    account = AccountData.CreateNewAccount();
+                }
             }
-            else
-            {
-                account = AccountData.CreateNewAccount();
-            }
+            catch (KeyNotSavedException ex) { return $"Fail. No address was created. {ex.Message}"; }
 
             if (account == null)
                 return "Fail. No address was created: an encrypted wallet must be unlocked with its password, and an HD wallet cannot be used in an encrypted wallet.";
@@ -933,6 +937,16 @@ namespace VerifiedXCore.Controllers
         /// address has no on-chain history yet). A legacy address WITH history is restored automatically.</param>
         [HttpGet("ImportPrivateKey/{id}/{scan?}")]
         public async Task<string> ImportPrivateKey(string id, bool scan = false, [FromQuery] bool legacy = false)
+        {
+            try { return await ImportKeyAsync(id, scan, legacy); }
+            catch (KeyNotSavedException ex)
+            {
+                ErrorLogUtility.LogError(ex.Message, "V1Controller.ImportPrivateKey()");
+                return "NAC";
+            }
+        }
+
+        private static async Task<string> ImportKeyAsync(string id, bool scan, bool legacy)
         {
             //use Id to get specific commands
             var output = "Command not recognized."; // this will only display if command not recognized.

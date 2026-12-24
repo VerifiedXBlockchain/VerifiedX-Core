@@ -182,6 +182,11 @@ namespace VerifiedXCore.Services
         }
 
         private static int _departureAnnounced;
+        /// <summary>Test seam: what tells the peers.</summary>
+        internal static Func<Task> BroadcastDeparture = CasterDiscoveryService.BroadcastDeparture;
+
+        /// <summary>This process ends without a notice: its peers keep the seat for its next start.</summary>
+        internal static void KeepSeatOnExit() => Interlocked.Exchange(ref _departureAnnounced, 1);
 
         /// <summary>
         /// A caster that ends tells its peers, once: as an exit begins, while the stores its key is read from are open
@@ -202,7 +207,7 @@ namespace VerifiedXCore.Services
                 return;
             if (Interlocked.Exchange(ref _departureAnnounced, 1) != 0)
                 return;
-            try { await CasterDiscoveryService.BroadcastDeparture(); }
+            try { await BroadcastDeparture(); }
             catch { /* best-effort */ }
         }
 

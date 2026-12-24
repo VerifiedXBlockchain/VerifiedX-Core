@@ -1639,6 +1639,7 @@ namespace VerifiedXCore.Commands
                 }
                 
             }
+            catch (KeyNotSavedException ex) { Console.WriteLine($"No reserve account was created. {ex.Message}"); }
             catch(Exception ex) { }
             
         }

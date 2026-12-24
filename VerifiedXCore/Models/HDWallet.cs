@@ -54,7 +54,7 @@ namespace VerifiedXCore.Models
                     WalletSeed = myMnemonicSeed
                 };
 
-                hd.InsertSafe(hdw);
+                KeyRows.Save(DbContext.DB_HD_Wallet, () => hd.Insert(hdw));
 
                 return (true,myMnemonic);
             }
@@ -120,7 +120,7 @@ namespace VerifiedXCore.Models
                     WalletSeed = myMnemonicSeed
                 };
 
-                hd.InsertSafe(hdw);
+                KeyRows.Save(DbContext.DB_HD_Wallet, () => hd.Insert(hdw));
 
                 Globals.HDWallet = true;
 
@@ -138,7 +138,7 @@ namespace VerifiedXCore.Models
 
                     // Continue new-address derivation after the last used index.
                     hdw.Nonce = highestActiveIndex + 1;
-                    hd.UpdateSafe(hdw);
+                    KeyRows.Update(DbContext.DB_HD_Wallet, () => hd.Update(hdw));
 
                     scanningOther = otherSeed != null;
                     if (otherSeed != null)
@@ -244,7 +244,7 @@ namespace VerifiedXCore.Models
             {
                 var hd = GetHDWalletData();
                 hdw.Nonce += 1;
-                hd.UpdateSafe(hdw);
+                KeyRows.Update(DbContext.DB_HD_Wallet, () => hd.Update(hdw));
             }
         }
 

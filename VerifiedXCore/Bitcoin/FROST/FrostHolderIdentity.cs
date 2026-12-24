@@ -29,7 +29,7 @@ namespace VerifiedXCore.Bitcoin.FROST
         {
             if (string.IsNullOrEmpty(validatorAddress)) return;
             _lastValidatorAddress = validatorAddress;
-            try { Rows()?.Upsert(new Stopped { Address = validatorAddress }); }
+            try { if (Rows() is { } rows) KeyRows.Save(DbContext.DB_vBTC, () => rows.Upsert(new Stopped { Address = validatorAddress })); }
             catch (Exception ex) { ErrorLogUtility.LogError($"Could not keep the stopped validator address: {ex.Message}", "FrostHolderIdentity.RememberStopped"); }
         }
 

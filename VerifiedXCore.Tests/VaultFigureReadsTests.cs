@@ -102,7 +102,7 @@ namespace VerifiedXCore.Tests
                     State = VaultWithdrawalState.Settled, ShareReturnSats = 50, ShareReturnDueBitcoinHeight = 900,
                 });
             var plan = BtcAttestStore.Db.GetCollection(BtcAttestStore.Withdrawals).Query()
-                .Where(LiteDB.Query.EQ(BtcAttestStore.OwedShareIndexExpression, "vault:1")).GetPlan();
+                .Where(LiteDB.Query.EQ(BtcAttestStore.OwedShareIndexExpression, "vault:1")).PlanOf();
             Assert.Equal(BtcAttestStore.OwedShareIndexName, plan["index"]["name"].AsString);
             Assert.StartsWith("INDEX SEEK", plan["index"]["mode"].AsString);
             Assert.False(plan.ContainsKey("filters"));
@@ -132,7 +132,7 @@ namespace VerifiedXCore.Tests
         {
             VBTCBridgeLockState.GetCollection(); // the store's indexes are made when it is opened
             var plan = DbContext.DB_VBTCWithdrawalRequests.GetCollection(VBTCBridgeLockState.CollectionName).Query()
-                .Where(LiteDB.Query.EQ(VBTCBridgeLockState.LockVaultIndexExpression, "vault:1")).GetPlan();
+                .Where(LiteDB.Query.EQ(VBTCBridgeLockState.LockVaultIndexExpression, "vault:1")).PlanOf();
             Assert.Equal(VBTCBridgeLockState.LockVaultIndexName, plan["index"]["name"].AsString);
             Assert.StartsWith("INDEX SEEK", plan["index"]["mode"].AsString);
             Assert.False(plan.ContainsKey("filters"));
@@ -171,7 +171,7 @@ namespace VerifiedXCore.Tests
         public void TheRowsPinnedToATransaction_AreAnIndexSeek()
         {
             var plan = BtcAttestStore.Db.GetCollection(BtcAttestStore.Withdrawals).Query()
-                .Where(LiteDB.BsonExpression.Create(BtcAttestStore.PinTxidIndexExpression + " ANY = @0", new LiteDB.BsonValue(new string('a', 64)))).GetPlan();
+                .Where(LiteDB.BsonExpression.Create(BtcAttestStore.PinTxidIndexExpression + " ANY = @0", new LiteDB.BsonValue(new string('a', 64)))).PlanOf();
             Assert.Equal(BtcAttestStore.PinTxidIndexName, plan["index"]["name"].AsString);
             Assert.StartsWith("INDEX SEEK", plan["index"]["mode"].AsString);
         }
@@ -199,7 +199,7 @@ namespace VerifiedXCore.Tests
         public void AVaultsKeptPaymentsSeenSince_AreAnIndexRange()
         {
             var plan = BtcAttestStore.Db.GetCollection(BtcAttestStore.Payments).Query()
-                .Where(LiteDB.Query.Between(BtcAttestStore.PaymentSeenIndexExpression, "vault:1|0000000000000000100", "vault:1|9223372036854775807")).GetPlan();
+                .Where(LiteDB.Query.Between(BtcAttestStore.PaymentSeenIndexExpression, "vault:1|0000000000000000100", "vault:1|9223372036854775807")).PlanOf();
             Assert.Equal(BtcAttestStore.PaymentSeenIndexName, plan["index"]["name"].AsString);
             Assert.StartsWith("INDEX RANGE", plan["index"]["mode"].AsString);
         }

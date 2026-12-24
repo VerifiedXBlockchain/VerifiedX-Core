@@ -61,9 +61,9 @@ namespace VerifiedXCore.Models
                             PublicKey = keystore.PublicKey
                         };
 
-                        accounts.InsertSafe(account);
+                        KeyRows.Save(DbContext.DB_Wallet, () => accounts.Insert(account));
                         keystore.IsUsed = true;
-                        keystores.UpdateSafe(keystore);
+                        KeyRows.Update(DbContext.DB_Keystore, () => keystores.Update(keystore));
 
                         return account;
                     }
@@ -77,29 +77,15 @@ namespace VerifiedXCore.Models
         #endregion
 
         #region SaveKeystore(Keystore keystoreData)
-        public static string SaveKeystore(Keystore keystoreData)
+        /// <summary>
+        /// Saves the record that opens an account's key. Returns once it is on disk (<see cref="KeyRows"/>), and throws when it
+        /// is not. A record the address has already is kept, and the new one dropped.
+        /// </summary>
+        public static void SaveKeystore(Keystore keystoreData) => KeyRows.Save(DbContext.DB_Keystore, () =>
         {
-            var keystore = GetKeystore();
-            if (keystore == null)
-            {
-                ErrorLogUtility.LogError("GetKeystore() returned a null value.", "Keystore.GetKeystore()");
-            }
-            else
-            {
-                var keystoreRecData = keystore.FindOne(x => x.Address == keystoreData.Address);
-                if (keystoreRecData != null)
-                {
-                    return "Record Already Exist.";
-                }
-                else
-                {
-                    keystore.InsertSafe(keystoreData);
-                }
-            }
-
-            return "Error Saving Keystore";
-
-        }
+            var keystore = DbContext.DB_Keystore.GetCollection<Keystore>(DbContext.RSRV_KEYSTORE);
+            if (keystore.FindOne(x => x.Address == keystoreData.Address) == null) keystore.Insert(keystoreData);
+        });
         #endregion
 
         #region BulkSaveKeystore(List<Keystore> keystoreDataList)
@@ -138,6 +124,7 @@ namespace VerifiedXCore.Models
         public static async Task GenerateKeystoreAddresses(bool convertCurrentAddr = true)
         {
             List<Keystore> keystoreList = new List<Keystore>();
+            var converted = new List<(Account Account, string Sealed)>();
 
             var accounts = AccountData.GetAccounts();
             var accountList = accounts.FindAll().ToList();
@@ -173,10 +160,12 @@ namespace VerifiedXCore.Models
                             //Update current accounts to have private keys encrypted.
                             foreach (var account in accountList)
                             {
-                                var keystore = await WalletEncryptionService.EncryptWallet(account, true);
+                                var keystore = await WalletEncryptionService.EncryptWallet(account);
                                 if (keystore != null)
                                 {
+                                    keystore.IsUsed = true;
                                     keystoreList.Add(keystore);
+                                    converted.Add((account, keystore.PrivateKey));
                                     task2.Increment(incr);
                                 }
                             }
@@ -189,11 +178,17 @@ namespace VerifiedXCore.Models
                     }
                 });
 
-            var keystores = GetKeystore();
-            if(keystores != null)
+            // The records that open the keys first, on disk, and only then the accounts' keys in their sealed form: a key whose
+            // record is missing is lost. A record an earlier try left opens nothing (that try sealed no account), and would be
+            // found in place of the new one.
+            KeyRows.Save(DbContext.DB_Keystore, () =>
             {
-                keystores.InsertBulkSafe(keystoreList);
-            }
+                var records = DbContext.DB_Keystore.GetCollection<Keystore>(DbContext.RSRV_KEYSTORE);
+                foreach (var (account, _) in converted) records.DeleteMany(x => x.Address == account.Address);
+                records.InsertBulk(keystoreList);
+            });
+            foreach (var (account, sealedKey) in converted) account.PrivateKey = sealedKey;
+            accounts.Update(converted.Select(x => x.Account));      // one transaction: all are sealed, or none
         }
 
         #endregion

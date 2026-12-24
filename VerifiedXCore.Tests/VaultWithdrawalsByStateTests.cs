@@ -93,7 +93,7 @@ namespace VerifiedXCore.Tests
         public void AVaultsStateIsReadThroughItsIndex()
         {
             var plan = BtcAttestStore.Db.GetCollection(BtcAttestStore.Withdrawals).Query()
-                .Where(LiteDB.Query.EQ(BtcAttestStore.VaultStateIndexExpression, "vault:1|Pinned")).GetPlan();
+                .Where(LiteDB.Query.EQ(BtcAttestStore.VaultStateIndexExpression, "vault:1|Pinned")).PlanOf();
             Assert.Equal(BtcAttestStore.VaultStateIndexName, plan["index"]["name"].AsString);
             Assert.StartsWith("INDEX SEEK", plan["index"]["mode"].AsString);
             Assert.False(plan.ContainsKey("filters")); // nothing left to check row by row: only the rows under the key are read

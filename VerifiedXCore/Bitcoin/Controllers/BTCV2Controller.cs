@@ -54,7 +54,9 @@ namespace VerifiedXCore.Bitcoin.Controllers
         [HttpGet("GetNewAddress")]
         public async Task<string> GetNewAddress()
         {           
-            var account = BitcoinAccount.CreateAddress();
+            BitcoinAccount? account;
+            try { account = BitcoinAccount.CreateAddress(); }
+            catch (VerifiedXCore.Data.KeyNotSavedException ex) { return JsonConvert.SerializeObject(new { Success = false, Message = $"No address was created. {ex.Message}" }); }
             if (account == null)
                 return JsonConvert.SerializeObject(new { Success = false, Message = "No address was created: the wallet is encrypted and locked." });
 
@@ -88,9 +90,14 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 addressFormat == Bitcoin.BitcoinAddressFormat.Segwit ? NBitcoin.ScriptPubKeyType.Segwit : NBitcoin.ScriptPubKeyType.TaprootBIP86;
 
             //hex key
-            var stored = privateKey?.Length > 58
-                ? BitcoinAccount.ImportPrivateKey(privateKey, scriptPubKeyType)
-                : BitcoinAccount.ImportPrivateKeyWIF(privateKey, scriptPubKeyType);
+            bool stored;
+            try
+            {
+                stored = privateKey?.Length > 58
+                    ? BitcoinAccount.ImportPrivateKey(privateKey, scriptPubKeyType)
+                    : BitcoinAccount.ImportPrivateKeyWIF(privateKey, scriptPubKeyType);
+            }
+            catch (VerifiedXCore.Data.KeyNotSavedException ex) { return JsonConvert.SerializeObject(new { Success = false, Message = $"The key was not imported. {ex.Message}" }); }
             if (!stored)
                 return JsonConvert.SerializeObject(new { Success = false, Message = "The key was not imported (already present, or the wallet is encrypted and locked)." });
 

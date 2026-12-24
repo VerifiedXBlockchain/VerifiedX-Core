@@ -35,6 +35,10 @@ namespace VerifiedXCore.Tests
         private readonly Action<string?> _priorRestartVariable = NodeShutdown.SetRestartVariable;
         private readonly TimeSpan _priorQuiet = NodeShutdown.QuietAfterSends;
         private readonly List<string?> _restartVariable = new();
+        private readonly TimeSpan _priorLastWrite = NodeShutdown.LastWrite;
+        private readonly Action<int> _priorEndNow = NodeShutdown.EndProcessNow;
+        private readonly Func<Task> _priorDeparture = ValidatorService.BroadcastDeparture;
+        private readonly (object?, object?) _priorNotice = (Registered.Value, Announced.Value);
         private bool _markAtTheEnd;
         private string _filesAtTheEnd = "";
 
@@ -56,6 +60,12 @@ namespace VerifiedXCore.Tests
             NodeShutdown.Limit = _priorLimit;
             NodeShutdown.SetRestartVariable = _priorRestartVariable;
             NodeShutdown.QuietAfterSends = _priorQuiet;
+            NodeShutdown.LastWrite = _priorLastWrite;
+            NodeShutdown.EndProcessNow = _priorEndNow;
+            ValidatorService.BroadcastDeparture = _priorDeparture;
+            StoreCheckpoint.BeforeDisposeForTests = null;
+            NodeShutdown.BeforeTheMarkForTests = null;
+            (Registered.Value, Announced.Value) = _priorNotice;
             VBTCWithdrawalStoreRebuildService.BlockScannedForTests = null;
             NodeShutdown.ResetForTests();
             Globals.StopAllTimers = _priorTimers;
@@ -65,7 +75,7 @@ namespace VerifiedXCore.Tests
 
         // ── The files a process that ends now leaves ─────────────────────────────────────────────
 
-        private static string CopyOfTheFiles()
+        internal static string CopyOfTheFiles()
         {
             var copy = Path.Combine(Path.GetTempPath(), $"shutdown_copy_{Guid.NewGuid():N}");
             Directory.CreateDirectory(copy);
@@ -78,7 +88,7 @@ namespace VerifiedXCore.Tests
             return copy;
         }
 
-        private static T FromFiles<T>(string folder, string file, Func<LiteDatabase, T> read)
+        internal static T FromFiles<T>(string folder, string file, Func<LiteDatabase, T> read)
         {
             using var db = new LiteDatabase(Path.Combine(folder, file));
             return read(db);
@@ -208,8 +218,7 @@ namespace VerifiedXCore.Tests
             Assert.Equal(0M, ReceivedIn(_filesAtTheEnd));
             Assert.Null(FromFiles(_filesAtTheEnd, DbContext.RSRV_DB_NAME, db => db.GetCollection(DbContext.RSRV_BLOCKS).FindOne(BsonExpression.Create("Height = @0", block.Height))));
 
-            // It would have waited to the end of the process. Here it is let go, with the stores open again, and is over before the test is.
-            DbContext.Initialize();
+            // It would have waited to the end of the process. Here it is let go, and is over before the test is.
             NodeShutdown.ResetForTests();
             Assert.Same(late, await Task.WhenAny(late, Task.Delay(TimeSpan.FromSeconds(30))));
         }
@@ -234,7 +243,7 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>The store's log writer is held up: what is committed from here on stays in memory until <c>Release</c>.</summary>
-        private static Action HoldTheLogWriter(LiteDatabase db)
+        internal static Action HoldTheLogWriter(LiteDatabase db)
         {
             var queue = Get(Get(Get(db, "_engine"), "_disk"), "Queue");
             const BindingFlags any = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
@@ -464,6 +473,131 @@ namespace VerifiedXCore.Tests
             Assert.True(_markAtTheEnd);
         }
 
+        // ── The seat of a caster ────────────────────────────────────────────────────────────────
+
+        private sealed class Static
+        {
+            private readonly FieldInfo _field;
+            public Static(string name) => _field = typeof(ValidatorService).GetField(name, BindingFlags.Static | BindingFlags.NonPublic)!;
+            public object? Value { get => _field.GetValue(null); set => _field.SetValue(null, value); }
+        }
+
+        private static readonly Static Registered = new("_processExitCasterDepartureRegistered");
+        private static readonly Static Announced = new("_departureAnnounced");
+
+        /// <summary>A signal is how a service is restarted: the peers keep the seat. Whoever exits by hand gives it up.</summary>
+        [Theory]
+        [InlineData("SIGTERM", 0)]
+        [InlineData("SIGINT", 0)]
+        [InlineData("SIGHUP", 0)]
+        [InlineData("SIGQUIT", 0)]
+        [InlineData("API exit", 1)]
+        [InlineData("exit command", 1)]
+        public async Task ACasterTellsItsPeersThatItLeaves_ButNotOnASignal(string way, int notices)
+        {
+            var sent = 0;
+            ValidatorService.BroadcastDeparture = () => { Assert.NotNull(Settings.GetSettings()); Interlocked.Increment(ref sent); return Task.CompletedTask; };
+            (Registered.Value, Announced.Value) = (true, 0);
+            Globals.IsBlockCaster = true;
+            await Leave(way);
+            await Ended();
+            await ValidatorService.AnnounceDepartureOnExitAsync();      // and once more, as the process ends
+            Assert.Equal(notices, sent);
+            Assert.True(_markAtTheEnd);
+        }
+
+        // ── The limit, and what is not taken back ───────────────────────────────────────────────
+
+        [Fact]
+        public void TheWholeWayOut_EndsBeforeAServiceManagerKillsIt() =>
+            Assert.True(NodeShutdown.HardLimit < TimeSpan.FromSeconds(85) && NodeShutdown.OwnProofsWait < NodeShutdown.Limit && WardenService.ChildClose < TimeSpan.FromSeconds(90));
+
+        /// <summary>Everything else on the way out runs on the thread pool, which may be what hangs.</summary>
+        [Fact]
+        public void WithTheThreadPoolBlocked_TheProcessEndsAtTheLimit_WithTheMarkUnset()
+        {
+            NodeShutdown.Limit = NodeShutdown.LastWrite = TimeSpan.FromMilliseconds(500);
+            var now = new TaskCompletionSource<int>();
+            NodeShutdown.EndProcessNow = code => { _filesAtTheEnd = CopyOfTheFiles(); now.TrySetResult(code); };
+            using var go = new ManualResetEventSlim();
+            ThreadPool.GetMinThreads(out var least, out _);
+            var blocked = 0;
+            for (var i = 0; i < least + 200; i++) ThreadPool.UnsafeQueueUserWorkItem(_ => { Interlocked.Increment(ref blocked); go.Wait(); }, null);
+            var code = -1;
+            var took = TimeSpan.Zero;
+            var caller = new Thread(() =>
+            {
+                SpinWait.SpinUntil(() => Volatile.Read(ref blocked) >= least, 10_000);
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                NodeShutdown.OnSignal(new PosixSignalContext(PosixSignal.SIGTERM));
+                if (now.Task.Wait(30_000)) code = now.Task.Result;
+                took = clock.Elapsed;
+            });
+            caller.Start();
+            caller.Join();
+            var normalEnd = _ended.Task.IsCompleted;
+            go.Set();
+            Assert.True(SpinWait.SpinUntil(() => _ended.Task.IsCompleted, 60_000));       // here the process goes on, and the rest ends too
+            Assert.Equal(0, code);
+            Assert.False(normalEnd);
+            Assert.InRange(took, TimeSpan.FromSeconds(2.5), TimeSpan.FromSeconds(8));
+            Assert.False(MarkedClean(_filesAtTheEnd));
+        }
+
+        [Fact]
+        public async Task OnceAnExitHasBegun_NothingStartsTheTimersAgain()
+        {
+            Globals.StopAllTimers = false;
+            using var work = NodeShutdown.BeginStateWork();
+            var leaving = NodeShutdown.ExitAsync(0, "test");
+            Assert.True(SpinWait.SpinUntil(() => Globals.StopAllTimers, 10_000));
+            Globals.StopAllTimers = false;                       // as a rollback does when it ends
+            Assert.True(Globals.StopAllTimers);
+            work!.Dispose();
+            await leaving;
+            await Ended();
+        }
+
+        [Fact]
+        public void AStoreWrittenToBetweenItsCheckpointAndItsClose_IsNotReportedClosed()
+        {
+            StoreCheckpoint.BeforeDisposeForTests = db => { if (ReferenceEquals(db, DbContext.DB_AccountStateTrei)) Pay(7M); };
+            var why = StoreCheckpoint.Close("state", DbContext.DB_AccountStateTrei);
+            StoreCheckpoint.BeforeDisposeForTests = null;
+            DbContext.DB_AccountStateTrei = StoreCheckpoint.Open(Path.Combine(GetPathUtility.GetDatabasePath(), DbContext.RSRV_DB_ASTATE_TREI));
+            Assert.Contains("written to while it closed", why);
+        }
+
+        /// <summary>
+        /// The node's start, a timer or a connection may still use the stores while the process ends (a stop may come while the
+        /// node starts). None of them fails, and what they committed before the mark is on disk with it.
+        /// </summary>
+        [Fact]
+        public async Task WhatStillUsesTheStoresAsTheNodeEnds_DoesNotFail_AndACommitBeforeTheMarkIsOnDisk()
+        {
+            NodeShutdown.BeforeTheMarkForTests = () => Pay(9M);
+            using var over = new CancellationTokenSource();
+            var uses = 0;
+            var user = Task.Factory.StartNew(() =>
+            {
+                while (!over.IsCancellationRequested)
+                {
+                    DbContext.DB_Mempool.GetCollection("used_at_the_end").Insert(new BsonDocument { ["n"] = uses });
+                    Assert.Equal(++uses, DbContext.DB_Mempool.GetCollection("used_at_the_end").Count());
+                    Thread.Sleep(5);
+                }
+            }, TaskCreationOptions.LongRunning);
+            Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref uses) > 3, 10_000));
+            await Leave("SIGTERM");
+            await Ended();
+            var then = Volatile.Read(ref uses);
+            Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref uses) > then + 3 || user.IsCompleted, 10_000));
+            over.Cancel();
+            await user;                                          // throws what it met
+            Assert.True(_markAtTheEnd);
+            Assert.Equal(9M, ReceivedIn(_filesAtTheEnd));
+        }
+
         // ── The mark ────────────────────────────────────────────────────────────────────────────
 
         private static bool MarkedCleanOnDiskNow()
@@ -538,6 +672,7 @@ namespace VerifiedXCore.Tests
             Assert.True(clock.Elapsed < TimeSpan.FromSeconds(20), $"an ordinary stop took {clock.Elapsed}");
 
             NodeShutdown.ResetForTests();
+            DbContext.CloseDB();
             DbContext.Initialize();
             var rec = Settings.GetSettings()!;
             Assert.True(rec.CorrectShutdown);

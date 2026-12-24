@@ -39,8 +39,9 @@ namespace VerifiedXCore.Tests
             ["DST/Chat.cs"] = 1,
             ["DST/DSTClient.cs"] = 8,
             ["DST/DSTMultiClient.cs"] = 5,
+            ["DST/DSTServer.cs"] = 1,
             ["DST/MessageService.cs"] = 1,
-            ["Data/AccountData.cs"] = 2,
+            ["Data/AccountData.cs"] = 1,
             ["Models/ConnectionHistory.cs"] = 1,
             ["Models/NodeInfo.cs"] = 1,
             ["Models/ReserveAccount.cs"] = 3,
@@ -66,7 +67,7 @@ namespace VerifiedXCore.Tests
             ["Services/MembershipHistorySwitch.cs"] = 1,
             ["Services/MonitorLoop.cs"] = 1,
             ["Services/MonitoringService.cs"] = 1,
-            ["Services/NodeShutdown.cs"] = 5, // the close itself: the exit, the close it waits for, the thread that closes the stores, a signal that asks for it, and a store that can no longer be relied on
+            ["Services/NodeShutdown.cs"] = 8, // the close itself: the exit, the close it waits for, the thread that closes the stores, a signal that asks for it, and a store that can no longer be relied on
             ["Services/PortCheckCacheService.cs"] = 1,
             ["Services/SeatNotices.cs"] = 1,
             ["Services/StartupService.cs"] = 8,

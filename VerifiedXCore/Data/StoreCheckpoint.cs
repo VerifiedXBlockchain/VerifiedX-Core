@@ -42,6 +42,8 @@ namespace VerifiedXCore.Data
 
         /// <summary>Test seam: runs once a store was seen idle, before its checkpoint.</summary>
         internal static Action<LiteDatabase>? BeforeCheckpointForTests;
+        /// <summary>Test seam: runs after a closing store's last checkpoint, before it is disposed.</summary>
+        internal static Action<LiteDatabase>? BeforeDisposeForTests;
 
         private sealed class Known
         {
@@ -55,7 +57,57 @@ namespace VerifiedXCore.Data
             public (long File, DateTime Since)? Stuck;
             public string LogPath => System.IO.Path.Combine(System.IO.Path.GetDirectoryName(Path!) ?? "", $"{System.IO.Path.GetFileNameWithoutExtension(Path)}-log{System.IO.Path.GetExtension(Path)}");
             public long LogFileBytes { get { var log = new FileInfo(LogPath); return log.Exists ? log.Length : 0; } }
+            public LogWriter? Writer;
         }
+
+        /// <summary>
+        /// A store's log writer, which LiteDB keeps to itself: a queue of pages and the task that empties it. Under the lock
+        /// the writer is started under, an ended task and an empty queue mean that every page of every commit made so far is
+        /// in the log file and flushed. The names are those of the LiteDB shipped with the node; a test holds them.
+        /// </summary>
+        private sealed class LogWriter
+        {
+            private const System.Reflection.BindingFlags Any = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic;
+            private readonly object _queue;
+            private readonly Func<Task?> _task;
+            private readonly Func<int> _length;
+
+            private LogWriter(object writer)
+            {
+                var type = writer.GetType();
+                var task = type.GetField("_task", Any)!;
+                var length = type.GetProperty("Length", Any)!;
+                _queue = type.GetField("_queue", Any)!.GetValue(writer)!;
+                _task = () => (Task?)task.GetValue(writer);
+                _length = () => (int)length.GetValue(writer)!;
+                _ = (_task(), _length());                             // not there: found out now, not at the first use
+            }
+
+            /// <summary>Null when this LiteDB is built otherwise.</summary>
+            public static LogWriter? Of(LiteDatabase db)
+            {
+                try
+                {
+                    var engine = typeof(LiteDatabase).GetField("_engine", Any)!.GetValue(db)!;
+                    var disk = engine.GetType().GetField("_disk", Any)!.GetValue(engine)!;
+                    return new LogWriter(disk.GetType().GetProperty("Queue", Any)!.GetValue(disk)!);
+                }
+                catch (Exception ex) when (ex is NullReferenceException or InvalidCastException or ArgumentNullException) { return null; }
+            }
+
+            /// <summary>True when every page is written, false while some are not. Throws what ended the writer, if anything did.</summary>
+            public bool AllWritten()
+            {
+                lock (_queue)
+                {
+                    var task = _task();
+                    if (task is { IsFaulted: true }) throw task.Exception!;
+                    return _length() == 0 && task is null or { IsCompleted: true };
+                }
+            }
+        }
+
+        private static LogWriter? WriterOf(LiteDatabase db, Known store) => store.Writer ??= LogWriter.Of(db);
 
         private static readonly ConditionalWeakTable<LiteDatabase, Known> Stores = new();
         private static Known Of(LiteDatabase db) => Stores.GetValue(db, _ => new Known());
@@ -66,10 +118,21 @@ namespace VerifiedXCore.Data
         /// Opens a store, with LiteDB's own checkpoints off before anything is written to it (index builds included). A file
         /// from a build that left them on is changed by the first open. A build that knows nothing of this can open the file
         /// again: it keeps the setting and reads the log.
+        ///
+        /// What the last run left in the log is put into the file before anything is read. LiteDB numbers its transactions from
+        /// one again after a checkpoint, while a commit that waited for that checkpoint keeps its old number: a log can hold two
+        /// of one number, and the index LiteDB builds from it then takes the older one's pages for the newest. A checkpoint does
+        /// not use that index, it copies the pages in the order they were written.
         /// </summary>
         internal static LiteDatabase Open(string path, BsonMapper? mapper = null)
         {
             var db = new LiteDatabase(new ConnectionString { Filename = path, Connection = ConnectionType.Direct, ReadOnly = false }, mapper);
+            try { db.Checkpoint(); }                                    // nothing to do for an empty log
+            catch (Exception ex)
+            {
+                try { db.Dispose(); } catch (Exception) { }             // the log stays as it was, for the next try
+                throw new IOException($"The last writes to {path} could not be put into it: {(ex.InnerException ?? ex).Message}", ex);
+            }
             Stores.Add(db, new Known { Path = path, Name = Path.GetFileName(path) });
             if (db.CheckpointSize != 0) db.CheckpointSize = 0;
             return db;
@@ -158,6 +221,36 @@ namespace VerifiedXCore.Data
                 }
                 return why;
             }
+        }
+
+        /// <summary>
+        /// Returns once every commit made to the store so far is on disk, in its log: the next open reads it from there.
+        /// It moves nothing and waits for no reader, only for the log writer. Null when they are there, or why that is not
+        /// known. It never throws.
+        /// </summary>
+        internal static string? OnDisk(LiteDatabase? db, TimeSpan? wait = null)
+        {
+            if (db == null) return "its store is not open";
+            var store = Of(db);
+            try
+            {
+                if (store.Lost) return "its store was closed";
+                if (WriterOf(db, store) is not { } writer) return Try(db, wait);
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                while (!writer.AllWritten())
+                {
+                    if (clock.Elapsed >= (wait ?? DurableWait)) return $"{store.Name} has not caught up with its writes";
+                    Thread.Sleep(1);
+                }
+                return null;
+            }
+            catch (AggregateException ex)
+            {
+                var why = (ex.InnerException ?? ex).Message;
+                WriterDied(store, why);
+                return why;
+            }
+            catch (Exception ex) { return ex.Message; }
         }
 
         /// <summary>As <see cref="Try(LiteDatabase, TimeSpan?)"/>, for a write nothing may go on without.</summary>
@@ -317,6 +410,7 @@ namespace VerifiedXCore.Data
             long logThen;
             try { logThen = Read(db).LogBytes; }                     // more than nothing when it holds a transaction that was rolled back
             catch (Exception ex) { return $"{name}: {ex.Message}"; }
+            BeforeDisposeForTests?.Invoke(db);
             for (var attempt = 1; ; attempt++)
             {
                 try { db.Dispose(); break; }

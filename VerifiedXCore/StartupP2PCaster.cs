@@ -43,6 +43,7 @@ namespace VerifiedXCore
                 return Task.CompletedTask;
             }));
             app.UseQuietCutOffBodies();
+            app.UseRequestGate(RequestGate.Side.Peers);
 
             //app.UseHttpsRedirection();
 

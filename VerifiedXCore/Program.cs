@@ -642,6 +642,7 @@ namespace VerifiedXCore
                                 }
                             }
                         }
+                        catch (KeyNotSavedException ex) { ConsoleWriterService.Output(ex.Message); }
                         catch (Exception ex)
                         {
                             //bad key
@@ -1131,15 +1132,24 @@ namespace VerifiedXCore
             if (!string.IsNullOrWhiteSpace(command))
             {
                 string commandResult = "";
-                if (command.Contains(","))
+                if (NodeShutdown.Begun)
                 {
-                    var splitCommand = command.Split(',');
-                    commandResult = await BaseCommand.ProcessCommand(splitCommand[0], splitCommand[1]);
+                    Console.WriteLine("The node is closing.");
+                    return;
                 }
-                else
+                try
                 {
-                    commandResult = await BaseCommand.ProcessCommand(command);
+                    if (command.Contains(","))
+                    {
+                        var splitCommand = command.Split(',');
+                        commandResult = await BaseCommand.ProcessCommand(splitCommand[0], splitCommand[1]);
+                    }
+                    else
+                    {
+                        commandResult = await BaseCommand.ProcessCommand(command);
+                    }
                 }
+                catch (KeyNotSavedException ex) { commandResult = $"{ex.Message} Do not use its address."; }
 
 
                 if (commandResult == "_EXIT")

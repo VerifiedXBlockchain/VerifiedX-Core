@@ -268,6 +268,18 @@ namespace VerifiedXCore.Models
 
         #endregion
 
+        /// <summary>
+        /// Saves an account whose key was just made or restored. Returns once it is on disk (<see cref="KeyRows"/>), and throws
+        /// when it is not. One that is there already gets the key wrapped under the new password.
+        /// </summary>
+        private static void SaveKey(ReserveAccount reserveAccount) => KeyRows.Save(DbContext.DB_Wallet, () =>
+        {
+            var db = DbContext.DB_Wallet.GetCollection<ReserveAccount>(DbContext.RSRV_RESERVE_ACCOUNTS);
+            if (db.FindOne(x => x.Address == reserveAccount.Address) is not { } there) { db.Insert(reserveAccount); return; }
+            reserveAccount.Id = there.Id;
+            if (!db.Update(reserveAccount)) throw new KeyNotSavedException("its row is gone.");
+        });
+
         #region Get Reserve Accounts List
         public static List<ReserveAccount>? GetReserveAccounts()
         {
@@ -490,14 +502,14 @@ namespace VerifiedXCore.Models
                     {
                         accountMade = true;
                         //save account here!
-                        SaveReserveAccount(rAccount);
+                        SaveKey(rAccount);
                     }
                     if(verify && verifyRecoAccount && rAccount.Address.StartsWith("xRBX") && skipSave)
                     {
                         accountMade = true;
                     }
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (ex is not KeyNotSavedException)
                 {
                     ErrorLogUtility.LogError($"Unknown Error: {ex.ToString()}", "ReserveAccount.CreateNewReserveAccount()");
                 }
@@ -588,7 +600,7 @@ namespace VerifiedXCore.Models
                         rAccount.IsNetworkProtected = accountStateTrei.RecoveryAccount != null ? true : false;
                     }
 
-                    SaveReserveAccount(rAccount);
+                    SaveKey(rAccount);
                 }
 
                 await AccountData.RestoreSmartContractsForAddress(rAccount.Address);
@@ -605,7 +617,7 @@ namespace VerifiedXCore.Models
                 }
                 
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is not KeyNotSavedException)
             {
                 //restore failed			
                 return null;	
@@ -693,7 +705,7 @@ namespace VerifiedXCore.Models
                         rAccount.LockedBalance = accountStateTrei.LockedBalance;
                     }
 
-                    SaveReserveAccount(rAccount);
+                    SaveKey(rAccount);
                 }
 
                 // NOTE: this previously queried the state trei for rAccount.Address BEFORE the
@@ -715,7 +727,7 @@ namespace VerifiedXCore.Models
                     }
                 }
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is not KeyNotSavedException)
             {
                 //restore failed				
                 Console.WriteLine("Account restore failed. Not a valid private key");

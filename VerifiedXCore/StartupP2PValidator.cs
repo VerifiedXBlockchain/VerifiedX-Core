@@ -1,4 +1,5 @@
-﻿using Microsoft.AspNetCore.Http.Connections;
+﻿using Microsoft.AspNetCore.SignalR;
+using Microsoft.AspNetCore.Http.Connections;
 using VerifiedXCore.Controllers;
 using VerifiedXCore.Nodes;
 using VerifiedXCore.P2P;
@@ -26,6 +27,7 @@ namespace VerifiedXCore
 
             services.AddSignalR(options =>
             {
+                options.AddFilter<RequestGate.HubCalls>();
                 options.KeepAliveInterval = TimeSpan.FromSeconds(15);
                 options.ClientTimeoutInterval = TimeSpan.FromSeconds(60);
                 options.MaximumReceiveMessageSize = 1179648;
@@ -77,6 +79,7 @@ namespace VerifiedXCore
                 return Task.CompletedTask;
             }));
             app.UseQuietCutOffBodies();
+            app.UseRequestGateForHubs();
 
             //app.UseHttpsRedirection();
 

@@ -728,7 +728,7 @@ namespace VerifiedXCore.Controllers
                     UnspentCommitments = new List<UnspentCommitment>(),
                     LastScannedBlock = 0
                 };
-                ShieldedWalletService.Upsert(row);
+                KeyRows.Save(PrivacyDbContext.GetPrivacyDb(), () => ShieldedWalletService.Upsert(row));
                 return Task.FromResult(Ok(new { Message = "Imported view-only wallet." }));
             }
             catch (Exception ex)

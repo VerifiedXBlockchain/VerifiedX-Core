@@ -78,7 +78,7 @@ namespace VerifiedXCore.Tests
                 Saved($"{rnd.Next():x8}{i:x4}", heights[rnd.Next(heights.Length)], states[rnd.Next(states.Length)], exit: rnd.Next(4) == 0);
             var rows = DbContext.DB_BtcAttest.GetCollection<VaultWithdrawalRow>(BtcAttestStore.Withdrawals);
             if (!indexed) Assert.True(rows.DropIndex(BtcAttestStore.WaitingSinceIndexName));
-            else Assert.Equal(BtcAttestStore.WaitingSinceIndexName, rows.Query().Where(DbQuery.Between(BtcAttestStore.WaitingSinceIndexExpression, 0L, 5L)).GetPlan()["index"]["name"].AsString);
+            else Assert.Equal(BtcAttestStore.WaitingSinceIndexName, rows.Query().Where(DbQuery.Between(BtcAttestStore.WaitingSinceIndexExpression, 0L, 5L)).PlanOf()["index"]["name"].AsString);
 
             var whole = Read(rule: false, page: 1);
             Assert.True(whole.Count > 100 && whole.Any(r => r.StartsWith("exit:")) && whole.Any(r => !r.StartsWith("exit:")));

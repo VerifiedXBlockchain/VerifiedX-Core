@@ -103,6 +103,10 @@ namespace VerifiedXCore.Bitcoin.Models
         #endregion
 
         #region Save Bitcoin Address
+        /// <summary>
+        /// False when it is there already, or may not be stored (encrypted wallet locked). True once the key is on disk; a save
+        /// that failed throws <see cref="VerifiedXCore.Data.KeyNotSavedException"/>.
+        /// </summary>
         public static bool SaveBitcoinAddress(BitcoinAccount btcAddr)
         {
             var bitcoin = GetBitcoin();
@@ -126,7 +130,7 @@ namespace VerifiedXCore.Bitcoin.Models
                         ErrorLogUtility.LogError($"Refused to store Bitcoin key for {btcAddr.Address}: wallet is encrypted and locked.", "BitcoinAccount.SaveBitcoinAddress()");
                         return false;
                     }
-                    bitcoin.InsertSafe(btcAddr);
+                    VerifiedXCore.Data.KeyRows.Save(VerifiedXCore.Data.DbContext.DB_Bitcoin, () => bitcoin.Insert(btcAddr)); // on disk, or it throws
                     return true;
                 }
             }

@@ -1,4 +1,5 @@
 ﻿using Microsoft.AspNetCore.Http.Features;
+using VerifiedXCore.Services;
 using VerifiedXCore.Models;
 using VerifiedXCore.Utilities;
 using System.Diagnostics;
@@ -26,6 +27,7 @@ namespace VerifiedXCore.Beacon
         }
         public void Configure(IApplicationBuilder app)
         {
+            app.UseRequestGate(RequestGate.Side.Peers);
             // Configure the request pipeline
             app.UseRouting();
 

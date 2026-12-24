@@ -8,29 +8,43 @@ namespace VerifiedXCore.Services
 {
     /// <summary>
     /// The one way out of a running node: the exit command, the API's exits, a signal, a restart after an update and the restart
-    /// for high CPU use all end here. The state is brought to rest first (a rollback or restore under way ends, the block being
-    /// applied is finished, none begins after it), then every store is closed with what it was given on disk, and only then is
-    /// the shutdown marked clean (<see cref="Settings.CorrectShutdown"/>). When that does not succeed within
-    /// <see cref="Limit"/> the node exits with the mark unset, and the next start restores a snapshot and replays, as after a
-    /// crash (StartupService.RunSettingChecks).
+    /// for high CPU use all end here. Nothing more is taken on (<see cref="RequestGate"/>) and the state is brought to rest (a
+    /// rollback or restore under way ends, the requests under way are answered, the block being applied is finished, none begins
+    /// after it), then every store has what it was given on disk, and only then is the shutdown marked clean
+    /// (<see cref="Settings.CorrectShutdown"/>). When that does not succeed within <see cref="Limit"/> the node exits with the
+    /// mark unset, and the next start restores a snapshot and replays, as after a crash (StartupService.RunSettingChecks).
     /// </summary>
     public static class NodeShutdown
     {
-        /// <summary>How long the state may take to come to rest and the stores to close, in all.</summary>
-        internal static TimeSpan Limit = TimeSpan.FromSeconds(120);
+        /// <summary>How long the way out may take from its first step to the last store on disk, the wait for its own proofs included.</summary>
+        internal static TimeSpan Limit = TimeSpan.FromSeconds(70);
+        /// <summary>What the last write, the mark, may take beyond that.</summary>
+        internal static TimeSpan LastWrite = TimeSpan.FromSeconds(10);
+        /// <summary>
+        /// When the process ends whatever hangs. Under 90 seconds, after which systemd kills a service that was asked to stop.
+        /// </summary>
+        internal static TimeSpan HardLimit => Limit + LastWrite + TimeSpan.FromSeconds(2);
+        /// <summary>How long the requests under way may take before their connections are cut.</summary>
+        internal static TimeSpan RequestPatience = TimeSpan.FromSeconds(10);
         /// <summary>How long a node that holds winning proofs of its own stays up for them before it begins to close.</summary>
         internal static TimeSpan OwnProofsWait = TimeSpan.FromSeconds(30);
         /// <summary>Test seam: how the process ends.</summary>
         internal static Action<int> EndProcess = Environment.Exit;
+        /// <summary>Test seam: how it ends at the hard limit, with nothing of its own run any more.</summary>
+        internal static Action<int> EndProcessNow = EndNow;
         /// <summary>Test seam: sets or clears the user's VFX-Restart variable, which has the next start wait for this process to end.</summary>
         internal static Action<string?> SetRestartVariable = value => Environment.SetEnvironmentVariable("VFX-Restart", value, EnvironmentVariableTarget.User);
         /// <summary>Test seam: runs once the state is at rest, before the first store is closed.</summary>
         internal static Action? BeforeStoresCloseForTests;
+        /// <summary>Test seam: runs once every store had its last checkpoint, before the mark.</summary>
+        internal static Action? BeforeTheMarkForTests;
 
         private static readonly object Gate = new();
         private static Task<bool>? _exit;
         private static Task<bool>? _closing;
         private static bool _stopping;
+        private static volatile bool _begun;
+        private static ManualResetEventSlim? _ended;
         private static int _stateWork;
         private static readonly AsyncLocal<StateWork?> WorkOfThisFlow = new();
         /// <summary>0: not decided; 1: the stores are closed and the mark is being written; 2: given up, the mark stays unset.</summary>
@@ -74,6 +88,9 @@ namespace VerifiedXCore.Services
         }
 
         internal static bool StateWorkUnderWay { get { lock (Gate) return _stateWork > 0; } }
+
+        /// <summary>An exit has begun, and nothing takes it back: the timers stay stopped (<see cref="Globals.StopAllTimers"/>).</summary>
+        internal static bool Begun => _begun;
 
         /// <summary>The node is on its way out: long work that can be taken up again later stops where it is.</summary>
         internal static bool Stopping { get { lock (Gate) return _stopping; } }
@@ -164,7 +181,7 @@ namespace VerifiedXCore.Services
             }
             ErrorLogUtility.LogError(why, "NodeShutdown.EndStateUnsure()");
             try { Console.WriteLine(why); } catch { } // the terminal may be gone
-            _ = Task.Run(() => ExitAsync(restartHelps ? 1 : StayDownCode, "a store can no longer be relied on"));
+            _ = LeaveAsync(restartHelps ? 1 : StayDownCode, "a store can no longer be relied on", null, keepSeat: false);
         }
 
         /// <summary>
@@ -173,7 +190,14 @@ namespace VerifiedXCore.Services
         /// <paramref name="restart"/> starts the next process, which waits for this one to end. It runs first, while nothing
         /// is closed yet: when it throws the node goes on, and this returns.
         /// </summary>
-        public static async Task ExitAsync(int code, string why, Action? restart = null)
+        public static Task ExitAsync(int code, string why, Action? restart = null)
+        {
+            RequestGate.NotWaitedFor();        // a request that asks for the exit waits for it, not the exit for the request
+            return LeaveAsync(code, why, restart, keepSeat: false);
+        }
+
+        /// <param name="keepSeat">A caster sends its peers no notice of its departure.</param>
+        private static async Task LeaveAsync(int code, string why, Action? restart, bool keepSeat)
         {
             while (true)
             {
@@ -182,48 +206,89 @@ namespace VerifiedXCore.Services
                 lock (Gate)
                 {
                     own = _exit == null;
-                    exit = _exit ??= Task.Run(() => ExitOnceAsync(code, why, restart));
+                    if (own) StartHardLimit(code);        // first, on a thread of its own: all else here needs the thread pool
+                    exit = _exit ??= Task.Run(() => ExitOnceAsync(code, why, restart, keepSeat));
                 }
                 if (await exit || own) return;        // a restart that could not begin was no exit: another caller's own is next
                 lock (Gate) if (ReferenceEquals(_exit, exit)) _exit = null;
             }
         }
 
-        private static async Task<bool> ExitOnceAsync(int code, string why, Action? restart)
+        /// <summary>Ends the process at the hard limit, unless the exit got there first or was called off.</summary>
+        private static void StartHardLimit(int code)
+        {
+            var ended = _ended = new ManualResetEventSlim();
+            var limit = HardLimit;
+            new Thread(() =>
+            {
+                if (ended.Wait(limit)) return;
+                Interlocked.CompareExchange(ref _verdict, 2, 0);                   // the mark is not written any more
+                var say = new Thread(() => NotClean($"it had not ended after {limit.TotalSeconds:0} s")) { IsBackground = true };
+                say.Start();
+                say.Join(1000);                                                     // the log may be what hangs
+                EndProcessNow(code);
+            }) { IsBackground = true, Name = "Limit of the shutdown" }.Start();
+        }
+
+        [DllImport("libc", EntryPoint = "_exit")] private static extern void ExitUnix(int code);
+        [DllImport("kernel32.dll")] private static extern bool TerminateProcess(IntPtr process, uint code);
+
+        /// <summary>Environment.Exit runs what is registered for the end of the process, which may hang on the same thing.</summary>
+        private static void EndNow(int code)
+        {
+            try
+            {
+                if (OperatingSystem.IsWindows()) TerminateProcess(Process.GetCurrentProcess().Handle, (uint)code);
+                else ExitUnix(code);
+            }
+            catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException) { }
+            Process.GetCurrentProcess().Kill();
+        }
+
+        private static async Task<bool> ExitOnceAsync(int code, string why, Action? restart, bool keepSeat)
         {
             try { restart?.Invoke(); }
             catch (Exception ex)
             {
                 ErrorLogUtility.LogError($"The next process could not be started ({ex.Message}); the node goes on.", "NodeShutdown.ExitAsync()");
                 try { Console.WriteLine($"The restart could not be started ({ex.Message}). The node goes on."); } catch { }
-                lock (Gate) _exit = null;
+                lock (Gate)
+                {
+                    _exit = null;
+                    _ended?.Set();
+                }
                 return false;
             }
-            await CloseAsync(why);
+            await CloseAsync(why, keepSeat);
             EndProcess(code);
+            _ended?.Set();
             return true;
         }
 
         /// <summary>
-        /// Brings the state to rest, closes every store and marks the shutdown clean. Whether it was: false leaves the mark
+        /// Brings the state to rest, puts every store on disk and marks the shutdown clean. Whether it was: false leaves the mark
         /// unset. Asked for again, it is the same close.
         /// </summary>
-        internal static Task<bool> CloseAsync(string why)
+        internal static Task<bool> CloseAsync(string why, bool keepSeat = false)
         {
-            lock (Gate) return _closing ??= Task.Run(() => CloseOnceAsync(why));
+            lock (Gate) return _closing ??= Task.Run(() => CloseOnceAsync(why, keepSeat));
         }
 
-        private static async Task<bool> CloseOnceAsync(string why)
+        private static async Task<bool> CloseOnceAsync(string why, bool keepSeat)
         {
+            var clock = Stopwatch.StartNew();
+            TimeSpan Left() => clock.Elapsed < Limit ? Limit - clock.Elapsed : TimeSpan.Zero;
             try
             {
                 LogUtility.Log($"Closing the node: {why}.", "NodeShutdown.CloseAsync()");
+                _begun = true;
                 Globals.StopAllTimers = true;
-                await ValidatorService.AnnounceDepartureOnExitAsync(); // signed with a key read from a store: before they close
-                await WaitForOwnProofsAsync();
-
-                var clock = Stopwatch.StartNew();
-                TimeSpan Left() => clock.Elapsed < Limit ? Limit - clock.Elapsed : TimeSpan.Zero;
+                RequestGate.Refuse(RequestGate.Side.Api);
+                if (keepSeat) ValidatorService.KeepSeatOnExit();
+                // Signed with a key read from a store, so before they close; its peers are not waited for longer than this.
+                else await Task.WhenAny(ValidatorService.AnnounceDepartureOnExitAsync(), Task.Delay(TimeSpan.FromSeconds(10)));
+                await WaitForOwnProofsAsync();                                // its peers still ask it for them
+                RequestGate.Refuse(RequestGate.Side.Peers);
 
                 lock (Gate) _stopping = true;
                 // A rebuild replays the whole chain: it is not waited for, and its own mark stops the next start on what it left.
@@ -234,6 +299,8 @@ namespace VerifiedXCore.Services
                     if (Left() == TimeSpan.Zero) return NotClean("a rollback or restore did not end in time");
                     await Task.Delay(50);
                 }
+                // What was asked before is answered, with what it saves saved.
+                if (!await RequestGate.WaitForThoseUnderWayAsync(RequestPatience, Left)) return NotClean("a request under way did not end in time");
                 // Held to the end of the process: the block under way is stored and applied in full, and no other begins.
                 if (!await BlockValidatorService.ValidateBlockSemaphore.WaitAsync(Left()))
                     return NotClean("the block being applied was not finished in time");
@@ -247,8 +314,8 @@ namespace VerifiedXCore.Services
                 if (await Task.WhenAny(stores, Task.Delay(Left())) != stores)
                 {
                     if (Interlocked.CompareExchange(ref _verdict, 2, 0) == 0) return NotClean("the stores did not close in time");
-                    // Every store is closed and the mark is on its way: the last write is given a moment.
-                    if (await Task.WhenAny(stores, Task.Delay(TimeSpan.FromSeconds(10))) != stores) return NotClean("the mark was not written in time");
+                    // Every store is on disk and the mark is on its way: the last write is given a moment.
+                    if (await Task.WhenAny(stores, Task.Delay(LastWrite)) != stores) return NotClean("the mark was not written in time");
                 }
                 var failed = await stores;
                 return failed == null ? true : NotClean(failed);
@@ -267,7 +334,15 @@ namespace VerifiedXCore.Services
             return false;
         }
 
-        /// <summary>Closes every store, the settings last with the clean mark written in them. Null when all went well, or why not.</summary>
+        /// <summary>
+        /// Puts everything on disk, store by store, the settings last with the clean mark written in them. Null when all went
+        /// well, or why not.
+        ///
+        /// The stores are not disposed: the process ends with them open. Parts of the node may still read or write one (its
+        /// start, when it is stopped that early; a timer), and a disposed store throws at them, which ended the process before
+        /// the mark was written, or loses their commit. A checkpoint leaves the file whole. A commit after it goes to the
+        /// store's log and nowhere else, and the next open takes from the log every transaction that is there in full.
+        /// </summary>
         private static string? CloseStores(TimeSpan wait)
         {
             if (DbContext.DB_Settings == null) return null;          // no store was opened yet
@@ -275,9 +350,13 @@ namespace VerifiedXCore.Services
             DbBackgroundWork.BeginClose(wait, out var inside);        // not ended: no unit of background work enters again
             if (inside > 0) return $"{inside} unit(s) of background work did not end";
 
-            string? failed = null;                                     // one that does not close does not keep the others open
-            foreach (var store in DbContext.Stores().Where(x => !ReferenceEquals(x.Db, DbContext.DB_Settings)))
-                if (StoreCheckpoint.Close(store.Name, store.Db) is { } why) failed ??= why;
+            string? failed = null;                                     // one that fails does not keep the others from the disk
+            var stores = DbContext.Stores().Where(x => !ReferenceEquals(x.Db, DbContext.DB_Settings)).ToList();
+            foreach (var store in stores)
+                if (StoreCheckpoint.Try(store.Db) is { } why) failed ??= $"{store.Name}: {why}";
+            BeforeTheMarkForTests?.Invoke();
+            foreach (var store in stores)                              // and what was committed to one while the others had their turn
+                if (failed == null && StoreCheckpoint.OnDisk(store.Db) is { } why) failed = $"{store.Name}: {why}";
             lock (Gate) failed = _unsure ?? failed;
             if (failed != null)
             {
@@ -289,7 +368,7 @@ namespace VerifiedXCore.Services
             if (Interlocked.CompareExchange(ref _verdict, 1, 0) != 0) return "the stores did not close in time";
             // A process that ends before its start was recorded leaves the mark of the run before it as it was.
             if (Settings.StartRecorded) Settings.MarkCleanShutdown();
-            return StoreCheckpoint.Close(nameof(DbContext.DB_Settings), DbContext.DB_Settings);
+            return StoreCheckpoint.Try(DbContext.DB_Settings) is { } unmarked ? $"{nameof(DbContext.DB_Settings)}: {unmarked}" : null;
         }
 
         private static async Task WaitForOwnProofsAsync()
@@ -306,21 +385,33 @@ namespace VerifiedXCore.Services
         /// A signal to end (a service manager's stop, Ctrl+C, a closed terminal) takes the same way out. Without this the web
         /// hosts' own handling swallows the first two: their servers stop and the process goes on until it is killed.
         /// Under the warden the exit code is the one that ends the warden too, as for the exit command.
+        ///
+        /// A caster sends no notice of its departure on a signal: that is how a machine or a service is restarted, and its
+        /// peers keep its seat as they did when it was killed. The exit command and the API's exits send one.
         /// </summary>
         public static void HandleSignals()
         {
-            foreach (var signal in new[] { PosixSignal.SIGTERM, PosixSignal.SIGINT, PosixSignal.SIGQUIT, PosixSignal.SIGHUP })
+            var signals = new List<PosixSignal> { PosixSignal.SIGTERM, PosixSignal.SIGINT, PosixSignal.SIGQUIT, PosixSignal.SIGHUP };
+            if (Globals.IsWardenMonitoring && !OperatingSystem.IsWindows()) signals.Add((PosixSignal)WardenRestartSignal);
+            foreach (var signal in signals)
             {
                 try { Signals.Add(PosixSignalRegistration.Create(signal, OnSignal)); }
                 catch (Exception ex) { LogUtility.Log($"{signal} is not handled on this system: {ex.Message}", "NodeShutdown.HandleSignals()"); }
             }
         }
 
+        /// <summary>
+        /// SIGUSR2, with which a warden ends a node that does not answer, to start it again: the exit code says so. Not SIGUSR1:
+        /// on macOS the .NET runtime sends that one to its own threads to halt them for a garbage collection.
+        /// </summary>
+        internal static readonly int WardenRestartSignal = OperatingSystem.IsMacOS() ? 31 : 12;
+
         internal static void OnSignal(PosixSignalContext context)
         {
             context.Cancel = true;
             var signal = context.Signal;
-            _ = Task.Run(() => ExitAsync(Globals.IsWardenMonitoring ? 99 : 0, $"{signal} received"));
+            if ((int)signal == WardenRestartSignal) { _ = LeaveAsync(1, "restart by the warden", null, keepSeat: true); return; }
+            _ = LeaveAsync(Globals.IsWardenMonitoring ? 99 : 0, $"{signal} received", null, keepSeat: true);
         }
 
         /// <summary>Tests: as before any exit was asked for. The block lock an exit took is given back.</summary>
@@ -330,11 +421,14 @@ namespace VerifiedXCore.Services
             {
                 (_exit, _closing, _unsure) = (null, null, null);
                 (_stopping, _sendsRefused, _sendsOver) = (false, false, false);
+                _begun = false;
+                _ended?.Set();
                 (_stateWork, _sendSteps) = (0, 0);
                 SendsBegun.Clear();
                 SendsBegunInOrder.Clear();
             }
             Volatile.Write(ref _verdict, 0);
+            RequestGate.ResetForTests();
             if (BlockValidatorService.ValidateBlockSemaphore.CurrentCount == 0) BlockValidatorService.ValidateBlockSemaphore.Release();
             DbBackgroundWork.ReopenForTests();
             Settings.StartRecorded = false;

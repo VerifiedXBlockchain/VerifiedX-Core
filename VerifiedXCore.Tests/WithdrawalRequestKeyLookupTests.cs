@@ -137,14 +137,14 @@ namespace VerifiedXCore.Tests
         [Fact]
         public void TheKeyIsReadThroughItsIndex_AndSoIsTheCheckThatEveryRowCarriesItsHash()
         {
-            var plan = Raw.Query().Where(LiteDB.Query.EQ("$.RequestKeyHash", new string('a', 64))).GetPlan();
+            var plan = Raw.Query().Where(LiteDB.Query.EQ("$.RequestKeyHash", new string('a', 64))).PlanOf();
             Assert.Equal("RequestKeyHash", plan["index"]["name"].AsString);
             Assert.StartsWith("INDEX SEEK", plan["index"]["mode"].AsString);
             Assert.False(plan.ContainsKey("filters")); // nothing left to check row by row: only the rows under the hash are read
 
             foreach (var ordered in new[] { Raw.Query().OrderBy("$.RequestKeyHashVersion"), Raw.Query().OrderByDescending("$.RequestKeyHashVersion") })
             {
-                var check = ordered.Select("$.RequestKeyHashVersion").Limit(1).GetPlan();
+                var check = ordered.Select("$.RequestKeyHashVersion").Limit(1).PlanOf();
                 Assert.Equal("RequestKeyHashVersion", check["index"]["name"].AsString);
                 Assert.False(check.ContainsKey("orderBy")); // the index gives the order: no row is sorted
             }
