@@ -1569,6 +1569,45 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The same stop, with the drop of the kept value failing as the stores are opened: the value is built whole all the same,
+        /// at the next checkpoint, and gives the commitment of the state the node has, the one a drop that worked gives.
+        /// </summary>
+        [Fact]
+        public void AStopThatLosesTheAccountsLastBlock_WhenTheKeptValueCannotBeDropped_IsStillBuiltWhole()
+        {
+            string Run(bool dropFails)
+            {
+                Checkpoint(Gate);
+                AccountStateTrei? before = null;
+                for (var b = 1; b <= 5; b++)
+                {
+                    var key = $"xA{b:D3}";
+                    if (b == 5) before = Account(key);
+                    At(Gate + b, () => { var a = Account(key); a.Balance += b; StateData.GetAccountStateTrei().UpdateSafe(a); });
+                    Start(Gate + b + 1);
+                }
+                StateData.GetAccountStateTrei().Update(before!);                                    // the lost commit
+                var tried = 0;
+                CheckpointAccumulator.DropKeptStepForTests = () => { tried++; if (dropFails) throw new IOException("the store refused the delete"); };
+                try
+                {
+                    DbContext.CloseDB();
+                    DbContext.Initialize();
+                }
+                finally { CheckpointAccumulator.DropKeptStepForTests = null; }
+                Assert.True(tried > 0);
+                var whole = CheckpointAccumulator.BuiltWholeForTests;
+                for (var b = 7; b <= 10; b++) Start(Gate + b);
+                var commitment = Checkpoint(Gate + 10).Commitment;
+                Assert.Equal(whole + 1, CheckpointAccumulator.BuiltWholeForTests);
+                return commitment;
+            }
+            var dropped = Run(dropFails: false);
+            Fresh();
+            Assert.Equal(dropped, Run(dropFails: true));
+        }
+
+        /// <summary>
         /// A large row the folds passed (Pending), then written again in the checkpoint's own block: the checkpoint takes its key in
         /// once, from the rows the folds left, not again from the Pending entry; without that write, from the entry.
         /// </summary>
@@ -1595,6 +1634,65 @@ namespace VerifiedXCore.Tests
             Checkpoint(Gate + 10);                                                               // the one built whole
             Assert.Equal(writtenAgain ? 0 : 1, CheckpointAccumulator.LaterTakenInForTests - taken);
             Assert.Equal(writtenAgain ? 1 : 0, CheckpointAccumulator.RowsListedForTests - listed);
+        }
+
+        /// <summary>
+        /// Pending large keys folded with spare budget: read in their order through the index, as many as the budget left can
+        /// take, not all of them; those not yet folded in the epoch first, the longest waiting first among them. 150 accounts
+        /// passed in one block, 150 in the next (no budget to spare in either), then an empty block folds some of the first
+        /// 150; those written again then wait behind the first block's others. The checkpoint is the one built whole.
+        /// </summary>
+        [Fact]
+        public void PendingLargeKeys_AreFoldedWithSpareBudget_InTheirOrder_ReadAsFarAsTheBudgetTakes()
+        {
+            CheckpointAccumulator.LargeRowWork = 1;
+            string Key(int i) => $"xQueue{i:D3}";
+            At(Gate - 40, () => StateData.GetAccountStateTrei().InsertBulkSafe(Enumerable.Range(0, 300).Select(i => new AccountStateTrei
+            {
+                Key = Key(i), Balance = 1M,
+                TokenAccounts = Enumerable.Range(0, 10).Select(t => TokenAccount.CreateTokenAccount($"uid-{t}", $"T{t}", $"T{t}", 1M, 0, Gate - 40)).ToList(),
+            }).ToList()));
+            Checkpoint(Gate);
+            void Pay(long height, IEnumerable<int> which) => At(height, () =>
+            {
+                foreach (var i in which) { var a = Account(Key(i)); a.Balance += 1M; StateData.GetAccountStateTrei().UpdateSafe(a); }
+            });
+            var later = DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.LaterCollection);
+            HashSet<string> InState(int state) => later.FindAll().Where(e => e["State"].AsInt32 == state).Select(e => e["Key"].AsString).ToHashSet();
+            var first = Enumerable.Range(0, 150).Select(Key).ToHashSet();
+
+            CheckpointAccumulator.FoldBudget = 150;                     // each row passed costs one: nothing to spare
+            Pay(Gate + 1, Enumerable.Range(0, 150));
+            Start(Gate + 2);
+            Pay(Gate + 2, Enumerable.Range(150, 150));
+            Start(Gate + 3);
+            Assert.Equal(300, InState(1).Count);                          // all Pending
+
+            CheckpointAccumulator.FoldBudget = 60;
+            var (chosen, folded) = (CheckpointAccumulator.RowsChosenFromForTests, CheckpointAccumulator.LaterFoldedForTests);
+            Start(Gate + 4);                                              // an empty block: all of it to spare
+            var foldedNow = InState(2);
+            Assert.Equal(foldedNow.Count, CheckpointAccumulator.LaterFoldedForTests - folded);
+            Assert.InRange(foldedNow.Count, 10, 60);
+            Assert.Subset(first, foldedNow);                              // the longest waiting first
+            Assert.InRange(CheckpointAccumulator.RowsChosenFromForTests - chosen, foldedNow.Count, 2 * (60 / 2 + 1));
+
+            CheckpointAccumulator.FoldBudget = foldedNow.Count;           // passed again, costing one each: nothing to spare
+            At(Gate + 5, () =>
+            {
+                foreach (var k in foldedNow) { var a = Account(k); a.Balance += 1M; StateData.GetAccountStateTrei().UpdateSafe(a); }
+            });
+            Start(Gate + 6);
+            Assert.True(foldedNow.SetEquals(InState(3)));                 // Pending again
+            CheckpointAccumulator.FoldBudget = 60;
+            Start(Gate + 7);
+            var foldedThen = InState(2);
+            Assert.NotEmpty(foldedThen);
+            Assert.Subset(first.Except(foldedNow).ToHashSet(), foldedThen);   // those not yet folded in the epoch first
+            Assert.True(foldedNow.SetEquals(InState(3)));
+
+            for (var b = 8; b <= 10; b++) Start(Gate + b);
+            Checkpoint(Gate + 10);
         }
 
         /// <summary>The start of a block whose fold does not run (as when its record was dropped): what it would fold is left behind.</summary>

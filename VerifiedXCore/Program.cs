@@ -523,8 +523,6 @@ namespace VerifiedXCore
             await VFXLogging.ClearElmah();
             StartupService.SetBlockHeight(); //sets current block height
             StartupService.SetLastBlock(); //puts last known block into memory
-            // The checkpoint set hash, built whole from the state on disk before this node judges, votes on or signs anything.
-            VerifiedXCore.Services.CheckpointAccumulator.BuildAtStart();
             // Heal an empty consensus-read withdrawal store from chain data (fire-and-forget;
             // merge-only and idempotent, so it is safe alongside live block processing).
             _ = VerifiedXCore.Bitcoin.Services.VBTCWithdrawalStoreRebuildService.MaybeAutoRebuildOnStartupAsync();
@@ -683,6 +681,10 @@ namespace VerifiedXCore
             }
 
             await StartupService.RunSettingChecks(skipStateSync);
+            // The checkpoint set hash, built whole from the state on disk before this node judges, votes on or signs anything:
+            // after the check of the last stop, which marks a state a crash may have left for a rebuild, so that none is built
+            // from that state and thrown away.
+            VerifiedXCore.Services.CheckpointAccumulator.BuildAtStart();
 
             //This is for consensus start.
 

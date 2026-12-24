@@ -131,7 +131,7 @@ namespace VerifiedXCore.Services
         {
             var collection = db.GetCollection(LaterCollection);
             var done = IndexedSources.GetOrCreateValue(db);
-            lock (done) { if (!done.Contains(LaterCollection)) { collection.EnsureIndex("State"); collection.EnsureIndex("Key"); done.Add(LaterCollection); } }
+            lock (done) { if (!done.Contains(LaterCollection)) { collection.EnsureIndex("State"); collection.EnsureIndex("Key"); collection.EnsureIndex("Queue"); done.Add(LaterCollection); } }
             return collection;
         }
 
@@ -145,6 +145,21 @@ namespace VerifiedXCore.Services
         /// <summary>Whether a later entry's row is among <paramref name="rows"/> (its key's, just read), and still larger than <see cref="LargeRowWork"/>.</summary>
         private static bool StillLarge(IReadOnlyList<BsonDocument> rows, BsonDocument entry) =>
             rows.Any(r => CheckpointCommitment.Canonical(r["_id"]) == CheckpointCommitment.Canonical(entry["RowId"]) && WorkOf(r) > LargeRowWork);
+
+        /// <summary>
+        /// A later entry with its place among the Pending ones (Queue, indexed), the order spare budget folds them in: those not yet
+        /// folded in the epoch first, then the longest waiting, then by a digest of the name (distinct, and ordered alike whatever
+        /// the store's collation). An entry not Pending has none.
+        /// </summary>
+        private static BsonDocument Queued(BsonDocument entry)
+        {
+            var state = entry["State"].AsInt32;
+            if (state is LaterState.Pending or LaterState.PendingAgain)
+                entry["Queue"] = (state == LaterState.Pending ? "0" : "1") + entry["Since"].AsInt64.ToString("D20", CultureInfo.InvariantCulture)
+                    + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(entry["_id"].AsString)), 0, 16);
+            else entry.Remove("Queue");
+            return entry;
+        }
 
         /// <summary>A later entry's state in the epoch: none yet (Idle), Pending, folded with budget left (Folded), or Pending after that.</summary>
         private static class LaterState
@@ -748,7 +763,7 @@ namespace VerifiedXCore.Services
                     // taken in another way read now); one Folded this epoch was still large then. Another waits, Idle.
                     var keep = !pending || StillLarge(rowsNow ?? RowsUnder(lcoll, ls.Tag, e["Key"]), e);
                     if (!keep) laterRows.Delete(e["_id"]);
-                    else { e["State"] = LaterState.Idle; e.Remove("Since"); laterRows.Update(e); }
+                    else { e["State"] = LaterState.Idle; e.Remove("Since"); laterRows.Update(Queued(e)); }
                     Wrote();
                 }
                 // The keys whose rows were removed (a contract's), each checked against the state now.
@@ -1204,14 +1219,21 @@ namespace VerifiedXCore.Services
                     if (r > 0 && exhausted[r - 1]) merged[^1] = new Region(merged[^1].From, cursors[r].To, cursors[r].Partial);
                     else merged.Add(cursors[r]);
                 }
-                // With budget left, Pending large keys not yet folded this epoch, in the order of their entries, while their rows'
-                // work stays within what is left (at least one). A key folded so and written again stays Pending for the checkpoint.
+                // With budget left, the Pending entries in their order (Queued), read through its index a page at a time: as many
+                // as what is left could fold were each row still large, the next page from after the last entry read, while budget
+                // is left. A key folded so and written again stays Pending for the checkpoint. Not those passed in this block.
                 var passedNow = passed.Select(p => LaterId(sources[p.Source].Tag, p.RowId, p.Key!)).ToHashSet(StringComparer.Ordinal);
-                var fromLater = spent < FoldBudget
-                    ? later.Find(BsonExpression.Create("State = @0 OR State = @1", LaterState.Pending, LaterState.PendingAgain)).Where(e => !passedNow.Contains(e["_id"].AsString))
-                        .OrderBy(e => e["State"].AsInt32 == LaterState.Pending ? 0 : 1).ThenBy(e => e.TryGetValue("Since", out var since) ? since.AsInt64 : 0L)
-                        .ThenBy(e => e["_id"].AsString, StringComparer.Ordinal).ToList()
-                    : new List<BsonDocument>();
+                var readAfter = "";
+                List<BsonDocument> NextPending()
+                {
+                    if (spent >= FoldBudget) return new List<BsonDocument>();
+                    var page = later.Query().Where(BsonExpression.Create("Queue > @0", readAfter)).OrderBy("Queue")
+                        .Limit((int)Math.Max(1, (FoldBudget - spent) / (LargeRowWork + 1) + 1)).ToList();
+                    RowsChosenFromForTests += page.Count;
+                    if (page.Count > 0) readAfter = page[^1]["Queue"].AsString;
+                    return page;
+                }
+                var fromLater = NextPending();
                 if (written.Count == 0 && passed.Count == 0 && fromLater.Count == 0 && Signature(merged) == before) return;
 
                 var num = last == null ? BigInteger.One : new BigInteger(last["Num"].AsBinary, isUnsigned: true, isBigEndian: false);
@@ -1282,7 +1304,7 @@ namespace VerifiedXCore.Services
                         var id = entry["_id"].AsString;
                         var was = later.FindById(id);
                         undo.Insert(new BsonDocument { ["Fold"] = seq, ["N"] = entries++, ["Coll"] = LaterCollection, ["Id"] = id, ["Old"] = was == null ? BsonValue.Null : was });
-                        later.Upsert(entry);
+                        later.Upsert(Queued(entry));
                     }
                     foreach (var (s, rowId, key) in passed)
                     {
@@ -1296,21 +1318,25 @@ namespace VerifiedXCore.Services
                             ["State"] = state == LaterState.Folded ? LaterState.PendingAgain : LaterState.Pending, ["Since"] = height,
                         });
                     }
-                    foreach (var e in fromLater)
+                    for (var page = fromLater; page.Count > 0; page = NextPending())
                     {
-                        if (spent >= FoldBudget) break;
-                        var s = sources.FindIndex(x => x.Tag == e["Tag"].AsString);
-                        if (s < 0) continue;
-                        if (!byTag.TryGetValue(s, out var src))
+                        foreach (var e in page)
                         {
-                            var sdb = sources[s].Db()!;
-                            byTag[s] = src = (Source(sdb, sources[s].Coll, sources[s].Tag), CheckpointCommitment.DefaultFields(sources[s].Tag, sdb));
+                            if (spent >= FoldBudget) break;
+                            if (passedNow.Contains(e["_id"].AsString)) continue;
+                            var s = sources.FindIndex(x => x.Tag == e["Tag"].AsString);
+                            if (s < 0) continue;
+                            if (!byTag.TryGetValue(s, out var src))
+                            {
+                                var sdb = sources[s].Db()!;
+                                byTag[s] = src = (Source(sdb, sources[s].Coll, sources[s].Tag), CheckpointCommitment.DefaultFields(sources[s].Tag, sdb));
+                            }
+                            spent += Fold(sources[s].Tag, src.Coll, e["Key"], src.Defaults);
+                            LaterFoldedForTests++;
+                            // An entry whose row is gone, or is no longer large, is dropped; another is Folded this epoch.
+                            if (StillLarge(lastRows, e)) Note(new BsonDocument(e.ToDictionary(x => x.Key, x => x.Value)) { ["State"] = LaterState.Folded });
+                            else Drop(e["_id"].AsString);
                         }
-                        spent += Fold(sources[s].Tag, src.Coll, e["Key"], src.Defaults);
-                        LaterFoldedForTests++;
-                        // An entry whose row is gone, or is no longer large, is dropped; another is Folded this epoch.
-                        if (StillLarge(lastRows, e)) Note(new BsonDocument(e.ToDictionary(x => x.Key, x => x.Value)) { ["State"] = LaterState.Folded });
-                        else Drop(e["_id"].AsString);
                     }
                     var to = merged[0].To;
                     var stop = merged[0].Partial;
@@ -1375,7 +1401,10 @@ namespace VerifiedXCore.Services
         internal static long BuiltWholeForTests;
 
         private static (LiteDatabase? Db, long Through) _through = (null, -2);
-        /// <summary>Set when the state was taken back and the kept value could not be dropped: built whole at the next checkpoint.</summary>
+        /// <summary>
+        /// Set when the kept value is not to be used: the stores were opened (until a whole build), or the state was taken back
+        /// and the value could not be dropped. The next checkpoint, or the node's start, builds it whole.
+        /// </summary>
         private static volatile bool _rebuildNext;
 
         /// <summary>
@@ -1473,6 +1502,8 @@ namespace VerifiedXCore.Services
             }
         }
 
+        /// <summary>Test seam: runs as the stores are opened, just before the kept value is dropped.</summary>
+        internal static Action? DropKeptStepForTests;
         /// <summary>Test seam: the times the value was built at a node's start.</summary>
         internal static long BuiltAtStartForTests;
 
@@ -1484,14 +1515,17 @@ namespace VerifiedXCore.Services
         /// </summary>
         public static void EnsureIndexes(LiteDatabase db)
         {
+            // The value kept from before the stores were opened is not trusted: a store's commit returns while its pages are
+            // still queued in memory, so after a stop the accounts may have lost a block that a fold kept in the attestation
+            // store had hashed, and the kept value would then hold a state the node no longer has. It is built whole from the
+            // state as it is, at the node's start (BuildAtStart) or else at the next checkpoint: marked so before the kept
+            // value is dropped, and cleared only by a whole build, so a drop that fails changes nothing.
+            _rebuildNext = true;
             Elements(db).EnsureIndex("Bucket");
             try
             {
                 UndoEntries(db);
-                // The value kept from before the stores were opened is not trusted: a store's commit returns while its pages are
-                // still queued in memory, so after a stop the accounts may have lost a block that a fold kept in the attestation
-                // store had hashed, and the kept value would then hold a state the node no longer has. It is built whole from the
-                // state as it is, at the node's start (BuildAtStart) or else at the next checkpoint.
+                DropKeptStepForTests?.Invoke();
                 Meta(db).Delete(1);
                 foreach (var (tag, source, coll) in KeptSources)
                     if (source() is { } sdb) Source(sdb, coll, tag);
