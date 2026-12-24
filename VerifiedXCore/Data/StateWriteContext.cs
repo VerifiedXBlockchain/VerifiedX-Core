@@ -40,14 +40,37 @@ namespace VerifiedXCore.Data
             public void Dispose() => Interlocked.Exchange(ref _currentHeight, _before);
         }
 
-        /// <summary>Height to stamp on a state record being written right now.</summary>
+        /// <summary>
+        /// Height to stamp on a state record being written right now. Every write of the chain's state is made with a height
+        /// set: by UpdateTreis for the block being applied, by a settlement for the block it settles after (WritingAt), by
+        /// rollback paths. A write with none set falls back to the block after the one this node has loaded, which on a
+        /// replay (a rebuild at startup, a restore) is not the block being applied: a row stamped below where the checkpoint's
+        /// set hash reads is missed, by a node whose fold had read the row before and not by one whose fold had not. Such a
+        /// write is reported (<see cref="UnstampedWrites"/>, a logged error; tests fail on it), not refused.
+        /// </summary>
         public static long StampHeight
         {
             get
             {
                 var h = Interlocked.Read(ref _currentHeight);
-                return h != Unset ? h : Globals.LastBlock.Height + 1;
+                if (h != Unset) return h;
+                NoteUnstamped();
+                return Globals.LastBlock.Height + 1;
             }
+        }
+
+        /// <summary>The state writes made with no height set (see <see cref="StampHeight"/>).</summary>
+        public static long UnstampedWrites => Interlocked.Read(ref _unstamped);
+        private static long _unstamped;
+
+        /// <summary>Test seam: runs at each state write made with no height set (a test that sets it to throw fails on one).</summary>
+        internal static Action? UnstampedWriteForTests;
+
+        private static void NoteUnstamped()
+        {
+            Interlocked.Increment(ref _unstamped);
+            UnstampedWriteForTests?.Invoke();
+            Utilities.ErrorLogUtility.LogError($"A state row was written with no block height set; stamped {Globals.LastBlock.Height + 1}, the block after this node's last. {Environment.StackTrace}", "StateWriteContext.StampHeight");
         }
 
         private static long _settlingAfter = Unset;
