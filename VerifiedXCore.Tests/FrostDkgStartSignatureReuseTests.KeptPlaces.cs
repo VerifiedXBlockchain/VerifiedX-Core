@@ -1267,7 +1267,7 @@ namespace VerifiedXCore.Tests
             var first = At(its, former.Sign, 0);
             for (var i = 0; i < itsCount; i++)
                 Assert.Equal(HttpStatusCode.OK, (await SendFrom(server, ForwardedFrom, "POST", "/frost/dkg/abort", body: i == 0 ? first : At(its, former.Sign, i))).Status);
-            Assert.Equal(HttpStatusCode.TooManyRequests, (await SendFrom(server, ForwardedFrom, "POST", "/frost/dkg/abort", body: At(its, former.Sign, itsCount))).Status);
+            Assert.Equal(HttpStatusCode.Forbidden, (await SendFrom(server, ForwardedFrom, "POST", "/frost/dkg/abort", body: At(its, former.Sign, itsCount))).Status);
             // While the ceremony is under way a copy of a message is known by the count it was made in, and not checked again.
             if (!finished) Assert.Equal(HttpStatusCode.OK, (await SendFrom(server, ForwardedFrom, "POST", "/frost/dkg/abort", body: first)).Status);
             Assert.Equal(HttpStatusCode.OK, (await SendFrom(server, ForwardedFrom, "POST", "/frost/dkg/abort", body: At(another, anotherFormer.Sign, 0))).Status);
@@ -1306,6 +1306,35 @@ namespace VerifiedXCore.Tests
             Assert.Equal(openedByAFormerOne ? HttpStatusCode.OK : HttpStatusCode.TooManyRequests, (await Abort(server, AbortOf(start, sign))).Status);
             Assert.Equal(openedByAFormerOne, session.IsAborted);
             Assert.Equal((0, 0), (FrostSignatureChecks.FailedForTests("own:" + StartedFrom), FrostSignatureChecks.FailedForTests("net:" + RemoteIp.Group(IPAddress.Parse(StartedFrom)))));
+        }
+
+        /// <summary>
+        /// A former coordinator opened the id of a creation that another one coordinates, and used its own count. The coordinator, whose start is
+        /// refused as used, gives it up: that is refused once and for all, so that it is not sent again and charged to its address each time, and
+        /// its next start is taken.
+        /// </summary>
+        [Fact]
+        public async Task ACoordinatorsWord_IsNotAskedForAgain_WhereAFormerOneOpenedTheIdAndHasNoChecksLeft()
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            var owner = Signers[3];
+            using var room = new FewPlaces(owner.Address);
+            var (start, sign) = NextStart(true, owner);
+            start.Network = VerifiedXCore.Services.ConsensusMessageFormatter.NetworkName;
+            var (its, former) = AFormersStart(start, owner);
+            Assert.Equal(HttpStatusCode.OK, (await TryStart(server, ForwardedFrom, its)).Status);
+            Assert.Equal(HttpStatusCode.TooManyRequests, (await TryStart(server, StartedFrom, start)).Status);
+            var (now, asks) = (TimeUtil.GetTime(), 0);
+            while ((await SendFrom(server, ForwardedFrom, "GET", $"/frost/dkg/result/{its.SessionId}", FreshResultReadBy(former.Address, former.Sign, its.SessionId, now - asks))).Status != HttpStatusCode.TooManyRequests)
+                Assert.True(++asks <= FrostSignatureChecks.ChecksPerSessionSignerAMinute);
+            // As the coordinator sends it (SendRetryingBusy): three times at most, and again only where the validator is busy.
+            var sent = 0;
+            while (++sent < 3 && (await Abort(server, AbortOf(start, sign))).Status is HttpStatusCode.TooManyRequests or HttpStatusCode.ServiceUnavailable) { }
+            Assert.Equal((1, 1), (sent, FrostSignatureChecks.FailedForTests("net:" + RemoteIp.Group(IPAddress.Parse(StartedFrom)))));
+            var (status, body) = await TryStart(server, StartedFrom, NextStart(true, owner).Start);
+            Assert.True(status == HttpStatusCode.OK, body);
         }
 
         /// <summary>

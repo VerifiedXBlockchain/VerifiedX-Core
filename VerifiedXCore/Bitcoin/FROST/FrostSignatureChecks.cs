@@ -482,7 +482,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                 GiveBack(taken);
             }
             if (!failed) Release(reserved); // none was checked
-            reason = used ? Busy : refusal;
+            // Busy, which its sender answers with the same message again, only where nothing is charged for it.
+            reason = used && !failed ? Busy : refusal;
             return false;
         }
 
