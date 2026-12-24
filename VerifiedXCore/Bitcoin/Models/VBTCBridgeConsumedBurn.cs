@@ -23,6 +23,7 @@ namespace VerifiedXCore.Bitcoin.Models
         public long LastModifiedHeight { get; set; }
 
         public const string CollectionName = "rsrv_vbtc_bridge_consumed_burns";
+        internal const string BurnField = nameof(BaseBurnTxHash);
 
         public static ILiteCollection<VBTCBridgeConsumedBurn> GetCollection()
         {
@@ -63,34 +64,26 @@ namespace VerifiedXCore.Bitcoin.Models
         {
             var n = Normalize(hash);
             if (n.Length == 0) return false;
-            var c = GetCollection();
-            if (c.FindOne(x => x.BaseBurnTxHash == n) != null) return true;
-            var colon = n.IndexOf(':');
-            if (colon >= 0)
-            {
-                var bare = n[..colon];
-                return c.FindOne(x => x.BaseBurnTxHash == bare) != null;
-            }
-            var positioned = n + ":";
-            return c.Exists(x => x.BaseBurnTxHash.StartsWith(positioned));
+            return BridgeBurnIndex.RecordsNaming(GetCollection(), BurnField, n).Any(x => Overlaps(Normalize(x.BaseBurnTxHash), n));
         }
 
         /// <summary>
         /// True if this burn hash has been redeemed by ANY bridge path: the consumed registry,
-        /// an EXIT_TO_BTC record, or a lock finalized with this ExitBurnTxHash.
+        /// an EXIT_TO_BTC record, or a lock finalized with this ExitBurnTxHash. Each store keeps its records for good and is read
+        /// through <see cref="BridgeBurnIndex"/>: the records of other burns are not loaded, however many there are.
         /// </summary>
         public static bool IsBurnUsedAnywhere(string? hash)
         {
             var n = Normalize(hash);
             if (n.Length == 0 || DbContext.DB_VBTCWithdrawalRequests == null) return false; // no store at all holds nothing
             if (IsConsumed(n)) return true;
-            // A store that cannot be read throws (NodeStateFaultException.OnRead): "unused" is an answer only from stores read in full.
+            // A store that cannot be read throws (NodeStateFaultException.OnRead): "unused" is an answer only from look-ups that ran to their end.
             // A FAILED exit restored its locks and paid nothing: the burn is still redeemable.
-            if (NodeStateFaultException.OnRead("the bridge exit records", () => VBTCBridgeBtcExitState.GetCollection().FindAll().Any(x => Overlaps(Normalize(x.BaseBurnTxHash), n) && !x.IsFailedRecord)))
+            if (NodeStateFaultException.OnRead("the bridge exit records", () => BridgeBurnIndex.RecordsNaming(VBTCBridgeBtcExitState.GetCollection(), VBTCBridgeBtcExitState.BurnField, n)
+                    .Any(x => Overlaps(Normalize(x.BaseBurnTxHash), n) && !x.IsFailedRecord)))
                 return true;
-            // Only the locks an exit drew (a non-empty ExitBurnTxHash, read from its index): a lock never drawn, a holder's
-            // one-satoshi ones included, cannot match, and reading them all made every exit's check grow with the bridge.
-            if (NodeStateFaultException.OnRead("the bridge locks", () => VBTCBridgeLockState.GetCollection().Find(LiteDB.Query.GT(nameof(VBTCBridgeLockState.ExitBurnTxHash), ""))
+            // A lock never drawn (no ExitBurnTxHash), a holder's one-satoshi ones included, cannot match and is not read.
+            if (NodeStateFaultException.OnRead("the bridge locks", () => BridgeBurnIndex.RecordsNaming(VBTCBridgeLockState.GetCollection(), VBTCBridgeLockState.BurnField, n)
                     .Any(x => !string.IsNullOrEmpty(x.ExitBurnTxHash) && Overlaps(Normalize(x.ExitBurnTxHash), n))))
                 return true;
             return false;
@@ -107,9 +100,8 @@ namespace VerifiedXCore.Bitcoin.Models
         /// For each of <paramref name="hashes"/> the chain holds as redeemed (<see cref="IsBurnUsedAnywhere"/>), the VFX block
         /// that holds it: the highest height among the records that hold it, each the higher of its own block and its write
         /// height, so at or above the block that put it in its current state. A redemption removed and mined again in a later
-        /// block reads at the later one. The exit records and the drawn locks are read once for all of them, the redeemed burns
-        /// by their index. Keyed by each hash as given; one the chain holds no redemption of is absent. A store that cannot be
-        /// read throws.
+        /// block reads at the later one. Each store is asked once for all of them, through <see cref="BridgeBurnIndex"/>. Keyed by
+        /// each hash as given; one the chain holds no redemption of is absent. A store that cannot be read throws.
         /// </summary>
         public static Dictionary<string, long> RedeemedAtHeights(IEnumerable<string> hashes)
         {
@@ -131,30 +123,24 @@ namespace VerifiedXCore.Bitcoin.Models
                 return colon >= 0 ? named.Concat(byId[r[..colon]]) : named;
             }
 
+            var asked = ids.Select(x => x.N).Distinct(StringComparer.Ordinal).ToArray();
             NodeStateFaultException.OnRead("the record of redeemed burns", () =>
             {
-                var c = GetCollection();
-                foreach (var (id, n) in ids)
-                {
-                    var colon = n.IndexOf(':');
-                    var bare = colon >= 0 ? n[..colon] : null;
-                    var positioned = n + ":";
-                    foreach (var x in c.Find(x => x.BaseBurnTxHash == n)
-                                 .Concat(bare != null ? c.Find(x => x.BaseBurnTxHash == bare) : c.Find(x => x.BaseBurnTxHash.StartsWith(positioned))))
+                foreach (var x in BridgeBurnIndex.RecordsNaming(GetCollection(), BurnField, asked))
+                    foreach (var id in Named(x.BaseBurnTxHash))
                         Take(id, Math.Max(x.BlockHeight, x.LastModifiedHeight));
-                }
                 return true;
             });
             NodeStateFaultException.OnRead("the bridge exit records", () =>
             {
-                foreach (var x in VBTCBridgeBtcExitState.GetCollection().FindAll().Where(x => !x.IsFailedRecord))
+                foreach (var x in BridgeBurnIndex.RecordsNaming(VBTCBridgeBtcExitState.GetCollection(), VBTCBridgeBtcExitState.BurnField, asked).Where(x => !x.IsFailedRecord))
                     foreach (var id in Named(x.BaseBurnTxHash))
                         Take(id, Math.Max(x.ExitVfxHeight, x.LastModifiedHeight));
                 return true;
             });
             NodeStateFaultException.OnRead("the bridge locks", () =>
             {
-                foreach (var x in VBTCBridgeLockState.GetCollection().Find(LiteDB.Query.GT(nameof(VBTCBridgeLockState.ExitBurnTxHash), ""))
+                foreach (var x in BridgeBurnIndex.RecordsNaming(VBTCBridgeLockState.GetCollection(), VBTCBridgeLockState.BurnField, asked)
                              .Where(x => !string.IsNullOrEmpty(x.ExitBurnTxHash)))
                     foreach (var id in Named(x.ExitBurnTxHash!))
                         Take(id, x.LastModifiedHeight);

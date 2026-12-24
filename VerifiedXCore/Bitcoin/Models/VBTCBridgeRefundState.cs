@@ -29,6 +29,8 @@ namespace VerifiedXCore.Bitcoin.Models
         public long LastModifiedHeight { get; set; }
 
         public const string CollectionName = "rsrv_vbtc_bridge_refunds";
+        /// <summary>The refund of a whole burn has the burn's id as its own (<see cref="RefundId"/>).</summary>
+        internal const string BurnField = "_id";
 
         /// <summary>The refund of a burn VFX cannot pay at all: it is below the smallest part a vault pays in an exit.</summary>
         public const string BelowSmallestExitReason = "BELOW_SMALLEST_EXIT";
@@ -96,7 +98,7 @@ namespace VerifiedXCore.Bitcoin.Models
         {
             var n = VBTCBridgeConsumedBurn.Normalize(burnId);
             if (n.Length == 0 || DbContext.DB_VBTCWithdrawalRequests == null) return false; // no store at all holds nothing
-            return NodeStateFaultException.OnRead("the bridge refund records", () => GetCollection().FindAll().Any(r => r.RefundId == r.BaseBurnTxHash && VBTCBridgeConsumedBurn.Overlaps(VBTCBridgeConsumedBurn.Normalize(r.BaseBurnTxHash), n)));
+            return NodeStateFaultException.OnRead("the bridge refund records", () => OfWholeBurn(n).Any());
         }
 
         /// <summary>
@@ -107,11 +109,15 @@ namespace VerifiedXCore.Bitcoin.Models
         {
             var n = VBTCBridgeConsumedBurn.Normalize(burnId);
             if (n.Length == 0 || DbContext.DB_VBTCWithdrawalRequests == null) return null;
-            var heights = NodeStateFaultException.OnRead("the bridge refund records", () => GetCollection().FindAll()
-                .Where(r => r.RefundId == r.BaseBurnTxHash && VBTCBridgeConsumedBurn.Overlaps(VBTCBridgeConsumedBurn.Normalize(r.BaseBurnTxHash), n))
+            var heights = NodeStateFaultException.OnRead("the bridge refund records", () => OfWholeBurn(n)
                 .Select(r => Math.Max(r.VfxHeight, r.LastModifiedHeight)).ToList());
             return heights.Count == 0 ? null : heights.Max();
         }
+
+        /// <summary>The refunds of the whole burn <paramref name="n"/> (normalized), read through <see cref="BridgeBurnIndex"/>: refunds are kept for good, and other burns' are not loaded.</summary>
+        private static IEnumerable<VBTCBridgeRefundState> OfWholeBurn(string n) =>
+            BridgeBurnIndex.RecordsNaming(GetCollection(), BurnField, n)
+                .Where(r => r.RefundId == r.BaseBurnTxHash && VBTCBridgeConsumedBurn.Overlaps(VBTCBridgeConsumedBurn.Normalize(r.BaseBurnTxHash), n));
 
         /// <summary>Records the refund unless one is recorded under its id. A storage fault stops the node as a failed apply.</summary>
         public static bool TryInsert(VBTCBridgeRefundState refund)
