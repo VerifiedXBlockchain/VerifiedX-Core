@@ -16,6 +16,10 @@ namespace VerifiedXCore.Trillium
 		private Compilation _previous;
 		/// <summary>The compile work of the submissions <see cref="_previous"/> holds (counted only within a ContractReadBudget).</summary>
 		private long _compiledWork;
+		/// <summary>What that leaves out of compiling them (LedgerIntegrityRules.CodeMeasure): their nodes and names, the names they declare, and how many they are.</summary>
+		private (long Unmeasured, long Names, long Declared, int Submissions) _compiledRest;
+		/// <summary>How much the body's own built-ins work text over (CodeMeasure.TextWeight): its functions, which later submissions call, can.</summary>
+		private int _bodyTextWeight;
 		private bool _showTree;
 		private bool _showProgram;
 		private readonly Dictionary<VariableSymbol, object> _variables = new Dictionary<VariableSymbol, object>();
@@ -63,6 +67,7 @@ namespace VerifiedXCore.Trillium
 		{
 			_previous = null;
 			_compiledWork = 0;
+			_compiledRest = default;
 			_variables.Clear();
 			ClearSubmissions();
 		}
@@ -175,10 +180,27 @@ namespace VerifiedXCore.Trillium
 			// Within the contract-body rules every run of the read is counted together: this run compiles every earlier
 			// submission again with its own.
 			var budget = ContractReadBudget.Active;
-			var compileWork = budget == null ? 0L : VerifiedXCore.Services.LedgerIntegrityRules.ContractCompileCost(syntaxTree.Root).Work
+			var code = default(VerifiedXCore.Services.LedgerIntegrityRules.CodeMeasure);
+			var compileWork = budget == null ? 0L : VerifiedXCore.Services.LedgerIntegrityRules.ContractCompileCost(syntaxTree.Root, out code).Work
 				+ (_previous == null ? budget.TakeBodyCompileWork() : 0); // the body is the first submission
-			var result = compilation.Evaluate(_variables, ContractRunLimits.For(VerifiedXCore.Services.ContractClock.BlockHeight, budget, _compiledWork + compileWork));
-			budget?.AfterRun(result);
+			// Whether the run can call a built-in that works each character of a text over: itself, or through the body's functions.
+			var ownWeight = code.TextWeight;
+			if (_previous == null) _bodyTextWeight = ownWeight;
+			var textWeight = Math.Max(ownWeight, _bodyTextWeight);
+			// This run's compile goes through every node and name again, and declares every name again for each submission: 256 characters a unit.
+			var rest = (Unmeasured: _compiledRest.Unmeasured + code.Unmeasured, Names: _compiledRest.Names + code.Names, Declared: _compiledRest.Declared + code.Declared, Submissions: _compiledRest.Submissions + 1);
+			var uncompiled = rest.Unmeasured + (rest.Names + rest.Declared * rest.Submissions) / 256;
+			EvaluationResult result;
+			EvaluationResult Run() => compilation.Evaluate(_variables, ContractRunLimits.For(VerifiedXCore.Services.ContractClock.BlockHeight, budget, _compiledWork + compileWork, uncompiled, textWeight));
+			try { result = ForTheOperator ? Run() : ContractOutput.Quietly(Run); }
+			catch
+			{
+				// The node's own getProperties(X) reads no more than the longest text it can name; anything else, up to its limit.
+				var most = ownWeight > _bodyTextWeight ? _variables.Values.Select(v => (long)((v as string)?.Length ?? 0)).DefaultIfEmpty().Max() : long.MaxValue;
+				budget?.AfterFailedRun(_compiledWork + compileWork, most, textWeight);
+				throw;
+			}
+			budget?.AfterRun(result, textWeight);
 
 			if (!result.Diagnostics.Any())
 			{
@@ -194,6 +216,7 @@ namespace VerifiedXCore.Trillium
 				}
 				_previous = compilation;
 				_compiledWork += compileWork;
+				_compiledRest = rest;
 
 				//SaveSubmission(text);
 			}

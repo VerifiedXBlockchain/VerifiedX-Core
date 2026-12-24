@@ -77,7 +77,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 string name = "", description = "";
                 try
                 {
-                    var sc = SmartContractMain.GenerateSmartContractInMemory(state.ContractData);
+                    var sc = SmartContractMain.ReadStored(state);
                     var raw = sc?.Features?.FirstOrDefault(f => f != null && f.FeatureName == FeatureName.TokenizationV2)?.FeatureFeatures;
                     feature = raw as TokenizationV2Feature ?? (raw == null ? null : JsonConvert.DeserializeObject<TokenizationV2Feature>(raw.ToString() ?? ""));
                     name = sc?.Name ?? "";
@@ -85,7 +85,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 }
                 catch (Exception ex) when (!VBTCService.DecompileFaultIsNodeLocal(ex))
                 {
-                    VBTCService.DecompileFailureSettled("view|" + state.SmartContractUID + "|" + digest);
+                    // (A limit of this node's own reads is no failure of the code: a block's apply reads without it.)
+                    if (ex is not VerifiedXCore.Trillium.ContractReadLimitException) VBTCService.DecompileFailureSettled("view|" + state.SmartContractUID + "|" + digest);
                     return null; // not cached: asked again next time, or once a settled failure's hold lapses
                 }
                 VBTCService.DecompileSucceeded("view|" + state.SmartContractUID + "|" + digest);

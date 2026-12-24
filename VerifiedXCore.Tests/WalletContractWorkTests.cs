@@ -326,7 +326,7 @@ namespace VerifiedXCore.Tests
             Assert.Null(SmartContractMain.SmartContractData.GetSmartContract(sent));
             Assert.NotNull(SmartContractMain.SmartContractData.GetSmartContract(received));
             Assert.NotEqual(before, StateHeld());
-            Assert.Equal(JsonConvert.SerializeObject(AccountData.ReadForRestore(two).Features), StateHeld());
+            Assert.Equal(JsonConvert.SerializeObject(AccountData.ReadForRestore(evolved, two).Features), StateHeld());
             // The files of the one received are asked for, from where the chain says they are.
             var files = Assert.Single(AssetQueue.GetAssetQueue()!.Query().Where(x => x.SmartContractUID == received).ToList());
             Assert.Equal(("a-beacon", JsonConvert.SerializeObject(new[] { "one.png", "two.png" })), (files.Locator, files.MediaListJson));

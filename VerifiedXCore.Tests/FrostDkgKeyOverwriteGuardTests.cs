@@ -145,6 +145,34 @@ namespace VerifiedXCore.Tests
             Assert.Contains("re-key", reason);
         }
 
+        /// <summary>
+        /// A ceremony runs before its contract is made: one for a contract on chain is refused for its being there, vault or not,
+        /// and the contract's code is not read to say so.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void CanStartDkg_RefusedForAContractOnChain_WithoutReadingItsCode(bool vault)
+        {
+            var uid = Guid.NewGuid().ToString("N") + ":1790700100";
+            Assert.True(FrostDkgGuard.CanStartDkg(uid, Me).Ok);
+            VerifiedXCore.Models.SmartContractStateTrei.SaveSmartContract(new VerifiedXCore.Models.SmartContractStateTrei
+            {
+                SmartContractUID = uid, OwnerAddress = Me, MinterAddress = Me,
+                ContractData = vault ? VbtcTestContracts.VaultContractData(uid, Me, "bc1q" + new string('4', 38)) : VbtcTestContracts.BuildContractData(uid, Me, null),
+            });
+            var reads = 0;
+            VerifiedXCore.Models.SmartContracts.SmartContractMain.DecompileForTests = _ => reads++;
+            try
+            {
+                var (ok, reason) = FrostDkgGuard.CanStartDkg(uid, Me);
+                Assert.False(ok);
+                Assert.Contains("on chain", reason);
+                Assert.Equal(0, reads);
+            }
+            finally { VerifiedXCore.Models.SmartContracts.SmartContractMain.DecompileForTests = null; }
+        }
+
         [Fact]
         public void CanStartDkg_RefusedForEmptyContract()
         {

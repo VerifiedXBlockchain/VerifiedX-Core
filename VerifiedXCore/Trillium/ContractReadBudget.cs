@@ -40,6 +40,14 @@ namespace VerifiedXCore.Trillium
         /// </summary>
         public const long MaxCallWork = 32_000_000;
 
+        /// <summary>
+        /// The most a read may count in all, besides the length of its code (<see cref="ContractReadUnits"/>): a quarter of what a block may
+        /// (Globals.MaxBlockContractReadWork), so a carried vault, which counts four times over (LedgerIntegrityRules.CarriedBodyReads), can fit
+        /// one. It is asked before and after every run, so a read stops soon after what it has cost, whatever it was spent on. Held always outside a
+        /// block, and in one from Globals.ContractTextReadCountHeight.
+        /// </summary>
+        public const long MaxUnits = 3_000_000;
+
         private static readonly AsyncLocal<ContractReadBudget?> Current = new();
 
         private readonly ContractReadBudget? _prior;
@@ -48,6 +56,13 @@ namespace VerifiedXCore.Trillium
         private long _callWork;
         private long _steps;
         private long _textWork;
+        private long _returnedText;
+        private long _workedText;
+        private long _failedText;
+        private long _failedSteps;
+        private long _builtinWork;
+        private long _uncompiled;
+        private EvaluationLimits? _running; // the limits of the last run begun; null when a limit of the read kept it from starting
 
         private ContractReadBudget(ContractReadBudget? prior) { _prior = prior; }
 
@@ -81,8 +96,62 @@ namespace VerifiedXCore.Trillium
         /// <summary>What the read has spent so far.</summary>
         internal (int Runs, long CompileWork, long CallWork, long Steps, long TextWork) Spent => (_runs, _compileWork, _callWork, _steps, _textWork);
 
+        /// <summary>
+        /// What the read spent that neither its steps nor <see cref="ContractReadUnits.Of"/>'s rate for joined text count, as units: one
+        /// for every four characters the node was handed, which it splits, converts or rewrites, or a built-in works over; the built-ins
+        /// that take far longer than a step; what compiling it takes that its compile work leaves out; and the steps and text a run that failed can have
+        /// worked through.
+        /// </summary>
+        internal long OtherUnits => Add(Add(Add(_returnedText, _workedText) / 4, Add(_builtinWork, _uncompiled)), Add(_failedSteps, _failedText / 64));
+
+        /// <summary>All the read counted, besides the length of its code (as <see cref="ContractReadUnits.Of"/> adds it up).</summary>
+        private long Units => Add(Add(ContractReadWork.UnitsOf(_compileWork, _callWork, _steps), _textWork / 64), OtherUnits);
+
+        /// <summary>
+        /// Whether the read counted more than <see cref="MaxUnits"/>, or more steps or text than one run may (<see cref="ContractRunLimits.Contract"/>).
+        /// Some built-ins catch the fault of a run that a limit stops, and the code runs on: past those totals a read whose runs share them
+        /// can answer otherwise than one whose runs do not. Only a read not held to this ends so: in a block below
+        /// Globals.ContractTextReadCountHeight.
+        /// </summary>
+        internal bool PastLimit => Units > MaxUnits || PastRunLimits;
+
+        private bool PastRunLimits => _steps > ContractRunLimits.Contract.MaxSteps || _textWork > ContractRunLimits.Contract.MaxTextWork;
+
+        /// <summary>Whether a read past its limits stops here: always outside a block, and in one from Globals.ContractTextReadCountHeight.</summary>
+        internal static bool Holds => !(ContractClock.BlockHeight is long judged && judged < Globals.ContractTextReadCountHeight);
+
+        /// <summary>
+        /// Whether a run failed that can have reached a limit smaller than a run's own (<see cref="ContractRunLimits.Contract"/>), in code that
+        /// can catch the limit that stops a part of it (LedgerIntegrityRules.CatchingBuiltins) and run on: with a run's own limits, as when the
+        /// apply reads it, the same code may not fail. Such code is given less only for text a slow built-in works over (<see cref="BeforeRun"/>).
+        /// Never in a block below Globals.ContractTextReadCountHeight, which is judged as it always was.
+        /// </summary>
+        internal bool LimitMayBeCaught { get; private set; }
+
+        /// <summary>Whether the last run was let run less than a run may (<see cref="ContractRunLimits.Contract"/>), for what the read had left.</summary>
+        internal bool RunHadLess { get; private set; }
+
+        private void Hold()
+        {
+            if (!PastLimit || !Holds) return;
+            throw new ContractReadLimitException(PastRunLimits
+                ? "Reading the code takes more steps, or works through more text, than a run may."
+                : $"Reading the code counts more than {MaxUnits} units.");
+        }
+
         /// <summary>The call work of each run of the body being read (set by the rules before they read it).</summary>
         internal long CallWorkPerRun { get; set; }
+
+        /// <summary>The slow built-ins the body being read calls (set with <see cref="CallWorkPerRun"/>): each run counts what it can spend in them.</summary>
+        internal LedgerIntegrityRules.BuiltinWork Builtins { get; set; }
+
+        /// <summary>
+        /// The units of <paramref name="characters"/> of text a run worked through whose code can hand them to a built-in as a signature's key,
+        /// which is decoded in time that grows with the square of its length; 0 for any other code.
+        /// </summary>
+        private long KeyUnits(long characters) => Builtins.Signs ? characters * characters / KeyCharactersPerUnit : 0;
+
+        private const long KeyCharactersPerUnit = 1_000;
 
         /// <summary>The units of the length of the code read within this budget (ContractReadWork.TextUnits), for <see cref="ContractReadWork.Spent"/>.</summary>
         internal long BodyText { get; set; }
@@ -103,11 +172,15 @@ namespace VerifiedXCore.Trillium
         }
 
         /// <summary>
-        /// Before a run that compiles <paramref name="compileWork"/>: counts the run and its work, and returns the limits
-        /// it runs within (<paramref name="run"/>, or less where the read has less left).
+        /// Before a run that compiles <paramref name="compileWork"/>, and <paramref name="uncompiled"/> units that leaves out: counts the
+        /// run and its work, and returns the limits it runs within (<paramref name="run"/>, or less where the read has less left). Text a
+        /// built-in can work over (<paramref name="textWeight"/>, as for <see cref="AfterRun"/>) is let run no further than the read may count.
+        /// Code that can catch a limit has all of <paramref name="run"/> instead, as the apply gives it: stopped sooner it could go on to
+        /// another answer than there. The read stops after the run that takes more than it has left (<see cref="PastLimit"/>).
         /// </summary>
-        internal EvaluationLimits BeforeRun(long compileWork, EvaluationLimits run)
+        internal EvaluationLimits BeforeRun(long compileWork, long uncompiled, int textWeight, EvaluationLimits run)
         {
+            _running = null;
             if (++_runs > MaxRuns)
                 throw new ContractReadLimitException($"Reading the code takes more than {MaxRuns} runs.");
             _compileWork = Add(_compileWork, compileWork);
@@ -116,16 +189,50 @@ namespace VerifiedXCore.Trillium
             _callWork = Add(_callWork, CallWorkPerRun);
             if (_callWork > MaxCallWork)
                 throw new ContractReadLimitException($"Reading the code lays out more than {MaxCallWork} units of called code.");
-            var steps = Math.Min(run.MaxSteps, ContractRunLimits.Contract.MaxSteps - _steps);
-            var text = Math.Min(run.MaxTextWork, ContractRunLimits.Contract.MaxTextWork - _textWork);
-            return steps == run.MaxSteps && text == run.MaxTextWork ? run : new EvaluationLimits(steps, run.MaxStringLength, text);
+            _builtinWork = Add(_builtinWork, Builtins.Units);
+            _uncompiled = Add(_uncompiled, uncompiled);
+            Hold();
+            var (stepsTaken, textTaken) = Builtins.Catches && Holds ? (0L, 0L) : (_steps, _textWork);
+            var steps = Math.Min(run.MaxSteps, ContractRunLimits.Contract.MaxSteps - stepsTaken);
+            var text = Math.Min(run.MaxTextWork, ContractRunLimits.Contract.MaxTextWork - textTaken);
+            if (textWeight > 0 && Holds) text = Math.Min(text, 4 * (MaxUnits - Units + 1) / textWeight + 4);
+            if (Builtins.Signs && Holds) text = Math.Min(text, (long)Math.Sqrt(KeyCharactersPerUnit * (MaxUnits - Units + 1)) + 1);
+            RunHadLess = steps < run.MaxSteps || text < run.MaxTextWork;
+            return _running = RunHadLess ? new EvaluationLimits(steps, run.MaxStringLength, text) : run;
         }
 
-        /// <summary>After a run: what it spent.</summary>
-        internal void AfterRun(EvaluationResult result)
+        /// <summary>
+        /// After a run: what it spent, the text it worked through again <paramref name="textWeight"/> times where it can have called a
+        /// built-in that works each character over (<see cref="LedgerIntegrityRules.CodeMeasure"/>), and the text it returned, which the
+        /// node works through next, unless the read stops here (<see cref="PastLimit"/>).
+        /// </summary>
+        internal void AfterRun(EvaluationResult result, int textWeight)
         {
             _steps = Add(_steps, result.Steps);
             _textWork = Add(_textWork, result.TextWork);
+            _workedText = Add(_workedText, textWeight * result.TextWork);
+            _builtinWork = Add(_builtinWork, KeyUnits(result.TextWork));
+            _returnedText = Add(_returnedText, ContractReadWork.TextOf(result.Value));
+            Hold();
+        }
+
+        /// <summary>
+        /// After a run that failed, or that a limit stopped, which does not say what it spent: it counts as the most it can have,
+        /// the steps it was let take (or the call work of a run and the <paramref name="compileWork"/> of the code, which count every node
+        /// it can evaluate, those of a do-while loop, which only stored code can have, once, where that is less) and
+        /// <paramref name="characters"/> of text, or as much as it was let work through. One the read's own limits kept from starting did
+        /// nothing.
+        /// </summary>
+        internal void AfterFailedRun(long compileWork, long characters, int textWeight)
+        {
+            if (_running is not { } run) return;
+            var steps = Add(CallWorkPerRun, compileWork);
+            LimitMayBeCaught |= Holds && Builtins.Catches && characters >= run.MaxTextWork && run.MaxTextWork < ContractRunLimits.Contract.MaxTextWork;
+            characters = Math.Min(characters, run.MaxTextWork);
+            _failedSteps = Add(_failedSteps, Math.Min(run.MaxSteps, steps));
+            _failedText = Add(_failedText, characters);
+            _workedText = Add(_workedText, textWeight * characters);
+            _builtinWork = Add(_builtinWork, KeyUnits(characters));
         }
 
         private static long Add(long a, long b) => a > long.MaxValue - b ? long.MaxValue : a + b;
@@ -145,6 +252,8 @@ namespace VerifiedXCore.Trillium
     /// that a limit stops, of the budget or of a run, is noted here and thrown on as <see cref="ContractReadLimitException"/>.
     /// The judgment then refuses the transaction, even where a reader on the way caught the throw and answered for it.
     /// Counted, never timed, so every node refuses the same transaction.
+    /// With no scope open a read is this node's own (<see cref="ReadsForItself"/>) and has a budget all the same, alone. Only a
+    /// block's judgement and apply, and what must tell the same as they did, read without one, where they say so (<see cref="Suspend"/>).
     /// </summary>
     public sealed class ContractReadScope : IDisposable
     {
@@ -152,9 +261,9 @@ namespace VerifiedXCore.Trillium
 
         private readonly ContractReadScope? _outer;
 
-        private readonly long _height;
+        private readonly long? _height; // null: no read budget here (Suspend)
 
-        private ContractReadScope(ContractReadScope? outer, long height) { _outer = outer; _height = height; }
+        private ContractReadScope(ContractReadScope? outer, long? height) { _outer = outer; _height = height; }
 
         private volatile bool _disposed;
 
@@ -181,28 +290,30 @@ namespace VerifiedXCore.Trillium
         public string? Stopped { get; private set; }
 
         /// <summary>Whether a transaction is being judged under the read budget on this flow.</summary>
-        public static bool IsOpen => Live != null;
+        public static bool IsOpen => Height != null;
 
         /// <summary>
-        /// No scope on this flow until disposed: a judgment below the rule's height reads as it always did, whether or not
-        /// its caller (an API request, ContractReadBudgetFilter) opened one.
+        /// Whether a read on this flow now is this node's own: its wallet, an API request, another node or a shop asks for it, and nothing
+        /// waits for it to answer as on every node. Not in a block's judgement or apply, nor in a transaction's.
         /// </summary>
-        public static IDisposable Suspend()
-        {
-            var outer = Live;
-            Current.Value = null;
-            return new Resume(outer);
-        }
+        internal static bool ReadsForItself => Live == null && ContractClock.BlockHeight == null && ContractReadBudget.Active == null;
 
-        private sealed class Resume : IDisposable
-        {
-            private readonly ContractReadScope? _outer;
-            public Resume(ContractReadScope? outer) => _outer = outer;
-            public void Dispose() => Current.Value = _outer;
-        }
+        /// <summary>
+        /// Whether a block is being judged or applied on this flow, or what must read as they do (<see cref="Suspend"/>): a transaction
+        /// at admission below Globals.StoredReadBudgetHeight too. Not at admission from there, nor in a read of this node's own.
+        /// </summary>
+        internal static bool InBlock => ContractClock.BlockHeight != null || Live is { _height: null };
+
+        /// <summary>
+        /// No read budget on this flow until disposed, whatever is open around it: a block is judged and applied so on every node (each
+        /// transaction's judgment opens a scope of its own), and a transaction below the rule's height reads as it always did.
+        /// </summary>
+        public static IDisposable Suspend() => Open(null);
 
         /// <summary>Gives every contract read on this flow a budget of its own until disposed, judged for the block at <paramref name="height"/>.</summary>
-        public static ContractReadScope Begin(long height)
+        public static ContractReadScope Begin(long height) => Open(height);
+
+        private static ContractReadScope Open(long? height)
         {
             var scope = new ContractReadScope(Live, height);
             Current.Value = scope;
@@ -217,7 +328,7 @@ namespace VerifiedXCore.Trillium
         internal static ContractReadBudget? BudgetForRead()
         {
             var scope = Live;
-            if (scope == null || ContractReadBudget.Active != null) return null;
+            if (scope?._height == null || ContractReadBudget.Active != null) return null;
             if (scope.Stopped is { } why) throw new ContractReadLimitException(why);
             return ContractReadBudget.Begin();
         }

@@ -45,6 +45,7 @@ namespace VerifiedXCore.Services
             var hits = new List<Hit>();
             void Add(string rule, string reason) => hits.Add(new Hit(height, tx.Hash ?? "", tx.TransactionType, rule, reason));
             if (HistoricalTransactionExceptions.IsAccepted(tx, height)) return hits; // historical mainnet list: accepted as mined
+            using var asInBlock = VerifiedXCore.Trillium.ContractReadScope.Suspend(); // contracts read as a block's apply reads them, not as this node's own reads
             try
             {
                 var bodyError = LedgerIntegrityRules.ContractBodyAllowed(tx); // NEW-29
@@ -114,7 +115,7 @@ namespace VerifiedXCore.Services
             if (string.IsNullOrEmpty(scUid)) return; // pre-existing "missing field" rule, unchanged
             var sc = SmartContractStateTrei.GetSmartContractState(scUid);
             if (sc == null) return;                   // pre-existing "not found" rule, unchanged
-            if (!VBTCService.IsVbtcV2Contract(sc))
+            if (!Bitcoin.Attestation.BtcAttestBalance.IsAttestedVault(sc.SmartContractUID) && !VBTCService.IsVbtcV2Contract(sc)) // a vault the chain watches was read as one when it was made
                 add(rule, $"Target contract {scUid} is not a vBTC V2 contract.");
         }
 
@@ -306,6 +307,7 @@ namespace VerifiedXCore.Services
         /// <summary>Scans every block in the local database, in height order.</summary>
         public static (long Blocks, long Transactions, List<Hit> Hits) ScanChain(Action<string>? progress = null)
         {
+            using var asInBlock = VerifiedXCore.Trillium.ContractReadScope.Suspend(); // as CheckTransaction, for what is read beside it
             var blocks = BlockchainData.GetBlocks();
             var tip = Globals.LastBlock?.Height ?? -1;
             var hits = new List<Hit>();
