@@ -82,7 +82,8 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// What a producer takes of <paramref name="chosen"/>, in the order given: everything that asks for no withdrawal, and of
         /// the rest as many as <see cref="Over"/> allows. Those of the priority lane first (a burn on Base waits on each exit), up to
-        /// half while others ask for as much; what a sender asked for before its own of the lane goes with it. Then one of every
+        /// half while others ask for as much; a little that a sender asked for before its own of the lane goes with it
+        /// (<see cref="GoesAlongCount"/>). Then one of every
         /// sender's in turn, the senders in an order drawn for the height (<see cref="Drawn"/>): neither exits, nor an address that
         /// sorts first, nor one made to come first, nor one with many requests keeps the others out of block after block. A sender
         /// with a transaction left out has its later ones left out too, so none is left with a gap (each sender's are given in
@@ -94,7 +95,7 @@ namespace VerifiedXCore.Services
             var turnOf = new Dictionary<string, string>(StringComparer.Ordinal);
             var sent = new Dictionary<string, int>(StringComparer.Ordinal);
             var asking = new List<(Transaction Tx, int Tier, int Count, string Sender, int Round, string Turn)>();
-            var lastExit = LastInLane(chosen.Where(t => CountOf(t) > 0));
+            var lastExit = LastInLane(chosen, withdrawals: true);
             var lastInLane = LastInLane(chosen);
             foreach (var tx in chosen)
             {
@@ -137,24 +138,39 @@ namespace VerifiedXCore.Services
             return kept;
         }
 
-        /// <summary>The highest nonce of each sender's transactions of the priority lane.</summary>
-        private static Dictionary<string, long> LastInLane(IEnumerable<Transaction> transactions)
+        /// <summary>
+        /// How much a sender may have asked for before its transaction of the priority lane for that to go first with the lane: two
+        /// raises, or a few requests. With more before it, it waits for them and they for their turns; or one free heartbeat would
+        /// take any number of its sender's requests past everybody else's.
+        /// </summary>
+        public const int GoesAlongCount = 2 * CoinsReadAgainCount;
+
+        /// <summary>
+        /// The highest nonce of each sender's transactions of the priority lane (<paramref name="withdrawals"/>: of its exits
+        /// alone) that no more than <see cref="GoesAlongCount"/> of its other withdrawals come before.
+        /// </summary>
+        private static Dictionary<string, long> LastInLane(List<Transaction> transactions, bool withdrawals = false)
         {
             var last = new Dictionary<string, long>(StringComparer.Ordinal);
-            foreach (var tx in transactions)
-                if (MempoolSizeUtility.InPriorityLane(tx) && LedgerIntegrityRules.ProposalCutSender(tx) is { } sender)
-                    last[sender] = last.TryGetValue(sender, out var nonce) ? Math.Max(nonce, tx.Nonce) : tx.Nonce;
+            var before = new Dictionary<string, long>(StringComparer.Ordinal);
+            foreach (var tx in transactions.OrderBy(t => t.Nonce).ThenBy(MempoolSizeUtility.InPriorityLane)) // at one nonce the others first
+            {
+                if (LedgerIntegrityRules.ProposalCutSender(tx) is not { } sender) continue;
+                var earlier = before.GetValueOrDefault(sender);
+                if (!MempoolSizeUtility.InPriorityLane(tx)) before[sender] = earlier + CountOf(tx);
+                else if (earlier <= GoesAlongCount && (!withdrawals || CountOf(tx) > 0)) last[sender] = tx.Nonce;
+            }
             return last;
         }
 
-        /// <summary>Whether a transaction is of the priority lane, or comes before one of its sender's that is.</summary>
+        /// <summary>Whether a transaction goes with the priority lane: it is of the lane, or its sender's of the lane come after it, as <see cref="LastInLane"/> allows.</summary>
         private static bool GoesWithLane(Transaction tx, Dictionary<string, long> lastInLane) =>
             LedgerIntegrityRules.ProposalCutSender(tx) is { } sender ? lastInLane.TryGetValue(sender, out var last) && tx.Nonce <= last : MempoolSizeUtility.InPriorityLane(tx);
 
         /// <summary>
         /// <see cref="Within"/> of a whole pool, in the pool's order: what a producer leaves out of a block takes none of the
         /// block's space from the rest (MempoolSizeUtility.SizeMempoolDown). The priority lane is not cut here and counts for
-        /// none of it, nor what its senders asked for before it: of the exits waiting a block's own rules may take a few alone
+        /// none of it, nor what goes along with it: of the exits waiting a block's own rules may take a few alone
         /// (BridgeIntraBlockGuard: one a lock).
         /// </summary>
         public static List<Transaction> WithinPool(List<Transaction> pool, long height)

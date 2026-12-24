@@ -227,6 +227,19 @@ namespace VerifiedXCore.Tests
             Assert.All(later.Append(own).Append(asked).Append(beat), t => Assert.Contains(t, pooled));
             Assert.Equal(100, pooled.Count(others.Contains));
 
+            // Not without end: one heartbeat takes no more than a little of what came before it past the others, at whatever nonce.
+            foreach (var step in new[] { 1, 0 })
+            {
+                var many = Enumerable.Range(0, 100).Select(n => Asks("validator", n * step, 10)).ToList();
+                var behind = Tx("validator", 100 * step, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, null);
+                Assert.InRange(Produced(many.Append(behind).Concat(others)).Count(many.Contains), 0, 1);
+                Assert.InRange(BlockWithdrawalCap.WithinPool(others.Append(behind).Concat(many).ToList(), Gate).Count(many.Contains), 0, 1);
+                Assert.InRange(Produced(many.Concat(exits.Select(e => Exits("validator", 100 * step + e.Nonce, 1))).Concat(others)).Count(t => t.FromAddress == "validator"), 0, 1);
+            }
+            var two = Enumerable.Range(0, 2).Select(n => Asks("validator", n, 10)).ToList();
+            var after = Tx("validator", 2, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, null);
+            Assert.All(two.Append(after), t => Assert.Contains(t, Produced(two.Append(after).Concat(others))));
+
             // Which of the exits waiting a block can take is not known when the pool is cut: they keep nobody out there.
             Assert.Equal(120 + 20, BlockWithdrawalCap.WithinPool(exits.Concat(others.Take(20)).ToList(), Gate).Count);
             Assert.Equal(120 + 100, BlockWithdrawalCap.WithinPool(exits.Concat(others).ToList(), Gate).Count);
