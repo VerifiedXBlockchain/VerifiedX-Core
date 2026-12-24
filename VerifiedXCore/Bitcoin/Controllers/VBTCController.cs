@@ -61,12 +61,12 @@ namespace VerifiedXCore.Bitcoin.Controllers
             foreach (var kvp in _ceremonies)
             {
                 var ceremony = kvp.Value;
-                var age = now - ceremony.InitiatedTimestamp;
 
                 if (IsCeremonyTerminal(ceremony.Status))
                 {
-                    // Terminal ceremonies: remove after terminalTtlSeconds
-                    if (age > terminalTtlSeconds)
+                    // Terminal ceremonies: remove terminalTtlSeconds after they ended, so a result that came late is kept as
+                    // long as one that came early.
+                    if (now - (ceremony.CompletedTimestamp ?? ceremony.LastActiveAt()) > terminalTtlSeconds)
                     {
                         if (_ceremonies.TryRemove(kvp.Key, out _))
                             removedCount++;
@@ -74,11 +74,12 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 }
                 else
                 {
-                    // Active ceremonies: force-expire after activeTtlSeconds
-                    if (age > activeTtlSeconds)
+                    // Active ceremonies: force-expire after activeTtlSeconds without progress (one still running its
+                    // attempts goes on, however long it has run)
+                    if (now - ceremony.LastActiveAt() > activeTtlSeconds)
                     {
                         ceremony.Status = CeremonyStatus.TimedOut;
-                        ceremony.ErrorMessage = "Ceremony expired due to inactivity (1 hour TTL exceeded).";
+                        ceremony.ErrorMessage = "Ceremony expired due to inactivity (no progress for the TTL).";
                         ceremony.CompletedTimestamp = now;
                         removedCount++;
                     }
@@ -89,9 +90,16 @@ namespace VerifiedXCore.Bitcoin.Controllers
         }
 
         /// <summary>
-        /// Remove a specific ceremony from memory (used after contract creation consumes the result).
+        /// Remove a specific ceremony from memory (used after contract creation consumes the result, and when its owner cancels it). It sends no
+        /// priority fee from here (DkgPriorityFee.SendOrCancel).
         /// </summary>
-        public static bool RemoveCeremony(string ceremonyId) => _ceremonies.TryRemove(ceremonyId, out _);
+        public static bool RemoveCeremony(string ceremonyId)
+        {
+            lock (DkgPriorityFee.SendOrCancel) return _ceremonies.TryRemove(ceremonyId, out _);
+        }
+
+        /// <summary>The ceremony held here under <paramref name="ceremonyId"/>, or null.</summary>
+        internal static MPCCeremonyState? HeldCeremony(string ceremonyId) => _ceremonies.TryGetValue(ceremonyId, out var held) ? held : null;
 
         /// <summary>Whether a ceremony is still held here: a cancelled one is not, and its run pays no fee and ends with the attempt under way.</summary>
         internal static bool StillHeld(string ceremonyId, MPCCeremonyState ceremony) =>
@@ -203,6 +211,8 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     InitiatedTimestamp = ceremony.InitiatedTimestamp,
                     CompletedTimestamp = ceremony.CompletedTimestamp,
                     ErrorMessage = ceremony.ErrorMessage,
+                    // It failed for want of places: the priority fee that would have won them, for its owner to decide on. Null otherwise.
+                    PriorityFeeThatWins = ceremony.PriorityFeeThatWins,
                     // NEW-26 (follow-up): the deposit address is served by GetMPCDepositAddress once the contract is on chain;
                     // BTC sent to it before then has no contract (and no withdrawal path) if the contract is refused.
                     DepositAddress = (string?)null,
@@ -292,6 +302,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     (round, percentage) =>
                     {
                         ceremony.CurrentRound = round;
+                        ceremony.LastProgressTimestamp = TimeUtil.GetTime();
                         ceremony.ProgressPercentage = percentage;
                         if (round == 1 && ceremony.Status != CeremonyStatus.Round1InProgress)
                             ceremony.Status = CeremonyStatus.Round1InProgress;
@@ -304,6 +315,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     stillWanted: () => StillHeld(ceremonyId, ceremony)
                 );
                 ceremony.ExcludedValidators = dkgRun.Excluded.Count > 0 ? dkgRun.Excluded : null;
+                ceremony.PriorityFeeThatWins = dkgRun.PriorityFeeThatWins;
 
                 var dkgResult = dkgRun.Result;
                 if (dkgResult == null)
@@ -551,18 +563,24 @@ namespace VerifiedXCore.Bitcoin.Controllers
         /// This runs asynchronously in the background - use GetCeremonyStatus to check progress.
         /// Free, but for one case: when so many validators have every ceremony place taken that the ceremony cannot do without
         /// them, the owner's address pays the priority fee they ask for (1 VFX), once.
+        /// When owners that paid or hold more keep those places, GetCeremonyStatus names the fee that would win one
+        /// (PriorityFeeThatWins): all its fees over the last 50 blocks. It is paid only if the owner begins again with it as
+        /// <paramref name="priorityFee"/>, less what it paid already.
         /// </summary>
         /// <param name="ownerAddress">Address requesting the ceremony</param>
         /// <param name="forcePublic"></param>
+        /// <param name="priorityFee">Optional: the priority fee in VFX the owner agrees to pay if it is needed, 1 at least and 20 at most, with what it paid in fees over the last blocks; 1 when not given</param>
         /// <returns>Ceremony ID for tracking progress</returns>
         [HttpPost("InitiateMPCCeremony/{ownerAddress}")]
         [ProducesResponseType(typeof(object), StatusCodes.Status200OK)]
-        public async Task<string> InitiateMPCCeremony(string ownerAddress, bool forcePublic = false)
+        public async Task<string> InitiateMPCCeremony(string ownerAddress, bool forcePublic = false, decimal? priorityFee = null)
         {
             try
             {
                 if (string.IsNullOrEmpty(ownerAddress))
                     return JsonConvert.SerializeObject(new { Success = false, Message = "Owner address cannot be null" });
+                if (priorityFee is { } chosen && VerifiedXCore.Bitcoin.FROST.DkgPriorityFee.ChoiceRefusal(chosen) is { } feeRefusal)
+                    return JsonConvert.SerializeObject(new { Success = false, Message = feeRefusal });
 
                 // S3C §2.1: if S3C= is configured but invalid, refuse to mint rather than silently
                 // falling back to the public pool. forcePublic companions (§5) are exempt.
@@ -611,7 +629,8 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     ProgressPercentage = 0,
                     CurrentRound = 0,
                     // S3C §7.1: global config sets the default; companion creation forces public.
-                    IsS3C = forcePublic ? false : Globals.UseS3C
+                    IsS3C = forcePublic ? false : Globals.UseS3C,
+                    PriorityFee = priorityFee
                 };
 
                 // Store in memory
@@ -669,6 +688,8 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     InitiatedTimestamp = ceremony.InitiatedTimestamp,
                     CompletedTimestamp = ceremony.CompletedTimestamp,
                     ErrorMessage = ceremony.ErrorMessage,
+                    // It failed for want of places: the priority fee that would have won them, for its owner to decide on. Null otherwise.
+                    PriorityFeeThatWins = ceremony.PriorityFeeThatWins,
                     // Only include results if completed
                     // NEW-26 (follow-up): the deposit address is served by GetMPCDepositAddress once the contract is on chain;
                     // BTC sent to it before then has no contract (and no withdrawal path) if the contract is refused.
@@ -723,7 +744,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 if (IsCeremonyTerminal(ceremony.Status))
                 {
                     // Already terminal — just remove it
-                    _ceremonies.TryRemove(ceremonyId, out _);
+                    RemoveCeremony(ceremonyId);
                     return JsonConvert.SerializeObject(new
                     {
                         Success = true,
@@ -737,7 +758,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 ceremony.CompletedTimestamp = TimeUtil.GetTime();
 
                 // Remove immediately since owner explicitly cancelled
-                _ceremonies.TryRemove(ceremonyId, out _);
+                RemoveCeremony(ceremonyId);
 
                 return JsonConvert.SerializeObject(new
                 {
@@ -807,9 +828,11 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     string.IsNullOrEmpty(payload.RequesterAddress) || string.IsNullOrEmpty(payload.EvmDestination) ||
                     payload.Amount <= 0M)
                     return Task.FromResult(JsonConvert.SerializeObject(new { Success = false, Message = "S3CContractUID, RequesterAddress, EvmDestination, and a positive Amount are required." }));
+                if (payload.PriorityFee is { } chosenFee && VerifiedXCore.Bitcoin.FROST.DkgPriorityFee.ChoiceRefusal(chosenFee) is { } feeRefusal)
+                    return Task.FromResult(JsonConvert.SerializeObject(new { Success = false, Message = feeRefusal }));
 
                 var state = Services.S3CAutoBridgeService.StartAutoBridge(
-                    payload.S3CContractUID, payload.RequesterAddress, payload.Amount, payload.EvmDestination);
+                    payload.S3CContractUID, payload.RequesterAddress, payload.Amount, payload.EvmDestination, payload.PriorityFee);
 
                 return Task.FromResult(JsonConvert.SerializeObject(new
                 {
@@ -955,6 +978,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 (round, percentage) =>
                 {
                     ceremony.CurrentRound = round;
+                    ceremony.LastProgressTimestamp = TimeUtil.GetTime();
                     ceremony.ProgressPercentage = percentage;
 
                     if (round == 1 && ceremony.Status != CeremonyStatus.Round1InProgress)
@@ -965,9 +989,11 @@ namespace VerifiedXCore.Bitcoin.Controllers
                         ceremony.Status = CeremonyStatus.Round3InProgress;
                 },
                 participantShortfall: n => FrostDkgAttestation.PreCeremonyShortfall(n, ceremony.IsS3C, allValidators.Count),
-                stillWanted: () => StillHeld(ceremonyId, ceremony)
+                stillWanted: () => StillHeld(ceremonyId, ceremony),
+                priorityFee: ceremony.PriorityFee
             );
             ceremony.ExcludedValidators = dkgRun.Excluded.Count > 0 ? dkgRun.Excluded : null;
+            ceremony.PriorityFeeThatWins = dkgRun.PriorityFeeThatWins;
 
             var dkgResult = dkgRun.Result;
             if (dkgResult == null)
@@ -4216,6 +4242,8 @@ namespace VerifiedXCore.Bitcoin.Controllers
             {
                 if (payload == null || string.IsNullOrEmpty(payload.OwnerAddress))
                     return JsonConvert.SerializeObject(new { Success = false, Message = "OwnerAddress is required" });
+                if (payload.PriorityFee is { } chosenFee && VerifiedXCore.Bitcoin.FROST.DkgPriorityFee.ChoiceRefusal(chosenFee) is { } chosenRefusal)
+                    return JsonConvert.SerializeObject(new { Success = false, Message = chosenRefusal });
 
                 // Anti-spam: check for existing active ceremony
                 var existingActive = _ceremonies.Values.FirstOrDefault(c =>
@@ -4295,11 +4323,11 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     Message = "Sign both LeaderAuthMessages with your private key (ECDSA secp256k1) and submit via ExecuteMPCCeremonyRaw. " +
                         "Also sign the messages in RetrySessions and submit them, so the ceremony can rerun without validators that fail it." +
                         (delegationMessage == null ? "" : " Sign DelegationMessage too and submit it as DelegationSignature: it lets this node's single-use coordinator key sign this vault's ceremony starts and round messages.") +
-                        " Optionally sign PriorityFeeTransaction's Hash and submit the transaction with its Signature as PriorityFeeTransaction: if every validator's key ceremony places are taken, this node sends it (a fee of " +
-                        $"{VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.DkgPriorityFeePerPlace} VFX, nothing sent) so the ceremony gets places; with free places it is never sent.",
+                        " Optionally sign the Hash of each of PriorityFeeTransactions and submit all of them, in this order and each with its Signature, as PriorityFeeTransactions: if every validator's key ceremony places are taken, this node sends them (a fee of " +
+                        $"{payload.PriorityFee ?? VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.DkgPriorityFeePerPlace} VFX together, nothing sent) so the ceremony gets places; with free places they are never sent.",
                     DelegationMessage = delegationMessage,
-                    // Sent only if validators' places are full (DkgPriorityFee); it lapses unsent once the owner sends anything else.
-                    PriorityFeeTransaction = VerifiedXCore.Bitcoin.FROST.DkgPriorityFee.Template(payload.OwnerAddress),
+                    // Sent only if validators' places are full (DkgPriorityFee); they lapse unsent once the owner sends anything else.
+                    PriorityFeeTransactions = VerifiedXCore.Bitcoin.FROST.DkgPriorityFee.Templates(payload.OwnerAddress, payload.PriorityFee),
                     CoordinatorAddress = coordinatorAddress,
                     CeremonyId = ceremonyId,
                     SessionId = sessionId,
@@ -4349,9 +4377,10 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     return JsonConvert.SerializeObject(new { Success = false, Message = "Invalid share distribution signature" });
 
                 // Optional priority fee (see PrepareMPCCeremonyRaw): held, and sent only if validators' places are full.
-                if (payload.PriorityFeeTransaction != null) VerifiedXCore.Bitcoin.FROST.DkgPriorityFee.Normalize(payload.PriorityFeeTransaction);
-                if (payload.PriorityFeeTransaction != null
-                    && VerifiedXCore.Bitcoin.FROST.DkgPriorityFee.Refusal(payload.PriorityFeeTransaction, payload.OwnerAddress) is { } feeRefusal)
+                var signedFee = payload.PriorityFeeTransactions is { Count: > 0 } ? payload.PriorityFeeTransactions : null;
+                foreach (var feeTx in signedFee?.Take(VerifiedXCore.Bitcoin.FROST.DkgPriorityFee.MostTransactions) ?? Enumerable.Empty<Transaction>())
+                    if (feeTx != null) VerifiedXCore.Bitcoin.FROST.DkgPriorityFee.Normalize(feeTx);
+                if (signedFee != null && VerifiedXCore.Bitcoin.FROST.DkgPriorityFee.Refusal(signedFee, payload.OwnerAddress) is { } feeRefusal)
                     return JsonConvert.SerializeObject(new { Success = false, Message = feeRefusal });
 
                 // Optional pre-signed sessions for reruns (see PrepareMPCCeremonyRaw).
@@ -4497,6 +4526,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                             (round, percentage) =>
                             {
                                 ceremony.CurrentRound = round;
+                                ceremony.LastProgressTimestamp = TimeUtil.GetTime();
                                 ceremony.ProgressPercentage = percentage;
                                 if (round == 1) ceremony.Status = CeremonyStatus.Round1InProgress;
                                 else if (round == 2) ceremony.Status = CeremonyStatus.Round2InProgress;
@@ -4504,10 +4534,12 @@ namespace VerifiedXCore.Bitcoin.Controllers
                             },
                             new[] { preSignedAuth }.Concat(retryAuths).ToList(),
                             n => FrostDkgAttestation.PreCeremonyShortfall(n, ceremony.IsS3C, allValidators.Count),
-                            payPriorityFee: payload.PriorityFeeTransaction == null ? null
-                                : () => VerifiedXCore.Bitcoin.FROST.DkgPriorityFee.SendAndWaitAsync(payload.PriorityFeeTransaction, begunAt),
-                            stillWanted: () => StillHeld(payload.CeremonyId, ceremony));
+                            payPriorityFee: signedFee == null ? null
+                                : () => VerifiedXCore.Bitcoin.FROST.DkgPriorityFee.SendAndWaitAsync(signedFee, begunAt, () => StillHeld(payload.CeremonyId, ceremony)),
+                            stillWanted: () => StillHeld(payload.CeremonyId, ceremony),
+                            priorityFee: signedFee?.Sum(tx => tx.Fee));
                         ceremony.ExcludedValidators = dkgRun.Excluded.Count > 0 ? dkgRun.Excluded : null;
+                        ceremony.PriorityFeeThatWins = dkgRun.PriorityFeeThatWins;
 
                         var dkgResult = dkgRun.Result;
                         if (dkgResult == null)
@@ -6440,6 +6472,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
         public string RequesterAddress { get; set; }   // holds S3C vBTC, owns/creates the companion, signs
         public decimal Amount { get; set; }
         public string EvmDestination { get; set; }     // where vBTC.b mints (0x...)
+        public decimal? PriorityFee { get; set; }      // optional, as InitiateMPCCeremony's: for creating the companion
     }
 
     public class VBTCTransferPayload
@@ -6730,6 +6763,12 @@ namespace VerifiedXCore.Bitcoin.Controllers
     public class PrepareMPCCeremonyRawPayload
     {
         public string OwnerAddress { get; set; } = "";
+        /// <summary>
+        /// Optional: the priority fee in VFX the owner chooses to sign, 1 at least and 20 at most, for example the one GetCeremonyStatus named
+        /// (PriorityFeeThatWins) after its last creation was outbid. Of a fee above 1 only the first transactions are sent, for what the owner
+        /// did not pay in the last blocks. 1 when not given.
+        /// </summary>
+        public decimal? PriorityFee { get; set; }
     }
 
     public class RawCeremonySession
@@ -6747,10 +6786,10 @@ namespace VerifiedXCore.Bitcoin.Controllers
     public class ExecuteMPCCeremonyRawPayload
     {
         /// <summary>
-        /// Optional: PrepareMPCCeremonyRaw's PriorityFeeTransaction, signed by the owner (its Hash). Sent only if validators'
-        /// key ceremony places are full (DkgPriorityFee); never sent otherwise.
+        /// Optional: PrepareMPCCeremonyRaw's PriorityFeeTransactions, each signed by the owner (its Hash), in the order given. Sent only
+        /// if validators' key ceremony places are full (DkgPriorityFee); never sent otherwise.
         /// </summary>
-        public VerifiedXCore.Models.Transaction? PriorityFeeTransaction { get; set; }
+        public List<VerifiedXCore.Models.Transaction>? PriorityFeeTransactions { get; set; }
         public string OwnerAddress { get; set; } = "";
         public string CeremonyId { get; set; } = "";
         public string SessionId { get; set; } = "";

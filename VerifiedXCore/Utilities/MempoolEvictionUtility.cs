@@ -120,7 +120,8 @@ namespace VerifiedXCore.Utilities
 
         /// <param name="replacing">Entries the transaction takes the place of once it is in (a reserve's Recover() it outranks,
         /// OutrankedWaitingRecovers): their room counts as free for it, and they are among the entries removed after the insert.</param>
-        private static (bool admit, string reason, List<Transaction> victims) PlanAdmission(Transaction tx, List<Transaction>? replacing = null)
+        /// <param name="beside">Transactions that enter with it (<see cref="TryAdmitTransfersTogether"/>): there is room for all of them, or it is not admitted.</param>
+        private static (bool admit, string reason, List<Transaction> victims) PlanAdmission(Transaction tx, List<Transaction>? replacing = null, List<Transaction>? beside = null)
         {
             var none = new List<Transaction>();
             var feeValidation = ValidateMinimumFee(tx);
@@ -129,12 +130,13 @@ namespace VerifiedXCore.Utilities
 
             var rating = tx.TransactionRating ?? TransactionRating.F;
             var stats = GetAdmissionStats();
-            var canAdd = CanAddToMempool(tx, stats.count, stats.sizeBytes);
+            var (besideCount, besideBytes) = (beside?.Count ?? 0, beside?.Sum(SizeOf) ?? 0L);
+            var canAdd = CanAddToMempool(tx, stats.count + besideCount, stats.sizeBytes + besideBytes);
             if (canAdd.canAdd)
                 return (true, canAdd.reason, none);
             if (replacing is { Count: > 0 })
             {
-                var withTheirRoom = CanAddToMempool(tx, stats.count - replacing.Count, stats.sizeBytes - replacing.Sum(SizeOf));
+                var withTheirRoom = CanAddToMempool(tx, stats.count + besideCount - replacing.Count, stats.sizeBytes + besideBytes - replacing.Sum(SizeOf));
                 if (withTheirRoom.canAdd)
                     return (true, withTheirRoom.reason, replacing);
             }
@@ -162,12 +164,12 @@ namespace VerifiedXCore.Utilities
                 targetSize: (long)(Globals.MaxMempoolSizeBytes * 0.95),
                 onlyRatedBelow: rating,
                 knownTotalSize: stats.sizeBytes,
-                mustFitBytes: SizeOf(tx),
+                mustFitBytes: SizeOf(tx) + besideBytes,
                 sameRatedOrdinaryToo: deadlineBound,
                 feeFreeLifecycleToo: paysFee);
             if (victims == null || victims.Count == 0)
             {
-                if (!deadlineBound)
+                if (!deadlineBound && besideCount == 0)     // no room for several says nothing about one
                 {
                     lock (AdmissionStatsLock)
                     {
@@ -179,7 +181,7 @@ namespace VerifiedXCore.Utilities
                 return (false, canAdd.reason, none);
             }
 
-            var after = CanAddToMempool(tx, stats.count - victims.Count, stats.sizeBytes - victims.Sum(SizeOf));
+            var after = CanAddToMempool(tx, stats.count + besideCount - victims.Count, stats.sizeBytes + besideBytes - victims.Sum(SizeOf));
             return (after.canAdd, after.reason, after.canAdd ? victims : none);
         }
 
@@ -406,6 +408,61 @@ namespace VerifiedXCore.Utilities
                 VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.DropCopiesReplacedBy(tx);
                 Evict(plan.victims);
                 GiveWayToRecover(tx, mempool);
+                return true;
+            }
+        }
+
+        /// <summary>
+        /// Admits several plain transfers of one sender that are to be mined all or not at all, as <see cref="TryAdmitAndInsert(Transaction, LiteDB.ILiteCollection{Transaction}, out string)"/>
+        /// admits one: each within its bounds with the others counted in, or none. They are written in one step: whoever reads the pool (a
+        /// producer takes its next block's transactions from it without <see cref="AdmitLock"/>) sees all of them or none, and never one
+        /// that is refused with the rest. One that is in the pool already stays there.
+        /// </summary>
+        /// <param name="reason">Why they were not admitted; empty when they were.</param>
+        internal static bool TryAdmitTransfersTogether(IReadOnlyList<Transaction> transfers, LiteDB.ILiteCollection<Transaction> mempool, out string reason)
+        {
+            reason = "";
+            if (transfers.Any(tx => tx.TransactionType != TransactionType.TX || !string.Equals(tx.FromAddress, transfers[0].FromAddress, StringComparison.Ordinal)))
+            {
+                reason = "Only plain transfers of one sender are admitted together.";
+                return false;
+            }
+            lock (AdmitLock)
+            {
+                var entering = new List<Transaction>();
+                foreach (var tx in transfers)
+                {
+                    if (mempool.FindOne(x => x.Hash == tx.Hash) is { } pooled)
+                    {
+                        if (string.Equals(pooled.Hash, tx.Hash, StringComparison.Ordinal) && string.Equals(pooled.Signature, tx.Signature, StringComparison.Ordinal)) continue;
+                        reason = "A different transaction with this hash is in the mempool.";
+                        return false;
+                    }
+                    var fee = ValidateMinimumFee(tx);
+                    if ((SenderLimitRefusal(tx) ?? (fee.isValid ? null : fee.reason) ?? WaitingRecoverRefusal(tx, mempool)) is { } refusal)
+                    {
+                        reason = refusal;
+                        return false;
+                    }
+                    entering.Add(tx);
+                }
+                if (entering.Count == 0) return true;
+
+                var plan = PlanAdmission(entering[^1], beside: entering.SkipLast(1).ToList());
+                reason = plan.reason;
+                if (!plan.admit) return false;
+                foreach (var tx in entering) tx.Id = LiteDB.ObjectId.Empty;
+                if (mempool.InsertSafe(entering) != entering.Count)
+                {
+                    reason = "The mempool insert failed.";
+                    return false;
+                }
+                foreach (var tx in entering)
+                {
+                    NoteInserted(tx);
+                    VerifiedXCore.Trillium.ContractAdmissionReads.NotePooled(tx);
+                }
+                Evict(plan.victims);
                 return true;
             }
         }

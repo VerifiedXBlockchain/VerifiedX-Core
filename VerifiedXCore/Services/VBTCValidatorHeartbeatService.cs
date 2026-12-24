@@ -31,16 +31,21 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// A heartbeat's data: what every heartbeat carries and, from <see cref="Globals.SignerEndorsementHeight"/>, this
         /// validator's endorsement of the Bitcoin report it signed last when that is of this epoch or the one before
-        /// (<see cref="Bitcoin.Attestation.BtcSignerAttendance"/>). Unchanged otherwise.
+        /// (<see cref="Bitcoin.Attestation.BtcSignerAttendance"/>). From <see cref="Globals.SeatRollCallHeight"/>, before a change
+        /// point, it also names the seats this one has not heard from (<see cref="SeatRollCall"/>). Unchanged otherwise.
         /// </summary>
         internal static string HeartbeatData(object fields, long height)
         {
             var endorsement = Bitcoin.Attestation.BtcReportService.LatestEndorsement;
             var epoch = Bitcoin.Attestation.BtcAttestRules.EpochOf(height);
             if (height < Globals.SignerEndorsementHeight || endorsement == null || (endorsement.Epoch != epoch && endorsement.Epoch != epoch - 1))
+                endorsement = null;
+            var rollCall = SeatRollCallService.StatementFor(height);
+            if (endorsement == null && rollCall == null)
                 return JsonConvert.SerializeObject(fields);
             var data = Newtonsoft.Json.Linq.JObject.FromObject(fields);
-            data[Bitcoin.Attestation.BtcSignerAttendance.HeartbeatField] = Newtonsoft.Json.Linq.JObject.FromObject(endorsement);
+            if (endorsement != null) data[Bitcoin.Attestation.BtcSignerAttendance.HeartbeatField] = Newtonsoft.Json.Linq.JObject.FromObject(endorsement);
+            if (rollCall != null) data[SeatRollCall.HeartbeatField] = SeatRollCall.ToField(rollCall);
             return data.ToString(Formatting.None);
         }
 
@@ -85,6 +90,20 @@ namespace VerifiedXCore.Services
         #endregion
 
         #region Self-Heartbeat TX Loop
+
+        /// <summary>Why this validator sends a heartbeat at <paramref name="currentBlock"/>, from its own entry in the registry, or null when it does not.</summary>
+        internal static string? WhyNow(long currentBlock, Bitcoin.Models.VBTCValidator? myValidator)
+        {
+            // Not visible in registry — might have fallen out of the scan window
+            // or never registered. If we're supposed to be a validator, send heartbeat.
+            if (myValidator == null) return "not visible in block-scan registry — re-announcing";
+            if (!myValidator.IsActive) return "self-healing: registry shows inactive";
+            if (currentBlock - myValidator.LastHeartbeatBlock >= HEARTBEAT_TX_INTERVAL)
+                return $"periodic: {currentBlock - myValidator.LastHeartbeatBlock} blocks since last heartbeat (threshold: {HEARTBEAT_TX_INTERVAL})";
+            if (SeatRollCallService.HeartbeatDue(currentBlock, myValidator.LastHeartbeatBlock))
+                return "roll call: which seats this one has not heard from, before the next change point";
+            return null;
+        }
 
         /// <summary>
         /// Periodically sends on-chain VBTC_V2_VALIDATOR_HEARTBEAT transactions to prove liveness.
@@ -131,28 +150,8 @@ namespace VerifiedXCore.Services
                         var currentBlock = Globals.LastBlock.Height;
                         var myValidator = VBTCValidatorRegistry.GetValidator(Globals.ValidatorAddress);
 
-                        bool shouldSendHeartbeat = false;
-                        string reason = "";
-
-                        if (myValidator == null)
-                        {
-                            // Not visible in registry — might have fallen out of the scan window
-                            // or never registered. If we're supposed to be a validator, send heartbeat.
-                            shouldSendHeartbeat = true;
-                            reason = "not visible in block-scan registry — re-announcing";
-                        }
-                        else if (!myValidator.IsActive)
-                        {
-                            shouldSendHeartbeat = true;
-                            reason = "self-healing: registry shows inactive";
-                        }
-                        else if (currentBlock - myValidator.LastHeartbeatBlock >= HEARTBEAT_TX_INTERVAL)
-                        {
-                            shouldSendHeartbeat = true;
-                            reason = $"periodic: {currentBlock - myValidator.LastHeartbeatBlock} blocks since last heartbeat (threshold: {HEARTBEAT_TX_INTERVAL})";
-                        }
-
-                        if (shouldSendHeartbeat)
+                        var reason = WhyNow(currentBlock, myValidator);
+                        if (reason != null)
                         {
                             LogUtility.Log($"Sending on-chain heartbeat TX. Reason: {reason}",
                                 "VBTCValidatorHeartbeatService.SelfHeartbeatTxLoop()");

@@ -384,6 +384,63 @@ namespace VerifiedXCore.Tests
             MempoolEvictionUtility.InvalidateAdmissionStats();
         }
 
+        /// <summary>
+        /// A sender's transfers that are to be mined all or not at all enter a pool with room for all of them, or that makes it from transactions
+        /// rated below them; else none does, and nothing leaves for them. A pool without room for all of them still takes one.
+        /// </summary>
+        [Theory]
+        [InlineData(5, TransactionRating.A, true)]
+        [InlineData(4, TransactionRating.A, false)]
+        [InlineData(4, TransactionRating.E, true)]
+        public void TransfersAdmittedTogether_AllEnter_OrNone(int room, TransactionRating others, bool enter)
+        {
+            FillPool(others);
+            var pool = TransactionData.GetPool();
+            for (var i = 0; i < room; i++) { var hash = $"full{i}"; Assert.Equal(1, pool.DeleteManySafe(x => x.Hash == hash)); }
+            MempoolEvictionUtility.InvalidateAdmissionStats();
+            var transfers = Enumerable.Range(1, 5).Select(i => Send(i, TransactionRating.D)).ToList();
+
+            Assert.Equal(enter, MempoolEvictionUtility.TryAdmitTransfersTogether(transfers, pool, out var reason));
+
+            Assert.Equal(enter, reason == "");
+            Assert.Equal(enter ? 5 : 0, pool.Count(x => x.FromAddress == _sender.Address));
+            if (others == TransactionRating.A) Assert.Equal(Globals.MaxMempoolEntries - room + (enter ? 5 : 0), PoolCount());
+            else Assert.InRange(PoolCount(), Globals.MaxMempoolEntries * 0.9, Globals.MaxMempoolEntries);
+            if (enter)
+            {
+                // In the order they were given, and again: they are in already.
+                Assert.Equal(transfers.Select(t => t.Hash), pool.Find(x => x.FromAddress == _sender.Address).OrderBy(x => x.Id).Select(x => x.Hash));
+                Assert.True(MempoolEvictionUtility.TryAdmitTransfersTogether(transfers, pool, out _));
+                Assert.Equal(5, pool.Count(x => x.FromAddress == _sender.Address));
+            }
+            else Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(transfers[0], pool, out reason), reason);
+        }
+
+        /// <summary>One of them that the pool would not take keeps the others out: below the fee floor, another's signature on a pooled one, another sender's, no plain transfer.</summary>
+        [Fact]
+        public void TransfersAdmittedTogether_EnterOnlyWhereEachMay()
+        {
+            var pool = TransactionData.GetPool();
+            void Refused(Transaction second, string why)
+            {
+                Assert.False(MempoolEvictionUtility.TryAdmitTransfersTogether(new[] { Send(1M, TransactionRating.A), second, Send(3M, TransactionRating.A) }, pool, out var reason));
+                Assert.Contains(why, reason);
+                Assert.Equal(0, pool.Count(x => x.Amount == 1M || x.Amount == 3M));
+            }
+            Refused(UnderFloor(), "below minimum");
+            var mint = Send(2M);
+            mint.TransactionType = TransactionType.SC_MINT;
+            Refused(mint, "plain transfers of one sender");
+            var anothers = Send(2M);
+            anothers.FromAddress = _receiver.Address;
+            Refused(anothers, "plain transfers of one sender");
+            var pooled = Send(2M, TransactionRating.A);
+            Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(pooled, pool));
+            var twin = Send(2M);
+            (twin.Hash, twin.Signature) = (pooled.Hash, "another");
+            Refused(twin, "A different transaction with this hash");
+        }
+
         private static Transaction Reserve(string function) => new Transaction
         {
             Hash = Guid.NewGuid().ToString("N"), FromAddress = "xRBXowner", ToAddress = "xRBXowner", Amount = 0M, Fee = 1M, Timestamp = 1,

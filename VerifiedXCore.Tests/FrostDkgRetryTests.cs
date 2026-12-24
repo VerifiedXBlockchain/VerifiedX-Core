@@ -32,6 +32,7 @@ namespace VerifiedXCore.Tests
         public FrostDkgRetryTests()
         {
             FrostMPCService.RecentDkgFailures.Clear();
+            FrostMPCService.UnshownDkgFailures.Clear();
             Globals.FrostFFIAvailable = true;   // the ceremonies here run on a node whose FROST library passed its check
         }
 
@@ -40,6 +41,7 @@ namespace VerifiedXCore.Tests
             Globals.FrostFFIAvailable = _priorLibrary;
             FrostMPCService.AttemptRunnerForTests = null;
             FrostMPCService.RecentDkgFailures.Clear();
+            FrostMPCService.UnshownDkgFailures.Clear();
         }
 
         private static string Id(int i) => i.ToString("x").PadLeft(64, '0');
