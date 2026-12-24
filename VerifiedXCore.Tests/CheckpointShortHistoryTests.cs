@@ -30,7 +30,7 @@ namespace VerifiedXCore.Tests
         private readonly string? _path = Globals.CustomPath;
         private readonly (long, long, long, long, long, long) _prior = (Globals.FinalityVoteHeight, Globals.FinalityEpochBlocks, Globals.CommitmentDefaultFieldsHeight, Globals.CommitmentFormatV3Height, Globals.CommitmentAccumulatorHeight, Globals.CheckpointFoldHeight);
         private readonly long _applied = StateData.StateAppliedThrough;
-        private readonly (int Budget, int Large) _p = (CheckpointAccumulator.FoldBudget, CheckpointAccumulator.LargeRowWork);
+        private readonly (int Budget, int Large, int WhereMet) _p = (CheckpointAccumulator.FoldBudget, CheckpointAccumulator.LargeRowWork, CheckpointAccumulator.FoldWhereMetWork);
 
         public CheckpointShortHistoryTests(ITestOutputHelper o)
         {
@@ -40,6 +40,7 @@ namespace VerifiedXCore.Tests
             DbContext.Initialize();
             (Globals.FinalityVoteHeight, Globals.FinalityEpochBlocks, Globals.CommitmentDefaultFieldsHeight, Globals.CommitmentFormatV3Height, Globals.CommitmentAccumulatorHeight, Globals.CheckpointFoldHeight) = (600, 10, 610, 620, Gate, Gate);
             CheckpointAccumulator.LargeRowWork = 1;
+            CheckpointAccumulator.FoldWhereMetWork = 0;     // a small row whose key was folded this epoch is passed, as a dear one is
             Seed();
         }
 
@@ -73,7 +74,7 @@ namespace VerifiedXCore.Tests
 
         public void Dispose()
         {
-            (CheckpointAccumulator.FoldBudget, CheckpointAccumulator.LargeRowWork) = _p;
+            (CheckpointAccumulator.FoldBudget, CheckpointAccumulator.LargeRowWork, CheckpointAccumulator.FoldWhereMetWork) = _p;
             CheckpointAccumulator.FoldForTests = null; CheckpointAccumulator.FoldStepForTests = null; CheckpointAccumulator.UndoStepForTests = null; CheckpointAccumulator.NoteStepForTests = null;
             StateData.NoteStateAppliedThrough(_applied);
             try { DbContext.CloseDB(); } catch { }
@@ -242,6 +243,31 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A small row passed by its key's mark (a key folded this epoch), its entry dropped by a fold with budget to spare, that
+        /// fold taken back while the one that passed the row stands: the entry comes back with the fold taken back, and the
+        /// checkpoint takes the key in. With one row's budget and the shipped one, rows put back as they were or stamped above
+        /// the tip.
+        /// </summary>
+        [Theory]
+        [InlineData(2, true)]
+        [InlineData(2, false)]
+        [InlineData(24_576, true)]
+        [InlineData(24_576, false)]
+        public void AnEntryDroppedInAFoldTakenBack_ComesBack(int budget, bool asTheyWere)
+        {
+            CheckpointAccumulator.FoldBudget = budget;
+            Epoch("drop taken back", "", () =>
+            {
+                Block(('w', "a", "xS0"));
+                Block(('w', "a", "xS0"));                           // its start folds the row: the key is marked
+                Block();                                            // its start passes the row by the mark: an entry, Pending
+                Block();                                            // its start folds the key with budget to spare and drops the entry
+                Rollback(2, asTheyWere);
+            });
+            Assert.Equal(0, Report(Stopwatch.StartNew()));
+        }
+
+        /// <summary>
         /// The smallest history the taking back of the set's changes must get right: a large account written, a block that does
         /// not write it, one more start, both blocks taken back, nothing written to the account again. The fold taken back had
         /// folded the Pending key with budget to spare; its entry is put back with the fold. With one row's budget and the
@@ -304,6 +330,8 @@ namespace VerifiedXCore.Tests
                 var script = new List<string>();
                 CheckpointAccumulator.FoldBudget = new[] { 1, 2, 3, 5, 24_576 }[random.Next(5)];
                 script.Add($"b{CheckpointAccumulator.FoldBudget}");
+                CheckpointAccumulator.FoldWhereMetWork = new[] { 0, 1, 6 }[random.Next(3)];        // small rows passed by the mark, or folded where met
+                script.Add($"m{CheckpointAccumulator.FoldWhereMetWork}");
                 var end = _h + 9;
                 var restarted = false;
                 var whole = false;

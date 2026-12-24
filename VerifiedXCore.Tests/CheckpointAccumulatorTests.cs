@@ -27,6 +27,7 @@ namespace VerifiedXCore.Tests
         private readonly long _priorFold = Globals.CheckpointFoldHeight;
         private readonly int _priorBudget = CheckpointAccumulator.FoldBudget;
         private readonly int _priorLarge = CheckpointAccumulator.LargeRowWork;
+        private readonly int _priorWhereMet = CheckpointAccumulator.FoldWhereMetWork;
         private readonly long _priorApplied = StateData.StateAppliedThrough;
         private readonly long _unstampedBefore = StateWriteContext.UnstampedWrites;
         private string? _firstUnstamped;
@@ -65,6 +66,7 @@ namespace VerifiedXCore.Tests
             Globals.CheckpointFoldHeight = _priorFold;
             CheckpointAccumulator.FoldBudget = _priorBudget;
             CheckpointAccumulator.LargeRowWork = _priorLarge;
+            CheckpointAccumulator.FoldWhereMetWork = _priorWhereMet;
             Globals.CustomPath = _priorCustomPath;
             StateWriteContext.Clear();
             try { Directory.Delete(_tempRoot, recursive: true); } catch { }
@@ -1773,6 +1775,97 @@ namespace VerifiedXCore.Tests
 
             for (var b = 8; b <= 10; b++) Start(Gate + b);
             Checkpoint(Gate + 10);
+        }
+
+        private static int LaterEntries() => DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.LaterCollection).Count();
+
+        /// <summary>
+        /// A large account passed (an entry, Pending), then emptied of its tokens so that it is no longer large: the entry is
+        /// dropped when it is met next, by a fold with budget to spare, or else by the checkpoint, so the entries stay as many as
+        /// the large rows there are. Every checkpoint is the one built whole.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void AnEntryWhoseRowIsNoLongerLarge_IsDropped_ByASpareFold_OrByTheCheckpoint(bool spareFold)
+        {
+            CheckpointAccumulator.LargeRowWork = 1;
+            At(Gate - 40, () => StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei
+            {
+                Key = "xShrinks", Balance = 1M,
+                TokenAccounts = Enumerable.Range(0, 10).Select(t => TokenAccount.CreateTokenAccount($"uid-{t}", $"T{t}", $"T{t}", 1M, 0, Gate - 40)).ToList(),
+            }));
+            Checkpoint(Gate);
+            At(Gate + 1, () => { var a = Account("xShrinks"); a.Balance += 1M; StateData.GetAccountStateTrei().UpdateSafe(a); });
+            Start(Gate + 2);                                                                     // passed: an entry
+            Assert.Equal(1, LaterEntries());
+            At(Gate + 2, () => { var a = Account("xShrinks"); a.TokenAccounts = new(); StateData.GetAccountStateTrei().UpdateSafe(a); });
+            Start(Gate + 3);                                                                     // met, its entry Pending still
+            Assert.Equal(1, LaterEntries());
+            if (spareFold)
+            {
+                Start(Gate + 4);                                                                 // folded with budget to spare
+                Assert.Equal(0, LaterEntries());
+                Checkpoint(Gate + 10);
+            }
+            else
+            {
+                for (var b = 4; b <= 10; b++) StartWithoutFold(Gate + b);
+                Assert.Equal(1, LaterEntries());
+                Checkpoint(Gate + 10);                                                           // taken in there
+            }
+            Assert.Equal(0, LaterEntries());
+        }
+
+        /// <summary>
+        /// A large contract passed, its entry left Idle by the checkpoint, then the contract burnt in the next epoch with no
+        /// fold meeting a row of it: the checkpoint drops the entry with the removal note, so no entry outlives its row. Every
+        /// checkpoint is the one built whole.
+        /// </summary>
+        [Fact]
+        public void AnIdleEntryOfABurntContract_IsDroppedWithItsRemovalNote()
+        {
+            CheckpointAccumulator.LargeRowWork = 0;                                              // every row is large
+            At(Gate - 40, () => SmartContractStateTrei.GetSCST().InsertSafe(new SmartContractStateTrei { SmartContractUID = "uid-burnt", OwnerAddress = "xA001", MinterAddress = "xA001" }));
+            Checkpoint(Gate);
+            At(Gate + 1, () => { var c = SmartContractStateTrei.GetSCST().FindOne(x => x.SmartContractUID == "uid-burnt"); c.OwnerAddress = "xA002"; SmartContractStateTrei.GetSCST().UpdateSafe(c); });
+            Start(Gate + 2);
+            Assert.True(LaterEntries() >= 1);
+            Checkpoint(Gate + 10);                                                               // Idle now
+            var idle = DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.LaterCollection).FindAll().Where(e => e["Key"].AsString == "uid-burnt").ToList();
+            Assert.Single(idle);
+            Assert.Equal(0, idle[0]["State"].AsInt32);
+            At(Gate + 12, () => SmartContractStateTrei.DeleteSmartContract(new SmartContractStateTrei { SmartContractUID = "uid-burnt" }));
+            for (var b = 13; b <= 19; b++) Start(Gate + b);
+            Checkpoint(Gate + 20);
+            Assert.DoesNotContain(DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.LaterCollection).FindAll(), e => e["Key"].AsString == "uid-burnt");
+        }
+
+        /// <summary>
+        /// Folds that make two entries for the taking back for a unit of work (a large key folded with budget to spare writes its
+        /// element and its later entry), in every block of several epochs: the next epoch's folds delete an earlier epoch's
+        /// entries at twice the budget a fold, so they keep up, and what is left of them never grows past one epoch's.
+        /// </summary>
+        [Fact]
+        public void TakingBackEntriesOfFoldsThatFoldLargeKeysWithSpareBudget_DoNotPileUp()
+        {
+            CheckpointAccumulator.LargeRowWork = 0;                                              // every row is large: passed, then folded with budget to spare
+            CheckpointAccumulator.FoldBudget = 100;
+            var undo = DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.UndoCollection);
+            Checkpoint(Gate);
+            var most = 0;
+            for (var epoch = 0; epoch < 5; epoch++)
+            {
+                for (var b = 1; b <= 9; b++)
+                {
+                    var height = Gate + 10 * epoch + b;
+                    Start(height);
+                    At(height, () => StateData.GetAccountStateTrei().InsertBulkSafe(Enumerable.Range(0, 50).Select(i => new AccountStateTrei { Key = $"xTwo{height}_{i:D2}", Balance = 1M }).ToList()));
+                }
+                Checkpoint(Gate + 10 * (epoch + 1));
+                if (epoch == 0) most = undo.Count();                                             // one epoch's entries
+                else Assert.InRange(undo.Count(), 0, most + 2 * CheckpointAccumulator.FoldBudget);
+            }
         }
 
         /// <summary>The start of a block whose fold does not run (as when its record was dropped): what it would fold is left behind.</summary>
