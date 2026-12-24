@@ -522,13 +522,13 @@ namespace VerifiedXCore.Tests
             Assert.False(FrostMPCService.HadNoRoom(status, started: false)); // for a start it is a refusal
         }
 
-        public enum FloodOfRefusedStarts { OneStartEach, SixtyStartsEach, FilledBefore_AndAFewAfter }
+        public enum FloodOfRefusedStarts { OneStartEach, SixtyStartsEach, FilledBefore_AndAFewAfter, FilledByThoseThatHoldMore_ThenOneThatHoldsLess }
 
         /// <summary>
         /// Leaders that hold what a ceremony's leader must, and no more, or more than the owner but not for each start, fill the room
         /// the refused starts are kept in, with one start each or with many, after the owner's was refused or before. The owner's went: then a copy of it had the place its fee was
         /// paid for, and its next start was asked for a second fee. They push out their own, whoever sent the owner's start on, and
-        /// from whichever network.
+        /// from whichever network. Where all others hold more, one that holds less than the owner does not have its start kept.
         /// </summary>
         [Theory]
         [InlineData(FloodOfRefusedStarts.OneStartEach, false)]
@@ -536,6 +536,7 @@ namespace VerifiedXCore.Tests
         [InlineData(FloodOfRefusedStarts.SixtyStartsEach, false)]
         [InlineData(FloodOfRefusedStarts.SixtyStartsEach, true)]
         [InlineData(FloodOfRefusedStarts.FilledBefore_AndAFewAfter, true)]
+        [InlineData(FloodOfRefusedStarts.FilledByThoseThatHoldMore_ThenOneThatHoldsLess, true)]
         public async Task LeadersThatHoldLittle_LeaveTheOwnersRefusedStartsKnown(FloodOfRefusedStarts how, bool sentOnFirst)
         {
             using var server = await ParticipantServer();
@@ -546,7 +547,7 @@ namespace VerifiedXCore.Tests
             EveryPlaceTaken();
             var now = TimeUtil.GetTime();
             var flood = 0;
-            var each = how == FloodOfRefusedStarts.OneStartEach ? 1 : 60;
+            var each = how is FloodOfRefusedStarts.OneStartEach or FloodOfRefusedStarts.FilledByThoseThatHoldMore_ThenOneThatHoldsLess ? 1 : 60;
             var holds = how == FloodOfRefusedStarts.SixtyStartsEach ? 10 * StateData.GetSpecificAccountStateTrei(owner.Address)!.Balance : FrostSessionStorage.MinDkgLeaderBalance;
             void Flood(int more) { for (var i = 0; i < more; i++, flood++) FrostSessionStorage.NoteDkgStartAskedForFee(Guid.NewGuid().ToString(), now, "xFlood" + flood / each, "xFlood", holds); }
             if (how == FloodOfRefusedStarts.FilledBefore_AndAFewAfter) Flood(FrostSessionStorage.MaxDkgStartsAskedForFee);
@@ -560,7 +561,14 @@ namespace VerifiedXCore.Tests
                 Assert.Contains(DkgPriorityFee.Marker, (await TryStart(server, StartedFrom, start)).Body);
                 Assert.Equal(HttpStatusCode.OK, (await Abort(server, AbortOf(start, sign))).Status);
             }
-            Flood(how == FloodOfRefusedStarts.FilledBefore_AndAFewAfter ? 250 : FrostSessionStorage.MaxDkgStartsAskedForFee + 1);
+            if (how == FloodOfRefusedStarts.FilledByThoseThatHoldMore_ThenOneThatHoldsLess)
+            {
+                (var little, holds) = (holds, 10 * StateData.GetSpecificAccountStateTrei(owner.Address)!.Balance);
+                Flood(FrostSessionStorage.MaxDkgStartsAskedForFee - FrostSessionStorage.DkgStartsAskedForFeeCount);
+                holds = little;
+                Flood(1);
+            }
+            else Flood(how == FloodOfRefusedStarts.FilledBefore_AndAFewAfter ? 250 : FrostSessionStorage.MaxDkgStartsAskedForFee + 1);
             Assert.Equal(FrostSessionStorage.MaxDkgStartsAskedForFee, FrostSessionStorage.DkgStartsAskedForFeeCount);
 
             room.Paid = FrostSessionStorage.DkgPriorityFeePerPlace;

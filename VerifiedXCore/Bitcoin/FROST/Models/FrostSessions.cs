@@ -647,14 +647,14 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 if (_dkgStartsAskedForFee >= MaxDkgStartsAskedForFee)
                     foreach (var kept in DkgStartsAskedForFee.Values.Where(kept => Expired(kept.Starts[0])).ToList())
                         while (kept.Starts.Count > 0 && Expired(kept.Starts[0])) DropOldest(kept);
-                if (DkgStartsAskedForFee.TryGetValue(leaderAddress, out var own) && own.Starts.Count >= MaxDkgStartsAskedForFeePerLeader)
-                    DropOldest(own);
-                if (_dkgStartsAskedForFee >= MaxDkgStartsAskedForFee)
-                    DropOldest(DkgStartsAskedForFee.Values.MinBy(kept => (kept.Holds / kept.Starts.Count, -kept.Starts.Count))!);
-                if (!DkgStartsAskedForFee.TryGetValue(leaderAddress, out own)) DkgStartsAskedForFee[leaderAddress] = own = new LeadersRefusedStarts();
+                if (!DkgStartsAskedForFee.TryGetValue(leaderAddress, out var own)) DkgStartsAskedForFee[leaderAddress] = own = new LeadersRefusedStarts();
                 own.Holds = balance;
                 own.Starts.Add(new StartAskedForFee(sessionId, leaderAddress, nowSeconds, contentSigner));
                 _dkgStartsAskedForFee++;
+                if (own.Starts.Count > MaxDkgStartsAskedForFeePerLeader) DropOldest(own);
+                // Judged with this one among them: a leader that holds less than any other for each start loses its own, not another's.
+                if (_dkgStartsAskedForFee > MaxDkgStartsAskedForFee)
+                    DropOldest(DkgStartsAskedForFee.Values.MinBy(kept => (kept.Holds / kept.Starts.Count, -kept.Starts.Count, kept.Starts[0].At))!);
             }
         }
 
