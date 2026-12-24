@@ -187,6 +187,94 @@ namespace VerifiedXCore.Tests
             await RefusedForTheFee(server, NextStart(webWallet, owner).Start);
         }
 
+        /// <summary>This validator stops and starts again: what it holds in memory is gone.</summary>
+        private static void Restart(int stoppedSeconds = 30)
+        {
+            foreach (var id in FrostSessionStorage.DKGSessions.Keys.ToList()) FrostSessionStorage.DKGSessions.TryRemove(id, out _);
+            FrostSessionStorage.ForgetDkgStarts();
+            Assert.Empty(KeptPlaces());
+            FrostSessionStorage.RestoreKeptDkgPlaces(TimeUtil.GetTime() + stoppedSeconds);          // FrostServer.Start, before the first request
+        }
+
+        /// <summary>
+        /// A validator restarts between two attempts of a creation that paid, and others fill its places. The place is the creation's still, though
+        /// the fee counts no more: for its next start, and the one after that. Its leader can give it back, and so it can after a second restart.
+        /// </summary>
+        [Theory]
+        [InlineData(true, false)]
+        [InlineData(false, false)]
+        [InlineData(true, true)]
+        public async Task APlaceKeptForACreationThatPaid_IsItsOwnAfterARestart(bool webWallet, bool duringTheAttempt)
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            var (owner, other) = (Signers[3], FundedKey());
+            using var room = new FewPlaces(owner.Address);
+            OthersTakeEveryFreePlace();
+            var (start, sign) = NextStart(webWallet, owner);
+            await Taken(server, start);
+            room.Paid = 0M;                                                         // it counts no more
+            for (var again = 0; again < 3; again++)
+            {
+                if (!duringTheAttempt) Assert.Equal(HttpStatusCode.OK, (await Abort(server, AbortOf(start, sign))).Status);
+                var before = Assert.Single(KeptPlaces());
+                Restart();
+                var after = Assert.Single(KeptPlaces());
+                Assert.Equal((owner.Address, start.SessionId, before.TakenAt, before.Starts, before.PaidAt, before.SourceIp, before.ContentSigner),
+                    (after.KeptFor, after.TakenBy, after.TakenAt, after.Starts, after.PaidAt, after.SourceIp, after.ContentSigner));
+                Assert.Equal(1, PlacesTaken());                                     // no other start has it by then
+                OthersTakeEveryFreePlace();
+                checks.Now += 60_000;
+                await RefusedForTheFee(server, NextStart(webWallet, other).Start);
+
+                // A copy of the start that had it last, sent on by a participant, does not take it.
+                var (copyStatus, copyBody) = await TryStart(server, ForwardedFrom, start);
+                Assert.Equal(HttpStatusCode.TooManyRequests, copyStatus);
+                Assert.Contains(FrostSessionStorage.DkgStartUsedReason, copyBody);
+                Assert.Single(KeptPlaces());
+
+                (start, sign) = NextStart(webWallet, owner);
+                await Taken(server, start);
+            }
+            // The creation has its key elsewhere: what this validator is told then holds after a restart too.
+            await Abort(server, Told(start, sign, finished: true));
+            Assert.Empty(KeptPlaces());
+            Restart();
+            Assert.Empty(KeptPlaces());
+        }
+
+        /// <summary>A place is not kept longer for a restart: not past its ten minutes, nor where another leader that paid has it by then; nor without end, where the clock was set back.</summary>
+        [Fact]
+        public async Task APlaceKeptNoMore_IsNotKeptAfterARestart()
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            var (owner, payer) = (Signers[3], Signers[2]);
+            using var room = new FewPlaces(owner.Address);
+            OthersTakeEveryFreePlace();
+            var (start, sign) = NextStart(true, owner);
+            await Taken(server, start);
+            Restart(FrostSessionStorage.DKG_PLACE_KEPT_SECONDS - 5);
+            Assert.Single(KeptPlaces());
+            Restart(FrostSessionStorage.DKG_PLACE_KEPT_SECONDS + 5);
+            Assert.Empty(KeptPlaces());
+            Restart(-FrostSessionStorage.DKG_PLACE_KEPT_SECONDS - 5);
+            Assert.Empty(KeptPlaces());
+
+            Restart();
+            Assert.Equal(owner.Address, Assert.Single(KeptPlaces()).KeptFor);
+            OthersTakeEveryFreePlace();
+            // Every other place is one that somebody runs a ceremony in who paid as well.
+            FrostSessionStorage.TicketFeesForTests = leader => leader == owner.Address ? 0M : 2M;
+            await Taken(server, NextStart(true, payer).Start);
+            var kept = KeptPlaces().Select(p => p.KeptFor).ToList();
+            Restart();
+            Assert.Equal(kept, KeptPlaces().Select(p => p.KeptFor));
+            Assert.DoesNotContain(owner.Address, kept);
+        }
+
         /// <summary>One fee keeps one place: a leader that ran two ceremonies while it counted, there being room, has a place for one of them later.</summary>
         [Fact]
         public async Task OneFee_KeepsOnePlace()

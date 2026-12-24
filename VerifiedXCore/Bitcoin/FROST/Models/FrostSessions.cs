@@ -942,6 +942,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 {
                     foreach (var session in earlier) session.EndRequests();
                     KeepPlaceIfPaid(kept, place, nowSeconds);
+                    if (KeptPlaceOf(kept.SessionId, kept.LeaderAddress) != null) SaveKeptDkgPlaces();
                 }
             }
         }
@@ -1011,7 +1012,40 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         {
             foreach (var place in KeptDkgPlaces)
                 if (ReferenceEquals(place, gaveUp) || string.Equals(place.TakenBy, gaveUp.SessionId, StringComparison.Ordinal)) place.IsAborted = true;
+            if (KeptDkgPlaces.All(p => !p.IsAborted)) return;
             KeptDkgPlaces = KeptDkgPlaces.Where(p => !p.IsAborted).ToArray();
+            SaveKeptDkgPlaces();
+        }
+
+        /// <summary>
+        /// Writes the kept places down as they are now, for a restart (<see cref="RestoreKeptDkgPlaces"/>): with each change, which is a start of a leader
+        /// that paid, or a place given up. Called with <see cref="DkgPlaceGate"/> held: an older state is not written over a newer one.
+        /// </summary>
+        private static void SaveKeptDkgPlaces() => KeptDkgPlaceStore.Save(KeptDkgPlaces.Select(p => new KeptDkgPlaceStore.Place
+        {
+            KeptFor = p.KeptFor, TakenBy = p.TakenBy, TakenAt = p.TakenAt, Starts = p.Starts, PaidAt = p.PaidAt, SourceIp = p.SourceIp, ContentSigner = p.ContentSigner,
+        }).ToList());
+
+        /// <summary>
+        /// The places kept when this validator stopped are kept on, for what is left of their time. The ceremonies that had them are gone; the
+        /// start that took each last is used, so a copy of it, sent on by a participant, does not take the place from its leader's
+        /// next one. Called before the first request is served; places kept since then stand.
+        /// </summary>
+        internal static void RestoreKeptDkgPlaces(long nowSeconds)
+        {
+            // Nor is one kept that this computer's clock, set right since, would have taken in the future: it had no end.
+            var saved = KeptDkgPlaceStore.Load().Where(p => Math.Abs(nowSeconds - p.TakenAt) <= DKG_PLACE_KEPT_SECONDS).ToList();
+            if (saved.Count == 0) return;
+            lock (DkgPlaceGate)
+            {
+                if (KeptDkgPlaces.Length > 0) return;
+                KeptDkgPlaces = saved.Select(p => new KeptDkgPlace
+                {
+                    KeptFor = p.KeptFor, TakenBy = p.TakenBy, TakenAt = p.TakenAt, Starts = p.Starts, PaidAt = p.PaidAt, SourceIp = p.SourceIp, ContentSigner = p.ContentSigner,
+                }).ToArray();
+            }
+            foreach (var place in saved) NoteDkgStart(place.TakenBy, nowSeconds, place.KeptFor);
+            VerifiedXCore.Utilities.LogUtility.Log($"[FROST] {saved.Count} key ceremony place(s) are kept on after the restart, for leaders that paid the priority fee.", "FrostSessionStorage.RestoreKeptDkgPlaces");
         }
 
         /// <summary>The place a start of this leader under this session id was the last to take, or null. Called with <see cref="DkgPlaceGate"/> held.</summary>
@@ -1391,6 +1425,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 var place = KeptPlaceFor(s, nowSeconds);
                 if (place != null) TakePlace(place, s, nowSeconds);
                 KeepPlaceIfPaid(s, place, nowSeconds);
+                if (KeptPlaceOf(s.SessionId, s.LeaderAddress) != null) SaveKeptDkgPlaces();
                 return true;
             }
         }
@@ -1819,7 +1854,11 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                         && string.Equals(o.SourceIp, network, StringComparison.Ordinal)) < MAX_DKG_SESSIONS_PER_SOURCE)
                 {
                     s.SourceIp = network;
-                    foreach (var place in KeptDkgPlaces) if (string.Equals(place.TakenBy, s.SessionId, StringComparison.Ordinal)) place.SourceIp = network;
+                    if (KeptPlaceOf(s.SessionId, s.LeaderAddress) is { } place)
+                    {
+                        place.SourceIp = network;
+                        SaveKeptDkgPlaces();
+                    }
                 }
         }
 
