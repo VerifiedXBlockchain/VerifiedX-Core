@@ -100,6 +100,7 @@ namespace VerifiedXCore.Tests
 
         public void Dispose()
         {
+            VreeService.EndSurveyForTests();                         // while it still asks this test's network, not a real one
             Globals.LastBlock = _priorLastBlock;
             Globals.IsChainSynced = _priorSynced;
             Globals.IsBlockCaster = _priorCaster;
@@ -2162,6 +2163,27 @@ namespace VerifiedXCore.Tests
             Assert.Contains("no election is open", VreeService.AnswerSignature(H - 1, 0).Refusal);
             _who.Value = _committee[0];
             Assert.Contains("not an elector", VreeService.AnswerSignature(H, 0).Refusal);
+        }
+
+        /// <summary>A request for a signature starts a survey nobody waits for: a test's reset does, so the stores are not closed under it.</summary>
+        [Fact]
+        public void AReset_WaitsForTheSurveyThatRuns()
+        {
+            _who.Value = _electors[0];
+            var open = 0;
+            var asked = 0;
+            CasterDiscoveryService.FetchMembershipResponse = async (_, _) =>
+            {
+                Interlocked.Increment(ref asked);
+                Interlocked.Increment(ref open);
+                await Task.Delay(500);
+                Interlocked.Decrement(ref open);
+                return null;
+            };
+            VreeService.AnswerSignature(H, 0);
+            Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref asked) > 0, 10_000));
+            VreeService.ResetForTests();
+            Assert.Equal(0, Volatile.Read(ref open));
         }
 
         // ── Rule 2: claims ───────────────────────────────────────────────────────────────────────

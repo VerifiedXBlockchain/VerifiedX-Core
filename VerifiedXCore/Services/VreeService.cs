@@ -104,12 +104,22 @@ namespace VerifiedXCore.Services
 
         internal static void ResetForTests()
         {
+            EndSurveyForTests();
             _survey = null; _evidence = null; _lastSignedUnix = 0; _surveyRunning = 0;
             _collected.Clear(); _mySignatures.Clear();
             _acks.Clear(); _peerSeq.Clear(); _lastProbeUnix = 0; _firstProbeUnix = 0; _reachCount = 0; _probedCommittee = "";
             _reachCache = null; _verifiedTips.Clear(); _myAck = null; _lastPullForProbeUnix = 0;
             _reconciledRecord = "";
             _electorViews.Clear();
+        }
+
+        /// <summary>
+        /// Waits for a survey under way. It reads the stores on a thread of its own: closed under it, they leave a transaction
+        /// open whose finalizer ends the process, some tests later.
+        /// </summary>
+        internal static void EndSurveyForTests()
+        {
+            if (!_surveyTask.Wait(TimeSpan.FromSeconds(60))) throw new TimeoutException("A VREE survey did not end within 60 s.");
         }
 
         internal static void NoteSurveyForTests(string tipHash, bool committeeUnreachable, HashSet<string>? down = null) =>
@@ -167,6 +177,7 @@ namespace VerifiedXCore.Services
         private sealed record Survey(string TipHash, long At, bool CommitteeUnreachable, HashSet<string>? Down = null);
         private static volatile Survey? _survey;
         private static int _surveyRunning;
+        private static Task _surveyTask = Task.CompletedTask;
 
         /// <summary>A block above or beside the tip, seen with a certificate that verifies. A bare claim from a peer never gets here.</summary>
         private sealed record Evidence(long Height, string Hash, long At);
@@ -196,7 +207,7 @@ namespace VerifiedXCore.Services
         {
             if (SurveyCounts(_survey, view, SurveySeconds)) return;
             if (Interlocked.CompareExchange(ref _surveyRunning, 1, 0) != 0) return;
-            _ = Task.Run(async () =>
+            _surveyTask = Task.Run(async () =>
             {
                 try { await RunSurveyAsync(view); }
                 catch (Exception ex) { ErrorLogUtility.LogError($"VREE survey failed: {ex.Message}", "VreeService.RunSurveyAsync()"); }
