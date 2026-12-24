@@ -16,11 +16,35 @@ namespace VerifiedXCore.Bitcoin.FROST
     /// be mined, and runs the ceremony again. Unsent, it lapses once the owner's account sends anything else (its nonce is
     /// used) or once it is older than <see cref="Globals.MaxTxAgeSeconds"/>. A wallet that leads the ceremony with its own
     /// owner's key signs the fee itself, at the moment it is needed (<see cref="PayFromThisWalletAsync"/>).
+    /// <para>
+    /// Left to itself a ceremony pays <see cref="Models.FrostSessionStorage.DkgPriorityFeePerPlace"/>, and never more, on top of what its
+    /// owner paid before (it is asked for where that was not enough). An owner that is outbid is told the fee that would win a place
+    /// (FrostSessionStorage.DkgFeeThatWins, FrostDkgRun.PriorityFeeThatWins), and may begin the creation again with a higher one of
+    /// its choice: as validators name it and count it, that is all it is to have paid over the last blocks, and only what is missing is paid.
+    /// </para>
+    /// <para>
+    /// It is carried by several transactions (<see cref="Split"/>): a block takes none whose fee is 1 VFX or more
+    /// (LedgerIntegrityRules.FeeBelowOneVfx), so one of 1 VFX was never mined and no fee could be paid. They are sent together, once each
+    /// passes, and one block can take them all: sent one after another, a fee could be paid in part and then not completed. (Once nonces are
+    /// enforced, Globals.TXHeightRule4, only the first passes and none is sent: they would have to go one a block.)
+    /// </para>
     /// </summary>
     public static class DkgPriorityFee
     {
         /// <summary>In a validator's refusal of a start: its places are full and this leader has not paid the priority fee.</summary>
         public const string Marker = "PRIORITY_FEE_NEEDED";
+
+        /// <summary>What one transaction of the fee carries at most.</summary>
+        internal const decimal MostPerTransaction = 0.99M;
+
+        /// <summary>What one transaction of the fee carries at the least: a block takes none that pays less than a small fee, however little is missing.</summary>
+        internal const decimal LeastPerTransaction = 0.0001M;
+
+        /// <summary>The most an owner can choose.</summary>
+        public const decimal Most = 20M;
+
+        /// <summary>The most transactions a fee is carried by: one more where it is signed in two shares (<see cref="Templates"/>).</summary>
+        internal static readonly int MostTransactions = Split(Most).Count + 1;
 
         /// <summary>The blocks the coordinator waits for a sent priority fee to be mined before it gives up on it.</summary>
         internal static int MinedWithinBlocks = 10;
@@ -28,19 +52,50 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// <summary>How often the coordinator looks for the sent fee in a new block, in milliseconds (tests lower it).</summary>
         internal static int PollMilliseconds = 5_000;
 
+        /// <summary>Why an owner cannot choose this fee for its creation; null when it can.</summary>
+        public static string? ChoiceRefusal(decimal fee) =>
+            fee < Models.FrostSessionStorage.DkgPriorityFeePerPlace ? $"The priority fee must be at least {Models.FrostSessionStorage.DkgPriorityFeePerPlace} VFX."
+            : fee > Most ? $"The priority fee can be at most {Most} VFX."
+            : decimal.Round(fee, 8) != fee ? "The priority fee has at most eight decimal places." : null;
+
+        /// <summary>What each of the transactions that carry <paramref name="fee"/> pays: alike but for the last, which pays the rest, and none above <see cref="MostPerTransaction"/>.</summary>
+        internal static List<decimal> Split(decimal fee)
+        {
+            var count = Math.Max(1, (int)Math.Ceiling(fee / MostPerTransaction));
+            var each = Math.Ceiling(fee / count * 100_000_000M) / 100_000_000M;
+            return Enumerable.Range(1, count).Select(i => i < count ? each : fee - each * (count - 1)).ToList();
+        }
+
         /// <summary>
-        /// The fee transaction an owner signs: from its own address to itself, nothing sent, the priority fee as its fee, its
-        /// next nonce, built (its hash is what the owner signs).
+        /// The fee transactions an owner signs: each from its own address to itself, nothing sent, a part of the priority fee (or of the
+        /// higher <paramref name="fee"/> it chose) as its fee, its next nonces, built (its hash is what the owner signs). Of a fee it chose,
+        /// those for what it did not pay already come first: the rest are sent only as far as what it paid counts no more by then.
         /// </summary>
-        public static Transaction Template(string owner)
+        public static List<Transaction> Templates(string owner, decimal? fee = null)
+        {
+            var all = fee ?? Models.FrostSessionStorage.DkgPriorityFeePerPlace;
+            var missing = all > Models.FrostSessionStorage.DkgPriorityFeePerPlace
+                ? ToSend(all - Models.FrostSessionStorage.LeaderTicketAhead(owner, MinedWithinBlocks)) : all;
+            return Templates(owner, all - missing < LeastPerTransaction ? Split(all) : Split(missing).Concat(Split(all - missing)));
+        }
+
+        /// <summary>What is sent for a fee of which <paramref name="missing"/> is missing: no less than a block takes, and with no more decimals than a fee has.</summary>
+        private static decimal ToSend(decimal missing) => Math.Max(Math.Ceiling(missing * 100_000_000M) / 100_000_000M, LeastPerTransaction);
+
+        private static List<Transaction> Templates(string owner, IEnumerable<decimal> parts)
         {
             var nonce = StateData.GetSpecificAccountStateTrei(owner)?.Nonce ?? 0;
+            return parts.Select((part, i) => Template(owner, part, nonce + i)).ToList();
+        }
+
+        private static Transaction Template(string owner, decimal fee, long nonce)
+        {
             var tx = new Transaction
             {
                 FromAddress = owner,
                 ToAddress = owner,
                 Amount = 0M.ToNormalizeDecimal(),                                    // written with decimal places, as every amount is
-                Fee = Models.FrostSessionStorage.DkgPriorityFeePerPlace.ToNormalizeDecimal(),
+                Fee = LedgerIntegrityRules.CanonicalDecimal(fee),                    // at every height: a web wallet that reads it as a number writes it so, and the hash covers it
                 Nonce = nonce,
                 Timestamp = TimeUtil.GetTime(),
                 TransactionType = TransactionType.TX,
@@ -51,60 +106,75 @@ namespace VerifiedXCore.Bitcoin.FROST
 
         /// <summary>
         /// Puts a fee transaction an outside signer sent into the form the node keeps, as the raw route does
-        /// (TXV1Controller.SendRawTransaction): its address and amount as the node writes them, and its signature with the low
+        /// (TXV1Controller.SendRawTransaction): its address, amount and fee as the node writes them, and its signature with the low
         /// form of s (a key store that writes the high form signs the same). Before <see cref="Refusal"/> and before sending.
         /// </summary>
         public static void Normalize(Transaction tx)
         {
             tx.ToAddress = tx.ToAddress.ToAddressNormalize();
             tx.Amount = tx.Amount.ToNormalizeDecimal();
+            tx.Fee = LedgerIntegrityRules.CanonicalDecimal(tx.Fee);                  // as Template writes it
             if (!string.IsNullOrEmpty(tx.Signature) && !SignatureSpelling.HasLowS(tx.Signature))
                 tx.Signature = SignatureSpelling.NodeForm(tx.Signature);
         }
 
+        /// <summary>Whether <paramref name="tx"/> only pays a fee of <paramref name="owner"/>'s: a plain transfer of nothing from it to itself.</summary>
+        private static bool OnlyPaysAFee(Transaction tx, string owner) =>
+            string.Equals(tx.FromAddress, owner, StringComparison.Ordinal) && string.Equals(tx.ToAddress, owner, StringComparison.Ordinal)
+            && tx.TransactionType == TransactionType.TX && tx.Amount == 0M && string.IsNullOrEmpty(tx.Data) && tx.Fee > 0M;
+
         /// <summary>
-        /// Why <paramref name="tx"/> is not a priority fee <paramref name="owner"/> signed for its ceremony; null when it is: from
-        /// and to the owner, a plain transfer of nothing, a fee of at least the priority fee, its hash its content's, and the
-        /// owner's signature over it.
+        /// Why <paramref name="fee"/> is not a priority fee <paramref name="owner"/> signed for its ceremony; null when it is: each
+        /// from and to the owner, a plain transfer of nothing, a fee a block takes, its hash its content's, and the owner's signature over
+        /// it; one nonce after another; and together a fee the owner can choose (<see cref="ChoiceRefusal"/>).
         /// </summary>
-        public static string? Refusal(Transaction? tx, string owner)
+        public static string? Refusal(IReadOnlyList<Transaction>? fee, string owner)
         {
-            if (tx == null) return "No priority fee transaction.";
-            if (!string.Equals(tx.FromAddress, owner, StringComparison.Ordinal) || !string.Equals(tx.ToAddress, owner, StringComparison.Ordinal))
-                return "The priority fee must be sent from the owner's address to itself.";
-            if (tx.TransactionType != TransactionType.TX || tx.Amount != 0M || !string.IsNullOrEmpty(tx.Data))
-                return "The priority fee must be a plain transfer of nothing.";
-            if (tx.Fee < Models.FrostSessionStorage.DkgPriorityFeePerPlace)
-                return $"The priority fee must be at least {Models.FrostSessionStorage.DkgPriorityFeePerPlace} VFX.";
-            if (!string.Equals(tx.Hash, tx.GetHash(), StringComparison.Ordinal))
-                return "The priority fee transaction's hash does not match its content.";
-            if (string.IsNullOrEmpty(tx.Signature) || !SignatureService.VerifySignature(owner, tx.Hash, tx.Signature))
-                return "The priority fee transaction is not signed by the owner.";
-            return null;
+            if (fee is not { Count: > 0 }) return "No priority fee transaction.";
+            if (fee.Count > MostTransactions) return $"A priority fee is carried by at most {MostTransactions} transactions.";
+            for (var i = 0; i < fee.Count; i++)
+            {
+                var tx = fee[i];
+                if (tx == null) return "No priority fee transaction.";
+                if (!string.Equals(tx.FromAddress, owner, StringComparison.Ordinal) || !string.Equals(tx.ToAddress, owner, StringComparison.Ordinal))
+                    return "The priority fee must be sent from the owner's address to itself.";
+                if (tx.Fee <= 0M || tx.Fee >= 1M)
+                    return "Each transaction of the priority fee must pay a part of it that is below 1 VFX.";
+                if (!OnlyPaysAFee(tx, owner))
+                    return "The priority fee must be a plain transfer of nothing.";
+                if (tx.Nonce != fee[0].Nonce + i)
+                    return "The priority fee's transactions must have one nonce after another.";
+                if (!string.Equals(tx.Hash, tx.GetHash(), StringComparison.Ordinal))
+                    return "The priority fee transaction's hash does not match its content.";
+                if (string.IsNullOrEmpty(tx.Signature) || !SignatureService.VerifySignature(owner, tx.Hash, tx.Signature))
+                    return "The priority fee transaction is not signed by the owner.";
+            }
+            return ChoiceRefusal(fee.Sum(tx => tx.Fee));
         }
 
         /// <summary>
         /// The priority fee of a ceremony this wallet leads for <paramref name="owner"/>, whose key it holds: signed and sent now, once
-        /// validators have asked for it and the ceremony cannot do without them (FrostMPCService.CoordinateDKGCeremony). True once it
-        /// is in a block. Not sent for a validator whose stake it would eat into. <paramref name="sinceHeight"/>: as for
-        /// <see cref="SendAndWaitAsync"/>.
+        /// validators have asked for it and the ceremony cannot do without them (FrostMPCService.CoordinateDKGCeremony). True once it is
+        /// in a block. <paramref name="fee"/>: the one its owner chose, else the priority fee. Not sent for a validator whose stake it would
+        /// eat into. <paramref name="sinceHeight"/>, <paramref name="stillWanted"/>: as for <see cref="SendAndWaitAsync"/>.
         /// </summary>
-        public static async Task<bool> PayFromThisWalletAsync(string owner, long? sinceHeight = null)
+        public static async Task<bool> PayFromThisWalletAsync(string owner, long? sinceHeight = null, decimal? fee = null, Func<bool>? stillWanted = null)
         {
             try
             {
                 var account = AccountData.GetSingleAccount(owner);
                 if (account == null) return false;
-                if (await EarlierFeeAsync(owner, sinceHeight) is { } earlier) return earlier;     // paid already: nothing more is spent
-                var left = (StateData.GetSpecificAccountStateTrei(owner)?.Balance ?? 0M) - Models.FrostSessionStorage.DkgPriorityFeePerPlace;
-                if (account.IsValidating && left - Models.FrostSessionStorage.MinDkgLeaderBalance < ValidatorService.ValidatorRequiredAmount())
+                return await PayAsync(owner, fee ?? Models.FrostSessionStorage.DkgPriorityFeePerPlace, sinceHeight, stillWanted, (left, payer) =>
                 {
-                    LogUtility.Log($"[FROST MPC] Priority fee not sent for {owner}: it validates, and what is left would be less than a validator holds.", "DkgPriorityFee.PayFromThisWalletAsync");
-                    return false;
-                }
-                var tx = Template(owner);
-                tx.Signature = SignatureService.AddressSignature(owner, tx.Hash);
-                return await SendAndWaitAsync(tx, sinceHeight);
+                    if (account.IsValidating && (payer?.Balance ?? 0M) - left - Models.FrostSessionStorage.MinDkgLeaderBalance < ValidatorService.ValidatorRequiredAmount())
+                    {
+                        LogUtility.Log($"[FROST MPC] Priority fee not sent for {owner}: it validates, and what is left would be less than a validator holds.", "DkgPriorityFee.PayFromThisWalletAsync");
+                        return null;
+                    }
+                    var parts = Templates(owner, Split(left));
+                    foreach (var tx in parts) tx.Signature = SignatureService.AddressSignature(owner, tx.Hash);
+                    return parts;
+                });
             }
             catch (Exception ex)
             {
@@ -114,46 +184,117 @@ namespace VerifiedXCore.Bitcoin.FROST
         }
 
         /// <summary>
-        /// Sends the priority fee as a raw transaction is sent (TXV1Controller.SendRawTransaction: verified, rated, checked
-        /// against the sender's waiting transactions and the pool, admitted, broadcast), then waits up to
-        /// <see cref="MinedWithinBlocks"/> blocks until it is in a block. True once it is. Not sent once it has lapsed: the
-        /// owner's account has used its nonce (sent something else) since it was signed. Nor where what it leaves is less than a
-        /// ceremony's leader holds (<see cref="Models.FrostSessionStorage.MinDkgLeaderBalance"/>): it would be paid for nothing.
-        /// Nor beside an earlier one of the same owner: one still waiting to be mined is waited for in its place, and one mined
-        /// since the ceremony began (above <paramref name="sinceHeight"/>, its start's height) is the fee it was asked for.
+        /// Sends the priority fee an owner signed beforehand (<see cref="Refusal"/> is null for it), as many of its transactions as what is left
+        /// to pay needs, and waits up to <see cref="MinedWithinBlocks"/> blocks until they are in blocks: true once they are. Not sent once
+        /// it has lapsed: the owner's account has used its nonce (sent something else) since it was signed. Nor once
+        /// <paramref name="stillWanted"/> says the ceremony no longer is. What the owner paid since the ceremony began (above
+        /// <paramref name="sinceHeight"/>, its start's height) is part of it (<see cref="PayAsync"/>).
         /// </summary>
-        public static async Task<bool> SendAndWaitAsync(Transaction tx, long? sinceHeight = null)
+        public static async Task<bool> SendAndWaitAsync(IReadOnlyList<Transaction> fee, long? sinceHeight = null, Func<bool>? stillWanted = null)
         {
             try
             {
-                Normalize(tx);
-                if (await EarlierFeeAsync(tx.FromAddress, sinceHeight) is { } earlier) return earlier;
-                var payer = StateData.GetSpecificAccountStateTrei(tx.FromAddress);
-                if ((payer?.Nonce ?? 0) != tx.Nonce)
+                foreach (var tx in fee) Normalize(tx);
+                var owner = fee[0].FromAddress;
+                return await PayAsync(owner, fee.Sum(tx => tx.Fee), sinceHeight, stillWanted, (left, payer) =>
                 {
-                    LogUtility.Log($"[FROST MPC] Priority fee {tx.Hash} not sent: it lapsed (the owner's account has used its nonce since it was signed).", "DkgPriorityFee.SendAndWaitAsync");
-                    return false;
-                }
-                if ((payer?.Balance ?? 0M) - tx.Fee < Models.FrostSessionStorage.MinDkgLeaderBalance)
-                {
-                    LogUtility.Log($"[FROST MPC] Priority fee {tx.Hash} not sent: {tx.FromAddress} would be left with less than the {Models.FrostSessionStorage.MinDkgLeaderBalance} VFX a key ceremony's leader holds.", "DkgPriorityFee.SendAndWaitAsync");
-                    return false;
-                }
+                    if ((payer?.Nonce ?? 0) != fee[0].Nonce)
+                    {
+                        LogUtility.Log($"[FROST MPC] Priority fee of {owner} not sent: it lapsed (the owner's account has used its nonce since it was signed).", "DkgPriorityFee.SendAndWaitAsync");
+                        return null;
+                    }
+                    var parts = new List<Transaction>();
+                    foreach (var tx in fee)
+                        if (parts.Sum(part => part.Fee) < left) parts.Add(tx);
+                    return parts;
+                });
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"The signed priority fee could not be sent: {ex.Message}", "DkgPriorityFee.SendAndWaitAsync");
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Pays what is left of <paramref name="fee"/> with the transactions <paramref name="signed"/> gives for it (from what is left, and the
+        /// owner's account), all of them or none, and waits until they are mined. A priority fee of the owner's still waiting to be
+        /// mined is waited for first. Then what it paid is taken off: since the ceremony began where this is the priority fee it was asked for, and
+        /// all that will still count for its place where it chose a higher one. None is sent where it would leave the owner less than a
+        /// ceremony's leader holds (<see cref="Models.FrostSessionStorage.MinDkgLeaderBalance"/>), or less than its stake, which it cannot
+        /// spend (<see cref="ValidatorBond.LockedAmount"/>): it would be paid for nothing.
+        /// </summary>
+        private static async Task<bool> PayAsync(string owner, decimal fee, long? sinceHeight, Func<bool>? stillWanted, Func<decimal, AccountStateTrei?, IReadOnlyList<Transaction>?> signed)
+        {
+            var tip = Globals.LastBlock?.Height ?? 0;
+            var since = Math.Min(sinceHeight ?? tip, tip);
+            foreach (var waiting in TransactionData.GetPool().Find(t => t.FromAddress == owner && t.ToAddress == owner).Where(t => OnlyPaysAFee(t, owner)).ToList())
+            {
+                LogUtility.Log($"[FROST MPC] Priority fee {waiting.Hash} of {owner} still waits to be mined: no other is sent before it.", "DkgPriorityFee.PayAsync");
+                // The blocks since the ceremony began are looked at too, the tip at the least: a block's transactions leave the pool
+                // some time after it became the tip.
+                since = Math.Min(since, tip - 1);
+                if (!await WaitUntilMinedAsync(waiting.Hash, tip, since)) return false;
+            }
+            tip = Globals.LastBlock?.Height ?? 0;
+            var left = fee - (fee > Models.FrostSessionStorage.DkgPriorityFeePerPlace
+                ? Models.FrostSessionStorage.LeaderTicketAhead(owner, MinedWithinBlocks) : Models.FrostSessionStorage.FeesPaid(owner, since + 1, tip));
+            if (left <= 0M) return true;
+            left = ToSend(left);
+
+            // A block becomes the tip before its transactions are applied: the account is read as they leave it.
+            var payer = StateData.GetSpecificAccountStateTrei(owner);
+            var used = BlockchainData.GetBlockByHeight(tip)?.Transactions?.Where(t => t.FromAddress == owner).Select(t => t.Nonce).DefaultIfEmpty(-1).Max() ?? -1;
+            for (var waited = 0; (payer?.Nonce ?? 0) <= used && waited < AppliedWithinMilliseconds; waited += 100)
+            {
+                await Task.Delay(100);
+                payer = StateData.GetSpecificAccountStateTrei(owner);
+            }
+            if (stillWanted?.Invoke() == false || signed(left, payer) is not { Count: > 0 } parts) return false;
+            var keeps = Math.Max(Models.FrostSessionStorage.MinDkgLeaderBalance, ValidatorBond.LockedAmount(owner, tip + 1));
+            if ((payer?.Balance ?? 0M) - parts.Sum(tx => tx.Fee) < keeps)
+            {
+                LogUtility.Log($"[FROST MPC] Priority fee not sent: {owner} would be left with less than the {keeps} VFX it must keep, as a key ceremony's leader or for its stake.", "DkgPriorityFee.PayAsync");
+                return false;
+            }
+            var from = Globals.LastBlock?.Height ?? 0;
+            if (!await SendAsync(parts)) return false;
+            foreach (var tx in parts)
+                if (!await WaitUntilMinedAsync(tx.Hash, from)) return false;
+            return true;
+        }
+
+        /// <summary>How long a new tip's transactions may take to be applied to the owner's account, in milliseconds.</summary>
+        internal static int AppliedWithinMilliseconds = 30_000;
+
+        /// <summary>
+        /// Sends a fee's transactions as a raw transaction is sent (TXV1Controller.SendRawTransaction: verified, rated, checked
+        /// against the sender's waiting transactions and the pool, admitted, broadcast): whether they were. All of them or none: each is
+        /// verified before the first is admitted, and none is broadcast unless every one was.
+        /// </summary>
+        private static async Task<bool> SendAsync(IReadOnlyList<Transaction> parts)
+        {
+            foreach (var tx in parts)
+            {
                 var (ok, why) = await TransactionValidatorService.VerifyTX(tx);
-                if (!ok)
-                {
-                    LogUtility.Log($"[FROST MPC] Priority fee {tx.Hash} not sent: {why}", "DkgPriorityFee.SendAndWaitAsync");
-                    return false;
-                }
+                if (ok) continue;
+                LogUtility.Log($"[FROST MPC] Priority fee {tx.Hash} not sent: {why}", "DkgPriorityFee.SendAsync");
+                return false;
+            }
+            var pool = TransactionData.GetPool();
+            for (var i = 0; i < parts.Count; i++)
+            {
+                var tx = parts[i];
                 tx.TransactionRating = await TransactionRatingService.GetTransactionRating(tx);
-                if (tx.TransactionRating == TransactionRating.F || TransactionData.PendingOverspendReason(tx) != null || TransactionData.IsPoolConflict(tx)
-                    || !MempoolEvictionUtility.TryAdmitAndInsert(tx, TransactionData.GetPool(), out _))
-                {
-                    LogUtility.Log($"[FROST MPC] Priority fee {tx.Hash} not admitted to the mempool.", "DkgPriorityFee.SendAndWaitAsync");
-                    return false;
-                }
-                var from = Globals.LastBlock?.Height ?? 0;
-                if (AccountData.GetSingleAccount(tx.FromAddress) != null)
+                if (tx.TransactionRating != TransactionRating.F && TransactionData.PendingOverspendReason(tx) == null && !TransactionData.IsPoolConflict(tx)
+                    && MempoolEvictionUtility.TryAdmitAndInsert(tx, pool, out _)) continue;
+                LogUtility.Log($"[FROST MPC] Priority fee {tx.Hash} not admitted to the mempool.", "DkgPriorityFee.SendAsync");
+                foreach (var admitted in parts.Take(i)) pool.DeleteManySafe(t => t.Hash == admitted.Hash);
+                return false;
+            }
+            try
+            {
+                foreach (var tx in parts.Where(tx => AccountData.GetSingleAccount(tx.FromAddress) != null))
                 {
                     // Shown in the owner's wallet, and off its balance, as any transaction this wallet sends: pending until it
                     // is mined, or given up and its amount back once it is too old to be (TransactionData.UpdateWalletTXTask).
@@ -161,35 +302,18 @@ namespace VerifiedXCore.Bitcoin.FROST
                     await TransactionData.AddTxToWallet(tx, true);
                     await AccountData.UpdateLocalBalance(tx.FromAddress, tx.Fee + tx.Amount);
                 }
-                await P2PClient.SendTXMempool(tx);
-                LogUtility.Log($"[FROST MPC] Priority fee {tx.Hash} sent for {tx.FromAddress}; waiting for it to be mined.", "DkgPriorityFee.SendAndWaitAsync");
-                return await WaitUntilMinedAsync(tx.Hash, from);
             }
             catch (Exception ex)
             {
-                ErrorLogUtility.LogError($"Priority fee {tx.Hash} could not be sent: {ex.Message}", "DkgPriorityFee.SendAndWaitAsync");
-                return false;
+                // Sent all the same, and whole: only what the wallet shows lacks it until it is mined.
+                ErrorLogUtility.LogError($"The priority fee could not be written to the wallet: {ex.Message}", "DkgPriorityFee.SendAsync");
             }
-        }
-
-        /// <summary>
-        /// An earlier priority fee of <paramref name="owner"/> that takes the place of another: one waiting in the pool is waited for,
-        /// and one mined above <paramref name="sinceHeight"/> has been paid. Whether it is in a block; null when there is none.
-        /// </summary>
-        private static async Task<bool?> EarlierFeeAsync(string owner, long? sinceHeight)
-        {
-            var tip = Globals.LastBlock?.Height ?? 0;
-            var waiting = TransactionData.GetPool().Find(t => t.FromAddress == owner && t.ToAddress == owner).FirstOrDefault(t => Refusal(t, owner) == null);
-            if (waiting != null)
+            foreach (var tx in parts)
             {
-                LogUtility.Log($"[FROST MPC] Priority fee {waiting.Hash} of {owner} still waits to be mined: no other is sent.", "DkgPriorityFee.EarlierFeeAsync");
-                // The blocks since the ceremony began are looked at too, the tip at the least: a block's transactions leave the pool
-                // some time after it became the tip.
-                return await WaitUntilMinedAsync(waiting.Hash, tip, Math.Min(sinceHeight ?? tip, tip - 1));
+                await P2PClient.SendTXMempool(tx);
+                LogUtility.Log($"[FROST MPC] Priority fee {tx.Hash} ({tx.Fee} VFX) sent for {tx.FromAddress}; waiting for it to be mined.", "DkgPriorityFee.SendAsync");
             }
-            for (var h = sinceHeight is long since ? since + 1 : long.MaxValue; h <= (Globals.LastBlock?.Height ?? 0); h++)
-                if (BlockchainData.GetBlockByHeight(h)?.Transactions?.Any(t => t.FromAddress == owner && Refusal(t, owner) == null) == true) return true;
-            return null;
+            return true;
         }
 
         /// <summary>

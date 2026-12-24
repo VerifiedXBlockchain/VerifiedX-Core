@@ -46,7 +46,7 @@ namespace VerifiedXCore.Tests
             // Below the floor: no place, and told why.
             tickets["xOwner"] = 0.9M;
             Assert.Null(FrostSessionStorage.DkgPlaceToTake(sessions, now, "xOwner", Of, Spent));
-            Assert.StartsWith(DkgPriorityFee.Marker, FrostSessionStorage.DkgFullRoomRefusal(sessions, now, "xOwner", Spent));
+            Assert.StartsWith(DkgPriorityFee.Marker, FrostSessionStorage.DkgFullRoomRefusal(sessions, now, "xOwner", Spent, Of).Why);
             // At it: a place held below the floor is given up first.
             tickets["xOwner"] = 1M;
             Assert.Contains(FrostSessionStorage.DkgPlaceToTake(sessions, now, "xOwner", Of, Spent), squatted);
@@ -54,14 +54,19 @@ namespace VerifiedXCore.Tests
             // A leader holding a place here already needs the fee for each place it would hold.
             Open("xOwner");
             Assert.Null(FrostSessionStorage.DkgPlaceToTake(sessions, now, "xOwner", Of, Spent));
-            Assert.Contains("2", FrostSessionStorage.DkgFullRoomRefusal(sessions, now, "xOwner", Spent));
+            Assert.Contains("2 VFX for this one", FrostSessionStorage.DkgFullRoomRefusal(sessions, now, "xOwner", Spent, Of).Why);
             tickets["xOwner"] = 2M;
             Assert.Contains(FrostSessionStorage.DkgPlaceToTake(sessions, now, "xOwner", Of, Spent), squatted);
 
             // Above the floor: by fees for each place, then by holdings for each place.
             tickets["xSquatter"] = 4M;                                                          // 1 for each of its four places
             Assert.Null(FrostSessionStorage.DkgPlaceToTake(sessions, now, "xOwner", Of, Spent));             // 1 each; it holds 0.5 a place against 2.5
-            Assert.Equal(FrostSessionStorage.DkgRoomFullReason, FrostSessionStorage.DkgFullRoomRefusal(sessions, now, "xOwner", Spent)); // it paid: room full, no fee asked
+            // It paid: no fee is asked for, and it is told the one that wins a place.
+            var (why, wins) = FrostSessionStorage.DkgFullRoomRefusal(sessions, now, "xOwner", Spent, Of);
+            Assert.StartsWith(FrostSessionStorage.DkgRoomFullReason, why);
+            Assert.DoesNotContain(DkgPriorityFee.Marker, why);
+            Assert.Equal(2.01M, wins);
+            Assert.Contains("2.01 VFX in fees over the last 50 blocks would win one (2 VFX paid)", why);
             balances["xOwner"] = 6M;                                                            // 3 held for each of its two places
             Assert.Contains(FrostSessionStorage.DkgPlaceToTake(sessions, now, "xOwner", Of, Spent), squatted);
         }
@@ -192,41 +197,129 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// The fee an owner signs is a plain transfer of nothing from its address to itself with the priority fee as its fee: what
-        /// the prepare route gives is that, signed it passes, and it is admitted as any transaction; changed, it is refused.
+        /// The chain as the fee meets it, on a network where a transaction's fee must be below 1 VFX: a block holds what the producer's pass
+        /// over the pool takes, it is the tip before its transactions are applied to the payer's account, and they leave the pool last.
+        /// </summary>
+        private sealed class Miner : IDisposable
+        {
+            private readonly string _payer;
+            private readonly (Block Tip, long Rule, int Poll) _prior = (Globals.LastBlock, Globals.FeeBelowOneVfxHeight, DkgPriorityFee.PollMilliseconds);
+            private readonly long _begin = Globals.LastBlock.Height;
+            public readonly List<Transaction> Mined = new();
+            /// <summary>What happens once a block's transaction is applied.</summary>
+            public Action<Transaction>? Then;
+
+            public Miner(string payer)
+            {
+                _payer = payer;
+                Globals.FeeBelowOneVfxHeight = 0;
+                DkgPriorityFee.PollMilliseconds = 5;
+                FrostSessionStorage.ForgetTicketFees();
+            }
+
+            public decimal Paid => Mined.Sum(t => t.Fee);
+            public List<Transaction> Waiting() => TransactionData.GetPool().Find(t => t.FromAddress == _payer).Where(t => Mined.All(m => m.Hash != t.Hash)).ToList();
+
+            public async Task Mine(bool leaveThePool = true, params Transaction[] transactions)
+            {
+                var next = new Block { Height = Globals.LastBlock.Height + 1, Hash = $"b-{Globals.LastBlock.Height + 1}-{_payer}", PrevHash = Globals.LastBlock.Hash, Transactions = transactions.ToList() };
+                // What a validator of the block checks of a sender's plain transfers (BlockValidatorService.ValidateBlock): each, and what they take together.
+                var (debits, nonces) = (new SameBlockDebitGuard.State { BlockHeight = next.Height }, new Dictionary<string, long>());
+                foreach (var tx in transactions)
+                {
+                    var (ok, why) = await TransactionValidatorService.VerifyTX(tx, blockVerify: true, processedNonces: nonces, skipPrivatePlonkProofVerification: true, blockHeight: next.Height);
+                    Assert.True(ok, why);
+                    (ok, why) = SameBlockDebitGuard.TryRegister(tx, debits);
+                    Assert.True(ok, why);
+                }
+                BlockchainData.GetBlocks().InsertSafe(next);
+                Mined.AddRange(transactions);
+                Globals.LastBlock = next;
+                await Task.Delay(30);
+                foreach (var tx in transactions)
+                {
+                    Assert.True(tx.Fee < 1M, $"no block takes a fee of {tx.Fee}");
+                    var account = StateData.GetSpecificAccountStateTrei(_payer)!;
+                    (account.Nonce, account.Balance) = (account.Nonce + 1, account.Balance - tx.Fee);
+                    StateData.GetAccountStateTrei().UpdateSafe(account);
+                    Then?.Invoke(tx);
+                    if (leaveThePool) TransactionData.GetPool().DeleteManySafe(t => t.Hash == tx.Hash);
+                }
+            }
+
+            /// <summary>Mines what the producer takes of the payer's until <paramref name="work"/> is done.</summary>
+            public async Task<T> Until<T>(Task<T> work)
+            {
+                for (var end = DateTime.UtcNow.AddSeconds(60); !work.IsCompleted;)
+                {
+                    Assert.True(DateTime.UtcNow < end, "not done within a minute");
+                    var taken = Waiting().Count == 0 ? new List<Transaction>() : (await TransactionData.ProcessTxPool()).Where(t => t.FromAddress == _payer && Mined.All(m => m.Hash != t.Hash)).ToList();
+                    if (taken.Count > 0) await Mine(true, taken.ToArray());
+                    else await Task.Delay(5);
+                }
+                return await work;
+            }
+
+            public void Dispose()
+            {
+                (Globals.LastBlock, Globals.FeeBelowOneVfxHeight, DkgPriorityFee.PollMilliseconds) = _prior;
+                BlockchainData.GetBlocks().DeleteManySafe(b => b.Height > _begin && b.Hash.EndsWith("-" + _payer));
+                TransactionData.GetPool().DeleteManySafe(t => t.FromAddress == _payer);
+                FrostSessionStorage.ForgetTicketFees();
+            }
+        }
+
+        private static Transaction Signed(Transaction tx, V owner)
+        {
+            tx.Build();
+            tx.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(tx.Hash, owner.Key, owner.Pub);
+            return tx;
+        }
+
+        private static List<Transaction> SignedFee(V owner, decimal? fee = null) => DkgPriorityFee.Templates(owner.Address, fee).Select(tx => Signed(tx, owner)).ToList();
+
+        /// <summary>
+        /// The fee an owner signs is plain transfers of nothing from its address to itself that pay the priority fee together, each a fee
+        /// that a block takes (below 1 VFX): what the prepare route gives is that, signed it passes, and each is admitted as any
+        /// transaction; changed, it is refused.
         /// </summary>
         [Fact]
-        public async Task ThePriorityFeeTransaction_IsTheOwnersPlainFee_AndPassesAsAnyTransaction()
+        public async Task ThePriorityFeeTransactions_AreTheOwnersPlainFee_AndPassAsAnyTransaction()
         {
             FrostSessionStorage.DkgPriorityFeePerPlace = 1M;
             var owner = NewKey();
             Holds(owner.Address, 10M);
-            var tx = DkgPriorityFee.Template(owner.Address);
-            Assert.Equal(owner.Address, tx.FromAddress);
-            Assert.Equal(owner.Address, tx.ToAddress);
-            Assert.Equal(0M, tx.Amount);
-            Assert.Equal(1M, tx.Fee);
+            using var chain = new Miner(owner.Address);                                         // a fee of 1 VFX or more is refused
+            var fee = DkgPriorityFee.Templates(owner.Address);
+            Assert.All(fee, tx => Assert.Equal((owner.Address, owner.Address, 0M, 0.5M), (tx.FromAddress, tx.ToAddress, tx.Amount, tx.Fee)));
+            Assert.Equal(new[] { 0L, 1L }, fee.Select(tx => tx.Nonce));
             Assert.Equal("No priority fee transaction.", DkgPriorityFee.Refusal(null, owner.Address));
-            Assert.Contains("not signed", DkgPriorityFee.Refusal(tx, owner.Address));
-            tx.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(tx.Hash, owner.Key, owner.Pub);
-            Assert.Null(DkgPriorityFee.Refusal(tx, owner.Address));
-            var (ok, why) = await TransactionValidatorService.VerifyTX(tx);
-            Assert.True(ok, "VerifyTX: " + why);
+            Assert.Equal("No priority fee transaction.", DkgPriorityFee.Refusal(new Transaction[] { null! }, owner.Address));
+            Assert.Contains("not signed", DkgPriorityFee.Refusal(fee, owner.Address));
+            fee = SignedFee(owner);
+            Assert.Null(DkgPriorityFee.Refusal(fee, owner.Address));
+            foreach (var tx in fee)
+            {
+                var (ok, why) = await TransactionValidatorService.VerifyTX(tx);
+                Assert.True(ok, "VerifyTX: " + why);
+            }
 
-            var cheaper = DkgPriorityFee.Template(owner.Address);
-            cheaper.Fee = 0.5M;
-            cheaper.Build();
-            cheaper.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(cheaper.Hash, owner.Key, owner.Pub);
-            Assert.Contains("at least", DkgPriorityFee.Refusal(cheaper, owner.Address));
-            var toAnother = DkgPriorityFee.Template(owner.Address);
-            toAnother.ToAddress = NewKey().Address;
-            toAnother.Build();
-            toAnother.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(toAnother.Hash, owner.Key, owner.Pub);
-            Assert.Contains("to itself", DkgPriorityFee.Refusal(toAnother, owner.Address));
-            var edited = DkgPriorityFee.Template(owner.Address);
-            edited.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(edited.Hash, owner.Key, owner.Pub);
-            edited.Fee = 2M;                                                                   // its hash no longer its content's
-            Assert.Contains("hash", DkgPriorityFee.Refusal(edited, owner.Address));
+            string? Refused(Action<List<Transaction>> change)
+            {
+                var changed = DkgPriorityFee.Templates(owner.Address);
+                change(changed);
+                return DkgPriorityFee.Refusal(changed.Select(tx => Signed(tx, owner)).ToList(), owner.Address);
+            }
+            Assert.Null(Refused(_ => { }));
+            Assert.Contains("at least", Refused(f => f[1].Fee = 0.4M));
+            Assert.Contains("at least", Refused(f => f.RemoveAt(1)));
+            Assert.Contains("below 1 VFX", Refused(f => f[0].Fee = 1M));                          // no block takes it
+            Assert.Contains("to itself", Refused(f => f[1].ToAddress = NewKey().Address));
+            Assert.Contains("transfer of nothing", Refused(f => f[1].Amount = 0.1M));
+            Assert.Contains("one nonce after another", Refused(f => f[1].Nonce = 0));
+            Assert.Contains("at most", Refused(f => { for (var i = 0; i < 30; i++) f.Add(f[0]); }));
+            fee[0].Fee = 0.9M;                                                                 // its hash no longer its content's
+            Assert.Contains("hash", DkgPriorityFee.Refusal(fee, owner.Address));
         }
 
         /// <summary>
@@ -243,8 +336,6 @@ namespace VerifiedXCore.Tests
         public async Task ACreationAWalletLeads_PaysTheFeeFromItsOwnersAccount_WhenTheFloorNeedsThoseAskingForIt(string owner, bool paid)
         {
             FrostSessionStorage.DkgPriorityFeePerPlace = 1M;
-            var (priorPoll, priorTip) = (DkgPriorityFee.PollMilliseconds, Globals.LastBlock);
-            DkgPriorityFee.PollMilliseconds = 10;
             var key = NewKey();
             var validating = owner == "validates on what it holds";
             var held = owner == "holds the fee only" ? 1M : validating ? ValidatorService.ValidatorRequiredAmount() + 1M : 10M;
@@ -252,11 +343,12 @@ namespace VerifiedXCore.Tests
             if (owner != "another wallet's owner")
                 AccountData.GetAccounts().InsertSafe(new Account { Address = key.Address, PublicKey = key.Pub, PrivateKey = key.Key.secret.ToString("x"), Balance = held, IsValidating = validating });
             var validators = Enumerable.Range(0, 20).Select(i => new VBTCValidator { ValidatorAddress = $"xV{i:D2}", IPAddress = "127.0.0.1" }).ToList();
-            List<Transaction> Sent() => TransactionData.GetPool().Find(t => t.FromAddress == key.Address).ToList();
+            using var chain = new Miner(key.Address);
+            var start = Globals.LastBlock.Height;
             FrostMPCService.AttemptRunnerForTests = (uid, session, participants, auth, wholeSet) =>
             {
                 var attempt = new FrostMPCService.DkgAttempt();
-                if (Sent().Count == 0)
+                if (chain.Paid < 1M)
                 {
                     foreach (var p in participants.Take(6)) attempt.Failed[p.ValidatorAddress] = FrostMPCService.PriorityFeeNeededFailure;
                     attempt.Error = "places full";
@@ -268,49 +360,39 @@ namespace VerifiedXCore.Tests
             {
                 var auths = owner != "signed elsewhere" ? null : Enumerable.Range(0, 3)
                     .Select(_ => new PreSignedLeaderAuth { SessionId = Guid.NewGuid().ToString(), StartSignature = "s", StartTimestamp = 1 }).ToList();
-                var ceremony = FrostMPCService.CoordinateDKGCeremony("c", key.Address, validators, 51, preSignedAuths: auths,
-                    participantShortfall: n => n >= 15 ? null : $"Only {n} validator(s) are reachable");
-                // The next block holds what this wallet sent.
-                for (var i = 0; i < 1_000 && !ceremony.IsCompleted && Sent().Count == 0; i++) await Task.Delay(10);
-                var next = new Block { Height = priorTip.Height + 1, Hash = "b-fee-of-" + key.Address, PrevHash = priorTip.Hash, Transactions = Sent() };
-                BlockchainData.GetBlocks().InsertSafe(next);
-                Globals.LastBlock = next;
-                var run = await ceremony;
+                var run = await chain.Until(FrostMPCService.CoordinateDKGCeremony("c", key.Address, validators, 51, preSignedAuths: auths,
+                    participantShortfall: n => n >= 15 ? null : $"Only {n} validator(s) are reachable"));
 
                 Assert.Equal(paid ? 20 : 0, run.Result?.ParticipantAddresses.Count ?? 0);
-                Assert.Equal(paid ? 1 : 0, Sent().Count);
+                Assert.Empty(chain.Waiting());
+                Assert.Equal(paid ? 1M : 0M, chain.Paid);
                 if (!paid) return;
-                var fee = Sent()[0];
-                Assert.Null(DkgPriorityFee.Refusal(fee, key.Address));
-                Assert.Equal(1M, fee.Fee);
-                var shown = TransactionData.GetAll().FindOne(t => t.Hash == fee.Hash);
-                Assert.Equal((-1M, TransactionStatus.Pending), (shown?.Fee, shown?.TransactionStatus));      // so it is followed until mined, or given up
+                Assert.Null(DkgPriorityFee.Refusal(chain.Mined.OrderBy(t => t.Nonce).ToList(), key.Address));
+                Assert.Equal(1, Globals.LastBlock.Height - start);                             // one block takes all of it
+                foreach (var part in chain.Mined)
+                {
+                    var shown = TransactionData.GetAll().FindOne(t => t.Hash == part.Hash);
+                    Assert.Equal((-part.Fee, TransactionStatus.Pending), (shown?.Fee ?? 0M, shown?.TransactionStatus));  // so it is followed until mined, or given up
+                }
                 Assert.Equal(held - 1M, AccountData.GetSingleAccount(key.Address)!.Balance);
             }
-            finally
-            {
-                FrostMPCService.AttemptRunnerForTests = null;
-                (DkgPriorityFee.PollMilliseconds, Globals.LastBlock) = (priorPoll, priorTip);
-                BlockchainData.GetBlocks().DeleteManySafe(b => b.Hash == "b-fee-of-" + key.Address);
-            }
+            finally { FrostMPCService.AttemptRunnerForTests = null; }
         }
 
         /// <summary>
-        /// The fee is paid once where the ceremony was begun again: an earlier one still waiting to be mined is waited for, and one mined
-        /// since the ceremony began is the fee it was asked for. A block's transactions leave the pool some time after it became the tip:
-        /// a fee found there then is in that block. A ceremony its owner cancelled pays none, and makes no further attempt.
+        /// The fee is paid once where the ceremony was begun again: a part of an earlier one still waiting to be mined is waited for and counts,
+        /// as does what was mined since the ceremony began. A block's transactions leave the pool some time after it became the tip:
+        /// a fee found there then is in that block. A ceremony its owner cancelled pays no more, and makes no further attempt.
         /// </summary>
         [Theory]
-        [InlineData("an earlier fee waits")]
-        [InlineData("an earlier fee is mined meanwhile")]
-        [InlineData("an earlier fee is in the tip and still in the pool")]
-        [InlineData("cancelled")]
-        [InlineData("cancelled while its fee waits")]
-        public async Task ACreationAWalletLeads_PaysNoSecondFee_AndNoneOnceCancelled(string how)
+        [InlineData("a part of an earlier fee waits", 0.5)]
+        [InlineData("an earlier fee is mined meanwhile", 0)]
+        [InlineData("an earlier fee is in the tip and still in the pool", 0)]
+        [InlineData("cancelled", 0)]
+        [InlineData("cancelled while a part of an earlier fee waits", 0)]
+        public async Task ACreationAWalletLeads_PaysNoSecondFee_AndNoneOnceCancelled(string how, decimal paidByThisWallet)
         {
             FrostSessionStorage.DkgPriorityFeePerPlace = 1M;
-            var (priorPoll, priorTip) = (DkgPriorityFee.PollMilliseconds, Globals.LastBlock);
-            DkgPriorityFee.PollMilliseconds = 10;
             var key = NewKey();
             // The one whose fee was mined validates, and holds what a validator must and no more: another fee could not be paid.
             var validating = how == "an earlier fee is mined meanwhile";
@@ -318,24 +400,24 @@ namespace VerifiedXCore.Tests
             Holds(key.Address, held);
             AccountData.GetAccounts().InsertSafe(new Account { Address = key.Address, PublicKey = key.Pub, PrivateKey = key.Key.secret.ToString("x"), Balance = held, IsValidating = validating });
             var cancelled = how.StartsWith("cancelled");
-            var inThePool = how is "an earlier fee waits" or "an earlier fee is in the tip and still in the pool" or "cancelled while its fee waits";
-            var earlier = DkgPriorityFee.Template(key.Address);
-            earlier.Timestamp -= 60;
-            earlier.Build();
-            earlier.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(earlier.Hash, key.Key, key.Pub);
-            if (inThePool) TransactionData.GetPool().InsertSafe(earlier);
-            List<Transaction> Waiting() => TransactionData.GetPool().Find(t => t.FromAddress == key.Address).ToList();
-            void Mine(List<Transaction> transactions)
+            var inTheTip = how == "an earlier fee is in the tip and still in the pool";
+            var earlier = DkgPriorityFee.Templates(key.Address);
+            foreach (var tx in earlier)
             {
-                var next = new Block { Height = Globals.LastBlock.Height + 1, Hash = $"b-{Globals.LastBlock.Height + 1}-{key.Address}", PrevHash = Globals.LastBlock.Hash, Transactions = transactions };
-                BlockchainData.GetBlocks().InsertSafe(next);
-                Globals.LastBlock = next;
+                tx.Timestamp -= 60;
+                tx.TransactionRating = TransactionRating.D;                                    // as it entered the pool; one without is taken into no block
+                Signed(tx, key);
             }
+            using var chain = new Miner(key.Address);
+            if (how.EndsWith("a part of an earlier fee waits")) TransactionData.GetPool().InsertSafe(earlier[0]);
+            if (inTheTip) foreach (var tx in earlier) TransactionData.GetPool().InsertSafe(tx);
 
             var ceremonies = (System.Collections.Concurrent.ConcurrentDictionary<string, MPCCeremonyState>)typeof(VerifiedXCore.Bitcoin.Controllers.VBTCController)
                 .GetField("_ceremonies", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.GetValue(null)!;
             var state = new MPCCeremonyState { CeremonyId = "c-" + key.Address, OwnerAddress = key.Address, Status = CeremonyStatus.Round1InProgress, InitiatedTimestamp = TimeUtil.GetTime() };
             ceremonies[state.CeremonyId] = state;
+            void Cancel() => new VerifiedXCore.Bitcoin.Controllers.VBTCController().CancelCeremony(state.CeremonyId, key.Address).Wait();
+            if (how == "cancelled while a part of an earlier fee waits") chain.Then = _ => Cancel();
 
             var validators = Enumerable.Range(0, 20).Select(i => new VBTCValidator { ValidatorAddress = $"xV{i:D2}", IPAddress = "127.0.0.1" }).ToList();
             var attempts = 0;
@@ -347,34 +429,29 @@ namespace VerifiedXCore.Tests
                     attempt.Result = new FrostDKGResult { TaprootAddress = "tb1q" + uid, ParticipantAddresses = participants.Select(p => p.ValidatorAddress).ToList() };
                     return attempt;
                 }
-                if (how is "an earlier fee is mined meanwhile" or "an earlier fee is in the tip and still in the pool") Mine(new List<Transaction> { earlier });
-                if (how == "cancelled") await new VerifiedXCore.Bitcoin.Controllers.VBTCController().CancelCeremony(state.CeremonyId, key.Address);
+                if (how == "an earlier fee is mined meanwhile" || inTheTip) await chain.Mine(!inTheTip, earlier.ToArray());
+                if (how == "cancelled") Cancel();
                 foreach (var p in participants.Take(6)) attempt.Failed[p.ValidatorAddress] = FrostMPCService.PriorityFeeNeededFailure;
                 attempt.Error = "places full";
                 return attempt;
             };
             try
             {
-                var ceremony = FrostMPCService.CoordinateDKGCeremony(state.CeremonyId, key.Address, validators, 51,
+                var run = await chain.Until(FrostMPCService.CoordinateDKGCeremony(state.CeremonyId, key.Address, validators, 51,
                     participantShortfall: n => n >= 15 ? null : $"Only {n} validator(s) are reachable",
-                    stillWanted: () => VerifiedXCore.Bitcoin.Controllers.VBTCController.StillHeld(state.CeremonyId, state));
-                for (var i = 0; i < 100 && !ceremony.IsCompleted; i++) await Task.Delay(10);
-                if (how == "cancelled while its fee waits") await new VerifiedXCore.Bitcoin.Controllers.VBTCController().CancelCeremony(state.CeremonyId, key.Address);
-                if (how != "an earlier fee is in the tip and still in the pool") Mine(Waiting());             // whatever waits by now is mined
-                for (var i = 0; i < DkgPriorityFee.MinedWithinBlocks; i++) Mine(new List<Transaction>());      // and nothing is waited for past that
-                var run = await ceremony;
+                    stillWanted: () => VerifiedXCore.Bitcoin.Controllers.VBTCController.StillHeld(state.CeremonyId, state)));
                 Assert.Equal(cancelled ? 1 : 2, attempts);
 
                 Assert.Equal(cancelled ? 0 : 20, run.Result?.ParticipantAddresses.Count ?? 0);
-                Assert.Equal(inThePool ? new[] { earlier.Hash } : Array.Empty<string>(), Waiting().Select(t => t.Hash));
-                Assert.Equal(held, AccountData.GetSingleAccount(key.Address)!.Balance);                       // nothing sent from here
+                Assert.Null(run.PriorityFeeThatWins);
+                Assert.Empty(chain.Waiting());
+                Assert.Equal(how == "cancelled" ? 0M : cancelled ? 0.5M : 1M, chain.Paid);                  // the earlier one's parts and this wallet's
+                Assert.Equal(held - paidByThisWallet, AccountData.GetSingleAccount(key.Address)!.Balance);
             }
             finally
             {
                 FrostMPCService.AttemptRunnerForTests = null;
                 ceremonies.TryRemove(state.CeremonyId, out _);
-                (DkgPriorityFee.PollMilliseconds, Globals.LastBlock) = (priorPoll, priorTip);
-                BlockchainData.GetBlocks().DeleteManySafe(b => b.Hash.EndsWith("-" + key.Address));
             }
         }
 
@@ -410,13 +487,12 @@ namespace VerifiedXCore.Tests
             FrostSessionStorage.DkgPriorityFeePerPlace = 1M;
             var owner = NewKey();
             Holds(owner.Address, 10M);
-            var tx = DkgPriorityFee.Template(owner.Address);
-            tx.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(tx.Hash, owner.Key, owner.Pub);
+            var fee = SignedFee(owner);
             var account = StateData.GetSpecificAccountStateTrei(owner.Address)!;
-            account.Nonce = tx.Nonce + 1;                                                  // the owner sent something else
+            account.Nonce = fee[^1].Nonce + 1;                                              // the owner sent something else
             StateData.GetAccountStateTrei().UpdateSafe(account);
-            Assert.False(await DkgPriorityFee.SendAndWaitAsync(tx));
-            Assert.Null(TransactionData.GetPool().FindOne(t => t.Hash == tx.Hash));
+            Assert.False(await DkgPriorityFee.SendAndWaitAsync(fee));
+            Assert.Empty(TransactionData.GetPool().Find(t => t.FromAddress == owner.Address));
         }
 
         /// <summary>A fee an outside signer wrote with the high form of s is the same signature: put in the node's form, it passes as the raw route takes it.</summary>
@@ -426,7 +502,8 @@ namespace VerifiedXCore.Tests
             FrostSessionStorage.DkgPriorityFeePerPlace = 1M;
             var owner = NewKey();
             Holds(owner.Address, 10M);
-            var tx = DkgPriorityFee.Template(owner.Address);
+            var fee = SignedFee(owner);
+            var tx = fee[1];
             var low = VerifiedXCore.Services.SignatureService.CreateSignature(tx.Hash, owner.Key, owner.Pub);
             var halves = low.Split('.');
             var sig = VerifiedXCore.EllipticCurve.Signature.fromBase64(halves[0]);
@@ -434,7 +511,7 @@ namespace VerifiedXCore.Tests
             Assert.False(SignatureSpelling.HasLowS(tx.Signature));
             DkgPriorityFee.Normalize(tx);
             Assert.True(SignatureSpelling.HasLowS(tx.Signature));
-            Assert.Null(DkgPriorityFee.Refusal(tx, owner.Address));
+            Assert.Null(DkgPriorityFee.Refusal(fee, owner.Address));
             var (ok, why) = await TransactionValidatorService.VerifyTX(tx);
             Assert.True(ok, why);
         }
