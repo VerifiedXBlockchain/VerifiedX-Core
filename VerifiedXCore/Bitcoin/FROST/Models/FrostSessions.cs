@@ -1040,8 +1040,9 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// whose leader (<paramref name="leaderAddress"/>) then still holds fewer. The turn of an S3C vault's move does not pass
         /// on: it stays its owner's while the move is open, and owners holding one place each would keep another's move out for
         /// as long as they liked. So where each holds one, a move of a vault (<paramref name="vaultUid"/>) whose owner holds none
-        /// takes the place of the move whose vault holds the least Bitcoin, if its own holds more; never of one that received its
-        /// shares here (<see cref="HoldsItsShares"/>). A start's other limits (its leader's two places) are judged before this.
+        /// takes the place of the move whose vault holds the least Bitcoin, if its own holds more. An S3C vault's move that received
+        /// its shares here is never chosen (<see cref="HoldsItsShares"/>), as it is not given up: a leader that holds more places than
+        /// the others, all of such moves, is passed over. A start's other limits (its leader's two places) are judged before this.
         /// </summary>
         public static DKGSession? RekeyPlaceToTake(IEnumerable<DKGSession> sessions, long nowSeconds, string? leaderAddress = null, string? vaultUid = null)
         {
@@ -1059,11 +1060,13 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             static DKGSession? Least(IEnumerable<DKGSession> of) =>
                 of.OrderBy(s => s.Stage).ThenByDescending(s => s.StartTimestamp).ThenBy(s => s.SessionId, StringComparer.Ordinal).FirstOrDefault();
             var places = sessions.Where(s => DkgIsUnderWay(s, nowSeconds) && !s.IsCompleted && !string.IsNullOrEmpty(s.RekeyOf)).ToList();
-            var outOfTurn = Least(places.Where(s => !string.Equals(HolderOf(s.RekeyOf!), s.LeaderAddress, StringComparison.Ordinal)));
+            static bool FinishesAtOnce(DKGSession s) => HoldsItsShares(s) && IsS3CMove(s.RekeyOf);
+            var outOfTurn = Least(places.Where(s => !FinishesAtOnce(s) && !string.Equals(HolderOf(s.RekeyOf!), s.LeaderAddress, StringComparison.Ordinal)));
             if (outOfTurn != null || string.IsNullOrEmpty(leaderAddress)) return outOfTurn;
-            var most = places.GroupBy(s => s.LeaderAddress ?? "", StringComparer.Ordinal).OrderByDescending(g => g.Count()).ThenBy(g => g.Key, StringComparer.Ordinal).FirstOrDefault();
             var mine = places.Count(s => string.Equals(s.LeaderAddress, leaderAddress, StringComparison.Ordinal));
-            if (most != null && most.Count() > mine + 1) return Least(most);
+            var ofMost = places.GroupBy(s => s.LeaderAddress ?? "", StringComparer.Ordinal).Where(g => g.Count() > mine + 1).OrderByDescending(g => g.Count()).ThenBy(g => g.Key, StringComparer.Ordinal)
+                .Select(g => Least(g.Where(s => !FinishesAtOnce(s)))).FirstOrDefault(s => s != null);
+            if (ofMost != null) return ofMost;
             if (mine > 0 || !IsS3CMove(vaultUid)) return null;
             static long Sats(string? vault) => VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Total(vault!).HeldSats;
             var sats = Sats(vaultUid);
@@ -1157,16 +1160,17 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 var victim = DkgIsUnderWay(chosen, nowSeconds) ? chosen
                     : rekey ? RekeyPlaceToTake(others, nowSeconds, kept.LeaderAddress, kept.RekeyOf) : DkgPlaceToTake(others, nowSeconds, kept.LeaderAddress);
                 if (GiveUp(victim)) { gaveUp = victim; return true; }
-                // A creation refused (its shares came after it was chosen): the next lowest is chosen, again and again, until
+                // One that is not given up (its shares came after it was chosen): the next is chosen, again and again, until
                 // one gives its place or none ranks below the kept start. Each refused one holds its shares, so is not chosen
                 // twice; the room's size bounds the search.
-                if (!rekey && victim != null)
+                if (victim != null)
                 {
                     var refused = new HashSet<DKGSession> { victim };
                     for (var tries = 0; tries < MAX_DKG_SESSIONS; tries++)
                     {
-                        var next = DkgPlaceToTake(DKGSessions.Values.Where(s => !ReferenceEquals(s, kept) && !refused.Contains(s)), nowSeconds, kept.LeaderAddress);
-                        if (next == null) break;
+                        var next = rekey ? RekeyPlaceToTake(others, nowSeconds, kept.LeaderAddress, kept.RekeyOf)
+                            : DkgPlaceToTake(others.Where(s => !refused.Contains(s)), nowSeconds, kept.LeaderAddress);
+                        if (next == null || refused.Contains(next)) break;
                         if (GiveUp(next)) { gaveUp = next; return true; }
                         refused.Add(next);
                     }

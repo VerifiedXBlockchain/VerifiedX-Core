@@ -229,11 +229,14 @@ namespace VerifiedXCore.Tests
         /// An S3C vault's move is led by its owner, and the turns go round the public validators: at an S3C validator whose re-key places were
         /// all taken by other owners' moves, a move gave nobody's place up, however long they were kept. Its owner holds its vault's
         /// turn while its move is open: it takes a place of an owner that holds two, and where each holds one, that of the vault that
-        /// holds the least Bitcoin, if its own holds more. A move that holds its shares here (<paramref name="finishing"/> of them) finishes at
-        /// once and gives none up.
+        /// holds the least Bitcoin, if its own holds more. A move that holds its shares here (<paramref name="finishing"/> of them, or all but
+        /// as many) finishes at once and gives none up: another is asked for its place, also where the shares came after it was chosen.
         /// </summary>
         [Theory]
         [InlineData(2, 0L, 0, true)]
+        [InlineData(2, 0L, 2, true)]
+        [InlineData(2, 0L, -1, true)]
+        [InlineData(2, 0L, int.MaxValue, false)]
         [InlineData(1, 0L, 0, true)]
         [InlineData(1, 200_000L, 0, false)]
         [InlineData(1, 0L, 5, true)]
@@ -259,6 +262,7 @@ namespace VerifiedXCore.Tests
                 // Every re-key place held by other owners' moves to this validator, each of a vault of its own.
                 var now = TimeUtil.GetTime();
                 var places = FrostSessionStorage.DkgPlaces(rekey: true);
+                if (finishing < 0) finishing += places;
                 var fillers = new List<DKGSession>();
                 for (var i = 0; i < places; i++)
                 {
@@ -294,6 +298,25 @@ namespace VerifiedXCore.Tests
                 // The owner whose place was taken does not take it back.
                 var lost = fillers.FirstOrDefault(f => f.IsAborted);
                 if (lost != null) Assert.NotEqual(Minter.Address, FrostSessionStorage.RekeyPlaceToTake(FrostSessionStorage.DKGSessions.Values, TimeUtil.GetTime(), lost.LeaderAddress, lost.RekeyOf)?.LeaderAddress);
+
+                // One whose shares come after it was chosen keeps its place, and the next gives its own.
+                if (finishing != 0 || !taken) return;
+                Assert.True(FrostSessionStorage.DKGSessions.TryRemove(FrostSessionStorage.DKGSessions.Single(s => s.Value.LeaderAddress == Minter.Address)));
+                FrostSessionStorage.DKGSessions.TryRemove(lost!.SessionId, out _);
+                DKGSession Move(string leader, string of) => new()
+                {
+                    SessionId = Guid.NewGuid().ToString(), RekeyOf = of, LeaderAddress = leader, LeaderSigned = true, ParticipantAddresses = key.MoveTo!.ToList(),
+                    StartTimestamp = now, LastProgressTimestamp = now,
+                };
+                var back = Move(lost.LeaderAddress, lost.RekeyOf!);
+                var mine = Move(Minter.Address, vault);
+                Assert.True(FrostSessionStorage.DKGSessions.TryAdd(back.SessionId, back));
+                var chosen = FrostSessionStorage.RekeyPlaceToTake(FrostSessionStorage.DKGSessions.Values, now, Minter.Address, vault)!;
+                Assert.NotNull(chosen);
+                FrostSessionStorage.MarkDkgStage(chosen, FrostSessionStorage.DkgStage.SharesIn, now);
+                Assert.True(FrostSessionStorage.DKGSessions.TryAdd(mine.SessionId, mine));
+                Assert.True(FrostSessionStorage.SettleDkgPlace(chosen, mine, now, out var gaveUp));
+                Assert.True(gaveUp != null && gaveUp != chosen && gaveUp.IsAborted && !chosen.IsAborted && !mine.IsAborted);
             }
             finally
             {
