@@ -620,29 +620,29 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// Validators that are dropped for want of a place come back when the fee is paid, and sit the next attempt out as the floor holds without
         /// them. When one of them is needed after that, it is asked at once, though another is at its network's most: it may have room. Where few
-        /// starts are signed, only as it holds a place for the ceremony (<paramref name="holdsAPlace"/>).
+        /// starts are signed, only as it had room beside the attempt before (<paramref name="hadRoom"/>): asked for a place then, it took the start.
         /// </summary>
         [Theory]
         [InlineData(64, false)]
         [InlineData(8, false)]
         [InlineData(6, true)]
-        public async Task OneThatSatTheLastAttemptOut_IsAskedBeforeAnyWait(int starts, bool holdsAPlace)
+        public async Task OneThatSatTheLastAttemptOut_IsAskedBeforeAnyWait(int starts, bool hadRoom)
         {
             var owner = FundedKey();
             using var room = new FewPlaces(owner.Address) { Paid = 0M };
             using var waits = new Waits();
             var all = Enumerable.Range(0, 8).Select(i => new VBTCValidator { ValidatorAddress = $"xS{i}", IPAddress = "127.0.0.1" }).ToList();
             var (paid, held) = (0, false);
-            FrostMPCService.PlacesHeldForTests = at => held = holdsAPlace && at.Any(v => v.ValidatorAddress == "xS0");
+            FrostMPCService.PlacesHeldForTests = at => held = hadRoom && at.Any(v => v.ValidatorAddress == "xS0");
             try
             {
                 using var attempts = new EachAttempt((n, participants) =>
                 {
                     var attempt = new FrostMPCService.DkgAttempt { Error = "start" };
-                    if (held) attempt.TookPlace.Add("xS0");
+                    if (held) { attempt.TookPlace.Add("xS0"); attempt.HadRoom.Add("xS0"); }
                     foreach (var address in participants.Select(p => p.ValidatorAddress))
                     {
-                        if (address == "xS1" || (address == "xS0" && holdsAPlace && paid == 0)) attempt.AtItsMost.Add(address);
+                        if (address == "xS1" || (address == "xS0" && hadRoom && paid == 0)) attempt.AtItsMost.Add(address);
                         if (attempt.AtItsMost.Contains(address) || (address == "xS0" && paid == 0)) attempt.Failed[address] = "refused the DKG start (HTTP 429)";
                         else if (paid == 0) attempt.Failed[address] = FrostMPCService.PriorityFeeNeededFailure;
                         attempt.Busy.UnionWith(attempt.Failed.Keys);
@@ -657,6 +657,48 @@ namespace VerifiedXCore.Tests
                 Assert.True(run.Result != null, run.Error);
                 Assert.Equal((1, 0.0), (paid, waits.Seconds));
                 Assert.Equal(new[] { "xS0", "xS3", "xS4", "xS5", "xS6", "xS7" }, run.Result!.ParticipantAddresses.OrderBy(a => a, StringComparer.Ordinal));
+            }
+            finally { FrostMPCService.PlacesHeldForTests = null; }
+        }
+
+        /// <summary>
+        /// Eight validators, seven needed, six signed starts. xS0 is busy until the fee is paid, and has room for a minute then; xS2 is at its
+        /// network's most from then on. xS0 took a start beside the first attempt after the fee: it is asked at once, though it is of a version
+        /// that does not say that it keeps places (<paramref name="older"/>).
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task OneThatHadRoomBesideTheLastAttempt_IsAskedAtOnce_WhetherOrNotItKeepsPlaces(bool older)
+        {
+            var owner = FundedKey();
+            using var room = new FewPlaces(owner.Address) { Paid = 0M };
+            using var waits = new Waits();
+            var all = Enumerable.Range(0, 8).Select(i => new VBTCValidator { ValidatorAddress = $"xS{i}", IPAddress = "127.0.0.1" }).ToList();
+            var (paid, held) = (0, false);
+            FrostMPCService.PlacesHeldForTests = at => held = at.Any(v => v.ValidatorAddress == "xS0");
+            try
+            {
+                using var attempts = new EachAttempt((n, participants) =>
+                {
+                    var attempt = new FrostMPCService.DkgAttempt { Error = "start" };
+                    if (held) attempt.HadRoom.Add("xS0");
+                    if (held && !older) attempt.TookPlace.Add("xS0");
+                    foreach (var address in participants.Select(p => p.ValidatorAddress))
+                    {
+                        if (address == "xS2" && paid > 0) { attempt.Failed[address] = "refused the DKG start (HTTP 429)"; attempt.AtItsMost.Add(address); }
+                        else if (address == "xS0" && (paid == 0 || waits.Seconds > 0)) attempt.Failed[address] = "refused the DKG start (HTTP 503)";
+                        else if (paid == 0) attempt.Failed[address] = FrostMPCService.PriorityFeeNeededFailure;
+                    }
+                    attempt.Busy.UnionWith(attempt.Failed.Keys);
+                    return attempt.Failed.Count == 0 ? null : attempt;
+                });
+                var uid = FrostDkgAttestation.NewContractUid(owner.Address);
+                var run = await FrostMPCService.CoordinateDKGCeremony(uid, owner.Address, all, 51, participantShortfall: n => n >= 7 ? null : $"Only {n} of 7",
+                    payPriorityFee: () => { paid++; room.Paid = FrostSessionStorage.DkgPriorityFeePerPlace; return Task.FromResult(true); },
+                    preSignedAuths: SignedBeforehand(owner, uid, CoordinatorKeyFor(uid)).Take(6).ToList());
+                Assert.True(run.Result != null, $"waited {waits.Seconds:0} s; asked: {string.Join(" | ", attempts.Asked.Select(a => string.Join(",", a.Select(x => x[2..]))))}; {run.Error}");
+                Assert.Equal((1, 0.0), (paid, waits.Seconds));
             }
             finally { FrostMPCService.PlacesHeldForTests = null; }
         }
@@ -684,7 +726,7 @@ namespace VerifiedXCore.Tests
                     if (paid > 0 && paidAt == 0) paidAt = n;
                     var attempt = new FrostMPCService.DkgAttempt { Error = "start" };
                     var hasRoom = paid > 0 && (n > paidAt || waits.Seconds > 0);
-                    if (hasRoom && held.Contains("xS2")) attempt.TookPlace.Add("xS2");
+                    if (hasRoom && held.Contains("xS2")) { attempt.TookPlace.Add("xS2"); attempt.HadRoom.Add("xS2"); }
                     foreach (var address in participants.Select(p => p.ValidatorAddress))
                     {
                         attempt.KeepPlaces.Add(address);
