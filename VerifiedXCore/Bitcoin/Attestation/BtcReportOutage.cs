@@ -131,7 +131,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>
         /// From <see cref="Globals.BtcEventProofHeight"/>. The stalled reports recorded before it stay in their table and no rule reads
         /// them. The record of a seat suspended before it counts until the seat leaves that suspension: the Base signer list
-        /// keeps such a seat, and new seats wait for it (ValidatorSeats.KeptOnBaseListOutsideP).
+        /// keeps such a seat, and new seats wait for it (ValidatorSeats.KeptOnBaseListOutsideP, Globals.KeptSeatsHoldJoinsHeight).
         /// </summary>
         private static bool Ended(long vfxHeight) => vfxHeight >= Globals.BtcEventProofHeight;
 

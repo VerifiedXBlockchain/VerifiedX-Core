@@ -19,7 +19,8 @@ namespace VerifiedXCore.Services
     /// <item><b>The last heartbeat counts.</b> A later one before the same change point replaces what an earlier one said, also
     /// when it names nobody. A field that does not have the shape names nobody; a heartbeat is never refused for it.</item>
     /// <item><b>More than half of the reference,</b> not of the seats in force: the reference keeps counting the seats that are
-    /// suspended, so a group that has some seats suspended is no nearer to suspending the rest.</item>
+    /// suspended (but for one past its exit clock, <see cref="SeatSetRow.Reference"/>), so a group that has some seats
+    /// suspended is no nearer to suspending the rest.</item>
     /// <item>Leaving roll calls out of blocks can only keep a seat in P, or keep it named by those that did not hear from it
     /// earlier in the same window: nobody is named whom more than half of the reference did not miss.</item>
     /// </list>

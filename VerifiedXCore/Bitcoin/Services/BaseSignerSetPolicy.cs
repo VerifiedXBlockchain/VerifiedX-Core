@@ -114,12 +114,13 @@ namespace VerifiedXCore.Bitcoin.Services
                 .Where(r => r.ExitPointHeight > 0 && !members.Contains(r.Address)
                             && VerifiedXCore.Services.ValidatorBond.Holds(VerifiedXCore.Services.ValidatorBond.Row(r.Address), nextHeight))
                 .Select(r => r.Address);
-            // From the same rule, seats an outage suspended (finality or attestation) stay on the target while the reference counts
-            // them: taken off at once, one outage left the list to the few seats that kept signing, a minority that mints alone.
+            // From the same rule, seats an outage suspended (finality or attestation) stay on the target while they still have their
+            // seat: taken off at once, one outage left the list to the few seats that kept signing, a minority that mints alone.
             // So do seats on their way back into P (queued, returning): the reference still counts them, and their return clears
             // the outage record. Taken off as the outage ended, the seats coming back together left the list to the few that
             // had kept signing, and the floor kept only two thirds of the reference around them. (From SeatReturnsUnpacedHeight
-            // they come back into P together, at the change point that ends their suspension, and none is kept while it waits.)
+            // they come back into P together, at the change point that ends their suspension, and none is kept while it waits: one
+            // that does keeps its seat, so no change takes it off the contract either.)
             var suspended = changePoint >= Globals.BaseListReferenceRuleHeight
                 ? VerifiedXCore.Services.ValidatorSeats.AllRows()
                     .Where(r => !members.Contains(r.Address) && VerifiedXCore.Services.ValidatorSeats.KeptOnBaseListOutsideP(r, changePoint))
@@ -196,11 +197,11 @@ namespace VerifiedXCore.Bitcoin.Services
         /// it names) takes its validators off too, whichever of the two runs first, so the minimum is kept counting them:
         /// otherwise the second to run would revert and stay pending until it lapsed.
         /// <para>
-        /// From the Base list rule a seat off the target is taken off the contract only once the reference no longer counts it
+        /// From the Base list rule a seat off the target is taken off the contract only once it no longer has its seat
         /// (<see cref="CountedV6"/>, by the keys of <paramref name="contacts"/>, read at this node's tip when not given). A
         /// suspended seat can come back at any time, in the contract's delay or after it, and then needs two thirds of the
         /// shorter list to be put back: with it and another off, a group under a third of the seats could refuse that, and every
-        /// mint and refund. On the list it is back as soon as it signs again. Silent for good, it stops counting at
+        /// mint and refund. On the list it is back as soon as it signs again. Silent for good, it has lost its seat by
         /// <see cref="Globals.SeatSuspendedExitBlocks"/> at the latest, and goes then.
         /// </para>
         /// </summary>
@@ -231,7 +232,7 @@ namespace VerifiedXCore.Bitcoin.Services
         }
 
         /// <summary>
-        /// The Base addresses of the seats the reference counts now, in P or not (<see cref="VerifiedXCore.Services.ValidatorSeats.InReference"/>).
+        /// The Base addresses of those that have their seat now, in P or not (<see cref="VerifiedXCore.Services.ValidatorSeats.InReference"/>).
         /// All from the seat rows as they stand, not from a change point's P beside them: a change point applied while a change is
         /// being judged moves a seat from one to the other, and it must be found in either.
         /// </summary>
@@ -505,7 +506,8 @@ namespace VerifiedXCore.Bitcoin.Services
         /// evidence on this node's chain (<see cref="EjectionsAt"/>). The one V6 rule for a proposed removal: the operator's
         /// signature on a proposal (BaseAdminSigningService) and the members' veto of a pending one (BaseValidatorSyncService)
         /// both ask it at their tip, so a node does not cancel a proposal it would sign. A suspended seat that has shown life is
-        /// kept from then on, not only from the change point that takes it back: a pending removal can run before that. Empty
+        /// kept from then on, not only from the change point that takes it back, and while it waits its turn after that: a pending
+        /// removal can run before it is back. Empty
         /// before the seats are kept.
         /// </summary>
         public static HashSet<string> KeptForRemovalV6At(long tip)
