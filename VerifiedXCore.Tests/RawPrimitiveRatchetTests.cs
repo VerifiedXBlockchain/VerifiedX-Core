@@ -57,6 +57,9 @@ namespace VerifiedXCore.Tests
             new("base-client", new[] { "new Web3", "new RpcClient" },
                 "BaseRpc: an authorizing or an advisory read, or BaseRpc.SenderAsync to send (a client made anywhere else reads Base without the provider checks)",
                 "Bitcoin/Services/BaseRpc.cs"),
+            new("query-text", new[] { "Query.EQ", "Query.Not", "Query.LT", "Query.LTE", "Query.GT", "Query.GTE", "Query.Between", "Query.StartsWith", "Query.In" },
+                "DbQuery, which gives the value as a parameter (LiteDB.Query writes it into the condition's text, and the database compiles and keeps each text it has not seen: slower than the look-up itself, and memory a node never gives back)",
+                "Data/DbQuery.cs"),
         };
 
         /// <summary>The clients of a Base provider: made in BaseRpc only.</summary>
@@ -199,8 +202,24 @@ namespace VerifiedXCore.Tests
                 return;
             }
 
+            var problems = Problems(now);
+            Assert.True(problems.Count == 0, string.Join(Environment.NewLine, problems));
+        }
+
+        /// <summary>On its own too: a look-up written with its value in the text costs the node memory for as long as it runs.</summary>
+        [Fact]
+        public void No_look_up_starts_writing_its_value_into_the_conditions_text()
+        {
+            var problems = Problems(Count(), "query-text");
+            Assert.True(problems.Count == 0, string.Join(Environment.NewLine, problems));
+        }
+
+        /// <summary>Where the uses counted differ from the list, for one primitive or for all.</summary>
+        private static List<string> Problems(SortedDictionary<string, int> now, string? only = null)
+        {
+            bool Judged(string key) => only == null || key.EndsWith("|" + only, StringComparison.Ordinal);
             var problems = new List<string>();
-            foreach (var (key, n) in now)
+            foreach (var (key, n) in now.Where(kv => Judged(kv.Key)))
             {
                 var allowed = RawPrimitiveBaseline.Allowed.TryGetValue(key, out var a) ? a : 0;
                 if (n > allowed)
@@ -209,12 +228,12 @@ namespace VerifiedXCore.Tests
                     problems.Add($"{key}: {n} uses, {allowed} allowed. Use {p.UseInstead}.");
                 }
             }
-            foreach (var (key, allowed) in RawPrimitiveBaseline.Allowed)
+            foreach (var (key, allowed) in RawPrimitiveBaseline.Allowed.Where(kv => Judged(kv.Key)))
             {
                 var n = now.TryGetValue(key, out var c) ? c : 0;
                 if (n < allowed) problems.Add($"{key}: {n} uses, the list still allows {allowed}. Lower the entry (VFX_WRITE_RAW_BASELINE=1).");
             }
-            Assert.True(problems.Count == 0, string.Join(Environment.NewLine, problems));
+            return problems;
         }
 
         [Fact]

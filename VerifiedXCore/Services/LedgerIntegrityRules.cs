@@ -1376,6 +1376,19 @@ namespace VerifiedXCore.Services
         /// </summary>
         public static bool ContractCodeIsTimeless(string? body) => NotTimelessBecause(body) == null;
 
+        /// <summary>
+        /// <see cref="ContractCodeIsTimeless(string?)"/> for a caller that keeps what it makes of the answer: with a <paramref name="fault"/> of
+        /// this node while it read the text (its disk, its memory) the "no" says nothing of the code, and is not to be kept.
+        /// </summary>
+        internal static bool ContractCodeIsTimeless(string? body, out Exception? fault)
+        {
+            fault = null;
+            if (string.IsNullOrEmpty(body)) return false;
+            var facts = FactsOf(body);
+            fault = facts.Fault;
+            return facts.NotTimeless == null;
+        }
+
         /// <summary><see cref="ContractCodeIsTimeless(string?)"/> for a body whose digest (<see cref="BodyDigest"/>) the caller has.</summary>
         public static bool ContractCodeIsTimeless(string? body, string digest) => !string.IsNullOrEmpty(body) && FactsOf(body, digest).NotTimeless == null;
 
@@ -1399,7 +1412,11 @@ namespace VerifiedXCore.Services
         /// or code that does not parse, so every read of it fails. TakesHeight: it declares the function its readers hand the chain's
         /// height to (an evolving contract's).
         /// </summary>
-        private sealed record BodyFacts(string? NotTimeless, string? NotTimelessWithConversions, string? NotClockOnly, long TextUnits, bool NeverRuns = false, bool TakesHeight = false);
+        private sealed record BodyFacts(string? NotTimeless, string? NotTimelessWithConversions, string? NotClockOnly, long TextUnits, bool NeverRuns = false, bool TakesHeight = false)
+        {
+            /// <summary>What went wrong on this node (its disk, its memory) while it read the text: these are then no facts of the body, and are not kept.</summary>
+            public Exception? Fault { get; init; }
+        }
 
         /// <summary>
         /// The facts of each body, by its digest. Decided from the text alone, so the same for the same text on every node at
@@ -1473,7 +1490,7 @@ namespace VerifiedXCore.Services
             digest ??= BodyDigest(body);
             if (_bodyFacts.TryGet(digest, out var kept)) return kept;
             var facts = ParseFacts(body);
-            _bodyFacts.Set(digest, facts);
+            if (facts.Fault == null) _bodyFacts.Set(digest, facts);
             VerifiedXCore.Trillium.ContractReadWork.NoteSpent(facts.TextUnits); // this node's own measure: kept, it costs nothing again
             return facts;
         }
@@ -1522,12 +1539,17 @@ namespace VerifiedXCore.Services
                     Outside(calls.FirstOrDefault(name => !TypeConversions.Contains(name) && name != "dateProc")),
                     textUnits.Value, TakesHeight: declared.Contains("DynamicEvolve"));
             }
-            catch { return All(CannotBeRead); }
+            catch (Exception ex)
+            {
+                return All(CannotBeRead) with { Fault = ex is not System.IO.EndOfStreamException && VerifiedXCore.Data.StateData.IsNodeLocalFault(ex) ? ex : null };
+            }
         }
 
         /// <summary>
         /// Whether a decompiled contract is a vault as every node will read it at every time: it carries the
-        /// TokenizationV2 feature and no other, and its code is timeless.
+        /// TokenizationV2 feature and no other. Its code is timeless too, which the caller has asked of its text before it
+        /// ran the code (<see cref="ContractCodeIsTimeless(string?, out Exception?)"/>): asked again here, a fault of this node
+        /// in between would be a "no" the caller keeps.
         ///
         /// "Is this contract a vault" was answered by running the contract's code and looking for the feature. Contract
         /// code can read the clock (dateProc), and the decompiler hands an evolving contract the node's tip height, so
@@ -1536,11 +1558,10 @@ namespace VerifiedXCore.Services
         /// checked), or an S3C vault that stops saying it is one and so may use the bridge (second path audit,
         /// 14 October 2026). With one feature and no outside input the code has nothing to depend on.
         /// </summary>
-        public static bool VaultCodeIsPlain(SmartContractMain? decompiled, string? body) =>
+        public static bool VaultCodeIsPlain(SmartContractMain? decompiled) =>
             decompiled?.Features != null
             && decompiled.Features.Count(f => f != null) == 1
-            && decompiled.Features.Any(f => f != null && f.FeatureName == FeatureName.TokenizationV2)
-            && ContractCodeIsTimeless(body);
+            && decompiled.Features.Any(f => f != null && f.FeatureName == FeatureName.TokenizationV2);
 
         /// <summary>The deposit script a vault creation would register, as hex; null when the transaction creates no vault.</summary>
         public static string? CreatedVaultDepositScript(Transaction tx, long height)
@@ -2953,14 +2974,20 @@ namespace VerifiedXCore.Services
         public static bool OverTransactionCap(int transactionCount, long height) =>
             height >= Globals.BlockTransactionCapHeight && transactionCount > Globals.MaxTransactionsPerBlock;
 
+        /// <summary>Whether a block with these transactions at <paramref name="height"/> carries more than a block may: transactions, or withdrawals (<see cref="BlockWithdrawalCap"/>).</summary>
+        public static bool OverTransactionCap(ICollection<Transaction> transactions, long height) =>
+            OverTransactionCap(transactions.Count, height) || BlockWithdrawalCap.Over(transactions, height);
+
         /// <summary>
         /// What a producer may put after its coinbase in a block at <paramref name="height"/>: below the cap height
         /// everything, from it no more than the cap leaves room for, in the order given. The priority lane
         /// (MempoolSizeUtility.InPriorityLane) is counted first, so the cap does not cut it by where its sender sorts. A
-        /// sender with a transaction cut has its later ones cut too, so no sender is left with a gap.
+        /// sender with a transaction cut has its later ones cut too, so no sender is left with a gap. Of withdrawals no more
+        /// than a block may carry are taken first (<see cref="BlockWithdrawalCap.Within"/>).
         /// </summary>
         public static List<Transaction> WithinTransactionCap(List<Transaction> afterCoinbase, int alreadyInBlock, long height)
         {
+            afterCoinbase = BlockWithdrawalCap.Within(afterCoinbase, height);
             var room = Math.Max(0, Globals.MaxTransactionsPerBlock - alreadyInBlock);
             if (height < Globals.BlockTransactionCapHeight || afterCoinbase.Count <= room)
                 return afterCoinbase;
@@ -2984,7 +3011,7 @@ namespace VerifiedXCore.Services
         /// null when there is none to hold back: the Bitcoin attestation's transactions share one sender name and carry no
         /// nonce, and so do the ZK-authorized private ones (Privacy.PrivateTransactionTypes.CutSender). Node-local.
         /// </summary>
-        private static string? ProposalCutSender(Transaction tx) =>
+        internal static string? ProposalCutSender(Transaction tx) =>
             VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType)
             || VerifiedXCore.Privacy.PrivateTransactionTypes.CutSender(tx) == null && VerifiedXCore.Privacy.PrivateTransactionTypes.IsZkAuthorizedPrivate(tx.TransactionType)
                 ? null

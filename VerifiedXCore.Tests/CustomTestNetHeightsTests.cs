@@ -698,11 +698,11 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// The report-v4 rules: unset on mainnet and testnet until a release sets them, and together on Marigold from a height
-        /// of their own above the report-v3 follow-up rules'.
+        /// The report-v4 rules: unset on mainnet and testnet until a release sets them, but the count of the text read, which
+        /// testnet has from 462,800, and together on Marigold from a height of their own above the report-v3 follow-up rules'.
         /// </summary>
         [Fact]
-        public void ReportV4Rules_AreUnsetOnMainnetAndTestnet_AndStartTogetherOnMarigold()
+        public void ReportV4Rules_AreUnsetOnMainnet_AndOnTestnetButTheReadCount_AndStartTogetherOnMarigold()
         {
             var gates = new[] { nameof(Globals.ContractTextBoundHeight), nameof(Globals.SeatReturnsUnpacedHeight), nameof(Globals.MarkedReportCountsOnHeight), nameof(Globals.CoinsInValueOrderHeight), nameof(Globals.RecoveryTokensNamedHeight), nameof(Globals.RecoveryOverflowStaysHeight), nameof(Globals.ContractTextReadCountHeight), nameof(Globals.BtcEventProofHeight) };
             Globals.IsTestNet = false;
@@ -710,10 +710,38 @@ namespace VerifiedXCore.Tests
             Globals.ApplyNetworkHeights();
             foreach (var gate in gates) Assert.Equal(long.MaxValue, Gate(gate));
             StartTestnetNode(new Config.Config { TestNet = true });
-            foreach (var gate in gates) Assert.Equal(long.MaxValue, Gate(gate));
+            foreach (var gate in gates) Assert.Equal(gate == nameof(Globals.ContractTextReadCountHeight) ? 462_800L : long.MaxValue, Gate(gate));
             StartTestnetNode(new Config.Config { TestNet = true, TestNetName = "marigold" });
             foreach (var gate in gates) Assert.Equal(Globals.CustomTestNetReportV4RulesHeight, Gate(gate));
             Assert.True(Globals.CustomTestNetReportV4RulesHeight > Globals.CustomTestNetReportV3FollowUpRulesHeight);
+        }
+
+        /// <summary>
+        /// The budget a judged read has (StoredReadBudgetHeight) and the rule that refuses code which catches a limit of it
+        /// (ContractTextReadCountHeight) belong together: a network with the first and not the second can judge a contract by
+        /// another answer than its apply has. So do the limits of one run (ContractRunLimitsHeight), which the rules for a vault's
+        /// code read it within. Mainnet, which has none of them yet, gives all three the same height, and a network that set the
+        /// others before the read count existed has that set. It comes before none of the heights it counts with, on any network.
+        /// </summary>
+        [Fact]
+        public void TheReadCount_StartsWithTheRunLimitsAndTheReadBudgetOnMainnet_AndIsSetWhereverTheBudgetIs()
+        {
+            void HoldsHere()
+            {
+                Assert.True(Globals.StoredReadBudgetHeight == long.MaxValue || Globals.ContractTextReadCountHeight < long.MaxValue);
+                foreach (var before in new[] { nameof(Globals.StoredReadBudgetHeight), nameof(Globals.ContractReadLimitsHeight), nameof(Globals.ContractRunLimitsHeight), nameof(Globals.PathAuditRulesHeight), nameof(Globals.BitcoinAttestationHeight) })
+                    Assert.True(Globals.ContractTextReadCountHeight >= Gate(before), before);
+            }
+            Globals.IsTestNet = false;
+            Globals.IsCustomTestNet = false;
+            Globals.ApplyNetworkHeights();
+            Assert.Equal(Globals.StoredReadBudgetHeight, Globals.ContractTextReadCountHeight);
+            Assert.Equal(Globals.ContractRunLimitsHeight, Globals.ContractTextReadCountHeight);
+            HoldsHere();
+            StartTestnetNode(new Config.Config { TestNet = true });
+            HoldsHere();
+            StartTestnetNode(new Config.Config { TestNet = true, TestNetName = "marigold" });
+            HoldsHere();
         }
 
         /// <summary>
