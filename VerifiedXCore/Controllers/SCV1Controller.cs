@@ -461,6 +461,16 @@ namespace VerifiedXCore.Controllers
                 if (sc == null)
                     return "null";
 
+                // A copy that keeps no texts: the contract as the chain's code reads.
+                if (sc.TextsOnChain && SmartContractStateTrei.GetSmartContractState(id) is { } stubState)
+                {
+                    var read = SmartContractMain.ReadStored(stubState);
+                    read.SmartContractUID = stubState.SmartContractUID;
+                    read.Id = sc.Id;
+                    TokenIconFormat.BlankUndrawableIcons(read);
+                    return JsonConvert.SerializeObject(new[] { new { SmartContract = read, SmartContractCode = "", CurrentOwner = stubState.OwnerAddress } });
+                }
+
                 // Before the code is written from it, so neither the contract nor its code carries an icon a wallet may not draw.
                 TokenIconFormat.BlankUndrawableIcons(sc);
                 var result = await SmartContractReaderService.ReadSmartContract(sc);
@@ -1249,7 +1259,9 @@ namespace VerifiedXCore.Controllers
 
                 // The answer says what was saved: a body that does not read, or whose copy would be past its size, leaves none.
                 if (!await create)
-                    return JsonConvert.SerializeObject(new { Success = false, Message = $"NFT was not created. Its contract could not be read, or it computes more text than a wallet copy keeps." });
+                    return JsonConvert.SerializeObject(new { Success = false, Message = $"NFT was not created. Its contract could not be read." });
+                if (SmartContractMain.SmartContractData.GetSmartContract(scUID)?.TextsOnChain == true)
+                    return JsonConvert.SerializeObject(new { Success = true, Message = $"NFT Created. Its texts are longer than a wallet copy keeps: they are read from the chain." });
 
                 return JsonConvert.SerializeObject(new { Success = true, Message = $"NFT Created." });
             }

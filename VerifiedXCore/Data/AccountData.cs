@@ -291,8 +291,6 @@ namespace VerifiedXCore.Data
 					try
 					{
 						var held = onlyMissing ? SmartContractMain.SmartContractData.GetSmartContract(sc.SmartContractUID) : null;
-						// A copy of this code was refused here already: not read again (it would be refused again).
-						if (held == null && SmartContractMain.SmartContractData.CopyRefused(sc.SmartContractUID, sc.ContractData)) continue;
 						var scMain = held ?? ReadForRestore(sc.SmartContractUID, sc.ContractData);
 
 						// vBTC contracts are always MinterManaged, but a minter who transferred
@@ -310,8 +308,12 @@ namespace VerifiedXCore.Data
 							}
 						}
 
-						// Kept under the chain's id, within the size of a copy; one that is not kept is passed over as an unreadable body is.
-						if (held == null && !SmartContractMain.SmartContractData.SaveReadCopy(scMain, sc.SmartContractUID, sc.ContractData)) continue;
+						// Kept under the chain's id, its texts within the size of a copy (SaveReadCopy); what follows takes the copy kept.
+						if (held == null)
+						{
+							if (SmartContractMain.SmartContractData.SaveReadCopy(scMain, sc.SmartContractUID, sc.ContractData, solicited: sc.MinterAddress == address) is not { } kept) continue;
+							scMain = kept;
+						}
 
 						if (scMain.Features != null)
 						{
@@ -367,11 +369,13 @@ namespace VerifiedXCore.Data
 							continue;
 
 						var held = onlyMissing ? SmartContractMain.SmartContractData.GetSmartContract(sc.SmartContractUID) : null;
-						// A copy of this code was refused here already: not read again (it would be refused again).
-						if (held == null && SmartContractMain.SmartContractData.CopyRefused(sc.SmartContractUID, sc.ContractData)) continue;
 						var scMain = held ?? ReadForRestore(sc.SmartContractUID, sc.ContractData);
 
-						if (held == null && !SmartContractMain.SmartContractData.SaveReadCopy(scMain, sc.SmartContractUID, sc.ContractData)) continue; // as above
+						if (held == null) // as above
+						{
+							if (SmartContractMain.SmartContractData.SaveReadCopy(scMain, sc.SmartContractUID, sc.ContractData) is not { } kept) continue;
+							scMain = kept;
+						}
 
 						if (scMain.Features != null)
 						{

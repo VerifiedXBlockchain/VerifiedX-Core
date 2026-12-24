@@ -1742,10 +1742,30 @@ namespace VerifiedXCore.Services
 
         internal static async Task UpdateSCOwnership()
         {
-            // One copy read at a time, keeping only its id and the names of its features (all this pass looks at).
-            var scList = SmartContractMain.SmartContractData.GetCopySummaries();
-            // The V1 records likewise: only their ids, read one record at a time.
-            var vBTCList = TokenizedBitcoin.GetDb()?.FindAll().Select(r => new TokenizedBitcoin { SmartContractUID = r.SmartContractUID }).ToList();
+            // One copy read at a time, keeping only its id and the names of its features (all this pass looks at). A copy or V1 record
+            // an earlier build saved under an id its code computed, longer than the chain can hold one under, goes; it is not kept
+            // in the list.
+            var tooLong = new List<string>();
+            var scList = SmartContractMain.SmartContractData.GetCopySummaries(sc =>
+            {
+                if (!SmartContractMain.SmartContractData.IdTheChainCanHold(sc.SmartContractUID)) { tooLong.Add(sc.SmartContractUID); return false; }
+                return true;
+            });
+            foreach (var uid in tooLong) SmartContractMain.SmartContractData.DeleteSmartContract(uid);
+            var tooLongV1 = new List<string>();
+            List<TokenizedBitcoin>? vBTCList = null;
+            if (TokenizedBitcoin.GetDb() is { } v1Records)
+            {
+                vBTCList = new List<TokenizedBitcoin>();
+                foreach (var r in v1Records.FindAll())
+                {
+                    if (SmartContractMain.SmartContractData.IdTheChainCanHold(r.SmartContractUID)) vBTCList.Add(new TokenizedBitcoin { SmartContractUID = r.SmartContractUID });
+                    else tooLongV1.Add(r.SmartContractUID);
+                }
+            }
+            foreach (var uid in tooLongV1) TokenizedBitcoin.DeleteSmartContract(uid);
+            if (tooLong.Count + tooLongV1.Count > 0)
+                SCLogUtility.Log($"Removed {tooLong.Count} copies and {tooLongV1.Count} V1 records kept under ids no contract on the chain can have.", "StartupService.UpdateSCOwnership()");
             if(scList != null)
             {
                 foreach(var sc in scList)

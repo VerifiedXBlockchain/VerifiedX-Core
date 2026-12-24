@@ -52,11 +52,12 @@ namespace VerifiedXCore.Tests
             DbContext.Initialize();
             Globals.LastBlock = new Block { Height = 100 };
             SmartContractMain.SmartContractData.CreateForTests = text => { lock (_read) _read.Add(text); };
+            typeof(SmartContractMain.SmartContractData).GetMethod("ForgetReceivedTotal", BindingFlags.NonPublic | BindingFlags.Static)?.Invoke(null, null);
         }
 
         public void Dispose()
         {
-            typeof(SmartContractMain.SmartContractData).GetMethod("ForgetRefusedCopies", BindingFlags.NonPublic | BindingFlags.Static)?.Invoke(null, null);
+            typeof(SmartContractMain.SmartContractData).GetMethod("ForgetReceivedTotal", BindingFlags.NonPublic | BindingFlags.Static)?.Invoke(null, null);
             SmartContractMain.SmartContractData.CreateForTests = null;
             WaitForBackgroundSaves();
             try { DbContext.CloseDB(); } catch { }
@@ -174,6 +175,16 @@ namespace VerifiedXCore.Tests
 
         private static List<SmartContractMain> Copies() => SmartContractMain.SmartContractData.GetSCs().FindAll().ToList();
 
+        /// <summary>A copy that keeps no texts: the contract's id, a short name, no description, a few hundred bytes.</summary>
+        private static void AssertKeepsNoTexts(SmartContractMain copy, string uid)
+        {
+            Assert.Equal(uid, copy.SmartContractUID);
+            Assert.True((bool)(typeof(SmartContractMain).GetProperty("TextsOnChain")?.GetValue(copy) ?? false), "keeps no texts");
+            Assert.True(string.IsNullOrEmpty(copy.Description));
+            Assert.True((copy.Name?.Length ?? 0) <= 128);
+            Assert.True(Stored(copy) < 2_048, $"{Stored(copy)}");
+        }
+
         // The limit as this file states it (SmartContractData.MaxReadCopyBytes and ReadCopyBytesPerCodeChar), measured here as the
         // store writes a copy's texts, so the file also builds and runs against a build without them.
         private const int LeastLimit = 16 * 1024;
@@ -193,9 +204,9 @@ namespace VerifiedXCore.Tests
             }).LongLength;
         }
 
-        /// <summary>Where a node without a folder of its own keeps the source of a copy (SmartContractData.SaveSCLocaly).</summary>
+        /// <summary>Where a node without a folder of its own keeps the source of a copy (SmartContractData.SaveSCLocaly), by its whole id.</summary>
         private static string DefaultSourceFile(string uid) => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "rbx",
-            Globals.IsTestNet ? "SmartContractsTestNet" : "SmartContracts", uid.Split(':')[0] + ".trlm");
+            Globals.IsTestNet ? "SmartContractsTestNet" : "SmartContracts", uid.Replace(':', '_') + ".trlm");
 
         private static async Task Until(DateTime at)
         {
@@ -206,7 +217,7 @@ namespace VerifiedXCore.Tests
         // ── The texts a copy keeps ──────────────────────────────────────────────────────────────────────────────
 
         [Fact]
-        public async Task AReceivedContract_WhoseCodeComputesTextsPastACopysSize_KeepsNoCopy()
+        public async Task AReceivedContract_WhoseCodeComputesTextsPastACopysSize_KeepsACopyWithoutTexts()
         {
             var uid = NewUid();
             var body = ComputedDescription(uid);
@@ -217,18 +228,18 @@ namespace VerifiedXCore.Tests
             await Receive(Transfer(_owner, uid, body));
 
             Assert.NotEmpty(_read);
-            Assert.Empty(Copies());
+            AssertKeepsNoTexts(Assert.Single(Copies()), uid);
         }
 
         [Fact]
-        public async Task ARestore_KeepsNoCopy_NorAV1Record_OfAContractWhoseCodeComputesTextsPastACopysSize()
+        public async Task ARestore_KeepsACopyWithoutTexts_AndNoV1Record_OfAContractWhoseCodeComputesTextsPastACopysSize()
         {
             var uid = NewUid();
             State(uid, ComputedDescription(uid, new List<SmartContractFeatures> { V1Feature() }));
 
             await AccountData.RestoreSmartContractsForAddress(_owner);
 
-            Assert.Empty(Copies());
+            AssertKeepsNoTexts(Assert.Single(Copies()), uid);
             Assert.Empty(TokenizedBitcoin.GetDb()!.FindAll());
         }
 
@@ -245,10 +256,10 @@ namespace VerifiedXCore.Tests
             var copy = Assert.Single(Copies());
             Assert.Equal(uid, copy.SmartContractUID);
             Assert.Equal(description, copy.Description);
-            // Its source is written in this node's own folder, not where a node without one keeps it.
-            var source = Path.Combine(_tempRoot, Globals.IsTestNet ? "RBXTest" : "RBX", Globals.IsTestNet ? "SmartContractsTestNet" : "SmartContracts", uid.Split(':')[0] + ".trlm");
-            for (var i = 0; i < 100 && !File.Exists(source); i++) await Task.Delay(50);
-            Assert.True(File.Exists(source), source);
+            // A contract it was sent writes no source file (nothing reads one), in this node's folder or elsewhere.
+            await Task.Delay(300);
+            var folder = Path.GetDirectoryName(SourceFile(uid))!;
+            Assert.Empty(Directory.Exists(folder) ? Directory.GetFiles(folder) : Array.Empty<string>());
             Assert.False(File.Exists(DefaultSourceFile(uid)));
             Assert.Equal(new string('n', 2_000), copy.Name);
             _out.WriteLine($"stored: {Stored(copy):N0} bytes");
@@ -295,7 +306,7 @@ namespace VerifiedXCore.Tests
         [InlineData("received transfer", true)]
         [InlineData("restore", true)]
         [InlineData("start backfill", true)]
-        public async Task AVaultsCopyPastItsSize_IsKeptWithItsTextsCut_AndAnOrdinaryContractIsNot(string route, bool computed)
+        public async Task AVaultsCopyPastItsSize_IsKeptWithItsTextsCut_AndAnOrdinaryContractKeepsNone(string route, bool computed)
         {
             Globals.PathAuditRulesHeight = 0;
             LocalOwner();
@@ -325,10 +336,10 @@ namespace VerifiedXCore.Tests
                     break;
             }
 
-            var copy = Assert.Single(Copies());
-            Assert.Equal(vaultUid, copy.SmartContractUID);
+            var copy = Assert.Single(Copies(), c => c.SmartContractUID == vaultUid);
             Assert.Equal(1_024, copy.Name.Length);
             Assert.True(Stored(copy) <= LimitFor(vault), $"{Stored(copy)}");
+            if (route == "received transfer") AssertKeepsNoTexts(Assert.Single(Copies(), c => c.SmartContractUID == plainUid), plainUid);
             if (route != "received transfer") Assert.Equal("tb1qfixture", VBTCContractV2.GetContract(vaultUid)?.DepositAddress);
         }
 
@@ -408,7 +419,7 @@ namespace VerifiedXCore.Tests
         [Theory]
         [InlineData(false)]
         [InlineData(true)]
-        public async Task ACatchUp_GivesAHeldCopyTheChainsEvolveStates_OrRemovesACopyThatWouldGrowPastItsSize(bool computed)
+        public async Task ACatchUp_GivesAHeldCopyTheChainsEvolveStates_OrKeepsNoTextsOfACopyThatWouldGrowPastItsSize(bool computed)
         {
             LocalOwner();
             var uid = NewUid();
@@ -429,7 +440,7 @@ namespace VerifiedXCore.Tests
 
             if (computed)
             {
-                Assert.Empty(Copies());
+                AssertKeepsNoTexts(Assert.Single(Copies()), uid); // still listed and transferable, not with states the chain no longer has
                 return;
             }
             var copy = Assert.Single(Copies());
@@ -600,12 +611,19 @@ namespace VerifiedXCore.Tests
             var plain = NewUid();
             State(plain, Plain(plain, "kept"));
 
-            var refused = JObject.Parse(await controller.AddNFTDataFromNetwork(computed));
+            var withoutTexts = JObject.Parse(await controller.AddNFTDataFromNetwork(computed));
             var created = JObject.Parse(await controller.AddNFTDataFromNetwork(plain));
+            var unreadable = NewUid();
+            State(unreadable, "not a contract body");
+            var refused = JObject.Parse(await controller.AddNFTDataFromNetwork(unreadable));
 
-            Assert.False((bool)refused["Success"]!);
+            Assert.True((bool)withoutTexts["Success"]!);
+            Assert.Contains("read from the chain", (string)withoutTexts["Message"]!);
             Assert.True((bool)created["Success"]!, created.ToString());
-            Assert.Equal(plain, Assert.Single(Copies()).SmartContractUID);
+            Assert.Equal("NFT Created.", (string)created["Message"]!);
+            Assert.False((bool)refused["Success"]!);
+            AssertKeepsNoTexts(Assert.Single(Copies(), c => c.SmartContractUID == computed), computed);
+            Assert.Equal("kept", Assert.Single(Copies(), c => c.SmartContractUID == plain).Description);
         }
 
         /// <summary>Adding an NFT from the network waits for the read no longer than NFTTimeout; the read runs on.</summary>
@@ -864,7 +882,7 @@ namespace VerifiedXCore.Tests
             if (computed)
             {
                 Assert.Empty(records);
-                Assert.Empty(Copies());
+                Assert.All(Copies(), c => AssertKeepsNoTexts(c, uid));
                 return;
             }
             Assert.Equal(uid, Assert.Single(records).SmartContractUID);
@@ -874,7 +892,7 @@ namespace VerifiedXCore.Tests
 
         // ── The source written beside a copy ────────────────────────────────────────────────────────────────────
 
-        private string SourceFile(string uid) => Path.Combine(_tempRoot, Globals.IsTestNet ? "RBXTest" : "RBX", Globals.IsTestNet ? "SmartContractsTestNet" : "SmartContracts", uid.Split(':')[0] + ".trlm");
+        private string SourceFile(string uid) => Path.Combine(_tempRoot, Globals.IsTestNet ? "RBXTest" : "RBX", Globals.IsTestNet ? "SmartContractsTestNet" : "SmartContracts", uid.Replace(':', '_') + ".trlm");
 
         private static async Task<bool> Eventually(Func<bool> condition)
         {
@@ -883,11 +901,11 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// A contract received, called back (its copy goes at the next pass) and received again leaves one source text: it goes
-        /// with its copy and is written in place.
+        /// A contract this wallet adds (it asks for it), sent away (its copy goes at the next pass) and added again leaves one
+        /// source text: it goes with its copy and is written in place. A contract it is only sent writes none.
         /// </summary>
         [Fact]
-        public async Task AContractReceivedAgainAndAgain_LeavesOneSourceText_ThatGoesWithItsCopy()
+        public async Task AContractAddedAgainAndAgain_LeavesOneSourceText_ThatGoesWithItsCopy()
         {
             LocalOwner();
             var uid = NewUid();
@@ -900,7 +918,7 @@ namespace VerifiedXCore.Tests
                 var owned = SmartContractStateTrei.GetSmartContractState(uid)!;
                 owned.OwnerAddress = _owner;
                 SmartContractStateTrei.UpdateSmartContract(owned);
-                await Receive(Transfer(_owner, uid, body));
+                Assert.True((bool)JObject.Parse(await new VerifiedXCore.Controllers.SCV1Controller().AddNFTDataFromNetwork(uid))["Success"]!);
                 Assert.True(await Eventually(() => File.Exists(file)), file);
                 length ??= new FileInfo(file).Length;
                 Assert.Equal(length, new FileInfo(file).Length);
@@ -944,9 +962,167 @@ namespace VerifiedXCore.Tests
                 await BringInLine(_owner, NewUid());
                 _out.WriteLine($"{bodies.Count} contracts refused: the first restore {firstMs} ms, {first} reads; the next {againMs} ms, {reads - first} reads");
                 Assert.Equal(first, reads);
-                Assert.Empty(Copies());
+                Assert.Equal(bodies.Count, Copies().Count(c => (bool)(typeof(SmartContractMain).GetProperty("TextsOnChain")?.GetValue(c) ?? false)));
             }
             finally { SmartContractMain.DecompileForTests = null; }
+        }
+
+        // ── What the copies of contracts sent here take together ────────────────────────────────────────────────
+
+        private static void SetReceivedBudget(long bytes) =>
+            typeof(SmartContractMain.SmartContractData).GetProperty("ReceivedCopiesBudgetBytes")!.SetValue(null, bytes);
+
+        private static bool KeepsNoTexts(SmartContractMain copy) => (bool)(typeof(SmartContractMain).GetProperty("TextsOnChain")?.GetValue(copy) ?? false);
+
+        private static long? ReceivedBytes(SmartContractMain copy) => (long?)typeof(SmartContractMain).GetProperty("ReceivedTextBytes")?.GetValue(copy);
+
+        /// <summary>
+        /// Past the budget for copies of contracts this wallet was sent, the oldest of them keep no texts (they stay listed and
+        /// transferable), the newest keep theirs, and one the wallet asked for keeps its texts and is not counted.
+        /// </summary>
+        [Fact]
+        public async Task CopiesOfContractsSentHere_TakeNoMoreThanTheirBudgetTogether_TheOldestKeepNoTexts()
+        {
+            var prior = (long)typeof(SmartContractMain.SmartContractData).GetProperty("ReceivedCopiesBudgetBytes")!.GetValue(null)!;
+            SetReceivedBudget(1L << 20);
+            try
+            {
+                LocalOwner();
+                var asked = NewUid();
+                State(asked, Collection(asked, 5_000));
+                Assert.True((bool)JObject.Parse(await new VerifiedXCore.Controllers.SCV1Controller().AddNFTDataFromNetwork(asked))["Success"]!);
+                var sent = new List<string>();
+                for (var i = 0; i < 8; i++)
+                {
+                    var uid = NewUid();
+                    var body = Collection(uid, 5_000);
+                    State(uid, body);
+                    await Receive(Transfer(_owner, uid, body));
+                    sent.Add(uid);
+                }
+
+                var copies = Copies().ToDictionary(c => c.SmartContractUID);
+                var kept = copies.Values.Sum(c => ReceivedBytes(c) ?? 0);
+                _out.WriteLine($"copies of contracts sent here take {kept:N0} bytes together; {sent.Count(u => KeepsNoTexts(copies[u]))} keep no texts");
+                Assert.True(kept <= 1L << 20, $"{kept}");
+                AssertKeepsNoTexts(copies[sent[0]], sent[0]);
+                AssertKeepsNoTexts(copies[sent[1]], sent[1]);
+                Assert.False(KeepsNoTexts(copies[sent[^1]]));
+                Assert.True(Stored(copies[sent[^1]]) > 100_000);
+                Assert.False(KeepsNoTexts(copies[asked]));
+                Assert.Null(ReceivedBytes(copies[asked]));
+
+                // Still listed, all nine.
+                var listed = JObject.Parse(await new VerifiedXCore.Controllers.SCV1Controller().GetAllSmartContracts(pageNumber: 1, excludeToken: false, tokensOnly: false, search: ""));
+                Assert.Equal(9, (int)listed["Count"]!);
+            }
+            finally { SetReceivedBudget(prior); }
+        }
+
+        /// <summary>
+        /// A copy that keeps no texts is transferred with the chain's own code (the ordinary route), not code written from the
+        /// copy, so the transfer never cuts the contract's texts on the chain.
+        /// </summary>
+        [Fact]
+        public async Task ATransferOfACopyWithoutTexts_CarriesTheChainsCode()
+        {
+            LocalOwner();
+            var uid = NewUid();
+            var body = ComputedDescription(uid);
+            State(uid, body);
+            await Receive(Transfer(_owner, uid, body));
+            var copy = Assert.Single(Copies());
+            AssertKeepsNoTexts(copy, uid);
+
+            await SmartContractService.TransferSmartContract(copy, "xSomeoneElse", null); // no balance: kept as a failed transaction
+
+            var tx = Assert.Single(TransactionData.GetAll().FindAll().ToList(), t => t.FromAddress == _owner);
+            Assert.Equal(body, (string)JArray.Parse(tx.Data!)[0]["Data"]!);
+        }
+
+        // ── What an earlier build left ──────────────────────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// Copies and V1 records an earlier build kept under ids their code computed, longer than any id the chain can hold a
+        /// contract under, go at the next start pass; a copy owned here stays.
+        /// </summary>
+        [Fact]
+        public async Task TheStartPass_RemovesCopiesAndV1RecordsUnderIdsNoContractCanHave_AndKeepsTheRest()
+        {
+            LocalOwner();
+            var kept = NewUid();
+            State(kept, Plain(kept));
+            SmartContractMain.SmartContractData.SaveSmartContract(SmartContractMain.GenerateSmartContractInMemory(Plain(kept)), null);
+            for (var i = 0; i < 3; i++)
+            {
+                var computedId = new string((char)('a' + i), 2_031_616);
+                var copy = SmartContractMain.GenerateSmartContractInMemory(Plain(NewUid()));
+                copy.SmartContractUID = computedId;
+                SmartContractMain.SmartContractData.GetSCs().Insert(copy); // as an earlier build kept it
+                TokenizedBitcoin.GetDb()!.Insert(new TokenizedBitcoin { SmartContractUID = computedId, RBXAddress = _owner, DepositAddress = "tb1qfixture", TokenName = "v1", TokenDescription = "v1" });
+            }
+            Assert.Equal(4, SmartContractMain.SmartContractData.GetSCs().Count());
+
+            await StartupService.UpdateSCOwnership();
+
+            Assert.Equal(kept, Assert.Single(Copies()).SmartContractUID);
+            Assert.Empty(TokenizedBitcoin.GetDb()!.FindAll());
+            var (held, _) = await HeldWhile(async () => { await StartupService.UpdateSCOwnership(); return 0; });
+            Assert.True(held < 4_000_000, $"{held}"); // the next start holds no such id
+        }
+
+        // ── The source file is named by the whole id ─────────────────────────────────────────────────────────────
+
+        [Fact]
+        public async Task TwoContractsWhoseIdsShareTheirFirstPart_KeepASourceEach_AndOneGoingLeavesTheOther()
+        {
+            LocalOwner();
+            var first = Guid.NewGuid().ToString("N");
+            var (a, b) = (first + ":1790000001", first + ":1790000002");
+            var controller = new VerifiedXCore.Controllers.SCV1Controller();
+            foreach (var uid in new[] { a, b })
+            {
+                State(uid, Plain(uid, "text of " + uid));
+                Assert.True((bool)JObject.Parse(await controller.AddNFTDataFromNetwork(uid))["Success"]!);
+            }
+            Assert.True(await Eventually(() => File.Exists(SourceFile(a)) && File.Exists(SourceFile(b))));
+            Assert.NotEqual(SourceFile(a), SourceFile(b));
+
+            var state = SmartContractStateTrei.GetSmartContractState(a)!;
+            state.OwnerAddress = "xSomeoneElse";
+            SmartContractStateTrei.UpdateSmartContract(state);
+            await StartupService.UpdateSCOwnership();
+
+            Assert.False(File.Exists(SourceFile(a)));
+            Assert.True(File.Exists(SourceFile(b)));
+            Assert.Contains("text of " + b, await File.ReadAllTextAsync(SourceFile(b)));
+        }
+
+        // ── A vault whose linked id its code computes ────────────────────────────────────────────────────────────
+
+        [Theory]
+        [InlineData("restore")]
+        [InlineData("received transfer")]
+        public async Task AVaultWhoseCodeComputesItsLinkedId_KeepsItsCopyAndItsRecord(string route)
+        {
+            Globals.PathAuditRulesHeight = 0;
+            LocalOwner();
+            var uid = NewUid();
+            var source = Source(VbtcTestContracts.VaultContractData(uid, Minter, "tb1qfixture"));
+            const string written = "   var linkedContractUID = \"\"";
+            Assert.Contains(written, source);
+            var grown = $"   var linkedContractUID = \"{new string('l', 1_024)}\"" + string.Concat(Enumerable.Repeat("\r\n   linkedContractUID = linkedContractUID + linkedContractUID", 9));
+            var vault = Pack(source.Replace(written, grown));
+            State(uid, vault);
+            Assert.NotNull(VerifiedXCore.Bitcoin.Services.VBTCService.ChainVaultForRecord(uid));
+
+            if (route == "restore") await AccountData.RestoreSmartContractsForAddress(_owner);
+            else await Receive(Transfer(_owner, uid, vault));
+
+            var copy = Assert.Single(Copies());
+            Assert.Equal(uid, copy.SmartContractUID);
+            Assert.True(Stored(copy) <= LimitFor(vault), $"{Stored(copy)}");
+            if (route == "restore") Assert.Equal("tb1qfixture", VBTCContractV2.GetContract(uid)?.DepositAddress);
         }
 
         // ── The pass every start makes ──────────────────────────────────────────────────────────────────────────

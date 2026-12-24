@@ -192,22 +192,22 @@ namespace VerifiedXCore.Services
                     {
                         missing.Add(uid);
                         // Sent here by a reserve account and not final yet: the state's owner is still the sender.
-                        if (state.NextOwner == address && !SmartContractMain.SmartContractData.CopyRefused(uid, state.ContractData))
+                        if (state.NextOwner == address)
                             SmartContractMain.SmartContractData.SaveReadCopy(AccountData.ReadForRestore(state.SmartContractUID, state.ContractData), uid, state.ContractData);
                     }
                     else if (held.Features?.Exists(f => f.FeatureName == FeatureName.Evolving) == true)
                     {
                         var sizeBefore = SmartContractMain.SmartContractData.StoredLength(held);
                         held.Features = AccountData.ReadForRestore(state.SmartContractUID, state.ContractData).Features;
-                        // Within the size of a copy of this code, or no larger than the copy was. Past that the copy goes rather
-                        // than keep states the chain no longer has: the wallet's transfer rebuilds the code from its copy.
+                        // Within the size of a copy of this code, or no larger than the copy was. Past that the copy keeps no texts
+                        // rather than states the chain no longer has: it stays listed, and its transfer carries the chain's code.
                         if (SmartContractMain.SmartContractData.StoredLength(held) <= sizeBefore
                             || SmartContractMain.SmartContractData.FitReadCopy(held, uid, state.ContractData) is not { } why)
                             SmartContractMain.SmartContractData.UpdateSmartContract(held);
                         else
                         {
-                            SmartContractMain.SmartContractData.DeleteSmartContract(uid);
-                            SCLogUtility.Log($"The wallet's copy of contract {uid} is removed, its new evolve states are past its size: {why}.", "WalletContractWork.BringInLineAsync()");
+                            SmartContractMain.SmartContractData.KeepWithoutTexts(held);
+                            SCLogUtility.Log($"The wallet's copy of contract {uid} keeps no texts, its new evolve states are past its size: {why}.", "WalletContractWork.BringInLineAsync()");
                         }
                     }
                 }
@@ -236,7 +236,6 @@ namespace VerifiedXCore.Services
                 if (VBTCContractV2.GetContract(uid) != null || VBTCContractV2.HasLocalClaim(uid) != true) return;
                 if (SmartContractStateTrei.GetSmartContractHeader(uid) is not { } state) return;
                 var held = SmartContractMain.SmartContractData.GetSmartContract(uid);
-                if (held == null && SmartContractMain.SmartContractData.CopyRefused(uid, state.ContractData)) return; // refused here already
                 var contract = held ?? AccountData.ReadForRestore(state.SmartContractUID, state.ContractData);
                 if (contract?.Features?.Exists(f => f.FeatureName == FeatureName.TokenizationV2) == true)
                 {
@@ -252,14 +251,11 @@ namespace VerifiedXCore.Services
                     // a copy of this code, as a copy is kept.
                     if (held == null)
                     {
-                        contract.SmartContractUID = uid;
-                        if (SmartContractMain.SmartContractData.FitReadCopy(contract, uid, state.ContractData) is { } why)
-                        {
-                            SmartContractMain.SmartContractData.NoteRefused(uid, state.ContractData);
-                            SCLogUtility.Log($"The wallet keeps no V1 record of contract {uid}: {why}.", "WalletContractWork.KeepVaultRecordAsync()");
-                            return;
-                        }
+                        // Kept as a copy is; one that keeps no texts gets no V1 record, which would hold them.
+                        if (SmartContractMain.SmartContractData.SaveReadCopy(contract, uid, state.ContractData) is not { TextsOnChain: false } kept) return;
+                        contract = kept;
                     }
+                    else if (held.TextsOnChain) return;
                     await TokenizedBitcoin.SaveSmartContract(contract, null, address).ConfigureAwait(false);
                 }
             }

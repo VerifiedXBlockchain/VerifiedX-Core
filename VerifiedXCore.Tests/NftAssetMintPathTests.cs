@@ -272,7 +272,7 @@ namespace VerifiedXCore.Tests
             // A node run from a folder of its own (this class's temp folder) keeps it there.
             if (!string.IsNullOrEmpty(Globals.CustomPath))
                 root = Globals.CustomPath + (Globals.IsTestNet != true ? "RBX" : "RBXTest");
-            return Path.Combine(root, folder, scUID.Split(':')[0] + ".trlm");
+            return Path.Combine(root, folder, scUID.Replace(':', '_') + ".trlm"); // named by the whole id
         }
 
         /// <summary>A contract's source as a block carries it, naming the given UID.</summary>

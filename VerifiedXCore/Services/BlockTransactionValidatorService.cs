@@ -1628,7 +1628,8 @@ namespace VerifiedXCore.Services
                                         else
                                         {
                                             SCLogUtility.Log($"NFT XFER LOG -1", "BlockTransactionValidatorService.ProcessIncomingTransactions()");
-                                            var transferTask = Task.Run(() => { SmartContractMain.SmartContractData.CreateSmartContract(scStateTrei.ContractData, chainUid: scUID); });
+                                            // Bought by an address here: its copy is not one it was merely sent.
+                                            var transferTask = Task.Run(() => { SmartContractMain.SmartContractData.CreateSmartContract(scStateTrei.ContractData, chainUid: scUID, solicited: localFromAddress != null); });
                                             bool isCompletedSuccessfully = transferTask.Wait(TimeSpan.FromMilliseconds(Globals.NFTTimeout * 1000));
 
                                             if (!isCompletedSuccessfully)
