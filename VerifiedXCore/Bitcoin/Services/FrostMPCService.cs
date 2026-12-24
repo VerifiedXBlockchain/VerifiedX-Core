@@ -477,6 +477,7 @@ namespace VerifiedXCore.Bitcoin.Services
             // were, they used up what the floor can spare, and one ordinary failure more ended a ceremony they would have completed.
             var sittingOut = new Dictionary<string, (DkgSitsOut Why, string Reason, int Attempt)>(StringComparer.Ordinal);
             var hadNoRoom = new HashSet<string>(StringComparer.Ordinal);   // came back after having no room: dropped if it has none again
+            var askedForFee = new HashSet<string>(StringComparer.Ordinal); // came back after asking for the fee: not dropped for want of room before it is paid
             var now = TimeUtil.GetTime();
             foreach (var v in participants)
                 if (RecentDkgFailures.TryGetValue(v.ValidatorAddress, out var known) && known.Until > now)
@@ -567,6 +568,7 @@ namespace VerifiedXCore.Bitcoin.Services
                         sittingOut.Remove(address);
                         if (sits.Why == DkgSitsOut.UploadBudget) sendWholeSet = true;
                         else if (sits.Attempt > 0) hadNoRoom.Add(address);
+                        if (sits.Why == DkgSitsOut.AskedForFee) askedForFee.Add(address);
                     }
                     // Any of them may be a block behind the fee: one that has no room in the attempt after it sits out once more, whatever came before.
                     if (paid) hadNoRoom.Clear();
@@ -610,7 +612,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     var mayComeBack = attemptsToSpare && !hadNoRoom.Contains(address);
                     DkgSitsOut? why = reason == UploadBudgetLeftOutFailure ? (sendWholeSet ? null : DkgSitsOut.UploadBudget)
                         : !SaidNoRoom(address, reason) ? null
-                        : !feeAsked && feeWinsAPlace && (reason == PriorityFeeNeededFailure || (outcome.LostPlace.Contains(address) && !mayComeBack)) ? DkgSitsOut.AskedForFee
+                        : !feeAsked && feeWinsAPlace && (reason == PriorityFeeNeededFailure || askedForFee.Contains(address) || (outcome.LostPlace.Contains(address) && !mayComeBack)) ? DkgSitsOut.AskedForFee
                         : mayComeBack ? DkgSitsOut.NoRoom : null;
                     if (why != null)
                     {

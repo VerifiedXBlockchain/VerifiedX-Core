@@ -51,7 +51,7 @@ namespace VerifiedXCore.Tests
         private static int Needed(int n) => FrostDkgAttestation.RequiredParticipants(n, FrostDkgAttestation.PublicParticipationShare);
 
         /// <summary>What a validator does the next time it is its turn to do something.</summary>
-        public enum Does { AsksForTheFee, HasNoRoom, LosesItsPlace, IsOverTheBudget, Fails }
+        public enum Does { TakesPart, AsksForTheFee, HasNoRoom, LosesItsPlace, IsOverTheBudget, Fails }
 
         /// <summary>Validators as a coordinator meets them: a refused start ends the attempt before anybody can fail a later step.</summary>
         private sealed class Network
@@ -65,8 +65,9 @@ namespace VerifiedXCore.Tests
             public readonly Dictionary<string, int> LosesItsPlaceAt = new(StringComparer.Ordinal);
             /// <summary>In good faith: has no room at the start of this attempt, and has room again after it.</summary>
             public readonly Dictionary<string, int> HasNoRoomAt = new(StringComparer.Ordinal);
-            /// <summary>What each does in turn; past the end, it fails.</summary>
+            /// <summary>What each does in turn; past the end, it fails, or takes part if it is one of <see cref="TakesPartAfterwards"/>.</summary>
             public readonly Dictionary<string, Queue<Does>> Acting = new(StringComparer.Ordinal);
+            public readonly HashSet<string> TakesPartAfterwards = new(StringComparer.Ordinal);
             /// <summary>One of them at a time, the first that takes part; else all of them at once.</summary>
             public bool InTurn;
             /// <summary>Attempts for which a full validator does not see the fee yet, once it is paid.</summary>
@@ -101,7 +102,8 @@ namespace VerifiedXCore.Tests
                 var acting = Acting.Keys.Where(here.Contains).ToList();
                 foreach (var a in InTurn ? acting.Take(1) : acting)
                 {
-                    var does = Acting[a].Count > 0 ? Acting[a].Peek() : Does.Fails;
+                    var does = Acting[a].Count > 0 ? Acting[a].Peek() : TakesPartAfterwards.Contains(a) ? Does.TakesPart : Does.Fails;
+                    if (does == Does.TakesPart) { if (Acting[a].Count > 0) Acting[a].Dequeue(); continue; }
                     var refuses = does is Does.AsksForTheFee or Does.HasNoRoom;
                     if (!refuses && atTheStart.Failed.Count > 0) continue;      // the attempt ends before its turn comes
                     if (Acting[a].Count > 0) Acting[a].Dequeue();
@@ -458,7 +460,37 @@ namespace VerifiedXCore.Tests
                     foreach (var a in forAMoment.Acting.Keys.ToList()) { forAMoment.Acting.Remove(a); forAMoment.HasNoRoomAt[a] = 1; }
                     var run = await forAMoment.Create(signed: signed);
                     Assert.True(run.Result != null && forAMoment.Paid <= 1 && run.Attempts <= 4, $"n={n} asking={asking}: {run.Error} after {run.Attempts}, paid {forAMoment.Paid}");
+
+                    // One that asked, and has no room for another reason while the fee waits, has the fee paid for it all the same.
+                    var busyMeanwhile = new Network(n);
+                    var (asker, other, bad) = (busyMeanwhile.Names(0, 1)[0], busyMeanwhile.Names(1, 1)[0], busyMeanwhile.Names(2, busyMeanwhile.Spare));
+                    busyMeanwhile.Acting[asker] = new Queue<Does>(new[] { Does.TakesPart, Does.AsksForTheFee, Does.HasNoRoom, Does.AsksForTheFee }.Take(asking == 1 ? 4 : 3));
+                    busyMeanwhile.HasNoRoomAt[other] = 2;
+                    foreach (var a in bad) busyMeanwhile.Acting[a] = new Queue<Does>();                                          // failed at once: all others are needed
+                    busyMeanwhile.TakesPartAfterwards.Add(asker);
+                    ForgetFailures();
+                    run = await busyMeanwhile.Create(signed: signed);
+                    Assert.True(run.Result != null && busyMeanwhile.Paid <= 1, $"n={n} busy meanwhile: {run.Error} after {run.Attempts}, paid {busyMeanwhile.Paid}");
                 }
+        }
+
+        /// <summary>
+        /// Down to the attempts that are kept back, the fee does not wait for others that had no room: a validator that has no room for the
+        /// first time would not be asked again then, and a ceremony all of whose validators mean well would end.
+        /// </summary>
+        [Theory]
+        [InlineData(10)]
+        [InlineData(18)]
+        [InlineData(19)]
+        public async Task TheFeeDoesNotWait_DownToTheAttemptsKeptBack(int n)
+        {
+            var network = new Network(n);
+            network.FullFrom[network.Names(0, 1)[0]] = 1;
+            network.HasNoRoomAt[network.Names(1, 1)[0]] = 2;
+            foreach (var a in network.Names(2, 2)) network.HasNoRoomAt[a] = 3;
+
+            var run = await network.Create(signed: Delegated(FrostMPCService.MaxPreSignedDkgAttempts));
+            Assert.True(run.Result != null && network.Paid == 1, $"n={n}: {run.Error} after {run.Attempts}, paid {network.Paid}");
         }
 
         /// <summary>
