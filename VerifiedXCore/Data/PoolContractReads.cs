@@ -141,6 +141,17 @@ namespace VerifiedXCore.Data
             Free(tx);
         }
 
+        /// <summary>
+        /// <paramref name="tx"/>, taken before, was left out by the proposal's closing passes: as <see cref="Replaced"/>, and what
+        /// it read is charged to its sender as <see cref="Settle"/> charges one taken and left out.
+        /// </summary>
+        public void LeftOut(Transaction tx)
+        {
+            if (!Active) return;
+            if (_read.TryGetValue(tx.Hash, out var read)) ContractAdmissionReads.ChargeRefused(read.Sender, read.Spent);
+            Replaced(tx);
+        }
+
         /// <summary>The pass ends with <paramref name="chosen"/>: one that was taken and read and is left out again used this node's time for nothing.</summary>
         public void Settle(List<Transaction> chosen)
         {

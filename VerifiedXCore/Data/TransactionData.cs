@@ -924,6 +924,9 @@ namespace VerifiedXCore.Data
 
             var adnrNameList = new List<string>();
             var btcNameAddressList = new HashSet<string>(StringComparer.OrdinalIgnoreCase); // as the name table matches addresses
+            // The name and Bitcoin address each name transaction claimed in this pass, by hash, so that one the closing passes
+            // leave out gives them back (CutWithRefills).
+            var nameClaims = new Dictionary<string, (string? Name, string? BtcAddress)>(StringComparer.Ordinal);
 
             // The block's contract read allowance (Globals.ContractBlockReadBudgetHeight), spent as the pool is verified: a
             // transaction whose code does not fit what is left stays in the pool for a later block without being verified, and so
@@ -970,7 +973,21 @@ namespace VerifiedXCore.Data
                         // What the closing passes left out leaves the proposal for good: its room goes to the refill, so it may
                         // not come back in a later pass (a transaction refilled into the block can make another one it left out
                         // fit the passes again), and the proposal never holds more than its room.
-                        approvedMemPoolList.RemoveAll(a => !keptHashes.Contains(a.Hash));
+                        // What each one claimed in this pass is given back, so that it keeps no other transaction out: its
+                        // bridge claims (its room under the lock ceiling among them), the name and address it named, and its
+                        // contract reads and conflicts.
+                        foreach (var dropped in approvedMemPoolList.Where(a => !keptHashes.Contains(a.Hash)).ToList())
+                        {
+                            approvedMemPoolList.Remove(dropped);
+                            VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.Release(dropped, poolBridgeState);
+                            if (nameClaims.Remove(dropped.Hash, out var claim))
+                            {
+                                if (claim.Name != null) adnrNameList.Remove(claim.Name);
+                                if (claim.BtcAddress != null) btcNameAddressList.Remove(claim.BtcAddress);
+                            }
+                            contractReads.LeftOut(dropped);
+                        }
+                        TakeLeftOut(null, 0); // bridge transactions held for a claim a dropped one gave back
                         if (batch.All(x => keptHashes.Contains(x.Hash)))
                             yield break; // the batch was kept whole: no room a refill could use
                         var served = new HashSet<string>(kept.Where(MempoolSizeUtility.InPriorityLane).Select(x => x.FromAddress ?? ""), StringComparer.Ordinal);
@@ -1172,6 +1189,7 @@ namespace VerifiedXCore.Data
                                             else
                                             {
                                                 adnrNameList.Add(name.ToLower());
+                                                nameClaims[tx.Hash] = (name.ToLower(), null);
                                             }
                                         }
 
@@ -1184,7 +1202,10 @@ namespace VerifiedXCore.Data
                                             if (btcNameAddressList.Contains(btcAddress))
                                                 reject = true;
                                             else
+                                            {
                                                 btcNameAddressList.Add(btcAddress);
+                                                nameClaims[tx.Hash] = (nameClaims.GetValueOrDefault(tx.Hash).Name, btcAddress);
+                                            }
                                         }
                                     }
                                 }
@@ -1593,7 +1614,10 @@ namespace VerifiedXCore.Data
                                             if (bridgeBatchOk)
                                                 approvedMemPoolList.Add(tx);
                                             else
+                                            {
                                                 LogUtility.Log($"[ProcessTxPool] Skipping bridge tx {tx.Hash} for this block: {bridgeBatchReason}", "TransactionData.ProcessTxPool()");
+                                                leftOutForClaims.Add(tx); // taken if one the closing passes leave out gives its claims back
+                                            }
                                         }
                                     }
                                     else if (!txVerify.Item1 && VerifiedXCore.Bitcoin.Services.VbtcOwnerDeposit.IsUnverifiable(txVerify.Item2))
