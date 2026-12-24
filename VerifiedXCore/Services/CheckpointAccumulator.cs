@@ -81,6 +81,8 @@ namespace VerifiedXCore.Services
         internal static long KeysFoldedForTests;
         /// <summary>Test seams: the large rows folds passed (LaterCollection), the later keys folds folded with budget left, and those the checkpoint took in.</summary>
         internal static long RowsPassedForTests, LaterFoldedForTests, LaterTakenInForTests;
+        /// <summary>Test seam: the Pending entries whose rows the checkpoint read again only to see whether each stays (its key taken in another way).</summary>
+        internal static long LaterRowsCheckedForTests;
         /// <summary>Test seam: runs as a fold writes a later entry.</summary>
         internal static Action? NoteStepForTests;
         internal static long FoldsTakenInForTests;
@@ -761,6 +763,7 @@ namespace VerifiedXCore.Services
                     }
                     // An entry whose row is gone, or is no longer large, is dropped (seen from the rows just read, or for a key
                     // taken in another way read now); one Folded this epoch was still large then. Another waits, Idle.
+                    if (pending && rowsNow == null) LaterRowsCheckedForTests++;
                     var keep = !pending || StillLarge(rowsNow ?? RowsUnder(lcoll, ls.Tag, e["Key"]), e);
                     if (!keep) laterRows.Delete(e["_id"]);
                     else { e["State"] = LaterState.Idle; e.Remove("Since"); laterRows.Update(Queued(e)); }

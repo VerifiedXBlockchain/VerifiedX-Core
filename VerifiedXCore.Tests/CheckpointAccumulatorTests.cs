@@ -1609,7 +1609,9 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A large row the folds passed (Pending), then written again in the checkpoint's own block: the checkpoint takes its key in
-        /// once, from the rows the folds left, not again from the Pending entry; without that write, from the entry.
+        /// once, from the rows the folds left, not again from the Pending entry; without that write, from the entry. Its element
+        /// is hashed once either way. Written again, its rows are read once more, without hashing, to see whether the entry stays
+        /// (still large); taken in from the entry, the rows just read serve.
         /// </summary>
         [Theory]
         [InlineData(true)]
@@ -1630,10 +1632,11 @@ namespace VerifiedXCore.Tests
             Start(Gate + 10);                                                                    // passes it: Pending
             Assert.Equal(passed + 1, CheckpointAccumulator.RowsPassedForTests);
             if (writtenAgain) Pay(Gate + 10);                                                    // the checkpoint's own block
-            var (taken, listed) = (CheckpointAccumulator.LaterTakenInForTests, CheckpointAccumulator.RowsListedForTests);
+            var (taken, listed, checkedAgain) = (CheckpointAccumulator.LaterTakenInForTests, CheckpointAccumulator.RowsListedForTests, CheckpointAccumulator.LaterRowsCheckedForTests);
             Checkpoint(Gate + 10);                                                               // the one built whole
             Assert.Equal(writtenAgain ? 0 : 1, CheckpointAccumulator.LaterTakenInForTests - taken);
             Assert.Equal(writtenAgain ? 1 : 0, CheckpointAccumulator.RowsListedForTests - listed);
+            Assert.Equal(writtenAgain ? 1 : 0, CheckpointAccumulator.LaterRowsCheckedForTests - checkedAgain);
         }
 
         /// <summary>
