@@ -1,5 +1,6 @@
 using VerifiedXCore.Bitcoin.FROST.Models;
 using VerifiedXCore.Bitcoin.Services;
+using VerifiedXCore.Data;
 using VerifiedXCore.Models;
 using VerifiedXCore.Utilities;
 
@@ -25,9 +26,11 @@ namespace VerifiedXCore.Bitcoin.FROST
     /// </summary>
     public static class FrostKeyShareBinding
     {
-        /// <summary>Every vBTC V2 contract on chain with the FROST group key its body carries. Replaceable for tests.</summary>
-        internal static Func<List<(string ScUid, string GroupKey)>> OnChainVaultKeys = () =>
-            VBTCChainView.AllVaults().Select(v => (v.SmartContractUID, v.Feature.FrostGroupPublicKey ?? string.Empty)).ToList();
+        /// <summary>
+        /// Every vBTC V2 contract on chain with the FROST group key its body carries; throws while this node has not looked at every
+        /// contract yet (<see cref="VaultKeyDirectory.Read"/>). Replaceable for tests.
+        /// </summary>
+        internal static Func<VaultKeys> OnChainVaultKeys = VaultKeyDirectory.Read;
 
         /// <summary>
         /// One spelling per key: trimmed, lower case, no 0x, and the 32-byte x-only form of a 33-byte compressed key. Two
@@ -42,17 +45,8 @@ namespace VerifiedXCore.Bitcoin.FROST
         }
 
         /// <summary>The contracts on chain whose body carries <paramref name="groupKey"/>.</summary>
-        public static List<string> VaultsCarrying(string? groupKey)
-        {
-            var wanted = NormalizeKey(groupKey);
-            if (wanted.Length == 0) return new List<string>();
-            return OnChainVaultKeys()
-                .Where(v => NormalizeKey(v.GroupKey) == wanted)
-                .Select(v => v.ScUid)
-                .Distinct(StringComparer.Ordinal)
-                .OrderBy(u => u, StringComparer.Ordinal)
-                .ToList();
-        }
+        public static List<string> VaultsCarrying(string? groupKey) =>
+            NormalizeKey(groupKey).Length == 0 ? new List<string>() : OnChainVaultKeys().Carrying(groupKey);
 
         /// <summary>
         /// Whether <paramref name="scUid"/> is the only contract on chain carrying <paramref name="groupKey"/>. Fails closed
@@ -90,6 +84,8 @@ namespace VerifiedXCore.Bitcoin.FROST
             /// <summary>Session-id shares whose key more than one contract carries: left alone, used for none.</summary>
             public int Ambiguous { get; set; }
             public int Failed { get; set; }
+            /// <summary>Nothing was bound: this node has not looked at every contract on chain yet, so a share's one vault is not known.</summary>
+            public bool ContractsNotReadYet { get; set; }
             public List<string> Notes { get; } = new();
         }
 
@@ -101,31 +97,34 @@ namespace VerifiedXCore.Bitcoin.FROST
         public static BindResult BindSessionShares()
         {
             var result = new BindResult();
-            List<(string ScUid, string GroupKey)> vaults;
-            try { vaults = OnChainVaultKeys(); }
-            catch (Exception ex)
+            var records = FrostValidatorKeyStore.GetAllKeyPackages();
+            var vaults = new VaultKeys();
+            BindResult NotRead(Exception ex)
             {
                 result.Failed++;
+                result.ContractsNotReadYet = ex is VaultKeyDirectory.NotReadYetException;
                 result.Notes.Add($"chain state could not be read: {ex.Message}");
                 return result;
             }
-            var onChain = new HashSet<string>(vaults.Select(v => v.ScUid), StringComparer.Ordinal);
-            var byKey = vaults
-                .Where(v => NormalizeKey(v.GroupKey).Length > 0)
-                .GroupBy(v => NormalizeKey(v.GroupKey), StringComparer.Ordinal)
-                .ToDictionary(g => g.Key, g => g.Select(v => v.ScUid).Distinct(StringComparer.Ordinal).OrderBy(u => u, StringComparer.Ordinal).ToList(), StringComparer.Ordinal);
+            try { if (records.Count > 0) vaults = OnChainVaultKeys(); }
+            catch (Exception ex) { return NotRead(ex); }
 
-            foreach (var record in FrostValidatorKeyStore.GetAllKeyPackages())
+            foreach (var record in records)
             {
                 result.Records++;
                 var filedUnder = record.SmartContractUID ?? string.Empty;
-                if (onChain.Contains(filedUnder) || FrostDkgGuard.IsContractUid(filedUnder))
+                List<string> carrying;
+                try
                 {
-                    result.FiledUnderContract++;
-                    continue;
+                    if (vaults.KeyOf(filedUnder) != null || FrostDkgGuard.IsContractUid(filedUnder))
+                    {
+                        result.FiledUnderContract++;
+                        continue;
+                    }
+                    carrying = vaults.Carrying(record.GroupPublicKey);
                 }
-                var key = NormalizeKey(record.GroupPublicKey);
-                if (key.Length == 0 || !byKey.TryGetValue(key, out var carrying) || carrying.Count == 0)
+                catch (VaultKeyDirectory.NotReadYetException ex) { return NotRead(ex); } // taken back since the keys were read
+                if (carrying.Count == 0)
                 {
                     result.NoVault++;
                     continue;
@@ -172,14 +171,9 @@ namespace VerifiedXCore.Bitcoin.FROST
         }
 
         /// <summary>The contracts carrying <paramref name="groupKey"/>, oldest first (<see cref="OrderByCreation"/>).</summary>
-        public static List<Carrier> CarriersOf(string? groupKey, List<(string ScUid, string GroupKey)> vaultKeys)
+        public static List<Carrier> CarriersOf(string? groupKey, VaultKeys vaultKeys)
         {
-            var wanted = NormalizeKey(groupKey);
-            if (wanted.Length == 0) return new List<Carrier>();
-            return OrderByCreation(vaultKeys
-                .Where(v => NormalizeKey(v.GroupKey) == wanted)
-                .Select(v => v.ScUid)
-                .Distinct(StringComparer.Ordinal)
+            var carriers = OrderByCreation(vaultKeys.Carrying(groupKey)
                 .Select(uid => new Carrier
                 {
                     SmartContractUID = uid,
@@ -187,6 +181,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                     CreationOrder = SmartContractStateTrei.GetSmartContractState(uid)?.Id ?? long.MaxValue,
                     CreatedAtHeight = CreatedAtHeight(uid),
                 }));
+            vaultKeys.SameState(); // else one that is gone would come after its copy
+            return carriers;
         }
 
         /// <summary>
@@ -262,19 +258,25 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// </summary>
         public static (bool Ok, string Message) BindByOperator(long recordId, string? scUid)
         {
+            try { return BindByOperatorNow(recordId, scUid); }
+            catch (VaultKeyDirectory.NotReadYetException ex) { return (false, $"chain state could not be read: {ex.Message}"); } // taken back since the keys were read
+        }
+
+        private static (bool Ok, string Message) BindByOperatorNow(long recordId, string? scUid)
+        {
             if (string.IsNullOrWhiteSpace(scUid)) return (false, "scUID required");
             var record = FrostValidatorKeyStore.GetAllKeyPackages().FirstOrDefault(r => r.Id == recordId);
             if (record == null) return (false, $"no key record with id {recordId}");
             if (string.Equals(record.SmartContractUID, scUid, StringComparison.Ordinal)) return (true, "already filed under that contract");
-            List<(string ScUid, string GroupKey)> vaults;
+            VaultKeys vaults;
             try { vaults = OnChainVaultKeys(); }
             catch (Exception ex) { return (false, $"chain state could not be read: {ex.Message}"); }
-            if (vaults.Any(v => v.ScUid == record.SmartContractUID) || FrostDkgGuard.IsContractUid(record.SmartContractUID))
+            if (vaults.KeyOf(record.SmartContractUID) != null || FrostDkgGuard.IsContractUid(record.SmartContractUID))
                 return (false, $"record {recordId} is filed under contract {record.SmartContractUID}; a share filed under a contract is never relabelled");
-            var target = vaults.FirstOrDefault(v => v.ScUid == scUid);
-            if (target.ScUid == null) return (false, $"contract {scUid} is not a vBTC V2 contract on chain");
-            if (NormalizeKey(target.GroupKey).Length == 0 || NormalizeKey(target.GroupKey) != NormalizeKey(record.GroupPublicKey))
-                return (false, $"contract {scUid} carries group key {target.GroupKey}; the record's is {record.GroupPublicKey}");
+            var targetKey = vaults.KeyOf(scUid);
+            if (targetKey == null) return (false, $"contract {scUid} is not a vBTC V2 contract on chain");
+            if (NormalizeKey(targetKey).Length == 0 || NormalizeKey(targetKey) != NormalizeKey(record.GroupPublicKey))
+                return (false, $"contract {scUid} carries group key {targetKey}; the record's is {record.GroupPublicKey}");
             // A copy of the key cannot be bound: only the attested carrier, or, when none is attested, the first created.
             var carriers = CarriersOf(record.GroupPublicKey, vaults);
             var bindable = BindableCarrier(carriers, out var notBindable);
@@ -291,9 +293,9 @@ namespace VerifiedXCore.Bitcoin.FROST
         private static int _ran;
 
         /// <summary>
-        /// Waits until the node is at the network's height, then runs <see cref="BindSessionShares"/> once for the process.
-        /// Not at raw startup: a node still catching up has not seen every contract, and "the one vault that carries this
-        /// key" must be answered from current state.
+        /// Waits until the node is at the network's height and has looked at every contract on chain, then runs
+        /// <see cref="BindSessionShares"/> once for the process. Not at raw startup: a node still catching up has not seen every
+        /// contract, and "the one vault that carries this key" must be answered from current state.
         /// </summary>
         public static async Task<BindResult?> RunOnceWhenSyncedAsync(CancellationToken cancellationToken = default, int pollMilliseconds = 30_000)
         {
@@ -303,8 +305,14 @@ namespace VerifiedXCore.Bitcoin.FROST
                     await Task.Delay(pollMilliseconds, cancellationToken).ConfigureAwait(false);
                 if (Interlocked.Exchange(ref _ran, 1) == 1)
                     return null;
-                var result = BindSessionShares();
-                LogVerdict();
+                BindResult? result = null;
+                // Each try inside DbBackgroundWork, so closing the stores waits for it; one that was not let in is made again.
+                for (var waits = 0; !DbBackgroundWork.Run(() => result = BindSessionShares()) || result!.ContractsNotReadYet; waits++)
+                {
+                    if (waits == 0) LogUtility.Log($"[FROST KeyStore] Session-id key shares are bound once every contract on chain has been looked at: {string.Join("; ", result?.Notes ?? new())}", "FrostKeyShareBinding.RunOnceWhenSyncedAsync()");
+                    await Task.Delay(pollMilliseconds, cancellationToken).ConfigureAwait(false);
+                }
+                DbBackgroundWork.Run(LogVerdict);
                 return result;
             }
             catch (OperationCanceledException) { return null; }
@@ -315,7 +323,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             }
         }
 
-        internal static void ResetForTests() { Interlocked.Exchange(ref _ran, 0); Volatile.Write(ref _bindingHasRun, 0); }
+        internal static void ResetForTests() { Interlocked.Exchange(ref _ran, 0); Volatile.Write(ref _bindingHasRun, 0); VaultKeyDirectory.ResetForTests(); }
 
         // ── What an operator checks after an upgrade ──────────────────────────────────────────────────────────
 
@@ -380,11 +388,12 @@ namespace VerifiedXCore.Bitcoin.FROST
         public static ShareReport Report(string? validatorAddress = null)
         {
             var report = new ShareReport { ValidatorAddress = validatorAddress, ChainSynced = Globals.IsChainSynced, BindingHasRun = Volatile.Read(ref _bindingHasRun) == 1 };
-            var vaultKeys = new List<(string ScUid, string GroupKey)>();
-            try { vaultKeys = OnChainVaultKeys(); }
+            var records = FrostValidatorKeyStore.GetAllKeyPackages();
+            var vaultKeys = new VaultKeys();
+            try { if (records.Count > 0) vaultKeys = OnChainVaultKeys(); }
             catch (Exception ex) { report.ChainStateError = ex.Message; }
 
-            foreach (var k in FrostValidatorKeyStore.GetAllKeyPackages())
+            foreach (var k in records)
             {
                 if (!string.IsNullOrEmpty(validatorAddress) && !string.Equals(k.ValidatorAddress, validatorAddress, StringComparison.Ordinal))
                     continue;
@@ -392,11 +401,13 @@ namespace VerifiedXCore.Bitcoin.FROST
                 var isContractUid = FrostDkgGuard.IsContractUid(filedUnder);
                 SmartContractStateTrei? onChain = null;
                 try { onChain = string.IsNullOrEmpty(filedUnder) ? null : SmartContractStateTrei.GetSmartContractState(filedUnder); } catch { }
-                var key = NormalizeKey(k.GroupPublicKey);
-                var carrying = key.Length == 0
-                    ? new List<string>()
-                    : vaultKeys.Where(v => NormalizeKey(v.GroupKey) == key).Select(v => v.ScUid).Distinct(StringComparer.Ordinal).OrderBy(u => u, StringComparer.Ordinal).ToList();
-                var carriers = carrying.Count > 0 ? CarriersOf(k.GroupPublicKey, vaultKeys) : new List<Carrier>();
+                var (carrying, carriers) = (new List<string>(), new List<Carrier>());
+                try
+                {
+                    carrying = vaultKeys.Carrying(k.GroupPublicKey);
+                    if (carrying.Count > 0) carriers = CarriersOf(k.GroupPublicKey, vaultKeys);
+                }
+                catch (VaultKeyDirectory.NotReadYetException ex) { (report.ChainStateError, vaultKeys, carrying) = (ex.Message, new VaultKeys(), new List<string>()); } // taken back since the keys were read
                 string? bindTo = null;
                 var underSession = !isContractUid && onChain == null;
 
