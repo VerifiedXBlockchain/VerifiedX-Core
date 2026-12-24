@@ -338,6 +338,84 @@ namespace VerifiedXCore.Tests
             Assert.Equal((FreshUidN, _attackerB.Address), SmartContractDeployBinding.ReadDeclaredIdentity(Packed(text)));
         }
 
+        // The two searches the declared identity was found with before one pass over the text replaced them. Mints on chain
+        // were judged by their answer.
+        private static readonly System.Text.RegularExpressions.Regex UidBefore =
+            new(@"^[^\S\n]*let\s+SmartContractUID\s*=\s*""([^""]*)""", System.Text.RegularExpressions.RegexOptions.Multiline);
+        private static readonly System.Text.RegularExpressions.Regex MinterBefore =
+            new(@"^[^\S\n]*let\s+MinterAddress\s*=\s*""([^""]*)""", System.Text.RegularExpressions.RegexOptions.Multiline);
+
+        private static (string?, string?) IdentityBefore(string text)
+        {
+            var (uid, minter) = (UidBefore.Match(text), MinterBefore.Match(text));
+            return (uid.Success ? uid.Groups[1].Value : null, minter.Success ? minter.Groups[1].Value : null);
+        }
+
+        private static void SameAsBefore(string text) =>
+            Assert.True(IdentityBefore(text) == SmartContractDeployBinding.DeclaredIn(text), $"answers otherwise for {JsonConvert.SerializeObject(text)}");
+
+        [Fact]
+        public void VX02_DeclaredIdentity_EveryCharacterIsTakenAsBefore()
+        {
+            for (var i = 0; i <= char.MaxValue; i++)
+            {
+                var c = (char)i;
+                SameAsBefore($"{c}let SmartContractUID = \"a{c}\"\nx{c}let MinterAddress = \"b\"");
+                SameAsBefore($"let{c}SmartContractUID{c}={c}\"a\"{c}let MinterAddress = \"b\"");
+            }
+        }
+
+        [Fact]
+        public void VX02_DeclaredIdentity_IsFoundInAnyTextAsBefore()
+        {
+            var parts = new[]
+            {
+                "let", "let ", "let SmartContractUID", "let SmartContractUID = \"", "let MinterAddress", "let MinterAddress=\"", "SmartContractUID", "MinterAddress",
+                "=", " = ", "\"", "\"\"", "\"a\"", "a", "\n", "\n", "\r\n", "\r", " ", "\t", "\u3000", "\u0085", "\u2028", "Let", "SmartContractUid", "\n let SmartContractUID = \"u\"", "\nlet MinterAddress = \"m\"",
+            };
+            var random = new Random(1026);
+            var (uids, minters) = (0, 0);
+            for (var i = 0; i < 200_000; i++)
+            {
+                var text = string.Concat(Enumerable.Range(0, random.Next(1, 14)).Select(_ => parts[random.Next(parts.Length)]));
+                SameAsBefore(text);
+                var (uid, minter) = IdentityBefore(text);
+                if (uid != null) uids++;
+                if (minter != null) minters++;
+            }
+            Assert.True(uids > 10_000 && minters > 10_000, $"{uids} and {minters} texts declare one"); // both answers are met often
+            SameAsBefore("");
+        }
+
+        /// <summary>
+        /// What finding the declared identity takes is in no count, so it has to stay below what the counted reads of the body take.
+        /// A mint whose code is a million wide spaces took four times as long to judge as one whose code is a name of that length,
+        /// which counts the same; it takes under twice as long.
+        /// </summary>
+        [Fact]
+        public async Task VX02_Mint_UnreadableBodyOfWhiteSpace_IsJudgedAboutAsFastAsAnyOther()
+        {
+            var wide = MintTx("Mint()", FreshUidN, Packed("let\n" + new string('\u3000', 1_040_000) + ")"), _attackerB, TransactionType.NFT_MINT);
+            var name = MintTx("Mint()", FreshUidN, Packed("let\n" + new string('a', 1_040_000) + ")"), _attackerB, TransactionType.NFT_MINT);
+            var (wideTook, nameTook) = (TimeSpan.MaxValue, TimeSpan.MaxValue);
+            for (var i = 0; i < 7; i++) // in turn, the best of each: another process may take the computer for a while
+            {
+                nameTook = Min(nameTook, await Judged(name));
+                wideTook = Min(wideTook, await Judged(wide));
+            }
+            Assert.True(wideTook < nameTook * 3, $"{wideTook.TotalMilliseconds:F1} ms, against {nameTook.TotalMilliseconds:F1} ms for a name as long");
+
+            static TimeSpan Min(TimeSpan a, TimeSpan b) => a < b ? a : b;
+            static async Task<TimeSpan> Judged(Transaction mint)
+            {
+                var watch = System.Diagnostics.Stopwatch.StartNew();
+                var (ok, message) = await TransactionValidatorService.VerifyTX(mint, false, true, false, null, false, Globals.ContractBodyLimitsHeight);
+                watch.Stop();
+                Assert.True(ok, message);
+                return watch.Elapsed;
+            }
+        }
+
         [Fact]
         public async Task VX02_TokenDeploy_UndecompilableBody_StillRejected()
         {
