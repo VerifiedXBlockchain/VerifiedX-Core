@@ -45,13 +45,9 @@ namespace VerifiedXCore.Data
         {
             if (tx == null || VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType))
                 return null; // judged by their own rules
-            var now = TimeUtil.GetTime();
-            if (TransactionData.IsTxTimestampStale(tx).GetAwaiter().GetResult())
-                return "its timestamp is outside the time it is valid for";
-            if (SameBlockDebitGuard.IsReserveRecover(tx) && SameBlockDebitGuard.RecoverSignatureTime(tx) is { } signed && now - 600 > signed)
-                return "the Recover()'s recovery signature is past its ten minutes";
-            if (MempoolEvictionUtility.CallBackDeadline(tx) is { } settles && settles <= now)
-                return "the payment the CallBack() names has settled";
+            // Every rule of the full check that a transaction valid when it came can fail by waiting (ClockRules.Dying).
+            if (ClockRules.ProducerRefusal(tx) is { } byTheClock)
+                return byTheClock;
             if (CallsAPausedToken(tx))
                 return "its token contract is paused";
             // A bridge transaction whose Allocations the block's guard cannot read, or that names a lock it does not draw on, is

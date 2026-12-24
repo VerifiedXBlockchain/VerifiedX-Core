@@ -320,7 +320,7 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// From Globals.BridgeLockIdClaimHeight a block takes one lock of an id. Locks of one id from many senders wait without a
-        /// full check of each, so they use none of the block's checks and their room goes to the rest.
+        /// full check of each, so they use none of the block's checks and their room goes to the rest, also past the first cut.
         /// </summary>
         [Fact]
         public async Task LocksOfOneId_UseNoneOfTheBlocksChecks()
@@ -360,6 +360,24 @@ namespace VerifiedXCore.Tests
                 }
                 var locks = senders.Select((s, i) => LockOfId(s, now - 100 + i)).ToList();
                 foreach (var l in locks) TransactionData.GetPool().InsertSafe(l);
+                // Payments of senders with nothing to pay with, about 26 KB each and more than a cut, older than the honest
+                // payment: it is past the first cut, and gets in only if neither they nor the locks used a check.
+                for (var i = 0; i < 42 + 60; i++) // then 60 small ones, which fill the corners of the cut
+                {
+                    var k = new PrivateKey("secp256k1");
+                    var pub = "04" + Convert.ToHexString(k.publicKey().toString()).ToLowerInvariant();
+                    var address = AccountData.GetHumanAddress(pub);
+                    StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = address, Balance = 0M, Nonce = 0 });
+                    var broke = new Transaction
+                    {
+                        Timestamp = now - 200 + i, FromAddress = address, ToAddress = _holder, Amount = 1.0M, Fee = 0.00001M, Nonce = 0, TransactionType = TransactionType.TX,
+                        Data = i < 42 ? JsonConvert.SerializeObject(new { Pad = new string('p', 26_000) }) : null,
+                    };
+                    broke.Build();
+                    broke.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(broke.Hash, k, pub);
+                    broke.TransactionRating = TransactionRating.A;
+                    TransactionData.GetPool().InsertSafe(broke);
+                }
                 var payment = new Transaction
                 {
                     Timestamp = now - 10, FromAddress = _holder, ToAddress = AccountData.GetHumanAddress("04" + Convert.ToHexString(new PrivateKey("secp256k1").publicKey().toString()).ToLowerInvariant()), Amount = (0.1M).ToNormalizeDecimal(), Fee = 0.00001M, Nonce = 0, TransactionType = TransactionType.TX,

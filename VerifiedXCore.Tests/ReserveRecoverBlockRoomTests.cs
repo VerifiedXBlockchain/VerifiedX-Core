@@ -459,8 +459,11 @@ namespace VerifiedXCore.Tests
                     tx.TransactionRating = TransactionRating.A;
                     return tx;
                 }
-                var broke = Enumerable.Range(0, 40).Select(i => Payment(Funded(0M), now - 3000 + i)).ToList();
-                var creations = Enumerable.Range(0, 40).Select(i => Payment(Funded(), now - 2900 + i, new { Function = "Mint()", ContractUID = "ab:1" })).ToList();
+                // Each about 26 KB: those of one kind are more than a cut, so the payment is past the first cut and gets in only
+                // if none of them used a check.
+                var pad = new string('p', 26_000);
+                var broke = Enumerable.Range(0, 40).Select(i => Payment(Funded(0M), now - 3000 + i, new { Pad = pad })).ToList();
+                var creations = Enumerable.Range(0, 40).Select(i => Payment(Funded(), now - 2900 + i, new { Function = "Mint()", ContractUID = "ab:1", Pad = pad })).ToList();
                 const string token = "cd:1";
                 SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
                 {
@@ -468,7 +471,7 @@ namespace VerifiedXCore.Tests
                     TokenDetails = new VerifiedXCore.Models.SmartContracts.TokenDetails { ContractOwner = _otherAddress, IsPaused = true },
                 });
                 var paused = Enumerable.Range(0, 40).Select(i => Payment(Funded(), now - 2800 + i,
-                    new[] { new { Function = "TokenTransfer()", ContractUID = token, FromAddress = "x", ToAddress = "y", Amount = 1M } }, TransactionType.FTKN_TX, "Token_Base")).ToList();
+                    new[] { new { Function = "TokenTransfer()", ContractUID = token, FromAddress = "x", ToAddress = "y", Amount = 1M, Pad = pad } }, TransactionType.FTKN_TX, "Token_Base")).ToList();
                 // Recover()s of reserves the block before emptied: they cannot pay their fee.
                 var swept = Enumerable.Range(0, 10).Select(i =>
                 {
@@ -476,10 +479,11 @@ namespace VerifiedXCore.Tests
                     var row = StateData.GetSpecificAccountStateTrei(r.Address)!;
                     row.Balance = 0M;
                     StateData.GetAccountStateTrei().UpdateSafe(row);
-                    return Recover(r, 0, timestamp: now - 3100 + i);
+                    return Recover(r, 0, timestamp: now - 3100 + i, padding: 26_000);
                 }).ToList();
                 broke.AddRange(swept);
                 foreach (var tx in broke.Concat(creations).Concat(paused)) Pooled(tx);
+                Assert.True(broke.Sum(MempoolSizeUtility.CandidateBytes) > MempoolSizeUtility.PriorityLaneBytes);
                 var owners = Recover(_owner, 0);
                 Assert.True(await PeerTakes(owners));
                 var payment = OtherSend(0);
@@ -497,6 +501,68 @@ namespace VerifiedXCore.Tests
             finally
             {
                 (MempoolSizeUtility.MaxCandidatesCheckedPerBlock, Globals.TypeDefinedFieldsHeight) = prior;
+            }
+        }
+
+        /// <summary>
+        /// Reserve payments that were valid when they came and no longer unlock 21 hours past the producer's clock (a clock rule
+        /// of the full check, ClockRules.ReserveUnlockTimeRefusal) leave the proposal before their full check: with room for 10
+        /// checks, 30 of them from 30 reserves, older and more than a cut, do not keep out a payment.
+        /// </summary>
+        [Fact]
+        public async Task ReservePaymentsThatNoLongerUnlockLateEnough_UseNoneOfTheBlocksChecks()
+        {
+            var prior = MempoolSizeUtility.MaxCandidatesCheckedPerBlock;
+            MempoolSizeUtility.MaxCandidatesCheckedPerBlock = 10;
+            try
+            {
+                var now = TimeUtil.GetTime();
+                var dying = Enumerable.Range(0, 30).Select(i =>
+                {
+                    var r = NewReserve();
+                    return Sign(new Transaction
+                    {
+                        FromAddress = r.Address, ToAddress = AccountData.GetHumanAddress(NewKey().Pub), Amount = (0.1M).ToNormalizeDecimal(), Nonce = 0,
+                        TransactionType = TransactionType.TX, UnlockTime = TimeUtil.GetReserveTime(-3) - 5, // was a few seconds inside the rule
+                        Data = JsonConvert.SerializeObject(new { Pad = new string('p', 40_000) }),
+                    }, r.Vault, now - 3000 + i);
+                }).ToList();
+                Assert.All(dying, tx => Assert.NotNull(ClockRules.ProducerRefusal(tx)));
+                foreach (var tx in dying) Pooled(tx);
+                Assert.True(dying.Sum(MempoolSizeUtility.CandidateBytes) > MempoolSizeUtility.PriorityLaneBytes);
+                var payment = OtherSend(0);
+                Assert.True(await PeerTakes(payment));
+
+                var chosen = await TransactionData.ProcessTxPool();
+
+                Assert.Equal(new[] { payment.Hash }, chosen.Select(x => x.Hash));
+                Assert.All(dying, tx => Assert.False(InPool(tx)));
+            }
+            finally
+            {
+                MempoolSizeUtility.MaxCandidatesCheckedPerBlock = prior;
+            }
+        }
+
+        /// <summary>
+        /// A transaction already in a block queued above the tip is left in the pool unchecked, as the producer's loop leaves it:
+        /// at the tip its sender may not cover it yet (the queued block funds it).
+        /// </summary>
+        [Fact]
+        public async Task ATransactionOfABlockQueuedAboveTheTip_IsNotRemovedByThePrecheck()
+        {
+            var height = Globals.LastBlock.Height + 1;
+            var queued = BadlySigned(Funded(0M), 0, TimeUtil.GetTime(), 0); // its sender cannot pay at the tip
+            Pooled(queued);
+            Globals.NetworkBlockQueue[height] = new Block { Height = height, Transactions = new List<Transaction> { queued } };
+            try
+            {
+                await TransactionData.ProcessTxPool();
+                Assert.True(InPool(queued));
+            }
+            finally
+            {
+                Globals.NetworkBlockQueue.TryRemove(height, out _);
             }
         }
 

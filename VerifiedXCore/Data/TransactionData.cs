@@ -900,6 +900,8 @@ namespace VerifiedXCore.Data
             // Bridge transactions this pass left out only because BridgeIntraBlockGuard refused them (what the block's earlier
             // selected transactions claimed): tried again when a replaced transaction gives its claims back.
             var leftOutForClaims = new List<Transaction>();
+            // Those of leftOutForClaims the proposal held before their full check (CutWithRefills offers them again).
+            var heldUnchecked = new HashSet<string>(StringComparer.Ordinal);
             // Takes those left out whose claims are free now, in their order: each only at a sender and nonce no selected
             // transaction holds, and none at the one reserved for a replacement about to take its place.
             void TakeLeftOut(string? reservedSender, long reservedNonce)
@@ -908,6 +910,9 @@ namespace VerifiedXCore.Data
                 {
                     if (leftOut.FromAddress == reservedSender && leftOut.Nonce == reservedNonce)
                         continue;
+                    if (heldUnchecked.Contains(leftOut.Hash))
+                        continue; // never checked in full: only offered again through the loop
+
                     if (approvedMemPoolList.Any(a => a.FromAddress == leftOut.FromAddress && a.Nonce == leftOut.Nonce))
                         continue;
                     if (VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(leftOut, poolBridgeState, proposedHeight).Ok)
@@ -968,14 +973,16 @@ namespace VerifiedXCore.Data
                 var precheck = new ProposalPrecheck(proposedHeight);
                 ProposalPrecheck.Verdict Precheck(Transaction tx)
                 {
+                    // One already in a block queued above the tip is left alone, as the loop leaves it.
+                    if (queuedMempoolTxList.Exists(q => q.Hash == tx.Hash))
+                        return ProposalPrecheck.Verdict.Waits;
                     var dead = precheck.DeadReason(tx);
                     if (dead != null)
                     {
                         LogUtility.Log($"[ProcessTxPool] Removing {tx.Hash}: {dead}", "TransactionData.ProcessTxPool()");
                         return ProposalPrecheck.Verdict.Dead;
                     }
-                    var inQueuedBlock = queuedMempoolTxList.Exists(q => q.Hash == tx.Hash);
-                    if (!inQueuedBlock && contractReads.Leaves(tx))
+                    if (contractReads.Leaves(tx))
                     {
                         Interlocked.Increment(ref _leftForReadsForTests);
                         return ProposalPrecheck.Verdict.Waits; // the block's contract read allowance is spent for it
@@ -1012,11 +1019,13 @@ namespace VerifiedXCore.Data
                         {
                             case ProposalPrecheck.Verdict.Dead:
                                 collection.DeleteManySafe(x => x.Hash == tx.Hash);
+                                ReleasePrivateMempoolNullifiersForTx(tx.Hash); // its nullifier claims go with it
                                 continue;
                             case ProposalPrecheck.Verdict.Waits:
                                 continue;
                             case ProposalPrecheck.Verdict.Held:
                                 leftOutForClaims.Add(tx); // offered again if a claim is given back
+                                heldUnchecked.Add(tx.Hash); // not taken without its full check (TakeLeftOut)
                                 continue;
                         }
                         checkedCount++;
@@ -1046,7 +1055,6 @@ namespace VerifiedXCore.Data
                         // in this pass is given back, so that it keeps no other transaction out: its bridge claims (its room
                         // under the lock ceiling among them), the contract it created, the name and address it named, and its
                         // contract reads and conflicts.
-                        var released = false;
                         foreach (var dropped in approvedMemPoolList.Where(a => !keptHashes.Contains(a.Hash)).ToList())
                         {
                             if (SenderOf(dropped) is { } droppedSender) CountLeftOut(droppedSender);
@@ -1059,13 +1067,13 @@ namespace VerifiedXCore.Data
                                 if (claim.BtcAddress != null) btcNameAddressList.Remove(claim.BtcAddress);
                             }
                             contractReads.LeftOut(dropped);
-                            released = true;
                         }
-                        // Bridge transactions held for a claim that a dropped one gave back are offered again, first.
-                        var again = released
-                            ? leftOutForClaims.Where(t => VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(t, poolBridgeState.Clone(), proposedHeight).Ok).ToList()
-                            : new List<Transaction>();
-                        foreach (var t in again) leftOutForClaims.Remove(t);
+                        // Bridge transactions held for a claim that has since been given back (by one the closing passes dropped, or
+                        // one replaced at its nonce) are offered again, first, for their full check.
+                        var again = leftOutForClaims.Count == 0 ? new List<Transaction>()
+                            : leftOutForClaims.Where(t => !approvedMemPoolList.Any(a => a.FromAddress == t.FromAddress && a.Nonce == t.Nonce) // its nonce is free (TakeLeftOut)
+                                && VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(t, poolBridgeState.Clone(), proposedHeight).Ok).ToList();
+                        foreach (var t in again) { leftOutForClaims.Remove(t); heldUnchecked.Remove(t.Hash); }
                         if (again.Count == 0 && batch.All(x => keptHashes.Contains(x.Hash)))
                             yield break; // the batch was kept whole: no room a refill could use
                         var served = new HashSet<string>(kept.Where(MempoolSizeUtility.InPriorityLane).Select(x => x.FromAddress ?? ""), StringComparer.Ordinal);

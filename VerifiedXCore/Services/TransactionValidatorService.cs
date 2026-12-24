@@ -829,8 +829,7 @@ namespace VerifiedXCore.Services
             }
             else if (!blockDownloads)
             {
-                var isTxStale = await TransactionData.IsTxTimestampStale(txRequest, allowHistorical: false);
-                if (isTxStale)
+                if (ClockRules.TimestampStale(txRequest))
                 {
                     return (txResult, "The timestamp of this transaction is too old or too far in the future.");
                 }
@@ -856,7 +855,7 @@ namespace VerifiedXCore.Services
                 if (LedgerIntegrityRules.CreationRefusedByState(txRequest, dataReaderHeight) is { } creationRefusedByState)
                     return (txResult, creationRefusedByState);
                 if (txRequest.FromAddress.StartsWith("xRBX") && txRequest.TransactionType != TransactionType.RESERVE && txRequest.UnlockTime != null
-                    && ReserveUnlockTimeRefusal(txRequest, blockTime) is { } unlocksTooSoon)
+                    && ClockRules.ReserveUnlockTimeRefusal(txRequest, blockTime) is { } unlocksTooSoon)
                     return (txResult, unlocksTooSoon);
             }
 
@@ -2685,16 +2684,8 @@ namespace VerifiedXCore.Services
                                             return (txResult, "Improper Message Format. Message must be a timestamp.");
                                     }
 
-                                    if (blockTime != null)
-                                    {
-                                        if (messageTimestamp < LedgerIntegrityRules.NowForAgeRules(blockTime) - 30 * 60)
-                                            return (txResult, "Signature message is too old. Please resubmit a new tx.");
-                                    }
-                                    else if (!blockDownloads)
-                                    {
-                                        if (messageTimestamp < TimeUtil.GetTime(0, -30))
-                                            return (txResult, "Signature message is too old. Please resubmit a new tx.");
-                                    }
+                                    if (ClockRules.BtcMessageTooOld(messageTimestamp, blockTime, blockDownloads))
+                                        return (txResult, "Signature message is too old. Please resubmit a new tx.");
                                 }
                             }
 
@@ -2742,17 +2733,8 @@ namespace VerifiedXCore.Services
                                         if (acceptError != null)
                                             return (txResult, acceptError);
 
-                                        var maxAge = Bitcoin.Services.BtcNameSignatures.TransferAcceptanceMaxAgeSeconds;
-                                        if (blockTime != null)
-                                        {
-                                            if (acceptTimestamp < LedgerIntegrityRules.NowForAgeRules(blockTime) - maxAge)
-                                                return (txResult, "The receiving BTC address's signature is too old. Please sign again.");
-                                        }
-                                        else if (!blockDownloads)
-                                        {
-                                            if (acceptTimestamp < TimeUtil.GetTime() - maxAge)
-                                                return (txResult, "The receiving BTC address's signature is too old. Please sign again.");
-                                        }
+                                        if (ClockRules.BtcAcceptanceTooOld(acceptTimestamp, blockTime, blockDownloads))
+                                            return (txResult, "The receiving BTC address's signature is too old. Please sign again.");
                                     }
                                 }
 
@@ -2988,9 +2970,7 @@ namespace VerifiedXCore.Services
                                     // From the height the end of voting is read as the moment it is (a stored date comes
                                     // back in the node's local time; compared as it stood, the answer followed the
                                     // node's time zone), against the block's timestamp in a block.
-                                    var votingEnded = (blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1)) >= Globals.PathAuditRulesHeight
-                                        ? DateTimeOffset.FromUnixTimeSeconds(LedgerIntegrityRules.NowForAgeRules(blockTime)).UtcDateTime > topic.VotingEndDate.ToUniversalTime()
-                                        : DateTime.UtcNow > topic.VotingEndDate;
+                                    var votingEnded = ClockRules.TopicVotingEnded(topic.VotingEndDate, (blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1)) >= Globals.PathAuditRulesHeight, blockTime);
                                     if (votingEnded)
                                         return (txResult, "Voting for this topic has ended.");
 
@@ -3129,8 +3109,7 @@ namespace VerifiedXCore.Services
                                         if (treiRec != null)
                                         {
                                             //86400 seconds in a day
-                                            var currentTime = TimeUtil.GetTime();
-                                            var lastUpdateTime = currentTime - treiRec.UpdateTimestamp;
+                                            var lastUpdateTime = ClockRules.DecShopUpdateNow() - treiRec.UpdateTimestamp;
                                             // From the height: the last update's time is its block's (the stored one
                                             // is the clock of the node at the moment it applied the update, a different
                                             // number on every node), and in a block "now" is the block's timestamp.
@@ -3138,7 +3117,7 @@ namespace VerifiedXCore.Services
                                             {
                                                 var lastUpdateBlock = BlockchainData.GetBlockByHeight(treiRec.LatestBlockHeight);
                                                 if (lastUpdateBlock != null)
-                                                    lastUpdateTime = LedgerIntegrityRules.NowForWaitRules(blockTime) - lastUpdateBlock.Timestamp;
+                                                    lastUpdateTime = ClockRules.DecShopWaitNow(blockTime) - lastUpdateBlock.Timestamp;
                                             }
 
                                             if (lastUpdateTime < 43200)
@@ -3239,7 +3218,6 @@ namespace VerifiedXCore.Services
                                             // in mainnet or testnet history has such a call-back.
                                             if (!hash.All(Uri.IsHexDigit))
                                                 return (txResult, "A call-back names a transaction hash in hex.");
-                                            var currentTime = TimeUtil.GetTime();
 
                                             var rTx = ReserveTransactions.GetTransactions(hash);
                                             // A row of a RESERVE transaction (Register, CallBack, Recover) is never written by the
@@ -3313,16 +3291,10 @@ namespace VerifiedXCore.Services
                                             // across the unlock time, the first block would otherwise still carry a
                                             // call-back of a payment whose time had passed. The clock is read only at
                                             // admission, so that a call-back past its time is not sent.
-                                            if (blockTime != null)
-                                            {
-                                                if (rTx.ConfirmTimestamp <= LedgerIntegrityRules.NowForAgeRules(blockTime))
-                                                    return (txResult, "This TX had passed by its block's time and can no longer be called back.");
-                                            }
-                                            else if (Globals.BlocksDownloadSlim.CurrentCount != 0 && Globals.BlocksDownloadV2Slim.CurrentCount != 0)
-                                            {
-                                                if (rTx.ConfirmTimestamp <= currentTime)
-                                                    return (txResult, "This TX has already passed and can no longer be called back.");
-                                            }
+                                            if (ClockRules.CallBackPassed(rTx.ConfirmTimestamp, blockTime))
+                                                return (txResult, blockTime != null
+                                                    ? "This TX had passed by its block's time and can no longer be called back."
+                                                    : "This TX has already passed and can no longer be called back.");
                                         }
                                     }
 
@@ -3346,18 +3318,8 @@ namespace VerifiedXCore.Services
 
                                         if (!string.IsNullOrEmpty(recoveryAddress) && !string.IsNullOrEmpty(recoverySigScript))
                                         {
-                                            var currentTime = TimeUtil.GetTime(-600);
-
-                                            if (blockTime != null)
-                                            {
-                                                if (LedgerIntegrityRules.NowForAgeRules(blockTime) - 600 > sigTime)
-                                                    return (txResult, "Recover request has expired.");
-                                            }
-                                            else if (Globals.BlocksDownloadSlim.CurrentCount != 0 && Globals.BlocksDownloadV2Slim.CurrentCount != 0)
-                                            {
-                                                if (currentTime > sigTime)
+                                            if (ClockRules.RecoverExpired(sigTime, blockTime))
                                                 return (txResult, "Recover request has expired.");
-                                            }
 
                                             var stateRec = StateData.GetSpecificAccountStateTrei(txRequest.FromAddress);
 
@@ -5069,7 +5031,7 @@ namespace VerifiedXCore.Services
                 if (balanceTooLow)
                     return (txResult, "This transaction will make the balance too low. Must maintain a balance above 0.5 VFX with a Reserve Account.");
 
-                if (ReserveUnlockTimeRefusal(txRequest, blockTime) is { } unlockTimeRefusal)
+                if (ClockRules.ReserveUnlockTimeRefusal(txRequest, blockTime) is { } unlockTimeRefusal)
                     return (txResult, unlockTimeRefusal);
             }
 
@@ -5092,17 +5054,6 @@ namespace VerifiedXCore.Services
             //Return verification result.
             return (txResult, "Transaction has been verified.");
 
-        }
-
-        /// <summary>Why a reserve account's transaction does not unlock late enough, by its block's time or this node's clock; null when it does.</summary>
-        private static string? ReserveUnlockTimeRefusal(Transaction tx, long? blockTime)
-        {
-            if (tx.UnlockTime == null) return "There must be an unlock time for this transaction";
-            const string tooSoon = "Unlock time does not meet 24 hour requirement.";
-            // 24 hours less the three the rule has always allowed, from the block's timestamp.
-            if (blockTime != null) return tx.UnlockTime.Value < LedgerIntegrityRules.NowForAgeRules(blockTime) + 21 * 3600 ? tooSoon : null;
-            if (Globals.BlocksDownloadSlim.CurrentCount == 0 || Globals.BlocksDownloadV2Slim.CurrentCount == 0) return null;
-            return tx.UnlockTime.Value < TimeUtil.GetReserveTime(-3) ? tooSoon : null;
         }
 
         internal const string NegativeFeeReason = "A transaction's fee cannot be negative.";
@@ -5231,7 +5182,7 @@ namespace VerifiedXCore.Services
             if (topic.VoterType == TopicVoterType.Adjudicator && admission && !Globals.AdjNodes.Values.Any(x => x.Address == tx.FromAddress))
                 return $"The from addesss ({tx.FromAddress}) is not in the adjudicator pool.";
 
-            var now = DateTimeOffset.FromUnixTimeSeconds(LedgerIntegrityRules.NowForAgeRules(blockTime)).UtcDateTime;
+            var now = ClockRules.TopicOwnerNow(blockTime);
             var owned = TopicTrei.GetSpecificTopicByAddress(tx.FromAddress);
             if (owned != null && owned.Any(t => t.VotingEndDate.ToUniversalTime() >= now))
                 return TopicOwnerHasActiveTopicReason;
