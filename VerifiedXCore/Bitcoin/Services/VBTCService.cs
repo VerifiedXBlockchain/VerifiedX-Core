@@ -394,12 +394,12 @@ namespace VerifiedXCore.Bitcoin.Services
         {
             var tknz = VaultFeature(vault);
             return tknz != null
-                && (record.ValidatorAddressesSnapshot ?? new List<string>()).SequenceEqual(tknz.ValidatorAddressesSnapshot ?? new List<string>(), StringComparer.Ordinal)
+                && (record.ValidatorAddressesSnapshot ?? new List<string>()).SequenceEqual(VBTCContractV2.RecordedValidators(tknz.ValidatorAddressesSnapshot), StringComparer.Ordinal)
                 && record.RequiredThreshold == tknz.RequiredThreshold
                 && record.ProofBlockHeight == tknz.ProofBlockHeight
                 && string.Equals(record.DepositAddress, tknz.DepositAddress, StringComparison.Ordinal)
                 && string.Equals(record.FrostGroupPublicKey, tknz.FrostGroupPublicKey, StringComparison.Ordinal)
-                && string.Equals(record.DKGProof, tknz.DKGProof, StringComparison.Ordinal)
+                && (string.IsNullOrEmpty(record.DKGProof) || string.Equals(record.DKGProof, tknz.DKGProof, StringComparison.Ordinal))
                 && record.IsS3C == tknz.IsS3C
                 && string.Equals(record.LinkedContractUID ?? "", VBTCContractV2.RecordedLinkedId(tknz.LinkedContractUID) ?? "", StringComparison.Ordinal);
         }
@@ -2572,13 +2572,14 @@ namespace VerifiedXCore.Bitcoin.Services
 
                                 if (tknzFeature is TokenizationV2Feature tknz)
                                 {
-                                    snapshotAddresses = tknz.ValidatorAddressesSnapshot;
+                                    // Each name once: the chain compares the list with the key ceremony's participants as a set.
+                                    snapshotAddresses = VBTCContractV2.RecordedValidators(tknz.ValidatorAddressesSnapshot);
                                     
                                     // If we didn't have a local contract, fill in from State Trei
                                     if (vbtcContract == null)
                                     {
                                         depositAddress = tknz.DepositAddress;
-                                        totalRegisteredValidators = tknz.ValidatorAddressesSnapshot?.Count ?? 0;
+                                        totalRegisteredValidators = snapshotAddresses.Count;
                                         lastValidatorActivityBlock = tknz.ProofBlockHeight;
                                         SCLogUtility.Log($"Resolved from State Trei — DepositAddress: {depositAddress}, Validators: {totalRegisteredValidators}, ActivityBlock: {lastValidatorActivityBlock}", "VBTCService.CompleteWithdrawal()");
                                     }

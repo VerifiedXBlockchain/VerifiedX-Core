@@ -1870,6 +1870,141 @@ namespace VerifiedXCore.Tests
             Assert.Equal(uid, Assert.Single(Copies()).SmartContractUID);
         }
 
+        // ── A vault's record keeps what has a bound ──────────────────────────────────────────────────────────────
+
+        private static readonly string[] Holders = { "xHolderD", "xHolderB", "xHolderA", "xHolderC" }; // not in sorted order
+
+        /// <summary>
+        /// A vault whose code names its four validators again and again (the list doubled <paramref name="doublings"/> times) and,
+        /// with <paramref name="proofDoublings"/>, a proof of about that many kilobytes.
+        /// </summary>
+        private static string PaddedVault(string uid, int doublings, int proofDoublings = 0)
+        {
+            var source = Source(VbtcTestContracts.VaultContractData(uid, "xSender", "tb1qfixture", snapshot: Holders, dkgProof: "proof"));
+            var list = $"   var validators = \"{string.Join(",", Holders)}\"";
+            Assert.Contains(list, source);
+            source = source.Replace(list, list + "\r\n" + string.Concat(Enumerable.Repeat("   validators = validators + \",\" + validators\r\n", doublings)));
+            if (proofDoublings > 0)
+            {
+                const string proof = "   var proof = \"proof\"";
+                Assert.Contains(proof, source);
+                source = source.Replace(proof, $"   var proof = \"{new string('p', 1_024)}\"\r\n" + string.Concat(Enumerable.Repeat("   proof = proof + proof\r\n", proofDoublings)));
+            }
+            return Pack(source);
+        }
+
+        private static long RecordBytes() =>
+            DbContext.DB_vBTC.GetCollection(DbContext.RSRV_VBTC_V2_CONTRACTS).FindAll().Sum(d => LiteDB.BsonSerializer.Serialize(d).LongLength);
+
+        [Fact]
+        public void AVaultsRecord_KeepsAnHonestListAsItIs_AndARepeatingOneOncePerNameInTheCeremonysOrder()
+        {
+            Assert.Equal(Holders, VBTCContractV2.RecordedValidators(Holders.ToList()));
+            Assert.Equal(VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.Canonical(Holders),
+                VBTCContractV2.RecordedValidators(Enumerable.Repeat(Holders, 1_000).SelectMany(h => h).ToList()));
+            Assert.Empty(VBTCContractV2.RecordedValidators(null));
+            var many = Enumerable.Range(0, 2_000).Select(i => $"xHolder{i:D5}").ToList();
+            Assert.Equal(VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.MaxParticipants, VBTCContractV2.RecordedValidators(many).Count);
+        }
+
+        /// <summary>
+        /// Tokens of 25 vaults (the most one transfer names) whose code repeats their validators' names thousands of times and pads
+        /// the key ceremony's proof: the wallet's records keep each name once and no proof, a few hundred bytes a vault. Every
+        /// reader sees the vault as an ordinary one: the signers' order, the count of its validators, the backfill (which finds
+        /// the record as the chain's vault says, so writes nothing), and the details route, which shows the chain's proof.
+        /// </summary>
+        [Fact]
+        public async Task TwentyFiveVaultsWithRepeatedValidatorsAndPaddedProofs_LeaveRecordsOfTheirCeremonies_AfterOneTransfer()
+        {
+            Globals.PathAuditRulesHeight = 0;
+            LocalOwner();
+            var uids = Enumerable.Range(0, 25).Select(_ => NewUid()).ToList();
+            foreach (var uid in uids)
+            {
+                var state = new SmartContractStateTrei { SmartContractUID = uid, ContractData = PaddedVault(uid, 12, 8), MinterAddress = "xSender", OwnerAddress = "xSender", IsLocked = false, Nonce = 0 };
+                VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Append(state, new SmartContractStateTreiTokenizationTX { FromAddress = "+", ToAddress = "xSender", Amount = 1M });
+                VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Append(state, new SmartContractStateTreiTokenizationTX { FromAddress = "xSender", ToAddress = _owner, Amount = 0.00000001M });
+                SmartContractStateTrei.SaveSmartContract(state);
+            }
+            var chain = SmartContractMain.GenerateSmartContractInMemory(PaddedVault(uids[0], 12, 8));
+            var chainFeature = (TokenizationV2Feature)chain.Features!.Single(f => f.FeatureName == FeatureName.TokenizationV2).FeatureFeatures;
+            Assert.Equal(4 << 12, chainFeature.ValidatorAddressesSnapshot.Count); // 16,384 names in the vault's code
+            Assert.True(chainFeature.DKGProof.Length >= 256 * 1_024, $"{chainFeature.DKGProof.Length}");
+
+            var transfer = new Transaction
+            {
+                Hash = Guid.NewGuid().ToString("N"), FromAddress = "xSender", ToAddress = _owner, Amount = 0, Fee = 0, Nonce = 0,
+                Timestamp = TimeUtil.GetTime(), TransactionType = TransactionType.VBTC_V2_TRANSFER,
+                Data = JsonConvert.SerializeObject(new
+                {
+                    Function = VerifiedXCore.Bitcoin.Services.VBTCService.MultiTransferFunction,
+                    Inputs = uids.Select(u => new VBTCV2MultiTransferInput { SCUID = u, Amount = 0.00000001M / 25 }).ToList(),
+                }),
+            };
+            await BlockTransactionValidatorService.ProcessIncomingTransactions(transfer, new Account { Address = _owner }, 500);
+            for (var i = 0; i < 600 && WalletContractWork.RunningForTests; i++) await Task.Delay(50);
+            WaitForBackgroundSaves();
+
+            var records = VBTCContractV2.GetDb().FindAll().ToList();
+            Assert.Equal(25, records.Count);
+            var canonical = VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.Canonical(Holders);
+            Assert.All(records, r =>
+            {
+                Assert.Equal(canonical, r.ValidatorAddressesSnapshot);
+                Assert.Equal(4, r.TotalRegisteredValidators);
+                Assert.True(string.IsNullOrEmpty(r.DKGProof));
+                Assert.Equal("tb1qfixture", r.DepositAddress);
+            });
+            var bytes = RecordBytes();
+            Assert.True(bytes <= 25 * 2_048, $"{bytes:N0} bytes of records");
+
+            // The signers' order and the vault's count, as an ordinary vault's.
+            var fromRecord = VerifiedXCore.Bitcoin.Services.FrostMPCService.GetContractDkgParticipants(uids[0]);
+            Assert.Equal(canonical, fromRecord);
+            const string package = "{\"verifying_shares\":{\"01\":\"a\",\"02\":\"b\",\"03\":\"c\",\"04\":\"d\"}}";
+            var signers = Holders.Take(3).ToList();
+            Assert.Equal(VerifiedXCore.Bitcoin.Services.FrostMPCService.ResolveAggregationOrder(null, chainFeature.ValidatorAddressesSnapshot, package, signers, out _),
+                VerifiedXCore.Bitcoin.Services.FrostMPCService.ResolveAggregationOrder(null, fromRecord, package, signers, out var source));
+            Assert.Equal("contract DKG participants", source);
+            // The backfill finds each record as the chain's vault says: nothing is written again.
+            var written = 0;
+            VerifiedXCore.Bitcoin.Services.VBTCService.BeforeRecordWriteForTests = _ => Interlocked.Increment(ref written);
+            try { await VerifiedXCore.Bitcoin.Services.VBTCService.BackfillLocalVBTCContracts(); }
+            finally { VerifiedXCore.Bitcoin.Services.VBTCService.BeforeRecordWriteForTests = null; }
+            Assert.Equal(0, written);
+            Assert.Equal(bytes, RecordBytes());
+            // The details route shows the vault's proof, read from the chain.
+            var details = JObject.Parse(await new VerifiedXCore.Bitcoin.Controllers.VBTCController().GetContractDetails(uids[0]));
+            Assert.True((bool)details["Success"]!, details.ToString());
+            Assert.Equal(chainFeature.DKGProof, (string)details["Contract"]!["DKGProof"]!);
+        }
+
+        /// <summary>A record an earlier build wrote, with the vault's proof in it, is read as before and not written again by the backfill.</summary>
+        [Fact]
+        public async Task ARecordWrittenWithItsProof_IsReadAsBefore()
+        {
+            Globals.PathAuditRulesHeight = 0;
+            LocalOwner();
+            var uid = NewUid();
+            var body = VbtcTestContracts.VaultContractData(uid, "xSender", "tb1qfixture", snapshot: Holders, dkgProof: "theproof");
+            State(uid, body);
+            await Receive(Transfer(_owner, uid, body));
+            var record = VBTCContractV2.GetContract(uid)!;
+            Assert.Equal(Holders, record.ValidatorAddressesSnapshot); // an honest list, as the contract names it
+            record.DKGProof = "theproof"; // as an earlier build kept it
+            VBTCContractV2.GetDb().UpdateSafe(record);
+
+            var written = 0;
+            VerifiedXCore.Bitcoin.Services.VBTCService.BeforeRecordWriteForTests = _ => Interlocked.Increment(ref written);
+            try { await VerifiedXCore.Bitcoin.Services.VBTCService.BackfillLocalVBTCContracts(); }
+            finally { VerifiedXCore.Bitcoin.Services.VBTCService.BeforeRecordWriteForTests = null; }
+
+            Assert.Equal(0, written);
+            Assert.Equal("theproof", VBTCContractV2.GetContract(uid)!.DKGProof);
+            var details = JObject.Parse(await new VerifiedXCore.Bitcoin.Controllers.VBTCController().GetContractDetails(uid));
+            Assert.Equal("theproof", (string)details["Contract"]!["DKGProof"]!);
+        }
+
         /// <summary>A vault received by transfer gets its wallet record from the chain at once, though its copy (read from the transfer's code) lacks the vault's feature.</summary>
         [Fact]
         public async Task AVaultReceivedByTransfer_GetsItsRecordAtOnce()

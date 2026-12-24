@@ -462,9 +462,9 @@ namespace VerifiedXCore.Controllers
                     return "null";
 
                 // A copy that keeps no texts: the contract as the chain's code reads.
-                if (sc.TextsOnChain && SmartContractStateTrei.GetSmartContractState(id) is { } stubState)
+                if (sc.TextsOnChain && SmartContractStateTrei.GetSmartContractHeader(id) is { } stubState)
                 {
-                    var read = SmartContractMain.ReadStored(stubState);
+                    var read = SmartContractMain.ReadStored(stubState.SmartContractUID, stubState.ContractData);
                     read.SmartContractUID = stubState.SmartContractUID;
                     read.Id = sc.Id;
                     TokenIconFormat.BlankUndrawableIcons(read);

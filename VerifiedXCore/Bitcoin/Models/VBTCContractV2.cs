@@ -165,14 +165,14 @@ namespace VerifiedXCore.Bitcoin.Models
                                 OwnerAddress = vfxAddress ?? scMain.MinterAddress,
                                 DepositAddress = tknz.DepositAddress,
                                 Balance = 0, // Initial balance is 0, calculated from state trei
-                                ValidatorAddressesSnapshot = tknz.ValidatorAddressesSnapshot ?? new List<string>(),
+                                ValidatorAddressesSnapshot = RecordedValidators(tknz.ValidatorAddressesSnapshot),
                                 FrostGroupPublicKey = tknz.FrostGroupPublicKey,
                                 RequiredThreshold = tknz.RequiredThreshold,
-                                DKGProof = tknz.DKGProof,
+                                DKGProof = null, // read from the chain's vault where it is shown (see RecordedValidators)
                                 ProofBlockHeight = tknz.ProofBlockHeight,
                                 // Phase 5: Initialize threshold tracking
                                 LastValidatorActivityBlock = tknz.ProofBlockHeight, // DKG completion is first activity
-                                TotalRegisteredValidators = tknz.ValidatorAddressesSnapshot?.Count ?? 0,
+                                TotalRegisteredValidators = RecordedValidators(tknz.ValidatorAddressesSnapshot).Count,
                                 OriginalThreshold = 51,
                                 WithdrawalStatus = VBTCWithdrawalStatus.None,
                                 WithdrawalHistory = new List<VBTCWithdrawalHistory>(),
@@ -355,6 +355,25 @@ namespace VerifiedXCore.Bitcoin.Models
         /// the write are one update of the store. Whether a record was written.
         /// </summary>
         /// <summary>
+        /// A vault's validator list as a record keeps it: each name once, in the order the contract names them, and at most as many
+        /// as a key ceremony can have (FrostDkgAttestation.MaxParticipants). The chain compares the list with the ceremony's
+        /// participants after dropping repeats (FrostDkgAttestation.Canonical), so an honest list is kept exactly as it is, and
+        /// one padded with repeated names cannot make the record any larger than its ceremony. A list that repeats a name is kept
+        /// in the canonical order, as the signers read such a list (FrostMPCService.ResolveAggregationOrder).
+        /// The record keeps no key ceremony proof either: no code reads it from the record, and where it is shown
+        /// (GetContractDetails) it is read from the chain's vault. A record written by an earlier build keeps its proof and is
+        /// read as before.
+        /// </summary>
+        internal static List<string> RecordedValidators(List<string>? validators)
+        {
+            var named = (validators ?? new List<string>()).Where(a => !string.IsNullOrEmpty(a)).ToList();
+            var once = named.Distinct(StringComparer.Ordinal).ToList();
+            if (once.Count != named.Count)
+                once = VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.Canonical(once);
+            return once.Take(VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.MaxParticipants).ToList();
+        }
+
+        /// <summary>
         /// The linked contract's id as a record keeps it: one longer than any id the chain can hold a contract under
         /// (SmartContractData.MaxChainIdBytes) names no contract, and is not kept. Vault creation refuses such an id from
         /// Globals.ContractTextBoundHeight; one made before it would otherwise sit in the record whole, loaded at every start.
@@ -366,14 +385,14 @@ namespace VerifiedXCore.Bitcoin.Models
         {
             try
             {
-                var snapshot = vault.ValidatorAddressesSnapshot ?? new List<string>();
+                var snapshot = RecordedValidators(vault.ValidatorAddressesSnapshot);
                 return GetDb().UpdateManySafe(x => new VBTCContractV2
                 {
                     DepositAddress = vault.DepositAddress,
                     ValidatorAddressesSnapshot = snapshot,
                     FrostGroupPublicKey = vault.FrostGroupPublicKey,
                     RequiredThreshold = vault.RequiredThreshold,
-                    DKGProof = vault.DKGProof,
+                    DKGProof = null,
                     ProofBlockHeight = vault.ProofBlockHeight,
                     TotalRegisteredValidators = snapshot.Count,
                     IsS3C = vault.IsS3C,

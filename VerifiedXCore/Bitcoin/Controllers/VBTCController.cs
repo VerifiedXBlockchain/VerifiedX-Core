@@ -5132,6 +5132,9 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     contract.Balance = VerifiedXCore.Bitcoin.Attestation.BtcAttestBalance.DepositBtc(contract.SmartContractUID);
                 // ... and the address to deposit to is its newest key's (round 16; not saved).
                 contract.DepositAddress = Services.VBTCService.CurrentDepositAddress(scUID, contract.DepositAddress);
+                // The record keeps no key ceremony proof (VBTCContractV2.RecordedValidators): it is the chain's vault's.
+                if (string.IsNullOrEmpty(contract.DKGProof))
+                    contract.DKGProof = Services.VBTCChainView.GetVault(scUID)?.Feature?.DKGProof;
 
                 return JsonConvert.SerializeObject(new
                 {
@@ -5509,7 +5512,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                         v.Feature.DKGProof,
                         v.Feature.ProofBlockHeight,
                         LastValidatorActivityBlock = c?.LastValidatorActivityBlock ?? 0,
-                        TotalRegisteredValidators = c?.TotalRegisteredValidators ?? (v.Feature.ValidatorAddressesSnapshot?.Count ?? 0),
+                        TotalRegisteredValidators = c?.TotalRegisteredValidators ?? VBTCContractV2.RecordedValidators(v.Feature.ValidatorAddressesSnapshot).Count,
                         OriginalThreshold = c?.OriginalThreshold ?? v.Feature.RequiredThreshold,
                         WithdrawalStatus = Services.VBTCChainView.WithdrawalStatus(v.SmartContractUID),
                         ActiveWithdrawalBTCDestination = active?.BTCDestination,
