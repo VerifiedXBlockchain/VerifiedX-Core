@@ -289,8 +289,11 @@ namespace VerifiedXCore.Bitcoin.FROST
                 if (Interlocked.Exchange(ref _ran, 1) == 1)
                     return null;
                 BindResult result;
-                while ((result = BindSessionShares()).ContractsNotReadYet)
+                for (var waits = 0; (result = BindSessionShares()).ContractsNotReadYet; waits++)
+                {
+                    if (waits == 0) LogUtility.Log($"[FROST KeyStore] Session-id key shares are bound once every contract on chain has been looked at: {string.Join("; ", result.Notes)}", "FrostKeyShareBinding.RunOnceWhenSyncedAsync()");
                     await Task.Delay(pollMilliseconds, cancellationToken).ConfigureAwait(false);
+                }
                 LogVerdict();
                 return result;
             }

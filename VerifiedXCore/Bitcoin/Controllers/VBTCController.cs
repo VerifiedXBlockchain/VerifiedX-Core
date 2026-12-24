@@ -4949,7 +4949,8 @@ namespace VerifiedXCore.Bitcoin.Controllers
 
                 // The address's vBTC V2 contracts from chain state (owner, or ledger rows): the local VBTCContractV2 table
                 // holds only this node's wallet's contracts, so any other address saw missing balances.
-                var contracts = Services.VBTCChainView.VaultsFor(address, out var complete, views: true);
+                var contracts = Services.VBTCChainView.VaultsFor(address, out var complete);
+                var codeReads = new Services.VBTCChainView.PassShare();
                 //SCLogUtility.Log($"VBTC-TRACE [5-BalanceQuery]: GetAllVBTCBalances({address}) — local VBTCContractV2 records: {contracts?.Count ?? 0}",
                 //    "VBTCController.GetAllVBTCBalances()");
                 if (contracts.Any())
@@ -4964,9 +4965,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
 
                         if (VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.HasRows(scState))
                         {
-                            var transactions = VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Rows(scState)
-                                .Where(x => x.FromAddress == address || x.ToAddress == address)
-                                .ToList();
+                            var transactions = VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.RowsNaming(scState, address);
 
                             if (transactions.Any())
                             {
@@ -5009,7 +5008,8 @@ namespace VerifiedXCore.Bitcoin.Controllers
                                 ? ReserveTransactions.GetPendingVBTCTransferTotal(address, scUID)
                                 : 0M;
 
-                            var kind = VerifiedXCore.Bitcoin.Attestation.BtcVaultView.KindOf(scUID);
+                            // How a watched vault's Bitcoin is held is told by its code alone: null while that waits for a later answer.
+                            var kind = VerifiedXCore.Bitcoin.Attestation.BtcVaultView.KindOf(scUID, custody: Services.VBTCChainView.AnswerKept(scUID) || codeReads.Another());
                             contractBalances.Add(new
                             {
                                 SmartContractUID = scUID,
@@ -5469,15 +5469,16 @@ namespace VerifiedXCore.Bitcoin.Controllers
         }
 
         /// <summary>
-        /// Get list of all vBTC V2 contracts, in the order they were made. One answer goes over as many as it can in a set time: when
-        /// more are left it says Complete = false, and the same call with after = its Next goes on from there.
+        /// Get list of all vBTC V2 contracts, in the order they were made (an owner's: in the order they were last changed). One answer goes
+        /// over as many as it can in a set time: when more are left it says Complete = false, and the same call with after = its Next goes on
+        /// from there. (An owner's vault that changes between two answers can be in both.)
         /// </summary>
         /// <param name="address">Optional: Filter by owner address</param>
         /// <param name="after">Optional: the Next of the answer before</param>
         /// <returns>List of vBTC V2 contracts</returns>
         [HttpGet("GetContractList/{address?}")]
         [ProducesResponseType(typeof(object), StatusCodes.Status200OK)]
-        public async Task<string> GetContractList(string? address = null, [FromQuery] long after = 0)
+        public async Task<string> GetContractList(string? address = null, [FromQuery] string? after = null)
         {
             try
             {

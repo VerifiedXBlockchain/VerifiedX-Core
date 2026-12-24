@@ -1552,6 +1552,9 @@ namespace VerifiedXCore.Bitcoin.Services
             return (true, requestedNonce.Value, string.Empty);
         }
 
+        /// <summary>A plan takes the fewest vaults that cover it (each costs a Bitcoin transaction or an input); with some not read yet, one of them may be larger.</summary>
+        private const string MayTakeFewer = "The amount may take fewer vaults than were found so far.";
+
         /// <summary>What a plan that found too little adds when this node has not gone over everything the address owns or holds (<see cref="VBTCChainView.VaultsFor"/>).</summary>
         private static string NotAllRead(bool allRead) =>
             allRead ? "" : " This node has not read every contract of the address yet: try again in a moment, or name the contracts and amounts to use.";
@@ -1635,6 +1638,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 var totalAvailable = candidates.Sum(c => c.Available);
                 return (false, $"Insufficient combined vBTC balance. Available: {totalAvailable}, Requested: {totalAmount}" + NotAllRead(allRead), allocations);
             }
+            if (!allRead && allocations.Count > 1)
+                return (false, MayTakeFewer + NotAllRead(allRead), allocations);
             return (true, string.Empty, allocations);
         }
 
@@ -2250,6 +2255,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 var totalAvailable = candidates.Sum(c => c.Available);
                 return (false, $"Insufficient combined vBTC balance. Available: {totalAvailable}, Requested: {totalAmount}" + NotAllRead(allRead), allocations);
             }
+            if (!allRead && allocations.Count > 1)
+                return (false, MayTakeFewer + NotAllRead(allRead), allocations);
 
             return (true, string.Empty, allocations);
         }

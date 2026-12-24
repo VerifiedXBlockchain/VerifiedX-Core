@@ -123,8 +123,8 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(good, Assert.Single(VBTCChainView.VaultsFor(holder.Address, out var complete)));
                 Assert.True(complete);
                 var (owned, all) = (new List<string>(), new List<string>());
-                Assert.Null(VBTCChainView.ForEachVault(owner.Address, 0, v => owned.Add(v.SmartContractUID)));
-                Assert.Null(VBTCChainView.ForEachVault(null, 0, v => all.Add(v.SmartContractUID)));
+                Assert.Null(VBTCChainView.ForEachVault(owner.Address, null, v => owned.Add(v.SmartContractUID)));
+                Assert.Null(VBTCChainView.ForEachVault(null, null, v => all.Add(v.SmartContractUID)));
                 Assert.Equal(good, Assert.Single(owned));
                 Assert.Contains(good, all);
                 Assert.DoesNotContain(heavy, all);

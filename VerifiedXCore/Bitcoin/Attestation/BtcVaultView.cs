@@ -52,12 +52,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public string? Note { get; init; }
             /// <summary>
             /// <see cref="ValidatorSecured"/> or <see cref="SelfCustodial"/> (<see cref="CustodyModelOf"/>). Here, in the kind
-            /// every vault route returns, so no route shows a vault without saying how its Bitcoin is held.
+            /// every vault route returns, so no route shows a vault without saying how its Bitcoin is held. Null when it was not asked for.
             /// </summary>
-            public string CustodyModel { get; init; } = ValidatorSecured;
+            public string? CustodyModel { get; init; } = ValidatorSecured;
         }
 
-        public static VaultKind KindOf(string? scUID)
+        /// <summary>What kind of vault it is. Without <paramref name="custody"/> a watched vault's code is not run, and its custody model is null.</summary>
+        public static VaultKind KindOf(string? scUID, bool custody = true)
         {
             var attested = BtcAttestBalance.IsAttestedVault(Stored(scUID));
             var legacy = !attested && BtcLegacyFreeze.IsLegacyVault(scUID);
@@ -71,7 +72,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 Legacy = legacy,
                 FreezeHeight = frozenForItsCode ? Globals.ContractTextReadCountHeight : legacy && set ? Globals.BitcoinAttestationHeight : null,
                 Frozen = frozen,
-                CustodyModel = CustodyModelOf(scUID),
+                CustodyModel = custody ? CustodyModelOf(scUID) : null,
                 Note = frozenForItsCode ? $"This vault's code does not read as the vault whose Bitcoin the chain watches. It has been frozen since block {Globals.ContractTextReadCountHeight}."
                     : !legacy ? null
                     : frozen ? $"This vault was created before Bitcoin attestation and has been frozen since block {Globals.BitcoinAttestationHeight}."

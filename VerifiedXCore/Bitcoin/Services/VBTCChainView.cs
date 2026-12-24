@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Text;
 using Newtonsoft.Json;
 using VerifiedXCore.Bitcoin.Models;
+using VerifiedXCore.Data;
 using VerifiedXCore.Models;
 using VerifiedXCore.Models.SmartContracts;
 using VerifiedXCore.Utilities;
@@ -116,8 +117,8 @@ namespace VerifiedXCore.Bitcoin.Services
         {
             /// <summary>The time an answer goes on for.</summary>
             internal const int MostMs = 1_000;
-            /// <summary>The text of the vaults an answer gives: a key ceremony's proof and its holders can be a few hundred thousand characters.</summary>
-            internal const long MostChars = 8_000_000;
+            /// <summary>The text of the vaults an answer gives: a key ceremony's proof and its holders can be a few hundred thousand characters. (Tests lower it.)</summary>
+            internal static long MostChars = 8_000_000;
 
             /// <summary>This process's clock for it. It decides only how far an answer gets. (Tests move it.)</summary>
             internal static Func<long> ClockMs = () => Environment.TickCount64;
@@ -140,73 +141,136 @@ namespace VerifiedXCore.Bitcoin.Services
         }
 
         /// <summary>
-        /// Gives <paramref name="take"/> the vBTC V2 contracts on chain made after the contract with the id <paramref name="after"/>, in
-        /// the order they were made, or those of them <paramref name="owner"/> owns, until the answer's share is used up
-        /// (<see cref="PassShare"/>). Returns the id to go on after, or null when there are no more.
+        /// Gives <paramref name="take"/> the vBTC V2 contracts on chain in the order they were made, or those <paramref name="owner"/> owns
+        /// in the order they were last changed, from where an answer before stopped (<paramref name="after"/>: what it returned; null for
+        /// the first), until the answer's share is used up (<see cref="PassShare"/>). Returns where to go on, or null when there are no more.
         /// </summary>
-        public static long? ForEachVault(string? owner, long after, Action<Vault> take)
+        public static string? ForEachVault(string? owner, string? after, Action<Vault> take)
         {
             var share = new PassShare();
-            foreach (var contract in SmartContractStateTrei.HeadersAfter(after, owner))
+            foreach (var (place, contract) in owner == null ? Made(after) : Owned(owner, after))
             {
                 if (!share.Another()) return after;
-                if (owner != null && contract.OwnerAddress != owner) continue;
-                if (FromState(contract.WithoutLedger()) is { } vault)
+                if (contract != null && FromState(contract.WithoutLedger()) is { } vault)
                 {
                     share.Give(vault);
                     take(vault);
                 }
-                after = contract.Id;
+                after = place;
             }
             return null;
+
+            static IEnumerable<(string Place, SmartContractHeader? Contract)> Made(string? after) =>
+                long.TryParse(string.IsNullOrEmpty(after) ? "0" : after, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var id)
+                    ? SmartContractStateTrei.HeadersAfter(id).Select(c => (c.Id.ToString(System.Globalization.CultureInfo.InvariantCulture), (SmartContractHeader?)c))
+                    : throw new ArgumentException(NotANext);
+
+            static IEnumerable<(string Place, SmartContractHeader? Contract)> Owned(string owner, string? after)
+            {
+                var place = "";
+                if (!string.IsNullOrEmpty(after))
+                {
+                    try { place = Encoding.UTF8.GetString(BoundedDecode.Hex(after, 1_023)); } catch (FormatException) { }
+                    if (ChangeOrder.Compare(place, ChangeOrder.Start(owner)) < 0 || ChangeOrder.Compare(place, ChangeOrder.End(owner)) > 0) throw new ArgumentException(NotANext);
+                }
+                return SmartContractStateTrei.OwnedByChange(owner, place).Select(c => (Convert.ToHexString(Encoding.UTF8.GetBytes(c.Place)), c.Contract));
+            }
         }
+
+        private const string NotANext = "after is not the Next of an answer to this call.";
 
         /// <summary>
-        /// The vBTC V2 contracts on chain that <paramref name="address"/> owns or has ledger rows on. Found by the address, not by going
-        /// over every contract (from Globals.VaultLedgerHeight; before it the holders are inside each contract's document). A vault the
-        /// chain watches is known as one without reading its code. The others an address has are read, and with <paramref name="views"/>
-        /// the watched ones first: then <see cref="GetVault"/> runs no code for any that is returned. <paramref name="complete"/> is false
-        /// when the answer's share was used up before all were; what was read is kept, so the next answer for the address gets further.
+        /// How far the answers for an address have got (<see cref="VaultsFor"/>), kept while one answer is not enough: in each of its two
+        /// lists of contracts, the place through which the vaults known without running code were taken, and the one through which the
+        /// others were read; and the vaults found.
         /// </summary>
-        public static List<string> VaultsFor(string? address, out bool complete, bool views = false)
+        private sealed record GoneOver((object? Store, long TimesTakenBack, bool LedgersMoved) Of, string[] Found, string[] Read, bool All, long? FailedAtMs, HashSet<string> Vaults);
+
+        private static readonly TwoGenerationCache<string, GoneOver> _goneOver = new(1_024, 200_000, g => 1 + g.Vaults.Count, StringComparer.Ordinal);
+
+        /// <summary>How long after code failed to run the contracts of an address too many for one answer are read again. (Fewer are gone over by every answer.)</summary>
+        internal const long ReadFailedAgainMs = 600_000;
+
+        /// <summary>
+        /// The vBTC V2 contracts on chain that <paramref name="address"/> owns or has ledger rows on (or did, when an earlier answer got to
+        /// them). Found by the address, not by going over every contract; before Globals.VaultLedgerHeight, when the holders are inside each
+        /// contract's document, over those with a ledger. A vault the chain watches is known as one without its code; the others are read.
+        ///
+        /// What anyone sends an address is in its lists too, so an answer has a share for each list, and one for the code it runs
+        /// (<see cref="PassShare"/>). When they are used up <paramref name="complete"/> is false, and the next answer goes on from there.
+        /// </summary>
+        public static List<string> VaultsFor(string? address, out bool complete)
         {
             complete = true;
-            var vaults = new List<string>();
-            if (string.IsNullOrEmpty(address)) return vaults;
-            var seen = new HashSet<string>(StringComparer.Ordinal);
-            var (unreadWatched, unread) = (new List<string>(), new List<string>());
-            // Each with a share of its own: what others send the address, of either kind, does not keep the rest from being found.
-            foreach (var contracts in Attestation.VaultLedgerStore.MovedInThisState() ? new[] { Held(address), Owned(address) } : new[] { OwnedOrHeldBeforeTheMove(address) })
+            if (string.IsNullOrEmpty(address)) return new List<string>();
+            var through = StateData.StateAppliedThrough; // before anything is read
+            var of = ((object?)DbContext.DB_SmartContractStateTrei, StateData.TimesTakenBack, Attestation.VaultLedgerStore.MovedInThisState());
+            var before = _goneOver.TryGet(address, out var kept) && kept.Of.Equals(of) ? kept : null;
+            var lists = new[] { of.Item3 ? HeldOnMovedLedgers(address) : HeldInDocuments(address), OwnedBy(address) };
+            var found = before?.Found.ToArray() ?? new[] { "", "" };
+            var read = before?.Read.ToArray() ?? new[] { "", "" };
+            var failedAt = before?.FailedAtMs;
+            var vaults = before == null ? new HashSet<string>(StringComparer.Ordinal) : new HashSet<string>(before.Vaults, StringComparer.Ordinal);
+            if (before is { All: true } && failedAt != null && PassShare.ClockMs() - failedAt >= ReadFailedAgainMs) (read, failedAt) = (new[] { "", "" }, null);
+
+            var toRead = new[] { read[0] != found[0], read[1] != found[1] };
+            for (var i = 0; i < lists.Length; i++)
             {
-                var share = new PassShare();
-                foreach (var contract in contracts)
+                var (share, place) = (new PassShare(), found[i]);
+                foreach (var contract in lists[i].After(place))
                 {
                     if (!share.Another()) { complete = false; break; }
-                    if (contract == null || string.IsNullOrEmpty(contract.SmartContractUID) || !seen.Add(contract.SmartContractUID)) continue;
-                    var watched = Attestation.BtcAttestBalance.IsAttestedVault(contract.SmartContractUID);
-                    if (watched && !views) vaults.Add(contract.SmartContractUID);
-                    else if (!AnswerKept(contract)) (watched ? unreadWatched : unread).Add(contract.SmartContractUID);
-                    else if (FromState(contract.CodeOnly()) != null) vaults.Add(contract.SmartContractUID);
+                    if (contract.Uid != null)
+                    {
+                        if (Attestation.BtcAttestBalance.IsAttestedVault(contract.Uid)) vaults.Add(contract.Uid);
+                        else if (contract.Header() is { } header)
+                        {
+                            if (!AnswerKept(header)) toRead[i] = true;
+                            else if (FromState(header.CodeOnly()) != null) vaults.Add(contract.Uid);
+                        }
+                    }
+                    place = contract.Place;
                 }
+                found[i] = ChangeOrder.Settled(place, lists[i].Whose, through);
             }
+
             var reads = new PassShare();
-            foreach (var uid in unreadWatched.Concat(unread))
+            for (var i = 0; i < lists.Length; i++)
             {
-                if (!reads.Another()) { complete = false; break; }
-                if (FromState(SmartContractStateTrei.GetSmartContractHeader(uid)?.CodeOnly()) != null) vaults.Add(uid);
+                if (!toRead[i]) { read[i] = found[i]; continue; }
+                var place = read[i];
+                foreach (var contract in lists[i].After(place))
+                {
+                    if (!reads.Another()) { complete = false; break; }
+                    if (contract.Uid != null && !Attestation.BtcAttestBalance.IsAttestedVault(contract.Uid) && contract.Header() is { } header)
+                    {
+                        if (FromState(header.CodeOnly(), out var failed) != null) vaults.Add(contract.Uid);
+                        if (failed) failedAt ??= PassShare.ClockMs();
+                    }
+                    place = contract.Place;
+                }
+                read[i] = ChangeOrder.Settled(place, lists[i].Whose, through);
             }
-            return vaults;
+
+            if (before != null || !complete) _goneOver.Set(address, new GoneOver(of, found, read, complete, failedAt, vaults));
+            return vaults.ToList();
         }
 
-        private static IEnumerable<SmartContractHeader?> Owned(string address) =>
-            SmartContractStateTrei.HeadersAfter(0, address).Select(c => c.OwnerAddress == address ? c : null);
+        /// <summary>A list of an address's contracts, by <see cref="ChangeOrder.After"/>; a null UID for one that is not the address's.</summary>
+        private sealed record ContractList(string Whose, Func<string, IEnumerable<(string Place, string? Uid, Func<SmartContractHeader?> Header)>> After);
 
-        private static IEnumerable<SmartContractHeader?> Held(string address) =>
-            Attestation.VaultLedgerStore.MovedLedgersNaming(address).Select(uid => uid == null ? null : SmartContractStateTrei.GetSmartContractHeader(uid));
+        private static ContractList OwnedBy(string address) => new(address, place => SmartContractStateTrei.OwnedByChange(address, place)
+            .Select(c => (c.Place, c.Contract?.SmartContractUID, (Func<SmartContractHeader?>)(() => c.Contract))));
 
-        private static IEnumerable<SmartContractHeader?> OwnedOrHeldBeforeTheMove(string address) =>
-            SmartContractStateTrei.StatesInOrder().Select(s => s.OwnerAddress == address || Attestation.VaultLedgerStore.Names(s, address)
-                ? new SmartContractHeader(s.Id, s.SmartContractUID, s.ContractData, s.MinterAddress, s.OwnerAddress, s.NextOwner, s.IsLocked) : null);
+        private static ContractList HeldOnMovedLedgers(string address) => new(address, place => Attestation.VaultLedgerStore.MovedLedgersNaming(address, place)
+            .Select(c => (c.Place, c.ContractUid, (Func<SmartContractHeader?>)(() => SmartContractStateTrei.GetSmartContractHeader(c.ContractUid!)))));
+
+        private static ContractList HeldInDocuments(string address) => new(SmartContractStateTrei.WithLedger, place => SmartContractStateTrei.WithLedgerByChange(place)
+            .Select(c => (c.Place, Attestation.VaultLedgerStore.Names(c.Contract, address) ? c.Contract.SmartContractUID : null,
+                (Func<SmartContractHeader?>)(() => SmartContractStateTrei.GetSmartContractHeader(c.Contract.SmartContractUID)))));
+
+        /// <summary>Whether <see cref="GetVault"/> answers for the contract without running its code.</summary>
+        internal static bool AnswerKept(string scUID) => SmartContractStateTrei.GetSmartContractHeader(scUID) is not { } header || AnswerKept(header);
 
         /// <summary>Whether <see cref="FromState(SmartContractStateTrei?)"/> answers for the contract without running its code.</summary>
         private static bool AnswerKept(SmartContractHeader contract) =>
