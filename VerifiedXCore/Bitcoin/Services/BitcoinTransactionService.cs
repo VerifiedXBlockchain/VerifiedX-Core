@@ -551,7 +551,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     var scStateTreiRec = SmartContractStateTrei.GetSmartContractState(scUID);
                     if (scStateTreiRec != null && !string.IsNullOrEmpty(scStateTreiRec.ContractData))
                     {
-                        var scMainDecompile = SmartContractMain.GenerateSmartContractInMemory(scStateTreiRec.ContractData);
+                        var scMainDecompile = SmartContractMain.ReadStored(scStateTreiRec);
                         if (scMainDecompile?.Features != null)
                         {
                             var tknzFeature = scMainDecompile.Features

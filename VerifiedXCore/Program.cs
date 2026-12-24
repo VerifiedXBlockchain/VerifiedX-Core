@@ -39,6 +39,7 @@ namespace VerifiedXCore
         #region Main
         static async Task Main(string[] args)
         {
+            VerifiedXCore.Trillium.ContractOutput.Install();
             bool keslog = false;
             bool signalrLog = false;
             bool runSingleRequest = false;

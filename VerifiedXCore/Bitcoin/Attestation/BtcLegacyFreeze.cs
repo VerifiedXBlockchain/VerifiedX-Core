@@ -35,6 +35,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return state != null && VBTCService.IsVbtcV2ContractHeader(state) && !BtcAttestBalance.IsAttestedVault(state.SmartContractUID);
         }
 
+        /// <summary>A contract on chain that is not a vault the chain watches, vault or not: its code is not read.</summary>
+        private static bool IsUnwatched(string scUID) =>
+            SmartContractStateTrei.GetSmartContractHeader(scUID) is { } state && !BtcAttestBalance.IsAttestedVault(state.SmartContractUID);
+
         /// <summary>
         /// The refusal of a transaction whose kind is no longer accepted from the enforcement height, read from its type
         /// alone (no state), or null: the first check of <see cref="Refusal"/>, for rules that read state before it.
@@ -70,17 +74,21 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // Each vault is judged once, however often the transaction names it: judging one reads its state document,
             // which holds its whole ledger. The first vault found frozen, in the order named, is the one refused, as before.
             var judged = new Dictionary<string, bool>(StringComparer.Ordinal);
+            // From ContractTextReadCountHeight no code is read to tell a frozen vault from a contract that is no vault: vBTC moves on
+            // neither, and a bridge transaction can name a few hundred.
+            var unread = height >= Globals.ContractTextReadCountHeight;
+            string Refused(string scUID) =>
+                unread ? $"Contract {scUID} is not a vault whose Bitcoin the chain watches. No vBTC can be transferred, withdrawn or bridged from it." : Frozen(scUID);
             bool IsLegacy(string? scUID)
             {
                 if (string.IsNullOrEmpty(scUID)) return false;
                 if (!judged.TryGetValue(scUID, out var legacy))
-                    judged[scUID] = legacy = IsLegacyVault(scUID);
+                    judged[scUID] = legacy = unread ? IsUnwatched(scUID) : IsLegacyVault(scUID);
                 return legacy;
             }
 
             foreach (var (key, _) in SameBlockDebitGuard.GetDebits(tx, height))
-                if (key.Kind == SameBlockDebitGuard.LedgerKind.VbtcV2 && IsLegacy(key.ContractUid))
-                    return Frozen(key.ContractUid);
+                if (key.Kind == SameBlockDebitGuard.LedgerKind.VbtcV2 && IsLegacy(key.ContractUid)) return Refused(key.ContractUid);
 
             // Neither an exit to Bitcoin nor an unlock back to VFX may draw on the locks of a frozen vault. The vault
             // is the one the lock's own record names, whatever the transaction says.
@@ -98,7 +106,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         .Append(VerifiedXCore.Bitcoin.Models.VBTCBridgeLockState.GetByLockId(data["LockId"]?.ToObject<string?>() ?? "")?.SmartContractUID)
                         .Append(data["ContractUID"]?.ToObject<string?>());
                     foreach (var vault in vaults)
-                        if (IsLegacy(vault)) return Frozen(vault!);
+                        if (IsLegacy(vault)) return Refused(vault!);
                 }
                 // What the transaction says that cannot be read is no vault here; a fault of this node's disk while a
                 // vault is decompiled is passed on (VBTCService.DecompileFaultIsNodeLocal), not read as "not frozen", and so is
@@ -110,7 +118,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 string? scUID = null;
                 try { scUID = JObject.Parse(tx.Data)["ContractUID"]?.ToObject<string?>(); } catch { }
-                if (IsLegacy(scUID)) return Frozen(scUID!);
+                if (IsLegacy(scUID)) return Refused(scUID!);
             }
             return null;
         }

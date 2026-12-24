@@ -206,7 +206,8 @@ namespace VerifiedXCore.Data
 
             public void Dispose()
             {
-                var (units, spent) = (_work.Units, _work.Spent);
+                var units = _work.Units;
+                var spent = Math.Max(units, _work.Spent);   // as admission charges it (ContractAdmissionReads.ChargeRead)
                 _work.Dispose();
                 var taken = _pass._taken.Count > 0 && ReferenceEquals(_pass._taken[^1], _tx);
                 if (!taken) _work.GiveBackBodies();     // not in the block: its reads are not counted there

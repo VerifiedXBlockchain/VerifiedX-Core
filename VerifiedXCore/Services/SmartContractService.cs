@@ -690,7 +690,7 @@ namespace VerifiedXCore.Services
 
             try
             {
-                var scMain = SmartContractMain.GenerateSmartContractInMemory(smartContractStateTrei.ContractData);
+                var scMain = SmartContractMain.ReadStored(smartContractStateTrei);
                 if (scMain.Features != null)
                 {
                     var royalty = scMain.Features?.Where(x => x.FeatureName == FeatureName.Royalty).FirstOrDefault();
@@ -1590,7 +1590,7 @@ namespace VerifiedXCore.Services
 
             SCLogUtility.Log("2", "SmartContractService.StartSaleSmartContractTX");
 
-            var scMain = SmartContractMain.GenerateSmartContractInMemory(smartContractStateTrei.ContractData);
+            var scMain = SmartContractMain.ReadStored(smartContractStateTrei);
 
             if(scMain == null) return null;
 
@@ -1801,7 +1801,7 @@ namespace VerifiedXCore.Services
 
             try
             {
-                var scMain = SmartContractMain.GenerateSmartContractInMemory(smartContractStateTrei.ContractData);
+                var scMain = SmartContractMain.ReadStored(smartContractStateTrei);
                 if (scMain.Features != null)
                 {
                     var royalty = scMain.Features?.Where(x => x.FeatureName == FeatureName.Royalty).FirstOrDefault();

@@ -722,7 +722,7 @@ namespace VerifiedXCore.Bitcoin.FROST
 
                 var st = SmartContractStateTrei.GetSmartContractState(scUID);
                 if (st == null || string.IsNullOrEmpty(st.ContractData)) return null;
-                var sc = SmartContractMain.GenerateSmartContractInMemory(st.ContractData);
+                var sc = SmartContractMain.ReadStored(st);
                 var feature = sc?.Features?
                     .Where(x => x.FeatureName == FeatureName.TokenizationV2)
                     .Select(x => x.FeatureFeatures)

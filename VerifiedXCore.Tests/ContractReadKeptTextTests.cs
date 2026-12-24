@@ -327,7 +327,7 @@ namespace VerifiedXCore.Tests
             Globals.PathAuditRulesHeight = 0;
             var uid = NewUid();
             var body = VaultBodyWithAConversion(uid);
-            Assert.True(AccountData.ReadForRestore(body).Features!.Exists(f => f.FeatureName == FeatureName.TokenizationV2));
+            Assert.True(AccountData.ReadForRestore(uid, body).Features!.Exists(f => f.FeatureName == FeatureName.TokenizationV2));
             Assert.False(LedgerIntegrityRules.ContractCodeIsTimeless(body));
             Assert.False(VerifiedXCore.Bitcoin.Services.VBTCService.IsVbtcV2Contract(new SmartContractStateTrei { SmartContractUID = uid, ContractData = body }));
         }
