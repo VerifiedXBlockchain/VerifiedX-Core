@@ -246,7 +246,7 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// owner's account), all of them or none, and waits until they are mined. A priority fee of the owner's still waiting to be
         /// mined is waited for first. Then what it paid is taken off that will still count once a fee sent now is mined: what it paid since the
         /// ceremony began where this is the priority fee it was asked for, and all of it where it chose a higher one. What counts no more wins no
-        /// place, and a ceremony can last longer than a fee counts. Where none can be sent (it lapsed, or the owner holds too little), one that still
+        /// place, and a ceremony can last longer than a fee counts. Where none can be sent (it lapsed, was signed too long ago, or the owner holds too little), one that still
         /// counts in the next block is relied on, for the little time it has. None is sent where it would leave the owner less than a
         /// ceremony's leader holds (<see cref="Models.FrostSessionStorage.MinDkgLeaderBalance"/>), or less than its stake, which it cannot
         /// spend (<see cref="ValidatorBond.LockedAmount"/>): it would be paid for nothing.
@@ -278,16 +278,22 @@ namespace VerifiedXCore.Bitcoin.FROST
                 await Task.Delay(100);
                 payer = StateData.GetSpecificAccountStateTrei(owner);
             }
+            bool EarlierCountsStill()
+            {
+                tip = Globals.LastBlock?.Height ?? 0;
+                return stillWanted?.Invoke() != false && Paid(1) >= fee;
+            }
             if (stillWanted?.Invoke() == false) return false;
-            if (signed(left, payer) is not { Count: > 0 } parts) return Paid(1) >= fee;
+            if (signed(left, payer) is not { Count: > 0 } parts) return EarlierCountsStill();
             var keeps = Math.Max(Models.FrostSessionStorage.MinDkgLeaderBalance, ValidatorBond.LockedAmount(owner, tip + 1));
             if ((payer?.Balance ?? 0M) - parts.Sum(tx => tx.Fee) < keeps)
             {
                 LogUtility.Log($"[FROST MPC] Priority fee not sent: {owner} would be left with less than the {keeps} VFX it must keep, as a key ceremony's leader or for its stake.", "DkgPriorityFee.PayAsync");
-                return Paid(1) >= fee;
+                return EarlierCountsStill();
             }
             var from = Globals.LastBlock?.Height ?? 0;
-            return await SendAsync(parts, stillWanted) && await WaitUntilMinedAsync(parts.Select(tx => tx.Hash).ToList(), from);
+            if (!await SendAsync(parts, stillWanted)) return EarlierCountsStill();              // signed too long ago, or not taken by the pool
+            return await WaitUntilMinedAsync(parts.Select(tx => tx.Hash).ToList(), from);
         }
 
         /// <summary>
@@ -329,8 +335,8 @@ namespace VerifiedXCore.Bitcoin.FROST
 
         /// <summary>
         /// Waits until <paramref name="dropped"/> are in blocks again, for as long as for a fee just sent: true once they are, all of them. Nobody
-        /// puts what a dropped block held back into this node's pool, and a restore empties it: those that are not there are sent again, with each
-        /// new block until they are. They are the same transactions, as the owner signed them, so a block takes each of them once: nothing is paid a second time.
+        /// puts what a dropped block held back into this node's pool, and a restore empties it: those that are not there, nor in a block, are sent
+        /// again, with each new block until they are. They are the same transactions, as the owner signed them, so a block takes each of them once: nothing is paid a second time.
         /// </summary>
         internal static async Task<bool> MinedAgainAsync(IReadOnlyCollection<(Transaction Tx, long Height)> dropped, Func<bool>? stillWanted)
         {

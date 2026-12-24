@@ -411,8 +411,8 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// Where the creation's own fee cannot be sent, one of the owner's that still counts in the next block is relied on, though there would be too
-        /// few blocks left for it if another could be sent. The owner signed its own beforehand, on the nonce that the other one took since; or
-        /// it holds too little to pay twice. One that counts no more is not relied on.
+        /// few blocks left for it if another could be sent. The owner signed its own beforehand, on the nonce that the other one took since, or too
+        /// long ago for a block to take it; or it holds too little to pay twice. One that counts no more is not relied on.
         /// </summary>
         [Theory]
         [InlineData(41, true)]
@@ -422,20 +422,26 @@ namespace VerifiedXCore.Tests
         public async Task AnEarlierFee_IsReliedOnWhileItCounts_WhereTheCreationsOwnCannotBeSent(int blocksOld, bool reliedOn)
         {
             FrostSessionStorage.DkgPriorityFeePerPlace = 1M;
-            foreach (var (lapsed, fee) in new[] { (true, 1M), (true, 3M), (false, 1M) })
+            foreach (var (why, fee) in new[] { ("lapsed", 1M), ("lapsed", 3M), ("signed too long ago", 1M), ("signed too long ago", 3M), ("holds too little", 1M) })
             {
                 var owner = NewKey();
-                Holds(owner.Address, lapsed ? 10M : FrostSessionStorage.MinDkgLeaderBalance + 1.5M);
-                if (!lapsed) InThisWallet(owner, 10M);
+                var signedBefore = why != "holds too little";
+                Holds(owner.Address, signedBefore ? 10M : FrostSessionStorage.MinDkgLeaderBalance + 1.5M);
+                if (!signedBefore) InThisWallet(owner, 10M);
                 using var chain = new Miner(owner.Address);
                 var begunAt = Globals.LastBlock.Height;
                 var own = SignedFee(owner, fee);
                 var other = SignedFee(owner, fee);
                 foreach (var tx in other) { tx.Timestamp -= 60; Signed(tx, owner); }
                 await chain.Mine(true, other.ToArray());
+                if (why == "signed too long ago")
+                {
+                    own = SignedFee(owner, fee);
+                    foreach (var tx in own) { tx.Timestamp -= 2 * 3600; Signed(tx, owner); }
+                }
                 Globals.LastBlock = new Block { Height = Globals.LastBlock.Height + blocksOld - 1, Hash = "b-later" };
 
-                Assert.Equal((lapsed, fee, reliedOn), (lapsed, fee, await chain.Until(lapsed ? DkgPriorityFee.SendAndWaitAsync(own, begunAt) : DkgPriorityFee.PayFromThisWalletAsync(owner.Address, begunAt))));
+                Assert.Equal((why, fee, reliedOn), (why, fee, await chain.Until(signedBefore ? DkgPriorityFee.SendAndWaitAsync(own, begunAt) : DkgPriorityFee.PayFromThisWalletAsync(owner.Address, begunAt))));
                 Assert.Equal((fee, 0), (chain.Paid, chain.Waiting().Count));                     // nothing was sent
             }
         }
