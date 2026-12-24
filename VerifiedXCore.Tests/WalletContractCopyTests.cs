@@ -1176,6 +1176,52 @@ namespace VerifiedXCore.Tests
             Assert.True(Stored(copy) <= 4_096, $"{Stored(copy)}");
         }
 
+        /// <summary>
+        /// A contract whose code names its sender as minter at the mint and an address of this wallet afterwards is no contract
+        /// of this wallet's: the chain's record names the sender. Its copy is counted, received, restored or brought in by a
+        /// catch-up, and keeps no texts when the budget is used up; the start pass leaves the count as it is.
+        /// </summary>
+        [Fact]
+        public async Task AContractWhoseCodeNamesAnAddressHereAsMinterLater_IsCountedLikeAnyCopySentHere()
+        {
+            var prior = (long)typeof(SmartContractMain.SmartContractData).GetProperty("ReceivedCopiesBudgetBytes")!.GetValue(null)!;
+            SetReceivedBudget(100_000);
+            try
+            {
+                LocalOwner();
+                var at = DateTime.UtcNow.AddSeconds(1);
+                string MinterLater(string uid)
+                {
+                    var source = Source(Collection(uid, 2_000));
+                    var written = $"let MinterAddress = \"{Minter}\"";
+                    Assert.Contains(written, source);
+                    return Pack(source.Replace(written, $"var minterNow = \"{Minter}\"\r\nif(dateProc(\"{at.Ticks}\") == true)\r\n{{\r\n   minterNow = \"{_owner}\"\r\n}}\r\nlet MinterAddress = minterNow"));
+                }
+                var (received, restored, caughtUp) = (NewUid(), NewUid(), NewUid());
+                foreach (var uid in new[] { received, restored, caughtUp })
+                {
+                    Assert.Equal(Minter, SmartContractMain.GenerateSmartContractInMemory(MinterLater(uid)).MinterAddress); // at the mint: the sender
+                    State(uid, MinterLater(uid)); // the chain's record names the sender as minter
+                }
+                await Until(at.AddMilliseconds(300));
+                Assert.Equal(_owner, SmartContractMain.GenerateSmartContractInMemory(MinterLater(received)).MinterAddress); // now: an address here
+
+                await Receive(Transfer(_owner, received, MinterLater(received)));
+                Assert.NotNull(ReceivedBytes(Assert.Single(Copies(), c => c.SmartContractUID == received)));
+                await AccountData.RestoreSmartContractsForAddress(_owner, onlyMissing: true); // brings in the other two, as a catch-up does
+                SmartContractMain.SmartContractData.DeleteSmartContract(caughtUp);
+                await BringInLine(_owner, caughtUp);
+                await StartupService.UpdateSCOwnership();
+
+                var copies = Copies().ToDictionary(c => c.SmartContractUID);
+                Assert.Equal(3, copies.Count);
+                Assert.All(new[] { received, restored, caughtUp }, uid => Assert.True(ReceivedBytes(copies[uid]) != null || KeepsNoTexts(copies[uid]), uid)); // counted, or past the budget
+                Assert.Contains(copies.Values, KeepsNoTexts); // three of about 60 KB do not fit 100 KB together
+                Assert.True(copies.Values.Sum(c => ReceivedBytes(c) ?? 0) <= 100_000);
+            }
+            finally { SetReceivedBudget(prior); }
+        }
+
         /// <summary>A draft made here and not minted yet is never removed by the start pass, whatever the length of its id.</summary>
         [Fact]
         public async Task TheStartPass_KeepsADraftMadeHere_WhateverItsIdsLength()

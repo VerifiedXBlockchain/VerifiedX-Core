@@ -396,9 +396,18 @@ namespace VerifiedXCore.Models.SmartContracts
             private static bool OnlySentHere(SmartContractMain copy) =>
                 !copy.KeptOnRequest && !copy.TextsOnChain && !string.IsNullOrEmpty(copy.SmartContractUID) && !MintedHere(copy);
 
-            /// <summary>Whether the contract was minted by an address here (its records and copy are the wallet's own).</summary>
-            private static bool MintedHere(SmartContractMain copy) =>
-                !string.IsNullOrEmpty(copy.MinterAddress) && (AccountData.GetSingleAccount(copy.MinterAddress) != null || ReserveAccount.GetReserveAccountSingle(copy.MinterAddress) != null);
+            /// <summary>
+            /// Whether the contract was minted by an address here (its records and copy are the wallet's own), as the chain records it:
+            /// its state row's minter, the mint's sender. Never the copy's own minter, which its code gives and can change with the
+            /// clock. A copy with no contract on the chain is the wallet's own only as a draft made here, not published yet.
+            /// </summary>
+            private static bool MintedHere(SmartContractMain copy)
+            {
+                var header = IdTheChainCanHold(copy.SmartContractUID) ? SmartContractStateTrei.GetSmartContractHeader(copy.SmartContractUID) : null;
+                if (header == null) return !copy.IsPublished;
+                return !string.IsNullOrEmpty(header.MinterAddress)
+                    && (AccountData.GetSingleAccount(header.MinterAddress) != null || ReserveAccount.GetReserveAccountSingle(header.MinterAddress) != null);
+            }
 
             /// <summary>
             /// What the texts of a copy take as the store writes them. The copy's own fields that read the state (IsLocked,
@@ -485,7 +494,7 @@ namespace VerifiedXCore.Models.SmartContracts
             /// </summary>
             private static void DropReceivedV1Record(SmartContractMain copy)
             {
-                if (!string.IsNullOrEmpty(copy.MinterAddress) && (AccountData.GetSingleAccount(copy.MinterAddress) != null || ReserveAccount.GetReserveAccountSingle(copy.MinterAddress) != null)) return;
+                if (MintedHere(copy)) return;
                 VerifiedXCore.Bitcoin.Models.TokenizedBitcoin.DeleteSmartContract(copy.SmartContractUID);
             }
 
