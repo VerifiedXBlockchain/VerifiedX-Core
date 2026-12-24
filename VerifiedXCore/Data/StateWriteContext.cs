@@ -23,6 +23,23 @@ namespace VerifiedXCore.Data
 
         public static void Clear() => Interlocked.Exchange(ref _currentHeight, Unset);
 
+        /// <summary>
+        /// Stamps the writes made until disposal with <paramref name="height"/>, whatever block this node has loaded as its
+        /// last, and then puts back the height that was set before (none, outside a block's application).
+        /// </summary>
+        public static IDisposable WritingAt(long height)
+        {
+            var before = Interlocked.Exchange(ref _currentHeight, height);
+            return new WritingScope(before);
+        }
+
+        private sealed class WritingScope : IDisposable
+        {
+            private readonly long _before;
+            public WritingScope(long before) => _before = before;
+            public void Dispose() => Interlocked.Exchange(ref _currentHeight, _before);
+        }
+
         /// <summary>Height to stamp on a state record being written right now.</summary>
         public static long StampHeight
         {

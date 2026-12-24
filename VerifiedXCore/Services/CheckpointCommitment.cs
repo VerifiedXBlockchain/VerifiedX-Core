@@ -119,7 +119,7 @@ namespace VerifiedXCore.Services
         public static (string Commitment, int Rows) Compute(long checkpoint, string previous)
         {
             if (CheckpointAccumulator.Active(checkpoint))
-                return ComposeV4(checkpoint, previous, CheckpointAccumulator.FromScratch());
+                return ComposeV4(checkpoint, previous, CheckpointAccumulator.FromScratch(checkpoint));
             using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             void Add(string s) { var b = Encoding.UTF8.GetBytes(s); sha.AppendData(BitConverter.GetBytes(b.Length)); sha.AppendData(b); }
             Add(Domain);

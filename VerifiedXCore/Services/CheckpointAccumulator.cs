@@ -256,17 +256,21 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
-        /// The spelling a key's element is taken under, from the fold height: for keys the collation takes as one (rows under
-        /// them spelt in more than one way), that of the row last in the folds' order, whose turn comes last when every row's
-        /// key is taken in that order; otherwise the key as it is. So the element is the same whichever of those rows' keys is
-        /// taken, and whenever: the folds and the update may take the rows out of that order.
+        /// The spelling a key's element is taken under, from the fold height: that of the row under it (as the collation takes
+        /// keys) last in the folds' order of those the element hashes (an account row that holds nothing is as no row); the key
+        /// as it is when there is none. So the element is the same whichever of those rows' keys is taken, whenever, and by
+        /// whatever route: the folds and the update may take the rows out of that order, a removal or a check reads a key under
+        /// another spelling, and the whole build takes the rows by key (<see cref="RowsByKey"/>).
         /// </summary>
-        private static BsonValue SpelledAs(string tag, BsonValue key, IReadOnlyList<BsonDocument> rows, Collation collation)
+        private static BsonValue SpelledAs(string tag, BsonValue key, IReadOnlyList<BsonDocument> under, Collation collation, BsonDocument? defaults)
         {
             var natural = CheckpointCommitment.NaturalKeyOf(tag);
-            if (natural == null || rows.Count < 2) return key;
+            if (natural == null || under.Count == 0) return key;
+            var emptyRows = tag == "astate" ? defaults : null;
+            var rows = emptyRows == null ? under : under.Where(doc => !CheckpointCommitment.HoldsNothing(doc, emptyRows)).ToList();
+            if (rows.Count == 0) return key;
             var spelt = CheckpointCommitment.Canonical(rows[0][natural]);
-            if (rows.All(r => CheckpointCommitment.Canonical(r[natural]) == spelt)) return key;
+            if (rows.All(r => CheckpointCommitment.Canonical(r[natural]) == spelt)) return rows[0][natural];
             var lastRow = rows[0];
             var lastPlace = FoldOrderOf.ExecuteScalar(lastRow);
             foreach (var row in rows.Skip(1))
@@ -330,7 +334,7 @@ namespace VerifiedXCore.Services
                     if (reading && ++seeks % SeeksPerReadTransaction == 0) { sdb.Rollback(); reading = sdb.BeginTrans(); }
                     var rows = RowsUnder(coll, tag, keys[i]);
                     RowsVisitedForTests += rows.Count;
-                    if (spell) spelt[i] = SpelledAs(tag, keys[i], rows, keyCollation);
+                    if (spell) spelt[i] = SpelledAs(tag, keys[i], rows, keyCollation, defaults);
                     now[i] = ElementOf(tag, spelt[i], rows, defaults);
                 }
             }
@@ -422,11 +426,14 @@ namespace VerifiedXCore.Services
         /// a time, whatever the number of accounts. The index takes keys that differ in case or in characters its collation
         /// ignores as one, in any order among themselves: those are read together and then told apart exactly.
         /// </summary>
-        private static IEnumerable<(BsonValue Key, List<BsonDocument> Rows)> RowsByKey(LiteDatabase db, ILiteCollection<BsonDocument> coll, string tag, string natural)
+        private static IEnumerable<(BsonValue Key, List<BsonDocument> Rows)> RowsByKey(LiteDatabase db, ILiteCollection<BsonDocument> coll, string tag, string natural, bool asOne, BsonDocument? defaults)
         {
             var collation = db.Collation;
-            IEnumerable<(BsonValue, List<BsonDocument>)> Exactly(List<BsonDocument> alike) =>
-                alike.GroupBy(d => CheckpointCommitment.Canonical(d[natural]), StringComparer.Ordinal).Select(g => (g.First()[natural], g.ToList()));
+            // From the fold height (asOne) the rows the collation takes as one key are one element, under the spelling the
+            // update takes it under (SpelledAs), as the update and the folds read them; below it, one element an exact spelling.
+            IEnumerable<(BsonValue, List<BsonDocument>)> Exactly(List<BsonDocument> alike) => asOne
+                ? new[] { (SpelledAs(tag, alike[0][natural], alike, collation, defaults), alike) }
+                : alike.GroupBy(d => CheckpointCommitment.Canonical(d[natural]), StringComparer.Ordinal).Select(g => (g.First()[natural], g.ToList()));
             var alike = new List<BsonDocument>();
             foreach (var doc in HashedRows(coll.Find(Query.All(natural)), tag))
             {
@@ -437,18 +444,20 @@ namespace VerifiedXCore.Services
                 }
                 alike.Add(doc);
             }
-            foreach (var group in Exactly(alike)) yield return group;
+            if (alike.Count > 0) foreach (var group in Exactly(alike)) yield return group;
         }
 
         // ── From scratch ───────────────────────────────────────────────────────────────────────
 
         /// <summary>
-        /// The set's digest and element count from the state now, built whole and kept nowhere: what the kept value must equal.
+        /// The set's digest and element count at <paramref name="checkpoint"/> from the state now, built whole and kept nowhere:
+        /// what the kept value must equal.
         /// </summary>
-        public static (string Digest, long Count) FromScratch() => Build(keep: null);
+        public static (string Digest, long Count) FromScratch(long checkpoint) => Build(keep: null, checkpoint);
 
-        private static (string Digest, long Count) Build(LiteDatabase? keep)
+        private static (string Digest, long Count) Build(LiteDatabase? keep, long checkpoint)
         {
+            var asOne = checkpoint >= Globals.CheckpointFoldHeight;
             var value = BigInteger.One;
             long count = 0;
             var batch = new List<BsonDocument>();
@@ -460,7 +469,7 @@ namespace VerifiedXCore.Services
                 var coll = Source(db, collName, tag);
                 IEnumerable<(BsonValue Key, List<BsonDocument> Rows)> groups;
                 if (CheckpointCommitment.NaturalKeyOf(tag) is { } natural)
-                    groups = RowsByKey(db, coll, tag, natural);
+                    groups = RowsByKey(db, coll, tag, natural, asOne, defaults);
                 else
                     groups = HashedRows(coll.FindAll(), tag).Select(d => (d["_id"], new List<BsonDocument> { d }));
                 foreach (var (key, rows) in groups)
@@ -519,6 +528,9 @@ namespace VerifiedXCore.Services
             var through = meta["Through"].AsInt64;
             if (through < 0 || through > checkpoint) return $"it was brought to block {through}";
             if (meta["ThroughHash"].AsString != BlockHashAt(through)) return $"block {through} it was brought to is no longer on the chain";
+            // Below the fold height the whole build takes keys apart by their exact spelling and the update takes them as the
+            // collation does: the first checkpoint from it is built whole on every node, so that every kept value is of one rule.
+            if (through < Globals.CheckpointFoldHeight && checkpoint >= Globals.CheckpointFoldHeight) return $"the folds start at block {Globals.CheckpointFoldHeight}";
             return null;
         }
 
@@ -537,7 +549,7 @@ namespace VerifiedXCore.Services
                     LogUtility.Log($"[CheckpointAccumulator] Building the state's set hash whole at checkpoint {checkpoint}: {why}.", "CheckpointAccumulator");
                 BuiltWholeForTests++;
                 Wipe(d);
-                Build(keep: d);
+                Build(keep: d, checkpoint);
                 _rebuildNext = false;
                 meta = Meta(d).FindById(1)!;
                 return Finish(d, meta, BigInteger.One, BigInteger.One, checkpoint);
@@ -584,7 +596,7 @@ namespace VerifiedXCore.Services
                 KeyReadStepForTests?.Invoke();
                 Flush();
                 var rows = RowsUnder(coll, tag, key);
-                if (spell != null) key = SpelledAs(tag, key, rows, spell);
+                if (spell != null) key = SpelledAs(tag, key, rows, spell, defaults);
                 var id = ElementId(tag, key);
                 var kept = elements.FindById(id);
                 Apply(tag, key, id, kept?["Hash"].AsBinary, ElementOf(tag, key, rows, defaults), healing);
@@ -666,12 +678,14 @@ namespace VerifiedXCore.Services
                 }
 
                 Flush();
+                // From the fold height every key's element is taken under one spelling (SpelledAs), these reads' too.
+                var spelling = checkpoint >= Globals.CheckpointFoldHeight;
                 // The keys whose rows were removed (a contract's), each checked against the state now.
                 var removed = Removed(d);
                 foreach (var r in removed.FindAll().ToList())
                 {
                     if (sources.TryGetValue(r["Tag"].AsString, out var s) && s.Db() is { } sdb)
-                        Refresh(s.Tag, Source(sdb, s.Coll, s.Tag), r["Key"], CheckpointCommitment.DefaultFields(s.Tag, sdb), healing: false);
+                        Refresh(s.Tag, Source(sdb, s.Coll, s.Tag), r["Key"], CheckpointCommitment.DefaultFields(s.Tag, sdb), healing: false, spell: spelling ? sdb.Collation : null);
                     removed.Delete(r["_id"]);
                     Wrote();
                 }
@@ -682,7 +696,7 @@ namespace VerifiedXCore.Services
                 foreach (var e in elements.Find(Query.EQ("Bucket", bucket)).ToList())
                 {
                     if (!sources.TryGetValue(e["Tag"].AsString, out var s) || s.Db() is not { } sdb) continue;
-                    Refresh(s.Tag, Source(sdb, s.Coll, s.Tag), e["Key"], CheckpointCommitment.DefaultFields(s.Tag, sdb), healing: true);
+                    Refresh(s.Tag, Source(sdb, s.Coll, s.Tag), e["Key"], CheckpointCommitment.DefaultFields(s.Tag, sdb), healing: true, spell: spelling ? sdb.Collation : null);
                 }
                 Flush();
                 if (inTransaction) d.Commit();
@@ -954,6 +968,7 @@ namespace VerifiedXCore.Services
                 if (_rebuildNext || NotUsable(meta, height) != null) return;     // the checkpoint builds it whole
                 var through = meta!["Through"].AsInt64;
                 if (height <= through) return;
+                if (through < Globals.CheckpointFoldHeight) return;              // the first checkpoint from the fold height builds it whole
                 // Folds taken back first, the budget's elements at a block start; while some are left, no fold is made.
                 if (!SettleFolds(d, meta, FoldBudget)) return;
                 DeleteStaleFolds(d, through, meta["ThroughHash"].AsString);
@@ -1087,7 +1102,7 @@ namespace VerifiedXCore.Services
                         KeysFoldedForTests++;
                         FoldStepForTests?.Invoke();
                         var rows = RowsUnder(coll, tag, taken);
-                        var key = SpelledAs(tag, taken, rows, collation);
+                        var key = SpelledAs(tag, taken, rows, collation, defaults);
                         var id = ElementId(tag, key);
                         var kept = elements.FindById(id);
                         var old = kept?["Hash"].AsBinary;
