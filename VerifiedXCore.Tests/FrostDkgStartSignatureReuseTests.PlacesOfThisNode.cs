@@ -429,6 +429,34 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// In the largest ceremonies nearly every attempt is needed for the validators that may fail one after another, those that are waited for
+        /// among them. The waits for places are spaced so that these attempts are there still when the places come free, late as that is.
+        /// </summary>
+        [Fact]
+        public async Task HoweverLateItsPlacesComeFree_AnAttemptIsLeftForEachValidatorThatMayFail()
+        {
+            using var waits = new Waits();
+            var needed = FrostDkgAttestation.RequiredParticipants(512, FrostDkgAttestation.PublicParticipationShare);
+            var all = Enumerable.Range(0, 512).Select(i => new VBTCValidator { ValidatorAddress = $"xN{i:D3}", IPAddress = "127.0.0.1" }).ToList();
+            var spare = all.Count - needed;
+            var failed = 0;
+            using var attempts = new EachAttempt((_, _) =>
+            {
+                var attempt = new FrostMPCService.DkgAttempt { Error = "failed" };
+                if (waits.Seconds < 700)
+                    foreach (var full in all.Take(spare + 1).Select(v => v.ValidatorAddress)) { attempt.Failed[full] = "refused the DKG start (HTTP 429)"; attempt.Busy.Add(full); attempt.AtItsMost.Add(full); }
+                else if (failed < spare) attempt.Failed[all[^++failed].ValidatorAddress] = "did not finish the key ceremony";
+                else return null;
+                return attempt;
+            });
+            var owner = FundedKey();
+            var run = await FrostMPCService.CoordinateDKGCeremony(FrostDkgAttestation.NewContractUid(owner.Address), owner.Address, all, 51,
+                participantShortfall: n => n >= needed ? null : $"Only {n} of {needed}", payPriorityFee: () => Task.FromResult(false));
+            Assert.True(run.Result != null, run.Error);
+            Assert.Equal((spare, needed), (failed, run.Result!.ParticipantAddresses.Count));
+        }
+
+        /// <summary>
         /// The priority fee is paid, and then a validator says that this network has as many ceremonies there as it may. The creation waits as
         /// long as the fee counts at the validators, and no longer: they would ask for it again. Nor does the last of a web wallet's few starts wait
         /// to the end of the time then: the fee counts for some blocks only.
@@ -456,6 +484,119 @@ namespace VerifiedXCore.Tests
                 preSignedAuths: fewStarts ? SignedBeforehand(owner, uid, CoordinatorKeyFor(uid)).Take(3).ToList() : null);
             Assert.Equal((1, counts, counts), (paid, run.Result != null, waits.Seconds > 0));
             Assert.InRange(waits.Seconds, 0, 1.25 * FrostSessionStorage.DKG_UNPROGRESSED_SECONDS);
+            if (!counts) Assert.Contains("begin again once some of those have ended", run.Error);
+        }
+
+        /// <summary>
+        /// Once its fee is paid a creation keeps a validator that says its network has as many ceremonies there as it may, and asks it again
+        /// after a wait each time, not at once until no attempt is left. When the fee counts no more it asks without waiting: a place may
+        /// have come free by then.
+        /// </summary>
+        [Theory]
+        [InlineData(300, 10_000)]
+        [InlineData(10_000, 200)]
+        public async Task OnceTheFeeIsPaid_OneAtItsMost_IsAskedAgainAfterAWait_AndWithoutOneInTheEnd(int hasRoomAfter, int countsFor)
+        {
+            var owner = FundedKey();
+            using var room = new FewPlaces(owner.Address) { Paid = 0M };
+            using var waits = new Waits(seconds => { if (seconds >= countsFor) room.Paid = 0M; });
+            var (paid, afterTheFee, all) = (0, 0, AllFour());
+            using var attempts = new EachAttempt((n, _) =>
+            {
+                if (paid > 0) return waits.Seconds >= hasRoomAfter || (waits.Seconds >= countsFor && ++afterTheFee > 3) ? null : Refused(all[1].ValidatorAddress, networkFull: true);
+                var asks = Refused(all[0].ValidatorAddress, networkFull: false);
+                asks.Failed[all[0].ValidatorAddress] = FrostMPCService.PriorityFeeNeededFailure;
+                return asks;
+            });
+            var run = await FrostMPCService.CoordinateDKGCeremony(FrostDkgAttestation.NewContractUid(owner.Address), owner.Address, all, 51, participantShortfall: AllOfFour,
+                payPriorityFee: () => { paid++; room.Paid = FrostSessionStorage.DkgPriorityFeePerPlace; return Task.FromResult(true); });
+            Assert.True(run.Result != null, run.Error);
+            Assert.Equal(1, paid);
+            Assert.InRange(waits.Seconds, Math.Min(hasRoomAfter, countsFor), FrostMPCService.WaitForPlacesSeconds);
+            // The one that asks for the fee, one asked again at once, one after each wait of thirty seconds or more, and those without a wait in the end.
+            Assert.InRange(attempts.Asked.Count, 4, 3 + (int)(waits.Seconds / 30) + 1 + afterTheFee);
+        }
+
+        /// <summary>
+        /// While a creation whose fee is paid runs, a place is held for it at a validator that was at its network's most. One that has a place
+        /// for it by then is not waited for: it is asked at once when it is needed. One that has none is, but not once the
+        /// fee counts no more: it is asked at once then too. Nor is the network's limit named for the first when no start is left.
+        /// </summary>
+        [Theory]
+        [InlineData(true, 6, true)]
+        [InlineData(false, 6, true)]
+        [InlineData(false, 6, false)]
+        [InlineData(true, 3, true)]
+        [InlineData(false, 3, true)]
+        public async Task OneAtItsMost_ThatHasAPlaceBesideAnAttempt_IsNotWaitedFor(bool hasAPlace, int starts, bool feeCountsOn)
+        {
+            var owner = FundedKey();
+            using var room = new FewPlaces(owner.Address) { Paid = 0M };
+            using var waits = new Waits();
+            var all = Enumerable.Range(0, 6).Select(i => new VBTCValidator { ValidatorAddress = $"xH{i}", IPAddress = "127.0.0.1" }).ToList();
+            var held = new List<string>();
+            FrostMPCService.PlacesHeldForTests = at => held.Add(string.Join(",", at.Select(v => v.ValidatorAddress)));
+            try
+            {
+                using var attempts = new EachAttempt((n, _) =>
+                {
+                    if (n == 2) return Refused("xH1", networkFull: true);
+                    if (n > 3) return null;
+                    var attempt = new FrostMPCService.DkgAttempt { Error = "failed" };
+                    if (n == 1)
+                        foreach (var asks in new[] { "xH0", "xH1", "xH2" }) { attempt.Failed[asks] = FrostMPCService.PriorityFeeNeededFailure; attempt.Busy.Add(asks); }
+                    else
+                    {
+                        attempt.Began = true;
+                        foreach (var fails in new[] { "xH4", "xH5" }) attempt.Failed[fails] = "did not finish the key ceremony";
+                        if (hasAPlace) attempt.TookPlace.Add("xH1");
+                        if (!feeCountsOn) room.Paid = 0M;
+                    }
+                    return attempt;
+                });
+                var uid = FrostDkgAttestation.NewContractUid(owner.Address);
+                var run = await FrostMPCService.CoordinateDKGCeremony(uid, owner.Address, all, 51, participantShortfall: AllOfFour,
+                    payPriorityFee: () => { room.Paid = FrostSessionStorage.DkgPriorityFeePerPlace; return Task.FromResult(true); },
+                    preSignedAuths: SignedBeforehand(owner, uid, CoordinatorKeyFor(uid)).Take(starts).ToList());
+                Assert.True((run.Result != null) == (starts > 3), run.Error);
+                if (starts == 3)
+                {
+                    Assert.Equal(!hasAPlace, run.Error!.Contains("begin again once some of those have ended"));
+                    return;
+                }
+                Assert.Equal(new[] { "", "", "xH1", "" }, held);
+                Assert.Equal(new[] { "xH0", "xH1", "xH2", "xH3" }, attempts.Asked.Last().OrderBy(a => a, StringComparer.Ordinal));
+                Assert.Equal(hasAPlace || !feeCountsOn, waits.Seconds == 0);
+            }
+            finally { FrostMPCService.PlacesHeldForTests = null; }
+        }
+
+        /// <summary>Validators keep the places of a creation whose fee is paid: its next start waits for none of this node's, as the fee counts for some blocks only.</summary>
+        [Fact]
+        public async Task OnceItsFeeIsPaid_ACreationWaitsForNoPlaceOfThisNodes()
+        {
+            var owner = FundedKey();
+            using var room = new FewPlaces(owner.Address) { Paid = 0M };
+            var others = await PlacesOf(FrostSessionStorage.MAX_DKG_SESSIONS_PER_SOURCE - 1);
+            using var waits = new Waits();
+            var all = AllFour();
+            try
+            {
+                using var attempts = new EachAttempt((n, _) =>
+                {
+                    if (n > 2) return null;
+                    if (n == 2) others.Add(FrostMPCService.PlaceFor("another's", false, null).Result);
+                    var refused = Refused(all[n].ValidatorAddress, networkFull: false);
+                    if (n == 1) refused.Failed[all[n].ValidatorAddress] = FrostMPCService.PriorityFeeNeededFailure;
+                    return refused;
+                });
+                var uid = FrostDkgAttestation.NewContractUid(owner.Address);
+                var run = await FrostMPCService.CoordinateDKGCeremony(uid, owner.Address, all, 51, participantShortfall: AllOfFour,
+                    payPriorityFee: () => { room.Paid = FrostSessionStorage.DkgPriorityFeePerPlace; return Task.FromResult(true); }, preSignedAuths: SignedBeforehand(owner, uid, CoordinatorKeyFor(uid)));
+                Assert.True(run.Result != null, run.Error);
+                Assert.Equal((3, 0.0), (attempts.Asked.Count, waits.Seconds));
+            }
+            finally { others.ForEach(p => p.Dispose()); }
         }
 
         /// <summary>Which of the refusals that validators of this version and of the last give a start for too many ceremonies is about its network.</summary>
