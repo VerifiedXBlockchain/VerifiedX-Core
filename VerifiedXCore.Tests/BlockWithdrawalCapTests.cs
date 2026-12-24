@@ -54,6 +54,15 @@ namespace VerifiedXCore.Tests
             Assert.Equal(25, BlockWithdrawalCap.CountOf(Exits("c", 0, 25)));
             foreach (var type in new[] { TransactionType.VBTC_V2_COIN_PIN, TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL, TransactionType.VBTC_V2_PAYMENT_BOOKED })
                 Assert.Equal(10, BlockWithdrawalCap.CountOf(Tx("a", 0, type, new { Inputs = new int[50] })));
+            // A list by any form that the application reads as one.
+            Transaction Wrapped(Transaction tx, string list)
+            {
+                var data = Newtonsoft.Json.Linq.JObject.Parse(tx.Data!);
+                data[list] = new Newtonsoft.Json.Linq.JObject { ["$values"] = data[list] };
+                return Tx("a", 0, tx.TransactionType, data.ToString());
+            }
+            Assert.Equal(10, BlockWithdrawalCap.CountOf(Wrapped(Asks("a", 0, 10), "Inputs")));
+            Assert.Equal(25, BlockWithdrawalCap.CountOf(Wrapped(Exits("c", 0, 25), "Allocations")));
             Assert.Equal(1, BlockWithdrawalCap.CountOf(Tx("a", 0, TransactionType.VBTC_V2_WITHDRAWAL_CANCEL, new { Inputs = new int[50] })));
 
             // Only a request of several vaults has inputs: what one on a single vault carries beside is read by nobody.
@@ -174,20 +183,36 @@ namespace VerifiedXCore.Tests
             Assert.All(blocks, b => Assert.InRange(b.Count(t => t.FromAddress == "a-first"), 0, 10));
             Assert.Contains(blocks, b => b.Any(t => t.FromAddress == "zz-last"));
             Assert.All(blocks.Skip(1), b => Assert.NotEqual(blocks[0].Select(t => t.Hash), b.Select(t => t.Hash)));
+        }
 
-            // Whose turn it is hangs on the block before, so no address can be made ahead of time to come first.
-            var tip = Globals.LastBlock;
-            try
+        /// <summary>
+        /// Whose turn it is cannot be worked out by a sender, so neither addresses nor, for a transaction without a sender, hashes can
+        /// be made to come first. And exits waiting by the hundred leave the others half of a block.
+        /// </summary>
+        [Fact]
+        public void NeitherSendersMadeToComeFirst_NorManyExits_TakeAWholeBlock()
+        {
+            var others = Enumerable.Range(0, 300).Select(i => Asks($"m{i:D3}", 0, 10)).ToList();
+            string First(string s) => VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.TurnOf($"{Gate}|{s}");
+            var made = Enumerable.Range(0, 20_000).Select(i => $"made{i}").OrderBy(First, StringComparer.Ordinal).Take(100).ToList();
+            foreach (var firsts in new[]
+                     {
+                         made.Select(s => Asks(s, 0, 10)).ToList(),
+                         made.Select(h => { var c = Tx("Bridge_Exit", 0, TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL, new { }); c.Hash = h; return c; }).ToList(),
+                     })
             {
-                List<string> After(string hash)
-                {
-                    Globals.LastBlock = new Block { Height = Gate - 1, Hash = hash };
-                    return Produced(pool).Select(t => t.Hash).ToList();
-                }
-                Assert.NotEqual(After("one"), After("another"));
-                Assert.Equal(After("one"), After("one"));
+                var kept = Produced(firsts.Concat(others));
+                Assert.Equal(Most, kept.Sum(BlockWithdrawalCap.CountOf));
+                Assert.InRange(kept.Count(others.Contains), 40, 100);                                  // 75 of 100 by lot
             }
-            finally { Globals.LastBlock = tip; }
+
+            var exits = Enumerable.Range(0, 120).Select(i => Exits("caster", i, 1)).ToList();
+            Assert.Equal(50, Produced(exits.Concat(others)).Count(exits.Contains));
+            Assert.Equal(98, Produced(exits.Concat(others.Take(2))).Count(exits.Contains));            // no more is kept free than the others ask for
+            Assert.Equal(100, Produced(exits).Count);
+            // Which of the exits waiting a block can take is not known when the pool is cut: they keep nobody out there.
+            Assert.Equal(120 + 20, BlockWithdrawalCap.WithinPool(exits.Concat(others.Take(20)).ToList(), Gate).Count);
+            Assert.Equal(120 + 100, BlockWithdrawalCap.WithinPool(exits.Concat(others).ToList(), Gate).Count);
         }
 
         [Fact]

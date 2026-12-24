@@ -472,13 +472,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>
-        /// The first block at which a waiting withdrawal is closed and refunded if it is still not pinned: the next one for a
-        /// request past its window that the last block left to it (OnBlockStart closes only so many).
+        /// The first block at which a waiting withdrawal is closed and refunded if it is still not pinned: the next one at
+        /// the earliest for a request past its window that the last block left waiting (OnBlockStart closes only so many).
         /// </summary>
         public static long ExpiresAtVfxHeight(VaultWithdrawalRow waiting, LiteDatabase? db = null) =>
             Math.Max(waiting.RequestVfxHeight + VBTCWithdrawalRequest.EXPIRY_BLOCKS,
                 Math.Max(waiting.IsBridgeExit ? 0 : KeptForTakeoverUntil(waiting, BtcAttestStore.WithdrawalsOf(waiting.SmartContractUID, VaultWithdrawalState.Pinned, db)),
-                    HeldBackUntried(waiting, (Globals.LastBlock?.Height ?? 0) + 1) ? (Globals.LastBlock?.Height ?? 0) + 1 : Globals.LastBlock?.Height ?? 0)) + 1; // the next block tries it first
+                    HeldBackUntried(waiting, (Globals.LastBlock?.Height ?? 0) + 1) ? (Globals.LastBlock?.Height ?? 0) + 1 : waiting.IsBridgeExit ? 0 : Globals.LastBlock?.Height ?? 0)) + 1; // the next block tries it first
 
         /// <summary>
         /// Every <see cref="BtcAttestRules.TakeRetryBlocks"/> blocks the withdrawals still waiting for coins are tried

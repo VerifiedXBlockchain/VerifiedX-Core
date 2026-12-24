@@ -167,7 +167,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             foreach (var coin in BtcAttestStore.CoinsAt(replacement.Inputs, db).Values)
                 foreach (var reference in RefsOn(coin))
                 {
-                    if (reference.Length == 0 || reference == row.Ref || others.ContainsKey(reference)) continue;
+                    if (string.IsNullOrEmpty(reference) || reference == row.Ref || others.ContainsKey(reference)) continue;
                     if (!rows.TryGetValue(reference, out var holder)) rows[reference] = holder = BtcAttestStore.Withdrawal(reference, db);
                     if (holder is { State: VaultWithdrawalState.Pinned } && holder.Ref != row.Ref && holder.Pins.Any(p => !p.Dead && p.Inputs.Contains(coin.Outpoint)))
                         others[holder.Ref] = holder.Pins.Where(p => !p.Dead && p.Inputs.Any(replacement.Inputs.Contains)).ToList();
