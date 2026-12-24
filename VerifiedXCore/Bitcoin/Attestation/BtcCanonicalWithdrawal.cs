@@ -435,9 +435,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (inputs == null || inputs.Count == 0 || inputs.Count > MaxInputs) { reason = "the transaction it replaces has no coins"; return null; }
 
             var chosen = new List<VaultCoinRow>();
+            var coins = BtcAttestStore.CoinsAt(inputs, db); // read at once
             foreach (var outpoint in inputs)
             {
-                var coin = BtcAttestStore.Coin(outpoint, db);
+                var coin = coins.GetValueOrDefault(outpoint ?? "");
                 // Frozen too (#293): a frozen coin keeps its holders, and a false freeze must not strand a fee raise or release.
                 if (coin == null || coin.Status is not (VaultCoinStatus.Pinned or VaultCoinStatus.Frozen) || !BtcWithdrawals.RefsOn(coin).Contains(reference, StringComparer.Ordinal) || coin.SmartContractUID != vault.SmartContractUID)
                 {
