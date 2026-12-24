@@ -777,8 +777,9 @@ namespace VerifiedXCore.Bitcoin.Services
                 var withThoseThatAsk = FeeThatCompletes(paidAlready, withThoseThatAsk: true);
                 var enough = withThoseThatAsk ?? FeeThatCompletes(paidAlready, withThoseThatAsk: true, withPlacesGivenAway: true);
                 var aFeeCounts = paidAlready >= VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.DkgPriorityFeePerPlace;    // less may be of anything else the owner sent
-                // One that only asks for a fee did not refuse the most that was paid: that counts no more.
-                var refusedTheMost = feeAsked && fee >= DkgPriorityFee.Most && withThoseThatAsk == null && FeeThatCompletes(paidAlready, withPlacesGivenAway: true) == 0M;
+                // The most was paid, and it needs some that gave the place away. One that only asks for a fee did not refuse the most: that counts no more.
+                var paidTheMost = feeAsked && fee >= DkgPriorityFee.Most && withThoseThatAsk == null;
+                var refusedTheMost = paidTheMost && FeeThatCompletes(paidAlready, withPlacesGivenAway: true) == 0M;
                 const string places = "Places cost less once fewer ceremonies run.";
                 var noneLeftForIt = !feeAsked && run.Attempts >= attempts && PaidWithTheFee() > paidAlready;     // nothing is sent of a chosen fee that is paid
                 const string noAttemptLeft = "The priority fee was not sent, as no attempt was left to run with it: a web wallet's owner signs more sessions.";
@@ -800,6 +801,7 @@ namespace VerifiedXCore.Bitcoin.Services
                         (feeNotPaid ? couldNotBe
                         : noneLeftForIt ? noAttemptLeft
                         : paidAlready >= DkgPriorityFee.Most || refusedTheMost ? $"As much as an owner can choose was paid. {places}"
+                        : paidTheMost ? $"As much as an owner can choose was paid, and counts in full no more. A priority fee may keep them. {places}"
                         : $"A {(aFeeCounts ? "higher " : "")}priority fee may keep them.");
             }
             LogUtility.Log($"[FROST MPC] DKG ceremony {ceremonyId} failed after {run.Attempts} attempt(s): {run.Error}", "FrostMPCService.CoordinateDKGCeremony");

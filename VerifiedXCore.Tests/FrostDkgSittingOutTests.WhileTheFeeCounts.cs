@@ -550,12 +550,12 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// The most was paid and counts no more; some ask for a fee again, others gave their place away in the last attempt. That the most was refused is
-        /// not said where one that asks would do, nor where it is needed as well. Of no fee where neither is needed.
+        /// The most was paid and counts no more; some ask for a fee again, others gave their place away in the last attempt. That the most was paid is not
+        /// said where one that asks would do; where such a one is needed as well, that a fee may help is said too. Of no fee where neither is needed.
         /// </summary>
         [Theory]
-        [InlineData(1, 2, 0, "A priority fee may keep them.")]  // any of them would do
-        [InlineData(2, 2, 1, "A priority fee may keep them.")]  // three are needed: the two that ask, and one that gave it away
+        [InlineData(1, 2, 0, "hold more. A priority fee may keep them.")]  // any of them would do
+        [InlineData(2, 2, 1, "As much as an owner can choose was paid, and counts in full no more. A priority fee may keep them. Places cost less")]  // three are needed: the two that ask, and one that gave it away
         [InlineData(1, 3, 1, "As much as an owner can choose was paid.")] // the one that asks is not enough, and not needed
         [InlineData(0, 3, 0, "As much as an owner can choose was paid.")]
         [InlineData(1, 1, 0, null)]
