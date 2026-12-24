@@ -225,8 +225,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <see cref="PinSearchCharge"/> for each search for one that covers it, <see cref="PinFixCharge"/> for each one fixed and
         /// <see cref="PinCoinWriteCharge"/> for each coin a fix holds: over two hundred fixes on one coin each, or forty on fifty
         /// coins, or twelve thousand tries of one vault that nothing can pay. A first try no longer spends it whatever its
-        /// vault holds. Exits are held back too, and tried again as withdrawals are (<see cref="TryPinExit"/>). Neither is closed at
-        /// the end of its window while held back (<see cref="HeldBackUntried"/>). A vault's fixed withdrawals, read to find coins of
+        /// vault holds. Exits are held back too, one just recorded as well, and tried again as withdrawals are
+        /// (<see cref="TryPinExitCounted"/>). Neither is closed at the end of its window while held back (<see cref="HeldBackUntried"/>). A vault's fixed withdrawals, read to find coins of
         /// stopped ones, are counted apart (<see cref="HeldRowsBudget"/>).
         /// </remarks>
         public const int PinCoinReadBudget = 50_000;
@@ -288,6 +288,29 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static bool PinBudgetSpent(long vfxHeight, LiteDatabase? db) =>
             _pinBudget is { } budget && budget.Height == vfxHeight && ReferenceEquals(budget.Db, db)
             && budget.Used >= (PinCoinReadBudgetForTests ?? PinCoinReadBudget);
+
+        /// <summary>
+        /// A step of a block's start whose tries are held back only once they themselves have spent as much as a block may
+        /// (<see cref="RefundUnpaidExitParts"/>), whatever the block had spent before it; what they spend counts for the rest of the block.
+        /// </summary>
+        private static PinWorkApart CountPinWorkApart() => new(_pinBudget);
+
+        private readonly struct PinWorkApart : IDisposable
+        {
+            private readonly PinBudget? _block;
+            public PinWorkApart(PinBudget? block)
+            {
+                _block = block;
+                if (block != null) _pinBudget = new PinBudget { Db = block.Db, Height = block.Height };
+            }
+            public void Dispose()
+            {
+                if (_block == null || _pinBudget == null) return;
+                _block.Used += _pinBudget.Used;
+                _block.HeldRows += _pinBudget.HeldRows;
+                _pinBudget = _block;
+            }
+        }
 
         /// <summary>
         /// Counts <paramref name="rows"/> free coins of <paramref name="scUID"/> read for the block's budget: a read outside a
