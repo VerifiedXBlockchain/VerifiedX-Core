@@ -151,7 +151,9 @@ namespace VerifiedXCore.Models.SmartContracts
 
                 return null;
             }
-            public static void SaveSmartContract(SmartContractMain scMain, string? scText)
+            /// <returns>Whether the store holds the copy: false when it was not there and the insert failed (InsertSafe gives no id
+            /// and logs it).</returns>
+            public static bool SaveSmartContract(SmartContractMain scMain, string? scText)
             {
                 var scs = GetSCs();
 
@@ -159,13 +161,14 @@ namespace VerifiedXCore.Models.SmartContracts
 
                 if (exist == null)
                 {
-                    scs.InsertSafe(scMain);
+                    var inserted = scs.InsertSafe(scMain);
+                    if (inserted == null || inserted.IsNull) return false;
                 }
                 if(scText != null)
                 {
                     SaveSCLocaly(scMain, scText);
                 }
-                
+                return true;
             }
 
             /// <summary>
@@ -242,19 +245,10 @@ namespace VerifiedXCore.Models.SmartContracts
                     SCLogUtility.Log($"The wallet keeps no copy of contract {chainUid}: {why}.", "SmartContractMain.SaveReadCopy()");
                     return false;
                 }
-                var scs = GetSCs();
-                // True only for a copy the store holds: InsertSafe answers a failed write with no id, and logs it.
-                if (scs.FindOne(x => x.SmartContractUID == chainUid) == null)
-                {
-                    var inserted = scs.InsertSafe(scMain);
-                    if (inserted == null || inserted.IsNull)
-                    {
-                        ErrorLogUtility.LogError($"The wallet's copy of contract {chainUid} was not written.", "SmartContractMain.SaveReadCopy()");
-                        return false;
-                    }
-                }
-                if (scText != null) SaveSCLocaly(scMain, scText);
-                return true;
+                // True only for a copy the store holds.
+                if (SaveSmartContract(scMain, scText)) return true;
+                ErrorLogUtility.LogError($"The wallet's copy of contract {chainUid} was not written.", "SmartContractMain.SaveReadCopy()");
+                return false;
             }
 
             public static void UpdateSmartContract(SmartContractMain scMain)
