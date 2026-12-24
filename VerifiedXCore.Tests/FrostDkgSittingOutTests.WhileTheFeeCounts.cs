@@ -52,6 +52,8 @@ namespace VerifiedXCore.Tests
             public bool CanPay = true;
             /// <summary>What the owner's other transactions pay, once the priority fee was.</summary>
             public decimal OtherFees;
+            /// <summary>The fee the owner chose.</summary>
+            public decimal? Chosen;
             /// <summary>Called as an attempt starts, with its number.</summary>
             public Action<int>? Starts;
 
@@ -61,7 +63,7 @@ namespace VerifiedXCore.Tests
                 Needed = Needed(n);
                 Slow = All.TakeLast(slow ?? n - Needed).Select(v => v.ValidatorAddress).ToList();
                 Globals.LastBlock = new Block { Height = 1_000 };
-                FrostSessionStorage.TicketFeesForTests = _ => Globals.LastBlock.Height >= _paidAt && Globals.LastBlock.Height < _paidAt + FrostSessionStorage.DkgTicketBlocks ? FrostSessionStorage.DkgPriorityFeePerPlace + OtherFees : Paid > 0 ? OtherFees : 0M;
+                FrostSessionStorage.TicketFeesForTests = _ => Globals.LastBlock.Height >= _paidAt && Globals.LastBlock.Height < _paidAt + FrostSessionStorage.DkgTicketBlocks ? (Chosen ?? FrostSessionStorage.DkgPriorityFeePerPlace) + OtherFees : Paid > 0 ? OtherFees : 0M;
             }
 
             public int Needed { get; }
@@ -131,7 +133,7 @@ namespace VerifiedXCore.Tests
                 FrostMPCService.AttemptRunnerForTests = Run;
                 FrostMPCService.PlacesHeldForTests = held => Held.Add(held.Select(v => v.ValidatorAddress).ToHashSet(StringComparer.Ordinal));
                 return FrostMPCService.CoordinateDKGCeremony("c", "xOwner", All, 51, preSignedAuths: signed is { } count ? Delegated(count) : null, participantShortfall: k => k >= Needed ? null : $"Only {k} of the {Needed} needed",
-                    payPriorityFee: () =>
+                    priorityFee: Chosen, payPriorityFee: () =>
                     {
                         if (!CanPay) return Task.FromResult(false);
                         Paid++;
@@ -420,6 +422,52 @@ namespace VerifiedXCore.Tests
             Assert.Equal((null, 64, 1), (run.Result, run.Attempts, network.Paid));
             if (told != null) Assert.Contains(told, run.Error);
             else Assert.Equal("failed", run.Error);
+        }
+
+        /// <summary>
+        /// One that does not see the fee yet: the owner is told the one another names. As the least where it is of an older version, and names no amount.
+        /// </summary>
+        [Theory]
+        [InlineData(6, true)]
+        [InlineData(20, true)]
+        [InlineData(6, false)]
+        public async Task TheFeeToldInTheEnd_IsTheLeast_WhereOneOfAnOlderVersionDoesNotSeeTheFee(int signed, bool isOlder)
+        {
+            using var network = new Timed(5, slow: 0);
+            var (full, late) = (network.All[0].ValidatorAddress, network.All[1].ValidatorAddress);
+            (network.NoRoomIn[full], network.Names[full], network.Behind[late]) = (Enumerable.Range(2, 63).ToArray(), 1.51M, 100);
+            if (isOlder) network.Older.Add(late);
+            var run = await network.Create(signed);
+            Assert.Equal((null, signed, 1, 1.51M), (run.Result, run.Attempts, network.Paid, run.PriorityFeeThatWins));
+            Assert.Contains($"a priority fee of {(isOlder ? "at least " : "")}1.51 VFX would have won it places there; 1 VFX of it is paid and still counts.", run.Error);
+        }
+
+        /// <summary>What was said while the fee counted is looked at in the end, when it counts no more: those that asked for it then are not taken for ones with room.</summary>
+        [Theory]
+        [InlineData(40)]
+        [InlineData(162)]
+        public async Task TheFeeToldInTheEnd_KnowsOfThoseThatAskedForItAsItCounted(int n)
+        {
+            using var network = new Timed(n, slow: 2);
+            var (all, spare) = (network.All.Select(v => v.ValidatorAddress).ToList(), n - network.Needed);
+            foreach (var late in all.Take(spare - 2)) network.Behind[late] = 1;
+            network.Older.UnionWith(all.Take(spare - 2).Append(all[spare]));
+            var run = await network.Create(signed: 6);
+            Assert.Equal((null, 6, 1, null), (run.Result, run.Attempts, network.Paid, run.PriorityFeeThatWins));
+            Assert.Contains("A priority fee may keep them.", run.Error);
+        }
+
+        /// <summary>However much was paid: a fee that counts no more is not what one of an older version refused.</summary>
+        [Theory]
+        [InlineData(3)]
+        [InlineData(20)] // the most an owner can choose
+        public async Task AnotherFeeIsSpokenOf_WhereTheChosenOneCountsNoMore(int chosen)
+        {
+            using var network = new Timed(20, slow: 2) { Chosen = chosen };
+            network.Older.Add(network.All[0].ValidatorAddress);
+            var run = await network.Create();
+            Assert.Equal((null, 1, null), (run.Result, network.Paid, run.PriorityFeeThatWins));
+            Assert.Contains("A priority fee may keep them.", run.Error);
         }
 
         /// <summary>One that gave the place away, and is only busy after that while the fee counts, has no room for another reason: no fee is spoken of.</summary>
