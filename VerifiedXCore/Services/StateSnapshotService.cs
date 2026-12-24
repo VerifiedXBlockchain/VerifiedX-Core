@@ -856,6 +856,7 @@ namespace VerifiedXCore.Services
             try { return CopySlotToLive(slotId); }
             finally
             {
+                VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.RebuildPaymentSizes(); // node-local sums of the payments copied back, never in a slot
                 VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.NoteScriptsWritten(); // the vault keys are among the rows copied
                 VBTCBridgeLockState.NoteChanged(); // and the bridge locks: what is read from them is read again
             }

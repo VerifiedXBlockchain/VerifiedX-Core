@@ -1009,12 +1009,17 @@ namespace VerifiedXCore.Tests
             VerifiedXCore.Utilities.BlockRollbackUtility.WipeChainDerivedState();
             Assert.True(VerifiedXCore.Services.StateSnapshotService.RestoreSlotToLive(slot.SlotId));
             Assert.Null(ClaimOf(KeptPaymentsCache.SeenSince(vault.Uid, from, Tip + 1, null)));
+            // The vaults' payment sums, not in the slot, are built again from what was copied back; and kept in step through the rollback.
+            var (keptSizes, countedSizes) = BtcAttestStore.PaymentSizesForTests();
+            Assert.Equal(countedSizes, keptSizes);
+            Assert.NotEmpty(keptSizes);
             // And a wipe.
             await MineAndReport(Pay(vault.Script, 200_000));
             await MineAndReport(BtcAttestStore.FreeCoinsOf(vault.Uid).Select(c => PaysTheAddress(c, vault.Script, 10_000)).ToArray());
             Assert.NotEmpty(KeptPaymentsCache.SeenSince(vault.Uid, from, Tip + 1, null));
             BtcAttestStore.WipeAll();
             Assert.Empty(KeptPaymentsCache.SeenSince(vault.Uid, from, Tip + 1, null));
+            Assert.Equal("", BtcAttestStore.PaymentSizesForTests().Kept);
         }
 
         [Fact]

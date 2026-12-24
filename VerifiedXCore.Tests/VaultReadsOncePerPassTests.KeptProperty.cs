@@ -82,6 +82,8 @@ namespace VerifiedXCore.Tests
 
                 void Check(string after)
                 {
+                    var (keptSizes, countedSizes) = BtcAttestStore.PaymentSizesForTests();
+                    Assert.True(keptSizes == countedSizes, $"seed {seed}, after {after} at block {Tip}: the vaults' payment sums are not a count of the payments");
                     foreach (var (uid, _) in vaults)
                         foreach (var row in BtcAttestStore.WithdrawalsOf(uid, VaultWithdrawalState.Waiting))
                         {
@@ -242,6 +244,10 @@ namespace VerifiedXCore.Tests
                     }
                     Check(log.LastOrDefault() ?? "start");
                 }
+                // A node that builds the sums whole now calls the same vaults large as this one, which kept them in step.
+                var inStep = BtcAttestStore.PaymentSizesForTests().Kept;
+                BtcAttestStore.RebuildPaymentSizes();
+                Assert.Equal(inStep, BtcAttestStore.PaymentSizesForTests().Kept);
                 // Every row matched on what a read of the store gives, however much was kept.
                 Assert.True(BtcWithdrawals.KeptMismatchesForTests.Count == 0, $"seed {seed}: {string.Join("; ", BtcWithdrawals.KeptMismatchesForTests.Take(3))}");
                 File.AppendAllText(Path.Combine(Path.GetTempPath(), "kept-property-seeds.log"),

@@ -38,6 +38,8 @@ namespace VerifiedXCore.Tests
             public List<(string Vault, string LockId, long Sats)> Parts = new();
             /// <summary>Per vault: the block whose report kept the payment made for that part, and its transaction.</summary>
             public Dictionary<string, (long At, string Txid)> Paid = new(StringComparer.Ordinal);
+            /// <summary>Per vault: the Bitcoin block the payment made for that part is in (a rewind above it takes it back).</summary>
+            public Dictionary<string, long> PaidInBitcoinBlock = new(StringComparer.Ordinal);
             public long? RefundedAt;
         }
 
@@ -78,8 +80,13 @@ namespace VerifiedXCore.Tests
                 VaultWithdrawalRow? PartOf(AskedExit e, string vault) =>
                     VBTCBridgeBtcExitState.GetByBurnHash(e.Burn) is { } record ? BtcAttestStore.Withdrawal(BtcWithdrawals.ExitRefOf(record, vault)) : null;
 
+                static long FloorOf(VaultWithdrawalRow part) =>
+                    part.Pins.Where(p => !p.IsRelease && p.DestinationSats > 0).Select(p => p.DestinationSats).DefaultIfEmpty(0).Min();
+
                 void Check(string after)
                 {
+                    var (keptSizes, countedSizes) = BtcAttestStore.PaymentSizesForTests();
+                    Assert.True(keptSizes == countedSizes, $"seed {seed}, after {after} at block {Tip}: the vaults' payment sums are not a count of the payments");
                     string Fail(string what) => $"seed {seed} ({(fromTheHeight ? "from" : "below")} the height), after {after} at block {Tip}: {what}.\n  {string.Join("\n  ", log.TakeLast(25))}";
                     foreach (var e in exits)
                     {
@@ -166,8 +173,15 @@ namespace VerifiedXCore.Tests
                         var pay = Pay(new[] { new OutPoint(uint256.Parse(coin.Outpoint[..split]), uint.Parse(coin.Outpoint[(split + 1)..])) },
                             (BitcoinAddress.Create(pick.Exit.Address, Network.Main).ScriptPubKey, paidSats), (vault.Script, coin.ValueSats - paidSats - 1_000));
                         var overBudget = fromTheHeight && rng.Next(2) == 0;
-                        await InABlock(() => Report(_btc.Mine(pay)), spent, overBudget);
-                        pick.Exit.Paid[pick.Part.Vault] = (Tip, pay.GetHash().ToString());
+                        var minedAt = _btc.Mine(pay);
+                        await InABlock(() => Report(minedAt), spent, overBudget);
+                        // Counted as its payment only when it pays at least what the part's own fixed transactions pay it (the chain's floor):
+                        // one below that is a key holder giving Bitcoin away, which settles nothing.
+                        if (paidSats >= FloorOf(pick.Row!))
+                        {
+                            pick.Exit.Paid[pick.Part.Vault] = (Tip, pay.GetHash().ToString());
+                            pick.Exit.PaidInBitcoinBlock[pick.Part.Vault] = minedAt;
+                        }
                         log.Add($"{Tip}: payment of exit {pick.Exit.Burn[..10]}'s part on {vault.Uid[..6]}{(overBudget ? " (report over its budget)" : "")}{(spent ? " (budget spent)" : "")}");
                     }
                     else if (kind < 72)
@@ -208,14 +222,38 @@ namespace VerifiedXCore.Tests
                         var paidSats = pick.Part.Sats - 1_000;
                         var pay = Pay(new[] { new OutPoint(uint256.Parse(coin.Outpoint[..split]), uint.Parse(coin.Outpoint[(split + 1)..])) },
                             (BitcoinAddress.Create(pick.Exit.Address, Network.Main).ScriptPubKey, paidSats), (vault.Script, coin.ValueSats - paidSats - 1_000));
-                        await InABlock(() => Report(_btc.Mine(pay)), true, true);
-                        pick.Exit.Paid[pick.Part.Vault] = (Tip, pay.GetHash().ToString());
+                        var minedAt = _btc.Mine(pay);
+                        await InABlock(() => Report(minedAt), true, true);
+                        // Counted as its payment only when it pays at least what the part's own fixed transactions pay it (the chain's floor):
+                        // one below that is a key holder giving Bitcoin away, which settles nothing.
+                        if (paidSats >= FloorOf(pick.Row!))
+                        {
+                            pick.Exit.Paid[pick.Part.Vault] = (Tip, pay.GetHash().ToString());
+                            pick.Exit.PaidInBitcoinBlock[pick.Part.Vault] = minedAt;
+                        }
                         paidWhileHeld++;
                         Check($"payment of held exit {pick.Exit.Burn[..10]}");
                         var cancel = Control(pick.Exit.Burn, BtcWithdrawals.CancelAction);
                         var (ok, why) = await Verify(cancel, Tip + 1);
                         if (ok) { await InABlock(() => Apply(Tip + 1, cancel), true); cancelsTaken++; }
                         log.Add($"{Tip}: held exit {pick.Exit.Burn[..10]} paid, then its holder's cancel {(ok ? "taken" : "refused: " + why)}");
+                    }
+                    else if (kind < 91)
+                    {
+                        // Bitcoin drops its last block or two of the attested chain for a longer branch: the payments in them are dropped
+                        // (and with them what this history counts as paid), settled rows paid by them reopened.
+                        // Above the last payment's block: there are events to take back.
+                        var lastPaid = exits.SelectMany(e => e.PaidInBitcoinBlock.Values).DefaultIfEmpty(0).Max();
+                        if (lastPaid <= 0) continue;
+                        var shared = lastPaid - 1;
+                        await Reorganise(shared);
+                        foreach (var e in exits)
+                            foreach (var vault in e.PaidInBitcoinBlock.Where(p => p.Value > shared).Select(p => p.Key).ToList())
+                            {
+                                e.Paid.Remove(vault);
+                                e.PaidInBitcoinBlock.Remove(vault);
+                            }
+                        log.Add($"{Tip}: Bitcoin rewound above {shared}");
                     }
                     else if (kind < 95)
                     {
@@ -231,6 +269,10 @@ namespace VerifiedXCore.Tests
                     }
                     Check(log.LastOrDefault() ?? "start");
                 }
+                // A node that builds the sums whole now calls the same vaults large as this one, which kept them in step.
+                var inStep = BtcAttestStore.PaymentSizesForTests().Kept;
+                BtcAttestStore.RebuildPaymentSizes();
+                Assert.Equal(inStep, BtcAttestStore.PaymentSizesForTests().Kept);
                 // Every row matched on what a read of the store gives, however much was kept.
                 Assert.True(BtcWithdrawals.KeptMismatchesForTests.Count == 0, $"seed {seed}: {string.Join("; ", BtcWithdrawals.KeptMismatchesForTests.Take(3))}");
                 File.AppendAllText(Path.Combine(Path.GetTempPath(), "exit-kept-property-seeds.log"),
