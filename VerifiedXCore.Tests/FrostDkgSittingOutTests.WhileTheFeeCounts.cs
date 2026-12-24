@@ -45,6 +45,8 @@ namespace VerifiedXCore.Tests
             public readonly Dictionary<string, int> NoRoomAfterTheStart = new(StringComparer.Ordinal);
             /// <summary>Those of them that gave the creation's place to another.</summary>
             public readonly HashSet<string> GivesItsPlaceAway = new(StringComparer.Ordinal);
+            /// <summary>These fail once the start is taken, together with those that have no room then.</summary>
+            public readonly HashSet<string> FailsAfterTheStart = new(StringComparer.Ordinal);
             public readonly List<HashSet<string>> Asked = new();
             /// <summary>For each attempt: whether nobody is left out for the upload budget.</summary>
             public readonly List<bool> WholeSet = new();
@@ -120,6 +122,7 @@ namespace VerifiedXCore.Tests
                     attempt.Busy.Add(a);
                     if (GivesItsPlaceAway.Contains(a) && _place.Remove(a)) attempt.LostPlace.Add(a);
                 }
+                foreach (var a in here.Where(FailsAfterTheStart.Contains)) attempt.Failed[a] = "did not hand out its Round 2 shares";
                 if (attempt.Failed.Count > 0) BlocksPass(16);
                 else if (here.FirstOrDefault(Slow.Contains) is { } slow)
                 {
@@ -400,7 +403,7 @@ namespace VerifiedXCore.Tests
         [Theory]
         [InlineData(20, true, 0.0001, InTheEnd.AsksForAFee, "a priority fee of at least 1.01 VFX would")]
         [InlineData(162, true, 0.0001, InTheEnd.AsksForAFee, "a priority fee of at least 1.01 VFX would")]
-        [InlineData(40, false, 0.0001, InTheEnd.AsksForAFee, "A higher priority fee may keep them.")]
+        [InlineData(40, false, 0.0001, InTheEnd.AsksForAFee, "A priority fee may keep them.")] // no more than the usual one
         [InlineData(20, true, 0, InTheEnd.IsBusy, "a priority fee of at least 1.01 VFX would")]
         [InlineData(162, true, 0.0001, InTheEnd.IsBusy, "a priority fee of at least 1.01 VFX would")]
         [InlineData(40, false, 0, InTheEnd.IsBusy, "A priority fee may keep them.")]
@@ -544,6 +547,34 @@ namespace VerifiedXCore.Tests
             var run = await network.Create(signed: 8);
             Assert.Equal((null, 1, 1.51M), (run.Result, network.Paid, run.PriorityFeeThatWins));
             Assert.Contains(told, run.Error);
+        }
+
+        /// <summary>
+        /// The most was paid and counts no more; some ask for a fee again, others gave their place away in the last attempt. That the most was refused is
+        /// not said where one that asks would do, nor where it is needed as well. Of no fee where neither is needed.
+        /// </summary>
+        [Theory]
+        [InlineData(1, 2, 0, "A priority fee may keep them.")]  // any of them would do
+        [InlineData(2, 2, 1, "A priority fee may keep them.")]  // three are needed: the two that ask, and one that gave it away
+        [InlineData(1, 3, 1, "As much as an owner can choose was paid.")] // the one that asks is not enough, and not needed
+        [InlineData(0, 3, 0, "As much as an owner can choose was paid.")]
+        [InlineData(1, 1, 0, null)]
+        public async Task ThatTheMostWasPaid_IsSaidOnlyWhereItWasRefused(int ask, int giveAway, int fail, string? told)
+        {
+            using var network = new Timed(40, slow: 2) { Chosen = 20 };
+            var (all, last) = (network.All.Select(v => v.ValidatorAddress).ToList(), ask > 0 ? 5 : 4); // the first asks for the fee, two fail slowly, some ask again
+            network.Older.UnionWith(all.Take(ask));
+            network.Starts = attempt =>
+            {
+                if (attempt < last) return;
+                network.GivesItsPlaceAway.UnionWith(all.Skip(ask).Take(giveAway));
+                foreach (var a in network.GivesItsPlaceAway) network.NoRoomAfterTheStart[a] = 1;
+                network.FailsAfterTheStart.UnionWith(all.Skip(ask + giveAway).Take(fail));
+            };
+            var run = await network.Create(signed: last);
+            Assert.Equal((null, last, 1, null), (run.Result, run.Attempts, network.Paid, run.PriorityFeeThatWins));
+            if (told != null) Assert.Contains(told, run.Error);
+            else Assert.Equal("failed", run.Error);
         }
 
         /// <summary>The last word of one that gave its place away, and asks for a fee once the most that was paid counts no more.</summary>
