@@ -328,7 +328,7 @@ namespace VerifiedXCore.Bitcoin.Services
             /// <summary>
             /// It had no room again when it came back, and the fee is paid; or it was dropped for that before. A place may come free there while the
             /// fee counts, or be held at it beside the attempts. It comes back where the ceremony would end without it, as often as there are
-            /// attempts, and is counted among those the floor lost until then. Not one that took the start and had no room after that.
+            /// attempts, and is counted among those the floor lost until then. Not one that took the start and had no room after that, twice.
             /// </summary>
             StayedFull,
         }
@@ -515,6 +515,7 @@ namespace VerifiedXCore.Bitcoin.Services
             var hadNoRoom = new HashSet<string>(StringComparer.Ordinal);   // came back after having no room: dropped if it has none again and no fee is paid
             var askedForFee = new HashSet<string>(StringComparer.Ordinal); // came back after asking for the fee: not dropped for want of room before it is paid
             var droppedForRoom = new HashSet<string>(StringComparer.Ordinal); // dropped for want of room, and nothing else
+            var tookTheStart = new HashSet<string>(StringComparer.Ordinal); // had no room after it, once the fee was paid
             var now = TimeUtil.GetTime();
             foreach (var v in participants)
                 if (RecentDkgFailures.TryGetValue(v.ValidatorAddress, out var known) && known.Until > now)
@@ -721,12 +722,14 @@ namespace VerifiedXCore.Bitcoin.Services
                 foreach (var (address, reason) in outcome.Failed)
                 {
                     var mayComeBack = attemptsToSpare && (askAgain || !hadNoRoom.Contains(address));
+                    // One that took the start and had no room after it comes back once, whether or not it refused a start before.
+                    var firstAfterTheStart = feePaid && outcome.Began && SaidNoRoom(address, reason) && tookTheStart.Add(address);
                     DkgSitsOut? why = reason == UploadBudgetLeftOutFailure ? (sendWholeSet ? null : DkgSitsOut.UploadBudget)
                         : !SaidNoRoom(address, reason) ? null
                         : !feeAsked && feeWinsAPlace && FeeWins(address) && (reason == PriorityFeeNeededFailure || askedForFee.Contains(address) || (outcome.LostPlace.Contains(address) && !mayComeBack)
                             || (ownerChoseMore && outcome.FeeThatWins.ContainsKey(address))) ? DkgSitsOut.AskedForFee
                         : mayComeBack ? DkgSitsOut.NoRoom
-                        : feePaid && !outcome.Began ? DkgSitsOut.StayedFull : null;
+                        : feePaid && (!outcome.Began || firstAfterTheStart) ? DkgSitsOut.StayedFull : null;
                     if (why != null)
                     {
                         feeWanted |= why == DkgSitsOut.AskedForFee;

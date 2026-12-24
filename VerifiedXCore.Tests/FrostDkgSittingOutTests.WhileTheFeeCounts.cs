@@ -41,8 +41,8 @@ namespace VerifiedXCore.Tests
             public readonly HashSet<string> Roomy = new(StringComparer.Ordinal);
             /// <summary>These answer nothing.</summary>
             public readonly HashSet<string> Silent = new(StringComparer.Ordinal);
-            /// <summary>These take the start, and have no room for the ceremony minutes after it.</summary>
-            public readonly HashSet<string> NoRoomAfterTheStart = new(StringComparer.Ordinal);
+            /// <summary>These take the start, and have no room for the ceremony minutes after it: so many times.</summary>
+            public readonly Dictionary<string, int> NoRoomAfterTheStart = new(StringComparer.Ordinal);
             public readonly List<HashSet<string>> Asked = new();
             /// <summary>For each attempt: whether nobody is left out for the upload budget.</summary>
             public readonly List<bool> WholeSet = new();
@@ -101,8 +101,9 @@ namespace VerifiedXCore.Tests
                     return Task.FromResult(attempt);
                 }
                 attempt.Began = true;
-                foreach (var a in here.Where(NoRoomAfterTheStart.Contains))
+                foreach (var a in here.Where(a => NoRoomAfterTheStart.TryGetValue(a, out var times) && times > 0))
                 {
+                    NoRoomAfterTheStart[a]--;
                     attempt.Failed[a] = "did not provide a Round 1 commitment (it had no room left for the ceremony)";
                     attempt.Busy.Add(a);
                 }
@@ -277,10 +278,55 @@ namespace VerifiedXCore.Tests
         public async Task OneWithoutRoomAfterItTookTheStart_IsAskedOnceMoreOnly(int n)
         {
             using var network = new Timed(n, slow: 0);
-            foreach (var v in network.All.Take(n - network.Needed + 1)) network.NoRoomAfterTheStart.Add(v.ValidatorAddress);
+            foreach (var v in network.All.Take(n - network.Needed + 1)) network.NoRoomAfterTheStart[v.ValidatorAddress] = 64;
             var run = await network.Create();
             Assert.Null(run.Result);
             Assert.Equal((3, 1, n - network.Needed + 1), (run.Attempts, network.Paid, run.Excluded.Count));
+        }
+
+        /// <summary>
+        /// A start it refused before does not count for that: one that saw the fee's block late, and then had no room once after it took the start, is
+        /// asked once more like any other.
+        /// </summary>
+        [Theory]
+        [InlineData(5, null)]
+        [InlineData(5, 8)]
+        [InlineData(40, null)]
+        [InlineData(40, 8)]
+        [InlineData(162, null)]
+        [InlineData(512, null)]
+        public async Task OneWithoutRoomAfterItTookTheStart_IsAskedOnceMore_ThoughItRefusedAStartBefore(int n, int? signed)
+        {
+            using var network = new Timed(n, slow: 0);
+            foreach (var a in network.All.Take(n - network.Needed + 1).Select(v => v.ValidatorAddress)) (network.Behind[a], network.NoRoomAfterTheStart[a]) = (1, 1);
+            var run = await network.Create(signed);
+            Assert.True(run.Result != null, $"{run.Error} after {run.Attempts} attempts");
+            Assert.Equal((4, 1, 0), (run.Attempts, network.Paid, run.Excluded.Count));
+        }
+
+        /// <summary>Nor does what happened before the fee: its place went to others then, and that is what the fee was paid for.</summary>
+        [Fact]
+        public async Task OneThatGaveItsPlaceAwayBeforeTheFee_IsAskedOnceMore_AfterItTookTheStartAgain()
+        {
+            var (all, attempts, paid) = (Validators(5), 0, 0);
+            var one = all[0].ValidatorAddress;
+            FrostMPCService.AttemptRunnerForTests = (uid, _, participants, _, _) =>
+            {
+                var attempt = new FrostMPCService.DkgAttempt { Error = "failed" };
+                attempt.KeepPlaces.UnionWith(participants.Select(p => p.ValidatorAddress));
+                switch (++attempts)
+                {
+                    case 1 or 2: (attempt.Began, attempt.Failed[one]) = (true, "did not provide a Round 1 commitment (it had no room left for the ceremony)"); attempt.LostPlace.Add(one); break;
+                    case 3: attempt.Failed[one] = FrostMPCService.PriorityFeeNeededFailure; break;        // it sees the fee's block late
+                    case 4: (attempt.Began, attempt.Failed[one]) = (true, "did not hand out its Round 2 shares (it was busy)"); break;
+                    default: attempt.Result = new FrostDKGResult { TaprootAddress = "tb1q" + uid, ParticipantAddresses = participants.Select(p => p.ValidatorAddress).ToList() }; break;
+                }
+                attempt.Busy.UnionWith(attempt.Failed.Keys);
+                return Task.FromResult(attempt);
+            };
+            var run = await FrostMPCService.CoordinateDKGCeremony("c", "xOwner", all, 51, participantShortfall: k => k >= 5 ? null : $"Only {k}", payPriorityFee: () => { paid++; return Task.FromResult(true); });
+            Assert.True(run.Result != null, $"{run.Error} after {run.Attempts} attempts");
+            Assert.Equal((5, 1), (run.Attempts, paid));
         }
 
         /// <summary>
