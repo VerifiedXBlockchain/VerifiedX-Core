@@ -55,6 +55,8 @@ namespace VerifiedXCore.Bitcoin.Models
         public long LastModifiedHeight { get; set; }
 
         public const string CollectionName = "rsrv_vbtc_bridge_btc_exits";
+        /// <summary><see cref="BaseBurnTxHash"/> as the database names it: the record's id.</summary>
+        internal const string BurnField = "_id";
 
         public static ILiteCollection<VBTCBridgeBtcExitState> GetCollection()
         {
@@ -79,7 +81,9 @@ namespace VerifiedXCore.Bitcoin.Models
 
         /// <summary>
         /// Exit record for a burn, matched on the NORMALIZED hash. An exact-string match let a
-        /// case/0x variant of an already-used burn pass the duplicate check.
+        /// case/0x variant of an already-used burn pass the duplicate check. Read through <see cref="BridgeBurnIndex"/>, so
+        /// the exits of other burns are not loaded. Should a burn have two (older checks let a variant through), it is the
+        /// first in the order of their ids.
         /// </summary>
         public static VBTCBridgeBtcExitState? GetByBurnHash(string baseBurnTxHash)
         {
@@ -87,7 +91,15 @@ namespace VerifiedXCore.Bitcoin.Models
             var n = NormalizeBurn(baseBurnTxHash);
             if (n.Length == 0 || DbContext.DB_VBTCWithdrawalRequests == null) return null; // no store at all holds nothing
             // A store that cannot be read throws: "no exit recorded" is an answer only from a store read in full.
-            return NodeStateFaultException.OnRead("the bridge exit records", () => GetCollection().FindAll().FirstOrDefault(x => NormalizeBurn(x.BaseBurnTxHash) == n));
+            return NodeStateFaultException.OnRead("the bridge exit records", () =>
+                InIdOrder(BridgeBurnIndex.RecordsOf(GetCollection(), BurnField, n).Where(x => NormalizeBurn(x.BaseBurnTxHash) == n)).FirstOrDefault());
+        }
+
+        /// <summary>The exits in the order the store holds them, by their ids as the database compares them.</summary>
+        private static IEnumerable<VBTCBridgeBtcExitState> InIdOrder(IEnumerable<VBTCBridgeBtcExitState> exits)
+        {
+            IComparer<string> byId = DbContext.DB_VBTCWithdrawalRequests.Collation;
+            return exits.OrderBy(x => x.BaseBurnTxHash, byId);
         }
 
         /// <summary>Deletes a FAILED record for the burn so a re-exit can create a fresh one. Returns true if one was removed.</summary>
@@ -129,14 +141,14 @@ namespace VerifiedXCore.Bitcoin.Models
             var (prefixHash, prefixPosition) = VerifiedXCore.Bitcoin.Services.BaseBridgeService.SplitBurnId(p);
             try
             {
-                return GetCollection().FindAll()
+                return InIdOrder(BridgeBurnIndex.RecordsBeginning(GetCollection(), BurnField, prefixHash)
                     .Where(x =>
                     {
                         var h = (x.BaseBurnTxHash ?? "").ToLowerInvariant();
                         if (h.StartsWith("0x")) h = h.Substring(2);
                         var (hash, position) = VerifiedXCore.Bitcoin.Services.BaseBridgeService.SplitBurnId(h);
                         return hash.StartsWith(prefixHash) && position == prefixPosition;
-                    })
+                    }))
                     .ToList();
             }
             catch { return new List<VBTCBridgeBtcExitState>(); }
