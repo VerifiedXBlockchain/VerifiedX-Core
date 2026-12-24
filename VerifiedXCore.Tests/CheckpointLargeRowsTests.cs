@@ -97,9 +97,10 @@ namespace VerifiedXCore.Tests
             var reused = (int)Math.Ceiling(CheckpointAccumulator.FoldBudget * 3 / 4 / (double)work);       // paid again in every block
             var once = (int)Math.Ceiling(CheckpointAccumulator.FoldBudget / 4 / (double)work) + 8;          // more a block, each once
             var accounts = StateData.GetAccountStateTrei();
-            At(Seed, () => accounts.InsertBulkSafe(Enumerable.Range(0, reused + once * blocks).Select(Heavy).ToList()));
+            At(Seed, () => Assert.Equal(reused + once * blocks, accounts.InsertBulkSafe(Enumerable.Range(0, reused + once * blocks).Select(Heavy).ToList())));
             Print("first checkpoint, built whole", await Apply(Gate + 1));
             var taken = CheckpointAccumulator.LaterTakenInForTests;
+            var keysFolded = CheckpointAccumulator.KeysFoldedForTests;
             var (built, folds) = (CheckpointAccumulator.BuiltWholeForTests, CheckpointAccumulator.FoldsForTests);
             var n = 0;
             for (var h = Gate + 2; h <= Gate + Epoch; h++)
@@ -116,13 +117,15 @@ namespace VerifiedXCore.Tests
                         account.Balance = 1M + h;
                         Assert.True(accounts.UpdateSafe(account));
                     }
-                    accounts.InsertBulkSafe(Enumerable.Range(0, light * 2).Select(t => new AccountStateTrei { Id = 2_000_000 + n++, Key = Address($"light {h} {t}"), Balance = 0.01M, StateRoot = "root" }).ToList());
+                    Assert.Equal(light * 2, accounts.InsertBulkSafe(Enumerable.Range(0, light * 2).Select(t => new AccountStateTrei { Id = 2_000_000 + n++, Key = Address($"light {h} {t}"), Balance = 0.01M, StateRoot = "root" }).ToList()));
                 });
             }
             var last = await Apply(Gate + Epoch + 1);
             Print("the checkpoint", last);
-            Out.WriteLine($"{n:N0} light rows written; {last.Listed:N0} rows left to the checkpoint, {CheckpointAccumulator.LaterTakenInForTests - taken} large keys taken in ({reused + once * blocks:N0} large accounts written); {last.StartMs / 1000:N2} s");
+            Out.WriteLine($"{n:N0} light rows written, {CheckpointAccumulator.KeysFoldedForTests - keysFolded:N0} keys folded; {last.Listed:N0} rows left to the checkpoint, {CheckpointAccumulator.LaterTakenInForTests - taken} large keys taken in ({reused + once * blocks:N0} large accounts written); {last.StartMs / 1000:N2} s");
             Assert.Equal(0, last.Listed);
+            Assert.Equal(n, accounts.Count(x => x.Id >= 2_000_000));                           // every light row stored
+            Assert.True(CheckpointAccumulator.KeysFoldedForTests - keysFolded >= n, $"{CheckpointAccumulator.KeysFoldedForTests - keysFolded:N0} keys folded, fewer than the {n:N0} light rows");
             Assert.InRange(CheckpointAccumulator.LaterTakenInForTests - taken, 0, reused + once * blocks);
             Assert.Equal(built, CheckpointAccumulator.BuiltWholeForTests);                   // brought along by the folds, not built whole
             Assert.True(CheckpointAccumulator.FoldsForTests - folds >= blocks);
