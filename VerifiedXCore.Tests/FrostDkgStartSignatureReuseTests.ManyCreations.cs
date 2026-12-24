@@ -440,6 +440,7 @@ namespace VerifiedXCore.Tests
             using var here = new CeremoniesHere(server);
             here.Add(1, keysHere: false);
             var (owner, turns) = (here.Owners[0], await EveryTurn());
+            const int feeTooOldToWait = Globals.MaxTxAgeSeconds - FrostMPCService.StartsLeftToRunSeconds - FrostMPCService.WaitForPlacesSeconds;
             try
             {
                 (await EveryTurn(isS3C: true)).ForEach(t => t.Dispose());
@@ -454,14 +455,21 @@ namespace VerifiedXCore.Tests
                 Assert.Equal("Failed", (string?)ended["Status"]);
                 Assert.Contains("this one's turn did not come while its owner's signatures were good. Prepare and sign it again.", (string?)ended["ErrorMessage"]);
 
-                // So are the signatures of its fee, for as long as a transaction may wait to be mined.
+                // So are the signatures of its fee, for as long as a transaction may wait to be mined. It is sent last, after the ceremony's own waits.
                 here.Add(1, keysHere: false);
-                begun = await CreateFromAWebWallet(here.Owners[1], feeSignedAgo: Globals.MaxTxAgeSeconds - FrostMPCService.StartsLeftToRunSeconds);
+                begun = await CreateFromAWebWallet(here.Owners[1], feeSignedAgo: feeTooOldToWait);
                 Assert.True((bool)begun["Success"]!, begun.ToString());
                 Assert.Contains("this one's turn did not come while its owner's signatures were good.", (string?)(await EndOf((string)begun["CeremonyId"]!))["ErrorMessage"]);
                 Assert.Equal(0, here.Ran);
             }
             finally { turns.ForEach(t => t.Dispose()); }
+
+            // It is only waited with no longer: where a turn is free, the creation runs.
+            here.Add(1, keysHere: false);
+            var runs = await CreateFromAWebWallet(here.Owners[2], feeSignedAgo: feeTooOldToWait);
+            Assert.True((bool)runs["Success"]!, runs.ToString());
+            await EndOf((string)runs["CeremonyId"]!);
+            Assert.NotEqual(0, here.Ran);
         }
 
         /// <summary>

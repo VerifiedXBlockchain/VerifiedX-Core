@@ -727,9 +727,10 @@ namespace VerifiedXCore.Bitcoin.Services
 
             for (int attempt = 1; attempt <= attempts; attempt++)
             {
-                // Validators don't count a re-key by its network, and refuse a leader that holds too little: neither takes a creation's place.
+                // Validators don't count a re-key by its network, and refuse a leader that holds too little: neither takes a creation's place. One
+                // that is short of validators already, however many come back, sends no start with this place, and does not wait for it.
                 using var place = rekeyOf != null || !MayLead(ownerAddress) ? null
-                    : await PlaceFor(ownerAddress, everyone.Count > 0 && everyone.All(v => v.IsS3C), preSignedAuths is not { Count: > 0 } ? null : async () =>
+                    : await PlaceFor(ownerAddress, everyone.Count > 0 && everyone.All(v => v.IsS3C), preSignedAuths is not { Count: > 0 } || ShortfallOf(everyone.Count - run.Excluded.Count) != null ? null : async () =>
                     {
                         var left = LeftToWait();
                         if (left > 0) await Wait(Math.Min(5, left));
@@ -878,8 +879,10 @@ namespace VerifiedXCore.Bitcoin.Services
                 var waitsFirst = fewSigned && rekeyOf == null && LeftToWait() > 0;
                 foreach (var (address, reason) in outcome.Failed)
                 {
+                    // One that gave the place away for a fee is not asked once more for having been waited for: the fee is paid.
+                    var feeKeepsIt = outcome.LostPlace.Contains(address) && !feeAsked && feeWinsAPlace && FeeWins(address);
                     var mayComeBack = attemptsToSpare && (outcome.AtItsMost.Contains(address) ? !waitsFirst && !hadNoRoom.Contains(address)
-                        : waitedFor.Remove(address) || !hadNoRoom.Contains(address));
+                        : (!feeKeepsIt && waitedFor.Remove(address)) || !hadNoRoom.Contains(address));
                     DkgSitsOut? why = reason == UploadBudgetLeftOutFailure ? (sendWholeSet ? null : DkgSitsOut.UploadBudget)
                         : !SaidNoRoom(address, reason) ? null
                         : !feeAsked && feeWinsAPlace && !outcome.AtItsMost.Contains(address) && FeeWins(address) && (reason == PriorityFeeNeededFailure || askedForFee.Contains(address) || (outcome.LostPlace.Contains(address) && !mayComeBack)

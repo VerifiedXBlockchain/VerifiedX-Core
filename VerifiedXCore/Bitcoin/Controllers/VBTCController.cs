@@ -4518,7 +4518,8 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     try
                     {
                         var signedUntil = Services.FrostMPCService.StartsGoodUntil(new[] { preSignedAuth }.Concat(retryAuths));
-                        if (signedFee != null) signedUntil = Math.Min(signedUntil ?? long.MaxValue, signedFee.Min(tx => tx.Timestamp) + Globals.MaxTxAgeSeconds);
+                        // Its fee is sent only once the ceremony has waited for places (FrostMPCService.WaitForPlacesSeconds), and must be good then.
+                        if (signedFee != null) signedUntil = Math.Min(signedUntil ?? long.MaxValue, signedFee.Min(tx => tx.Timestamp) + Globals.MaxTxAgeSeconds - Services.FrostMPCService.WaitForPlacesSeconds);
                         using var turn = await ItsTurn(ceremony, signedUntil);
                         if (turn == null) return;
 

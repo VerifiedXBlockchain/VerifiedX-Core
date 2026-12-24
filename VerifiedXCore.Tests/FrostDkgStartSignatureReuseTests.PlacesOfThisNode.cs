@@ -241,6 +241,65 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A validator that was waited for takes the start and gives its place away to a leader that paid: the fee is paid then, before one of
+        /// the attempts is spent on asking it without. Busy once more after that, it is asked again, as any is that may not see the fee yet.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task OneThatWasWaitedFor_AndGivesThePlaceAway_IsPaidFor(bool fewStarts)
+        {
+            using var waits = new Waits();
+            var (paid, busyAfterTheFee, full) = (0, 0, fewStarts ? 1 : 2);
+            using var attempts = new Attempts((n, participants) =>
+            {
+                var needed = participants[0].ValidatorAddress;
+                if (n <= full) return Refused(needed, networkFull: true);
+                if (paid > 0 && busyAfterTheFee++ > 0) return null;
+                var attempt = Refused(needed, networkFull: false);
+                if (n == full + 1) attempt.LostPlace.Add(needed);
+                return attempt;
+            });
+            var owner = FundedKey();
+            var uid = FrostDkgAttestation.NewContractUid(owner.Address);
+            var run = await FrostMPCService.CoordinateDKGCeremony(uid, owner.Address, AllFour(), 51, participantShortfall: AllOfFour, payPriorityFee: () => { paid++; return Task.FromResult(true); },
+                preSignedAuths: fewStarts ? SignedBeforehand(owner, uid, CoordinatorKeyFor(uid)).Take(FrostMPCService.MaxPreSignedDkgAttempts).ToList() : null);
+            Assert.True(run.Result != null, run.Error);
+            Assert.Equal((1, full + 3), (paid, attempts.Asked.Count));
+        }
+
+        /// <summary>
+        /// A web wallet's creation that has too few validators left ends then. It does not wait for a place first: its failed start left one
+        /// taken, beside seven of this node's others, and for as long as it waited its owner could not begin again.
+        /// </summary>
+        [Fact]
+        public async Task ShortOfValidators_ACreationEndsWithoutWaitingForAPlace()
+        {
+            var places = await PlacesOf(FrostSessionStorage.MAX_DKG_SESSIONS_PER_SOURCE - 1);
+            using var waits = new Waits();
+            FrostMPCService.PlaceLeftFor = TimeSpan.FromMilliseconds(400);
+            FrostMPCService.WaitBetweenAttempts = time => { waits.Seconds += time.TotalSeconds; return Task.Delay(1); };
+            try
+            {
+                using var attempts = new Attempts((_, participants) =>
+                {
+                    var attempt = new FrostMPCService.DkgAttempt { Error = "round 1", Begun = true };
+                    attempt.Failed[participants[0].ValidatorAddress] = "did not provide a Round 1 commitment";
+                    return attempt;
+                });
+                var owner = FundedKey();
+                var uid = FrostDkgAttestation.NewContractUid(owner.Address);
+                var run = await FrostMPCService.CoordinateDKGCeremony(uid, owner.Address, AllFour(), 51, participantShortfall: AllOfFour, preSignedAuths: SignedBeforehand(owner, uid, null));
+                Assert.Contains("Only 3 validator(s) are reachable", run.Error);
+                Assert.Equal((1, 0.0), (attempts.Asked.Count, waits.Seconds));
+                Assert.Equal(0, await PlacesFree());                               // its own is taken still: the next creation waits for that
+            }
+            finally { places.ForEach(p => p.Dispose()); }
+            await Task.Delay(450);
+            Assert.Equal(FrostSessionStorage.MAX_DKG_SESSIONS_PER_SOURCE, await PlacesFree());
+        }
+
+        /// <summary>
         /// Of the validators waited for, an owner's few starts are spent on no more than the floor needs, and on those refused last first: the
         /// others were refused for want of a place a while ago, and may be again. As it waits, the creation takes no place of this node's.
         /// </summary>
