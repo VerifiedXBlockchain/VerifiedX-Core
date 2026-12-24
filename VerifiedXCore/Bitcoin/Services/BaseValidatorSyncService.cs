@@ -240,14 +240,15 @@ namespace VerifiedXCore.Bitcoin.Services
             if (view == null) return (null, "Could not read the Base contract");
             if (view.MessageVersion != VbtcbTypedData.MessageVersionV6) return (null, "CHANGE is the V6 contract's message");
             if (req.AdminNonce != view.AdminNonce.ToString()) return (null, "Admin nonce is not the contract's");
-            var target = BaseSignerSetPolicy.TargetV6(changePoint, tip + 1);
+            var contacts = BaseSignerSetPolicy.SeatContactsV6(tip);
+            var target = BaseSignerSetPolicy.TargetV6(changePoint, tip + 1, contacts);
             if (target == null) return (null, "No seats are kept");
             if (BaseSignerSetPolicy.DrawSeedV6(changePoint, view.AdminNonce) is not { } drawSeed) return (null, "The change point has no seed yet");
             // A removal pending beside the change takes its validators off too (BaseSignerSetPolicy.ChangeTo keeps the minimum counting it).
             var pendingRemoval = await PendingForSigningAsync();
             if (pendingRemoval == null) return (null, "Could not read the Base contract");
             var alsoLeaving = RemovalStands(pendingRemoval, TimeUtil.GetTime()) ? pendingRemoval.Validators : null;
-            var change = BaseSignerSetPolicy.ChangeTo(changePoint, target, view.Validators, drawSeed, alsoLeaving);
+            var change = BaseSignerSetPolicy.ChangeTo(changePoint, target, view.Validators, drawSeed, alsoLeaving, contacts);
             if (!remove.SequenceEqual(change.Remove, StringComparer.Ordinal) || !InPlanOrder(add, change.Add))
                 return (null, "Not the change this node computes for the seats' change point");
             var myBase = (ValidatorEthKeyService.DeriveBaseAddressFromAccount(Globals.ValidatorAddress) ?? "").ToLowerInvariant();
@@ -990,13 +991,14 @@ namespace VerifiedXCore.Bitcoin.Services
             if (step == V6Step.Execute) await SubmitAsync("executeValidatorChange", Array.Empty<object>(), BaseBridgeService.CONTRACT_ABI_V6);
             if (step != V6Step.Propose) return;
 
-            var target = BaseSignerSetPolicy.TargetV6(changePoint, tip + 1);
+            var contacts = BaseSignerSetPolicy.SeatContactsV6(tip);
+            var target = BaseSignerSetPolicy.TargetV6(changePoint, tip + 1, contacts);
             if (target == null) return;
             if (BaseSignerSetPolicy.DrawSeedV6(changePoint, view.AdminNonce) is not { } drawSeed) return;
             var pendingRemoval = await BaseBridgeService.ReadPendingRemovalAsync();
             if (pendingRemoval == null) return;
             var alsoLeaving = RemovalStands(pendingRemoval, TimeUtil.GetTime()) ? pendingRemoval.Validators : null;
-            var change = BaseSignerSetPolicy.ChangeTo(changePoint, target, view.Validators, drawSeed, alsoLeaving);
+            var change = BaseSignerSetPolicy.ChangeTo(changePoint, target, view.Validators, drawSeed, alsoLeaving, contacts);
             if (change.Empty) return;
             var add = change.Add.ToArray();
             var remove = change.Remove.ToArray();

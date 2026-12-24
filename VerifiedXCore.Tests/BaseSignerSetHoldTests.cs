@@ -143,6 +143,9 @@ namespace VerifiedXCore.Tests
 
                 Globals.BaseListReferenceRuleHeight = ChangePoint;
                 Assert.Equal(p.Select(Base).OrderBy(a => a, StringComparer.Ordinal), BaseSignerSetPolicy.TargetV6(ChangePoint, Tip + 1)!);
+                // Both go with the next change.
+                Assert.Equal(new[] { Base(held), Base(s3c) }.OrderBy(a => a, StringComparer.Ordinal),
+                    BaseSignerSetPolicy.ChangeTo(ChangePoint, p.Select(Base), before, "seed", null, BaseSignerSetPolicy.SeatContactsV6(Tip)).Remove);
             }
             finally { Globals.BaseListReferenceRuleHeight = prior; }
         }
@@ -151,7 +154,8 @@ namespace VerifiedXCore.Tests
         /// One attestation outage suspended seven of ten seats and left three. From the Base list rule the seats the outage
         /// suspended stay on the target (a silent seat does not), a change keeps at least two thirds of the reference on the
         /// contract (the removals made then drawn by the seed), and a pending removal below that floor is cancelled. Below the
-        /// rule the change took seven off at once and left the three to mint alone.
+        /// rule the change took seven off at once and left the three to mint alone. Seats that are only suspended, not gone,
+        /// are off the target and stay on the contract.
         /// </summary>
         [Fact]
         public void FromTheRule_AnOutageCannotShrinkTheBaseListBelowTwoThirdsOfTheReference()
@@ -167,9 +171,13 @@ namespace VerifiedXCore.Tests
                 var all = p.Concat(outage).Concat(silent).ToList();
                 DbContext.DB_BtcAttest.GetCollection<SeatSetRow>(ValidatorSeats.SetsCollection)
                     .Upsert(new SeatSetRow { ChangePointHeight = ChangePoint, Members = p.Select(s => s.Address).OrderBy(a => a, StringComparer.Ordinal).ToList(), Reference = 10 });
-                foreach (var s in outage.Concat(silent))
-                    DbContext.DB_BtcAttest.GetCollection<ValidatorSeatRow>(ValidatorSeats.Collection)
-                        .Upsert(new ValidatorSeatRow { Address = s.Address, State = SeatState.Suspended, SuspendedAtHeight = ChangePoint });
+                void All(SeatState state)
+                {
+                    foreach (var s in outage.Concat(silent))
+                        DbContext.DB_BtcAttest.GetCollection<ValidatorSeatRow>(ValidatorSeats.Collection)
+                            .Upsert(new ValidatorSeatRow { Address = s.Address, State = state, SuspendedAtHeight = ChangePoint });
+                }
+                All(SeatState.Suspended);
                 foreach (var s in outage) VerifiedXCore.Bitcoin.Attestation.BtcReportOutage.NoteSuspended(s.Address, ChangePoint);
                 Heartbeats(Tip - 50, all);
                 var contract = all.Select(Base).ToList();
@@ -183,15 +191,15 @@ namespace VerifiedXCore.Tests
                 var target = BaseSignerSetPolicy.TargetV6(ChangePoint, Tip + 1)!;
                 Assert.Equal(p.Concat(outage).Select(Base).OrderBy(a => a, StringComparer.Ordinal), target);
                 Assert.Equal(7, BaseSignerSetPolicy.FloorV6(ChangePoint));
-                Assert.Equal(silent.Select(Base).OrderBy(a => a, StringComparer.Ordinal), BaseSignerSetPolicy.ChangeTo(ChangePoint, target, contract, "seed").Remove);
+                Assert.True(BaseSignerSetPolicy.ChangeTo(ChangePoint, target, contract, "seed").Empty);
 
-                // Were the target the three alone, the floor still keeps seven, and the seed decides which go.
+                // Were all seven gone, the floor still keeps seven, and the seed decides which go.
+                All(SeatState.Out);
                 var three = p.Select(Base).ToList();
-                var first = BaseSignerSetPolicy.ChangeTo(ChangePoint, three, contract, "seed-a").Remove;
-                var second = BaseSignerSetPolicy.ChangeTo(ChangePoint, three, contract, "seed-b").Remove;
-                Assert.Equal(3, first.Count);
-                Assert.Equal(3, second.Count);
-                Assert.NotEqual(first, second);
+                var draws = Enumerable.Range(0, 10).Select(i => BaseSignerSetPolicy.ChangeTo(ChangePoint, three, contract, $"seed-{i}").Remove).ToList();
+                Assert.All(draws, d => Assert.Equal(3, d.Count));
+                Assert.True(draws.Select(d => string.Join(",", d)).Distinct().Count() > 1);
+                All(SeatState.Suspended);
 
                 // A seat the outage suspended that sends nothing for longer than the usual key window keeps its place on the target.
                 var priorExit = Globals.SeatSuspendedExitBlocks;

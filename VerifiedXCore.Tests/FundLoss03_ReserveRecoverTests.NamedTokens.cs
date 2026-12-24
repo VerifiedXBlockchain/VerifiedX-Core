@@ -331,7 +331,7 @@ namespace VerifiedXCore.Tests
 
             var answer = JObject.Parse(await new VerifiedXCore.Controllers.RSV1Controller().RecoverReserveAccountTx(info.RestoreCode, info.Address, password,
                 ownersChoice ? "a1:1, a2:1" : null, ownersChoice ? $"{Dust(6)},{Dust(7)},{Dust(8)}" : null));
-            Assert.True((bool)answer["Success"]!, (string?)answer["Message"]);
+            BuiltWithNoPeer(answer);
             var tx = TransactionData.GetPool().FindOne(t => t.TransactionType == TransactionType.RESERVE);
             var named = JObject.Parse(tx.Data)["Tokens"]!;
             var (take, leave) = ownersChoice ? (new[] { "a1:1", "a2:1" }, new[] { 7, 8 }) : (tokens, stuck.Reverse().Take(6).ToArray());
@@ -362,7 +362,7 @@ namespace VerifiedXCore.Tests
             Fill(LedgerIntegrityRules.MaxTokenAccounts - 2, info.Address, info.RecoveryAddress, tokens);
 
             var answer = JObject.Parse(await new VerifiedXCore.Controllers.RSV1Controller().RecoverReserveAccountTx(info.RestoreCode, info.Address, password, take));
-            Assert.True((bool)answer["Success"]!, (string?)answer["Message"]);
+            BuiltWithNoPeer(answer);
             var tx = TransactionData.GetPool().FindOne(t => t.TransactionType == TransactionType.RESERVE);
             Assert.Empty((JArray)JObject.Parse(tx.Data)["Tokens"]!["Leave"]!);
             await Apply(tx, height);

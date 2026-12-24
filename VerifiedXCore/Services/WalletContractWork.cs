@@ -229,8 +229,11 @@ namespace VerifiedXCore.Services
                 var contract = held ?? AccountData.ReadForRestore(state.ContractData);
                 if (contract?.Features?.Exists(f => f.FeatureName == FeatureName.TokenizationV2) == true)
                 {
+                    // Filled from the vault as the chain has it, not from this wallet's copy (held), which can be of another
+                    // contract whose code gave this id.
+                    if (VerifiedXCore.Bitcoin.Services.VBTCService.ChainVaultForRecord(uid, state.ContractData) is not { } chainVault) return;
                     if (held == null) SmartContractMain.SmartContractData.SaveSmartContract(contract, null);
-                    await VBTCContractV2.SaveSmartContract(contract, null, state.OwnerAddress).ConfigureAwait(false);
+                    await VBTCContractV2.SaveSmartContract(chainVault, null, state.OwnerAddress).ConfigureAwait(false);
                 }
                 else if (state.NextOwner == address && contract?.Features?.Exists(f => f.FeatureName == FeatureName.Tokenization) == true)
                     await TokenizedBitcoin.SaveSmartContract(contract, null, address).ConfigureAwait(false);
