@@ -6,7 +6,7 @@ namespace VerifiedXCore.Bitcoin.Services
 {
     /// <summary>
     /// Who runs the seats (trust model of 3 December 2026, TM-V2). The safety assumption is that fewer than a third of P is
-    /// dishonest, counted with the suspended seats that may come back to it (SeatSetRow.Reference): the Base list keeps those an
+    /// dishonest, counted with the suspended seats that may come back to it (ValidatorSeats.InReference): the Base list keeps those an
     /// outage suspended, and a group that holds a third of them all has a third of P once its seats are back. When one operator
     /// runs a third of the seats, that assumption is a statement about the operator, and a reader has to see it. A validator names its operator in the "Operator" field of its own heartbeat or registration, which its
     /// key signs as part of the transaction: no party keeps the list, and each entry is checked by the transaction it came

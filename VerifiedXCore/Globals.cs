@@ -1868,8 +1868,8 @@ namespace VerifiedXCore
         /// point, outside the pace new seats enter at (ValidatorSeats): the reference counts it all along, so its return lets no
         /// new stake into P. Before it a returning seat took a new seat's place in the pace, so four seats that fell silent and
         /// came back in turn kept every new seat out. New seats enter in the order they queued, not in the order their bonds
-        /// aged, and a seat whose exit time has run out queues behind those already waiting. The places in P count the seats
-        /// that may come back. Unset (long.MaxValue) on mainnet and testnet.
+        /// aged, and a seat whose exit time has run out queues behind those already waiting (from ExitClockTimeAwayHeight one past
+        /// its exit clock). The places in P count the seats that may come back. Unset (long.MaxValue) on mainnet and testnet.
         /// </summary>
         public static long SeatReturnsUnpacedHeight = long.MaxValue;
         public const long SeatReturnsUnpacedTestnetHeight = long.MaxValue;
@@ -1935,7 +1935,7 @@ namespace VerifiedXCore
         public static long CommitmentAccumulatorHeight = long.MaxValue;
         public const long CommitmentAccumulatorTestnetHeight = 420_700L;
         /// <summary>
-        /// From this change point the V6 Base list's target is P (and the seats an outage suspended, still in the reference),
+        /// From this change point the V6 Base list's target is P (and the seats an outage suspended, while they have their seat),
         /// never a seat that has left: the hold covers the time its removal takes, not a place on the target. A change never
         /// leaves fewer than two thirds of the reference on the contract, and a change that leaves newcomers out is signed only
         /// after asking them. Below it the target also kept every departed seat whose bond held and every S3C leaver, so a
@@ -1972,10 +1972,10 @@ namespace VerifiedXCore
         public const long BackingFourInputsTestnetHeight = 420_700L;
         /// <summary>
         /// From this height a new seat waits in the queue while the Base list keeps a seat from outside P (one an outage
-        /// suspended, or one on its way back: ValidatorSeats.KeptOnBaseListOutsideP). Taking that seat's place in P put one
-        /// more address on the list than the reference counts, so a coalition just under a third of P reached the contract's
-        /// veto and could hold mints for good. Unset (long.MaxValue) on mainnet and testnet. Testnet value in
-        /// GlobalsNetworkHeights.
+        /// suspended, or one on its way back: ValidatorSeats.KeptOnBaseListOutsideP; from ExitClockTimeAwayHeight not for one
+        /// past its exit clock). Taking that seat's place in P put one more address on the list than the reference counts, so a
+        /// coalition just under a third of P reached the contract's veto and could hold mints for good. Unset (long.MaxValue) on
+        /// mainnet and testnet. Testnet value in GlobalsNetworkHeights.
         /// </summary>
         public static long KeptSeatsHoldJoinsHeight = long.MaxValue;
         public const long KeptSeatsHoldJoinsTestnetHeight = 420_700L;
@@ -2014,6 +2014,18 @@ namespace VerifiedXCore
         /// </summary>
         public static long ClockedReturnReferenceHeight = long.MaxValue;
         public const long ClockedReturnReferenceTestnetHeight = 420_700L;
+        /// <summary>
+        /// From this height a suspended seat is out only once it has been away for a whole exit time, in one absence or several
+        /// (ValidatorSeatRow.AwayClockFromHeight). Before it the exit clock ran through a return too, so a seat suspended once
+        /// and silent again four weeks later was out a change point after its suspension. Not counted as away: a wait in the queue,
+        /// and the time in which the stake was aged anew. The exit clock still decides what the reference counts: a seat past it
+        /// is off it while it is outside P, and comes back at the pace of the joins, as when it was out. Being a seat still, its
+        /// place in a full P is kept, and below BtcEventProofHeight, after an attestation outage, it comes back on a report
+        /// signature of its own. No earlier than SeatReturnsUnpacedHeight, before which every return takes its turn. Unset
+        /// (long.MaxValue) on every network.
+        /// </summary>
+        public static long ExitClockTimeAwayHeight = long.MaxValue;
+        public const long ExitClockTimeAwayTestnetHeight = long.MaxValue;
         /// <summary>
         /// From this height a vault's books follow what can happen to them: a coin credited by a backfill in a Bitcoin block
         /// whose credits ask more than the usual depth waits the most depth (later blocks were fixed without its credit); a
