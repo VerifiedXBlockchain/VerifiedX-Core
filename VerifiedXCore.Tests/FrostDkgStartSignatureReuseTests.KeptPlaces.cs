@@ -1330,11 +1330,13 @@ namespace VerifiedXCore.Tests
             while ((await SendFrom(server, ForwardedFrom, "GET", $"/frost/dkg/result/{its.SessionId}", FreshResultReadBy(former.Address, former.Sign, its.SessionId, now - asks))).Status != HttpStatusCode.TooManyRequests)
                 Assert.True(++asks <= FrostSignatureChecks.ChecksPerSessionSignerAMinute);
             // As the coordinator sends it (SendRetryingBusy): three times at most, and again only where the validator is busy.
-            var sent = 0;
-            while (++sent < 3 && (await Abort(server, AbortOf(start, sign))).Status is HttpStatusCode.TooManyRequests or HttpStatusCode.ServiceUnavailable) { }
-            Assert.Equal((1, 1), (sent, FrostSignatureChecks.FailedForTests("net:" + RemoteIp.Group(IPAddress.Parse(StartedFrom)))));
+            var answers = new List<HttpStatusCode>();
+            do answers.Add((await Abort(server, AbortOf(start, sign))).Status);
+            while (answers.Count < 3 && answers[^1] is HttpStatusCode.TooManyRequests or HttpStatusCode.ServiceUnavailable);
             var (status, body) = await TryStart(server, StartedFrom, NextStart(true, owner).Start);
-            Assert.True(status == HttpStatusCode.OK, body);
+            Assert.True(status == HttpStatusCode.OK, $"{string.Join(", ", answers)}; the next start: {body}");
+            Assert.Equal(new[] { HttpStatusCode.Forbidden }, answers);
+            Assert.Equal(1, FrostSignatureChecks.FailedForTests("net:" + RemoteIp.Group(IPAddress.Parse(StartedFrom))));
         }
 
         /// <summary>
