@@ -13,7 +13,8 @@ namespace VerifiedXCore.Tests
     /// <summary>
     /// The fee counts for fifty blocks, and a validator that takes a start by then keeps the place for the starts after it. One that sat
     /// out just then took none, and was asked for the fee again when the floor needed it an hour later: a creation that had paid ended for
-    /// one validator that was a block behind, or busy for a moment, or remembered for an earlier failure. They come back while the fee counts now.
+    /// one validator that was a block behind, or busy for a moment, or remembered for an earlier failure. A place is held for the creation at
+    /// each of them now, beside the attempts they sit out.
     /// </summary>
     public partial class FrostDkgSittingOutTests
     {
@@ -34,11 +35,11 @@ namespace VerifiedXCore.Tests
             public readonly Dictionary<string, int[]> NoRoomIn = new(StringComparer.Ordinal);
             /// <summary>These keep no place, as validators of an older version do not.</summary>
             public readonly HashSet<string> Older = new(StringComparer.Ordinal);
-            /// <summary>The slow ones say that they keep places, as every validator of this version does; not where they mean harm.</summary>
-            public bool SlowSaySo;
             /// <summary>These have places free, and need no fee.</summary>
             public readonly HashSet<string> Roomy = new(StringComparer.Ordinal);
             public readonly List<HashSet<string>> Asked = new();
+            /// <summary>The validators a place is held at, for each attempt.</summary>
+            public readonly List<HashSet<string>> Held = new();
             public int Paid;
 
             public Timed(int n, int? slow = null)
@@ -50,30 +51,41 @@ namespace VerifiedXCore.Tests
             }
 
             public int Needed { get; }
-            public void Dispose() => Globals.LastBlock = _prior;
+            public void Dispose() => (Globals.LastBlock, FrostMPCService.PlacesHeldForTests) = (_prior, null);
             private static void BlocksPass(int count) => Globals.LastBlock = new Block { Height = Globals.LastBlock.Height + count };
+
+            /// <summary>What a validator says to a start, or null once it takes it: it has the creation's place from then on, unless it is of an older version.</summary>
+            private string? Refuses(string a, long height, bool busy = true)
+            {
+                var paidAt = _paidAt + (Behind.TryGetValue(a, out var behind) ? behind : 0);
+                var counts = height >= paidAt && height < paidAt + FrostSessionStorage.DkgTicketBlocks;
+                var kept = !Older.Contains(a) && _place.TryGetValue(a, out var since) && height - since <= FrostSessionStorage.DKG_PLACE_KEPT_SECONDS / 12;
+                if (busy && NoRoomIn.TryGetValue(a, out var attempts) && attempts.Contains(Asked.Count)) return "refused the DKG start (HTTP 429)";
+                if (!counts && !kept && !Roomy.Contains(a)) return FrostMPCService.PriorityFeeNeededFailure;
+                _place[a] = height;
+                return null;
+            }
 
             private Task<FrostMPCService.DkgAttempt> Run(string uid, string session, List<VBTCValidator> participants, PreSignedLeaderAuth? auth, bool wholeSet)
             {
                 var (height, attempt, here) = (Globals.LastBlock.Height, new FrostMPCService.DkgAttempt { Error = "failed" }, participants.Select(p => p.ValidatorAddress).ToList());
                 Asked.Add(here.ToHashSet(StringComparer.Ordinal));
-                attempt.KeepPlaces.UnionWith(here.Where(a => !Older.Contains(a) && (SlowSaySo || !Slow.Contains(a)))); // in a refusal too
+                attempt.KeepPlaces.UnionWith(here.Where(a => !Older.Contains(a)));
                 foreach (var a in here.Where(a => !Slow.Contains(a)))
-                {
-                    var paidAt = _paidAt + (Behind.TryGetValue(a, out var behind) ? behind : 0);
-                    var counts = height >= paidAt && height < paidAt + FrostSessionStorage.DkgTicketBlocks;
-                    var kept = !Older.Contains(a) && _place.TryGetValue(a, out var since) && height - since <= FrostSessionStorage.DKG_PLACE_KEPT_SECONDS / 12;
-                    if (NoRoomIn.TryGetValue(a, out var attempts) && attempts.Contains(Asked.Count)) attempt.Failed[a] = "refused the DKG start (HTTP 429)";
-                    else if (!counts && !kept && !Roomy.Contains(a)) attempt.Failed[a] = FrostMPCService.PriorityFeeNeededFailure;
-                    else
+                    if (Refuses(a, height) is { } why)
                     {
-                        _place[a] = height;
-                        continue;
+                        attempt.Failed[a] = why;
+                        attempt.Busy.Add(a);
                     }
-                    attempt.Busy.Add(a);
+                // Asked once the others have answered: for half a minute, and, busy then, again a little later.
+                foreach (var a in Held[^1])
+                    if (Refuses(a, height + 1) is { } why && why != FrostMPCService.PriorityFeeNeededFailure && attempt.Failed.Count == 0) Refuses(a, height + 4, busy: false);
+                if (attempt.Failed.Count > 0)
+                {
+                    BlocksPass(1);
+                    return Task.FromResult(attempt);
                 }
-                if (attempt.Failed.Count > 0) BlocksPass(1);
-                else if (here.FirstOrDefault(Slow.Contains) is { } slow)
+                if (here.FirstOrDefault(Slow.Contains) is { } slow)
                 {
                     attempt.Failed[slow] = "did not finish the key ceremony";
                     BlocksPass(26);
@@ -85,6 +97,7 @@ namespace VerifiedXCore.Tests
             public Task<FrostMPCService.FrostDkgRun> Create()
             {
                 FrostMPCService.AttemptRunnerForTests = Run;
+                FrostMPCService.PlacesHeldForTests = held => Held.Add(held.Select(v => v.ValidatorAddress).ToHashSet(StringComparer.Ordinal));
                 return FrostMPCService.CoordinateDKGCeremony("c", "xOwner", All, 51, participantShortfall: k => k >= Needed ? null : $"Only {k} of the {Needed} needed",
                     payPriorityFee: () =>
                     {
@@ -115,7 +128,7 @@ namespace VerifiedXCore.Tests
         [InlineData(162, SatOut.BusyAtTwoMoments)]
         public async Task ValidatorsThatSatOut_TakeTheirPlacesWhileTheFeeCounts(int n, SatOut why)
         {
-            using var network = new Timed(n) { SlowSaySo = why == SatOut.RememberedForAnEarlierFailure };
+            using var network = new Timed(n);
             foreach (var a in network.All.Take(3).Select(v => v.ValidatorAddress))
             {
                 if (why == SatOut.ABlockBehindTheFee) network.Behind[a] = 1;
@@ -132,22 +145,28 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// One asked earlier that has no room then either is asked again: at once while there are attempts to spare for it, else when the floor
-        /// needs it. It is not dropped for such a refusal.
+        /// Once the fee is paid, one that is needed and has no room is asked again at once, for as long as more than half of the attempts there
+        /// were to spare are left: then it is dropped for the next refusal, as before the fee is paid. And where the floor cannot be met by
+        /// those that keep places, always: the others' places are the creation's only while the fee counts, and it has no time to lose.
         /// </summary>
         [Theory]
-        [InlineData(162, 4, true)]
-        [InlineData(512, 6, false)] // twelve attempts to spare: after the fifth in a row, half of them, it waits
-        public async Task OneWithoutRoomWhenItIsAskedEarlier_IsStillAskedWhenItIsNeeded(int n, int refusals, bool atOnce)
+        [InlineData(5, 1, 0, true, 3)]    // every validator is needed
+        [InlineData(5, 30, 0, true, 32)]  // 63 attempts to spare
+        [InlineData(5, 31, 0, false, 32)]
+        [InlineData(20, 20, 0, true, 22)]
+        [InlineData(5, 1, 1, true, 3)]
+        [InlineData(5, 2, 1, false, 3)]
+        [InlineData(40, 2, 4, true, 4)]   // as many of an older version as the floor can spare
+        [InlineData(40, 2, 5, false, 3)]
+        public async Task OneThatIsNeededAndHasNoRoom_IsAskedAgain_OnceTheFeeIsPaid(int n, int refusals, int older, bool done, int attempts)
         {
             using var network = new Timed(n);
-            var limited = network.All[0].ValidatorAddress;
-            network.NoRoomIn[limited] = Enumerable.Range(2, refusals).ToArray();             // from the attempt after the fee
-            network.Roomy.Add(limited);
+            foreach (var v in network.All.TakeLast(older)) network.Older.Add(v.ValidatorAddress);
+            foreach (var a in network.All.Take(n - network.Needed + 1).Select(v => v.ValidatorAddress)) network.NoRoomIn[a] = Enumerable.Range(2, refusals).ToArray();
+            network.Slow.Clear();
             var run = await network.Create();
-            Assert.All(network.Asked.Skip(1).Take(refusals), asked => Assert.Contains(limited, asked));
-            Assert.Equal(atOnce, network.Asked[refusals + 1].Contains(limited));
-            Assert.True(run.Result != null && run.Result.ParticipantAddresses.Contains(limited), $"{run.Error} after {run.Attempts} attempts");
+            Assert.True(done == (run.Result != null), $"{run.Error} after {run.Attempts} attempts");
+            Assert.Equal(attempts, run.Attempts);
         }
 
         /// <summary>Where every validator is needed, one that sees the fee's block many blocks after the coordinator is asked until it does.</summary>
@@ -163,75 +182,52 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// A creation that is done soon after the fee asks nobody earlier than the floor needs it, one that failed a recent ceremony least of all;
-        /// nor does one that no fee was paid for, however long it takes.
+        /// Those that sit out cost a creation nothing: with one validator failing slowly, it is done in the attempt after that, whatever the
+        /// others would do in it, and whether validators keep places or are of an older version. A place is held at them in each attempt, from the
+        /// one after the fee.
         /// </summary>
         [Theory]
-        [InlineData(false, 0, 2)]
-        [InlineData(true, 4, 5)]
-        public async Task ACreationThatIsDoneSoon_OrPaidNothing_LeavesThoseThatSitOutAlone(bool roomy, int slow, int attempts)
+        [InlineData(40, 0)]
+        [InlineData(162, 0)]
+        [InlineData(162, 1)]
+        [InlineData(162, 162)]
+        public async Task ThoseThatSitOut_CostNoAttempt(int n, int older)
         {
-            using var network = new Timed(162, slow);
-            var known = network.All[0].ValidatorAddress;
-            FrostMPCService.RecentDkgFailures[known] = (long.MaxValue, "did not finish the key ceremony");
-            if (roomy) network.Roomy.UnionWith(network.All.Select(v => v.ValidatorAddress));
-            var run = await network.Create();
-            Assert.Equal((161 - slow, attempts, roomy ? 0 : 1), (run.Result!.ParticipantAddresses.Count, run.Attempts, network.Paid));
-            Assert.DoesNotContain(network.Asked, asked => asked.Contains(known));
-        }
-
-        /// <summary>
-        /// Where fewer validators than the floor needs say that they keep places (the others are of an older version), a creation has the time
-        /// the fee counts and no more: nobody who may cost it an attempt is asked earlier than before. A few of them make no difference.
-        /// </summary>
-        [Theory]
-        [InlineData(0, true)]
-        [InlineData(14, true)]  // one failed and one sits out: the floor can spare fourteen more
-        [InlineData(15, false)]
-        [InlineData(162, false)]
-        public async Task ThoseThatSitOut_AreAskedEarlier_OnlyWherePlacesAreKept(int older, bool askedEarlier)
-        {
-            using var network = new Timed(162);
-            var known = network.All[0].ValidatorAddress;
-            FrostMPCService.RecentDkgFailures[known] = (long.MaxValue, "did not finish the key ceremony");
-            network.Slow.Clear();
-            var slow = network.All[1].ValidatorAddress;
-            network.Slow.Add(slow);                                                         // one, and it says that it keeps places or not as the others do
-            foreach (var v in network.All.Skip(2).Take(older)) network.Older.Add(v.ValidatorAddress);
-            var run = await network.Create();
-            Assert.True(run.Result != null, run.Error);
-            Assert.Equal(new[] { false, false, askedEarlier }, network.Asked.Select(asked => asked.Contains(known)));
-        }
-
-        /// <summary>
-        /// The same with the ones that sat out failing still: one validator of an older version is needed, and is the creation's only while the
-        /// fee counts. Asked earlier, they used that time up and ended a creation that was done in the attempt after the first failure.
-        /// </summary>
-        [Fact]
-        public async Task ThoseThatFailedLately_AreNotAskedEarlier_WhereThatCostsAValidatorTheFloorNeeds()
-        {
-            using var network = new Timed(40) { SlowSaySo = true };
-            network.Older.Add(network.All[0].ValidatorAddress);
-            foreach (var a in network.Slow.Skip(1)) FrostMPCService.RecentDkgFailures[a] = (long.MaxValue, "did not finish the key ceremony");
+            using var network = new Timed(n);
+            var (slow, known) = (network.Slow[0], network.Slow.Skip(1).ToHashSet());
+            foreach (var a in known) FrostMPCService.RecentDkgFailures[a] = (long.MaxValue, "did not finish the key ceremony");
+            foreach (var v in network.All.Take(older)) network.Older.Add(v.ValidatorAddress);
             var run = await network.Create();
             Assert.True(run.Result != null, $"{run.Error} after {run.Attempts} attempts");
-            Assert.Equal((36, 3), (run.Result!.ParticipantAddresses.Count, run.Attempts));
+            Assert.Equal((network.Needed, 3, 1), (run.Result!.ParticipantAddresses.Count, run.Attempts, network.Paid));
+            Assert.DoesNotContain(network.Asked, asked => asked.Overlaps(known));
+            Assert.Equal(new[] { 0, known.Count, known.Count }, network.Held.Select(held => held.Count(known.Contains)));
         }
 
-        /// <summary>
-        /// Asking again at once costs an attempt each time, of which the largest network has few to spare: with none left, one that had no room
-        /// is asked when the floor needs it and not sooner, where a second refusal would have it dropped.
-        /// </summary>
+        /// <summary>A creation that paid nothing, for the others have places free, drops whoever has no room for the second time.</summary>
         [Fact]
-        public async Task WithNoAttemptToSpare_OneWithoutRoomIsAskedWhenItIsNeeded()
+        public async Task ACreationThatPaidNothing_AsksOnceMoreOnly()
         {
-            using var network = new Timed(512);
-            var limited = network.All[0].ValidatorAddress;
-            network.Roomy.Add(limited);
-            for (var i = 1; i <= 10; i++) network.NoRoomIn[network.All[i].ValidatorAddress] = new[] { 2 + i };  // each costs an attempt
-            network.NoRoomIn[limited] = new[] { 13, 14 };
+            using var network = new Timed(5, 0);
+            network.Roomy.UnionWith(network.All.Select(v => v.ValidatorAddress));
+            network.NoRoomIn[network.All[0].ValidatorAddress] = new[] { 1, 2 };
             var run = await network.Create();
-            Assert.True(run.Result != null && run.Result.ParticipantAddresses.Contains(limited), $"{run.Error} after {run.Attempts} attempts");
+            Assert.Null(run.Result);
+            Assert.Equal((2, 0), (run.Attempts, network.Paid));
+        }
+
+        /// <summary>No fee, no place: a creation that found room holds none at those that sit out, however long it takes.</summary>
+        [Fact]
+        public async Task ACreationThatPaidNothing_HoldsNoPlaces()
+        {
+            using var network = new Timed(162, 4);
+            var known = network.All[0].ValidatorAddress;
+            FrostMPCService.RecentDkgFailures[known] = (long.MaxValue, "did not finish the key ceremony");
+            network.Roomy.UnionWith(network.All.Select(v => v.ValidatorAddress));
+            var run = await network.Create();
+            Assert.Equal((157, 5, 0), (run.Result!.ParticipantAddresses.Count, run.Attempts, network.Paid));
+            Assert.DoesNotContain(network.Asked, asked => asked.Contains(known));
+            Assert.All(network.Held, held => Assert.Empty(held));
         }
     }
 }

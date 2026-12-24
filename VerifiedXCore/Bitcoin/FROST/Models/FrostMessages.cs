@@ -240,7 +240,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         public long Timestamp { get; set; }
         [JsonBound(Bytes = FrostRequestBodyLimits.SignatureBytes)]
         public string LeaderSignature { get; set; } = "";
-        /// <summary>The attempt did not fail: every participant finished it, and no other follows (<see cref="FrostSessionStorage.GiveBackDkgPlace"/>).</summary>
+        /// <summary>The creation has its key, and no other attempt follows (<see cref="FrostSessionStorage.GiveBackDkgPlace"/>).</summary>
         public bool Finished { get; set; }
 
         /// <summary>What the leader signs: distinct from a start's "{sessionId}.{leader}.{timestamp}", so a start's signature does not abort, and for each of the two things it says.</summary>

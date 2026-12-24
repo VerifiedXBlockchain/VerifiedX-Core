@@ -972,12 +972,13 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         }
 
         /// <summary>
-        /// The creation <paramref name="finished"/> was for has its key (its leader says so): no start follows, and the place kept for one is
-        /// free. A validator finishes before the slowest does, whose failing makes another start necessary, so it does not know it itself.
+        /// The creation <paramref name="ended"/> was for has its key (its leader says so): no start follows, and the place kept for one is
+        /// free. A validator finishes before the slowest does, whose failing makes another start necessary, so it does not know it itself;
+        /// nor does one whose place was only held for the creation, whose ceremony here is given up.
         /// </summary>
-        public static void GiveBackDkgPlace(DKGSession finished)
+        public static void GiveBackDkgPlace(DKGSession ended)
         {
-            lock (DkgPlaceGate) if (finished.IsCompleted) KeepNoPlaceOf(finished);
+            lock (DkgPlaceGate) KeepNoPlaceOf(ended);
         }
 
         /// <summary>The settled session held under an id, or null: one still being settled (<see cref="KeepDkgStart"/>) is waited for, and may yet be refused.</summary>

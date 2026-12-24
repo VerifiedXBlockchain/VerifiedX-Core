@@ -687,7 +687,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 return;
                             }
 
-                            // Said in every answer from here on, a refusal too: the coordinator asks a validator again sooner that keeps places.
+                            // Said in every answer from here on: the coordinator tells a validator that keeps places when the creation has its key.
                             context.Response.Headers[KeptDkgPlace.Header] = "1";
                             // Room and age, before anything else is looked at (who leads is judged once its signature is checked).
                             var dkgNow = TimeUtil.GetTime();
@@ -2269,8 +2269,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                 /// POST /frost/dkg/abort - the ceremony's leader gives up a failed attempt: the session holds no place here
                 /// from now on and its secrets are dropped (a later attempt runs under a new session and contract UID).
                 /// Signed by the leader over "ABORT.{sessionId}.{leader}.{timestamp}", so no participant can end another's
-                /// ceremony; a finished ceremony is not touched. Or, over "FINISHED." in its place, that the ceremony gave the
-                /// creation its key at every participant: the place kept for its next attempt is free.
+                /// ceremony; a finished ceremony is not touched. Or, over "FINISHED." in its place, that the creation has its key:
+                /// the place kept for its next attempt is free as well.
                 /// </summary>
                 endpoints.MapPost("/frost/dkg/abort", async context =>
                 {
@@ -2327,15 +2327,9 @@ namespace VerifiedXCore.Bitcoin.FROST
                             await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "Invalid or old leader signature" }));
                             return;
                         }
-                        if (request.Finished)
-                        {
-                            if (session != null) FrostSessionStorage.GiveBackDkgPlace(session);
-                            context.Response.StatusCode = StatusCodes.Status200OK;
-                            await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = true, Aborted = false }));
-                            return;
-                        }
                         session ??= FrostSessionStorage.GiveUpDkgStartAskedForFee(request.SessionId, request.LeaderAddress);
                         var aborted = session != null && FrostSessionStorage.AbortDkg(session);
+                        if (request.Finished && session != null) FrostSessionStorage.GiveBackDkgPlace(session);
                         if (aborted) LogUtility.Log($"[FROST] DKG session {request.SessionId} given up by its leader {request.LeaderAddress}.", "FrostStartup.DKGAbort");
                         context.Response.StatusCode = StatusCodes.Status200OK;
                         await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = true, Aborted = aborted }));
