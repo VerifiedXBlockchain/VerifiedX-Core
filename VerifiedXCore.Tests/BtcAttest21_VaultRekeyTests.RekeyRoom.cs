@@ -230,18 +230,21 @@ namespace VerifiedXCore.Tests
         /// all taken by other owners' moves, a move gave nobody's place up, however long they were kept. Its owner holds its vault's
         /// turn while its move is open: it takes a place of an owner that holds two, and where each holds one, that of the vault that
         /// holds the least Bitcoin, if its own holds more. A move that holds its shares here (<paramref name="finishing"/> of them, or all but
-        /// as many) finishes at once and gives none up: another is asked for its place, also where the shares came after it was chosen.
+        /// as many) finishes at once and gives none up, not even where its leader does not hold its turn (<paramref name="finishingOutOfTurn"/>): another
+        /// is asked for its place, also where the shares came after it was chosen.
         /// </summary>
         [Theory]
-        [InlineData(2, 0L, 0, true)]
-        [InlineData(2, 0L, 2, true)]
-        [InlineData(2, 0L, -1, true)]
-        [InlineData(2, 0L, int.MaxValue, false)]
-        [InlineData(1, 0L, 0, true)]
-        [InlineData(1, 200_000L, 0, false)]
-        [InlineData(1, 0L, 5, true)]
-        [InlineData(1, 0L, int.MaxValue, false)]
-        public async Task AnS3CVaultsMove_TakesAPlaceInAFullReKeyRoom(int placesEach, long theirSats, int finishing, bool taken)
+        [InlineData(2, 0L, 0, true, false)]
+        [InlineData(2, 0L, 2, true, false)]
+        [InlineData(2, 200_000L, 2, true, false)]
+        [InlineData(2, 0L, -1, true, false)]
+        [InlineData(2, 0L, int.MaxValue, false, false)]
+        [InlineData(1, 0L, 0, true, false)]
+        [InlineData(1, 200_000L, 0, false, false)]
+        [InlineData(1, 0L, 5, true, false)]
+        [InlineData(1, 0L, int.MaxValue, false, false)]
+        [InlineData(1, 0L, 1, true, true)]
+        public async Task AnS3CVaultsMove_TakesAPlaceInAFullReKeyRoom(int placesEach, long theirSats, int finishing, bool taken, bool finishingOutOfTurn)
         {
             var (priorMove, priorSynced, priorValidator) = (Globals.S3CVaultMoveHeight, Globals.IsChainSynced, Globals.ValidatorAddress);
             try
@@ -278,7 +281,7 @@ namespace VerifiedXCore.Tests
                     }
                     var s = new DKGSession
                     {
-                        SessionId = Guid.NewGuid().ToString(), SmartContractUID = "rk-" + Guid.NewGuid().ToString("N"), RekeyOf = theirs, LeaderAddress = owner, LeaderSigned = true,
+                        SessionId = Guid.NewGuid().ToString(), SmartContractUID = "rk-" + Guid.NewGuid().ToString("N"), RekeyOf = theirs, LeaderAddress = finishingOutOfTurn && i < finishing ? "xNotTheOwner" : owner, LeaderSigned = true,
                         ParticipantAddresses = key.MoveTo!.ToList(), RequiredThreshold = FrostDkgAttestation.RekeyThresholdPercent, StartTimestamp = now, LastProgressTimestamp = now, Round1SecretPackage = "secret",
                     };
                     if (i < finishing) FrostSessionStorage.MarkDkgStage(s, FrostSessionStorage.DkgStage.SharesIn, now);
