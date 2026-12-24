@@ -186,8 +186,7 @@ namespace VerifiedXCore.Controllers
                 {
                     foreach (var scState in scStateMainList)
                     {
-                        var scMain = SmartContractMain.ReadStored(scState);
-                        TokenIconFormat.BlankUndrawableIcons(scMain);
+                        var scMain = ReadForList(scState);
                         var scMainRec = scs.Where(x => x.SmartContractUID == scMain.SmartContractUID).FirstOrDefault();
 
                         scMain.Id = scMainRec != null ? scMainRec.Id : 0;
@@ -316,8 +315,7 @@ namespace VerifiedXCore.Controllers
                 {
                     foreach (var scState in scStateMainList)
                     {
-                        var scMain = SmartContractMain.ReadStored(scState);
-                        TokenIconFormat.BlankUndrawableIcons(scMain);
+                        var scMain = ReadForList(scState);
                         var scMainRec = scs.Where(x => x.SmartContractUID == scMain.SmartContractUID).FirstOrDefault();
 
                         scMain.Id = scMainRec != null ? scMainRec.Id : 0;
@@ -390,8 +388,7 @@ namespace VerifiedXCore.Controllers
                     var scStateTrei = SmartContractStateTrei.GetSmartContractState(sc.SmartContractUID);
                     if (scStateTrei != null)
                     {
-                        var scMain = SmartContractMain.ReadStored(scStateTrei);
-                        TokenIconFormat.BlankUndrawableIcons(scMain);
+                        var scMain = ReadForList(scStateTrei);
                         if (scMain.Features != null)
                         {
                             scMain.Id = sc.Id;
@@ -443,6 +440,37 @@ namespace VerifiedXCore.Controllers
 
 
             return output;
+        }
+
+        /// <summary>
+        /// A contract in state as the wallet's lists show it. One whose code cannot be read is listed by its id, with a note, and
+        /// does not cost the list the others. Its entry has every field a readable one has: a wallet that misses one can drop the
+        /// whole list. The note is this node's own; why a read failed can repeat a text the code made.
+        /// </summary>
+        private static SmartContractMain ReadForList(SmartContractStateTrei scState)
+        {
+            try
+            {
+                var scMain = SmartContractMain.ReadStored(scState);
+                TokenIconFormat.BlankUndrawableIcons(scMain);
+                return scMain;
+            }
+            catch (Exception)
+            {
+                return new SmartContractMain
+                {
+                    SmartContractUID = scState.SmartContractUID,
+                    Name = "Unreadable contract",
+                    Description = "This contract's code could not be read.",
+                    MinterAddress = scState.MinterAddress ?? "",
+                    MinterName = "",
+                    SmartContractAsset = SmartContractAsset.GetSmartContractAsset("", "", "Asset Folder", "", 0),
+                    IsPublished = true,
+                    IsToken = scState.IsToken == true,
+                    SCVersion = 0,
+                    Features = new List<SmartContractFeatures>(),
+                };
+            }
         }
 
         /// <summary>
