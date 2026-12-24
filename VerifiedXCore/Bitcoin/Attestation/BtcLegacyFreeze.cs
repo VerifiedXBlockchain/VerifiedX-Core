@@ -68,12 +68,42 @@ namespace VerifiedXCore.Bitcoin.Attestation
         ///
         /// The code is read once, within the limits of a judged read and a budget of its own, and the answer is kept by the code. A read the
         /// limits stop is an answer, and does not refuse the transaction being judged, which need not name the vault: a bridge
-        /// plan looks at every vault with a lock.
+        /// plan looks at every vault with a lock. No block counts these reads, so they are made ahead of the height (<see cref="KeepReadAheadAsync"/>).
         /// </summary>
         internal static bool IsFrozenForItsCode(string? scUID, long height) => CodeOf(scUID, height) is { } vault && !(Kept(vault) ?? ReadsAsOnRecord(vault, height));
 
         /// <summary>Whether <see cref="IsFrozenForItsCode"/> would read the vault's code: it has not on this node yet.</summary>
         internal static bool HasCodeToRead(string? scUID, long height) => CodeOf(scUID, height) is { } vault && Kept(vault) == null;
+
+        /// <summary>How long after one pass the next looks for vaults made since (<see cref="KeepReadAheadAsync"/>). (Tests lower it.)</summary>
+        internal static int ReadAheadEveryMs = 30_000;
+
+        /// <summary>
+        /// Reads the code of every vault made between the two heights that this node has not read yet, from its start and until the second
+        /// height is reached: a vault's code can take half a second, and a block that names many whose code no node had read would hold up
+        /// every node at once, at the height or after a start. The answers are those a block at the height gives; one that is not here yet is
+        /// read when it is asked for. Ends at once on a network with no height in between.
+        /// </summary>
+        public static async Task KeepReadAheadAsync()
+        {
+            while (Globals.StoredReadBudgetHeight < Globals.ContractTextReadCountHeight)
+            {
+                var last = (Globals.LastBlock?.Height ?? 0) >= Globals.ContractTextReadCountHeight; // then no more are made, and those that were are in state
+                // A fault of this node is no answer, and nothing is kept of it: the next pass reads again, or whoever asks.
+                void Try(Action read)
+                {
+                    try { read(); }
+                    catch (Exception ex) { ErrorLogUtility.LogError($"A vault's code could not be read ahead: {ex.Message}", "BtcLegacyFreeze.KeepReadAheadAsync()"); }
+                }
+                Try(() =>
+                {
+                    foreach (var vault in BtcAttestStore.VaultsWithAKeyMadeBetween(Globals.StoredReadBudgetHeight, Globals.ContractTextReadCountHeight))
+                        Try(() => IsFrozenForItsCode(vault, Globals.ContractTextReadCountHeight));
+                });
+                if (last) return;
+                await Task.Delay(ReadAheadEveryMs);
+            }
+        }
 
         /// <summary>The code of a watched vault made between the two heights, with the deposit address on record; null for any other.</summary>
         private static (string Code, string Address)? CodeOf(string? scUID, long height)

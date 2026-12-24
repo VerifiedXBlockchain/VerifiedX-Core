@@ -610,13 +610,14 @@ namespace VerifiedXCore.Services
             // only the earlier way of working needs are refused for every vault. It asks whether each contract drawn on is a
             // vault: at admission the code of those the transaction names is read before it, a turn at a time. From
             // Globals.ContractTextReadCountHeight it asks that of none, so none is read for what it refuses without; a vault whose
-            // own code tells whether it is frozen has that read then, in a turn too, and the transaction is asked about again.
-            var freezeUnread = admission && dataReaderHeight >= Globals.ContractTextReadCountHeight ? new List<string>() : null;
+            // own code tells whether it is frozen has that read then, in a turn too, and the transaction is asked about again. (A
+            // producer's pass over its pool takes no turns: there, as in a block, it is read where it is asked.)
+            var freezeUnread = admission && !VerifiedXCore.Trillium.ContractReadWork.InBlock && dataReaderHeight >= Globals.ContractTextReadCountHeight ? new List<string>() : null;
             if (admissionReads != null && VerifiedXCore.Bitcoin.Attestation.BtcLegacyFreeze.Active(dataReaderHeight)
                 && (freezeUnread == null ? VerifiedXCore.Bitcoin.Attestation.BtcLegacyFreeze.RetiredTypeRefusal(txRequest, dataReaderHeight)
                     : VerifiedXCore.Bitcoin.Attestation.BtcLegacyFreeze.Refusal(txRequest, dataReaderHeight, new List<string>())) == null)
                 await admissionReads.ReadVaultChecksAsync(dataReaderHeight);
-            var legacyFreezeRefusal = VerifiedXCore.Bitcoin.Attestation.BtcLegacyFreeze.Refusal(txRequest, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1), freezeUnread);
+            var legacyFreezeRefusal = VerifiedXCore.Bitcoin.Attestation.BtcLegacyFreeze.Refusal(txRequest, dataReaderHeight, freezeUnread);
             if (legacyFreezeRefusal == null && freezeUnread is { Count: > 0 })
                 legacyFreezeRefusal = await VerifiedXCore.Trillium.ContractAdmissionReads.FreezeRefusalAsync(admissionReads, txRequest, freezeUnread, dataReaderHeight);
             if (legacyFreezeRefusal != null)

@@ -959,6 +959,107 @@ namespace VerifiedXCore.Tests
             finally { SmartContractMain.DecompileForTests = null; (ContractAdmissionReads.MostUnitsPerTurn, ContractAdmissionReads.MostUnitsPerSender) = prior; }
         }
 
+        /// <summary>
+        /// A producer's pass over its pool waits for no place and asks nobody's allowance when it meets a vault made between the two heights
+        /// whose code this node has yet to read, as when the transactions were pooled before the second height: good ones are taken, a frozen
+        /// vault's is not.
+        /// </summary>
+        [Fact]
+        public async Task TheProducersPass_ReadsAVaultMadeBetweenTheReadHeights_InNoPlace()
+        {
+            await Start();
+            Globals.BitcoinAttestationHeight = 1;
+            var (to, height) = (Casters[1], Tip + 1);
+            (Globals.StoredReadBudgetHeight, Globals.ContractTextReadCountHeight) = (height - 1, height + 1);
+            async Task<VfxTx> Pooled(Func<string, string>? code)
+            {
+                var holder = NewKey();
+                StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = holder.Address, Balance = 100M, Nonce = 0 });
+                var tx = TransferFrom(holder, to, Watched(holder, madeAt: height - 1, code: code));
+                var (ok, why) = await TransactionValidatorService.VerifyTX(tx);
+                Assert.True(ok, why);
+                tx.TransactionRating = await TransactionRatingService.GetTransactionRating(tx);
+                Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(tx, TransactionData.GetPool(), out why), why);
+                return tx;
+            }
+            var good = new[] { await Pooled(null), await Pooled(null) };
+            var frozen = await Pooled(uid => CatchesALimit(uid, Minter.Address));
+            ContractAdmissionReads.ChargeRefused(good[1].FromAddress, ContractAdmissionReads.MostUnitsPerSender);             // its sender has no allowance left
+
+            Globals.ContractTextReadCountHeight = height;                                                               // the block now made is the height's
+            var held = new List<ContractAdmissionReads>();
+            try
+            {
+                for (var i = 0; i < ContractAdmissionReads.Places; i++)
+                {
+                    var (other, uid) = (NewKey(), NewUid());
+                    held.Add(ContractAdmissionReads.For(Mint(uid, Plain(uid, other), other), admission: true, height, out _)!);
+                    await held[^1].EnterAsync();
+                }
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                List<VfxTx> chosen;
+                using (ContractClock.ForBlock(TimeUtil.GetTime(), height)) chosen = await TransactionData.ProcessTxPool();
+                Assert.Equal(good.Select(tx => tx.Hash).OrderBy(h => h), chosen.Select(tx => tx.Hash).OrderBy(h => h));
+                Assert.True(clock.ElapsedMilliseconds < ContractAdmissionReads.PlaceWaitMs, $"{clock.ElapsedMilliseconds} ms");
+                Assert.All(good, tx => Assert.NotNull(TransactionData.GetPool().FindOne(x => x.Hash == tx.Hash)));
+                Assert.Null(TransactionData.GetPool().FindOne(x => x.Hash == frozen.Hash));
+            }
+            finally { held.ForEach(h => h.Dispose()); }
+        }
+
+        /// <summary>
+        /// The code of the vaults made between the two heights is read before a block asks: ahead of the second height, those made since at the
+        /// next pass, and after a start past it. A block at the height then runs none of it, and judges as one that does. A fault of the node
+        /// ends nothing: it is read at a later pass. A network with no height in between has nothing to read.
+        /// </summary>
+        [Fact]
+        public async Task TheCodeOfVaultsMadeBetweenTheReadHeights_IsReadBeforeABlockAsks()
+        {
+            await Start();
+            Globals.BitcoinAttestationHeight = 1;
+            var (holder, to, height, every) = (Casters[0], Casters[1], Tip + 1, BtcLegacyFreeze.ReadAheadEveryMs);
+            var read = new System.Collections.Concurrent.ConcurrentDictionary<string, int>();
+            static string CodeOf(string uid) => SmartContractStateTrei.GetSmartContractState(uid)!.ContractData;
+            async Task<bool> Taken(string vault) => (await TransactionValidatorService.VerifyTX(TransferFrom(holder, to, vault), blockVerify: true, blockHeight: height, blockTimestamp: TimeUtil.GetTime())).Item1;
+            (Globals.StoredReadBudgetHeight, Globals.ContractTextReadCountHeight) = (height - 1, height + 1);
+            var (sound, unsound) = (Watched(holder, madeAt: height - 1), Watched(holder, madeAt: height, code: uid => CatchesALimit(uid, Minter.Address)));
+            var (older, later) = (Watched(holder, madeAt: height - 2), Watched(holder, madeAt: height + 1));
+            var faults = 0;
+            SmartContractMain.DecompileForTests = body =>
+            {
+                if (faults++ == 0) throw new System.IO.IOException("the disk");
+                read.AddOrUpdate(body, 1, (_, n) => n + 1);
+            };
+            BtcLegacyFreeze.ReadAheadEveryMs = 20;
+            try
+            {
+                async Task Until(Func<bool> done) { for (var i = 0; i < 1_000 && !done(); i++) await Task.Delay(10); Assert.True(done()); }
+                var ahead = Task.Run(BtcLegacyFreeze.KeepReadAheadAsync);
+                await Until(() => read.ContainsKey(CodeOf(sound)) && read.ContainsKey(CodeOf(unsound)));
+                var made = Watched(holder, madeAt: height);
+                await Until(() => read.ContainsKey(CodeOf(made)));
+                Assert.False(ahead.IsCompleted);                                                                    // the height is not reached: more may be made
+                Assert.True(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null)), false));
+                height++;                                                                                           // the next block is the height's
+                Assert.Equal(new[] { true, true, false, true, true }, new[] { await Taken(sound), await Taken(made), await Taken(unsound), await Taken(older), await Taken(later) });
+                Assert.Equal(new[] { CodeOf(sound), CodeOf(unsound), CodeOf(made) }.ToHashSet(), read.Keys.ToHashSet());
+                Assert.All(read.Values, times => Assert.Equal(1, times));
+                Assert.True(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null)), false));
+                await ahead.WaitAsync(TimeSpan.FromSeconds(10));
+
+                await Task.Run(BtcLegacyFreeze.KeepReadAheadAsync).WaitAsync(TimeSpan.FromSeconds(10));               // a start past the height
+                Globals.StoredReadBudgetHeight = Globals.ContractTextReadCountHeight;
+                await BtcLegacyFreeze.KeepReadAheadAsync().WaitAsync(TimeSpan.FromSeconds(10));
+                Assert.Equal(3, read.Count);
+            }
+            finally
+            {
+                SmartContractMain.DecompileForTests = null;
+                BtcLegacyFreeze.ReadAheadEveryMs = every;
+                Globals.StoredReadBudgetHeight = Globals.ContractTextReadCountHeight;                                  // ends one still going
+            }
+        }
+
         /// <summary>A royalty contract with 25 dated states and 25 more assets, and a token when <paramref name="token"/>: the largest the node's own code writes.</summary>
         internal static string Largest(string uid, string minter, bool token, int properties, int each, int description)
         {

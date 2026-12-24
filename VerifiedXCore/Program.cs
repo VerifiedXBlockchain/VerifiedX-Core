@@ -387,6 +387,8 @@ namespace VerifiedXCore
 
             _ = Bitcoin.Services.VBTCService.BackfillLocalVBTCContracts(); //creates missing local vBTC V2 records for contracts local accounts own or hold balances on
 
+            _ = Task.Run(Bitcoin.Attestation.BtcLegacyFreeze.KeepReadAheadAsync); // the code that tells whether a vault is frozen, read before a block asks
+
             // Fund-loss audit item 1: the shielded pool supply is consensus state from PrivateTxSupplyRulesHeight, so the
             // privacy store is rebuilt from the chain once per database folder (synchronous, before networking).
             await PrivacyDbRebuildService.EnsureRebuiltOnceAtStartupAsync();
