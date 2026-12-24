@@ -566,6 +566,55 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        /// <summary>
+        /// A reserve's Recover() past its time, waiting beside its reserve's valid CallBack() (no upkeep ran yet): the producer
+        /// removes the Recover() before its full check, and the CallBack(), withheld beside it, is a candidate again and proposed.
+        /// </summary>
+        [Fact]
+        public async Task ACallBackWithheldBesideAnExpiredRecover_IsProposedOnceTheRecoverIsRemoved()
+        {
+            var callBack = CallBackOfAPaymentSettlingAt(TimeUtil.GetTime() + 600);
+            Assert.True(await PeerTakes(callBack));
+            var expired = Recover(_owner, 1, signedAt: TimeUtil.GetTime() - 700);
+            Pooled(expired);
+
+            var chosen = await TransactionData.ProcessTxPool();
+
+            Assert.Equal(new[] { callBack.Hash }, chosen.Select(x => x.Hash));
+            Assert.False(InPool(expired));
+        }
+
+        /// <summary>What the producer's precheck and the pool's upkeep remove comes off admission's byte total at once.</summary>
+        [Fact]
+        public async Task RowsTheProducerAndTheUpkeepRemove_ComeOffAdmissionsByteTotal()
+        {
+            var priorTtl = MempoolEvictionUtility.AdmissionSizeCacheTtl;
+            MempoolEvictionUtility.AdmissionSizeCacheTtl = TimeSpan.FromHours(1); // no recount in between
+            try
+            {
+                var broke = BadlySigned(Funded(0M), 0, TimeUtil.GetTime(), 20_000); // its sender cannot pay
+                var expired = Recover(NewReserve(), 0, signedAt: TimeUtil.GetTime() - 700, padding: 20_000);
+                foreach (var tx in new[] { broke, expired }) { Pooled(tx); }
+                MempoolEvictionUtility.InvalidateAdmissionStats();
+                var before = MempoolEvictionUtility.GetAdmissionStats().sizeBytes;
+                Assert.True(before > 40_000);
+
+                await TransactionData.ProcessTxPool();                // removes both before their full check
+                Assert.True(MempoolEvictionUtility.GetAdmissionStats().sizeBytes < before - 40_000);
+
+                var expiredAgain = Recover(NewReserve(), 0, signedAt: TimeUtil.GetTime() - 700, padding: 20_000);
+                Pooled(expiredAgain);
+                MempoolEvictionUtility.InvalidateAdmissionStats();
+                before = MempoolEvictionUtility.GetAdmissionStats().sizeBytes;
+                await StartupService.ClearStaleMempool();
+                Assert.True(MempoolEvictionUtility.GetAdmissionStats().sizeBytes < before - 20_000);
+            }
+            finally
+            {
+                MempoolEvictionUtility.AdmissionSizeCacheTtl = priorTtl;
+            }
+        }
+
         /// <summary>The rest of the pool is taken a sender at a time: one sender's backlog of earlier dates does not all come first.</summary>
         [Fact]
         public void TheRestOfThePool_IsTakenASenderAtATime()

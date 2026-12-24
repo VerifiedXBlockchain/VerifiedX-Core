@@ -126,14 +126,20 @@ namespace VerifiedXCore.Utilities
             private readonly List<Transaction> _restOrder;
             private readonly Dictionary<Transaction, long> _sizes = new(ReferenceEqualityComparer.Instance);
             private readonly HashSet<Transaction> _offered = new(ReferenceEqualityComparer.Instance);
+            /// <summary>The other transactions of reserves with a Recover() waiting, not offered while that Recover() may be taken (<see cref="Release"/>).</summary>
+            private readonly Dictionary<string, List<Transaction>> _besideRecover = new(StringComparer.Ordinal);
+            private readonly HashSet<Transaction> _withheld = new(ReferenceEqualityComparer.Instance);
 
             public BlockCut(List<Transaction> mempoolTxs)
             {
                 _eligible = mempoolTxs.Where(x => x.TransactionRating != null && x.TransactionRating != TransactionRating.F).ToList();
                 var rest = _eligible.Where(x => x.TransactionType != TransactionType.VALIDATOR_EVIDENCE).ToList();
                 var recovering = new HashSet<string>(rest.Where(x => x.TransactionType == TransactionType.RESERVE && IsRecover(x)).Select(x => x.FromAddress ?? ""), StringComparer.Ordinal);
-                if (recovering.Count > 0)
-                    rest = rest.Where(x => x.FromAddress == null || !recovering.Contains(x.FromAddress) || (x.TransactionType == TransactionType.RESERVE && IsRecover(x))).ToList();
+                foreach (var tx in rest.Where(x => x.FromAddress != null && recovering.Contains(x.FromAddress) && !(x.TransactionType == TransactionType.RESERVE && IsRecover(x))))
+                {
+                    _withheld.Add(tx);
+                    (_besideRecover.TryGetValue(tx.FromAddress!, out var rows) ? rows : _besideRecover[tx.FromAddress!] = new List<Transaction>()).Add(tx);
+                }
                 var next = (Globals.LastBlock?.Height ?? 0) + 1;
                 // Stalled reports among themselves: most signers with no credit yet first, then by report hash, never by the
                 // timestamp their sender chose.
@@ -157,6 +163,16 @@ namespace VerifiedXCore.Utilities
                     })
                     .OrderBy(t => t.Tx.TransactionRating).ThenBy(t => t.Turn).ThenBy(t => t.Index)
                     .Select(t => t.Tx).ToList();
+            }
+
+            /// <summary>
+            /// The reserve's Recover() will not be taken (it failed, or can no longer be valid): its other transactions, withheld
+            /// beside it, are offered by later refills as any others.
+            /// </summary>
+            public void Release(string reserve)
+            {
+                if (_besideRecover.Remove(reserve, out var rows))
+                    foreach (var tx in rows) _withheld.Remove(tx);
             }
 
             /// <summary>A transaction's size as the cut measures it, measured once.</summary>
@@ -192,7 +208,7 @@ namespace VerifiedXCore.Utilities
                 foreach (var tx in _laneOrder)
                 {
                     if (lane.Count >= maxRows) break;
-                    if (_offered.Contains(tx)) continue;
+                    if (_offered.Contains(tx) || _withheld.Contains(tx)) continue;
                     var oneASender = !VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType);
                     if (oneASender && laneSenders.Contains(tx.FromAddress ?? ""))
                         continue;
@@ -209,7 +225,7 @@ namespace VerifiedXCore.Utilities
                 foreach (var tx in _restOrder)
                 {
                     if (lane.Count + txList.Count >= maxRows) break;
-                    if (_offered.Contains(tx)) continue;
+                    if (_offered.Contains(tx) || _withheld.Contains(tx)) continue;
                     var size = SizeOf(tx);
                     if (!FitsTheCut(sizeCount, size)) continue;
                     txList.Add(tx);

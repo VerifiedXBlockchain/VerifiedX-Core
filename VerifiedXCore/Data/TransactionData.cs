@@ -1020,6 +1020,9 @@ namespace VerifiedXCore.Data
                             case ProposalPrecheck.Verdict.Dead:
                                 collection.DeleteManySafe(x => x.Hash == tx.Hash);
                                 ReleasePrivateMempoolNullifiersForTx(tx.Hash); // its nullifier claims go with it
+                                MempoolEvictionUtility.NoteRemoved(tx);
+                                if (SameBlockDebitGuard.IsReserveRecover(tx) && tx.FromAddress != null)
+                                    cut.Release(tx.FromAddress); // its reserve's other transactions are candidates again
                                 continue;
                             case ProposalPrecheck.Verdict.Waits:
                                 continue;
@@ -1040,7 +1043,11 @@ namespace VerifiedXCore.Data
                             }
                         }
                         else if (sender != null && !collection.Exists(t => t.Hash == tx.Hash))
+                        {
                             CountLeftOut(sender); // failed its check and left the pool
+                            if (SameBlockDebitGuard.IsReserveRecover(tx))
+                                cut.Release(sender); // its reserve's other transactions are candidates again
+                        }
                         if (checkedCount >= MempoolSizeUtility.MaxCandidatesCheckedPerBlock)
                             yield break;
                     }

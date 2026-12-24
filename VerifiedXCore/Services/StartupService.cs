@@ -935,10 +935,12 @@ namespace VerifiedXCore.Services
                     var timeDiff = currentTime - time;
                     var minuteDiff = timeDiff / 60M;
 
+                    var removed = false;
                     if(minuteDiff > 60.0M)
                     {
                         pool.DeleteManySafe(x => x.Hash == tx.Hash);
                         memTxDeleted = true;
+                        removed = true;
                     }
 
                     // A reserve's Recover() whose recovery signature is past its ten minutes, or a CallBack() of a payment that
@@ -948,13 +950,18 @@ namespace VerifiedXCore.Services
                     {
                         // A reserve's transaction: no ordinary account's wallet balance counted it, so none is reset for it.
                         pool.DeleteManySafe(x => x.Hash == tx.Hash);
+                        removed = true;
                     }
 
                     if(tx.TransactionRating == TransactionRating.F)
                     {
                         pool.DeleteManySafe(x => x.Hash == tx.Hash);
                         memTxDeleted = true;
+                        removed = true;
                     }
+
+                    if (removed)
+                        MempoolEvictionUtility.NoteRemoved(tx); // off admission's byte total
                 }
 
                 DbContext.DB.Checkpoint();
