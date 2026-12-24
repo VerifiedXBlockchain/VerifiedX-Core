@@ -127,7 +127,7 @@ namespace VerifiedXCore.Services
         private static long _lastSendStep;
 
         /// <summary>
-        /// For one write of a send. On the way out the first write of a transaction is refused by a throw, so that its sender
+        /// For one write of a send, also of a caller that opened no <see cref="BeginSend"/> around it. On the way out the first write of a transaction is refused by a throw, so that its sender
         /// is told it was not sent and nothing of it is written; the later writes of one already begun go on. Once the stores
         /// are being closed those throw too: the sender is told that it was recorded in part. <paramref name="hash"/>: null
         /// for a write that is never the first (the balance).
@@ -137,7 +137,7 @@ namespace VerifiedXCore.Services
             lock (Gate)
             {
                 if (_sendsOver) throw new InvalidOperationException("The node is closing: the transaction was not recorded in full by this wallet.");
-                if (_sendsRefused && hash != null && !SendsBegun.Contains(hash)) throw new InvalidOperationException("The node is closing: the transaction was not sent.");
+                if (_sendsRefused && hash != null && !SendsBegun.Contains(hash) && SendOfThisFlow.Value is not { Ended: false }) throw new InvalidOperationException("The node is closing: the transaction was not sent.");
                 if (hash != null && SendsBegun.Add(hash))
                 {
                     SendsBegunInOrder.Enqueue(hash);
@@ -148,11 +148,33 @@ namespace VerifiedXCore.Services
             }
         }
 
+        private static readonly AsyncLocal<SendStep?> SendOfThisFlow = new();
+
+        /// <summary>
+        /// For the whole of a send, from before its first write (or before the notes it spends are set aside) until its last:
+        /// a <c>using</c> scope. Refused by a throw on the way out, with nothing written; one that has begun is waited for, and
+        /// all its writes go on, in whatever order they come. Within another it is part of that one.
+        /// </summary>
+        internal static IDisposable BeginSend()
+        {
+            lock (Gate)
+            {
+                var outer = SendOfThisFlow.Value;
+                if (_sendsRefused && outer is not { Ended: false }) throw new InvalidOperationException("The node is closing: the transaction was not sent.");
+                _sendSteps++;
+                return SendOfThisFlow.Value = new SendStep(outer);       // flows to what this caller calls, not to others
+            }
+        }
+
         private sealed class SendStep : IDisposable
         {
+            private readonly SendStep? _outer;
             private bool _ended;
+            public bool Ended => _ended;
+            public SendStep(SendStep? outer = null) => _outer = outer;
             public void Dispose()
             {
+                if (ReferenceEquals(SendOfThisFlow.Value, this)) SendOfThisFlow.Value = _outer;
                 lock (Gate)
                 {
                     if (_ended) return;

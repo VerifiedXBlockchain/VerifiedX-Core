@@ -346,6 +346,7 @@ namespace VerifiedXCore.Data
         /// </summary>
         public static async Task<string?> SubmitOwnTransaction(Transaction transaction, string balanceAddress, decimal debit)
         {
+            using var send = VerifiedXCore.Services.NodeShutdown.BeginSend();
             if (!await AddToPool(transaction, oneWaitingPerSender: true))
             {
                 var limit = MempoolEvictionUtility.SenderLimitRefusal(transaction);
@@ -365,6 +366,7 @@ namespace VerifiedXCore.Data
         /// </summary>
         public static async Task<string?> SubmitOwnRecover(Transaction transaction)
         {
+            using var send = VerifiedXCore.Services.NodeShutdown.BeginSend();
             if (!await AddToPool(transaction))
                 return "this node's mempool did not take it";
             await AddTxToWallet(transaction, true);

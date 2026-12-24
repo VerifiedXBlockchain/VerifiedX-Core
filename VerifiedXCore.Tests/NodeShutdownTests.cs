@@ -437,6 +437,94 @@ namespace VerifiedXCore.Tests
 
         // ── One exit, and a restart ─────────────────────────────────────────────────────────────
 
+        /// <summary>
+        /// A send held up between its writes for longer than the quiet time, in either order of its writes: the exit waits for
+        /// all of it, and the shutdown is clean.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task AWholeSend_IsWaitedFor_HoweverLongItPausesBetweenItsWrites(bool walletFirst)
+        {
+            await Start();
+            NodeShutdown.QuietAfterSends = TimeSpan.FromMilliseconds(50);
+            var tx = Transfer();
+            using var paused = new ManualResetEventSlim();
+            var goOn = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            Task First() => walletFirst ? TransactionData.AddTxToWallet(tx, true) : TransactionData.AddToPool(tx);
+            Task Second() => walletFirst ? TransactionData.AddToPool(tx) : TransactionData.AddTxToWallet(tx, true);
+            var sending = Task.Run(async () =>
+            {
+                using var send = NodeShutdown.BeginSend();
+                await First();
+                paused.Set();
+                await goOn.Task;
+                await Second();
+            });
+            Assert.True(paused.Wait(10_000));
+            var leaving = NodeShutdown.ExitAsync(0, "test");
+            Assert.True(SpinWait.SpinUntil(() =>
+            {
+                try { NodeShutdown.BeginSend().Dispose(); return false; }
+                catch (InvalidOperationException) { return true; }
+            }, 10_000));
+            await Task.Delay(500);
+            Assert.False(_ended.Task.IsCompleted);
+            goOn.SetResult();
+            await sending;
+            await leaving;
+            await Ended();
+            Assert.True(_markAtTheEnd);
+            bool Has(string file, string collection) => FromFiles(_filesAtTheEnd, file, db => db.GetCollection(collection).Exists(BsonExpression.Create("Hash = @0", tx.Hash)));
+            Assert.True(Has(DbContext.RSRV_DB_MEMPOOL, DbContext.RSRV_TRANSACTION_POOL));
+            Assert.True(Has(DbContext.RSRV_DB_WALLET_NAME, DbContext.RSRV_TRANSACTIONS));
+        }
+
+        /// <summary>
+        /// Read from the source: whoever sets notes aside for a send has begun that send first, in the same block, so a send
+        /// refused on the way out leaves its notes spendable.
+        /// </summary>
+        [Fact]
+        public void NotesAreSetAside_OnlyByASendThatHasBegun()
+        {
+            var callers = 0;
+            foreach (var file in Directory.GetFiles(NodeSource(), "*.cs", SearchOption.AllDirectories).Where(x => !x.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}")))
+            {
+                var lines = File.ReadAllLines(file);
+                for (var i = 0; i < lines.Length; i++)
+                {
+                    if (!lines[i].TrimStart().StartsWith("PrivacyApiHelper.MarkInputsSpentLocally(")) continue;
+                    callers++;
+                    var indent = lines[i].Length - lines[i].TrimStart().Length;
+                    var begun = false;
+                    for (var j = i - 1; j >= 0 && !begun; j--)
+                    {
+                        if (lines[j].Trim().Length > 0 && lines[j].Length - lines[j].TrimStart().Length < indent) break;   // out of the block
+                        begun = lines[j].Contains("using var send = NodeShutdown.BeginSend();");
+                    }
+                    Assert.True(begun, $"{Path.GetFileName(file)}:{i + 1} sets notes aside before its send has begun.");
+                }
+            }
+            Assert.True(callers >= 8, $"Only {callers} callers found.");
+        }
+
+        private static string NodeSource([System.Runtime.CompilerServices.CallerFilePath] string thisFile = "") =>
+            Path.Combine(Path.GetDirectoryName(Path.GetDirectoryName(thisFile))!, "VerifiedXCore");
+
+        /// <summary>The next process waits for the one that started it by its id, not by a port it may not know yet.</summary>
+        [Fact]
+        public void TheNextProcess_WaitsForTheOneThatStartedIt()
+        {
+            using var other = System.Diagnostics.Process.Start("sleep", "3")!;
+            Assert.True(NodeShutdown.WaitForTheOneBefore(other.Id, TimeSpan.FromSeconds(1)));             // another program has that id now
+            Assert.False(other.HasExited);
+            Assert.False(NodeShutdown.WaitForTheOneBefore(other.Id, TimeSpan.FromMilliseconds(200), "sleep"));   // no longer than asked
+            Assert.True(NodeShutdown.WaitForTheOneBefore(other.Id, TimeSpan.FromSeconds(30), "sleep"));
+            Assert.True(other.HasExited);
+            Assert.True(NodeShutdown.WaitForTheOneBefore(other.Id, TimeSpan.FromSeconds(1), "sleep"));    // it has ended
+            Assert.True(NodeShutdown.WaitForTheOneBefore(Environment.ProcessId, TimeSpan.FromSeconds(1)));   // never for itself
+        }
+
         [Fact]
         public async Task ARestartWhoseNextProcessCannotBeStarted_LeavesTheNodeRunning()
         {

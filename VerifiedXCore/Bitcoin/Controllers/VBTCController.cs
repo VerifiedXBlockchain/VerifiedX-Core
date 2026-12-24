@@ -3175,6 +3175,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 }
                 else
                 {
+                    using var send = NodeShutdown.BeginSend();
                     await TransactionData.AddTxToWallet(pendingTx, true);
                     // Externally-keyed xRBX senders have neither an Account nor a local
                     // ReserveAccount row — skip local balance bookkeeping entirely.
@@ -3587,6 +3588,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 if (!_pendingRawVbtcTxs.TryRemove(body.Hash, out _))
                     return JsonConvert.SerializeObject(new { Success = false, Message = $"Transaction {body.Hash} was already submitted." });
 
+                using var send = NodeShutdown.BeginSend();
                 await TransactionData.AddTxToWallet(pendingTx, true);
                 await AccountData.UpdateLocalBalance(pendingTx.FromAddress, pendingTx.Fee + pendingTx.Amount);
                 await TransactionData.AddToPool(pendingTx);
@@ -3750,6 +3752,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 if (!_pendingRawVbtcTxs.TryRemove(body.Hash, out _))
                     return JsonConvert.SerializeObject(new { Success = false, Message = $"Transaction {body.Hash} was already submitted." });
 
+                using var send = NodeShutdown.BeginSend();
                 await TransactionData.AddTxToWallet(pendingTx, true);
                 await AccountData.UpdateLocalBalance(pendingTx.FromAddress, pendingTx.Fee + pendingTx.Amount);
                 await TransactionData.AddToPool(pendingTx);
@@ -3888,6 +3891,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 if (!_pendingRawVbtcTxs.TryRemove(body.Hash, out _))
                     return JsonConvert.SerializeObject(new { Success = false, Message = $"Transaction {body.Hash} was already submitted." });
 
+                using var send = NodeShutdown.BeginSend();
                 await TransactionData.AddTxToWallet(pendingTx, true);
                 await AccountData.UpdateLocalBalance(pendingTx.FromAddress, pendingTx.Fee + pendingTx.Amount);
                 await TransactionData.AddToPool(pendingTx);
@@ -4191,6 +4195,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 if (!_pendingRawVbtcTxs.TryRemove(body.Hash, out _))
                     return JsonConvert.SerializeObject(new { Success = false, Message = $"Transaction {body.Hash} was already submitted." });
 
+                using var send = NodeShutdown.BeginSend();
                 await TransactionData.AddTxToWallet(pendingTx, true);
                 await AccountData.UpdateLocalBalance(pendingTx.FromAddress, pendingTx.Fee + pendingTx.Amount);
                 await TransactionData.AddToPool(pendingTx);
@@ -4789,6 +4794,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 if (!_pendingRawVbtcTxs.TryRemove(body.Hash, out _))
                     return JsonConvert.SerializeObject(new { Success = false, Message = $"Transaction {body.Hash} was already submitted." });
 
+                using var send = NodeShutdown.BeginSend();
                 await TransactionData.AddTxToWallet(pendingTx, true);
                 await AccountData.UpdateLocalBalance(pendingTx.FromAddress, pendingTx.Fee + pendingTx.Amount);
                 await TransactionData.AddToPool(pendingTx);

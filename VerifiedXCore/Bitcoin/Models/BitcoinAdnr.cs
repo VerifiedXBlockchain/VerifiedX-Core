@@ -225,6 +225,7 @@ namespace VerifiedXCore.Bitcoin.Models
                     {
                         var validator = Validators.Validator.GetAll().FindOne(x => x.Address.ToLower() == adnrTx.FromAddress.ToLower());
                         ValidatorService.StopValidating(validator);
+                        using var send = NodeShutdown.BeginSend();
                         await TransactionData.AddToPool(adnrTx);
                         await TransactionData.AddTxToWallet(adnrTx, true);
                         await AccountData.UpdateLocalBalance(adnrTx.FromAddress, (adnrTx.Fee + adnrTx.Amount));
@@ -232,6 +233,7 @@ namespace VerifiedXCore.Bitcoin.Models
                     }
                     else if (account.IsValidating)
                     {
+                        using var send = NodeShutdown.BeginSend();
                         await TransactionData.AddToPool(adnrTx);
                         await TransactionData.AddTxToWallet(adnrTx, true);
                         await AccountData.UpdateLocalBalance(adnrTx.FromAddress, (adnrTx.Fee + adnrTx.Amount));
@@ -239,6 +241,7 @@ namespace VerifiedXCore.Bitcoin.Models
                     }
                     else
                     {
+                        using var send = NodeShutdown.BeginSend();
                         await TransactionData.AddToPool(adnrTx);
                         await TransactionData.AddTxToWallet(adnrTx, true);
                         await AccountData.UpdateLocalBalance(adnrTx.FromAddress, (adnrTx.Fee + adnrTx.Amount));
@@ -370,6 +373,7 @@ namespace VerifiedXCore.Bitcoin.Models
                     {
                         var validator = Validators.Validator.GetAll().FindOne(x => x.Address.ToLower() == adnrTx.FromAddress.ToLower());
                         ValidatorService.StopValidating(validator);
+                        using var send = NodeShutdown.BeginSend();
                         await TransactionData.AddToPool(adnrTx);
                         await TransactionData.AddTxToWallet(adnrTx, true);
                         await AccountData.UpdateLocalBalance(adnrTx.FromAddress, (adnrTx.Fee + adnrTx.Amount));
@@ -378,6 +382,7 @@ namespace VerifiedXCore.Bitcoin.Models
                     }
                     else if (account.IsValidating)
                     {
+                        using var send = NodeShutdown.BeginSend();
                         await TransactionData.AddToPool(adnrTx);
                         await TransactionData.AddTxToWallet(adnrTx, true);
                         await AccountData.UpdateLocalBalance(adnrTx.FromAddress, (adnrTx.Fee + adnrTx.Amount));
@@ -385,6 +390,7 @@ namespace VerifiedXCore.Bitcoin.Models
                     }
                     else
                     {
+                        using var send = NodeShutdown.BeginSend();
                         await TransactionData.AddToPool(adnrTx);
                         await TransactionData.AddTxToWallet(adnrTx, true);
                         await AccountData.UpdateLocalBalance(adnrTx.FromAddress, (adnrTx.Fee + adnrTx.Amount));
@@ -471,6 +477,7 @@ namespace VerifiedXCore.Bitcoin.Models
                     {
                         var validator = Validators.Validator.GetAll().FindOne(x => x.Address.ToLower() == adnrTx.FromAddress.ToLower());
                         ValidatorService.StopValidating(validator);
+                        using var send = NodeShutdown.BeginSend();
                         await TransactionData.AddToPool(adnrTx);
                         await TransactionData.AddTxToWallet(adnrTx, true);
                         await AccountData.UpdateLocalBalance(adnrTx.FromAddress, (adnrTx.Fee + adnrTx.Amount));
@@ -481,6 +488,7 @@ namespace VerifiedXCore.Bitcoin.Models
                     }
                     else if (account.IsValidating)
                     {
+                        using var send = NodeShutdown.BeginSend();
                         await TransactionData.AddToPool(adnrTx);
                         await TransactionData.AddTxToWallet(adnrTx, true);
                         await AccountData.UpdateLocalBalance(adnrTx.FromAddress, (adnrTx.Fee + adnrTx.Amount));
@@ -488,6 +496,7 @@ namespace VerifiedXCore.Bitcoin.Models
                     }
                     else
                     {
+                        using var send = NodeShutdown.BeginSend();
                         await TransactionData.AddToPool(adnrTx);
                         await TransactionData.AddTxToWallet(adnrTx, true);
                         await AccountData.UpdateLocalBalance(adnrTx.FromAddress, (adnrTx.Fee + adnrTx.Amount));

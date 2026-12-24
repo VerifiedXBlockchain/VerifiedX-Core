@@ -349,6 +349,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                     // Shown in the owner's wallet, and off its balance, as any transaction this wallet sends: pending until it
                     // is mined, or given up and its amount back once it is too old to be (TransactionData.UpdateWalletTXTask).
                     tx.TransactionStatus = TransactionStatus.Pending;
+                    using var send = NodeShutdown.BeginSend();
                     await TransactionData.AddTxToWallet(tx, true);
                     await AccountData.UpdateLocalBalance(tx.FromAddress, tx.Fee + tx.Amount);
                 }
