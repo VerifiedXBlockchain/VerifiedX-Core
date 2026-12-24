@@ -177,20 +177,20 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// One that has no room after the fee and names what would win a place: asked again and again where the fee that was paid is enough for
-        /// it, once more only where it is not, and the owner is told.
+        /// One that has no room after the fee, and names a higher one, is asked again like any other: others' ceremonies end there. Where none does in
+        /// time, no second fee is paid, and the owner is told the one that was named.
         /// </summary>
         [Theory]
-        [InlineData(1.00, true, 32)]
-        [InlineData(1.01, false, 3)]
-        public async Task OneThatNamesAHigherFeeThanWasPaid_IsAskedOnceMoreOnly(double names, bool done, int attempts)
+        [InlineData(30, true)]
+        [InlineData(31, false)]
+        public async Task OneThatNamesAHigherFeeThanWasPaid_IsAskedAgain_AndItsFeeToldInTheEnd(int refusals, bool done)
         {
             using var network = new Timed(5);
             var a = network.All[0].ValidatorAddress;
-            (network.NoRoomIn[a], network.Names[a]) = (Enumerable.Range(2, 30).ToArray(), (decimal)names);
+            (network.NoRoomIn[a], network.Names[a]) = (Enumerable.Range(2, refusals).ToArray(), 1.01M);
             var run = await network.Create();
             Assert.True(done == (run.Result != null), $"{run.Error} after {run.Attempts} attempts");
-            Assert.Equal((attempts, 1, done ? null : (decimal?)names), (run.Attempts, network.Paid, run.PriorityFeeThatWins));
+            Assert.Equal((32, 1, done ? null : (decimal?)1.01M), (run.Attempts, network.Paid, run.PriorityFeeThatWins));
         }
 
         /// <summary>Where every validator is needed, one that sees the fee's block many blocks after the coordinator is asked until it does.</summary>
