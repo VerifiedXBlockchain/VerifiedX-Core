@@ -705,6 +705,7 @@ namespace VerifiedXCore.Data
         public static void CloseDB()
         {
             Services.StateSnapshotService.StopRebuild(); // no background snapshot copy may read a store being closed
+            VerifiedXCore.Bitcoin.Attestation.KeptPaymentsCache.ForgetAll(); // nothing kept of the stores being closed
             using var closing = DbBackgroundWork.BeginClose(); // nor any other background work (DbBackgroundWork) while the stores are disposed
             DB.Dispose();
             DB_Mempool.Dispose();

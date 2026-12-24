@@ -120,6 +120,7 @@ namespace VerifiedXCore.Tests
         public virtual void Dispose()
         {
             try { DbContext.CloseDB(); } catch { }
+            KeptPaymentsCache.ClearForTests(); // nothing kept in memory of this test's stores
             StateWriteContext.Clear();
             BtcChainRules.OverrideForTests = null;
             BtcAttestRules.DepthOverride = null;

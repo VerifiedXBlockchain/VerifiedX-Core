@@ -494,6 +494,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         [BsonIgnore] internal bool IsMatchingView { get; set; }
         /// <summary>Node-local, never stored: of a matching view, how many outputs the payment has whole (what reading it counts).</summary>
         [BsonIgnore] internal int? WholeOutputCount { get; set; }
+        /// <summary>Node-local, never stored: of a matching view kept in memory, the key its transaction's outputs are kept under.</summary>
+        [BsonIgnore] internal string? SharedKey { get; set; }
 
         public static string IdOf(string txid, string scUID) => $"{txid}|{scUID}";
     }
@@ -521,6 +523,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         public static void EnsureIndexes(LiteDatabase db)
         {
+            KeptPaymentsCache.ForgetAll(); // a store opened: nothing kept of one before it is used for it
             db.GetCollection<AttestedHeaderRow>(Headers).EnsureIndex(x => x.LastModifiedHeight);
             var scripts = db.GetCollection<VaultDepositScriptRow>(Scripts);
             scripts.EnsureIndex(x => x.SmartContractUID);

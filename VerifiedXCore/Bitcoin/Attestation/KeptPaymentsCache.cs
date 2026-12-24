@@ -25,7 +25,6 @@ namespace VerifiedXCore.Bitcoin.Attestation
     {
         private sealed class Entry
         {
-            public LiteDatabase Db = null!;
             public long AllKeys;
             public long SeenFrom;
             public List<VaultPaymentRow> Views = new();
@@ -44,6 +43,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public const long MaxBytes = 64L << 20;
         private static readonly object Gate = new();
         private static readonly Dictionary<string, Entry> _byVault = new(StringComparer.Ordinal);
+        /// <summary>
+        /// A number of its own for each database read (held weakly): every key starts with it, so two databases of one process (tests,
+        /// a snapshot's) never share an entry or a transaction's outputs, and an entry holds no database alive.
+        /// </summary>
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<LiteDatabase, System.Runtime.CompilerServices.StrongBox<long>> _ids = new();
+        private static long _nextId;
         private static readonly Dictionary<string, Shared> _byTxid = new(StringComparer.Ordinal);
         /// <summary>The vaults least recently used first.</summary>
         private static readonly LinkedList<string> _uses = new();
@@ -76,7 +81,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 if (_byVault.TryGetValue(key, out var kept))
                 {
-                    if (ReferenceEquals(kept.Db, store) && kept.AllKeys == BtcAttestStore.AllKeysVersion && kept.SeenFrom <= seenFrom)
+                    if (kept.AllKeys == BtcAttestStore.AllKeysVersion && kept.SeenFrom <= seenFrom)
                     {
                         _uses.Remove(kept.Use);
                         _uses.AddLast(kept.Use);
@@ -103,13 +108,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
             lock (Gate)
             {
                 // Not kept when the store may have moved while it was read, or when it alone would take more than all may.
-                var bytes = EntryBytes + views.Sum(RowBytesOf) + views.Where(v => !_byTxid.ContainsKey(v.Txid)).Sum(v => OutputBytesOf(v.Outputs));
+                var bytes = EntryBytes + views.Sum(RowBytesOf) + views.Where(v => !_byTxid.ContainsKey(TxKey(store, v.Txid))).Sum(v => OutputBytesOf(v.Outputs));
                 if (bytes <= MaxBytes && allKeys == BtcAttestStore.AllKeysVersion && writes == _writes)
                 {
                     while (_bytes + bytes > MaxBytes && _uses.First is { } least) Remove(least.Value);
-                    foreach (var view in views) Share(view);
+                    foreach (var view in views) Share(store, view);
                     var rowBytes = EntryBytes + views.Sum(RowBytesOf);
-                    _byVault[key] = new Entry { Db = store, AllKeys = allKeys, SeenFrom = seenFrom, Views = views, Bytes = rowBytes, Use = _uses.AddLast(key) };
+                    _byVault[key] = new Entry { AllKeys = allKeys, SeenFrom = seenFrom, Views = views, Bytes = rowBytes, Use = _uses.AddLast(key) };
                     _bytes += rowBytes;
                 }
             }
@@ -117,23 +122,29 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>The view takes the outputs kept for its transaction, or its own become them (counted once).</summary>
-        private static void Share(VaultPaymentRow view)
+        private static void Share(LiteDatabase store, VaultPaymentRow view)
         {
-            if (!_byTxid.TryGetValue(view.Txid, out var shared))
+            var key = TxKey(store, view.Txid);
+            if (!_byTxid.TryGetValue(key, out var shared))
             {
-                _byTxid[view.Txid] = shared = new Shared { Outputs = view.Outputs, Bytes = OutputBytesOf(view.Outputs) };
+                _byTxid[key] = shared = new Shared { Outputs = view.Outputs, Bytes = OutputBytesOf(view.Outputs) };
                 _bytes += shared.Bytes;
             }
             view.Outputs = shared.Outputs;
             shared.Users++;
+            view.SharedKey = key;
         }
 
         private static void Release(VaultPaymentRow view)
         {
-            if (!_byTxid.TryGetValue(view.Txid, out var shared) || --shared.Users > 0) return;
-            _byTxid.Remove(view.Txid);
+            if (view.SharedKey is not { } key || !_byTxid.TryGetValue(key, out var shared) || --shared.Users > 0) return;
+            _byTxid.Remove(key);
             _bytes -= shared.Bytes;
         }
+
+        private static long IdOf(LiteDatabase store) => _ids.GetValue(store, _ => new System.Runtime.CompilerServices.StrongBox<long>(Interlocked.Increment(ref _nextId))).Value;
+
+        private static string TxKey(LiteDatabase store, string txid) => $"{IdOf(store)}|{txid}";
 
         /// <summary>A kept payment of the vault was written (<see cref="BtcAttestStore.SavePayment"/>): its views are read again.</summary>
         public static void NoteWritten(string? scUID, LiteDatabase? db)
@@ -148,11 +159,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
         }
 
-        /// <summary>Tests only: nothing is kept.</summary>
-        internal static void ClearForTests()
+        /// <summary>Nothing is kept: a store is opened or closed (BtcAttestStore.EnsureIndexes, DbContext.CloseDB), and in tests.</summary>
+        internal static void ForgetAll()
         {
-            lock (Gate) { _byVault.Clear(); _byTxid.Clear(); _uses.Clear(); _bytes = 0; }
+            lock (Gate) { _byVault.Clear(); _byTxid.Clear(); _uses.Clear(); _bytes = 0; _writes++; }
         }
+
+        /// <summary>Tests only: nothing is kept (<see cref="ForgetAll"/>).</summary>
+        internal static void ClearForTests() => ForgetAll();
 
         private static void Remove(string key)
         {
@@ -164,7 +178,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>The same for every spelling the store takes for one vault (its collation), as the payments are read by it.</summary>
         private static string KeyOf(LiteDatabase store, string uid) =>
-            Convert.ToBase64String(store.Collation.Culture.CompareInfo.GetSortKey(uid, store.Collation.SortOptions).KeyData);
+            IdOf(store) + "|" + Convert.ToBase64String(store.Collation.Culture.CompareInfo.GetSortKey(uid, store.Collation.SortOptions).KeyData);
 
         /// <summary>A payment as matching reads it (<see cref="KeptPaymentsCache"/>).</summary>
         internal static VaultPaymentRow ViewOf(VaultPaymentRow whole)
