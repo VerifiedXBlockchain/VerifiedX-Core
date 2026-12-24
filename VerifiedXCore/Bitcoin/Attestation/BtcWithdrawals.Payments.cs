@@ -601,6 +601,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static void ChargeSettlement(int coins, long vfxHeight, LiteDatabase? db)
         {
             var units = PinFixCharge + PinCoinWriteCharge * coins;
+            if (_chargingCloses && _pinBudget != null) { _pinBudget.Closes += units; return; } // a close matched first, settled
             if (ReportBudgeted(vfxHeight, db)) ChargeReport(vfxHeight, db, units);
             else if (MatchBudgeted(vfxHeight, db)) ChargePinWork(vfxHeight, units);
             else if (MatchCountedOutsidePass(vfxHeight, db)) _pinBudget!.Used += units;
@@ -949,7 +950,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 // in full there).
                 var seenFrom = vfxHeight - BtcAttestRules.RememberedPaymentBlocks;
                 if (!budgeted || (_chargedPayments ??= new HashSet<string>(StringComparer.Ordinal)).Add($"{seenFrom}|{row.SmartContractUID}"))
-                    ChargeMatch(row.SmartContractUID, SizeOf(kept));
+                    ChargePaymentsRead(row.SmartContractUID, SizeOf(kept));
                 ChargeMatch(row.SmartContractUID, PinMatchCharge + OpenPaymentsTo(row, kept, db));
             }
             if (!PaymentIndexOffForTests) return ClaimRememberedPaymentIndexed(row, kept, vfxHeight, db, ref figure);

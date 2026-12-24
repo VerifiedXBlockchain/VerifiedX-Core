@@ -334,6 +334,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private sealed class PinBudget
         {
             public LiteDatabase? Db; public long Height; public long Used; public long HeldRows;
+            /// <summary>From Globals.WithdrawalMatchBudgetHeight: what closing rows matched first has counted this block (<see cref="CloseAllowance"/>).</summary>
+            public long Closes;
             /// <summary>From Globals.WithdrawalMatchBudgetHeight: what matching to kept payments has counted for each vault (<see cref="ChargeMatch"/>).</summary>
             public Dictionary<string, long>? MatchByVault;
             /// <summary>
@@ -404,9 +406,43 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// Counts matching work of <paramref name="scUID"/> (from Globals.WithdrawalMatchBudgetHeight): all of it for the vault's share,
         /// and for the block's budget up to <see cref="VaultMatchShare"/>.
         /// </summary>
+        /// <summary>
+        /// From Globals.WithdrawalMatchBudgetHeight: what closing rows whose cancel (or end) is recorded may count in a block, over all
+        /// vaults, in the order their vaults' turns come (<see cref="CloseInTurn"/>, <see cref="ResolveRecorded"/>): an allowance of its own,
+        /// outside each vault's share and the block's budget, so closes never take from tries, nor tries from closes. A fifth of the
+        /// block's budget: about 119 closes of a waiting row (<see cref="CloseCharge"/> and a look-up) a block.
+        /// </summary>
+        public const int CloseAllowance = PinCoinReadBudget / 5;
+        private static long CloseAllowanceNow => (PinCoinReadBudgetForTests ?? PinCoinReadBudget) / 5;
+        /// <summary>The most one vault's read of its kept payments counts for <see cref="CloseAllowance"/> (the rest is the vault's own affair).</summary>
+        private static long CloseReadCapNow => CloseAllowanceNow / 4;
+
+        /// <summary>While set, every charge counts for <see cref="CloseAllowance"/> (a close matched first, on this thread).</summary>
+        [ThreadStatic] private static bool _chargingCloses;
+
+        /// <summary>Whether this block's allowance for closes is spent, so rows to close wait for a later block.</summary>
+        private static bool ClosesSpent(long vfxHeight, LiteDatabase? db) =>
+            _pinBudget is { } budget && budget.Height == vfxHeight && ReferenceEquals(budget.Db, db) && budget.Closes >= CloseAllowanceNow;
+
+        /// <summary>Runs <paramref name="close"/> with what it counts going to the closes' allowance.</summary>
+        private static T ChargingCloses<T>(Func<T> close)
+        {
+            var outer = _chargingCloses;
+            _chargingCloses = true;
+            try { return close(); }
+            finally { _chargingCloses = outer; }
+        }
+
+        /// <summary>Tests only: what closes counted in this block (<see cref="CloseAllowance"/>).</summary>
+        internal static long ClosesUsedForTests => _pinBudget?.Closes ?? 0;
+
+        /// <summary>A vault's read of its kept payments (<see cref="SizeOf"/>): for a close, counted up to <see cref="CloseReadCapNow"/>.</summary>
+        private static void ChargePaymentsRead(string scUID, long units) => ChargeMatch(scUID, _chargingCloses ? Math.Min(units, CloseReadCapNow) : units);
+
         private static void ChargeMatch(string scUID, long units)
         {
             if (_pinBudget == null || units <= 0) return;
+            if (_chargingCloses) { _pinBudget.Closes += units; return; }
             var byVault = _pinBudget.MatchByVault ??= new Dictionary<string, long>(StringComparer.Ordinal);
             var before = byVault.GetValueOrDefault(scUID);
             var after = before + units;
@@ -512,6 +548,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         internal static void ChargePinWork(long vfxHeight, int units)
         {
             if (_pinBudget == null || _retryReads == null || vfxHeight < Globals.CoinsInValueOrderHeight) return;
+            if (_chargingCloses) { _pinBudget.Closes += units; return; }
             _pinBudget.Used += units;
         }
 
@@ -591,15 +628,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 {
                     if (done.Contains(held.Ref)) continue;
                     BeginRowReads();
-                    // The vault's first turn its matching has room for (none once it has spent its share, the held vaults' half or the block's budget).
-                    if (toClose != null && !held.IsBridgeExit && toClose.TryGetValue(held.SmartContractUID ?? "", out var closing)
-                        && !MatchSpent(held.SmartContractUID, vfxHeight, db))
+                    // The vault's first turn while the closes' allowance has room (CloseAllowance: closes take nothing from the vault's share or
+                    // the block's budget, so its other rows are tried as before). What one turn leaves is closed at a later one.
+                    if (toClose != null && !held.IsBridgeExit && toClose.TryGetValue(held.SmartContractUID ?? "", out var closing) && !ClosesSpent(vfxHeight, db))
                     {
                         toClose.Remove(held.SmartContractUID ?? "");
                         foreach (var row in closing.Take(ClosedPerTurn))
                         {
+                            if (ClosesSpent(vfxHeight, db)) break;
                             BeginRowReads();
-                            CloseInTurn(row, vfxHeight, db);
+                            ChargingCloses(() => { CloseInTurn(row, vfxHeight, db); return true; });
                             done.Add(row.Ref);
                         }
                         if (done.Contains(held.Ref)) continue;
@@ -628,7 +666,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>
         /// A held row closed at its vault's turn (from Globals.WithdrawalMatchBudgetHeight), matched to the vault's kept payments first,
-        /// though the vault's read of them spent its share: settled when one pays it. Otherwise one whose cancel was taken is cancelled
+        /// counted for the closes' allowance (CloseAllowance), not its share: settled when one pays it. Otherwise one whose cancel was taken is cancelled
         /// and refunded in full; one past its window is no longer held, and the next block's start closes it as any row past its window
         /// (refunded, or kept while it waits for a withdrawal that pays less to stop moving). Neither is fixed on coins here.
         /// </summary>

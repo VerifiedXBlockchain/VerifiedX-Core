@@ -144,6 +144,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
               {
                 var pin = row.Pins.LastOrDefault(p => !p.Dead);
                 if (pin == null) continue;
+                if (row.CancelRequestedAtVfxHeight != null) continue; // its exit's cancel is taken: closed at its turn, never signed (BtcWithdrawals.MaySignExit)
                 // After a deep Bitcoin reorganisation a pinned transaction can spend a coin that is not there (yet):
                 // it cannot be broadcast until that coin's own transaction has confirmed again.
                 // A coin frozen on the signers' word (#171) is still signed for: broadcast, the transaction confirms if the

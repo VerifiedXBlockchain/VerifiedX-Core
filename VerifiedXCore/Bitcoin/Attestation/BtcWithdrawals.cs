@@ -201,6 +201,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 return (false, $"No Bitcoin transaction is fixed in state for this withdrawal ({row.State}); nothing may be signed for it");
             var pin = row.Pins.FirstOrDefault(p => !p.Dead && string.Equals(p.Txid, txid, StringComparison.OrdinalIgnoreCase));
             if (pin == null) return (false, "Only the Bitcoin transaction fixed in state for this withdrawal may be signed");
+            if (signingAtHeight != null && row.CancelRequestedAtVfxHeight != null)
+                return (false, "Its exit's cancel is taken: it is closed at its turn, matched to the payments Bitcoin shows first; nothing is signed for it");
             if (signingAtHeight != null && signingAtHeight.Value < pin.PinnedAtVfxHeight + BtcWithdrawalSigner.SettleBlocks)
                 return (false, $"This transaction was fixed at block {pin.PinnedAtVfxHeight}; it is signed from block {pin.PinnedAtVfxHeight + BtcWithdrawalSigner.SettleBlocks}, once the block that fixed it has settled");
             if (signingAtHeight != null && VerifiedXCore.Services.Finality.BitcoinActRefusal(pin.PinnedAtVfxHeight) is { } notFinal)
@@ -702,25 +704,29 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>
         /// A row whose cancel was taken (<see cref="VaultWithdrawalRow.CancelRequestedAtVfxHeight"/>), at its vault's turn: matched to the
         /// vault's kept payments first, so one that pays it settles it; otherwise cancelled and refunded in full. Never fixed on coins.
-        /// While its vault's matching has spent its share (or the block's budget, or the held vaults' half) it stays held for the next
-        /// block. True when it was settled.
+        /// While the block's allowance for closes is spent (<see cref="CloseAllowance"/>) it stays held for the next block. True when it
+        /// was settled.
         /// </summary>
         private static bool ResolveCancelTaken(VaultWithdrawalRow row, long vfxHeight, LiteDatabase? db)
         {
-            if (MatchHeldBack(row, vfxHeight, db))
+            // Within the closes' allowance (CloseAllowance), not the vault's share: closes never hold back the vault's other rows.
+            if (ClosesSpent(vfxHeight, db))
             {
                 NoteWaiting(row, PinBudgetWaitingReason, vfxHeight, db);
                 return false;
             }
-            VaultShortfall? figure = null;
-            if (ClaimRememberedPayment(row, vfxHeight, db, ref figure, evenIfSpent: true)) return true;
-            ChargeMatch(row.SmartContractUID, CloseCharge);
-            Close(row, VaultWithdrawalState.Cancelled, vfxHeight, db, CancelledWhy);
-            return false;
+            return ChargingCloses(() =>
+            {
+                VaultShortfall? figure = null;
+                if (ClaimRememberedPayment(row, vfxHeight, db, ref figure, evenIfSpent: true)) return true;
+                ChargeMatch(row.SmartContractUID, CloseCharge);
+                Close(row, VaultWithdrawalState.Cancelled, vfxHeight, db, CancelledWhy);
+                return false;
+            });
         }
 
         /// <summary>
-        /// What closing a waiting row counts for its vault's share (from Globals.WithdrawalMatchBudgetHeight): it writes the row, its
+        /// What closing a waiting row counts for the closes' allowance (from Globals.WithdrawalMatchBudgetHeight): it writes the row, its
         /// request and the requester's refund (no coins: a waiting row holds none), four writes of a coin's charge.
         /// </summary>
         internal const int CloseCharge = 4 * PinCoinWriteCharge;

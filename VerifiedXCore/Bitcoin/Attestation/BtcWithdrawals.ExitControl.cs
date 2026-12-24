@@ -235,6 +235,27 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static void CancelExit(VBTCBridgeBtcExitState exit, long vfxHeight, LiteDatabase? db)
         {
             var allParts = BtcAttestStore.ExitParts(exit.ExitTxHash, exit.ExitVfxHeight, db);
+            // From Globals.WithdrawalMatchBudgetHeight an exit with a part the block's budget held back has not been matched to every
+            // payment Bitcoin shows for its vaults: one may pay a part. The cancel is only taken here, on every open part (none of them
+            // is fixed on coins or signed from now on), and the exit is closed at its turn among the held rows, its waiting parts matched
+            // first (ResolveExitCancel). Until then it stands, so the burn is not refunded (BridgeBurnRefundRules.HolderCancelledRefusal).
+            if (vfxHeight >= Globals.WithdrawalMatchBudgetHeight && allParts.Any(p => p.State == VaultWithdrawalState.Waiting && HeldSince(p) != null))
+            {
+                foreach (var part in allParts.Where(p => p.State is VaultWithdrawalState.Waiting or VaultWithdrawalState.Pinned).OrderBy(p => p.Ref, StringComparer.Ordinal))
+                {
+                    part.CancelRequestedAtVfxHeight = vfxHeight;
+                    if (part.State == VaultWithdrawalState.Waiting && HeldSince(part) == null) (part.WaitingReason, part.HeldSinceVfxHeight) = (PinBudgetWaitingReason, vfxHeight);
+                    BtcAttestStore.SaveWithdrawal(part, db);
+                }
+                SCLogUtility.Log($"Bridge exit for burn {exit.BaseBurnTxHash}: its holder's cancel at block {vfxHeight} is taken; a part is held back, and the exit is closed at its turn, matched first.", "BtcWithdrawals.CancelExit()");
+                return;
+            }
+            CancelExitNow(exit, allParts, vfxHeight, db);
+        }
+
+        /// <summary>The exit's cancel applied: every part cancelled, its coins and locks back, the record failed so the burn is refunded.</summary>
+        private static void CancelExitNow(VBTCBridgeBtcExitState exit, List<VaultWithdrawalRow> allParts, long vfxHeight, LiteDatabase? db)
+        {
             foreach (var part in allParts.OrderBy(p => p.Ref, StringComparer.Ordinal))
             {
                 part.State = VaultWithdrawalState.Cancelled;
