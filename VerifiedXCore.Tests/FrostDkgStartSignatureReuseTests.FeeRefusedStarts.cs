@@ -357,6 +357,35 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A participant sends on, to a full validator, starts of an owner's attempts that the validator sat out. It could never take one of
+        /// them, and they pushed out the refused starts of the owner's that do name it: then a copy of one had the place its fee was paid for.
+        /// </summary>
+        [Fact]
+        public async Task StartsThatDoNotNameThisValidator_LeaveTheRefusedOnesThatDoKnown()
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            var owner = Signers[3];
+            using var room = new FewPlaces(owner.Address) { Paid = 0M };
+            EveryPlaceTaken();
+            var (first, sign) = NextStart(false, owner);
+            Assert.Contains(DkgPriorityFee.Marker, (await TryStart(server, StartedFrom, first)).Body);
+            Assert.Equal(HttpStatusCode.OK, (await Abort(server, AbortOf(first, sign))).Status);
+            for (var i = 0; i <= FrostSessionStorage.MaxDkgStartsAskedForFeePerLeader; i++)
+            {
+                var (without, _) = NextStart(false, owner);
+                without.ParticipantAddresses = Signers.Select(s => s.Address).Where(a => a != Globals.ValidatorAddress).ToList();
+                without.BodySignature = SignedBy(owner, FrostDkgLeaderAuth.StartMessage(FrostDkgLeaderAuth.StartBodyHash(without)));
+                checks.Now += 60_000;
+                Assert.Equal(HttpStatusCode.TooManyRequests, (await TryStart(server, ForwardedFrom, without)).Status);
+            }
+            Assert.Equal(1, FrostSessionStorage.DkgStartsAskedForFeeCount);
+            room.Paid = FrostSessionStorage.DkgPriorityFeePerPlace;
+            Assert.Contains(FrostSessionStorage.DkgStartUsedReason, (await TryStart(server, ForwardedFrom, first)).Body);
+        }
+
+        /// <summary>
         /// A creation that paid nothing has a validator's last free place, and a leader that paid takes it. The coordinator, answered "no
         /// such session", dropped that validator as one that gave no commitment, and the creation ended with its fee never sent. It asks
         /// the validator again now, is told of the fee, pays it once, and has its place.
@@ -449,8 +478,8 @@ namespace VerifiedXCore.Tests
         public enum FloodOfRefusedStarts { OneStartEach, SixtyStartsEach, FilledBefore_AndAFewAfter }
 
         /// <summary>
-        /// Leaders that hold what a ceremony's leader must, and no more, fill the room the refused starts are kept in, with one start
-        /// each or with many, after the owner's was refused or before. The owner's went: then a copy of it had the place its fee was
+        /// Leaders that hold what a ceremony's leader must, and no more, or more than the owner but not for each start, fill the room
+        /// the refused starts are kept in, with one start each or with many, after the owner's was refused or before. The owner's went: then a copy of it had the place its fee was
         /// paid for, and its next start was asked for a second fee. They push out their own, whoever sent the owner's start on, and
         /// from whichever network.
         /// </summary>
@@ -471,7 +500,8 @@ namespace VerifiedXCore.Tests
             var now = TimeUtil.GetTime();
             var flood = 0;
             var each = how == FloodOfRefusedStarts.OneStartEach ? 1 : 60;
-            void Flood(int more) { for (var i = 0; i < more; i++, flood++) FrostSessionStorage.NoteDkgStartAskedForFee(Guid.NewGuid().ToString(), now, "xFlood" + flood / each, "xFlood", FrostSessionStorage.MinDkgLeaderBalance); }
+            var holds = how == FloodOfRefusedStarts.SixtyStartsEach ? 10 * StateData.GetSpecificAccountStateTrei(owner.Address)!.Balance : FrostSessionStorage.MinDkgLeaderBalance;
+            void Flood(int more) { for (var i = 0; i < more; i++, flood++) FrostSessionStorage.NoteDkgStartAskedForFee(Guid.NewGuid().ToString(), now, "xFlood" + flood / each, "xFlood", holds); }
             if (how == FloodOfRefusedStarts.FilledBefore_AndAFewAfter) Flood(FrostSessionStorage.MaxDkgStartsAskedForFee);
 
             var refused = new List<FrostDKGStartRequest>();

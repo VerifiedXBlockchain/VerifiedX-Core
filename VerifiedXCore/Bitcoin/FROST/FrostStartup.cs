@@ -949,7 +949,9 @@ namespace VerifiedXCore.Bitcoin.FROST
                             DKGSession? dkgPlaceTaken = null;
                             void NoteRefusedForRoom(string why)
                             {
-                                if (leaderSignedStart && why != FrostSessionStorage.DkgStartUsedReason && why != FrostSessionStorage.DkgStartsOfLeaderFullReason)
+                                // Not one that does not name this validator: it is never taken here, and somebody sending such starts
+                                // on, of attempts this validator sat out, would use up the room its leader's own are kept in.
+                                if (leaderSignedStart && request.ParticipantAddresses.Contains(Globals.ValidatorAddress ?? "") && why != FrostSessionStorage.DkgStartUsedReason && why != FrostSessionStorage.DkgStartsOfLeaderFullReason)
                                     FrostSessionStorage.NoteDkgStartAskedForFee(request.SessionId, dkgNow, request.LeaderAddress, contentSigner);
                             }
                             if (dkgLeaderRefusal == FrostSessionStorage.DkgRoomFullReason && leaderSignedStart)
