@@ -950,7 +950,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                             void NoteRefusedForRoom(string why)
                             {
                                 if (leaderSignedStart && why != FrostSessionStorage.DkgStartUsedReason && why != FrostSessionStorage.DkgStartsOfLeaderFullReason)
-                                    FrostSessionStorage.NoteDkgStartAskedForFee(request.SessionId, dkgNow, request.LeaderAddress, contentSigner, dkgSource);
+                                    FrostSessionStorage.NoteDkgStartAskedForFee(request.SessionId, dkgNow, request.LeaderAddress, contentSigner);
                             }
                             if (dkgLeaderRefusal == FrostSessionStorage.DkgRoomFullReason && leaderSignedStart)
                                 dkgLeaderRefusal = FrostSessionStorage.DkgStartRefusal(DkgSessionsBesideHeld(), dkgNow, request.SessionId, request.Timestamp, request.LeaderAddress, dkgSource, request.RekeyOf, leaderSignedStart, countRoom: false, replacesHeld: replacesHeld)

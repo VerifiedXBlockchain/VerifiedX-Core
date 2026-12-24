@@ -385,28 +385,36 @@ namespace VerifiedXCore.Tests
             Assert.False(FrostMPCService.HadNoRoom(status, started: false)); // for a start it is a refusal
         }
 
+        public enum FloodOfRefusedStarts { OneStartEach, SixtyStartsEach, FilledBefore_AndAFewAfter }
+
         /// <summary>
-        /// An address costs next to nothing: leaders with one refused start each, from a few networks, filled the room the refused starts are
-        /// kept in, and the owner's went. They use up their own networks' part, also where one of them sent the owner's start on first.
+        /// Leaders that hold what a ceremony's leader must, and no more, fill the room the refused starts are kept in, with one start
+        /// each or with many, after the owner's was refused or before. The owner's went: then a copy of it had the place its fee was
+        /// paid for, and its next start was asked for a second fee. They push out their own, whoever sent the owner's start on, and
+        /// from whichever network.
         /// </summary>
         [Theory]
-        [InlineData(false, 2)]
-        [InlineData(true, 1)]
-        public async Task LeadersWithOneRefusedStartEach_LeaveTheOwnersKnown(bool sentOnFirst, int ownersRefused)
+        [InlineData(FloodOfRefusedStarts.OneStartEach, false)]
+        [InlineData(FloodOfRefusedStarts.OneStartEach, true)]
+        [InlineData(FloodOfRefusedStarts.SixtyStartsEach, false)]
+        [InlineData(FloodOfRefusedStarts.SixtyStartsEach, true)]
+        [InlineData(FloodOfRefusedStarts.FilledBefore_AndAFewAfter, true)]
+        public async Task LeadersThatHoldLittle_LeaveTheOwnersRefusedStartsKnown(FloodOfRefusedStarts how, bool sentOnFirst)
         {
             using var server = await ParticipantServer();
             using var gate = Gate(atTheHeight: true);
             using var checks = new CountedChecks();
-            var (owner, anybody) = (Signers[3], FundedKey());
+            var owner = Signers[3];
             using var room = new FewPlaces(owner.Address) { Paid = 0M };
             EveryPlaceTaken();
             var now = TimeUtil.GetTime();
             var flood = 0;
-            void Flood(int more) { for (var i = 0; i < more; i++, flood++) FrostSessionStorage.NoteDkgStartAskedForFee(Guid.NewGuid().ToString(), now, "xOne" + flood, "xOne", flood % 20 == 0 ? NetworkOf(ForwardedFrom) : $"198.51.{flood % 20}.0/24"); }
-            Flood(FrostSessionStorage.MaxDkgStartsAskedForFee);
+            var each = how == FloodOfRefusedStarts.OneStartEach ? 1 : 60;
+            void Flood(int more) { for (var i = 0; i < more; i++, flood++) FrostSessionStorage.NoteDkgStartAskedForFee(Guid.NewGuid().ToString(), now, "xFlood" + flood / each, "xFlood", FrostSessionStorage.MinDkgLeaderBalance); }
+            if (how == FloodOfRefusedStarts.FilledBefore_AndAFewAfter) Flood(FrostSessionStorage.MaxDkgStartsAskedForFee);
 
             var refused = new List<FrostDKGStartRequest>();
-            for (var i = 0; i < ownersRefused; i++)
+            for (var i = 0; i < 3; i++)
             {
                 var (start, sign) = NextStart(false, owner);
                 refused.Add(start);
@@ -414,8 +422,7 @@ namespace VerifiedXCore.Tests
                 Assert.Contains(DkgPriorityFee.Marker, (await TryStart(server, StartedFrom, start)).Body);
                 Assert.Equal(HttpStatusCode.OK, (await Abort(server, AbortOf(start, sign))).Status);
             }
-            Assert.Contains(DkgPriorityFee.Marker, (await TryStart(server, ForwardedFrom, NextStart(false, anybody).Start)).Body);
-            Flood(FrostSessionStorage.MaxDkgStartsAskedForFee + 1);
+            Flood(how == FloodOfRefusedStarts.FilledBefore_AndAFewAfter ? 250 : FrostSessionStorage.MaxDkgStartsAskedForFee + 1);
             Assert.Equal(FrostSessionStorage.MaxDkgStartsAskedForFee, FrostSessionStorage.DkgStartsAskedForFeeCount);
 
             room.Paid = FrostSessionStorage.DkgPriorityFeePerPlace;
