@@ -44,6 +44,7 @@ namespace VerifiedXCore.Tests
             Directory.CreateDirectory(_tempRoot);
             Globals.CustomPath = _tempRoot;
             Ecdsa.LibraryFailureLogged = 0;
+            Ecdsa.ForgetRightForTests();
             Ecdsa.BeforeLibraryForTests = () => Interlocked.Increment(ref _library);
             Ecdsa.BeforeOwnArithmeticForTests = () => Interlocked.Increment(ref _own);
         }
@@ -73,13 +74,23 @@ namespace VerifiedXCore.Tests
         {
             var seen = new ConcurrentBag<(string Kind, bool Accepted)>();
             var differ = new ConcurrentQueue<string>();
-            Parallel.ForEach(inputs, i =>
+            var asked = 0;
+            _library = 0;
+            // A signature found right is kept, for either form of its s. Each form has a pass of its own, and each input one turn
+            // in it, so that the library answers for every one.
+            foreach (var form in inputs.DistinctBy(i => (i.Hash, i.R, i.S, i.Key.x, i.Key.y)).ToLookup(i => i.S > N / 2))
             {
-                var own = Own(i);
-                if (Checked(i) != own) differ.Enqueue($"{i}: own arithmetic says {own}");
-                seen.Add((i.Kind, own));
-            });
+                Ecdsa.ForgetRightForTests();
+                Parallel.ForEach(form, i =>
+                {
+                    var own = Own(i);
+                    if (Checked(i) != own) differ.Enqueue($"{i}: own arithmetic says {own}");
+                    if (Curve.contains(i.Key) && i.R >= 1 && i.R < N && i.S >= 1 && i.S < N) Interlocked.Increment(ref asked);
+                    seen.Add((i.Kind, own));
+                });
+            }
             Assert.True(differ.IsEmpty, string.Join("\n", differ.Take(5)));
+            Assert.Equal(asked, _library);
             Assert.Equal(0, Ecdsa.LibraryFailureLogged);
             return seen.GroupBy(s => s.Kind).ToDictionary(g => g.Key, g => (g.Count(), g.Count(s => s.Accepted)));
         }
@@ -303,6 +314,9 @@ namespace VerifiedXCore.Tests
             var signature = SignatureService.CreateSignature("hello", key, pub);
             Assert.NotEqual("ERROR", signature);
             Assert.True(SignatureService.VerifySignature(AccountData.GetHumanAddress(pub), "hello", signature));
+            Assert.Equal((1, 0), (_library, _own)); // when it was made; it is known since
+            Ecdsa.ForgetRightForTests();
+            Assert.True(SignatureService.VerifySignature(AccountData.GetHumanAddress(pub), "hello", signature));
             Assert.Equal((2, 0), (_library, _own));
 
             Assert.NotNull(AccountData.CreateNewAccount(skipSave: true));
@@ -356,10 +370,11 @@ namespace VerifiedXCore.Tests
             }).ToArray();
         }
 
-        /// <summary>Whether the block is taken, with how many signature checks, and how many each of the two was asked for.</summary>
+        /// <summary>Whether the block is taken, with how many signature checks, and how many each of the two was asked for, on a node that has seen none of them.</summary>
         private async Task<(bool Taken, int Checks, int Library, int Own)> Take(Block block)
         {
             _library = _own = 0;
+            Ecdsa.ForgetRightForTests(); // the payments were signed here; a node they come to has not seen them
             var (taken, checks) = await CountingChecks(() => BlockValidatorService.ValidateBlock(Relayed(block), false));
             return (taken, checks, _library, _own);
         }
