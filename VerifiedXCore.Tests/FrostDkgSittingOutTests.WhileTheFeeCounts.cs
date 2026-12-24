@@ -555,7 +555,7 @@ namespace VerifiedXCore.Tests
         /// </summary>
         [Theory]
         [InlineData(1, 2, 0, "hold more. A priority fee may keep them.")]  // any of them would do
-        [InlineData(2, 2, 1, "As much as an owner can choose was paid, and counts in full no more. A priority fee may keep them. Places cost less")]  // three are needed: the two that ask, and one that gave it away
+        [InlineData(2, 2, 1, "As much as an owner can choose was paid, and does not count in full once another fee is mined. A priority fee may keep them. Places cost less")]  // three are needed: the two that ask, and one that gave it away
         [InlineData(1, 3, 1, "As much as an owner can choose was paid.")] // the one that asks is not enough, and not needed
         [InlineData(0, 3, 0, "As much as an owner can choose was paid.")]
         [InlineData(1, 1, 0, null)]

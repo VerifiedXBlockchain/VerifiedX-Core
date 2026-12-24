@@ -801,7 +801,7 @@ namespace VerifiedXCore.Bitcoin.Services
                         (feeNotPaid ? couldNotBe
                         : noneLeftForIt ? noAttemptLeft
                         : paidAlready >= DkgPriorityFee.Most || refusedTheMost ? $"As much as an owner can choose was paid. {places}"
-                        : paidTheMost ? $"As much as an owner can choose was paid, and counts in full no more. A priority fee may keep them. {places}"
+                        : paidTheMost ? $"As much as an owner can choose was paid, and does not count in full once another fee is mined. A priority fee may keep them. {places}"
                         : $"A {(aFeeCounts ? "higher " : "")}priority fee may keep them.");
             }
             LogUtility.Log($"[FROST MPC] DKG ceremony {ceremonyId} failed after {run.Attempts} attempt(s): {run.Error}", "FrostMPCService.CoordinateDKGCeremony");
