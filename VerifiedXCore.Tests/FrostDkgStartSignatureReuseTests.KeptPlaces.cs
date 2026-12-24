@@ -285,6 +285,104 @@ namespace VerifiedXCore.Tests
             await Taken(server, NextStart(true, owner).Start);
         }
 
+        /// <summary>
+        /// A leader with more starts here than one creation makes, and a validator that restarts twice: none of them is forgotten, the oldest, the
+        /// newest before the first restart and the ones since then alike.
+        /// </summary>
+        [Fact]
+        public async Task OfALeaderWithManyStarts_NoneTakesTheKeptPlace_AfterTwoRestarts()
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            var owner = Signers[3];
+            using var room = new FewPlaces(owner.Address);
+            OthersTakeEveryFreePlace();
+            var copies = new List<FrostDKGStartRequest>();
+            async Task Attempt()
+            {
+                checks.Now += 60_000;
+                var (start, sign) = NextStart(true, owner);
+                await Taken(server, start);
+                Assert.Equal(HttpStatusCode.OK, (await Abort(server, AbortOf(start, sign))).Status);
+                copies.Add(start);
+            }
+            await Attempt();
+            for (var i = 0; i < 2 * FrostMPCService.MaxDkgAttempts; i++) Assert.True(FrostSessionStorage.NoteDkgStart($"another-{i}", TimeUtil.GetTime(), owner.Address));
+            await Attempt();
+            room.Paid = 0M;
+            for (var again = 0; again < 2; again++)
+            {
+                Restart(0);
+                OthersTakeEveryFreePlace();
+                foreach (var copied in copies)
+                {
+                    checks.Now += 60_000;
+                    var (status, body) = await TryStart(server, ForwardedFrom, copied);
+                    Assert.Equal(HttpStatusCode.TooManyRequests, status);
+                    Assert.Contains(FrostSessionStorage.DkgStartUsedReason, body);
+                }
+                await Attempt();
+            }
+        }
+
+        /// <summary>With as many places kept as there can be, as many starts of each leader are saved as one creation makes, the newest, after a restart too.</summary>
+        [Fact]
+        public void WithEveryPlaceKept_TheNewestStartsOfEachLeaderAreSaved()
+        {
+            const int most = FrostMPCService.MaxDkgAttempts;
+            var now = TimeUtil.GetTime();
+            var starts = Enumerable.Range(0, most).Select(i => $"start-{i}").ToList();
+            KeptDkgPlaceStore.Save(Enumerable.Range(0, FrostSessionStorage.MAX_DKG_SESSIONS).Select(p => new KeptDkgPlaceStore.Place
+            {
+                KeptFor = $"xLeader{p}", TakenBy = $"start-{most - 1} of {p}", TakenAt = now, Starts = 1, PaidAt = now, TakenStarts = starts.Select(s => $"{s} of {p}").ToList(),
+            }).ToList());
+            Restart(0);
+            Assert.Equal(FrostSessionStorage.MAX_DKG_SESSIONS, KeptPlaces().Count());
+            Assert.True(FrostSessionStorage.NoteDkgStart("the newest", now, "xLeader7"));
+            FrostSessionStorage.NoteDkgStartAskedForFee("refused", now, "xLeader7", "xLeader7", 1M);        // written down with it
+            var saved = KeptDkgPlaceStore.Load();
+            Assert.Equal(starts.Skip(1).Select(s => $"{s} of 7").Append("the newest"), saved.Single(p => p.KeptFor == "xLeader7").TakenStarts);
+            Assert.Equal("refused", Assert.Single(saved.Single(p => p.KeptFor == "xLeader7").RefusedStarts));
+            Assert.Equal(starts.Select(s => $"{s} of 8"), saved.Single(p => p.KeptFor == "xLeader8").TakenStarts);
+        }
+
+        /// <summary>
+        /// A start refused for the fee is used for its own leader alone, after a restart too: its id, without a leader's tag, may be the one of
+        /// another leader's start, which that leader still has to make.
+        /// </summary>
+        [Fact]
+        public async Task AfterARestart_ARefusedStartIsUsedForItsOwnLeaderAlone()
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            var (payer, honest) = (Signers[3], FundedKey());
+            using var room = new FewPlaces(payer.Address);
+            OthersTakeEveryFreePlace();
+            await Taken(server, NextStart(false, payer).Start);
+            room.Paid = 0M;
+            FrostDKGStartRequest StartUnder(string id, V by)
+            {
+                var start = NextStart(false, by).Start;
+                start.SessionId = id;
+                start.LeaderSignature = SignedBy(by, $"{start.SessionId}.{start.LeaderAddress}.{start.Timestamp}");
+                start.BodySignature = SignedBy(by, FrostDkgLeaderAuth.StartMessage(FrostDkgLeaderAuth.StartBodyHash(start)));
+                return start;
+            }
+            var id = Guid.NewGuid().ToString();
+            var (theirs, underTheirId) = (StartUnder(id, honest), StartUnder(id, payer));
+            checks.Now += 60_000;
+            await RefusedForTheFee(server, underTheirId);
+            Restart(0);
+            checks.Now += 60_000;
+            var (status, body) = await TryStart(server, ForwardedFrom, underTheirId);
+            Assert.Equal(HttpStatusCode.TooManyRequests, status);
+            Assert.Contains(FrostSessionStorage.DkgStartUsedReason, body);
+            checks.Now += 60_000;
+            await Taken(server, theirs);
+        }
+
         /// <summary>A place is not kept longer for a restart: not past its ten minutes, nor where another leader that paid has it by then; nor without end, where the clock was set back.</summary>
         [Fact]
         public async Task APlaceKeptNoMore_IsNotKeptAfterARestart()

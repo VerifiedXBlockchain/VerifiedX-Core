@@ -636,16 +636,12 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             }
         }
 
-        /// <summary>The starts of this leader that this validator took or refused, the last ones first, as many as one creation makes.</summary>
-        private static List<string> LastDkgStartsOf(string leader)
+        /// <summary>The starts of this leader that this validator took, the last <paramref name="most"/>, and those it refused, each oldest first.</summary>
+        private static (List<string> Taken, List<string> Refused) LastDkgStartsOf(string leader, int most)
         {
-            const int most = VerifiedXCore.Bitcoin.Services.FrostMPCService.MaxDkgAttempts;
             lock (SeenDkgStartsGate)
-            {
-                var starts = (SeenDkgStartsByLeader.TryGetValue(leader, out var took) ? took.TakeLast(most).Select(id => (Id: id, SeenDkgStarts[id].At)) : Enumerable.Empty<(string Id, long At)>())
-                    .Concat(DkgStartsAskedForFee.TryGetValue(leader, out var refused) ? refused.Starts.Select(s => (Id: s.SessionId, s.At)) : Enumerable.Empty<(string Id, long At)>());
-                return starts.OrderByDescending(s => s.At).Select(s => s.Id).Distinct(StringComparer.Ordinal).Take(most).ToList();
-            }
+                return (SeenDkgStartsByLeader.TryGetValue(leader, out var took) ? took.TakeLast(most).ToList() : new(),
+                    DkgStartsAskedForFee.TryGetValue(leader, out var refused) ? refused.Starts.Select(s => s.SessionId).ToList() : new());
         }
 
         /// <summary>
@@ -1039,11 +1035,21 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// change, which is a start of such a leader, taken or refused, or a place given up. Called with <see cref="DkgPlaceGate"/> held: an older
         /// state is not written over a newer one.
         /// </summary>
-        private static void SaveKeptDkgPlaces() => KeptDkgPlaceStore.Save(KeptDkgPlaces.Select(p => new KeptDkgPlaceStore.Place
+        private static void SaveKeptDkgPlaces() => KeptDkgPlaceStore.Save(KeptDkgPlaces.Select(p =>
         {
-            KeptFor = p.KeptFor, TakenBy = p.TakenBy, TakenAt = p.TakenAt, Starts = p.Starts, PaidAt = p.PaidAt, SourceIp = p.SourceIp, ContentSigner = p.ContentSigner,
-            LastStarts = LastDkgStartsOf(p.KeptFor),
+            var (taken, refused) = LastDkgStartsOf(p.KeptFor, Math.Max(VerifiedXCore.Bitcoin.Services.FrostMPCService.MaxDkgAttempts, MaxSavedDkgStarts / KeptDkgPlaces.Length));
+            return new KeptDkgPlaceStore.Place
+            {
+                KeptFor = p.KeptFor, TakenBy = p.TakenBy, TakenAt = p.TakenAt, Starts = p.Starts, PaidAt = p.PaidAt, SourceIp = p.SourceIp, ContentSigner = p.ContentSigner,
+                TakenStarts = taken, RefusedStarts = refused,
+            };
         }).ToList());
+
+        /// <summary>
+        /// Most starts taken that are written down with the kept places, shared by them: every one a leader can have here
+        /// (<see cref="MaxSeenDkgStartsPerLeader"/>) for up to twelve places, and as many as one creation makes for each place of more.
+        /// </summary>
+        private const int MaxSavedDkgStarts = 12_800;
 
         /// <summary>The same, after a start of <paramref name="leader"/>: where a place is kept for it.</summary>
         private static void SavePlacesKeptFor(string leader)
@@ -1054,9 +1060,9 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
 
         /// <summary>
         /// The places kept when this validator stopped are kept on, for what is left of their time. The ceremonies that had them are gone, and so is
-        /// what was known of the starts before: those of the places' leaders are used, the ones refused for the fee among them, so a copy of
-        /// one, sent on by a participant, does not take the place from its leader's next start. Called before the first request is served; places
-        /// kept since then stand.
+        /// what was known of the starts before: those of the places' leaders are used, the ones refused for the fee among them (for their own
+        /// leader alone, as before), so a copy of one, sent on by a participant, does not take the place from its leader's next start. Called
+        /// before the first request is served; places kept since then stand.
         /// </summary>
         internal static void RestoreKeptDkgPlaces(long nowSeconds)
         {
@@ -1066,13 +1072,21 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             lock (DkgPlaceGate)
             {
                 if (KeptDkgPlaces.Length > 0) return;
+                // Before the places are: each start noted would write them down again. The last to take the place is the newest.
+                foreach (var place in saved)
+                {
+                    foreach (var start in place.TakenStarts.Append(place.TakenBy)) NoteDkgStart(start, nowSeconds, place.KeptFor);
+                    foreach (var start in place.RefusedStarts)
+                    {
+                        NoteDkgStartAskedForFee(start, nowSeconds, place.KeptFor, place.KeptFor);
+                        GiveUpDkgStartAskedForFee(start, place.KeptFor, place.KeptFor);     // used from now on, whatever the clock says
+                    }
+                }
                 KeptDkgPlaces = saved.Select(p => new KeptDkgPlace
                 {
                     KeptFor = p.KeptFor, TakenBy = p.TakenBy, TakenAt = p.TakenAt, Starts = p.Starts, PaidAt = p.PaidAt, SourceIp = p.SourceIp, ContentSigner = p.ContentSigner,
                 }).ToArray();
             }
-            foreach (var place in saved)
-                foreach (var start in place.LastStarts.Prepend(place.TakenBy).Reverse()) NoteDkgStart(start, nowSeconds, place.KeptFor);
             VerifiedXCore.Utilities.LogUtility.Log($"[FROST] {saved.Count} key ceremony place(s) are kept on after the restart, for leaders that paid the priority fee.", "FrostSessionStorage.RestoreKeptDkgPlaces");
         }
 
