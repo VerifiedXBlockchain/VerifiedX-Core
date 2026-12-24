@@ -103,12 +103,31 @@ namespace VerifiedXCore.Models.SmartContracts
 
         #region GetNewEvolveState
 
+        /// <summary>The most characters a contract may give as its state here: it is a number, within a mark.</summary>
+        private const int MaxStateChars = 64;
+
+        /// <summary>
+        /// The code <paramref name="body"/> with the text it gives as its state replaced by the one it gives after the change. Both are
+        /// whatever the code returns: where the result would be longer than a contract may be, nothing is written.
+        /// </summary>
+        private static string WithState(string body, string state, string newState)
+        {
+            if (state.Length is 0 or > MaxStateChars) throw new InvalidOperationException("The contract gives no state that can be found in its code.");
+            var length = (long)body.Length;
+            for (var at = body.IndexOf(state, StringComparison.Ordinal); at >= 0; at = body.IndexOf(state, at + state.Length, StringComparison.Ordinal))
+                length += newState.Length - state.Length;
+            if (length > LedgerIntegrityRules.MaxContractBodyChars)
+                throw new InvalidOperationException("The contract's new state makes it longer than a contract may be.");
+            return body.Replace(state, newState);
+        }
+
         public static async Task<(bool, string)> GetNewEvolveState(string scText)
         {
             var byteArrayFromBase64 = scText.FromBase64ToByteArray();
             var decompressedByteArray = SmartContractUtility.Decompress(byteArrayFromBase64);
             var textFromByte = Encoding.Unicode.GetString(decompressedByteArray);
 
+            using var budget = VerifiedXCore.Trillium.ContractReadBudget.Begin(); // the contract's code, within one read's budget
             var repl = new TrilliumRepl();
             repl.Run("#reset");
             repl.Run(textFromByte);
@@ -134,7 +153,7 @@ namespace VerifiedXCore.Models.SmartContracts
                             }
                             var newEvolveState = repl.Run(@"GetCurrentEvolveState()").Value.ToString();
 
-                            var newSCData = textFromByte.Replace(evolveState, newEvolveState);
+                            var newSCData = WithState(textFromByte, evolveState, newEvolveState);
 
                             return (true, newSCData);
                         }
@@ -157,6 +176,7 @@ namespace VerifiedXCore.Models.SmartContracts
             var decompressedByteArray = SmartContractUtility.Decompress(byteArrayFromBase64);
             var textFromByte = Encoding.Unicode.GetString(decompressedByteArray);
 
+            using var budget = VerifiedXCore.Trillium.ContractReadBudget.Begin(); // the contract's code, within one read's budget
             var repl = new TrilliumRepl();
             repl.Run("#reset");
             repl.Run(textFromByte);
@@ -181,7 +201,7 @@ namespace VerifiedXCore.Models.SmartContracts
                             }
                             var newEvolveState = repl.Run(@"GetCurrentEvolveState()").Value.ToString();
 
-                            var newSCData = textFromByte.Replace(evolveState, newEvolveState);
+                            var newSCData = WithState(textFromByte, evolveState, newEvolveState);
 
                             return (true, newSCData);
                         }
@@ -205,6 +225,7 @@ namespace VerifiedXCore.Models.SmartContracts
             var decompressedByteArray = SmartContractUtility.Decompress(byteArrayFromBase64);
             var textFromByte = Encoding.Unicode.GetString(decompressedByteArray);
 
+            using var budget = VerifiedXCore.Trillium.ContractReadBudget.Begin(); // the contract's code, within one read's budget
             var repl = new TrilliumRepl();
             repl.Run("#reset");
             repl.Run(textFromByte);
@@ -229,7 +250,7 @@ namespace VerifiedXCore.Models.SmartContracts
                             }
                             var newEvolveState = repl.Run(@"GetCurrentEvolveState()").Value.ToString();
 
-                            var newSCData = textFromByte.Replace(evolveState, newEvolveState);
+                            var newSCData = WithState(textFromByte, evolveState, newEvolveState);
 
                             return (true, newSCData);
                         }

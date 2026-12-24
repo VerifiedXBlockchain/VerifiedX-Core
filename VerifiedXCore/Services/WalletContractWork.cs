@@ -193,11 +193,11 @@ namespace VerifiedXCore.Services
                         missing.Add(uid);
                         // Sent here by a reserve account and not final yet: the state's owner is still the sender.
                         if (state.NextOwner == address)
-                            SmartContractMain.SmartContractData.SaveSmartContract(AccountData.ReadForRestore(state.ContractData), null);
+                            SmartContractMain.SmartContractData.SaveSmartContract(AccountData.ReadForRestore(state.SmartContractUID, state.ContractData), null);
                     }
                     else if (held.Features?.Exists(f => f.FeatureName == FeatureName.Evolving) == true)
                     {
-                        held.Features = AccountData.ReadForRestore(state.ContractData).Features;
+                        held.Features = AccountData.ReadForRestore(state.SmartContractUID, state.ContractData).Features;
                         SmartContractMain.SmartContractData.UpdateSmartContract(held);
                     }
                 }
@@ -226,7 +226,7 @@ namespace VerifiedXCore.Services
                 if (VBTCContractV2.GetContract(uid) != null || VBTCContractV2.HasLocalClaim(uid) != true) return;
                 if (SmartContractStateTrei.GetSmartContractHeader(uid) is not { } state) return;
                 var held = SmartContractMain.SmartContractData.GetSmartContract(uid);
-                var contract = held ?? AccountData.ReadForRestore(state.ContractData);
+                var contract = held ?? AccountData.ReadForRestore(state.SmartContractUID, state.ContractData);
                 if (contract?.Features?.Exists(f => f.FeatureName == FeatureName.TokenizationV2) == true)
                 {
                     // Filled from the vault as the chain has it, not from this wallet's copy (held), which can be of another

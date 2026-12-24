@@ -160,6 +160,34 @@ namespace VerifiedXCore.Tests
             Assert.True((await TransactionValidatorService.VerifyTX(Call("Burn()", TransactionType.NFT_BURN, uid, null, owner, owner.Address))).Item1);
         }
 
+        /// <summary>
+        /// Code is judged without an object for each of its lines, and code of too many tokens is told without one for each of those: what
+        /// that takes in memory does not grow with them.
+        /// </summary>
+        [Theory]
+        [InlineData("\n", "Smart contract body UID does not match")]
+        [InlineData(" a", "Contract code is too large: more than 65536 tokens.")]
+        public async Task AMintOfAMillionLineBreaksOrTokens_IsJudgedInLittleMemory(string unit, string refusal)
+        {
+            await Start();
+            var minter = Casters[0];
+            VfxTx Of(string more) => Mint(NewUid(), Pack(NEW29_ContractCodeTests.Source(Plain(NewUid(), minter)) + more), minter);
+            async Task<long> Allocated(VfxTx tx, string said)
+            {
+                var before = GC.GetTotalAllocatedBytes(precise: true);
+                var (ok, why) = await TransactionValidatorService.VerifyTX(tx);
+                var allocated = GC.GetTotalAllocatedBytes(precise: true) - before;
+                Assert.False(ok);
+                Assert.StartsWith(said, why);
+                return allocated;
+            }
+            await Allocated(Of(""), "Smart contract body UID does not match"); // compiled before it is measured
+            var characters = 1_000_000L;
+            var plain = await Allocated(Of(new string(' ', (int)characters)), "Smart contract body UID does not match");
+            var many = await Allocated(Of(string.Concat(Enumerable.Repeat(unit, (int)characters / unit.Length))), refusal);
+            Assert.True(many < plain + 12 * characters, $"{many} bytes, {plain} for as many spaces");
+        }
+
         /// <summary>A stored body whose read fails is read twice and then not again for a while, by every rule and for every call that names it; a block reads it for itself.</summary>
         [Fact]
         public async Task AStoredBodyWhoseReadFails_IsNotReadAgainForEachRefusedCall()
@@ -786,6 +814,35 @@ namespace VerifiedXCore.Tests
             Assert.False(ok);
             Assert.Contains(refusal, why);
             Assert.True(ContractAdmissionReads.UnitsOf(sender.Address) >= LedgerIntegrityRules.CarriedBodyReads * LedgerIntegrityRules.MaxContractCompileWork, $"{ContractAdmissionReads.UnitsOf(sender.Address)}");
+        }
+
+        /// <summary>
+        /// A mint refused for what its code says has the code run once, and not to its end where it returns more text than a read may
+        /// count: the place it is read in is free again as soon. All it can have taken counts for its sender.
+        /// </summary>
+        [Theory]
+        [InlineData(2, false)]
+        [InlineData(120, true)]
+        public async Task AMintRefusedForItsMinter_HasItsCodeRunOnce_AndTheTextItReturnsUsesUpItsSendersAllowance(int royalties, bool stopped)
+        {
+            await Start();
+            V sender = Casters[0], named = Casters[1];
+            async Task<(string Why, long Used)> Refused(int characters)
+            {
+                ContractAdmissionReads.Forget();
+                var uid = NewUid();
+                var mint = Mint(uid, ContractTextReadCountTests.ReturningText(uid, named.Address, string.Join(":", Enumerable.Repeat("1", royalties)), characters), sender);
+                var reads = CountReads();
+                var (ok, why) = await TransactionValidatorService.VerifyTX(mint);
+                Assert.False(ok);
+                Assert.Equal(1, Assert.Single(reads).Value);
+                return (why, ContractAdmissionReads.UnitsOf(sender.Address));
+            }
+            var (small, large) = (await Refused(10), await Refused(1_000_000));
+            Assert.DoesNotContain("counts more than", small.Why);
+            Assert.Equal(stopped, large.Why.Contains("counts more than"));
+            var returned = Math.Min(royalties * 1_000_000L, 4 * ContractReadBudget.MaxUnits);
+            Assert.True(large.Used - (stopped ? 0 : small.Used) >= LedgerIntegrityRules.CarriedBodyReads * returned / 4, $"{large} against {small}");
         }
 
         /// <summary>

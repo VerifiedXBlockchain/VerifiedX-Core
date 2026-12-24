@@ -1,15 +1,16 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 
 namespace VerifiedXCore.Trillium
 {
     /// <summary>
-    /// The read work of the contract bodies transactions carry, summed while open on a flow: what the contract-body rule's
-    /// own budget (LedgerIntegrityRules.ContractBodyAllowed) counted for each transaction, in units of compile work, call
-    /// work and steps (<see cref="UnitsOf"/>). Those reads keep nothing between them, and run in the same order on every
-    /// node with the same binary, so the sum is the same on every node; reads of stored bodies, which caches make cheap
-    /// on one node and not on another, are not counted. Nested scopes add to the outer one too.
+    /// The read work of contract code, summed while open on a flow: what the contract-body rule's own budget
+    /// (LedgerIntegrityRules.ContractBodyAllowed) counted for the bodies each transaction carries, in units of compile work,
+    /// call work and steps (<see cref="UnitsOf"/>), and the stored bodies its judgment reads (LedgerIntegrityRules.CountStoredRead),
+    /// an answer kept from an earlier read counting as that read did: so the sum is the same on every node with the same binary.
+    /// Nested scopes add to the outer one too.
     /// </summary>
     public sealed class ContractReadWork : IDisposable
     {
@@ -42,10 +43,21 @@ namespace VerifiedXCore.Trillium
         /// <summary>The checks whose read failed in one judgement at admission (<see cref="BeginAdmission"/>): that is their answer for the rest of it.</summary>
         private HashSet<string>? _failedChecks;
 
+        /// <summary>
+        /// What the contract-body rule read of a body a transaction carries, or <paramref name="Why"/> its code cannot be read, as of the
+        /// block time and chain height it was read at.
+        /// </summary>
+        internal sealed record CarriedRead(Models.SmartContracts.SmartContractMain? Read, string? Why, long? Time, long Height);
+
+        /// <summary>A block's scope, or one judgement's at admission: the reads of the bodies its transactions carry, by digest (<see cref="KeepCarried"/>).</summary>
+        private Dictionary<string, CarriedRead>? _carried;
+
         private ContractReadWork(ContractReadWork? outer, bool block)
         {
             _outer = outer;
-            if (block) _answers = new Dictionary<string, object?>(StringComparer.Ordinal);
+            if (!block) return;
+            _answers = new Dictionary<string, object?>(StringComparer.Ordinal);
+            _carried = new(StringComparer.Ordinal);
         }
 
         private volatile bool _disposed;
@@ -81,6 +93,7 @@ namespace VerifiedXCore.Trillium
         {
             var work = Open(block: false);
             work._failedChecks = new HashSet<string>(StringComparer.Ordinal);
+            work._carried = new(StringComparer.Ordinal);
             return work;
         }
 
@@ -151,12 +164,41 @@ namespace VerifiedXCore.Trillium
             lock (block._answers!) return block._answers.TryGetValue(key, out answer);
         }
 
+        /// <summary>
+        /// Keeps the read of the carried body with digest <paramref name="key"/> for the block, or the judgement at admission, open on this
+        /// flow (and for the block a producer is making, <see cref="CraftReads"/>): the creation rules and the apply take it (<see cref="Carried"/>), where each read the body again. With neither open,
+        /// nothing is kept.
+        /// </summary>
+        internal static void KeepCarried(string key, CarriedRead read)
+        {
+            CraftReads.KeepCarried(key, read);
+            var within = new List<ContractReadWork>();
+            for (var work = Live; work != null; work = work._outer)
+            {
+                if (work._disposed) continue;
+                if (work._carried == null) { within.Add(work); continue; }
+                lock (work._carried) work._carried[key] = read;
+                foreach (var inner in within) (inner._firstReads ??= new List<string>()).Add(key); // forgotten with its transaction (GiveBackBodies)
+                return;
+            }
+        }
+
+        /// <summary>The read <see cref="KeepCarried"/> keeps on this flow of the carried body with digest <paramref name="key"/>; null for none.</summary>
+        internal static CarriedRead? Carried(string key)
+        {
+            for (var work = Live; work != null; work = work._outer)
+                if (!work._disposed && work._carried != null)
+                    lock (work._carried) return work._carried.GetValueOrDefault(key) ?? CraftReads.Carried(key);
+            return null;
+        }
+
         /// <summary>Whether the block scope open on this flow has read and counted the stored read <paramref name="key"/>.</summary>
         internal static bool IsCounted(string key) => TryAnswered(key, out _);
 
         /// <summary>
         /// The transaction this scope summed is not taken into the block: the stored reads it was the first to count, and their
         /// answers, are no longer the block's, so the next transaction that reads one reads and counts it, as block validation will.
+        /// What was kept of the bodies it carries goes with them.
         /// </summary>
         public void GiveBackBodies()
         {
@@ -168,6 +210,8 @@ namespace VerifiedXCore.Trillium
                 if (work._answers == null) continue;
                 lock (work._answers)
                     foreach (var key in first) work._answers.Remove(key);
+                lock (work._carried!)
+                    foreach (var key in first) work._carried.Remove(key);
                 return;
             }
         }
@@ -186,18 +230,21 @@ namespace VerifiedXCore.Trillium
 
         /// <summary>
         /// What the length of a body costs its read, as units, on top of its compile work: <see cref="EachBodyUnits"/>, one for
-        /// every eight characters and one for every line-break character (the parser keeps a record of each line). Counted from
-        /// the text alone. A million line breaks take about a tenth of a second a read, a million spaces a hundredth.
+        /// every eight characters, one for every line-break character, and one for every two
+        /// signs (each can be a token, also where the parser then gives up on them). Counted from
+        /// the text alone.
         /// </summary>
         internal static long TextUnits(string text)
         {
             var units = EachBodyUnits + text.Length / 8L;
+            var signs = 0L;
             foreach (var c in text)
                 if (c == '\n' || c == '\r') units++;
-            return units;
+                else if (c > ' ' && c < 127 && !char.IsLetterOrDigit(c)) signs++;
+            return units + signs / 2;
         }
 
-        /// <summary>What the syntax errors of a body cost its read, as units: two for each, as each keeps a message.</summary>
+        /// <summary>What the syntax errors of a body cost its read, as units: two for each, as each makes a message.</summary>
         internal static long SyntaxErrorUnits(int errors) => 2L * errors;
 
         /// <summary>
@@ -209,6 +256,24 @@ namespace VerifiedXCore.Trillium
         /// </summary>
         internal static long UnpackUnits(byte[]? packed, long most) =>
             EachBodyUnits + (packed is { Length: > 2 } && packed[0] == 0x1f && packed[1] == 0x8b ? Math.Min(most, packed.Length * 1_032L) / 128 : 0);
+
+        /// <summary>
+        /// The characters of text in what a run returned: a text, or the texts of what a built-in makes (properties, a token's
+        /// details, voting rules), which the node reads or writes out one by one.
+        /// </summary>
+        internal static long TextOf(object? value)
+        {
+            switch (value)
+            {
+                case null: return 0;
+                case string text: return text.Length;
+                case Dictionary<string, string> texts: return texts.Sum(t => (long)(t.Key?.Length ?? 0) + (t.Value?.Length ?? 0));
+                case System.Collections.IEnumerable items: return items.Cast<object?>().Sum(TextOf);
+            }
+            if (value.GetType().IsValueType) return 0;
+            return value.GetType().GetProperties().Where(p => p.GetIndexParameters().Length == 0 && (p.PropertyType == typeof(string) || p.PropertyType == typeof(object)))
+                .Sum(p => (long)((p.GetValue(value) as string)?.Length ?? 0));
+        }
 
         /// <summary>Adds a transaction's units to every scope open on this flow.</summary>
         internal static void Note(long units)
@@ -243,20 +308,24 @@ namespace VerifiedXCore.Trillium
 
     /// <summary>
     /// What one read of a contract body spent, as units: <paramref name="Run"/> is its compile work, calls and steps
-    /// (<see cref="ContractReadWork.UnitsOf"/>), <paramref name="Text"/> the length of the code and of the text its runs worked
-    /// through (<see cref="ContractReadWork.TextUnits"/>). Kept apart because the second counts only where the rule for it holds
+    /// (<see cref="ContractReadWork.UnitsOf"/>), <paramref name="Text"/> the length of the code, of the text its runs worked
+    /// through and of the text they returned, which the node works through (<see cref="ContractReadWork.TextUnits"/>). Kept apart because the second counts only where the rule for it holds
     /// (Globals.ContractTextReadCountHeight), and a read's units are kept with its answer across that height.
+    /// <paramref name="PastLimit"/>: the read finished in a block below that height, where one judged from it is stopped
+    /// (<see cref="ContractReadBudget.PastLimit"/>), so its answer is taken again only below that height: a node that took it above would
+    /// accept what another is refused.
     /// </summary>
-    internal readonly record struct ContractReadUnits(long Run, long Text)
+    internal readonly record struct ContractReadUnits(long Run, long Text, bool PastLimit = false)
     {
         /// <summary>
         /// What a read's budget counted, with <paramref name="bodyText"/> units for the length of the code. The text the runs
-        /// worked through counts one unit for every 64 characters: joining and comparing text is what a run does fastest.
+        /// worked through counts one unit for every 64 characters: joining and comparing text is what a run does fastest. What the
+        /// node, or a built-in, does with a text character by character counts more (<see cref="ContractReadBudget.OtherUnits"/>).
         /// </summary>
         public static ContractReadUnits Of(ContractReadBudget budget, long bodyText)
         {
             var spent = budget.Spent;
-            return new(ContractReadWork.UnitsOf(spent.CompileWork, spent.CallWork, spent.Steps), ContractReadWork.Add(bodyText, spent.TextWork / 64));
+            return new(ContractReadWork.UnitsOf(spent.CompileWork, spent.CallWork, spent.Steps), ContractReadWork.Add(ContractReadWork.Add(bodyText, spent.TextWork / 64), budget.OtherUnits), budget.PastLimit);
         }
 
         /// <summary>The units that count: both parts, or the runs alone where text does not count.</summary>
