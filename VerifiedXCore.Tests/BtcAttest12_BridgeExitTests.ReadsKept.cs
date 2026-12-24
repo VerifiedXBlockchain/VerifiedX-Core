@@ -157,16 +157,20 @@ namespace VerifiedXCore.Tests
                 Assert.All(vaults, v => Assert.Equal(VaultWithdrawalState.Waiting, Part(burn, v.Uid).State));
                 while (!IsLook(Tip + 1)) await Apply(Tip + 1);
 
-                // A budget that matching one part (4 + its payments, read and to the address) spends.
-                BtcWithdrawals.PinCoinReadBudgetForTests = payments;
+                // The block's budget one unit short of spent when the exit is tried: matching its first part spends it, so its second
+                // part is matched only because the exit is tried in full.
+                const int budget = 10_000;
+                BtcWithdrawals.PinCoinReadBudgetForTests = budget;
+                BtcWithdrawals.PinBudgetStartsUsedForTests = budget - 1;
                 var matched = BtcWithdrawals.ClaimsMatchedForTests;
                 await Apply(Tip + 1); // the 30th block: every waiting exit part is tried
                 Assert.True(BtcWithdrawals.ClaimsMatchedForTests - matched >= 2, $"{BtcWithdrawals.ClaimsMatchedForTests - matched} part(s) matched");
-                Assert.True(BtcWithdrawals.PinBudgetUsedForTests > payments, "the budget was not spent by the first part");
+                Assert.True(BtcWithdrawals.PinBudgetUsedForTests >= budget, "the budget was not spent by the first part");
             }
             finally
             {
                 (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.WithdrawalMatchBudgetHeight, Globals.VreeActivationHeight, Globals.DepthAtCreditHeight, BtcWithdrawals.PinCoinReadBudgetForTests) = prior;
+                BtcWithdrawals.PinBudgetStartsUsedForTests = null;
             }
         }
     }

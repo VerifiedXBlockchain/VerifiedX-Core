@@ -715,6 +715,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             if (vault == null)
             {
+                Interlocked.Increment(ref _withdrawalWrites); // a wipe, a restore, a rollback: the withdrawal rows too may have changed
                 Interlocked.Increment(ref _allKeysVersion); // before the per-vault counts are let go: a reader that saw them sees this moved
                 _keysVersionOf.Clear();
             }
@@ -1057,8 +1058,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// the share it would be fixed with, as a retry that could not fix it saves it; no read kept by a retry pass reads a
         /// waiting row, so <see cref="WritesVersion"/> does not move for it.
         /// </summary>
+        /// <summary>
+        /// Moves on with every withdrawal row written, a waiting reason alone included (unlike <see cref="WritesVersion"/>): a list of
+        /// rows read while it has not moved is what a read now would give. Node-local; never stored.
+        /// </summary>
+        public static long WithdrawalWritesVersion => Interlocked.Read(ref _withdrawalWrites);
+        private static long _withdrawalWrites;
+
         public static void SaveWithdrawal(VaultWithdrawalRow row, LiteDatabase? db, bool reasonOnly)
         {
+            Interlocked.Increment(ref _withdrawalWrites);
             if (!reasonOnly) BtcWithdrawals.DropNote(row.Ref);
             if (row.State != VaultWithdrawalState.Waiting) row.HeldSinceVfxHeight = null; // held only while waiting (set from Globals.WithdrawalMatchBudgetHeight)
             // No figure of a vault's held coins reads a withdrawal row (HeldCoinsVersion).
@@ -1085,6 +1094,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         internal static void SaveWaitingReasons(IReadOnlyCollection<VaultWithdrawalRow> rows, LiteDatabase? db)
         {
+            Interlocked.Increment(ref _withdrawalWrites);
             foreach (var row in rows) row.LastModifiedHeight = StateWriteContext.StampHeight;
             (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals).Update(rows);
             BtcWithdrawals.NoteRowsWritten(); // the open rows a report being applied keeps are read again
@@ -1157,7 +1167,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// The waiting withdrawals the coin-read budget held back, read through <see cref="PinBudgetHeldIndexExpression"/>:
         /// no other row is loaded. The same rows whether or not this node's index exists.
         /// </summary>
-        public static List<VaultWithdrawalRow> WithdrawalsHeldByPinBudget(LiteDatabase? db = null) =>
+        /// <summary>Tests only: how many times the rows held back by the budget were read.</summary>
+        internal static long HeldReadsForTests => Interlocked.Read(ref _heldReads);
+        private static long _heldReads;
+
+        public static List<VaultWithdrawalRow> WithdrawalsHeldByPinBudget(LiteDatabase? db = null)
+        {
+            Interlocked.Increment(ref _heldReads);
+            return HeldByPinBudget(db);
+        }
+
+        private static List<VaultWithdrawalRow> HeldByPinBudget(LiteDatabase? db) =>
             (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals).Find(DbQuery.EQ(PinBudgetHeldIndexExpression, "held"))
                 .Where(x => x.State == VaultWithdrawalState.Waiting && x.WaitingReason == BtcWithdrawals.PinBudgetWaitingReason)
                 .GroupBy(x => x.Ref, StringComparer.Ordinal).Select(g => g.First())

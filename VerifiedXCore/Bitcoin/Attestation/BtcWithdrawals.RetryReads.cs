@@ -344,6 +344,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public long HeldVaultsMatch;
             /// <summary>Of the held vaults, whether each has kept payments to match (<see cref="HeldVaultsSpent"/>), once a block.</summary>
             public Dictionary<string, bool>? HeldVaultHasPayments;
+            /// <summary>The held rows the block's start read (<see cref="NoteHeldVaults"/>), and the withdrawal writes then.</summary>
+            public List<VaultWithdrawalRow>? HeldRead;
+            public long HeldReadAt;
         }
 
         /// <summary>
@@ -356,10 +359,31 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static void NoteHeldVaults(long vfxHeight, LiteDatabase? db)
         {
             if (_pinBudget == null || vfxHeight < Globals.WithdrawalMatchBudgetHeight) return;
-            _pinBudget.HeldVaults = BtcAttestStore.WithdrawalsHeldByPinBudget(db)
+            var held = BtcAttestStore.WithdrawalsHeldByPinBudget(db);
+            _pinBudget.HeldVaults = held
                 .Where(w => HeldSince(w) is { } since && since < vfxHeight && !string.IsNullOrEmpty(w.SmartContractUID))
                 .Select(w => w.SmartContractUID).ToHashSet(StringComparer.Ordinal);
+            // Kept for the block's retry of them (RetryHeldByPinBudget), as long as no withdrawal row is written in between.
+            (_pinBudget.HeldRead, _pinBudget.HeldReadAt) = (held, BtcAttestStore.WithdrawalWritesVersion);
         }
+
+        /// <summary>
+        /// The rows held back by the budget (<see cref="BtcAttestStore.WithdrawalsHeldByPinBudget"/>): those the block's start read for
+        /// <see cref="NoteHeldVaults"/> when no withdrawal row was written since, else read again. The same rows either way.
+        /// </summary>
+        private static List<VaultWithdrawalRow> HeldRows(long vfxHeight, LiteDatabase? db)
+        {
+            if (_pinBudget is { HeldRead: { } read } budget && budget.Height == vfxHeight && ReferenceEquals(budget.Db, db)
+                && budget.HeldReadAt == BtcAttestStore.WithdrawalWritesVersion && !HeldReadOffForTests)
+            {
+                budget.HeldRead = null; // used once
+                return read;
+            }
+            return BtcAttestStore.WithdrawalsHeldByPinBudget(db);
+        }
+
+        /// <summary>Tests only: the block's retry of held rows reads them again, as before.</summary>
+        internal static bool HeldReadOffForTests;
 
         /// <summary>The most the matching of vaults with rows held from an earlier block counts together: half of the block's budget.</summary>
         private static long HeldVaultsMatchShareNow => (PinCoinReadBudgetForTests ?? PinCoinReadBudget) / 2;
@@ -432,7 +456,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>At a block's start: the block's budget, from Globals.VaultPinBudgetHeight; none below it.</summary>
         private static void OpenPinBudget(long vfxHeight, LiteDatabase? db) =>
-            _pinBudget = vfxHeight >= Globals.VaultPinBudgetHeight ? new PinBudget { Db = db, Height = vfxHeight } : null;
+            _pinBudget = vfxHeight >= Globals.VaultPinBudgetHeight ? new PinBudget { Db = db, Height = vfxHeight, Used = PinBudgetStartsUsedForTests ?? 0 } : null;
+
+        /// <summary>Tests only: what a block's budget has counted when it opens (work done before the try a test looks at).</summary>
+        internal static int? PinBudgetStartsUsedForTests;
 
         /// <summary>Whether this block's budget is spent, so a withdrawal is not tried now.</summary>
         private static bool PinBudgetSpent(long vfxHeight, LiteDatabase? db) =>
@@ -553,7 +580,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (_pinBudget == null || vfxHeight % BtcAttestRules.TakeRetryBlocks == 0) return; // that block retries every waiting row
             var exitsToo = vfxHeight >= Globals.CoinsInValueOrderHeight;
             using (RetryReadsOnce(db))
-                foreach (var held in HeldInTurn(BtcAttestStore.WithdrawalsHeldByPinBudget(db).Where(w => !w.IsBridgeExit || exitsToo), vfxHeight))
+                foreach (var held in HeldInTurn(HeldRows(vfxHeight, db).Where(w => !w.IsBridgeExit || exitsToo), vfxHeight))
                 {
                     BeginRowReads();
                     if (!held.IsBridgeExit && PinBudgetSpent(vfxHeight, db))

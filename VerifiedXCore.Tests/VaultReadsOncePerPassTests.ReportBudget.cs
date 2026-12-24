@@ -406,9 +406,13 @@ namespace VerifiedXCore.Tests
             await MineAndReport(tx);
             reads = BtcAttestStore.WithdrawalReadsForTests - reads;
             var row = Row(big, vault.Uid);
-            var outcome = $"{row.State}|{row.SettledTxid == tx.GetHash().ToString()}|" + string.Join(",", holders.Select(h => Row(h, vault.Uid).State))
-                + "|" + string.Join(",", coins.Select(c => BtcAttestStore.Coin(c.Outpoint)!).Select(c => $"{c.Status}:{c.PinnedToRef}:{string.Join("+", c.AlsoPinnedTo ?? new List<string>())}")
-                    .Select(t => t.Replace(row.Ref, "R")));
+            // Every row and coin, with each withdrawal named by its place (the settled one as R): two runs have other references.
+            var names = holders.Select((h, i) => (Row(h, vault.Uid).Ref, $"H{i}")).Append((row.Ref, "R")).ToDictionary(x => x.Item1, x => x.Item2, StringComparer.Ordinal);
+            string Name(string? reference) => reference == null ? "-" : names.TryGetValue(reference, out var name) ? name : "?";
+            string Of(VaultWithdrawalRow r) => $"{r.State}|{r.SettledTxid == tx.GetHash().ToString()}|{System.Text.RegularExpressions.Regex.Replace(r.WaitingReason ?? "", "[0-9a-f]{64}(:[0-9]+)?", "#")}|{r.ShortfallShareSats}|{r.Pins.Count}|{string.Join("/", r.Pins.Select(p => $"{p.Dead}:{p.Inputs.Count}"))}";
+            var outcome = Of(row) + "\n" + string.Join("\n", holders.Select(h => Of(Row(h, vault.Uid))))
+                + "\n" + string.Join(",", coins.Select(c => BtcAttestStore.Coin(c.Outpoint)!).Select(c => $"{c.Status}:{Name(c.PinnedToRef)}:{string.Join("+", (c.AlsoPinnedTo ?? new List<string>()).Select(Name))}"))
+                + $"\ntotals {BtcAttestStore.Total(vault.Uid).UnspentSats}|{BtcAttestStore.Total(vault.Uid).PinnedSats}";
             return (reads, outcome);
         }
 
@@ -422,9 +426,9 @@ namespace VerifiedXCore.Tests
             try
             {
                 var asBefore = await APaymentOfManyHeldCoinsSettlesOneRequest(fixedOnes);
-                Assert.Equal(asBefore.Outcome.Split('|')[0..2], once.Outcome.Split('|')[0..2]);
+                // Every row, every coin and the vault's totals the same.
+                Assert.Equal(asBefore.Outcome, once.Outcome);
                 Assert.StartsWith("Settled|True|", once.Outcome);
-                Assert.Equal(asBefore.Outcome.Split('|')[2], once.Outcome.Split('|')[2]); // every holder voided either way
                 // Each further coin read the settled row as a holder and once for each state a row can be in.
                 Assert.True(once.Reads * 3 < asBefore.Reads, $"{once.Reads} rows read, {asBefore.Reads} as before");
             }
@@ -1014,6 +1018,31 @@ namespace VerifiedXCore.Tests
             Assert.Equal(1, KeptPaymentsCache.SizeForTests.Transactions);
             var views = made.Select(m => KeptPaymentsCache.SeenSince(m.Uid, from, null).Single()).ToList();
             Assert.All(views, v => Assert.Same(views[0].Outputs, v.Outputs));
+        }
+
+        [Fact]
+        public async Task FromTheHeight_ABlocksStartReadsTheHeldRowsOnce_ForItsVaultsAndItsRetry_WithTheSameResults()
+        {
+            const int payments = 50, outputsEach = 1_000, requests = 20, blocks = 5;
+            var prior = BudgetHeights();
+            try
+            {
+                await Start();
+                BudgetFrom(true, blockBudget: 10_000);
+                var heldReads = BtcAttestStore.HeldReadsForTests;
+                var once = await HeldRequestsOfAVaultOfHeavyKeptPayments(payments, outputsEach, requests, blocks);
+                var onceReads = BtcAttestStore.HeldReadsForTests - heldReads;
+                BtcWithdrawals.HeldReadOffForTests = true;
+                heldReads = BtcAttestStore.HeldReadsForTests;
+                var twice = await HeldRequestsOfAVaultOfHeavyKeptPayments(payments, outputsEach, requests, blocks);
+                var twiceReads = BtcAttestStore.HeldReadsForTests - heldReads;
+                BtcWithdrawals.HeldReadOffForTests = false;
+                Assert.Equal(twice.Outcome, once.Outcome);
+                Assert.Contains(BtcWithdrawals.PinBudgetWaitingReason, once.Outcome);
+                // Read for the held vaults and again for their retry at each block's start; read once when nothing was written between.
+                Assert.True(onceReads < twiceReads, $"{onceReads} reads of the held rows, {twiceReads} reading them twice");
+            }
+            finally { BtcWithdrawals.HeldReadOffForTests = false; RestoreBudgetHeights(prior); }
         }
     }
 }
