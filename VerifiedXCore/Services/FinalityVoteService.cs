@@ -22,13 +22,18 @@ namespace VerifiedXCore.Services
         internal static Func<Models.Transaction, Task<(bool Ok, string Why)>> Submit = tx => BtcReportService.SubmitAsync(tx);
 
         public static Task VoteLoop() =>
-            PausableLoop.RunAsync(async () =>
-            {
-                try { await VoteOnceAsync(); }
-                catch (Exception ex) { ErrorLogUtility.LogError($"[Finality] vote: {ex.Message}", "FinalityVoteService.VoteLoop"); }
-                try { await GatherOnceAsync(); }
-                catch (Exception ex) { ErrorLogUtility.LogError($"[Finality] gather: {ex.Message}", "FinalityVoteService.VoteLoop"); }
-            }, 5_000, "FinalityVoteService.VoteLoop");
+            PausableLoop.RunAsync(StepAsync, 5_000, "FinalityVoteService.VoteLoop");
+
+        /// <summary>One turn of the loop.</summary>
+        internal static async Task StepAsync()
+        {
+            try { await VoteOnceAsync(); }
+            catch (Exception ex) { ErrorLogUtility.LogError($"[Finality] vote: {ex.Message}", "FinalityVoteService.VoteLoop"); }
+            try { await GatherOnceAsync(); }
+            catch (Exception ex) { ErrorLogUtility.LogError($"[Finality] gather: {ex.Message}", "FinalityVoteService.VoteLoop"); }
+            try { SeatRollCallService.Listen(); await SeatRollCallService.RelayOnceAsync(); }
+            catch (Exception ex) { ErrorLogUtility.LogError($"[Finality] roll call: {ex.Message}", "FinalityVoteService.VoteLoop"); }
+        }
 
         /// <summary>The checkpoint this node would vote for at <paramref name="tip"/>: the newest with the delay on it.</summary>
         public static long TargetEpochAt(long tip) => FinalityVote.EpochOf(Math.Max(0, tip - Globals.FinalityVoteDelayBlocks));
@@ -92,8 +97,10 @@ namespace VerifiedXCore.Services
             FinalityVotePool.Receive(vote.Text, signature);
             var json = Newtonsoft.Json.JsonConvert.SerializeObject(new FinalityVoteMessage { Text = vote.Text, Signature = signature });
             var seats = ValidatorSeats.SetInForceAt(tip + 1)?.Members ?? new List<string>();
+            // A seat not in this node's directory, or there under another address, is sent the vote at its last address on chain
+            // too: a vote heard is what keeps this seat in P when a committee leaves its messages out (SeatRollCall).
             var ips = seats.Where(a => a != self)
-                .Select(a => Globals.NetworkValidators.TryGetValue(a, out var nv) ? nv?.IPAddress : null)
+                .SelectMany(a => new[] { Globals.NetworkValidators.TryGetValue(a, out var nv) ? nv?.IPAddress : null, ValidatorSeats.Row(a)?.LastIPAddress })
                 .Where(ip => !string.IsNullOrEmpty(ip)).Select(ip => ip!.Replace("::ffff:", "")).Distinct().ToList();
             await Task.WhenAll(ips.Select(ip => Post(ip, json)));
         }
