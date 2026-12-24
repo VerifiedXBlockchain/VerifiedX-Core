@@ -1663,8 +1663,11 @@ namespace VerifiedXCore
         /// being verified) that no other budget already counts runs within a ContractReadBudget of its own: a stored body
         /// read for its royalty, its Evolving feature or a sale, and every other read on that path. A read the budget or a
         /// run limit stops refuses the transaction (ContractReadScope). Below it those reads run with each run's own limits
-        /// only. A tightening rule: a node without it accepts every block a node with it does.
-        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// only. Not a tightening rule by itself: the runs of a judged read share one limit while each run of the apply's read has
+        /// its own, so for code that catches a limit the two can differ, and a node with this rule can accept what one without it
+        /// refuses. From <see cref="ContractTextReadCountHeight"/> such code is refused: a network that sets this height sets that
+        /// one too, both at the same block.
+        /// Unset (long.MaxValue) on mainnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
         /// </summary>
         public static long StoredReadBudgetHeight = long.MaxValue;
         public const long StoredReadBudgetTestnetHeight = 420_700L;
@@ -1827,10 +1830,11 @@ namespace VerifiedXCore
         /// height must not come before that one, nor before those whose limits and budgets it counts with
         /// (<see cref="ContractReadLimitsHeight"/>, <see cref="ContractRunLimitsHeight"/>, <see cref="StoredReadBudgetHeight"/>) or that make a
         /// vault's code plain (<see cref="PathAuditRulesHeight"/>). A network that has reached neither this height nor
-        /// <see cref="StoredReadBudgetHeight"/> should give both the same one. Unset (long.MaxValue) on mainnet and testnet.
+        /// <see cref="StoredReadBudgetHeight"/> gives both the same one. Unset (long.MaxValue) on mainnet until the release that
+        /// activates it. Testnet value in GlobalsNetworkHeights.
         /// </summary>
         public static long ContractTextReadCountHeight = long.MaxValue;
-        public const long ContractTextReadCountTestnetHeight = long.MaxValue;
+        public const long ContractTextReadCountTestnetHeight = 462_800L;
         /// <summary>
         /// From this height fixing a withdrawal, an exit part or a sweep on coins reads a vault's free coins in value order, and
         /// only those it can choose (BtcCanonicalWithdrawal.FreeCoinsFor): it chooses the coins it would from all of them. A

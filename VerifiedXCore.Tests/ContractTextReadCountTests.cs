@@ -1750,9 +1750,12 @@ var q = 1 / (1 - within)
         /// <summary>
         /// The node's read asks a contract for getProperties(Properties), a built-in, unless the code declares a function of that name: then
         /// that is what runs. One that catches a limit in it and fails counts as code that failed for a limit, so the contract is refused.
+        /// So it is at testnet's block 462,800, with the heights of the reads as testnet has them.
         /// </summary>
-        [Fact]
-        public async Task AVaultWhoseOwnGetPropertiesFailsForALimitItCaught_IsRefused_FromTheHeight()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AVaultWhoseOwnGetPropertiesFailsForALimitItCaught_IsRefused_FromTheHeight(bool asOnTestnet)
         {
             await Start();
             var (tip, owner, uid) = (Tip, Casters[0], NewUid());
@@ -1774,12 +1777,16 @@ return getVotingRules(1 / Zero, ""a"", 1, true)
 }}
 ");
             Globals.ContractTextReadCountHeight = tip + 1;
+            if (asOnTestnet)
+                (Globals.ContractRunLimitsHeight, Globals.ContractReadLimitsHeight, Globals.StoredReadBudgetHeight, Globals.ContractTextReadCountHeight) =
+                    (Globals.ContractRunLimitsTestnetHeight, Globals.ContractReadLimitsTestnetHeight, Globals.StoredReadBudgetTestnetHeight, Globals.ContractTextReadCountTestnetHeight);
             var mint = Mint(uid, body, owner);
-            foreach (var (ok, why) in new[] { await TransactionValidatorService.VerifyTX(mint, blockVerify: true, blockHeight: tip + 1, blockTimestamp: TimeUtil.GetTime()), await TransactionValidatorService.VerifyTX(mint) })
+            foreach (var (ok, why) in new[] { await TransactionValidatorService.VerifyTX(mint, blockVerify: true, blockHeight: asOnTestnet ? 462_800 : tip + 1, blockTimestamp: TimeUtil.GetTime()), await TransactionValidatorService.VerifyTX(mint) })
             {
                 Assert.False(ok);
                 Assert.Contains("counts more than", why);
             }
+            if (asOnTestnet) return;
             Assert.False(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null, mint)), false));
             Assert.Equal(tip, Tip);
         }
