@@ -283,8 +283,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <see cref="PinSearchCharge"/> for each search for one that covers it, <see cref="PinFixCharge"/> for each one fixed and
         /// <see cref="PinCoinWriteCharge"/> for each coin a fix holds: over two hundred fixes on one coin each, or forty on fifty
         /// coins, or twelve thousand tries of one vault that nothing can pay. A first try no longer spends it whatever its
-        /// vault holds. Exits are held back too, and tried again as withdrawals are (<see cref="TryPinExit"/>). Neither is closed at
-        /// the end of its window while held back (<see cref="HeldBackUntried"/>). A vault's fixed withdrawals, read to find coins of
+        /// vault holds. Exits are held back too, one just recorded as well, and tried again as withdrawals are
+        /// (<see cref="TryPinExitCounted"/>). Neither is closed at the end of its window while held back (<see cref="HeldBackUntried"/>). A vault's fixed withdrawals, read to find coins of
         /// stopped ones, are counted apart (<see cref="HeldRowsBudget"/>).
         /// </remarks>
         public const int PinCoinReadBudget = 50_000;
@@ -306,14 +306,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public const int TakeableCoinsPerUnit = 1_000;
         /// <summary>
         /// From Globals.CoinsInValueOrderHeight: the fixed withdrawals one block may read to find coins a try may take
-        /// (<see cref="ReadHeldCoins"/>), all vaults together, one more counted for every <see cref="HeldCoinsPerUnit"/> coins they
-        /// hold, and one for each of those coins read from the store (<see cref="CoinsOfFixed"/>). Counted apart from the rest: they are read once for all of a vault's tries, and one vault's many would otherwise
+        /// (<see cref="ReadHeldCoins"/>), all vaults together, each counted once for every transaction it holds (each raise of its fee
+        /// adds one, and all are read with it), one more for every <see cref="HeldCoinsPerUnit"/> coins those spend, and one for each
+        /// coin read from the store (<see cref="CoinsOfFixed"/>). Counted apart from the rest: they are read once for all of a vault's tries, and one vault's many would otherwise
         /// leave nothing to fix its own withdrawals with, block after block. A vault's are read whole; once the block has read as
         /// many, those of another vault that its free coins cannot pay are held back (<see cref="HeldRowsSpent"/>). The coins a try
         /// then chooses are read from the store, and count as coins read (<see cref="PinCoinReadBudget"/>).
         /// </summary>
         public const int HeldRowsBudget = 10_000;
-        /// <summary>How many coins of fixed withdrawals count as one more of them read for <see cref="HeldRowsBudget"/> (what they are worth is on the withdrawals' rows).</summary>
+        /// <summary>How many coins the transactions of fixed withdrawals spend count as one more of them read for <see cref="HeldRowsBudget"/> (what they are worth is on the withdrawals' rows).</summary>
         public const int HeldCoinsPerUnit = 100;
         /// <summary>
         /// From Globals.CoinsInValueOrderHeight: the coins whose values one block writes on their withdrawals' rows
@@ -437,6 +438,33 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static bool PinBudgetSpent(long vfxHeight, LiteDatabase? db) =>
             _pinBudget is { } budget && budget.Height == vfxHeight && ReferenceEquals(budget.Db, db)
             && budget.Used >= (PinCoinReadBudgetForTests ?? PinCoinReadBudget);
+
+        /// <summary>
+        /// A step of a block's start whose tries are held back only once they themselves have spent as much as a block may
+        /// (<see cref="RefundUnpaidExitParts"/>), whatever the block had spent before it; what they spend counts for the rest of the block.
+        /// </summary>
+        private static PinWorkApart CountPinWorkApart() => new(_pinBudget);
+
+        private readonly struct PinWorkApart : IDisposable
+        {
+            private readonly PinBudget? _block;
+            public PinWorkApart(PinBudget? block)
+            {
+                _block = block;
+                if (block != null) _pinBudget = new PinBudget { Db = block.Db, Height = block.Height };
+            }
+            public void Dispose()
+            {
+                if (_block == null || _pinBudget == null) return;
+                _block.Used += _pinBudget.Used;
+                _block.HeldRows += _pinBudget.HeldRows;
+                // And what matching counted for each vault's share (from Globals.WithdrawalMatchBudgetHeight), for the rest of the block.
+                if (_pinBudget.MatchByVault is { } apart)
+                    foreach (var (vault, units) in apart)
+                        (_block.MatchByVault ??= new Dictionary<string, long>(StringComparer.Ordinal))[vault] = _block.MatchByVault.GetValueOrDefault(vault) + units;
+                _pinBudget = _block;
+            }
+        }
 
         /// <summary>
         /// Counts <paramref name="rows"/> free coins of <paramref name="scUID"/> read for the block's budget: a read outside a
@@ -590,7 +618,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static IEnumerable<VaultWithdrawalRow> ByTurns(IEnumerable<VaultWithdrawalRow> first, IEnumerable<VaultWithdrawalRow> second) =>
             first.Zip(second, (a, b) => new[] { a, b }).SelectMany(pair => pair).DistinctBy(w => w.Ref, StringComparer.Ordinal);
 
-        private static string TurnOf(string text) =>
+        internal static string TurnOf(string text) =>
             Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text)));
 
         /// <summary>Tests only: what this block's budget has counted (-1 with none open).</summary>

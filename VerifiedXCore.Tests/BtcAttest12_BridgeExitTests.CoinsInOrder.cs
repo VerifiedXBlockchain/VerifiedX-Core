@@ -12,8 +12,9 @@ namespace VerifiedXCore.Tests
 {
     /// <summary>
     /// From CoinsInValueOrderHeight the exits waiting on a vault share what a retry reads of it, count for the block's budget
-    /// and are held back with the withdrawals once it is spent; the next block's start tries them again. An exit is still
-    /// tried in the block that records it, and fixed on every vault it draws or on none. Driven through VerifyTX and UpdateTreis.
+    /// and are held back with the withdrawals once it is spent; the next block's start tries them again. An exit is
+    /// tried in the block that records it unless that has spent its budget, and fixed on every vault it draws or on none. Driven
+    /// through VerifyTX and UpdateTreis.
     /// </summary>
     public partial class BtcAttest12_BridgeExitTests
     {
@@ -74,10 +75,10 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// Five coins arrive for five waiting exits and the block's budget is spent after two: the other three wait with the reason
         /// and the next blocks' starts fix them, on coins of their own, with no coin of the vault moving. An exit recorded in a
-        /// block whose budget is spent already is fixed there.
+        /// block whose budget is spent already waits with them and has its turn.
         /// </summary>
         [Fact]
-        public async Task FromTheHeight_ExitsTheBudgetHeldBack_AreFixedByTheNextBlocks_AndANewExitIsNotHeldBack()
+        public async Task FromTheHeight_ExitsTheBudgetHeldBack_AreFixedByTheNextBlocks_AndSoIsANewExit()
         {
             var prior = (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, BtcWithdrawals.PinCoinReadBudgetForTests);
             try
@@ -101,17 +102,18 @@ namespace VerifiedXCore.Tests
 
                 var after = Fixed();
                 Assert.InRange(after, 1, 2);
-                Assert.Equal(VaultWithdrawalState.Pinned, Part(burn, other.Uid).State);                          // recorded in that block, budget spent
+                Assert.Equal((VaultWithdrawalState.Waiting, BtcWithdrawals.PinBudgetWaitingReason), (Part(burn, other.Uid).State, Part(burn, other.Uid).WaitingReason)); // recorded in that block, budget spent
                 Assert.All(burns.Where(b => Part(b, vault).State != VaultWithdrawalState.Pinned), b => Assert.Equal(BtcWithdrawals.PinBudgetWaitingReason, Part(b, vault).WaitingReason));
-                Assert.Equal(burns.Length - after, BtcAttestStore.WithdrawalsHeldByPinBudget().Count);
+                Assert.Equal(burns.Length - after + 1, BtcAttestStore.WithdrawalsHeldByPinBudget().Count);
 
-                for (var block = 0; block < burns.Length && Fixed() < burns.Length; block++)
+                int WithTheNew() => Fixed() + (Part(burn, other.Uid).State == VaultWithdrawalState.Pinned ? 1 : 0);
+                for (var block = 0; block <= burns.Length && WithTheNew() <= burns.Length; block++)
                 {
-                    var before = Fixed();
+                    var before = WithTheNew();
                     await Apply(Tip + 1);
-                    Assert.True(Fixed() > before, "no held exit was fixed by the block");
+                    Assert.True(WithTheNew() > before, "no held exit was fixed by the block");
                 }
-                Assert.Equal(burns.Length, Fixed());
+                Assert.Equal(burns.Length + 1, WithTheNew());
                 Assert.Equal(burns.Length, burns.SelectMany(b => Part(b, vault).Pins.Single().Inputs).Distinct().Count());
                 Assert.Empty(BtcAttestStore.WithdrawalsHeldByPinBudget());
             }

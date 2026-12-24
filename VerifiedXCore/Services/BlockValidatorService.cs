@@ -1489,7 +1489,7 @@ namespace VerifiedXCore.Services
                             return result;
                         }
 
-                        if (LedgerIntegrityRules.OverTransactionCap(block.Transactions.Count, block.Height))
+                        if (LedgerIntegrityRules.OverTransactionCap(block.Transactions, block.Height))
                         {
                             NoteRefusedForItsContents(block);
                             DbContext.Rollback("BlockValidatorService.ValidateBlock()-transactionCap");
@@ -2514,7 +2514,7 @@ namespace VerifiedXCore.Services
                 if (block.Transactions.Count(t => PrivateTransactionTypes.IsPrivateTransaction(t.TransactionType)) > Globals.MaxPrivateTxPerBlock)
                     return result;
 
-                if (LedgerIntegrityRules.OverTransactionCap(block.Transactions.Count, block.Height))
+                if (LedgerIntegrityRules.OverTransactionCap(block.Transactions, block.Height))
                     return result;
 
                 if (!blockDownloads && block.Transactions.Any(t =>

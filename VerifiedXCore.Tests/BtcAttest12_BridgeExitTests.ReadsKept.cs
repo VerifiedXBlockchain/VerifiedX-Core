@@ -104,12 +104,12 @@ namespace VerifiedXCore.Tests
                 var (ok, why) = await Verify(exit, Tip + 1);
                 Assert.True(ok, why);
                 await Apply(Tip + 1, exit);
-                var used = BtcWithdrawals.PinBudgetUsedForTests;
+                var used = BtcWithdrawals.VaultMatchUsedForTests(vault.Uid);
 
-                // Its part was matched to the kept payments when it was recorded: counted from the height, the payments read and each
-                // one to its address; before it, nothing is counted for that.
+                // Its part was matched to the kept payments when it was recorded: counted for its vault from the height, the payments
+                // read and each one to its address; before it, nothing is counted for that (its try itself is, from CoinsInValueOrderHeight).
                 if (fromTheHeight) Assert.True(used >= payments + BtcWithdrawals.PinMatchCharge + payments, $"{used} counted");
-                else Assert.True(used < payments, $"{used} counted");
+                else Assert.Equal(0, used);
             }
             finally { (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.WithdrawalMatchBudgetHeight, Globals.VreeActivationHeight) = prior; }
         }

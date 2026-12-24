@@ -39,6 +39,7 @@ namespace VerifiedXCore
         #region Main
         static async Task Main(string[] args)
         {
+            VerifiedXCore.Trillium.ContractOutput.Install();
             bool keslog = false;
             bool signalrLog = false;
             bool runSingleRequest = false;
@@ -385,6 +386,8 @@ namespace VerifiedXCore
                 _ = NFTAssetFileUtility.AssociateDefaultVBTCLogosForExistingContracts(); //associates default logo with existing vBTC V2 contracts (no beacons)
 
             _ = Bitcoin.Services.VBTCService.BackfillLocalVBTCContracts(); //creates missing local vBTC V2 records for contracts local accounts own or hold balances on
+
+            _ = Task.Run(Bitcoin.Attestation.BtcLegacyFreeze.KeepReadAheadAsync); // the code that tells whether a vault is frozen, read before a block asks
 
             // Fund-loss audit item 1: the shielded pool supply is consensus state from PrivateTxSupplyRulesHeight, so the
             // privacy store is rebuilt from the chain once per database folder (synchronous, before networking).

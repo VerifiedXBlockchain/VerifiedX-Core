@@ -62,15 +62,18 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var attested = BtcAttestBalance.IsAttestedVault(Stored(scUID));
             var legacy = !attested && BtcLegacyFreeze.IsLegacyVault(scUID);
             var set = Globals.BitcoinAttestationHeight > 0 && Globals.BitcoinAttestationHeight < long.MaxValue / 2;
-            var frozen = legacy && BtcLegacyFreeze.Active((Globals.LastBlock?.Height ?? 0) + 1);
+            var next = (Globals.LastBlock?.Height ?? 0) + 1;
+            var frozenForItsCode = attested && BtcLegacyFreeze.IsFrozenForItsCode(Stored(scUID), next);
+            var frozen = legacy && BtcLegacyFreeze.Active(next) || frozenForItsCode;
             return new VaultKind
             {
                 Attested = attested,
                 Legacy = legacy,
-                FreezeHeight = legacy && set ? Globals.BitcoinAttestationHeight : null,
+                FreezeHeight = frozenForItsCode ? Globals.ContractTextReadCountHeight : legacy && set ? Globals.BitcoinAttestationHeight : null,
                 Frozen = frozen,
                 CustodyModel = CustodyModelOf(scUID),
-                Note = !legacy ? null
+                Note = frozenForItsCode ? $"This vault's code does not read as the vault whose Bitcoin the chain watches. It has been frozen since block {Globals.ContractTextReadCountHeight}."
+                    : !legacy ? null
                     : frozen ? $"This vault was created before Bitcoin attestation and has been frozen since block {Globals.BitcoinAttestationHeight}."
                     : set ? $"This vault was created before Bitcoin attestation. It is frozen from block {Globals.BitcoinAttestationHeight}: move everything to a new vault before then. Anything left stays there."
                     : "This vault was created before Bitcoin attestation. It will be frozen at the enforcement height once that is set: plan to move to a new vault.",

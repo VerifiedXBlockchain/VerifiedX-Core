@@ -164,24 +164,27 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var byValue = held.Under(under.ScriptHex);
             held.MarkTaken();
             var looked = 0;
-            // The first of those between the two that can be taken, in order.
-            List<TakeableFact> First(int want, int from, int to)
+            var takes = new List<TakeableFact>();
+            var some = new List<HeldCoin>();
+            // Takes the first of those between the two that can be taken, in order. A look at one that cannot, as its withdrawals' rows
+            // say or as it was found when read, costs that look and nothing else: they may all be of different values, each asked for alone.
+            void First(int want, int from, int to)
             {
-                var found = new List<TakeableFact>();
-                var some = new List<string>();
-                while (from < to && found.Count < want)
+                while (from < to && takes.Count < want)
                 {
                     some.Clear();
-                    for (; from < to && some.Count < want - found.Count; from++)
+                    for (; from < to && some.Count < want - takes.Count; from++)
                     {
-                        if (byValue[from].Taken) continue; // not counted: read again since the fix that took it, the list is without it
-                        looked++;
-                        if (byValue[from].MaxHolderPays < feeRate) some.Add(byValue[from].Outpoint);
+                        var coin = byValue[from];
+                        if (coin.Taken) continue; // not counted: read again since the fix that took it, the list is without it
+                        looked++;                 // counted whether or not this node has read it already
+                        if (coin.MaxHolderPays < feeRate && !coin.Refused) some.Add(coin);
                     }
-                    found.AddRange(TakeableAmong(held, some, vfxHeight, db).Where(f => f.MaxHolderPays < feeRate
+                    if (some.Count == 0) return;
+                    takes.AddRange(TakeableAmong(held, some.Select(c => c.Outpoint).ToList(), vfxHeight, db).Where(f => f.MaxHolderPays < feeRate
                         && string.Equals(f.KeyScriptHex, under.ScriptHex, StringComparison.Ordinal) && (ofExits || !f.Holders.Any(h => h.IsBridgeExit))));
+                    foreach (var coin in some) coin.Refused = held.Read[coin.Outpoint] == null;
                 }
-                return found;
             }
             int covers = 0, end = byValue.Length; // the first covers of them cover the amount
             while (covers < end)
@@ -190,13 +193,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (byValue[middle].Sats >= amountSats) covers = middle + 1;
                 else end = middle;
             }
-            var takes = new List<TakeableFact>();
             for (int to = covers, from; to > 0 && takes.Count == 0; to = from) // the smallest first, and of equal ones the first in order
             {
                 for (from = to - 1; from > 0 && byValue[from - 1].Sats == byValue[to - 1].Sats;) from--;
-                takes = First(1, from, to);
+                First(1, from, to);
             }
-            if (takes.Count == 0) takes = First(BtcCanonicalWithdrawal.MaxInputs, covers, byValue.Length);
+            if (takes.Count == 0) First(BtcCanonicalWithdrawal.MaxInputs, covers, byValue.Length);
             ChargePinWork(vfxHeight, looked / TakeableCoinsPerUnit);
             return takes.Select(c => (c.Coin, c.Holders)).ToList();
         }
@@ -206,6 +208,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             /// <summary>One of <see cref="HeldCoins.TakenSince"/> (<see cref="HeldCoins.MarkTaken"/>).</summary>
             public bool Taken;
+            /// <summary>Read from the store already, and not to be taken at any rate (<see cref="HeldCoins.Read"/>): counted when it was read, once for as long as a pass keeps it.</summary>
+            internal bool Refused;
         }
 
         /// <summary>What the coins of a vault's stopped withdrawals are chosen from (<see cref="TakeableCoinsFor"/>): once for a retry pass, whatever the amounts and rates.</summary>
@@ -268,7 +272,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     held = (Math.Max(held.MaxHolderPays, pays), held.Moving || moving);
                 }
             }
-            ChargeTakeableRead(scUID, vfxHeight, rows.Count + paying.Sum(p => p.Live.Count) / HeldCoinsPerUnit + read);
+            // Read whole: every transaction a row holds, dead and replaced ones too, with the coins each names.
+            ChargeTakeableRead(scUID, vfxHeight, rows.Sum(r => Math.Max(1, r.Pins.Count)) + rows.Sum(r => r.Pins.Sum(p => p.Inputs.Count)) / HeldCoinsPerUnit + read);
             var byValue = coins.Where(c => !c.Value.Moving && known.TryGetValue(c.Key, out var coin) && coin.Sats > 0)
                 .Select(c => new HeldCoin(c.Key, known[c.Key].Sats, known[c.Key].MadeAtBitcoinHeight, known[c.Key].KeyScriptHex, c.Value.MaxHolderPays)).ToArray();
             Array.Sort(byValue, (a, b) => a.Sats != b.Sats ? b.Sats.CompareTo(a.Sats)
@@ -483,7 +488,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return pins.Where(p => current == null || BtcVaultKeys.KeyOfCoins(p.Newest.Inputs, under: current) != null);
         }
 
-        /// <summary>The first block at which a waiting withdrawal is closed and refunded if it is still not pinned.</summary>
+        /// <summary>
+        /// The first block at which a waiting withdrawal is closed and refunded if it is still not pinned: the next one at
+        /// the earliest for a request past its window that the last block left waiting (OnBlockStart closes only so many).
+        /// </summary>
         /// <remarks>
         /// For the node's own views only (never consensus): a vault's pinned withdrawals are read once while the store is not
         /// written, not once for each waiting request a listing describes (<see cref="PinnedForViews"/>).
@@ -491,7 +499,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static long ExpiresAtVfxHeight(VaultWithdrawalRow waiting, LiteDatabase? db = null) =>
             Math.Max(waiting.RequestVfxHeight + VBTCWithdrawalRequest.EXPIRY_BLOCKS,
                 Math.Max(waiting.IsBridgeExit ? 0 : KeptForTakeoverUntil(waiting, PinnedForViews(waiting.SmartContractUID, db)),
-                    HeldBackUntried(waiting, (Globals.LastBlock?.Height ?? 0) + 1) ? (Globals.LastBlock?.Height ?? 0) + 1 : 0)) + 1; // the next block tries it first
+                    HeldBackUntried(waiting, (Globals.LastBlock?.Height ?? 0) + 1) ? (Globals.LastBlock?.Height ?? 0) + 1 : waiting.IsBridgeExit ? 0 : Globals.LastBlock?.Height ?? 0)) + 1; // the next block tries it first
 
         private static readonly object _viewPinnedLock = new();
         private static (string Vault, LiteDatabase? Db, long Version, List<VaultWithdrawalRow> Rows)? _viewPinned;

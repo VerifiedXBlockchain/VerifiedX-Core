@@ -61,12 +61,12 @@ namespace VerifiedXCore.Bitcoin.Controllers
             foreach (var kvp in _ceremonies)
             {
                 var ceremony = kvp.Value;
-                var age = now - ceremony.InitiatedTimestamp;
 
                 if (IsCeremonyTerminal(ceremony.Status))
                 {
-                    // Terminal ceremonies: remove after terminalTtlSeconds
-                    if (age > terminalTtlSeconds)
+                    // Terminal ceremonies: remove terminalTtlSeconds after they ended, so a result that came late is kept as
+                    // long as one that came early.
+                    if (now - (ceremony.CompletedTimestamp ?? ceremony.LastActiveAt()) > terminalTtlSeconds)
                     {
                         if (_ceremonies.TryRemove(kvp.Key, out _))
                             removedCount++;
@@ -74,11 +74,12 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 }
                 else
                 {
-                    // Active ceremonies: force-expire after activeTtlSeconds
-                    if (age > activeTtlSeconds)
+                    // Active ceremonies: force-expire after activeTtlSeconds without progress (one still running its
+                    // attempts goes on, however long it has run)
+                    if (now - ceremony.LastActiveAt() > activeTtlSeconds)
                     {
                         ceremony.Status = CeremonyStatus.TimedOut;
-                        ceremony.ErrorMessage = "Ceremony expired due to inactivity (1 hour TTL exceeded).";
+                        ceremony.ErrorMessage = "Ceremony expired due to inactivity (no progress for the TTL).";
                         ceremony.CompletedTimestamp = now;
                         removedCount++;
                     }
@@ -92,6 +93,9 @@ namespace VerifiedXCore.Bitcoin.Controllers
         /// Remove a specific ceremony from memory (used after contract creation consumes the result).
         /// </summary>
         public static bool RemoveCeremony(string ceremonyId) => _ceremonies.TryRemove(ceremonyId, out _);
+
+        /// <summary>The ceremony held here under <paramref name="ceremonyId"/>, or null.</summary>
+        internal static MPCCeremonyState? HeldCeremony(string ceremonyId) => _ceremonies.TryGetValue(ceremonyId, out var held) ? held : null;
 
         /// <summary>Whether a ceremony is still held here: a cancelled one is not, and its run pays no fee and ends with the attempt under way.</summary>
         internal static bool StillHeld(string ceremonyId, MPCCeremonyState ceremony) =>
@@ -292,6 +296,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     (round, percentage) =>
                     {
                         ceremony.CurrentRound = round;
+                        ceremony.LastProgressTimestamp = TimeUtil.GetTime();
                         ceremony.ProgressPercentage = percentage;
                         if (round == 1 && ceremony.Status != CeremonyStatus.Round1InProgress)
                             ceremony.Status = CeremonyStatus.Round1InProgress;
@@ -955,6 +960,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 (round, percentage) =>
                 {
                     ceremony.CurrentRound = round;
+                    ceremony.LastProgressTimestamp = TimeUtil.GetTime();
                     ceremony.ProgressPercentage = percentage;
 
                     if (round == 1 && ceremony.Status != CeremonyStatus.Round1InProgress)
@@ -1689,7 +1695,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 //    comes from chain state - a web wallet served by another node got "vBTC V2 contract not found".)
 
                 // 3. Generate SC in memory from state data
-                var sc = SmartContractMain.GenerateSmartContractInMemory(scStateTrei.ContractData);
+                var sc = SmartContractMain.ReadStored(scStateTrei);
                 if (sc == null)
                     return JsonConvert.SerializeObject(new { Success = false, Message = "Failed to generate smart contract from state data." });
 
@@ -4497,6 +4503,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                             (round, percentage) =>
                             {
                                 ceremony.CurrentRound = round;
+                                ceremony.LastProgressTimestamp = TimeUtil.GetTime();
                                 ceremony.ProgressPercentage = percentage;
                                 if (round == 1) ceremony.Status = CeremonyStatus.Round1InProgress;
                                 else if (round == 2) ceremony.Status = CeremonyStatus.Round2InProgress;
@@ -5049,7 +5056,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     var scStateTrei = SmartContractStateTrei.GetSmartContractState(scUID);
                     if (scStateTrei != null && !string.IsNullOrWhiteSpace(scStateTrei.ContractData))
                     {
-                        var scMainFallback = SmartContractMain.GenerateSmartContractInMemory(scStateTrei.ContractData);
+                        var scMainFallback = SmartContractMain.ReadStored(scStateTrei);
                         var tknzFallback = scMainFallback?.Features?
                             .Where(x => x.FeatureName == FeatureName.TokenizationV2)
                             .Select(x => x.FeatureFeatures)
@@ -5254,7 +5261,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 {
                     try
                     {
-                        var scMainDecompile = SmartContractMain.GenerateSmartContractInMemory(scState.ContractData);
+                        var scMainDecompile = SmartContractMain.ReadStored(scState);
                         if (scMainDecompile?.Features != null)
                         {
                             var tknzFeature = scMainDecompile.Features

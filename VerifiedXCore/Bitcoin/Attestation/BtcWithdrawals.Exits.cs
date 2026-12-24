@@ -286,7 +286,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     BtcAttestStore.SaveWithdrawal(row, db);
                     first ??= row;
                 }
-                if (first != null) TryPinExit(first, vfxHeight, db);
+                if (first != null) TryPinExitCounted(first, vfxHeight, db);
             }
             catch (Exception ex)
             {
@@ -306,6 +306,23 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var share = System.Numerics.BigInteger.DivRem(product, exitSats, out var remainder);
             if (remainder > 0) share += 1;
             return (long)System.Numerics.BigInteger.Min(share, partSats);
+        }
+
+        /// <summary>
+        /// <see cref="TryPinExit"/> for an exit tried on its own: just recorded, at the end of its window, or before a part of it is
+        /// refunded. From Globals.CoinsInValueOrderHeight as a retry pass of one: what it reads counts for the block's budget, and once
+        /// that is spent it is held back and tried again at the next block's start. Tried whatever the block had spent, each exit on a
+        /// vault of many coins too young to spend cost every node a look at them, as many as a block carries. What one try
+        /// reads is not kept for the next, which comes after the locks and refunds written in between.
+        /// </summary>
+        private static bool TryPinExitCounted(VaultWithdrawalRow anyPart, long vfxHeight, LiteDatabase? db)
+        {
+            if (vfxHeight < Globals.CoinsInValueOrderHeight) return TryPinExit(anyPart, vfxHeight, db);
+            using (RetryReadsOnce(db))
+            {
+                BeginRowReads();
+                return TryPinExit(anyPart, vfxHeight, db);
+            }
         }
 
         /// <summary>
@@ -336,9 +353,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (!committed && OpenParts(parts, vfxHeight, db).Any(p => p.State != VaultWithdrawalState.Waiting)) return false;
             // From Globals.CoinsInValueOrderHeight an exit is held back once the block's budget is spent, as a withdrawal is, and tried
             // again at the next block's start: read outside the budget, the exits waiting on a vault cost every node its coins
-            // each. In a retry pass only: an exit just recorded, failed at the end of its window or refunded is tried whatever
-            // the block has spent.
-            if (vfxHeight >= Globals.CoinsInValueOrderHeight && _retryReads != null && PinBudgetSpent(vfxHeight, db) && !triedInFull)
+            // each. One just recorded, at the end of its window or about to be refunded too (TryPinExitCounted): none is failed
+            // or refunded while held back (HeldBackUntried). From Globals.WithdrawalMatchBudgetHeight not one tried in full in a pass:
+            // its own matching may have spent the rest of the budget (triedInFull; outside a pass it is never set).
+            if (vfxHeight >= Globals.CoinsInValueOrderHeight && PinBudgetSpent(vfxHeight, db) && !triedInFull)
             {
                 foreach (var part in parts.Where(p => p.State == VaultWithdrawalState.Waiting)) NoteWaiting(part, PinBudgetWaitingReason, vfxHeight, db);
                 return false;
@@ -511,13 +529,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (vfxHeight >= Globals.ExitPartTakeoverHeight && parts.Any(p => p.ReopenedAtBitcoinHeight > 0))
             {
                 if (parts.Any(p => VoidingSpendNotBuried(p, db))) return;
-                if (TryPinExit(anyPart, vfxHeight, db)) return; // buried: fixed again on its vault's free coins if it can be
+                if (TryPinExitCounted(anyPart, vfxHeight, db)) return; // buried: fixed again on its vault's free coins if it can be
                 // The attempt can settle a part by a payment already seen and still pin nothing: judge the parts as they are now.
                 parts = OpenParts(BtcAttestStore.ExitParts(exitTxHash, anyPart.RequestVfxHeight, db).OrderBy(p => p.Ref, StringComparer.Ordinal), vfxHeight, db);
                 if (parts.Count == 0 || parts.Any(p => p.State != VaultWithdrawalState.Waiting)) return;
             }
 
-            if (parts.Any(p => HeldBackUntried(p, vfxHeight))) return; // tried this block, before the one that would fail it
+            if (parts.Any(p => HeldBackUntried(p, vfxHeight))) return; // tried again before the block that would fail it
 
             var why = $"it could not be pinned within {VBTCWithdrawalRequest.EXPIRY_BLOCKS} blocks ({string.Join("; ", parts.Select(p => $"{p.SmartContractUID}: {p.WaitingReason}"))})";
             foreach (var part in parts)
@@ -577,6 +595,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (vfxHeight < Globals.ExitPartRefundHeight || vfxHeight % BtcAttestRules.TakeRetryBlocks != 0) return;
             var through = BtcAttestStore.GetMeta(db)?.EventsThroughHeight ?? 0;
             var neverPinnedToo = vfxHeight >= Globals.ExitPartUnpaidRefundHeight;
+            using var apart = CountPinWorkApart(); // held back by each other alone: a burner's refund does not wait for as long as others keep the blocks' budgets spent
             foreach (var stranded in BtcAttestStore.WithdrawalsInState(VaultWithdrawalState.Waiting, db)
                          .Where(r => r.IsBridgeExit
                              && (r.ReopenedAtBitcoinHeight > 0
@@ -588,9 +607,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (exit == null || exit.IsComplete || !IsPartOf(stranded, exit) || string.IsNullOrEmpty(exit.BaseBurner)) continue;
                 var others = BtcAttestStore.ExitParts(stranded.RequestHash, stranded.RequestVfxHeight, db).Where(p => p.Ref != stranded.Ref).ToList();
                 if (!others.Any(p => p.State is VaultWithdrawalState.Settled or VaultWithdrawalState.Pinned || RefundedByRule(p))) continue;
-                TryPinExit(stranded, vfxHeight, db); // its vault's free coins, once more
+                TryPinExitCounted(stranded, vfxHeight, db); // its vault's free coins, once more
                 var part = BtcAttestStore.Withdrawal(stranded.Ref, db);
                 if (part == null || part.State != VaultWithdrawalState.Waiting) continue;
+                if (HeldBackUntried(part, vfxHeight)) continue; // not tried now, so not known to be unpayable: at the next look
 
                 var why = part.ReopenedAtBitcoinHeight > 0
                     ? $"its vault could not pay it {BtcAttestRules.ExitPartRefundBlocks} Bitcoin blocks after the spend that voided its transaction was buried; refunded to {exit.BaseBurner}"
