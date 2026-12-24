@@ -118,7 +118,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             // An honest node with a wrong clock: refused, as the route refuses it, but not counted.
             if (timestamp < now - FrostSessionStorage.SIGNING_START_MAX_AGE_SECONDS || timestamp > now + FrostSessionStorage.SIGNING_START_MAX_AGE_SECONDS)
                 return new Outcome(StatusCodes.Status400BadRequest, "The signing start's timestamp is too far from this validator's clock.", null);
-            if (FrostDkgLeaderAuth.IsTagged(sessionId) || string.Equals(sessionId, FrostDkgLeaderAuth.LegacyRecoverySessionId, StringComparison.Ordinal))
+            if (FrostDkgLeaderAuth.IsTagged(sessionId) || FrostDkgLeaderAuth.IsReserved(sessionId))
                 return Refused(source, StatusCodes.Status403Forbidden, "This session id is not a signing session's.");
             // A start for a session this validator has opened and dropped is refused by the route whatever it holds: so
             // is a copy of it here. One for a session open here may be its leader's own after a copy opened it, which the
