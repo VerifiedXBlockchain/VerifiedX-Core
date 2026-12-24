@@ -15,11 +15,13 @@ namespace VerifiedXCore.Utilities
         private Dictionary<TKey, TValue> _current;
         private Dictionary<TKey, TValue> _old;
         private readonly System.Func<TValue, long>? _weigh;
-        private readonly long _weightPerGeneration;
         private long _currentWeight;
 
         /// <summary>Entries per generation (at least 1).</summary>
         public int Capacity { get; set; }
+
+        /// <summary>The weight a generation holds at most (at least 1), for a cache built with a weight; else unused.</summary>
+        public long WeightPerGeneration { get; set; }
 
         public TwoGenerationCache(int capacity, IEqualityComparer<TKey>? comparer = null)
         {
@@ -38,7 +40,7 @@ namespace VerifiedXCore.Utilities
             : this(capacity, comparer)
         {
             _weigh = weigh;
-            _weightPerGeneration = System.Math.Max(1, weightPerGeneration);
+            WeightPerGeneration = weightPerGeneration;
         }
 
         public bool TryGet(TKey key, out TValue value)
@@ -60,7 +62,8 @@ namespace VerifiedXCore.Utilities
         private void SetLocked(TKey key, TValue value)
         {
             var weight = _weigh == null ? 0 : _weigh(value);
-            if (weight > _weightPerGeneration)
+            var most = System.Math.Max(1, WeightPerGeneration);
+            if (_weigh != null && weight > most)
             {
                 // Never kept (see the weighed constructor), nor what was kept under its key before.
                 if (_current.TryGetValue(key, out var dropped)) { _current.Remove(key); _currentWeight -= _weigh!(dropped); }
@@ -69,7 +72,7 @@ namespace VerifiedXCore.Utilities
             }
             var replaced = _current.TryGetValue(key, out var before);
             var weightLeft = _currentWeight - (replaced && _weigh != null ? _weigh(before!) : 0);
-            if ((!replaced && _current.Count >= System.Math.Max(1, Capacity)) || (_weigh != null && weightLeft + weight > _weightPerGeneration))
+            if ((!replaced && _current.Count >= System.Math.Max(1, Capacity)) || (_weigh != null && weightLeft + weight > most))
             {
                 _old = _current;
                 _current = new Dictionary<TKey, TValue>(_comparer);
@@ -79,14 +82,14 @@ namespace VerifiedXCore.Utilities
             _currentWeight = weightLeft + weight;
         }
 
-        /// <summary>Tests only: each value held once (one in both generations, as the current one holds it).</summary>
+        /// <summary>Tests only: every value held, once each (a value in both generations, copied by a hit, is counted once).</summary>
         internal List<TValue> ValuesForTests()
         {
             lock (_lock)
             {
                 var values = new List<TValue>(_current.Values);
                 foreach (var (key, value) in _old)
-                    if (!_current.ContainsKey(key)) values.Add(value);
+                    if (!_current.TryGetValue(key, out var now) || !ReferenceEquals(now, value)) values.Add(value);
                 return values;
             }
         }

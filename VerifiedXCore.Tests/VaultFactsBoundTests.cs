@@ -70,12 +70,12 @@ namespace VerifiedXCore.Tests
 
         private static readonly string[] Holders = { "xVaultFactsHolderA", "xVaultFactsHolderB", "xVaultFactsHolderC" };
 
-        private string StoreVault(IEnumerable<string> snapshot)
+        private string StoreVault(IEnumerable<string> snapshot, string deposit = Deposit)
         {
             var uid = Guid.NewGuid().ToString("N") + ":1786715889";
             SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
             {
-                SmartContractUID = uid, ContractData = VbtcTestContracts.VaultContractData(uid, _owner.Address, Deposit, snapshot: snapshot),
+                SmartContractUID = uid, ContractData = VbtcTestContracts.VaultContractData(uid, _owner.Address, deposit, snapshot: snapshot),
                 MinterAddress = _owner.Address, OwnerAddress = _owner.Address, SCStateTreiTokenizationTXes = new List<SmartContractStateTreiTokenizationTX>(),
             });
             return uid;
@@ -189,16 +189,43 @@ namespace VerifiedXCore.Tests
             Assert.Equal(0, VBTCService.KeptVaultFactsForTests().Entries);
         }
 
-        /// <summary>The largest facts a ceremony's vault can have are kept.</summary>
+        /// <summary>The largest facts a ceremony's vault can have, exactly at the most kept, are kept.</summary>
         [Fact]
         public void TheLargestFactsACeremonysVaultCanHave_AreKept()
         {
             var most = Enumerable.Range(0, VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.MaxParticipants)
                 .Select(i => ("xVaultFactsHolder" + i.ToString("D6") + new string('h', 64))[..64]).ToList();
-            Assert.True(VBTCService.VaultFactsBytes(new string('a', 256), most) <= VBTCService.MaxKeptVaultFactsBytes);
-            var uid = StoreVault(most);
+            var longest = "tb1p" + new string('q', 252);
+            Assert.Equal(VBTCService.MaxKeptVaultFactsBytes, VBTCService.VaultFactsBytes(longest, most));
+            var uid = StoreVault(most, longest);
             Assert.Equal(most, VBTCService.ResolveContractSnapshot(uid));
-            Assert.Equal(1, VBTCService.KeptVaultFactsForTests().Entries);
+            Assert.Equal((1, VBTCService.MaxKeptVaultFactsBytes), VBTCService.KeptVaultFactsForTests());
+        }
+
+        /// <summary>
+        /// The table holds no more bytes than two generations of its bound, through the readers of a vault's holders: past the
+        /// bound the oldest are let go and the newest kept. The bound is 16 MiB a generation.
+        /// </summary>
+        [Fact]
+        public void TheTableIsBoundedInBytes_AsVaultsAreRead()
+        {
+            Assert.Equal(16L * 1024 * 1024, VBTCService.VaultFactsBytesPerGeneration);
+            Assert.Equal(VBTCService.VaultFactsBytesPerGeneration, VBTCService.VaultFactsWeightPerGenerationForTests);
+            var prior = VBTCService.VaultFactsWeightPerGenerationForTests;
+            var one = VBTCService.VaultFactsBytes(Deposit, Holders);
+            try
+            {
+                VBTCService.VaultFactsWeightPerGenerationForTests = 3 * one;
+                var vaults = Enumerable.Range(0, 12).Select(_ => StoreVault(Holders)).ToList();
+                foreach (var uid in vaults)
+                {
+                    Assert.Equal(Holders, VBTCService.ResolveContractSnapshot(uid));
+                    Assert.True(VBTCService.KeptVaultFactsForTests().Bytes <= 2 * 3 * one);
+                }
+                Assert.InRange(VBTCService.KeptVaultFactsForTests().Entries, 4, 6); // a count of 1,024 alone would keep all 12
+                Assert.Equal(Holders, VBTCService.ResolveContractSnapshot(vaults[0])); // let go: read again, the same answer
+            }
+            finally { VBTCService.VaultFactsWeightPerGenerationForTests = prior; }
         }
     }
 
@@ -238,6 +265,16 @@ namespace VerifiedXCore.Tests
             cache.Set("c", new string('w', 50)); // turns that generation old, with "b" in it
             Assert.True(cache.TryGet("b", out _));
             Assert.True(cache.TryGet("a", out var a) && a[0] == 'z');
+        }
+
+        [Fact]
+        public void TheTestObserver_CountsAReplacedValueStillInTheOldGeneration()
+        {
+            var cache = new TwoGenerationCache<string, string>(10, 100, s => s.Length, StringComparer.Ordinal);
+            cache.Set("a", new string('x', 60));
+            cache.Set("b", new string('y', 50)); // turns "a" old
+            cache.Set("a", new string('z', 40)); // the old 60 is still held until its generation goes
+            Assert.Equal(150, cache.ValuesForTests().Sum(v => v.Length));
         }
 
         [Fact]

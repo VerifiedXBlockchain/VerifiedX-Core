@@ -576,6 +576,13 @@ namespace VerifiedXCore.Bitcoin.Services
             return (kept.Count, kept.Sum(f => VaultFactsBytes(f.DepositAddress, f.Holders)));
         }
 
+        /// <summary>Tests only: the bytes a generation of the table holds at most (<see cref="VaultFactsBytesPerGeneration"/>).</summary>
+        internal static long VaultFactsWeightPerGenerationForTests
+        {
+            get => _vaultFacts.WeightPerGeneration;
+            set => _vaultFacts.WeightPerGeneration = value;
+        }
+
         /// <summary>Tests only: forgets every vault's kept facts, as a start does.</summary>
         internal static void ForgetVaultFactsForTests() => _vaultFacts.Clear();
 
