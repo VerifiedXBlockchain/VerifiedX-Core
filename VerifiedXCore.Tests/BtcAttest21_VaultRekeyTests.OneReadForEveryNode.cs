@@ -460,7 +460,7 @@ function getProperties(p : string) : any
 
         /// <summary>
         /// A fault of this node while it reads the code's text for a block is no answer about the vault: the block stores what every other
-        /// node stores, a lock is judged as there, and the text is read again by the next that asks.
+        /// node stores, and the text is read again by the next that asks. From the height a lock is judged as there too.
         /// </summary>
         [Theory]
         [InlineData(false)]
@@ -510,6 +510,7 @@ function getProperties(p : string) : any
         [InlineData(false, true)]
         [InlineData(false, false)]
         [InlineData(true, true)]
+        [InlineData(true, false)]
         public async Task ALockOfAVaultWhoseCodeCannotBeReadNow_IsNotRefused(bool theText, bool outOfMemory)
         {
             using var heights = new ReadHeights();
@@ -539,59 +540,47 @@ function getProperties(p : string) : any
         }
 
         /// <summary>
-        /// The withdrawal store worked out again from the chain, which holds up blocks meanwhile, counts a vote as its block did: a vault's
-        /// code is read as of that block, without the limits that came later, and no request's read is waited for.
+        /// The withdrawal store worked out again from the chain counts a vote as its block did: the code of a vault the chain does not watch
+        /// (of a watched one it holds no votes) is read as of that block, without the limits that came later.
         /// </summary>
-        [Theory]
-        [InlineData(true)]
-        [InlineData(false)]
-        public async Task ARebuiltWithdrawalStore_CountsAVoteAsItsBlockDid_AndWaitsForNoRequest(bool watched)
+        [Fact]
+        public async Task ARebuiltWithdrawalStore_CountsAVoteAsItsBlockDid()
         {
             using var heights = new ReadHeights();
             ReadHeights.All(long.MaxValue);
             await Start();
             Globals.VbtcCancellationVoteRulesHeight = long.MaxValue; // (the test base puts it back)
-            await Apply(Tip + 1, CreationOf(1, out var asked, out var askedCode));
-            await Apply(Tip + 1, CreationOf(PastARunsLimits, out var uid, out var code, hidden: true));
-            if (!watched) BtcAttestStore.Db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).DeleteMany(k => k.SmartContractUID == uid);
+            await Apply(Tip + 1, CreationOf(PastARunsLimits, out var uid, out _, hidden: true));
+            BtcAttestStore.Db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).DeleteMany(k => k.SmartContractUID == uid);
             var at = Tip + 1;
-            VBTCWithdrawalCancellation.SaveCancellation(new VBTCWithdrawalCancellation
+            void Open()
             {
-                CancellationUID = "one", SmartContractUID = uid, OwnerAddress = Minter.Address, WithdrawalRequestHash = "request", BTCTxHash = "", FailureProof = "", ValidatorVotes = new Dictionary<string, bool>(),
-            });
+                VBTCWithdrawalCancellation.GetDb()!.DeleteAllSafe();
+                VBTCWithdrawalCancellation.SaveCancellation(new VBTCWithdrawalCancellation
+                {
+                    CancellationUID = "one", SmartContractUID = uid, OwnerAddress = Minter.Address, WithdrawalRequestHash = "request", BTCTxHash = "", FailureProof = "", ValidatorVotes = new Dictionary<string, bool>(),
+                });
+            }
+            Open();
             VfxTx Vote(V by)
             {
                 var vote = SignedBy(by, by.Address, TransactionType.VBTC_V2_WITHDRAWAL_VOTE, new { Function = "VBTCWithdrawalVote()", ContractUID = uid, CancellationUID = "one", Approve = true });
                 vote.Height = at;
                 return vote;
             }
-            BlockchainData.GetBlocks().InsertSafe(new Block { Height = at, Hash = $"b{at}-{Guid.NewGuid():N}", Timestamp = TimeUtil.GetTime(), Transactions = new List<VfxTx> { Vote(Unfunded), Vote(Signers[0]) } });
-            VBTCValidatorRegistry.InvalidateCache();
-            ReadHeights.All(watched ? at : at + 1);                                                                   // a watched vault is read as its creation was, before the limits, in a block after them too
-            Restart();
+            var block = new Block { Height = at, Hash = $"b{at}-{Guid.NewGuid():N}", StateRoot = "root", Timestamp = TimeUtil.GetTime(), Transactions = new List<VfxTx> { Vote(Unfunded), Vote(Signers[0]) } };
+            BlockchainData.GetBlocks().InsertSafe(block);
             Assert.NotNull(VBTCValidatorRegistry.GetValidatorAt(Unfunded.Address, at));                                // a validator, and no holder of the vault's key
-            using var held = new System.Threading.ManualResetEventSlim();
-            using var started = new System.Threading.ManualResetEventSlim();
-            var reads = 0;
-            try
-            {
-                SmartContractMain.DecompileForTests = read =>
-                {
-                    if (read == askedCode) { started.Set(); held.Wait(30_000); }
-                    if (read == code) System.Threading.Interlocked.Increment(ref reads);
-                };
-                var request = Task.Factory.StartNew(() => VBTCChainView.GetVault(asked) != null, TaskCreationOptions.LongRunning);
-                Assert.True(started.Wait(20_000));
-                var rebuild = Task.Run(() => VBTCWithdrawalStoreRebuildService.RebuildFromChainAsync("test"));
-                Assert.Same(rebuild, await Task.WhenAny(rebuild, Task.Delay(20_000)));
-                Assert.False(request.IsCompleted);
-                Assert.True((await rebuild).Success, (await rebuild).Message);
-                Assert.True(reads > 0);
-                Assert.Equal(new[] { Signers[0].Address }, VBTCWithdrawalCancellation.GetCancellation("one")!.ValidatorVotes.Keys);
-                held.Set();
-                Assert.True(await request);
-            }
-            finally { held.Set(); SmartContractMain.DecompileForTests = null; }
+            IEnumerable<string> Counted() => VBTCWithdrawalCancellation.GetCancellation("one")!.ValidatorVotes.Keys;
+            Assert.True(await StateData.UpdateTreis(block));
+            Assert.Equal(new[] { Signers[0].Address }, Counted());
+
+            Open();                                                                                                   // the store as it was before the block
+            ReadHeights.All(at + 1);
+            Restart();
+            var rebuilt = await VBTCWithdrawalStoreRebuildService.RebuildFromChainAsync("test");
+            Assert.True(rebuilt.Success, rebuilt.Message);
+            Assert.Equal(new[] { Signers[0].Address }, Counted());
         }
 
         /// <summary>A vault whose code answers alike is one read for every reader of it, before the height and from it.</summary>

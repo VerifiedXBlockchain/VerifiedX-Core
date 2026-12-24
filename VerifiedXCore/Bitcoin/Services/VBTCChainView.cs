@@ -129,8 +129,10 @@ namespace VerifiedXCore.Bitcoin.Services
             TokenizationV2Feature? feature = null;
             string name = "", description = "";
             var plain = VBTCService.RuleHeight >= Globals.PathAuditRulesHeight;
-            Exception? fault = null; // of this node, while it read the text: that says nothing of the code, which is then run all the same, and what it says is not kept
-            if (plain && !VerifiedXCore.Services.LedgerIntegrityRules.ContractCodeIsTimeless(state.ContractData, out fault) && fault == null)
+            var why = plain ? VerifiedXCore.Services.LedgerIntegrityRules.NotTimelessBecause(state.ContractData) : null;
+            // A read of the text that failed says nothing of the code: it is run all the same, and what it says is not kept.
+            var unread = why == VerifiedXCore.Services.LedgerIntegrityRules.CannotBeRead;
+            if (why != null && !unread)
             {
                 entry = _cache[key] = (digest, null, "", "");
                 return true;
@@ -153,7 +155,7 @@ namespace VerifiedXCore.Bitcoin.Services
             }
             VBTCService.DecompileSucceeded(failureKey);
             entry = (digest, ForMemory(feature), TokenAccount.Cut(name, MaxDisplayChars), TokenAccount.Cut(description, MaxDisplayChars));
-            if (fault == null) _cache[key] = entry;
+            if (!unread) _cache[key] = entry;
             return true;
         }
 
