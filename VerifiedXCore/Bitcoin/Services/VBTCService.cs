@@ -538,12 +538,14 @@ namespace VerifiedXCore.Bitcoin.Services
         /// What a vault's code says of the vault, from the read that found it to be one. Holders: each named once, in the order
         /// the code first names it. Every reader of them asks only whether there are any and who is among them
         /// (<see cref="ResolveContractSnapshot"/>), which a name given again does not change.
+        /// HoldersLeftOut: kept without its holders, too many to keep (<see cref="MaxKeptVaultFactsBytes"/>); Holders is then null, and
+        /// only a reader of them (<see cref="VaultFactsOf"/> with withHolders) reads the code again for them.
         /// </summary>
-        private sealed record VaultFacts(bool Budgeted, bool IsS3C, string? DepositAddress, string[]? Holders);
+        private sealed record VaultFacts(bool Budgeted, bool IsS3C, string? DepositAddress, string[]? Holders, bool HoldersLeftOut = false);
 
         /// <summary>
         /// The most bytes of vault facts one generation of <see cref="_vaultFacts"/> holds (both together: twice this). Facts
-        /// that alone weigh more than <see cref="MaxKeptVaultFactsBytes"/> are not kept: they are read again when asked.
+        /// that alone weigh more than <see cref="MaxKeptVaultFactsBytes"/> are kept without their holders, which are read again when asked.
         /// </summary>
         internal const long VaultFactsBytesPerGeneration = 16L * 1024 * 1024;
 
@@ -591,7 +593,8 @@ namespace VerifiedXCore.Bitcoin.Services
             if (scMain?.Features?.FirstOrDefault(f => f != null && f.FeatureName == FeatureName.TokenizationV2)?.FeatureFeatures is not TokenizationV2Feature feature)
                 return null;
             var facts = new VaultFacts(budgeted, feature.IsS3C, feature.DepositAddress, feature.ValidatorAddressesSnapshot?.Distinct(StringComparer.Ordinal).ToArray());
-            _vaultFacts.Set((digest, runLimited), facts);
+            // Too heavy to keep whole: kept without its holders, which only a reader of them reads again.
+            _vaultFacts.Set((digest, runLimited), VaultFactsBytes(facts.DepositAddress, facts.Holders) > MaxKeptVaultFactsBytes ? facts with { Holders = null, HoldersLeftOut = true } : facts);
             return facts;
         }
 
@@ -600,13 +603,13 @@ namespace VerifiedXCore.Bitcoin.Services
         /// own terms, or for a vault the chain watches however it was read, SmartContractMain.ReadStored); null for any other contract, whose code a
         /// caller reads for itself as before.
         /// </summary>
-        private static VaultFacts? VaultFactsOf(SmartContractStateTrei scState)
+        private static VaultFacts? VaultFactsOf(SmartContractStateTrei scState, bool withHolders = false)
         {
             if (RuleHeight < Globals.PathAuditRulesHeight || !IsVbtcV2Contract(scState)) return null;
             var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(scState.ContractData)));
             var known = IsKnownVault(scState.SmartContractUID, RuleHeight);
             var (budgeted, runLimited) = (VerifiedXCore.Trillium.ContractReadScope.IsOpen, ReadIsRunLimited);
-            if (_vaultFacts.TryGet((digest, runLimited), out var kept) && (known || kept.Budgeted || !budgeted)) return kept;
+            if (_vaultFacts.TryGet((digest, runLimited), out var kept) && (known || kept.Budgeted || !budgeted) && !(withHolders && kept.HoldersLeftOut)) return kept;
             return KeepVaultFacts(digest, budgeted && !known, runLimited, SmartContractMain.ReadStored(scState));
         }
 
@@ -3730,7 +3733,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 var scState = SmartContractStateTrei.GetSmartContractState(scUID);
                 if (scState != null && !string.IsNullOrEmpty(scState.ContractData))
                 {
-                    if (VaultFactsOf(scState) is { } facts)
+                    // With its holders: a kept entry left without them (HoldersLeftOut) is never taken for a vault that has none.
+                    if (VaultFactsOf(scState, withHolders: true) is { HoldersLeftOut: false } facts)
                     {
                         if (facts.Holders != null) return new List<string>(facts.Holders);
                     }

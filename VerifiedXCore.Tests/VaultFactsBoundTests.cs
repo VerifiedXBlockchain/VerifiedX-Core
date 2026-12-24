@@ -171,22 +171,63 @@ namespace VerifiedXCore.Tests
             Assert.Equal(VBTCService.VaultFactsBytes(Deposit, listed), bytes);
         }
 
+        private static List<string> MoreHoldersThanACeremonyHas() =>
+            Enumerable.Range(0, VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.MaxParticipants + 100)
+                .Select(i => "xVaultFactsHolder" + i.ToString("D6") + new string('h', 64)).ToList();
+
         /// <summary>
-        /// A vault naming more distinct holders than any key ceremony has: its holders are answered in full every time, and
-        /// nothing of it is kept.
+        /// A vault naming more distinct holders than any key ceremony has: its holders are answered in full every time, and what is
+        /// kept of it is its other facts, without the holders.
         /// </summary>
         [Fact]
-        public void FactsHeavierThanAnyCeremonysVault_AreAnswered_AndNotKept()
+        public void FactsHeavierThanAnyCeremonysVault_AreAnswered_AndKeptWithoutTheirHolders()
         {
-            var many = Enumerable.Range(0, VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.MaxParticipants + 100)
-                .Select(i => "xVaultFactsHolder" + i.ToString("D6") + new string('h', 64)).ToList();
+            var many = MoreHoldersThanACeremonyHas();
             Assert.True(VBTCService.VaultFactsBytes(Deposit, many) > VBTCService.MaxKeptVaultFactsBytes);
             var uid = StoreVault(many);
 
             Assert.Equal(many, VBTCService.ResolveContractSnapshot(uid));
             Assert.Equal(new HashSet<string>(many), VBTCService.ResolveCancellationVoterSet(uid, 10));
             Assert.Equal(many, VBTCService.ResolveContractSnapshot(uid));
-            Assert.Equal(0, VBTCService.KeptVaultFactsForTests().Entries);
+            Assert.Equal((1, VBTCService.VaultFactsBytes(Deposit, null)), VBTCService.KeptVaultFactsForTests());
+            Assert.Equal(Deposit, VBTCService.ResolveDepositAddress(SmartContractStateTrei.GetSmartContractState(uid)!, null));
+            Assert.False(VBTCService.ResolveContractIsS3C(uid));
+        }
+
+        /// <summary>
+        /// Twenty refused bridge locks after the first on a vault with more holders than a ceremony has: its code is not run
+        /// again for them (they need only whether it is S3C), and its holders are still read in full afterwards.
+        /// </summary>
+        [Fact]
+        public async Task LocksOnAVaultTooHeavyToKeepWhole_DoNotRunItsCodeAgain_AndItsHoldersStillReadInFull()
+        {
+            var many = MoreHoldersThanACeremonyHas();
+            var uid = StoreVault(many);
+            var body = SmartContractStateTrei.GetSmartContractState(uid)!.ContractData;
+            var runs = 0;
+            var prior = SmartContractMain.DecompileForTests;
+            SmartContractMain.DecompileForTests = text => { if (text == body) System.Threading.Interlocked.Increment(ref runs); };
+            try
+            {
+                async Task Lock()
+                {
+                    using (ElectrumCheckScope.Enter(ElectrumCheckMode.PeerAdmission))
+                    {
+                        var (ok, why) = await TransactionValidatorService.VerifyTX(StrangersBridgeLock(uid));
+                        Assert.False(ok);
+                        Assert.Contains("Insufficient vBTC balance", why);
+                    }
+                }
+                await Lock();
+                var first = runs;
+                Assert.True(first >= 1, "the first lock did not read the vault's code: the test proves nothing");
+                for (var i = 0; i < 20; i++) await Lock();
+                Assert.Equal(first, runs); // none for the twenty after it
+            }
+            finally { SmartContractMain.DecompileForTests = prior; }
+
+            Assert.Equal(many, VBTCService.ResolveContractSnapshot(uid));
+            Assert.Equal(new HashSet<string>(many), VBTCService.ResolveCancellationVoterSet(uid, 10));
         }
 
         /// <summary>The largest facts a ceremony's vault can have, exactly at the most kept, are kept.</summary>
