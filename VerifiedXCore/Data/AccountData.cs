@@ -308,7 +308,9 @@ namespace VerifiedXCore.Data
 							}
 						}
 
-						// Kept under the chain's id, its texts within the size of a copy (SaveReadCopy); what follows takes the copy kept.
+						// Kept under the chain's id, its texts within the size of a copy (SaveReadCopy); what follows takes the copy kept, but
+						// whether a vault's record is to be made is asked of the code as read now (a copy already held may lack the feature).
+						var read = scMain;
 						if (held == null)
 						{
 							if (SmartContractMain.SmartContractData.SaveReadCopy(scMain, sc.SmartContractUID, sc.ContractData, solicited: sc.MinterAddress == address) is not { } kept) continue;
@@ -323,14 +325,15 @@ namespace VerifiedXCore.Data
 								await TokenizedBitcoin.SaveSmartContract(scMain, null, address);
 							}
 
-							// vBTC V2 restoration
-							var tokenizedBitcoinV2Feature = scMain.Features.Where(x => x.FeatureName == FeatureName.TokenizationV2).FirstOrDefault();
-							// Filled from the vault as the chain has it, not from this wallet's copy (held), which can be of another
-							// contract whose code gave this id.
-							if (tokenizedBitcoinV2Feature != null && VerifiedXCore.Bitcoin.Services.VBTCService.ChainVaultForRecord(sc.SmartContractUID, sc.ContractData) is { } chainVault)
-							{
-								await VBTCContractV2.SaveSmartContract(chainVault, null, address);
-							}
+						}
+
+						// vBTC V2 restoration
+						var tokenizedBitcoinV2Feature = (read.Features ?? scMain.Features)?.Where(x => x?.FeatureName == FeatureName.TokenizationV2).FirstOrDefault();
+						// Filled from the vault as the chain has it, not from this wallet's copy (held), which can be of another
+						// contract whose code gave this id.
+						if (tokenizedBitcoinV2Feature != null && VerifiedXCore.Bitcoin.Services.VBTCService.ChainVaultForRecord(sc.SmartContractUID, sc.ContractData) is { } chainVault)
+						{
+							await VBTCContractV2.SaveSmartContract(chainVault, null, address);
 						}
 					}
 					catch (Exception ex)
@@ -371,7 +374,8 @@ namespace VerifiedXCore.Data
 						var held = onlyMissing ? SmartContractMain.SmartContractData.GetSmartContract(sc.SmartContractUID) : null;
 						var scMain = held ?? ReadForRestore(sc.SmartContractUID, sc.ContractData);
 
-						if (held == null) // as above
+						var read = scMain; // as above
+						if (held == null)
 						{
 							if (SmartContractMain.SmartContractData.SaveReadCopy(scMain, sc.SmartContractUID, sc.ContractData) is not { } kept) continue;
 							scMain = kept;
@@ -394,16 +398,17 @@ namespace VerifiedXCore.Data
 								}
 							}
 
-							// vBTC V2 balance restoration
-							// FIND-001 FIX: Only ensure the canonical contract record exists.
-							// Token balances are tracked in SmartContractStateTrei.SCStateTreiTokenizationTXes,
-							// not in holder-specific VBTCContractV2 records.
-							var tokenizedBitcoinV2Feature = scMain.Features.Where(x => x.FeatureName == FeatureName.TokenizationV2).FirstOrDefault();
-							if (tokenizedBitcoinV2Feature != null && VerifiedXCore.Bitcoin.Services.VBTCService.ChainVaultForRecord(sc.SmartContractUID, sc.ContractData) is { } chainVault)
-							{
-								await VBTCContractV2.SaveSmartContractTransfer(chainVault, address, null); // from the chain's vault, as above
-								// Note: Balance is not updated here as it's tracked in SmartContractStateTrei
-							}
+						}
+
+						// vBTC V2 balance restoration
+						// FIND-001 FIX: Only ensure the canonical contract record exists.
+						// Token balances are tracked in SmartContractStateTrei.SCStateTreiTokenizationTXes,
+						// not in holder-specific VBTCContractV2 records.
+						var tokenizedBitcoinV2Feature = (read.Features ?? scMain.Features)?.Where(x => x?.FeatureName == FeatureName.TokenizationV2).FirstOrDefault();
+						if (tokenizedBitcoinV2Feature != null && VerifiedXCore.Bitcoin.Services.VBTCService.ChainVaultForRecord(sc.SmartContractUID, sc.ContractData) is { } chainVault)
+						{
+							await VBTCContractV2.SaveSmartContractTransfer(chainVault, address, null); // from the chain's vault, as above
+							// Note: Balance is not updated here as it's tracked in SmartContractStateTrei
 						}
 					}
 					catch (Exception ex)

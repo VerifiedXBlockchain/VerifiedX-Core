@@ -37,8 +37,9 @@ namespace VerifiedXCore.Models.SmartContracts
         public long? ReceivedTextBytes { get; set; }
 
         /// <summary>
-        /// The copy keeps the contract's id, minter and a short name only (SmartContractData.Stub): its texts are read from the
-        /// chain, and a transfer from this wallet carries the chain's own code.
+        /// The copy's texts are not whole: it keeps the contract's id, minter and a short name only (SmartContractData.Stub), or it is
+        /// a vault's with its texts cut. What it lacks is read from the chain, and a transfer from this wallet carries the chain's
+        /// own code.
         /// </summary>
         public bool TextsOnChain { get; set; }
 
@@ -242,8 +243,10 @@ namespace VerifiedXCore.Models.SmartContracts
                 if (!vault)
                     return $"it takes {stored} bytes, more than the {limit} a copy of this contract's code may take";
                 // A vault's copy is always kept, cut: its record and its owner's routes need it. Past the limit even cut, what is
-                // left is what the chain bounds from Globals.ContractTextBoundHeight (its ceremony's proof and validators).
+                // left is what the chain bounds from Globals.ContractTextBoundHeight (its ceremony's proof and validators). Its texts
+                // are not whole, so its transfer carries the chain's code (a vault's transfer must carry it exactly).
                 CutVaultCopyTexts(copy);
+                copy.TextsOnChain = true;
                 try { stored = StoredLength(copy); } catch { }
                 if (stored > limit)
                     SCLogUtility.Log($"The wallet's copy of vault {chainUid} takes {stored} bytes with its texts cut, past the {limit} of its code.", "SmartContractMain.FitReadCopy()");

@@ -483,6 +483,15 @@ namespace VerifiedXCore.Tests
             return Pack(source.Replace(line, $"var EvolutionaryState = \"{{*{current}}}\""));
         }
 
+        /// <summary>A copy of <see cref="Collection"/> with its texts: under its id, with its 25 evolve states.</summary>
+        private static void AssertWholeCollection(SmartContractMain copy, string uid)
+        {
+            Assert.Equal(uid, copy.SmartContractUID);
+            Assert.False(KeepsNoTexts(copy));
+            var states = JArray.Parse(JsonConvert.SerializeObject(copy.Features))[0]["FeatureFeatures"]!;
+            Assert.Equal(25, states.Count());
+        }
+
         /// <summary>Whether the node's mint route takes a mint of <paramref name="body"/> (its size check, 30 KiB).</summary>
         private static bool MintFits(string uid, string body) => TransactionValidatorService.VerifyTXSize(new Transaction
         {
@@ -509,11 +518,11 @@ namespace VerifiedXCore.Tests
             State(uid, body);
 
             await Receive(Transfer(_owner, uid, body));
-            Assert.Equal(uid, Assert.Single(Copies()).SmartContractUID);
+            AssertWholeCollection(Assert.Single(Copies()), uid);
 
             SmartContractMain.SmartContractData.DeleteSmartContract(uid);
             await AccountData.RestoreSmartContractsForAddress(_owner);
-            Assert.Equal(uid, Assert.Single(Copies()).SmartContractUID);
+            AssertWholeCollection(Assert.Single(Copies()), uid);
         }
 
         /// <summary>A large honest copy (kept by an earlier build, or the minter's own) still takes the chain's evolve state at a catch-up.</summary>
@@ -560,7 +569,6 @@ namespace VerifiedXCore.Tests
             }
             Assert.Equal(3, given.Distinct().Count()); // the code gave another id at each date ...
             Assert.DoesNotContain(uid, given);         // ... and never the chain's
-            await AccountData.RestoreSmartContractsForAddress(_owner, onlyMissing: true);
 
             var copies = Copies().Where(c => c.SmartContractUID != other).ToList();
             Assert.Equal(uid, Assert.Single(copies).SmartContractUID);
@@ -882,7 +890,7 @@ namespace VerifiedXCore.Tests
             if (computed)
             {
                 Assert.Empty(records);
-                Assert.All(Copies(), c => AssertKeepsNoTexts(c, uid));
+                AssertKeepsNoTexts(Assert.Single(Copies()), uid);
                 return;
             }
             Assert.Equal(uid, Assert.Single(records).SmartContractUID);
@@ -1006,6 +1014,8 @@ namespace VerifiedXCore.Tests
                 var kept = copies.Values.Sum(c => ReceivedBytes(c) ?? 0);
                 _out.WriteLine($"copies of contracts sent here take {kept:N0} bytes together; {sent.Count(u => KeepsNoTexts(copies[u]))} keep no texts");
                 Assert.True(kept <= 1L << 20, $"{kept}");
+                var measured = copies.Values.Where(c => ReceivedBytes(c) != null).Sum(Stored); // as measured here, not only as counted
+                Assert.True(Math.Abs(measured - kept) <= kept / 100, $"{measured} against {kept}");
                 AssertKeepsNoTexts(copies[sent[0]], sent[0]);
                 AssertKeepsNoTexts(copies[sent[1]], sent[1]);
                 Assert.False(KeepsNoTexts(copies[sent[^1]]));
@@ -1102,6 +1112,95 @@ namespace VerifiedXCore.Tests
                     var answer = await VerifiedXCore.Bitcoin.Services.VBTCService.TransferOwnership(vaultUid, "xSomeoneElse");
                     Assert.DoesNotContain("no features", answer);
                 }
+            }
+            finally { SetReceivedBudget(prior); }
+        }
+
+        /// <summary>
+        /// The owner's transfer of a vault whose copy has its texts cut carries the vault's stored code byte for byte, which is the
+        /// only body a vault's transfer may carry (LedgerIntegrityRules.VaultCodeUnchanged).
+        /// </summary>
+        [Fact]
+        public async Task TheTransferOfAVaultWhoseCopyIsCut_CarriesItsStoredCodeExactly()
+        {
+            var priorDefault = Globals.VBTCDefaultAssetOnly;
+            Globals.VBTCDefaultAssetOnly = true; // no beacons: the transfer is built at once
+            try
+            {
+                Globals.PathAuditRulesHeight = 0;
+                LocalOwner();
+                var uid = NewUid();
+                var source = Source(VbtcTestContracts.VaultContractData(uid, Minter, "tb1qfixture"));
+                var vault = Pack(source.Replace("let Name = \"vBTC\"", Computed("Name", 9)));
+                State(uid, vault);
+                await AccountData.RestoreSmartContractsForAddress(_owner);
+                var copy = Assert.Single(Copies());
+                Assert.Equal(1_024, copy.Name.Length);
+                Assert.NotNull(VBTCContractV2.GetContract(uid));
+
+                var answer = await VerifiedXCore.Bitcoin.Services.VBTCService.TransferOwnership(uid, "xSomeoneElse");
+                Assert.Contains("\"Success\":true", answer);
+                Assert.True(await Eventually(() => TransactionData.GetAll().FindAll().Any(t => t.FromAddress == _owner)), "no transfer was built");
+
+                var tx = TransactionData.GetAll().FindAll().Single(t => t.FromAddress == _owner); // no balance: kept as failed, after it was built
+                Assert.Equal(vault, (string)JArray.Parse(tx.Data!)[0]["Data"]!);
+                Assert.Null(LedgerIntegrityRules.VaultCodeUnchanged(tx));
+            }
+            finally { Globals.VBTCDefaultAssetOnly = priorDefault; }
+        }
+
+        /// <summary>An explicit restore makes a vault's missing record although the wallet holds a copy without the vault's feature.</summary>
+        [Fact]
+        public async Task AnExplicitRestore_MakesAVaultsMissingRecord_ThoughItsCopyLacksTheFeature()
+        {
+            Globals.PathAuditRulesHeight = 0;
+            LocalOwner();
+            var uid = NewUid();
+            var vault = VbtcTestContracts.VaultContractData(uid, Minter, "tb1qfixture");
+            State(uid, vault);
+            var partial = SmartContractMain.GenerateSmartContractInMemory(vault);
+            partial.Features = null; // as a copy made from a received transfer's code is (it does not read the vault's feature)
+            SmartContractMain.SmartContractData.SaveSmartContract(partial, null);
+            Assert.Null(VBTCContractV2.GetContract(uid));
+
+            await AccountData.RestoreSmartContractsForAddress(_owner);
+
+            Assert.Equal("tb1qfixture", VBTCContractV2.GetContract(uid)?.DepositAddress);
+        }
+
+        /// <summary>A copy that keeps no texts gives a transfer the checksums of all its contract's assets, as its whole copy did.</summary>
+        [Fact]
+        public async Task ACopyWithoutTexts_GivesTheChecksumsOfAllItsContractsAssets()
+        {
+            var prior = (long)typeof(SmartContractMain.SmartContractData).GetProperty("ReceivedCopiesBudgetBytes")!.GetValue(null)!;
+            SetReceivedBudget(200_000);
+            try
+            {
+                LocalOwner();
+                var uid = NewUid();
+                var body = Collection(uid, 5_000);
+                State(uid, body);
+                await Receive(Transfer(_owner, uid, body));
+                foreach (var name in await NFTAssetFileUtility.GetAssetListFromSmartContract(Assert.Single(Copies())))
+                {
+                    Assert.True(NFTAssetFileUtility.TryResolveAssetPath(name, uid, false, out var path), name);
+                    Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                    await File.WriteAllTextAsync(path, "asset " + name);
+                }
+                var whole = await MD5Utility.GetMD5FromSmartContract(Assert.Single(Copies()));
+                for (var i = 0; i < 2; i++)
+                {
+                    var other = NewUid();
+                    State(other, Collection(other, 5_000));
+                    await Receive(Transfer(_owner, other, Collection(other, 5_000)));
+                }
+                var stub = Assert.Single(Copies(), c => c.SmartContractUID == uid);
+                Assert.True(KeepsNoTexts(stub));
+
+                var checksums = await MD5Utility.GetMD5FromSmartContract(stub);
+
+                Assert.Equal(26, checksums.Split("<>").Length);
+                Assert.Equal(whole, checksums);
             }
             finally { SetReceivedBudget(prior); }
         }
