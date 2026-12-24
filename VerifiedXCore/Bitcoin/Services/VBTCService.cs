@@ -379,7 +379,7 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>Tests only: runs between the backfill's look at an existing record and its write to it.</summary>
         internal static Action<string>? BeforeRecordWriteForTests;
 
-        private static TokenizationV2Feature? VaultFeature(SmartContractMain vault)
+        internal static TokenizationV2Feature? VaultFeature(SmartContractMain vault)
         {
             var feature = vault.Features?.FirstOrDefault(f => f != null && f.FeatureName == FeatureName.TokenizationV2)?.FeatureFeatures;
             return feature as TokenizationV2Feature
@@ -522,10 +522,13 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>The key a V2 check of the code with this digest is kept under, in a block or a judgement at admission.</summary>
         private static string V2CheckKey(bool plain, string digest) => $"v2|{plain}|{digest}";
 
-        /// <summary>Whether <see cref="IsVbtcV2Contract"/> has an answer for the contract that it can give on this flow without running its code.</summary>
+        /// <summary>
+        /// Whether <see cref="IsVbtcV2Contract"/> has an answer for the contract that it can give on this flow without running its code, and
+        /// for a vault the chain watches BtcLegacyFreeze.IsFrozenForItsCode has too.
+        /// </summary>
         internal static bool VaultAnswerKept(SmartContractHeader header)
         {
-            if (IsKnownVault(header.SmartContractUID, RuleHeight)) return true;
+            if (IsKnownVault(header.SmartContractUID, RuleHeight)) return !Attestation.BtcLegacyFreeze.HasCodeToRead(header.SmartContractUID, RuleHeight);
             var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(header.ContractData)));
             var plain = RuleHeight >= Globals.PathAuditRulesHeight;
             return (_vbtcV2ContractCache.TryGetValue((header.SmartContractUID, ReadIsRunLimited), out var kept) && kept.Plain == plain && kept.DataDigest == digest

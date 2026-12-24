@@ -1826,8 +1826,10 @@ namespace VerifiedXCore
         /// for the two reads it gets, not four (LedgerIntegrityRules.CarriedOtherBodyReads). A vault the
         /// chain watches is no longer read to tell whether it is a V1 contract (LedgerIntegrityRules.VbtcV1Frozen) or a vault
         /// (VBTCService.IsKnownVault), so a transfer or withdrawal of it takes none of the block's read work; a contract it does not
-        /// watch is refused unread for those (BtcLegacyFreeze), which is so only from <see cref="BitcoinAttestationHeight"/>: this
-        /// height must not come before that one, nor before those whose limits and budgets it counts with
+        /// watch is refused unread for those (BtcLegacyFreeze), which is so only from <see cref="BitcoinAttestationHeight"/>. One made
+        /// from <see cref="StoredReadBudgetHeight"/> on and before this height is frozen from it unless its code reads as the vault on
+        /// record (BtcLegacyFreeze.IsFrozenForItsCode). This height must not come before the attestation's, nor before those whose
+        /// limits and budgets it counts with
         /// (<see cref="ContractReadLimitsHeight"/>, <see cref="ContractRunLimitsHeight"/>, <see cref="StoredReadBudgetHeight"/>) or that make a
         /// vault's code plain (<see cref="PathAuditRulesHeight"/>). A network that has reached none of this height,
         /// <see cref="ContractRunLimitsHeight"/> and <see cref="StoredReadBudgetHeight"/> gives all three the same one. Not a tightening

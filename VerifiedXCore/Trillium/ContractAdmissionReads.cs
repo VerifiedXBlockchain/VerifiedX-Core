@@ -181,6 +181,7 @@ namespace VerifiedXCore.Trillium
                 }
                 await EnterAsync();
                 VBTCService.IsVbtcV2ContractHeader(named);
+                VerifiedXCore.Bitcoin.Attestation.BtcLegacyFreeze.IsFrozenForItsCode(named.SmartContractUID, height);
             }
         }
 

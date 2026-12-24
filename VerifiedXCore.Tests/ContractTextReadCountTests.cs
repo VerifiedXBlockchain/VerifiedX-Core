@@ -628,18 +628,21 @@ namespace VerifiedXCore.Tests
             return units.Counted(text: height >= Globals.ContractTextReadCountHeight);
         }
 
-        /// <summary>A vault the chain watches, holding a tenth of a Bitcoin's worth for <paramref name="holder"/>, whose code no node has read since it started.</summary>
-        private string Watched(V holder, bool watched = true)
+        /// <summary>
+        /// A vault the chain watches, holding a tenth of a Bitcoin's worth for <paramref name="holder"/>, whose code no node has read since it started,
+        /// made by the block at <paramref name="madeAt"/>: before reads had a budget when not given. Its code is <paramref name="code"/>, a vault's when not given.
+        /// </summary>
+        private string Watched(V holder, bool watched = true, long madeAt = 0, Func<string, string>? code = null)
         {
             var uid = NewUid();
             var address = "bc1q" + uid[..32].PadLeft(38, '4');
             SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
             {
-                SmartContractUID = uid, OwnerAddress = Minter.Address, MinterAddress = Minter.Address, ContractData = VbtcTestContracts.VaultContractData(uid, Minter.Address, address),
+                SmartContractUID = uid, OwnerAddress = Minter.Address, MinterAddress = Minter.Address, ContractData = code?.Invoke(uid) ?? VbtcTestContracts.VaultContractData(uid, Minter.Address, address),
                 SCStateTreiTokenizationTXes = new List<SmartContractStateTreiTokenizationTX> { new() { FromAddress = "+", ToAddress = holder.Address, Amount = 0.1M } },
             });
             if (watched)
-                BtcAttestStore.SaveScript(new VaultDepositScriptRow { ScriptHex = uid[..32], SmartContractUID = uid, DepositAddress = address, KeyUID = uid, Holders = new List<string>(), MinSigners = 1, CreatedAtVfxHeight = 1 });
+                BtcAttestStore.SaveScript(new VaultDepositScriptRow { ScriptHex = uid[..32], SmartContractUID = uid, DepositAddress = address, KeyUID = uid, Holders = new List<string> { Minter.Address }, MinSigners = 1, CreatedAtVfxHeight = madeAt });
             Assert.Equal(watched, BtcAttestBalance.IsAttestedVault(uid));
             return uid;
         }
@@ -693,6 +696,90 @@ namespace VerifiedXCore.Tests
             var transfers = Transfers();
             Assert.All(transfers, t => Assert.Equal(0, CountedByTheProducer(t, tip + 2, TimeUtil.GetTime())));
             await Taken(0, transfers);
+        }
+
+        /// <summary>
+        /// Between the height reads have a budget from and the one their text counts from, the judgement and the apply of a creation could read
+        /// the same code differently. A vault made there is held to its code from the second height on: where a judged read finds the vault on
+        /// record in it, its vBTC moves as before; where it finds none, or another address, or takes more than a read may, the vault is frozen,
+        /// in a block and at admission. Its code is read for that once, at admission as any other read there, and counted for the sender. One
+        /// made before the first height, or from the second, is not read.
+        /// </summary>
+        [Fact]
+        public async Task AVaultMadeBetweenTheReadHeights_IsFrozenFromTheSecond_UnlessItsCodeReadsAsTheVaultOnRecord()
+        {
+            await Start();
+            Globals.BitcoinAttestationHeight = 1;
+            var (holder, to, height) = (Casters[0], Casters[1], Tip + 1);
+            (Globals.StoredReadBudgetHeight, Globals.ContractTextReadCountHeight) = (height - 1, height);
+            var reads = 0;
+            async Task<(bool Ok, string Why)> Judged(VfxTx tx, bool inBlock)
+            {
+                (reads, SmartContractMain.DecompileForTests) = (0, _ => reads++);
+                try
+                {
+                    return inBlock ? await TransactionValidatorService.VerifyTX(tx, blockVerify: true, blockHeight: height, blockTimestamp: TimeUtil.GetTime()) : await TransactionValidatorService.VerifyTX(tx);
+                }
+                finally { SmartContractMain.DecompileForTests = null; }
+            }
+            VfxTx[] MovingItsVbtc(string vault, V from) => new[]
+            {
+                TransferFrom(from, to, vault), TransferFromEach(from, to, new List<string> { Watched(from), vault }),
+                Signed(new VfxTx
+                {
+                    ToAddress = from.Address, TransactionType = TransactionType.VBTC_V2_WITHDRAWAL_REQUEST,
+                    Data = JsonConvert.SerializeObject(new { Function = "VBTCWithdrawalRequest()", ContractUID = vault, BTCAddress = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4", Amount = 0.01M, FeeRate = 10 }),
+                }, from),
+                Lock(from, vault),
+            };
+
+            foreach (var madeAt in new[] { height - 2, height })
+                foreach (var tx in MovingItsVbtc(Watched(holder, madeAt: madeAt), holder).Take(3))
+                    foreach (var inBlock in new[] { true, false })
+                    {
+                        var (ok, why) = await Judged(tx, inBlock);
+                        Assert.True(ok, why);
+                        Assert.Equal(0, reads);
+                    }
+
+            var sound = Watched(holder, madeAt: height - 1);
+            foreach (var first in new[] { true, false })
+                foreach (var inBlock in new[] { true, false })
+                {
+                    var (ok, why) = await Judged(TransferFrom(holder, to, sound), inBlock);
+                    Assert.True(ok, why);
+                    Assert.Equal(first && inBlock ? 1 : 0, reads);
+                }
+            foreach (var tx in MovingItsVbtc(sound, holder))
+                foreach (var inBlock in new[] { true, false })
+                {
+                    var (ok, why) = await Judged(tx, inBlock);
+                    Assert.True(ok, $"{tx.TransactionType}, in a block: {inBlock}: {why}");
+                }
+
+            foreach (var code in new Func<string, string>[]
+            {
+                uid => CatchesALimit(uid, Minter.Address), uid => Plain(uid, Minter), uid => VbtcTestContracts.VaultContractData(uid, Minter.Address, "bc1q" + new string('7', 38)),
+            })
+            {
+                var from = NewKey();
+                StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = from.Address, Balance = 100M, Nonce = 0 });
+                var unsound = Watched(from, madeAt: height - 1, code: code);
+                foreach (var tx in MovingItsVbtc(unsound, from))
+                    foreach (var inBlock in new[] { false, true })
+                    {
+                        var (ok, why) = await Judged(tx, inBlock);
+                        Assert.False(ok, $"{tx.TransactionType}, in a block: {inBlock}");
+                        Assert.Contains($"The code of contract {unsound} does not read as the vault whose Bitcoin the chain watches", why);
+                        Assert.True(reads <= 1);
+                    }
+                Assert.True(ContractAdmissionReads.UnitsOf(from.Address) > 0);
+                Assert.False(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null, TransferFrom(from, to, unsound))), false));
+                Assert.Equal((height - 1, 0M), (Tip, VaultLedgerStore.Balance(SmartContractStateTrei.GetSmartContractState(unsound), to.Address)));
+            }
+
+            Assert.True(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null, TransferFrom(holder, to, sound))), false));
+            Assert.Equal((height, 0.01M), (Tip, VaultLedgerStore.Balance(SmartContractStateTrei.GetSmartContractState(sound), to.Address)));
         }
 
         /// <summary>A royalty contract with 25 dated states and 25 more assets, and a token when <paramref name="token"/>: the largest the node's own code writes.</summary>
@@ -1747,20 +1834,11 @@ var q = 1 / (1 - within)
             }
         }
 
-        /// <summary>
-        /// The node's read asks a contract for getProperties(Properties), a built-in, unless the code declares a function of that name: then
-        /// that is what runs. One that catches a limit in it and fails counts as code that failed for a limit, so the contract is refused.
-        /// So it is at testnet's block 462,800, with the heights of the reads as testnet has them.
-        /// </summary>
-        [Theory]
-        [InlineData(false)]
-        [InlineData(true)]
-        public async Task AVaultWhoseOwnGetPropertiesFailsForALimitItCaught_IsRefused_FromTheHeight(bool asOnTestnet)
+        /// <summary>A vault's code with a getProperties of its own, which catches a limit and fails: a read of it from the height is stopped.</summary>
+        internal static string CatchesALimit(string uid, string owner)
         {
-            await Start();
-            var (tip, owner, uid) = (Tip, Casters[0], NewUid());
             string Rep(string line, int times) => string.Concat(Enumerable.Repeat(line + "\n", times));
-            var body = Pack(NEW29_ContractCodeTests.Source(VbtcTestContracts.VaultContractData(uid, owner.Address, "bc1p" + new string('4', 58))) + $@"
+            return Pack(NEW29_ContractCodeTests.Source(VbtcTestContracts.VaultContractData(uid, owner, "bc1p" + new string('4', 58))) + $@"
 var Long = ""x""
 {Rep("Long = Long + Long", 21)}var within = 0
 var w = """"
@@ -1776,6 +1854,21 @@ var q = 1 / (1 - within)
 return getVotingRules(1 / Zero, ""a"", 1, true)
 }}
 ");
+        }
+
+        /// <summary>
+        /// The node's read asks a contract for getProperties(Properties), a built-in, unless the code declares a function of that name: then
+        /// that is what runs. One that catches a limit in it and fails counts as code that failed for a limit, so the contract is refused.
+        /// So it is at testnet's block 462,800, with the heights of the reads as testnet has them.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AVaultWhoseOwnGetPropertiesFailsForALimitItCaught_IsRefused_FromTheHeight(bool asOnTestnet)
+        {
+            await Start();
+            var (tip, owner, uid) = (Tip, Casters[0], NewUid());
+            var body = CatchesALimit(uid, owner.Address);
             Globals.ContractTextReadCountHeight = tip + 1;
             if (asOnTestnet)
                 (Globals.ContractRunLimitsHeight, Globals.ContractReadLimitsHeight, Globals.StoredReadBudgetHeight, Globals.ContractTextReadCountHeight) =

@@ -609,10 +609,10 @@ namespace VerifiedXCore.Services
             // From the enforcement height: vaults created before the recording height are frozen, and the transactions
             // only the earlier way of working needs are refused for every vault. It asks whether each contract drawn on is a
             // vault: at admission the code of those the transaction names is read before it, a turn at a time. From
-            // Globals.ContractTextReadCountHeight it reads none, so none is read for what it refuses.
+            // Globals.ContractTextReadCountHeight it asks that of none, so none is read for what it refuses without.
             if (admissionReads != null && VerifiedXCore.Bitcoin.Attestation.BtcLegacyFreeze.Active(dataReaderHeight)
                 && (dataReaderHeight < Globals.ContractTextReadCountHeight ? VerifiedXCore.Bitcoin.Attestation.BtcLegacyFreeze.RetiredTypeRefusal(txRequest, dataReaderHeight)
-                    : VerifiedXCore.Bitcoin.Attestation.BtcLegacyFreeze.Refusal(txRequest, dataReaderHeight)) == null)
+                    : VerifiedXCore.Bitcoin.Attestation.BtcLegacyFreeze.Refusal(txRequest, dataReaderHeight, readCode: false)) == null)
                 await admissionReads.ReadVaultChecksAsync(dataReaderHeight);
             var legacyFreezeRefusal = VerifiedXCore.Bitcoin.Attestation.BtcLegacyFreeze.Refusal(txRequest, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1));
             if (legacyFreezeRefusal != null)
