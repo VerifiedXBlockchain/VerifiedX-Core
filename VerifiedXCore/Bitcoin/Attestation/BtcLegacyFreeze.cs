@@ -127,7 +127,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static bool ReadsAsOnRecord((string Code, string Address) vault, long height)
         {
             var reads = false;
-            using (ContractReadScope.Begin(height))
+            using (ContractReadScope.Begin(height, ContractReadScope.ForItself))
                 try
                 {
                     var timeless = LedgerIntegrityRules.ContractCodeIsTimeless(vault.Code, out var fault);

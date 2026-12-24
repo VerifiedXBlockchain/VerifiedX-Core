@@ -40,7 +40,7 @@ namespace VerifiedXCore
 
             // VX-03: the validator/consensus controller belongs to the validator host (StartupP2PCaster,
             // ValAPIPort) only. Default discovery also exposed all of its routes on this wallet API host.
-            services.AddControllers().ConfigureApplicationPartManager(apm =>
+            services.AddControllers(options => options.Filters.Add(new Trillium.ContractRequestReads.Filter())).ConfigureApplicationPartManager(apm =>
                 apm.FeatureProviders.Add(new WithoutControllerFeatureProvider<Controllers.ValidatorController>()));
             //services.AddApiVersioning(options =>
             //{

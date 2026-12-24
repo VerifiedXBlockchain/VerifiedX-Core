@@ -748,6 +748,7 @@ namespace VerifiedXCore.Data
 
         public static async Task CheckPoint()
         {
+            using var waits = VerifiedXCore.Trillium.ContractReadScope.WaitsForQueries();
             try
             {
                 DB.Checkpoint();

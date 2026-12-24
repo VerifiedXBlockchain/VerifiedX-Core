@@ -274,7 +274,7 @@ namespace VerifiedXCore.Data
 		/// </summary>
 		internal static SmartContractMain ReadForRestore(string scUID, string contractData)
 		{
-			using var scope = VerifiedXCore.Trillium.ContractReadScope.Begin((Globals.LastBlock?.Height ?? 0) + 1);
+			using var scope = VerifiedXCore.Trillium.ContractReadScope.Begin((Globals.LastBlock?.Height ?? 0) + 1, VerifiedXCore.Trillium.ContractReadScope.ForItself);
 			return SmartContractMain.ReadStored(scUID, contractData);
 		}
 

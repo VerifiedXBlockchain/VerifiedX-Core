@@ -272,7 +272,7 @@ namespace VerifiedXCore.Tests
                 "StateData.cs", "StateData.cs",                         // UpdateTreis, UpdateTreiFromReserve
                 "TransactionValidatorService.cs",                       // VerifyTX, below Globals.StoredReadBudgetHeight
                 "VBTCWithdrawalStoreRebuildService.cs",                 // the store worked out again as the applies did
-            }, FilesWith(@"ContractReadScope\.Suspend\(\)").Where(f => f != "ContractReadBudget.cs"));
+            }, FilesWith(@"ContractReadScope\.Suspend\(").Where(f => f != "ContractReadBudget.cs"));
         }
 
         /// <summary>

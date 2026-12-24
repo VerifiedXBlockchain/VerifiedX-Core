@@ -1489,6 +1489,8 @@ namespace VerifiedXCore.Services
         {
             digest ??= BodyDigest(body);
             if (_bodyFacts.TryGet(digest, out var kept)) return kept;
+            using var place = VerifiedXCore.Trillium.ContractRequestReads.Place(); // for a request: a few are parsed at a time
+            if (place != null && _bodyFacts.TryGet(digest, out kept)) return kept; // parsed while it waited
             var facts = ParseFacts(body);
             if (facts.Fault == null) _bodyFacts.Set(digest, facts);
             VerifiedXCore.Trillium.ContractReadWork.NoteSpent(facts.TextUnits); // this node's own measure: kept, it costs nothing again

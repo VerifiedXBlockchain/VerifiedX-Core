@@ -339,7 +339,7 @@ namespace VerifiedXCore.Bitcoin.Services
             if (string.IsNullOrEmpty(scUID) || string.IsNullOrEmpty(contractData)) return null;
             try
             {
-                using var scope = VerifiedXCore.Trillium.ContractReadScope.IsOpen ? null : VerifiedXCore.Trillium.ContractReadScope.Begin(RuleHeight);
+                using var scope = VerifiedXCore.Trillium.ContractReadScope.IsOpen ? null : VerifiedXCore.Trillium.ContractReadScope.Begin(RuleHeight, VerifiedXCore.Trillium.ContractReadScope.ForItself);
                 if (!IsVbtcV2Contract(new SmartContractStateTrei { SmartContractUID = scUID, ContractData = contractData })) return null;
                 var vault = SmartContractMain.ReadStored(scUID, contractData);
                 return vault != null && string.Equals(vault.SmartContractUID, scUID, StringComparison.Ordinal)
@@ -361,7 +361,7 @@ namespace VerifiedXCore.Bitcoin.Services
             {
                 // The wallet's own read is held to a budget of its own, as a restore's is (AccountData.ReadForRestore); one the
                 // budget stops is kept as a failed read, below.
-                using var scope = VerifiedXCore.Trillium.ContractReadScope.IsOpen ? null : VerifiedXCore.Trillium.ContractReadScope.Begin(RuleHeight);
+                using var scope = VerifiedXCore.Trillium.ContractReadScope.IsOpen ? null : VerifiedXCore.Trillium.ContractReadScope.Begin(RuleHeight, VerifiedXCore.Trillium.ContractReadScope.ForItself);
                 if (IsVbtcV2Contract(new SmartContractStateTrei { SmartContractUID = scUID, ContractData = contractData })) return true;
                 // "Not a vault" is taken only as a settled answer: one the check keeps. A read that failed (whatever the reason,
                 // running out of memory included) answers no without keeping it, and the record stays until it reads.
