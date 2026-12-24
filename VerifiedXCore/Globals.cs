@@ -1908,6 +1908,15 @@ namespace VerifiedXCore
         public static long WithdrawalMatchBudgetHeight = long.MaxValue;
         public const long WithdrawalMatchBudgetTestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this height what contract code sends with the language's send() is kept for that one read of the code and
+        /// dropped with it (VerifiedXCore.Trillium.TrilliumRepl): in a block from its own height, and outside one (admission,
+        /// the API, a key ceremony) from the next block's. Below it the texts went into one table for the whole process that
+        /// was never emptied, and a second send of a key it held threw, so the same code read differently on a node that had
+        /// read it before and on one just started. Unset (long.MaxValue) on mainnet and testnet.
+        /// </summary>
+        public static long ContractSendsPerReadHeight = long.MaxValue;
+        public const long ContractSendsPerReadTestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this height a seat's attestation-outage record (Bitcoin.Attestation.BtcReportOutage) speaks only for the
         /// suspension it was written at. It goes when its seat leaves that suspension (out, or a request to leave served), as
         /// it already did on a return. A seat counts as suspended for the outage only while it is still suspended at that
