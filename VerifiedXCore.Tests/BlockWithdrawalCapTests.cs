@@ -161,6 +161,13 @@ namespace VerifiedXCore.Tests
             Assert.InRange(BlockWithdrawalCap.DataReadForTests, 1, BlockWithdrawalCap.PoolDataRead);
             Assert.InRange(kept.Count(t => BlockWithdrawalCap.CountOf(t) > 0), 30, 45);                        // of 28 KB each, and the six that go along
             Assert.Equal(200 + 3, kept.Count(t => BlockWithdrawalCap.CountOf(t) == 0));
+
+            // One too long for what is left of it does not end the reading: short ones after it still have their turn.
+            var rest = 1024 * 1024 % data.Length;
+            var small = Enumerable.Range(0, 20).Select(i => Asks($"m{i:D2}", 0)).ToList();
+            Assert.InRange(small.Sum(t => t.Data!.Length), 1, rest / 2);
+            for (var block = 0; block < 10; block++)
+                Assert.Equal(20, BlockWithdrawalCap.WithinPool(pool.Concat(small).ToList(), Gate + block).Count(small.Contains));
         }
 
         /// <summary>A pool is in no order of nonces: a sender's later transactions wait for the one left out, and nothing before it does, nor what would take its place.</summary>
