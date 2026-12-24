@@ -60,6 +60,8 @@ namespace VerifiedXCore.Tests
                 await Start();
                 var (vault, tracked) = await AHeldRequestOnAFloodedVault();
                 var before = await SpendableOf(vault, Signers[1]);
+                // The wallet's answer before it is mined says what the cancel of a held one does.
+                Assert.Contains("closed at its vault's turn", BtcWithdrawals.CancelOutcome(vault, tracked.Hash));
                 var cancel = Cancel(Signers[1], vault, tracked.Hash);
                 var at = Next(retry: false);
                 Assert.True((await Verify(cancel, at)).Ok); // held, and cancellable
@@ -71,6 +73,10 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(VaultWithdrawalState.Waiting, row.State);
                 Assert.Equal(at, row.CancelRequestedAtVfxHeight);
                 Assert.Equal(before, await SpendableOf(vault, Signers[1])); // not refunded yet
+                // And the escrow list shows its cancel pending.
+                var listed = VerifiedXCore.Bitcoin.Services.VBTCService.DescribeEscrowedWithdrawals(Signers[1].Address, vault).Requests
+                    .Select(Newtonsoft.Json.Linq.JObject.FromObject).Single(r => (string)r["RequestHash"]! == tracked.Hash);
+                Assert.True((bool)listed["CancellationPending"]!);
                 // A second cancel is refused by the check and changes nothing applied.
                 var again = Cancel(Signers[1], vault, tracked.Hash);
                 var (ok, why) = await Verify(again, Tip + 1);
@@ -117,6 +123,37 @@ namespace VerifiedXCore.Tests
                 Assert.Null(row.CancelRequestedAtVfxHeight);
                 Assert.Equal(BtcWithdrawals.PinBudgetWaitingReason, row.WaitingReason);
                 Assert.True((await Verify(cancel, Tip + 1)).Ok); // and its cancel is taken again
+            }
+            finally { RestoreMatchHeights(prior); }
+        }
+
+        [Fact]
+        public async Task FromTheHeight_ManyCancelsTakenOnOneVault_PutItsKeptPaymentsByDestinationOnceAtItsTurn()
+        {
+            const int cancels = 20;
+            var prior = DevnetMatchHeights();
+            (Globals.VaultShortfallSharedFromStartHeight, Globals.TakeoverPayoutBoundHeight) = (1, 1);
+            try
+            {
+                await Start();
+                var (vault, _) = await AHeldRequestOnAFloodedVault();
+                var held = BtcAttestStore.WithdrawalsOf(vault, VaultWithdrawalState.Waiting)
+                    .Where(w => w.Requester == Signers[0].Address && BtcWithdrawals.HeldSince(w) != null).Take(cancels).ToList();
+                Assert.Equal(cancels, held.Count);
+                // All taken in one block whose start has no budget left for them (they stay held).
+                var at = Next(retry: false);
+                BtcWithdrawals.PinBudgetStartsUsedForTests = 20_000;
+                try { await ValidThenApply(at, held.Select(w => Cancel(Signers[0], vault, w.RequestHash)).ToArray()); }
+                finally { BtcWithdrawals.PinBudgetStartsUsedForTests = null; }
+                Assert.All(held, w => Assert.NotNull(BtcAttestStore.Withdrawal(w.Ref)!.CancelRequestedAtVfxHeight));
+                // The vault's next turn closes all of them, each a write: its payments are put by destination once, again only after a claim.
+                var builds = BtcWithdrawals.IndexBuildsForTests;
+                await Apply(Next(retry: false));
+                builds = BtcWithdrawals.IndexBuildsForTests - builds;
+                var closed = held.Select(w => BtcAttestStore.Withdrawal(w.Ref)!).ToList();
+                Assert.All(closed, w => Assert.NotEqual(VaultWithdrawalState.Waiting, w.State));
+                var settled = closed.Count(w => w.State == VaultWithdrawalState.Settled);
+                Assert.True(builds <= 2 + settled, $"{builds} builds for {cancels} closes ({settled} settled)");
             }
             finally { RestoreMatchHeights(prior); }
         }

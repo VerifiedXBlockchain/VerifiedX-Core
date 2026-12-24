@@ -1046,18 +1046,45 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static int OpenPaymentsTo(VaultWithdrawalRow row, List<VaultPaymentRow> kept, LiteDatabase? db)
         {
             if (PaymentIndexOffForTests) return kept.Count(p => p.ClaimedByRef == null && !p.Dropped && CouldPay(row, p.Outputs));
-            var reads = RetryReadsOf(row.SmartContractUID, db);
-            var index = reads?.PaymentsByDestination is { } known && ReferenceEquals(known.Source, kept) ? known : KeptPaymentsByDestination.Of(kept);
-            if (reads != null) reads.PaymentsByDestination = index;
-            return index.OpenTo(row.DestinationScriptHex!);
+            return IndexOf(kept, RetryReadsOf(row.SmartContractUID, db)).OpenTo(row.DestinationScriptHex!);
         }
 
         /// <summary>
         /// The vault's kept payments in the order a row is matched to them (Bitcoin height, then transaction), and those of each
         /// destination they pay at least dust (<see cref="PaymentOutputs"/>): worked out once for the list read (once per pass).
         /// </summary>
+        /// <summary>
+        /// The kept payments put by destination (<see cref="KeptPaymentsByDestination"/>) for <paramref name="kept"/>: the pass's, or the
+        /// one made for this same list while no kept payment has been written since (KeptPaymentsCache.WritesVersion), or made now. A
+        /// block's matching gets one list a vault (KeptPaymentsCache), so the rows closed at a vault's turn, each a write that starts
+        /// the pass's reads again, put its payments by destination once, not once a row. Every claim through it is a write, after
+        /// which it is made again; what it answers is what one made now answers.
+        /// </summary>
+        private static KeptPaymentsByDestination IndexOf(List<VaultPaymentRow> kept, VaultReads? reads)
+        {
+            if (reads?.PaymentsByDestination is { } known && ReferenceEquals(known.Source, kept)) return known;
+            var version = KeptPaymentsCache.WritesVersion;
+            var indexes = _indexes ??= new System.Runtime.CompilerServices.ConditionalWeakTable<List<VaultPaymentRow>, KeptPaymentsByDestination>();
+            if (!indexes.TryGetValue(kept, out var index) || index.Version != version)
+            {
+                index = KeptPaymentsByDestination.Of(kept);
+                index.Version = version;
+                indexes.AddOrUpdate(kept, index);
+                IndexBuildsForTests++;
+            }
+            if (reads != null) reads.PaymentsByDestination = index;
+            return index;
+        }
+
+        /// <summary>Of this thread (what is made is filled in as it is asked), held weakly by the list.</summary>
+        [ThreadStatic] private static System.Runtime.CompilerServices.ConditionalWeakTable<List<VaultPaymentRow>, KeptPaymentsByDestination>? _indexes;
+
+        /// <summary>Tests only: how many times kept payments were put by destination, on this thread.</summary>
+        [ThreadStatic] internal static long IndexBuildsForTests;
+
         private sealed class KeptPaymentsByDestination
         {
+            public long Version;
             public IReadOnlyList<VaultPaymentRow> Source = Array.Empty<VaultPaymentRow>();
             public List<VaultPaymentRow> Ordered = new();
             public Dictionary<string, List<int>> ByDestination = new(StringComparer.OrdinalIgnoreCase);
@@ -1186,8 +1213,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static bool ClaimRememberedPaymentIndexed(VaultWithdrawalRow row, List<VaultPaymentRow> kept, long vfxHeight, LiteDatabase? db, ref VaultShortfall? figure)
         {
             var reads = RetryReadsOf(row.SmartContractUID, db);
-            var index = reads?.PaymentsByDestination is { } known && ReferenceEquals(known.Source, kept) ? known : KeptPaymentsByDestination.Of(kept);
-            if (reads != null) reads.PaymentsByDestination = index;
+            var index = IndexOf(kept, reads);
             static bool Open(VaultPaymentRow p) => p.ClaimedByRef == null && !p.Dropped;
             if (!PaymentAmountsOffForTests && ClaimByAmount(row, index, vfxHeight, db, ref figure) is { } byAmount) return byAmount;
             if (index.ByDestination.TryGetValue(row.DestinationScriptHex!, out var positions))

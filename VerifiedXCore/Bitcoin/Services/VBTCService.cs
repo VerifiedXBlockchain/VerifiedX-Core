@@ -141,7 +141,10 @@ namespace VerifiedXCore.Bitcoin.Services
                         : r.RequestBlockHeight + VBTCWithdrawalRequest.EXPIRY_BLOCKS,
                     Expired = isExpired,
                     Unpayable = watched == null && GetUnpayableWithdrawalMessage(r) != null,
-                    CancellationPending = watched == null && VBTCWithdrawalCancellation.HasPendingCancellation(r.TransactionHash, now, scUID),
+                    // On a watched vault, a held withdrawal whose cancel is taken and closes it at its vault's turn (from WithdrawalMatchBudgetHeight).
+                    CancellationPending = watched == null
+                        ? VBTCWithdrawalCancellation.HasPendingCancellation(r.TransactionHash, now, scUID)
+                        : watched.State == Attestation.VaultWithdrawalState.Waiting && watched.CancelRequestedAtVfxHeight != null,
                     Attested = watched != null,
                     AttestedState = watched?.State.ToString(),
                     BitcoinTxid = watched?.Pins.LastOrDefault(p => !p.Dead)?.Txid,

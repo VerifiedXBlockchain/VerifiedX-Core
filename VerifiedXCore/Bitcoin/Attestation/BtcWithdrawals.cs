@@ -680,6 +680,21 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 ? row.HeldSinceVfxHeight ?? Globals.WithdrawalMatchBudgetHeight
                 : null;
 
+        /// <summary>
+        /// What mining a cancel of the withdrawal does, for the wallet's answers before it is mined: closed and refunded at once; or, from
+        /// Globals.WithdrawalMatchBudgetHeight for a withdrawal the block's budget holds back, taken and closed at its vault's turn a
+        /// block or a few later, paid instead of refunded when Bitcoin already shows a payment of it (ApplyCancel).
+        /// </summary>
+        public static string CancelOutcome(string? scUID, string? requestHash)
+        {
+            var height = (Globals.LastBlock?.Height ?? 0) + 1;
+            if (height < Globals.WithdrawalMatchBudgetHeight) return "When it is mined the withdrawal is closed and its vBTC returned at once; no vote is held.";
+            var held = BtcVaultView.Row(scUID, requestHash) is { } row && row.State == VaultWithdrawalState.Waiting && HeldSince(row) != null;
+            return held
+                ? "This withdrawal is held back by its block's budget. When the cancel is mined it is taken, and the withdrawal is closed at its vault's turn among the held ones, a block or a few later: paid by the payment if Bitcoin already shows one for it, and then not refunded; otherwise its vBTC is returned in full. No vote is held."
+                : "When it is mined the withdrawal is closed and its vBTC returned at once, unless its block's budget has held it back by then: it is then closed at its vault's turn a block or a few later, paid instead of refunded if Bitcoin already shows a payment of it. No vote is held.";
+        }
+
         internal const string CancelTakenMessage = "This withdrawal's cancellation is already taken: it is closed at its vault's next turn, settled if Bitcoin shows a payment of it and refunded otherwise.";
 
         private const string CancelledWhy = "its requester cancelled it before it was pinned";

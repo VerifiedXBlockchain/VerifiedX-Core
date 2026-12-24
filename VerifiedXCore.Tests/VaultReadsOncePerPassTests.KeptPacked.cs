@@ -105,6 +105,7 @@ namespace VerifiedXCore.Tests
                 reads = KeptPaymentsCache.StoreReadsForTests;
                 await Apply(Next(retry: true)); // every waiting row tried again, matched to the payments as kept
                 Assert.Equal(tooLarge ? reads + 1 : reads, KeptPaymentsCache.StoreReadsForTests); // once, or not at all when kept
+                Assert.Equal(0, KeptPaymentsCache.BlockReadsForTests); // what the block held for its matching went with it
                 var outcome = string.Join("\n", txs.Select(t => Row(t, vault.Uid)).Select(r => $"{r.State}|{r.SettledTxid}|{r.WaitingReason}"));
                 Assert.Contains("Settled|", outcome);
                 Assert.Equal(tooLarge ? 0 : 11, KeptPaymentsCache.SizeForTests.Transactions);

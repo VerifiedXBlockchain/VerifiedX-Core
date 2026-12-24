@@ -101,6 +101,21 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>What an entry takes besides its payments: the entry, its key, its place among the uses and the dictionary's slot.</summary>
         private const long EntryBytes = 512;
 
+        /// <summary>Moves on with every kept payment written, of any vault (what is made of a list of them is made again after one).</summary>
+        public static long WritesVersion { get { lock (Gate) return _writes; } }
+
+        /// <summary>
+        /// The block's apply ended (StateData.UpdateTreis): what it read of each vault's payments, held for its matching only, is let go.
+        /// What is kept from block to block, packed, stays.
+        /// </summary>
+        public static void BlockEnded()
+        {
+            lock (Gate) { _thisBlock.Clear(); _outputsThisBlock.Clear(); _blockHeight = long.MinValue; }
+        }
+
+        /// <summary>Tests only: how many vaults' reads the block holds for its matching (none once its apply has ended).</summary>
+        internal static int BlockReadsForTests { get { lock (Gate) return _thisBlock.Count + _outputsThisBlock.Count; } }
+
         /// <summary>Tests only: every read goes to the store, as before.</summary>
         internal static bool OffForTests;
         private static long _storeReads;
@@ -147,15 +162,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 }
                 if (_thisBlock.TryGetValue(key, out var read))
                 {
-                    if (read.AllKeys == BtcAttestStore.AllKeysVersion && read.SeenFrom <= seenFrom)
+                    // The same list for the same window, so what is made of it is made once a block (BtcWithdrawals.IndexOf); nobody changes it.
+                    if (read.AllKeys == BtcAttestStore.AllKeysVersion && read.SeenFrom == seenFrom) return read.Views;
+                    if (read.AllKeys == BtcAttestStore.AllKeysVersion && read.SeenFrom < seenFrom)
                         return read.Views.Where(v => v.SeenAtVfxHeight >= seenFrom).ToList();
                     _thisBlock.Remove(key);
                 }
                 if (_byVault.TryGetValue(key, out kept))
                 {
-                    var unpacked = kept.Payments.Select(Unpack).ToList();
-                    _thisBlock[key] = new BlockRead { AllKeys = kept.AllKeys, SeenFrom = kept.SeenFrom, Views = unpacked };
-                    return unpacked.ToList();
+                    var unpacked = kept.Payments.Where(p => p.SeenAtVfxHeight >= seenFrom).Select(Unpack).ToList();
+                    _thisBlock[key] = new BlockRead { AllKeys = kept.AllKeys, SeenFrom = seenFrom, Views = unpacked };
+                    return unpacked;
                 }
                 writes = _writes;
             }
@@ -201,7 +218,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     _bytes += rowBytes;
                 }
             }
-            return views.ToList();
+            return views;
         }
 
         /// <summary>The payment takes the outputs kept for its transaction, or its own become them (counted once).</summary>
@@ -256,7 +273,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     _thisBlock.Remove(key);
                     return;
                 }
-                if (kept != null) (kept.Payments[keptAt].ClaimedByRef, kept.Payments[keptAt].Dropped, kept.Payments[keptAt].LastModifiedHeight) = (row.ClaimedByRef, row.Dropped, row.LastModifiedHeight);
+                if (kept != null)
+                {
+                    var payment = kept.Payments[keptAt];
+                    var grown = Str(row.ClaimedByRef) - Str(payment.ClaimedByRef); // the claim's reference is counted as kept
+                    (payment.ClaimedByRef, payment.Dropped, payment.LastModifiedHeight) = (row.ClaimedByRef, row.Dropped, row.LastModifiedHeight);
+                    (kept.Bytes, _bytes) = (kept.Bytes + grown, _bytes + grown);
+                }
                 if (read != null) (read.Views[readAt].ClaimedByRef, read.Views[readAt].Dropped, read.Views[readAt].LastModifiedHeight) = (row.ClaimedByRef, row.Dropped, row.LastModifiedHeight);
             }
         }

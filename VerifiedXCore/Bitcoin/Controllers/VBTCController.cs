@@ -2068,13 +2068,14 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     return JsonConvert.SerializeObject(new { Success = false, Message = result });
 
                 // A vault the chain watches: no vote. The cancel is accepted only while no Bitcoin transaction is fixed
-                // for the withdrawal, and takes effect in the block that mines it.
+                // for the withdrawal, and takes effect in the block that mines it (from WithdrawalMatchBudgetHeight, for a held one,
+                // at its vault's turn: BtcWithdrawals.CancelOutcome).
                 if (VerifiedXCore.Bitcoin.Attestation.BtcAttestBalance.IsAttestedVault(payload.SmartContractUID))
                     return JsonConvert.SerializeObject(new
                     {
                         Success = true,
                         Attested = true,
-                        Message = "Cancel transaction broadcast. When it is mined the withdrawal is closed and its vBTC returned at once; no vote is held.",
+                        Message = "Cancel transaction broadcast. " + VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.CancelOutcome(payload.SmartContractUID, payload.WithdrawalRequestHash),
                         CancelTxHash = result
                     });
 
@@ -3843,7 +3844,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     Data = tx.Data,
                     Attested = attestedCancel,
                     Message = attestedCancel
-                        ? "Sign the Hash field and submit via SendRawCancelWithdrawalTx. When it is mined the withdrawal is closed and its vBTC returned at once; no vote is held."
+                        ? "Sign the Hash field and submit via SendRawCancelWithdrawalTx. " + VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.CancelOutcome(payload.SmartContractUID, payload.WithdrawalRequestHash)
                         : "Sign the Hash field and submit via SendRawCancelWithdrawalTx."
                 });
             }
