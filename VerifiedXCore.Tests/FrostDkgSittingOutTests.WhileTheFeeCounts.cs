@@ -150,6 +150,18 @@ namespace VerifiedXCore.Tests
             Assert.True(run.Result != null && run.Result.ParticipantAddresses.Contains(limited), $"{run.Error} after {run.Attempts} attempts");
         }
 
+        /// <summary>Where every validator is needed, one that sees the fee's block many blocks after the coordinator is asked until it does.</summary>
+        [Fact]
+        public async Task WhereEveryValidatorIsNeeded_OneThatSeesTheFeeLate_IsWaitedFor()
+        {
+            using var network = new Timed(5);
+            Assert.Equal(5, network.Needed);
+            network.Behind[network.All[0].ValidatorAddress] = 8;
+            var run = await network.Create();
+            Assert.True(run.Result != null, $"{run.Error} after {run.Attempts} attempts");
+            Assert.Equal((5, 1), (run.Result!.ParticipantAddresses.Count, network.Paid));
+        }
+
         /// <summary>
         /// A creation that is done soon after the fee asks nobody earlier than the floor needs it, one that failed a recent ceremony least of all;
         /// nor does one that no fee was paid for, however long it takes.
