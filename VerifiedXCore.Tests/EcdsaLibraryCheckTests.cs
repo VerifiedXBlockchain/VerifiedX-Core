@@ -34,10 +34,16 @@ namespace VerifiedXCore.Tests
         /// <summary>The library multiplies by it in place of a full product (x becomes a cube root of one times x).</summary>
         private static readonly BigInteger Lambda = BinaryAscii.numberFromHex("5363ad4cc05c30e0a5261c028812645a122e22ea20816678df02967c1b23bd72");
 
+        private readonly string _tempRoot = Path.Combine(Path.GetTempPath(), $"ecdsa_library_{Guid.NewGuid():N}") + Path.DirectorySeparatorChar;
+        private readonly string? _priorCustomPath = Globals.CustomPath;
         private int _library, _own;
 
         public EcdsaLibraryCheckTests()
         {
+            // A failure of the library is logged: into this folder, not the node's own.
+            Directory.CreateDirectory(_tempRoot);
+            Globals.CustomPath = _tempRoot;
+            Ecdsa.LibraryFailureLogged = 0;
             Ecdsa.BeforeLibraryForTests = () => Interlocked.Increment(ref _library);
             Ecdsa.BeforeOwnArithmeticForTests = () => Interlocked.Increment(ref _own);
         }
@@ -46,6 +52,9 @@ namespace VerifiedXCore.Tests
         {
             Ecdsa.BeforeLibraryForTests = null;
             Ecdsa.BeforeOwnArithmeticForTests = null;
+            Ecdsa.LibraryFailureLogged = 0;
+            Globals.CustomPath = _priorCustomPath;
+            try { Directory.Delete(_tempRoot, recursive: true); } catch (IOException) { } // a log line may still be on its way
         }
 
         private sealed record Input(string Kind, BigInteger Hash, BigInteger R, BigInteger S, Point Key)
