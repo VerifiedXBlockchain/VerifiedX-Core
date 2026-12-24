@@ -1118,6 +1118,36 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A fold of five transactions' worth of keys taken back: its taking-back entries are read once, not again for each
+        /// transaction that puts some back, and the elements are those of the checkpoint again.
+        /// </summary>
+        [Fact]
+        public void AFoldTakenBack_ReadsItsEntriesOnce()
+        {
+            const int keys = 5 * CheckpointAccumulator.WritesPerCommit;
+            At(Gate - 40, () => StateData.GetAccountStateTrei().InsertBulkSafe(Enumerable.Range(0, keys).Select(i => new AccountStateTrei { Key = $"xOnce{i:D5}", Balance = 1M }).ToList()));
+            Checkpoint(Gate);
+            var rowsAtGate = StateData.GetAccountStateTrei().Find(x => x.Key.StartsWith("xOnce")).ToList();
+            At(Gate + 1, () =>
+            {
+                var rows = StateData.GetAccountStateTrei().Find(x => x.Key.StartsWith("xOnce")).ToList();
+                foreach (var a in rows) a.Balance = 2M;
+                StateData.GetAccountStateTrei().UpdateSafe(rows);
+            });
+            StateData.NoteStateAppliedThrough(Gate + 1);
+            Start(Gate + 2);                                                                     // folded to Gate + 1
+            Assert.Equal(keys, DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.UndoCollection).Count());
+            StateData.NoteStateAppliedThrough(Gate);                                             // block Gate + 1 taken back
+            foreach (var row in rowsAtGate) StateData.GetAccountStateTrei().Update(row);
+            StateData.NoteStateAppliedThrough(Gate + 1);
+            var (read, back) = (CheckpointAccumulator.UndoEntriesReadForTests, CheckpointAccumulator.FoldsTakenBackForTests);
+            Start(Gate + 2);
+            Assert.Equal(back + 1, CheckpointAccumulator.FoldsTakenBackForTests);
+            Assert.Equal(keys, CheckpointAccumulator.UndoEntriesReadForTests - read);
+            Checkpoint(Gate + 10);
+        }
+
+        /// <summary>
         /// A catch-up fold that meets exactly the budget at its first height, or one more or one less, and rows above it: the
         /// rows above are folded later or read by the checkpoint, never skipped, and the commitment is the one built whole.
         /// </summary>

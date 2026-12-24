@@ -1004,6 +1004,8 @@ namespace VerifiedXCore.Services
         /// <summary>Test seams: the folds taken back; a step a kept element put back.</summary>
         internal static long FoldsTakenBackForTests;
         internal static Action? UndoStepForTests;
+        /// <summary>Test seam: the taking-back entries read to put back folds' elements.</summary>
+        internal static long UndoEntriesReadForTests;
 
         /// <summary>The block (and the part of the next) the last fold stands at, for tests: null when there is none.</summary>
         internal static (long To, string ToHash, long PartialHeight)? FoldedToForTests()
@@ -1055,12 +1057,16 @@ namespace VerifiedXCore.Services
             foreach (var f in folds.Where(f => f["_id"].AsInt32 > keep).Reverse())
             {
                 var seq = f["_id"].AsInt32;
+                // Latest written first: two keys the collation takes as one share an element, and the earlier entry holds what
+                // was there before both. The fold's entries are read once, then put back a transaction's worth at a time.
+                var entries = undo.Find(BsonExpression.Create("Fold = @0", seq)).OrderByDescending(e => e["N"].AsInt32).ToList();
+                UndoEntriesReadForTests += entries.Count;
+                var next = 0;
                 while (true)
                 {
-                    // Latest written first: two keys the collation takes as one share an element, and the earlier entry holds
-                    // what was there before both.
                     if (limit <= 0) return false;                             // the rest at the next block's start
-                    var batch = undo.Find(BsonExpression.Create("Fold = @0", seq)).OrderByDescending(e => e["N"].AsInt32).Take((int)Math.Min(WritesPerCommit, limit)).ToList();
+                    var batch = entries.Skip(next).Take((int)Math.Min(WritesPerCommit, limit)).ToList();
+                    next += batch.Count;
                     limit -= batch.Count;
                     var began = d.BeginTrans();
                     try
@@ -1074,7 +1080,7 @@ namespace VerifiedXCore.Services
                             else into.Upsert(e["Old"].AsDocument);
                             undo.Delete(e["_id"]);
                         }
-                        var done = !undo.Exists(BsonExpression.Create("Fold = @0", seq));
+                        var done = next >= entries.Count;
                         if (done) Folds(d).Delete(seq);
                         if (began) d.Commit();
                         if (done) break;
