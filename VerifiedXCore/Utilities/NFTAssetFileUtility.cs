@@ -596,6 +596,15 @@ namespace VerifiedXCore.Utilities
         {
             List<string> assets = new List<string>();
 
+            // A copy that keeps no texts holds its main asset only: the others are named by the contract's code on the chain, which
+            // its transfer carries too.
+            if (sc.TextsOnChain && SmartContractStateTrei.GetSmartContractHeader(sc.SmartContractUID) is { } onChain)
+            {
+                var read = SmartContractMain.ReadStored(onChain.SmartContractUID, onChain.ContractData);
+                read.SmartContractUID = onChain.SmartContractUID;
+                sc = read;
+            }
+
             if (sc.SmartContractAsset != null)
             {
                 assets.Add(sc.SmartContractAsset.Name);

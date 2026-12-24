@@ -1053,11 +1053,14 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (sc == null)
                     return await SCLogUtility.LogAndReturn($"Failed to find Smart Contract Data: {scUID}", "VBTCService.TransferOwnership()", false);
 
-                if (sc.Features == null)
+                // A copy that keeps no texts (one an earlier build left so) has no features: the vault's are the chain's, and the
+                // transfer carries the chain's code (SmartContractService.TransferSmartContract).
+                var features = sc.TextsOnChain ? ChainVaultForRecord(scUID)?.Features : sc.Features;
+                if (features == null)
                     return await SCLogUtility.LogAndReturn($"Contract has no features: {scUID}", "VBTCService.TransferOwnership()", false);
 
                 // Get TokenizationV2 feature
-                var tknzFeature = sc.Features.Where(x => x.FeatureName == FeatureName.TokenizationV2).Select(x => x.FeatureFeatures).FirstOrDefault();
+                var tknzFeature = features.Where(x => x.FeatureName == FeatureName.TokenizationV2).Select(x => x.FeatureFeatures).FirstOrDefault();
 
                 if (tknzFeature == null)
                     return await SCLogUtility.LogAndReturn($"Contract missing a TokenizationV2 feature: {scUID}", "VBTCService.TransferOwnership()", false);

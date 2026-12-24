@@ -232,16 +232,17 @@ namespace VerifiedXCore.Models.SmartContracts
             /// <summary>As <see cref="FitReadCopy(SmartContractMain, string, string?)"/>, giving what the copy takes and whether it is a vault's.</summary>
             internal static string? FitReadCopy(SmartContractMain copy, string chainUid, string? code, out long stored, out bool vault)
             {
-                vault = false;
+                // Asked first: a vault's copy is never counted against the budget of copies sent here, nor left without texts.
+                vault = (code != null ? VerifiedXCore.Bitcoin.Services.VBTCService.ChainVaultForRecord(chainUid, code)
+                    : VerifiedXCore.Bitcoin.Services.VBTCService.ChainVaultForRecord(chainUid)) != null;
                 try { stored = StoredLength(copy); }
-                catch (Exception ex) { stored = 0; return $"its size could not be measured: {ex.Message}"; }
+                catch (Exception ex) { stored = 0; return vault ? null : $"its size could not be measured: {ex.Message}"; }
                 var limit = ReadCopyLimit(code);
                 if (stored <= limit) return null;
-                if (VerifiedXCore.Bitcoin.Services.VBTCService.ChainVaultForRecord(chainUid) == null)
+                if (!vault)
                     return $"it takes {stored} bytes, more than the {limit} a copy of this contract's code may take";
                 // A vault's copy is always kept, cut: its record and its owner's routes need it. Past the limit even cut, what is
                 // left is what the chain bounds from Globals.ContractTextBoundHeight (its ceremony's proof and validators).
-                vault = true;
                 CutVaultCopyTexts(copy);
                 try { stored = StoredLength(copy); } catch { }
                 if (stored > limit)
@@ -341,7 +342,7 @@ namespace VerifiedXCore.Models.SmartContracts
             /// Makes room for a copy of <paramref name="bytes"/> sent to this wallet: past the budget the oldest copies counted
             /// against it keep no texts, until a tenth of it is free, so the store is read for this once in a while only.
             /// </summary>
-            private static void MakeRoom(long bytes)
+            private static void MakeRoom(long bytes, long exceptId = 0)
             {
                 var total = ReceivedTotal();
                 if (total + bytes <= ReceivedCopiesBudgetBytes) return;
@@ -351,7 +352,8 @@ namespace VerifiedXCore.Models.SmartContracts
                 foreach (var sc in GetSCs().FindAll()) // the oldest first
                 {
                     if (total - freed <= target) break;
-                    if (sc.ReceivedTextBytes is not > 0 || sc.TextsOnChain) continue;
+                    if (sc.ReceivedTextBytes is not > 0 || sc.TextsOnChain || sc.Id == exceptId) continue;
+                    if (sc.Features?.Exists(f => f?.FeatureName == FeatureName.TokenizationV2) == true) continue; // a vault's, counted by an earlier build
                     stubs.Add(Stub(sc, sc.SmartContractUID));
                     freed += sc.ReceivedTextBytes.Value;
                 }
@@ -432,12 +434,26 @@ namespace VerifiedXCore.Models.SmartContracts
                 if (LocalSourcePath(held.SmartContractUID) is { } source && File.Exists(source)) File.Delete(source);
             }
 
+            /// <remarks>
+            /// A copy counted against the budget of copies sent here is measured again (a catch-up or an evolve gives it the chain's
+            /// states, which can take more than it did), and room is made for what it grew by.
+            /// </remarks>
             public static void UpdateSmartContract(SmartContractMain scMain)
             {
                 var scs = GetSCs();
 
-                scs.UpdateSafe(scMain);
-                ForgetReceivedTotal();
+                lock (BudgetGate)
+                {
+                    if (scMain.ReceivedTextBytes is long before && !scMain.TextsOnChain)
+                    {
+                        long now;
+                        try { now = StoredLength(scMain); } catch { now = before; }
+                        scMain.ReceivedTextBytes = now;
+                        if (now > before) MakeRoom(now - before, exceptId: scMain.Id);
+                    }
+                    scs.UpdateSafe(scMain);
+                    ForgetReceivedTotal();
+                }
             }
 
             public static void DeleteSmartContract(string scUID)
