@@ -174,15 +174,38 @@ namespace VerifiedXCore.Trillium
             foreach (var named in LedgerIntegrityRules.VaultChecksToRead(_tx))
             {
                 if (VBTCService.VaultAnswerKept(named)) continue; // the same code as one just read
-                if (_holdsPlace && Math.Max(_work.Units, _work.Spent) - _charged >= MostUnitsPerTurn)
-                {
-                    Leave();
-                    if (!FromABridgeCaster) WithinSendersAllowance();
-                }
-                await EnterAsync();
+                await EnterForNextAsync();
                 VBTCService.IsVbtcV2ContractHeader(named);
-                VerifiedXCore.Bitcoin.Attestation.BtcLegacyFreeze.IsFrozenForItsCode(named.SmartContractUID, height);
             }
+        }
+
+        /// <summary>
+        /// What BtcLegacyFreeze.Refusal says of <paramref name="tx"/> once the code of <paramref name="unread"/> is read, the vaults it had yet to
+        /// know whether they are frozen (a transaction may name a lock and not its vault): in the same turns, for the sender, and in a place to
+        /// the end, as code that fails is read again when it is asked about again. <paramref name="reads"/>: the transaction's own
+        /// (<see cref="For"/>); null when no other rule reads code for it.
+        /// </summary>
+        public static async Task<string?> FreezeRefusalAsync(ContractAdmissionReads? reads, Transaction tx, IReadOnlyList<string> unread, long height)
+        {
+            using var own = reads == null ? new ContractAdmissionReads(tx) : null;
+            foreach (var vault in unread)
+            {
+                if (!VerifiedXCore.Bitcoin.Attestation.BtcLegacyFreeze.HasCodeToRead(vault, height)) continue; // the same code as one just read
+                await (reads ?? own!).EnterForNextAsync();
+                VerifiedXCore.Bitcoin.Attestation.BtcLegacyFreeze.IsFrozenForItsCode(vault, height);
+            }
+            return VerifiedXCore.Bitcoin.Attestation.BtcLegacyFreeze.Refusal(tx, height);
+        }
+
+        /// <summary>Holds a place for the next contract's code: the one it has, or once a turn's worth was read in it (<see cref="MostUnitsPerTurn"/>) a new one in line.</summary>
+        private async Task EnterForNextAsync()
+        {
+            if (_holdsPlace && Math.Max(_work.Units, _work.Spent) - _charged >= MostUnitsPerTurn)
+            {
+                Leave();
+                if (!FromABridgeCaster) WithinSendersAllowance();
+            }
+            await EnterAsync();
         }
 
         /// <summary>

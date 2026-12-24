@@ -841,50 +841,64 @@ namespace VerifiedXCore.Tests
             }
             Task<(bool Ok, string Error)> Preflight(params string[] vaults) => VBTCService.ValidateTransferAllocations(holder.Address,
                 vaults.Select(uid => new VerifiedXCore.Bitcoin.Models.VBTCV2MultiTransferInput { SCUID = uid, Amount = 0.01M }).ToList(), 0.01M * vaults.Length);
+            Task<(bool Ok, string Error)> WithdrawalPreflight(params string[] vaults) => VBTCService.ValidateWithdrawalAllocations(holder.Address,
+                vaults.Select(uid => new VerifiedXCore.Bitcoin.Models.VBTCV2MultiWithdrawalInput { SCUID = uid, Amount = 0.01M }).ToList(), 0.01M * vaults.Length, 10);
 
             (Globals.StoredReadBudgetHeight, Globals.ContractTextReadCountHeight) = (height - 1, height + 1);
             await PlannedFrom(0.15M, enough: true, sound, frozen);
             Assert.Equal((true, ""), await Preflight(sound, frozen));
+            Assert.Equal((true, ""), await WithdrawalPreflight(sound, frozen));
 
             Globals.ContractTextReadCountHeight = height;
             await PlannedFrom(0.05M, enough: true, sound);
             await PlannedFrom(0.15M, enough: false, sound);                                                        // more than the sound one holds
             Assert.Equal((true, ""), await Preflight(sound));
             Assert.Equal((false, $"No vBTC can be transferred from {frozen}: the vault is frozen."), await Preflight(sound, frozen));
+            Assert.Equal((true, ""), await WithdrawalPreflight(sound));
+            Assert.Equal((false, $"No vBTC can be withdrawn from {frozen}: the vault is frozen."), await WithdrawalPreflight(sound, frozen));
+        }
+
+        /// <summary>The code with a feature list that is not a number, so every read of it fails at its end.</summary>
+        private static string FailsAtItsEnd(string body)
+        {
+            var source = NEW29_ContractCodeTests.Source(body);
+            var failing = System.Text.RegularExpressions.Regex.Replace(source, @"(function GetNFTFeatures\(\) : string\s*\{\s*return )Features", "$1\"none\"");
+            Assert.NotEqual(source, failing);
+            return Pack(failing);
         }
 
         /// <summary>
         /// At admission the code of a vault made between the two heights is read in a place and for the sender also when the transaction names
-        /// the vault's lock and not the vault.
+        /// the vault's lock and not the vault, and where what it says after that lock cannot be read. So is code that fails, which is read
+        /// again each time it is asked about.
         /// </summary>
         [Theory]
-        [InlineData(TransactionType.VBTC_V2_BRIDGE_UNLOCK, false)]
-        [InlineData(TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK, false)]
-        [InlineData(TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK, true)]
-        [InlineData(TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC, false)]
-        [InlineData(TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC, true)]
-        public async Task ATransactionThatNamesALockOnly_HasItsVaultsCodeReadInAPlace_ForItsSender(TransactionType type, bool allocated)
+        [InlineData(TransactionType.VBTC_V2_BRIDGE_UNLOCK, "\"LockId\":\"{0}\"", false)]
+        [InlineData(TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK, "\"LockId\":\"{0}\"", false)]
+        [InlineData(TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC, "\"LockId\":\"{0}\"", false)]
+        [InlineData(TransactionType.VBTC_V2_BRIDGE_UNLOCK, "\"LockId\":\"{0}\"", true)]
+        [InlineData(TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK, "\"Allocations\":[{{\"LockId\":\"{0}\"}}]", false)]
+        [InlineData(TransactionType.VBTC_V2_BRIDGE_UNLOCK, "\"Allocations\":[{{\"LockId\":\"{0}\"}},null]", false)]
+        [InlineData(TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK, "\"Allocations\":[{{\"LockId\":\"{0}\"}},null]", false)]
+        [InlineData(TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC, "\"Allocations\":[{{\"LockId\":\"{0}\"}},null]", false)]
+        public async Task ATransactionThatNamesALockOnly_HasItsVaultsCodeReadInAPlace_ForItsSender(TransactionType type, string naming, bool codeFails)
         {
             await Start();
             Globals.BitcoinAttestationHeight = 1;
             var (by, height) = (NewKey(), Tip + 1);
             (Globals.StoredReadBudgetHeight, Globals.ContractTextReadCountHeight) = (height - 1, height);
             StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = by.Address, Balance = 100M, Nonce = 0 });
-            var vault = Watched(Casters[0], madeAt: height - 1, code: uid => CatchesALimit(uid, Minter.Address));
+            var vault = Watched(Casters[0], madeAt: height - 1, code: codeFails ? uid => FailsAtItsEnd(VbtcTestContracts.VaultContractData(uid, Minter.Address, "bc1q" + new string('8', 38))) : uid => CatchesALimit(uid, Minter.Address));
             var lockId = Guid.NewGuid().ToString("N");
             VerifiedXCore.Bitcoin.Models.VBTCBridgeLockState.GetCollection().Insert(new VerifiedXCore.Bitcoin.Models.VBTCBridgeLockState
             {
                 LockId = lockId, SmartContractUID = vault, OwnerAddress = by.Address, Amount = 0.01M, AmountSats = 1_000_000, EvmDestination = "0x" + new string('1', 40),
             });
-            var tx = Signed(new VfxTx
-            {
-                ToAddress = by.Address, TransactionType = type,
-                Data = allocated ? JsonConvert.SerializeObject(new { Function = "Any()", Allocations = new[] { new { LockId = lockId, Amount = 0.001M } } })
-                    : JsonConvert.SerializeObject(new { Function = "Any()", LockId = lockId }),
-            }, by);
+            var tx = Signed(new VfxTx { ToAddress = by.Address, TransactionType = type, Data = "{\"Function\":\"Any()\"," + string.Format(naming, lockId) + "}" }, by);
 
-            var reads = 0;
-            SmartContractMain.DecompileForTests = _ => reads++;
+            var (reads, inNoPlace) = (0, 0);
+            var placesTaken = typeof(ContractAdmissionReads).GetField("_reading", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
+            SmartContractMain.DecompileForTests = _ => { reads++; if ((int)placesTaken.GetValue(null)! == 0) inNoPlace++; };
             var held = new List<ContractAdmissionReads>();
             var wait = ContractAdmissionReads.PlaceWaitMs;
             try
@@ -902,7 +916,7 @@ namespace VerifiedXCore.Tests
                 held.Clear();
                 Assert.Equal((false, $"The code of contract {vault} does not read as the vault whose Bitcoin the chain watches. No vBTC can be transferred, withdrawn or bridged from it."),
                     await TransactionValidatorService.VerifyTX(tx));
-                Assert.Equal(1, reads);
+                Assert.Equal((codeFails ? 2 : 1, 0), (reads, inNoPlace));
                 Assert.True(ContractAdmissionReads.UnitsOf(by.Address) > 0);
             }
             finally { SmartContractMain.DecompileForTests = null; ContractAdmissionReads.PlaceWaitMs = wait; held.ForEach(h => h.Dispose()); }

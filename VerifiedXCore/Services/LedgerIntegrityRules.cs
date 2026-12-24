@@ -1377,14 +1377,15 @@ namespace VerifiedXCore.Services
         public static bool ContractCodeIsTimeless(string? body) => NotTimelessBecause(body) == null;
 
         /// <summary>
-        /// <see cref="ContractCodeIsTimeless(string?)"/> for a caller that keeps what it makes of the answer: a fault of this node while it read
-        /// the text says nothing of the code, and is thrown (NodeStateFaultException) where the others are told "no".
+        /// <see cref="ContractCodeIsTimeless(string?)"/> for a caller that keeps what it makes of the answer: with a <paramref name="fault"/> of
+        /// this node while it read the text (its disk, its memory) the "no" says nothing of the code, and is not to be kept.
         /// </summary>
-        internal static bool ContractCodeIsTimelessOrFaults(string? body)
+        internal static bool ContractCodeIsTimeless(string? body, out Exception? fault)
         {
+            fault = null;
             if (string.IsNullOrEmpty(body)) return false;
             var facts = FactsOf(body);
-            if (facts.Fault != null) throw new VerifiedXCore.Data.NodeStateFaultException("This node could not read a contract's code: " + facts.Fault.Message, facts.Fault);
+            fault = facts.Fault;
             return facts.NotTimeless == null;
         }
 
@@ -3131,16 +3132,12 @@ namespace VerifiedXCore.Services
             tx.TransactionType.ToString().StartsWith("VBTC_V2_", StringComparison.Ordinal)
             || (tx.Data != null && SmartContractDeployBinding.ReadPayload(tx.Data, height).Function == "TransferVBTCV2()");
 
-        /// <summary>
-        /// The contracts <paramref name="tx"/> names whose code this node has yet to read to tell whether they are vBTC V2 vaults, and those it
-        /// names by a lock only whose code has yet to be read to tell whether they are frozen (BtcLegacyFreeze.VaultsOfLocksToRead).
-        /// </summary>
+        /// <summary>The contracts <paramref name="tx"/> names whose code this node has yet to read to tell whether they are vBTC V2 vaults.</summary>
         internal static List<SmartContractHeader> VaultChecksToRead(Transaction tx) =>
             tx?.Data == null || VerifiedXCore.Privacy.PrivateTransactionTypes.IsPrivateTransaction(tx.TransactionType)
                 || VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType)
                 ? new List<SmartContractHeader>()
-                : ReferencedContractUids(tx).Union(VerifiedXCore.Bitcoin.Attestation.BtcLegacyFreeze.VaultsOfLocksToRead(tx, VBTCService.RuleHeight), StringComparer.Ordinal)
-                    .Select(SmartContractStateTrei.GetSmartContractHeader)
+                : ReferencedContractUids(tx).Select(SmartContractStateTrei.GetSmartContractHeader)
                     .Where(header => header != null && !string.IsNullOrEmpty(header.ContractData) && !VBTCService.VaultAnswerKept(header)).ToList()!;
 
         /// <summary>

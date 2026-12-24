@@ -483,9 +483,9 @@ namespace VerifiedXCore.Bitcoin.Services
             {
                 // Under the rule the text is judged first, and code that is not timeless is not run at all: what it
                 // answers once it may not answer again (a per-process table, the clock), and the answer is cached.
-                if (plain && !VerifiedXCore.Services.LedgerIntegrityRules.ContractCodeIsTimeless(scState.ContractData))
+                if (plain && !VerifiedXCore.Services.LedgerIntegrityRules.ContractCodeIsTimeless(scState.ContractData, out var fault))
                 {
-                    _vbtcV2ContractCache[(scState.SmartContractUID, runLimited)] = (digest, plain, true, false, false);
+                    if (fault == null) _vbtcV2ContractCache[(scState.SmartContractUID, runLimited)] = (digest, plain, true, false, false);
                     return false;
                 }
                 if (!budgeted && DecompileFailureHeld(failureKey))
@@ -522,13 +522,10 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>The key a V2 check of the code with this digest is kept under, in a block or a judgement at admission.</summary>
         private static string V2CheckKey(bool plain, string digest) => $"v2|{plain}|{digest}";
 
-        /// <summary>
-        /// Whether <see cref="IsVbtcV2Contract"/> has an answer for the contract that it can give on this flow without running its code, and
-        /// for a vault the chain watches BtcLegacyFreeze.IsFrozenForItsCode has too.
-        /// </summary>
+        /// <summary>Whether <see cref="IsVbtcV2Contract"/> has an answer for the contract that it can give on this flow without running its code.</summary>
         internal static bool VaultAnswerKept(SmartContractHeader header)
         {
-            if (IsKnownVault(header.SmartContractUID, RuleHeight)) return !Attestation.BtcLegacyFreeze.HasCodeToRead(header.SmartContractUID, RuleHeight);
+            if (IsKnownVault(header.SmartContractUID, RuleHeight)) return true;
             var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(header.ContractData)));
             var plain = RuleHeight >= Globals.PathAuditRulesHeight;
             return (_vbtcV2ContractCache.TryGetValue((header.SmartContractUID, ReadIsRunLimited), out var kept) && kept.Plain == plain && kept.DataDigest == digest
@@ -2271,6 +2268,9 @@ namespace VerifiedXCore.Bitcoin.Services
 
                 if (balResult.availableBalance < input.Amount)
                     return (false, $"Insufficient vBTC balance for withdrawal input {input.SCUID}. Available: {balResult.availableBalance}, Requested: {input.Amount}");
+
+                if (Attestation.BtcLegacyFreeze.IsFrozen(input.SCUID, NextBlockHeight))
+                    return (false, $"No vBTC can be withdrawn from {input.SCUID}: the vault is frozen.");
             }
 
             return (true, string.Empty);
