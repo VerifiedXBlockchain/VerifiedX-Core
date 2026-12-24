@@ -20,7 +20,7 @@ namespace VerifiedXCore.Tests
     /// taken back applied again.
     /// Folds run, stop inside heights and leave rows behind as the blocks come; the replay and the blocks applied again give
     /// every checkpoint the commitment it had. So does a restore that starts on a state held for repair, whose replay does
-    /// not fold at all.
+    /// not fold at all. No write of the state on these routes is made with no block height set.
     /// </summary>
     [Collection("DbContextSequential")]
     public class CheckpointRollbackRouteTests : MembershipChainTestBase
@@ -33,6 +33,7 @@ namespace VerifiedXCore.Tests
 
         public override void Dispose()
         {
+            StateWriteContext.UnstampedWriteForTests = null;
             (Globals.FinalityVoteHeight, Globals.FinalityEpochBlocks, Globals.CommitmentDefaultFieldsHeight, Globals.CommitmentFormatV3Height,
              Globals.CommitmentAccumulatorHeight, Globals.CheckpointFoldHeight) = _prior;
             CheckpointAccumulator.FoldBudget = _priorBudget;
@@ -73,6 +74,11 @@ namespace VerifiedXCore.Tests
             StateTreiStatusService.SetSynced(Tip);
             await StateSnapshotService.UpdateCycleAsync(Tip, Globals.LastBlock.Hash);
 
+            // From here every write of the state is made by a node's own routes: none may be made with no block height set.
+            var unstampedBefore = StateWriteContext.UnstampedWrites;
+            string? firstUnstamped = null;
+            StateWriteContext.UnstampedWriteForTests = () => firstUnstamped ??= Environment.StackTrace;
+
             var blocks = new List<VfxBlock>();
             var folds = CheckpointAccumulator.FoldsForTests;
             for (var i = 0; i < 24; i++)
@@ -104,6 +110,7 @@ namespace VerifiedXCore.Tests
                 Assert.True(await BlockValidatorService.ValidateBlock(Relayed(block), false), $"block {block.Height} again");
             Assert.Equal(tip, Tip);
             Assert.Equal(before, Commitments(tip - 1));
+            Assert.True(StateWriteContext.UnstampedWrites == unstampedBefore, $"a state write made with no block height set, at:\n{firstUnstamped}");
         }
     }
 }
