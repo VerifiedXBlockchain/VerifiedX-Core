@@ -443,21 +443,41 @@ function getProperties(p : string) : any
             await Refused(TransferOf(uid), "is not a vBTC V2 contract");                                              // and the judgement not the apply's
         }
 
-        /// <summary>A read a node makes for itself can fail for its own reasons (its memory, say), three times in a row too: no block takes that for the vault's.</summary>
-        [Fact]
-        public async Task ReadsOfTheNodeItselfThatFail_DoNotDecideWhatABlockStores()
+        /// <summary>
+        /// A read a node makes for itself, or for a transaction offered to it, can fail for its own reasons (its memory, a race), three times
+        /// in a row too: no block takes that for the vault's.
+        /// </summary>
+        [Theory]
+        [InlineData("the node itself", false, "memory")]
+        [InlineData("the node itself", false, "a race")]
+        [InlineData("the node itself", true, "a race")]
+        [InlineData("a transaction offered", false, "a race")]
+        [InlineData("a transaction offered", true, "a race")]
+        public async Task ReadsNoBlockMadeThatFail_DoNotDecideWhatABlockStores(string by, bool theText, string fault)
         {
             using var gates = new KeyShareHoldGates();
             using var heights = new ReadHeights();
             var (uid, stillHere) = await VaultWithAHolderGone(PastWhatAJudgedReadHas);
             await ToTheBlockBeforeACheck(stillHere);
+            Globals.ContractTextReadCountHeight = Tip + 1;
             Restart();
+            ForgetTexts();
+            var (code, faults) = (SmartContractStateTrei.GetSmartContractState(uid)!.ContractData, 0);
+            void Fail(string read)
+            {
+                if (read != code) return;
+                faults++;
+                throw fault == "memory" ? new OutOfMemoryException() : new InvalidOperationException("collection was modified");
+            }
             try
             {
-                SmartContractMain.DecompileForTests = _ => throw new OutOfMemoryException();
-                for (var i = 0; i < 4; i++) Assert.Null(VBTCChainView.GetVault(uid));
+                if (theText) LedgerIntegrityRules.ParseFactsForTests = Fail; else SmartContractMain.DecompileForTests = Fail;
+                for (var i = 0; i < 4; i++)
+                    if (by == "the node itself") Assert.Null(VBTCChainView.GetVault(uid));
+                    else Assert.False((await TransactionValidatorService.VerifyTX(LockOf(uid))).Item1);
+                Assert.Equal(fault == "memory" ? 12 : 3, faults);
             }
-            finally { SmartContractMain.DecompileForTests = null; }
+            finally { SmartContractMain.DecompileForTests = null; LedgerIntegrityRules.ParseFactsForTests = null; }
             await Apply(Tip + 1);
             Assert.Equal((4, 0), Stored(uid));
         }
@@ -559,13 +579,14 @@ function getProperties(p : string) : any
 
         /// <summary>
         /// Code that fails three times in a row, or whose text does, is run no more for a while, and is no vault's: to a block's apply, to its
-        /// judgement of a lock and, for its text, at admission. It is asked again after that: whatever failed it on this node alone is not kept.
+        /// judgement of a lock and at admission. It is asked again after that: whatever failed it on this node alone is not kept.
         /// </summary>
         [Theory]
         [InlineData(false, "a block's apply")]
         [InlineData(true, "a block's apply")]
         [InlineData(false, "a lock's judgement")]
         [InlineData(true, "a lock's judgement")]
+        [InlineData(false, "admission")]
         [InlineData(true, "admission")]
         public async Task AVaultsCodeThatFailsEachTime_IsHeldForAWhile_AndReadAgain(bool theText, string by)
         {
@@ -648,6 +669,35 @@ function getProperties(p : string) : any
                 Assert.False(stillFailed);
             }
             finally { SmartContractMain.DecompileForTests = null; LedgerIntegrityRules.ParseFactsForTests = null; VBTCService.DecompileClockMs = clock; }
+        }
+
+        /// <summary>
+        /// A watched vault's code replaced by code that reads the clock (as in <see cref="AWatchedVaultsCode_ReplacedByOneThatIsNoVaults_IsNoVaultsOnAnyNode"/>)
+        /// is no vault's as soon as its text was read, on a node that lacked the memory for it at first too: it is not run for that.
+        /// </summary>
+        [Fact]
+        public async Task AfterALackOfMemory_ReplacedCodeThatReadsTheClock_IsNoVaults()
+        {
+            using var gates = new KeyShareHoldGates();
+            using var heights = new ReadHeights();
+            var (uid, _) = await VaultWithAHolderGone(PastWhatAJudgedReadHas, hidden: true);
+            var source = NEW29_ContractCodeTests.Source(VbtcTestContracts.VaultContractData(uid, Minter.Address, BtcAttestStore.ScriptRowForVault(uid)!.DepositAddress, snapshot: Signers.Select(s => s.Address)));
+            var body = NEW29_ContractCodeTests.Body(source + "\nfunction Later() : bool\n{\nreturn dateProc(\"1\")\n}\n");
+            var update = SignedBy(Minter, Minter.Address, TransactionType.NFT_TX, new[] { new { Function = "Update()", ContractUID = uid, Data = body, MD5List = "NA" } });
+            var (ok, why) = await Verify(update, Tip + 1);
+            Assert.True(ok, why);
+            await Apply(Tip + 1, update);
+            Globals.ContractTextReadCountHeight = Tip + 1;
+            Restart();
+            ForgetTexts();
+            var faults = 0;
+            try
+            {
+                LedgerIntegrityRules.ParseFactsForTests = read => { if (read == body && faults < 2) { faults++; throw new OutOfMemoryException(); } };
+                await Refused(LockOf(uid), "bridge is not available for S3C contracts");
+                Assert.Equal(2, faults);
+            }
+            finally { LedgerIntegrityRules.ParseFactsForTests = null; }
         }
 
         /// <summary>A lack of memory is over when it is over: however often a block's reads failed for it, the next is made, and a lock is judged by it.</summary>

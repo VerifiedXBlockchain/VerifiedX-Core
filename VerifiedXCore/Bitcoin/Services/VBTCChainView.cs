@@ -102,7 +102,8 @@ namespace VerifiedXCore.Bitcoin.Services
 
             var digest = DigestOf(state.ContractData);
             var forABlock = VerifiedXCore.Services.ContractClock.BlockHeight != null; // (ContractReadScope.InBlock is so at admission too, below Globals.StoredReadBudgetHeight)
-            var failureKey = VBTCService.FailureKey("view", state.SmartContractUID, digest); // by who asks: a block takes no failure of this node's own reads
+            // By who asks: a block takes no failure of this node's own reads, nor of those for a transaction offered to it.
+            var failureKey = VBTCService.FailureKey(forABlock || VerifiedXCore.Trillium.ContractReadScope.ReadsForItself ? "view" : "view offered", state.SmartContractUID, digest);
             using var asMade = AsMade(made);
             var key = (state.SmartContractUID, VBTCService.ReadIsRunLimited);
             if (!_cache.TryGetValue(key, out var entry) || entry.Digest != digest)
@@ -132,9 +133,9 @@ namespace VerifiedXCore.Bitcoin.Services
         /// applied under (VBTCService.IsVbtcV2Contract), asked again here: a judgement below Globals.ContractTextReadCountHeight that found no
         /// vault let a watched one's code be replaced. Code that reads the clock then says nothing that can be kept: it is no vault's. Nor is
         /// code that fails each time, or whose text can never be read. That is told from a failure of this node (its memory, a race) by trying
-        /// again, three times in all, and is held for a while only (VBTCService.DecompileFailureHoldMs; code run within a read budget, at
-        /// admission, is not held for failing there). A lack of memory is never taken for the code's failure, nor remembered; a fault of the
-        /// disk that lasts is passed on. <paramref name="failed"/>: the answer is a failure, which a later read may not have.
+        /// again, three times in all, and is held for a while only (VBTCService.DecompileFailureHoldMs), for reads of its kind. A lack of memory
+        /// is never taken for the code's failure, nor remembered; a fault of the disk that lasts is passed on. <paramref name="failed"/>: the
+        /// answer is a failure, which a later read may not have.
         /// </summary>
         private static bool ReadCode(SmartContractStateTrei state, (string Uid, bool RunLimited) key, string digest, string failureKey, out (string Digest, TokenizationV2Feature? Feature, string Name, string Description) entry, out bool failed)
         {
@@ -172,7 +173,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     if (!VerifiedXCore.Data.StateData.IsNodeLocalFault(ex)) own++;
                     if (tries < 3) continue;
                     if (own < 3) return false;
-                    if (VerifiedXCore.Trillium.ContractReadScope.InBlock || !VerifiedXCore.Trillium.ContractReadScope.IsOpen) VBTCService.HoldDecompileFailure(failureKey);
+                    VBTCService.HoldDecompileFailure(failureKey);
                     return true;
                 }
             }

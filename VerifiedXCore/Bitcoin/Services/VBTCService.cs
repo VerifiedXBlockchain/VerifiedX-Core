@@ -226,7 +226,8 @@ namespace VerifiedXCore.Bitcoin.Services
         /// The key a decompile failure of a read now is counted and held under: one for the reads this node makes for itself
         /// (ContractReadScope.ReadsForItself), one for a block's with the run limits, one for a block's without them. The same code can
         /// fail in one and not in another, whatever the fault says of it: a limit's own can be caught by the code, which then fails on
-        /// what it was left with. So a block never takes a failure that it did not have.
+        /// what it was left with. So a block takes no failure of this node's own reads. (A transaction's offered to it are kept with a
+        /// block's; <see cref="VBTCChainView.FromState(SmartContractStateTrei?)"/> keeps them apart.)
         /// </summary>
         internal static string FailureKey(string kind, string uid, string digest) =>
             kind + "|" + uid + "|" + digest + (VerifiedXCore.Trillium.ContractReadScope.ReadsForItself ? "|own" : ReadIsRunLimited ? "" : "|no run limits");
@@ -271,8 +272,8 @@ namespace VerifiedXCore.Bitcoin.Services
         }
 
         /// <summary>
-        /// Holds a failure met three times in a row at once, as <see cref="DecompileFailureSettled"/> does on the third: for a caller whose
-        /// tries no read budget could have failed, whatever scope is open around it.
+        /// Holds a failure met three times in a row at once, as <see cref="DecompileFailureSettled"/> does on the third, whatever scope is
+        /// open: for a caller whose key tells apart who reads.
         /// </summary>
         internal static void HoldDecompileFailure(string key) => _decompileFailures[key] = (3, DecompileClockMs(), null);
 
