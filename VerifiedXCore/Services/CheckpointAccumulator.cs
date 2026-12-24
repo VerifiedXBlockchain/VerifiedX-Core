@@ -50,8 +50,9 @@ namespace VerifiedXCore.Services
         /// key and its State in this epoch (<see cref="LaterState"/>). A fold does not fold such a row where it meets it; it marks
         /// its entry Pending and goes on, so small rows behind it keep the budget, and a row with an entry is passed again without
         /// being read whole (its entry looked up by id). The checkpoint takes in the key of every Pending entry (<see cref="BringTo"/>).
-        /// With budget left a fold folds Pending keys it has not folded this epoch. Entries are read only by id, or by their
-        /// State through its index, so what a fold or a checkpoint reads of them is what was written since, whatever their number.
+        /// With budget left a fold folds Pending keys, those not yet folded this epoch first, then the longest waiting, read a
+        /// page at a time through an index of their order (Queue). Entries are otherwise read only by id or key, and by the
+        /// checkpoint by State, so what a fold or a checkpoint reads of them is what was written since, whatever their number.
         /// </summary>
         public const string LaterCollection = "finality_commit_later";
         /// <summary>
@@ -59,9 +60,12 @@ namespace VerifiedXCore.Services
         /// many units of rows' work folded (<see cref="WorkOf"/>; a small row is one) and about as many read to choose them, as
         /// many entries of an earlier epoch's folds deleted, and as many elements put back when folds are taken back. More small
         /// rows than the largest block writes (a full block of transfers over many vaults writes about 18,450), and three
-        /// quarters of it, what the block before gets first when rows are behind, about as many: so the folds keep up with the
-        /// writes and drain what is behind, and the checkpoint reads about its last block's keys; and the deletions keep up with
-        /// what the folds make. About 2.5 s at most on the test machine.
+        /// quarters of it, what the block before gets first when rows are behind, about as many: so the folds keep up with
+        /// blocks of payments and transfers, written once or again (a cheap row written again is folded where it is met,
+        /// <see cref="FoldWhereMetWork"/>), and drain what is behind, and the checkpoint reads about its last block's keys; and
+        /// the deletions keep up with what the folds make. Full blocks that write anew rows dearer than about seven units each
+        /// ask more than the budget, and what the folds cannot reach is left to the checkpoint. About 2.5 s at most on the
+        /// test machine.
         /// </summary>
         internal static int FoldBudget = 24_576;
         /// <summary>At most about how much work of rows a fold holds read from one collection ahead of what it takes (<see cref="WorkOf"/>).</summary>
@@ -1124,8 +1128,8 @@ namespace VerifiedXCore.Services
         /// <para>A row larger than <see cref="LargeRowWork"/> is not folded where a run meets it: its entry in
         /// <see cref="LaterCollection"/> is marked Pending and the run goes on, so large rows written again in every block do not
         /// use up the budget of the small rows beside them. A row known there is passed on its place alone, without being read
-        /// whole. With budget left the fold folds Pending keys it has not folded this epoch; the checkpoint takes in every Pending
-        /// key. A row in a run is so either folded at its value now or Pending: the entries change in the fold's transaction,
+        /// whole. With budget left the fold folds Pending keys, those not yet folded this epoch first; a key so folded and
+        /// written again is Pending again; the checkpoint takes in every Pending key. A row in a run is so either folded at its value now or Pending: the entries change in the fold's transaction,
         /// with the runs, and taking the fold back puts them back.</para>
         /// <para>Removal notes are left to the checkpoint. Only a state applied in full through the block is folded. A fold made
         /// at the start of a block above the height the state was taken back to, or of one no longer on the chain, is taken back
@@ -1300,7 +1304,7 @@ namespace VerifiedXCore.Services
                 }
                 // With budget left, the Pending entries in their order (Queued), read through its index a page at a time: as many
                 // as what is left could fold were each row still large, the next page from after the last entry read, while budget
-                // is left. A key folded so and written again stays Pending for the checkpoint. Not those passed in this block.
+                // is left. A key folded so and written again is Pending again. Not those passed in this block.
                 var passedNow = passed.Select(p => LaterId(sources[p.Source].Tag, p.RowId, p.Key!)).ToHashSet(StringComparer.Ordinal);
                 var readAfter = "";
                 List<BsonDocument> NextPending()

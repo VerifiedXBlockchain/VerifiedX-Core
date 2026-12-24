@@ -1248,7 +1248,8 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// A taking back of folds that stops part way (a fault, a stop), and then a deeper rollback before the next block's start:
         /// the folds above the deeper height are taken back too, not only those the first taking back set out to, and the
-        /// commitment is the one built whole. (The rows of the blocks taken back go; other blocks follow.)
+        /// commitment is the one built whole, brought along by the folds left, not built whole. (The rows of the blocks taken
+        /// back go; other blocks follow. No restart between: after one the value is built whole.)
         /// </summary>
         [Theory]
         [InlineData(false)]
@@ -1271,8 +1272,8 @@ namespace VerifiedXCore.Tests
             try { Start(Gate + 4); }             // its fold settles first
             finally { CheckpointAccumulator.UndoStepForTests = null; }
 
-            DbContext.CloseDB(); DbContext.Initialize(); trei = StateData.GetAccountStateTrei();    // a restart, and a deeper rollback
-            TakenBackTo(Gate + 1);
+            var (back, whole) = (CheckpointAccumulator.FoldsTakenBackForTests, CheckpointAccumulator.BuiltWholeForTests);
+            TakenBackTo(Gate + 1);                                                                   // a deeper rollback
             foreach (var h in new[] { Gate + 3, Gate + 2 }) trei.DeleteManySafe(x => x.LastModifiedHeight == h);
             for (var b = 2; b <= 10; b++)
             {
@@ -1281,6 +1282,8 @@ namespace VerifiedXCore.Tests
                 At(h, () => trei.InsertBulkSafe(Enumerable.Range(0, 5).Select(i => new AccountStateTrei { Key = $"xB{h}_{i}", Balance = 2M }).ToList()));
             }
             Checkpoint(Gate + 10);                                                                   // the one built whole
+            Assert.True(CheckpointAccumulator.FoldsTakenBackForTests > back);                        // the deeper taking back ran
+            Assert.Equal(whole, CheckpointAccumulator.BuiltWholeForTests);
         }
 
         /// <summary>
