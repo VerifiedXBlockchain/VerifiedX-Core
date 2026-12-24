@@ -315,6 +315,27 @@ describe("vBTCb V6", function () {
             await expect(token.executeValidatorChange()).to.be.revertedWithCustomError(token, "NoChangePending");
         });
 
+        it("of 100, the 67 others mint without a group of 33 once two that were away are back; had the two been taken off, 65 could neither mint nor add them", async function () {
+            this.timeout(120_000);
+            const { token, vals, user } = await loadFixture(deployFixture);
+            const more = wallets(97);
+            await changeNow(token, vals, more);
+            const all = [...vals, ...more];
+            const [others, group] = [all.slice(0, 67), all.slice(67)];
+            const [first, second, ...there] = others;
+            expect(await token.requiredMintSignatures()).to.equal(67n);
+            await expect(mint(token, there, user.address, 1n, "away")).to.be.revertedWithCustomError(token, "InsufficientSignatures");
+            await expect(mint(token, others, user.address, 1n, "back")).to.emit(token, "MintExecuted");
+
+            await changeNow(token, [...there, ...group.slice(0, 2)], [], [first.address, second.address].sort((a, b) => (a.toLowerCase() < b.toLowerCase() ? -1 : 1)));
+            expect(await token.validatorCount()).to.equal(98n);
+            expect(await token.requiredMintSignatures()).to.equal(66n);
+            await expect(mint(token, there, user.address, 1n, "stuck")).to.be.revertedWithCustomError(token, "InsufficientSignatures");
+            await expect(proposeChange(token, there, [first, second])).to.be.revertedWithCustomError(token, "InsufficientSignatures");
+            // Nor can their majority take the group off: the 33 are enough to veto it.
+            expect(await token.requiredVetoSignatures()).to.equal(33n);
+        });
+
         it("a removal leaves out a validator removed meanwhile, and the list never falls below 3", async function () {
             const { token, vals } = await loadFixture(deployFixture);
             const more = wallets(2);
