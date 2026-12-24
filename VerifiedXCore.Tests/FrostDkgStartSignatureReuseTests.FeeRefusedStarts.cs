@@ -297,8 +297,8 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A validator (this node's own FROST server) refuses the start for a reason no fee answers: the ceremonies one network may have
-        /// there, the age of the owner's signature, a full room for a start its owner signed alone. The coordinator asks once more, and
-        /// pays nothing.
+        /// there, the age of the owner's signature, a full room for a start its owner signed alone. The coordinator asks once more, or for as
+        /// long as it waits for a place of its network's (here no time at all), and pays nothing.
         /// </summary>
         [Theory]
         [InlineData("its network's ceremonies")]
@@ -335,6 +335,7 @@ namespace VerifiedXCore.Tests
                 return Answer(status, body);
             })) { Timeout = TimeSpan.FromSeconds(30) };
             FrostMPCService.UnshownDkgFailures.Clear();
+            using var waits = new Waits();
             var (paid, attempts) = (0, 0);
             try
             {
@@ -352,7 +353,8 @@ namespace VerifiedXCore.Tests
             }
             Assert.Equal(0, paid);
             Assert.All(answers, a => Assert.True(a.Status == (hasAKey ? HttpStatusCode.Conflict : HttpStatusCode.TooManyRequests) && !a.Body.Contains(DkgPriorityFee.Marker), a.Body));
-            Assert.Equal(hasAKey ? 1 : 2, attempts);
+            if (why.StartsWith("its network")) Assert.True(attempts > 2 && waits.Seconds >= FrostMPCService.WaitForPlacesSeconds - 20, $"{attempts} attempts in {waits.Seconds} s");
+            else Assert.Equal((hasAKey ? 1 : 2, 0), (attempts, waits.Seconds));
         }
 
         /// <summary>

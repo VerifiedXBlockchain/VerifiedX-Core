@@ -105,6 +105,33 @@ namespace VerifiedXCore.Bitcoin.Controllers
         internal static bool StillHeld(string ceremonyId, MPCCeremonyState ceremony) =>
             _ceremonies.TryGetValue(ceremonyId, out var held) && ReferenceEquals(held, ceremony);
 
+        /// <summary>The longest that a creation waits for its turn: as long as a ceremony without progress is held.</summary>
+        private static readonly TimeSpan LongestWaitForATurn = TimeSpan.FromHours(1);
+
+        /// <summary>What is left of the time a start signed by its owner may be used in, at the least, when its creation's turn comes, in seconds.</summary>
+        private const int LeftToRunInSeconds = 300;
+
+        /// <summary>
+        /// Waits until a creation may run beside the others this node runs (FrostMPCService.TurnToCreate). Each creation takes its turn before it
+        /// looks for its validators, and holds it to its end. Null when it was cancelled meanwhile, or, ended here, when its turn did not
+        /// come in time. <paramref name="startsSignedAt"/>: when its owner signed its starts, where validators judge their age by that.
+        /// </summary>
+        private static async Task<IDisposable?> ItsTurn(MPCCeremonyState ceremony, long? startsSignedAt = null)
+        {
+            bool Wanted() => StillHeld(ceremony.CeremonyId, ceremony) && !IsCeremonyTerminal(ceremony.Status);
+            var usable = startsSignedAt is { } at ? TimeSpan.FromSeconds(at + VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.DKG_START_MAX_AGE_SECONDS - LeftToRunInSeconds - TimeUtil.GetTime()) : TimeSpan.MaxValue;
+            var turn = await Services.FrostMPCService.TurnToCreate(ceremony.IsS3C, usable < LongestWaitForATurn ? usable : LongestWaitForATurn, Wanted,
+                stillWaiting: () => ceremony.LastProgressTimestamp = TimeUtil.GetTime());
+            if (turn == null && Wanted())
+            {
+                ceremony.Status = CeremonyStatus.Failed;
+                ceremony.ErrorMessage = $"This node runs {VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.MAX_DKG_SESSIONS_PER_SOURCE} vault creations at once, as many as a validator takes from one network, " +
+                    (usable < LongestWaitForATurn ? "and this one's turn did not come while its owner's signatures were good. Prepare and sign it again." : "and this one's turn did not come within the hour. Begin it again.");
+                ceremony.CompletedTimestamp = TimeUtil.GetTime();
+            }
+            return turn;
+        }
+
         /// <summary>
         /// Static method to initiate a ceremony — called by both the local VBTCController endpoint
         /// and the public FrostStartup endpoint. Returns a JSON string result.
@@ -243,6 +270,9 @@ namespace VerifiedXCore.Bitcoin.Controllers
             {
                 if (!_ceremonies.TryGetValue(ceremonyId, out var ceremony))
                     return;
+
+                using var turn = await ItsTurn(ceremony);
+                if (turn == null) return;
 
                 // This runs on a validator node — coordinate locally
                 ceremony.Status = CeremonyStatus.ValidatingValidators;
@@ -905,6 +935,9 @@ namespace VerifiedXCore.Bitcoin.Controllers
         /// </summary>
         private async Task ExecuteMPCCeremonyLocally(string ceremonyId, MPCCeremonyState ceremony)
         {
+            using var turn = await ItsTurn(ceremony);
+            if (turn == null) return;
+
             // Update status: Validating validators
             ceremony.Status = CeremonyStatus.ValidatingValidators;
             ceremony.ProgressPercentage = 5;
@@ -4482,6 +4515,11 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 {
                     try
                     {
+                        // From CeremonyLivenessHeight the coordinator times each delegated start itself (FrostMPCService.BroadcastDKGStart).
+                        var timedByTheCoordinator = startsSigned && VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight >= Globals.CeremonyLivenessHeight;
+                        using var turn = await ItsTurn(ceremony, timedByTheCoordinator ? null : payload.StartTimestamp);
+                        if (turn == null) return;
+
                         ceremony.Status = CeremonyStatus.ValidatingValidators;
                         ceremony.ProgressPercentage = 5;
 

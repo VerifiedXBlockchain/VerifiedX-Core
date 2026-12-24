@@ -774,7 +774,7 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>Validators as the controller finds and asks them: reachable, and taking delegated starts. Made before the chain is read.</summary>
-        private sealed class Reachable : IDisposable
+        internal sealed class Reachable : IDisposable
         {
             private static readonly FieldInfo Handler = typeof(HttpMessageInvoker).GetField("_handler", BindingFlags.NonPublic | BindingFlags.Instance)!;
             private readonly object _prior = Handler.GetValue(FrostMPCService.ProbeHttpForTests)!;

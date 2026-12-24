@@ -4905,7 +4905,7 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// </summary>
         internal static Func<string, string, Task>? StartStepForTests;
 
-        internal const string LeaderPlacesFullReason = "Too many open DKG sessions for this leader or its network. Finish or abandon them first.";
+        internal const string LeaderPlacesFullReason = FrostSessionStorage.LeaderHasAsManyAsItMay + " or its network. Finish or abandon them first.";
 
         private static bool SettleDkgPlace(DKGSession? chosen, DKGSession kept, string leaderAddress)
         {

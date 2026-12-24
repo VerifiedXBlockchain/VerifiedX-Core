@@ -403,6 +403,22 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         public const int MAX_DKG_SESSIONS_PER_SOURCE = 8;
 
         /// <summary>
+        /// How the refusal of a start begins whose leader, or whose network, has as many ceremonies under way here as it may. Its coordinator
+        /// waits for one of them to end (<see cref="HasAsManyAsItMay"/>). Validators of earlier versions say the same.
+        /// </summary>
+        public const string LeaderHasAsManyAsItMay = "Too many open DKG sessions for this leader";
+        /// <summary>See <see cref="LeaderHasAsManyAsItMay"/>.</summary>
+        public const string NetworkHasAsManyAsItMay = "Too many key ceremonies under way from this network";
+
+        /// <summary>
+        /// Whether a validator's refusal of a start says that its leader, or its network, has as many ceremonies under way there as it may. A
+        /// place comes free as one of them ends, and no fee wins one. Not so for the other refusals with the same code: a full room, a
+        /// leader that holds too little, a start out of date or used before.
+        /// </summary>
+        public static bool HasAsManyAsItMay(string refusal) =>
+            refusal.Contains(LeaderHasAsManyAsItMay, StringComparison.Ordinal) || refusal.Contains(NetworkHasAsManyAsItMay, StringComparison.Ordinal);
+
+        /// <summary>
         /// Places kept for re-keys (plan 8.8), apart from creations': a vault whose key is losing its holders must get a
         /// new one whoever is filling the creations' places. A re-key's ceremony is joined only for a vault the chain
         /// says is due, led by a validator that may hold a key share (active, its stake bonded for two days), at most
@@ -931,9 +947,9 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             // A leader's signed starts and its unsigned ones have places of their own: an unsigned start's signature may be one
             // the leader gave for something else, carried here by another, and must not fill the places its own node needs.
             if (underWay.Count(s => string.Equals(s.LeaderAddress, leaderAddress, StringComparison.Ordinal) && (leaderSigned == null || s.LeaderSigned == leaderSigned)) >= perLeader)
-                return $"Too many open DKG sessions for this leader (cap {perLeader}). Finish or abandon them first.";
+                return $"{LeaderHasAsManyAsItMay} (cap {perLeader}). Finish or abandon them first.";
             if (!rekey && !string.IsNullOrEmpty(sourceIp) && underWay.Count(s => string.Equals(s.SourceIp, sourceIp, StringComparison.Ordinal)) >= MAX_DKG_SESSIONS_PER_SOURCE)
-                return $"Too many key ceremonies under way from this network (cap {MAX_DKG_SESSIONS_PER_SOURCE}). Try again shortly.";
+                return $"{NetworkHasAsManyAsItMay} (cap {MAX_DKG_SESSIONS_PER_SOURCE}). Try again shortly.";
             return null;
         }
 
