@@ -1376,6 +1376,18 @@ namespace VerifiedXCore.Services
         /// </summary>
         public static bool ContractCodeIsTimeless(string? body) => NotTimelessBecause(body) == null;
 
+        /// <summary>
+        /// <see cref="ContractCodeIsTimeless(string?)"/> for a caller that keeps what it makes of the answer: a fault of this node while it read
+        /// the text says nothing of the code, and is thrown (NodeStateFaultException) where the others are told "no".
+        /// </summary>
+        internal static bool ContractCodeIsTimelessOrFaults(string? body)
+        {
+            if (string.IsNullOrEmpty(body)) return false;
+            var facts = FactsOf(body);
+            if (facts.Fault != null) throw new VerifiedXCore.Data.NodeStateFaultException("This node could not read a contract's code: " + facts.Fault.Message, facts.Fault);
+            return facts.NotTimeless == null;
+        }
+
         /// <summary><see cref="ContractCodeIsTimeless(string?)"/> for a body whose digest (<see cref="BodyDigest"/>) the caller has.</summary>
         public static bool ContractCodeIsTimeless(string? body, string digest) => !string.IsNullOrEmpty(body) && FactsOf(body, digest).NotTimeless == null;
 
@@ -1399,7 +1411,11 @@ namespace VerifiedXCore.Services
         /// or code that does not parse, so every read of it fails. TakesHeight: it declares the function its readers hand the chain's
         /// height to (an evolving contract's).
         /// </summary>
-        private sealed record BodyFacts(string? NotTimeless, string? NotTimelessWithConversions, string? NotClockOnly, long TextUnits, bool NeverRuns = false, bool TakesHeight = false);
+        private sealed record BodyFacts(string? NotTimeless, string? NotTimelessWithConversions, string? NotClockOnly, long TextUnits, bool NeverRuns = false, bool TakesHeight = false)
+        {
+            /// <summary>What went wrong on this node (its disk, its memory) while it read the text: these are then no facts of the body, and are not kept.</summary>
+            public Exception? Fault { get; init; }
+        }
 
         /// <summary>
         /// The facts of each body, by its digest. Decided from the text alone, so the same for the same text on every node at
@@ -1473,7 +1489,7 @@ namespace VerifiedXCore.Services
             digest ??= BodyDigest(body);
             if (_bodyFacts.TryGet(digest, out var kept)) return kept;
             var facts = ParseFacts(body);
-            _bodyFacts.Set(digest, facts);
+            if (facts.Fault == null) _bodyFacts.Set(digest, facts);
             VerifiedXCore.Trillium.ContractReadWork.NoteSpent(facts.TextUnits); // this node's own measure: kept, it costs nothing again
             return facts;
         }
@@ -1522,7 +1538,10 @@ namespace VerifiedXCore.Services
                     Outside(calls.FirstOrDefault(name => !TypeConversions.Contains(name) && name != "dateProc")),
                     textUnits.Value, TakesHeight: declared.Contains("DynamicEvolve"));
             }
-            catch { return All(CannotBeRead); }
+            catch (Exception ex)
+            {
+                return All(CannotBeRead) with { Fault = ex is not System.IO.EndOfStreamException && VerifiedXCore.Data.StateData.IsNodeLocalFault(ex) ? ex : null };
+            }
         }
 
         /// <summary>
@@ -3112,12 +3131,16 @@ namespace VerifiedXCore.Services
             tx.TransactionType.ToString().StartsWith("VBTC_V2_", StringComparison.Ordinal)
             || (tx.Data != null && SmartContractDeployBinding.ReadPayload(tx.Data, height).Function == "TransferVBTCV2()");
 
-        /// <summary>The contracts <paramref name="tx"/> names whose code this node has yet to read to tell whether they are vBTC V2 vaults.</summary>
+        /// <summary>
+        /// The contracts <paramref name="tx"/> names whose code this node has yet to read to tell whether they are vBTC V2 vaults, and those it
+        /// names by a lock only whose code has yet to be read to tell whether they are frozen (BtcLegacyFreeze.VaultsOfLocksToRead).
+        /// </summary>
         internal static List<SmartContractHeader> VaultChecksToRead(Transaction tx) =>
             tx?.Data == null || VerifiedXCore.Privacy.PrivateTransactionTypes.IsPrivateTransaction(tx.TransactionType)
                 || VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType)
                 ? new List<SmartContractHeader>()
-                : ReferencedContractUids(tx).Select(SmartContractStateTrei.GetSmartContractHeader)
+                : ReferencedContractUids(tx).Union(VerifiedXCore.Bitcoin.Attestation.BtcLegacyFreeze.VaultsOfLocksToRead(tx, VBTCService.RuleHeight), StringComparer.Ordinal)
+                    .Select(SmartContractStateTrei.GetSmartContractHeader)
                     .Where(header => header != null && !string.IsNullOrEmpty(header.ContractData) && !VBTCService.VaultAnswerKept(header)).ToList()!;
 
         /// <summary>

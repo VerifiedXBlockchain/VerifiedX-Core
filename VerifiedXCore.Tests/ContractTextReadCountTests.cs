@@ -14,6 +14,7 @@ using VerifiedXCore.Trillium;
 using VerifiedXCore.Utilities;
 using Xunit;
 using VfxTx = VerifiedXCore.Models.Transaction;
+using VBTCService = VerifiedXCore.Bitcoin.Services.VBTCService;
 using SignatureService = VerifiedXCore.Services.SignatureService;
 
 namespace VerifiedXCore.Tests
@@ -780,6 +781,168 @@ namespace VerifiedXCore.Tests
 
             Assert.True(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null, TransferFrom(holder, to, sound))), false));
             Assert.Equal((height, 0.01M), (Tip, VaultLedgerStore.Balance(SmartContractStateTrei.GetSmartContractState(sound), to.Address)));
+        }
+
+        /// <summary>
+        /// A fault of this node while it reads the code of a vault made between the two heights (its disk, its memory) says nothing of the code:
+        /// the transaction is not judged then, and is once the code reads. So it is when something else met the fault first.
+        /// </summary>
+        [Theory]
+        [InlineData("text")]
+        [InlineData("run")]
+        [InlineData("text, read by another rule")]
+        public async Task AFaultOfThisNodeWhileItReadsAVaultsCode_DoesNotFreezeTheVault(string where)
+        {
+            await Start();
+            Globals.BitcoinAttestationHeight = 1;
+            var (holder, to, height) = (Casters[0], Casters[1], Tip + 1);
+            (Globals.StoredReadBudgetHeight, Globals.ContractTextReadCountHeight) = (height - 1, height);
+            foreach (var fault in new Func<Exception>[] { () => new OutOfMemoryException(), () => new System.IO.IOException("the disk") })
+                foreach (var inBlock in new[] { true, false })
+                {
+                    var vault = Watched(holder, madeAt: height - 1);
+                    var code = SmartContractStateTrei.GetSmartContractState(vault)!.ContractData;
+                    var faults = 0;
+                    void Fails(string body) { if (body == code) { faults++; throw fault(); } }
+                    Task<(bool, string)> Judged() => inBlock
+                        ? TransactionValidatorService.VerifyTX(TransferFrom(holder, to, vault), blockVerify: true, blockHeight: height, blockTimestamp: TimeUtil.GetTime())
+                        : TransactionValidatorService.VerifyTX(TransferFrom(holder, to, vault));
+                    if (where == "run") SmartContractMain.DecompileForTests = Fails; else LedgerIntegrityRules.ParseFactsForTests = Fails;
+                    try
+                    {
+                        if (where.EndsWith("rule")) Assert.False(LedgerIntegrityRules.ContractCodeIsTimeless(code));
+                        else await Assert.ThrowsAnyAsync<Exception>(Judged);
+                    }
+                    finally { SmartContractMain.DecompileForTests = null; LedgerIntegrityRules.ParseFactsForTests = null; }
+                    Assert.True(faults > 0);
+                    var (ok, why) = await Judged();
+                    Assert.True(ok, $"{where}, in a block: {inBlock}: {why}");
+                }
+        }
+
+        /// <summary>
+        /// A transfer or withdrawal the wallet or its API plans draws on no vault frozen for its code, whose part would have the whole of it
+        /// refused, and one the caller plans is told so.
+        /// </summary>
+        [Fact]
+        public async Task WhatTheWalletPlans_PassesOverAVaultFrozenForItsCode()
+        {
+            await Start();
+            Globals.BitcoinAttestationHeight = 1;
+            var (holder, height) = (NewKey(), Tip + 1);
+            var frozen = Watched(holder, madeAt: height - 1, code: uid => VbtcTestContracts.VaultContractData(uid, Minter.Address, "bc1q" + new string('8', 38)));
+            var sound = Watched(holder, madeAt: height - 1);
+            async Task PlannedFrom(decimal amount, bool enough, params string[] vaults)
+            {
+                var (transferred, _, inputs) = await VBTCService.BuildTransferAllocationPlan(holder.Address, amount);
+                var (withdrawn, _, outputs) = await VBTCService.BuildWithdrawalAllocationPlan(holder.Address, amount);
+                Assert.Equal((enough, enough), (transferred, withdrawn));
+                foreach (var plan in new[] { inputs.Select(a => a.SCUID), outputs.Select(a => a.SCUID) }) Assert.Equal(vaults.OrderBy(v => v), plan.OrderBy(v => v));
+            }
+            Task<(bool Ok, string Error)> Preflight(params string[] vaults) => VBTCService.ValidateTransferAllocations(holder.Address,
+                vaults.Select(uid => new VerifiedXCore.Bitcoin.Models.VBTCV2MultiTransferInput { SCUID = uid, Amount = 0.01M }).ToList(), 0.01M * vaults.Length);
+
+            (Globals.StoredReadBudgetHeight, Globals.ContractTextReadCountHeight) = (height - 1, height + 1);
+            await PlannedFrom(0.15M, enough: true, sound, frozen);
+            Assert.Equal((true, ""), await Preflight(sound, frozen));
+
+            Globals.ContractTextReadCountHeight = height;
+            await PlannedFrom(0.05M, enough: true, sound);
+            await PlannedFrom(0.15M, enough: false, sound);                                                        // more than the sound one holds
+            Assert.Equal((true, ""), await Preflight(sound));
+            Assert.Equal((false, $"No vBTC can be transferred from {frozen}: the vault is frozen."), await Preflight(sound, frozen));
+        }
+
+        /// <summary>
+        /// At admission the code of a vault made between the two heights is read in a place and for the sender also when the transaction names
+        /// the vault's lock and not the vault.
+        /// </summary>
+        [Theory]
+        [InlineData(TransactionType.VBTC_V2_BRIDGE_UNLOCK, false)]
+        [InlineData(TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK, false)]
+        [InlineData(TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK, true)]
+        [InlineData(TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC, false)]
+        [InlineData(TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC, true)]
+        public async Task ATransactionThatNamesALockOnly_HasItsVaultsCodeReadInAPlace_ForItsSender(TransactionType type, bool allocated)
+        {
+            await Start();
+            Globals.BitcoinAttestationHeight = 1;
+            var (by, height) = (NewKey(), Tip + 1);
+            (Globals.StoredReadBudgetHeight, Globals.ContractTextReadCountHeight) = (height - 1, height);
+            StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = by.Address, Balance = 100M, Nonce = 0 });
+            var vault = Watched(Casters[0], madeAt: height - 1, code: uid => CatchesALimit(uid, Minter.Address));
+            var lockId = Guid.NewGuid().ToString("N");
+            VerifiedXCore.Bitcoin.Models.VBTCBridgeLockState.GetCollection().Insert(new VerifiedXCore.Bitcoin.Models.VBTCBridgeLockState
+            {
+                LockId = lockId, SmartContractUID = vault, OwnerAddress = by.Address, Amount = 0.01M, AmountSats = 1_000_000, EvmDestination = "0x" + new string('1', 40),
+            });
+            var tx = Signed(new VfxTx
+            {
+                ToAddress = by.Address, TransactionType = type,
+                Data = allocated ? JsonConvert.SerializeObject(new { Function = "Any()", Allocations = new[] { new { LockId = lockId, Amount = 0.001M } } })
+                    : JsonConvert.SerializeObject(new { Function = "Any()", LockId = lockId }),
+            }, by);
+
+            var reads = 0;
+            SmartContractMain.DecompileForTests = _ => reads++;
+            var held = new List<ContractAdmissionReads>();
+            var wait = ContractAdmissionReads.PlaceWaitMs;
+            try
+            {
+                for (var i = 0; i < ContractAdmissionReads.Places; i++)
+                {
+                    var (other, uid) = (NewKey(), NewUid());
+                    held.Add(ContractAdmissionReads.For(Mint(uid, Plain(uid, other), other), admission: true, height, out _)!);
+                    await held[^1].EnterAsync();
+                }
+                ContractAdmissionReads.PlaceWaitMs = 20;
+                await Assert.ThrowsAsync<NodeStateFaultException>(() => TransactionValidatorService.VerifyTX(tx));             // every place is taken
+                Assert.Equal((0, 0L), (reads, ContractAdmissionReads.UnitsOf(by.Address)));
+                held.ForEach(h => h.Dispose());
+                held.Clear();
+                Assert.Equal((false, $"The code of contract {vault} does not read as the vault whose Bitcoin the chain watches. No vBTC can be transferred, withdrawn or bridged from it."),
+                    await TransactionValidatorService.VerifyTX(tx));
+                Assert.Equal(1, reads);
+                Assert.True(ContractAdmissionReads.UnitsOf(by.Address) > 0);
+            }
+            finally { SmartContractMain.DecompileForTests = null; ContractAdmissionReads.PlaceWaitMs = wait; held.ForEach(h => h.Dispose()); }
+        }
+
+        /// <summary>
+        /// A transfer from many vaults made between the two heights has their code read a turn at a time at admission: what one turn read is
+        /// counted for the sender before the next begins, and once its allowance is used up no more is read.
+        /// </summary>
+        [Fact]
+        public async Task ATransferFromManyVaultsMadeBetweenTheReadHeights_HasTheirCodeReadATurnAtATime()
+        {
+            await Start();
+            Globals.BitcoinAttestationHeight = 1;
+            var (to, height) = (Casters[1], Tip + 1);
+            (Globals.StoredReadBudgetHeight, Globals.ContractTextReadCountHeight) = (height - 1, height);
+            var prior = (ContractAdmissionReads.MostUnitsPerTurn, ContractAdmissionReads.MostUnitsPerSender);
+            V holder = null!;
+            VfxTx FromFive()
+            {
+                holder = NewKey();
+                StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = holder.Address, Balance = 100M, Nonce = 0 });
+                return TransferFromEach(holder, to, Enumerable.Range(0, 5).Select(_ => Watched(holder, madeAt: height - 1)).ToList());
+            }
+            var counted = new List<long>();
+            SmartContractMain.DecompileForTests = _ => counted.Add(ContractAdmissionReads.UnitsOf(holder.Address));
+            try
+            {
+                ContractAdmissionReads.MostUnitsPerTurn = 1;
+                Assert.Equal((true, "Transaction has been verified."), await TransactionValidatorService.VerifyTX(FromFive()));
+                Assert.Equal(5, counted.Distinct().Count());
+                Assert.Equal((5, 0L), (counted.Count, counted[0]));
+                Assert.Equal(counted.OrderBy(units => units), counted);
+
+                counted.Clear();
+                ContractAdmissionReads.MostUnitsPerSender = 1;
+                await Assert.ThrowsAsync<NodeStateFaultException>(() => TransactionValidatorService.VerifyTX(FromFive()));
+                Assert.Single(counted);
+            }
+            finally { SmartContractMain.DecompileForTests = null; (ContractAdmissionReads.MostUnitsPerTurn, ContractAdmissionReads.MostUnitsPerSender) = prior; }
         }
 
         /// <summary>A royalty contract with 25 dated states and 25 more assets, and a token when <paramref name="token"/>: the largest the node's own code writes.</summary>

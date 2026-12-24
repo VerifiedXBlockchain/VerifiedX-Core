@@ -94,7 +94,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             using (ContractReadScope.Begin(height))
                 try
                 {
-                    if (LedgerIntegrityRules.ContractCodeIsTimeless(vault.Code) && SmartContractMain.GenerateSmartContractInMemory(vault.Code) is { } read)
+                    if (LedgerIntegrityRules.ContractCodeIsTimelessOrFaults(vault.Code) && SmartContractMain.GenerateSmartContractInMemory(vault.Code) is { } read)
                         reads = LedgerIntegrityRules.VaultCodeIsPlain(read, vault.Code) && VBTCService.VaultFeature(read)?.DepositAddress?.Trim() == vault.Address;
                 }
                 catch (ContractReadLimitException) { }
@@ -157,20 +157,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
             // Neither an exit to Bitcoin nor an unlock back to VFX may draw on the locks of a frozen vault. The vault
             // is the one the lock's own record names, whatever the transaction says.
-            if (tx.TransactionType == TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC || tx.TransactionType == TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK
-                || tx.TransactionType == TransactionType.VBTC_V2_BRIDGE_UNLOCK)
+            if (DrawsOnLocks(tx.TransactionType))
             {
                 try
                 {
-                    var data = JObject.Parse(tx.Data);
-                    var allocations = data["Allocations"] is JArray listed
-                        ? listed.ToObject<List<VerifiedXCore.Bitcoin.Models.PoolUnlockAllocation>>() ?? new()
-                        : new List<VerifiedXCore.Bitcoin.Models.PoolUnlockAllocation>();
-                    var vaults = allocations
-                        .Select(a => VerifiedXCore.Bitcoin.Models.VBTCBridgeLockState.GetByLockId(a.LockId)?.SmartContractUID ?? a.SmartContractUID)
-                        .Append(VerifiedXCore.Bitcoin.Models.VBTCBridgeLockState.GetByLockId(data["LockId"]?.ToObject<string?>() ?? "")?.SmartContractUID)
-                        .Append(data["ContractUID"]?.ToObject<string?>());
-                    foreach (var vault in vaults)
+                    foreach (var vault in VaultsDrawnOn(tx))
                         if (IsLegacy(vault)) return Refused(vault!);
                 }
                 // What the transaction says that cannot be read is no vault here; a fault of this node's disk while a
@@ -186,6 +177,36 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (IsLegacy(scUID)) return Refused(scUID!);
             }
             return null;
+        }
+
+        private static bool DrawsOnLocks(TransactionType type) =>
+            type is TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC or TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK or TransactionType.VBTC_V2_BRIDGE_UNLOCK;
+
+        /// <summary>The vault of each lock a bridge transaction names, as the lock's own record has it, and the contract it names. Throws on data that cannot be read.</summary>
+        private static IEnumerable<string?> VaultsDrawnOn(Transaction tx)
+        {
+            var data = JObject.Parse(tx.Data);
+            var allocations = data["Allocations"] is JArray listed
+                ? listed.ToObject<List<VerifiedXCore.Bitcoin.Models.PoolUnlockAllocation>>() ?? new()
+                : new List<VerifiedXCore.Bitcoin.Models.PoolUnlockAllocation>();
+            return allocations
+                .Select(a => VerifiedXCore.Bitcoin.Models.VBTCBridgeLockState.GetByLockId(a.LockId)?.SmartContractUID ?? a.SmartContractUID)
+                .Append(VerifiedXCore.Bitcoin.Models.VBTCBridgeLockState.GetByLockId(data["LockId"]?.ToObject<string?>() ?? "")?.SmartContractUID)
+                .Append(data["ContractUID"]?.ToObject<string?>());
+        }
+
+        /// <summary>
+        /// The vaults <see cref="Refusal"/> would read the code of for the locks <paramref name="tx"/> names: it may name a lock and not its
+        /// vault, and at admission that code is read in its turn as any other (ContractAdmissionReads). None below
+        /// <see cref="Globals.ContractTextReadCountHeight"/>, nor on a network with no height before it to have made such a vault at.
+        /// </summary>
+        internal static List<string> VaultsOfLocksToRead(Transaction tx, long height)
+        {
+            if (!DrawsOnLocks(tx.TransactionType) || !Active(height) || height < Globals.ContractTextReadCountHeight
+                || Globals.StoredReadBudgetHeight >= Globals.ContractTextReadCountHeight) return new();
+            try { return VaultsDrawnOn(tx).Where(vault => HasCodeToRead(vault, height)).Select(vault => vault!).Distinct(StringComparer.Ordinal).ToList(); }
+            // As Refusal takes them: what cannot be read names no vault, and a fault of this node is passed on.
+            catch (Exception ex) when (!VBTCService.DecompileFaultIsNodeLocal(ex) && !VerifiedXCore.Data.StateData.IsNodeLocalFault(ex)) { return new(); }
         }
 
         private static string Frozen(string scUID) =>

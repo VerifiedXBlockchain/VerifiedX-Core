@@ -1536,8 +1536,8 @@ namespace VerifiedXCore.Bitcoin.Services
                     if (string.IsNullOrEmpty(scUid) || candidates.Any(c => c.ScUid == scUid))
                         continue;
 
-                    // A vault frozen at the enforcement height can send nothing: with it in the plan the whole transfer would be refused.
-                    if (Attestation.BtcLegacyFreeze.Active(NextBlockHeight) && Attestation.BtcLegacyFreeze.IsLegacyVault(scUid))
+                    // A frozen vault can send nothing: with it in the plan the whole transfer would be refused.
+                    if (Attestation.BtcLegacyFreeze.IsFrozen(scUid, NextBlockHeight))
                         continue;
 
                     var balResult = await TryGetAvailableTransparentVbtcBalance(scUid, fromAddress);
@@ -1638,6 +1638,9 @@ namespace VerifiedXCore.Bitcoin.Services
                 var balResult = await TryGetAvailableTransparentVbtcBalance(input.SCUID, fromAddress);
                 if (!balResult.success)
                     return (false, balResult.error ?? $"Balance lookup failed for contract {input.SCUID}.");
+
+                if (Attestation.BtcLegacyFreeze.IsFrozen(input.SCUID, NextBlockHeight))
+                    return (false, $"No vBTC can be transferred from {input.SCUID}: the vault is frozen.");
 
                 var available = balResult.availableBalance - VBTCWithdrawalRequest.GetIncompleteWithdrawalAmount(fromAddress, input.SCUID);
                 if (pendingByContract.TryGetValue(input.SCUID, out var pendingOut))
@@ -2158,8 +2161,8 @@ namespace VerifiedXCore.Bitcoin.Services
                             continue;
                     }
 
-                    // A vault frozen at the enforcement height can pay nothing: with it in the plan the whole request would be refused.
-                    if (Attestation.BtcLegacyFreeze.Active(NextBlockHeight) && Attestation.BtcLegacyFreeze.IsLegacyVault(scUid))
+                    // A frozen vault can pay nothing: with it in the plan the whole request would be refused.
+                    if (Attestation.BtcLegacyFreeze.IsFrozen(scUid, NextBlockHeight))
                         continue;
 
                     var balResult = await TryGetAvailableTransparentVbtcBalance(scUid, requestorAddress);
