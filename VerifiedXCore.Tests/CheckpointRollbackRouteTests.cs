@@ -1,0 +1,109 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading.Tasks;
+using VerifiedXCore.Data;
+using VerifiedXCore.Extensions;
+using VerifiedXCore.Models;
+using VerifiedXCore.Services;
+using VerifiedXCore.Utilities;
+using Xunit;
+using VfxBlock = VerifiedXCore.Models.Block;
+using VfxTx = VerifiedXCore.Models.Transaction;
+
+namespace VerifiedXCore.Tests
+{
+    /// <summary>
+    /// The checkpoint commitments through a node's own rollback, by the route it takes with finality configured: blocks
+    /// applied as received (ValidateBlock), the rollback asked for (BlockRollbackUtility.RollbackBlocks), which refuses to
+    /// undo balances and restores a snapshot slot and replays the blocks above it (RollbackBlocksFast's choice), and the blocks
+    /// taken back applied again.
+    /// Folds run, stop inside heights and leave rows behind as the blocks come; the replay and the blocks applied again give
+    /// every checkpoint the commitment it had. So does a restore that starts on a state held for repair, whose replay does
+    /// not fold at all.
+    /// </summary>
+    [Collection("DbContextSequential")]
+    public class CheckpointRollbackRouteTests : MembershipChainTestBase
+    {
+        private readonly (long Vote, long Epoch, long Defaults, long Format, long Acc, long Fold) _prior =
+            (Globals.FinalityVoteHeight, Globals.FinalityEpochBlocks, Globals.CommitmentDefaultFieldsHeight, Globals.CommitmentFormatV3Height,
+             Globals.CommitmentAccumulatorHeight, Globals.CheckpointFoldHeight);
+        private readonly int _priorBudget = CheckpointAccumulator.FoldBudget;
+        private readonly long[] _nonces = new long[5];
+
+        public override void Dispose()
+        {
+            (Globals.FinalityVoteHeight, Globals.FinalityEpochBlocks, Globals.CommitmentDefaultFieldsHeight, Globals.CommitmentFormatV3Height,
+             Globals.CommitmentAccumulatorHeight, Globals.CheckpointFoldHeight) = _prior;
+            CheckpointAccumulator.FoldBudget = _priorBudget;
+            base.Dispose();
+        }
+
+        /// <summary>A small payment from one of the casters to a new account.</summary>
+        private VfxTx Payment(int from)
+        {
+            var sender = Casters[from];
+            var tx = new VfxTx
+            {
+                Timestamp = TimeUtil.GetTime(), FromAddress = sender.Address, ToAddress = NewKey().Address, Amount = 0.1M, Fee = 0, Nonce = _nonces[from]++,
+                TransactionType = TransactionType.TX, Data = "[\"memo\"]",
+            };
+            tx.Fee = FeeCalcService.CalculateTXFee(tx);
+            tx.Build();
+            tx.Signature = SignatureService.CreateSignature(tx.Hash, sender.Key, sender.Pub);
+            return tx;
+        }
+
+        private static Dictionary<long, string> Commitments(long through) =>
+            Enumerable.Range(105, (int)Math.Max(0, through - 104)).Select(h => (long)h).Where(h => h % Globals.FinalityEpochBlocks == 0)
+                .ToDictionary(h => h, h => CheckpointCommitment.At(h)?.Commitment ?? "");
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ARollbackByItsProductionRoute_GivesEveryCheckpointTheCommitmentItHad(bool heldForRepair)
+        {
+            await Start();
+            Assert.True(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null)), false));
+            (Globals.FinalityVoteHeight, Globals.FinalityEpochBlocks, Globals.CommitmentDefaultFieldsHeight, Globals.CommitmentFormatV3Height,
+             Globals.CommitmentAccumulatorHeight, Globals.CheckpointFoldHeight) = (102, 5, 103, 104, 105, 105);
+            CheckpointAccumulator.FoldBudget = 2;                                    // folds stop inside heights and leave rows behind
+            foreach (var b in AppliedBlocks)
+                if (BlockchainData.GetBlockByHeight(b.Height) == null) BlockchainData.GetBlocks().InsertSafe(b);
+            StateTreiStatusService.SetSynced(Tip);
+            await StateSnapshotService.UpdateCycleAsync(Tip, Globals.LastBlock.Hash);
+
+            var blocks = new List<VfxBlock>();
+            var folds = CheckpointAccumulator.FoldsForTests;
+            for (var i = 0; i < 24; i++)
+            {
+                var block = NextBlock(null, null, Payment(i % 5), Payment((i + 1) % 5), Payment((i + 2) % 5));
+                Assert.True(await BlockValidatorService.ValidateBlock(Relayed(block), false), $"block {block.Height}");
+                blocks.Add(block);
+            }
+            Assert.True(CheckpointAccumulator.FoldsForTests > folds);
+            var tip = Tip;
+            var before = Commitments(tip - 1);
+            Assert.True(before.Count >= 4);
+            Assert.DoesNotContain("", before.Values);
+
+            if (heldForRepair) StateTreiStatusService.SetIncompleteApply("a write this test says was lost");
+            folds = CheckpointAccumulator.FoldsForTests;
+            var built = CheckpointAccumulator.BuiltWholeForTests;
+            // The rollback a node asks for: with finality configured it does not undo balances, it restores and replays.
+            Assert.NotNull(BlockRollbackUtility.WhyNotIncremental(blocks.Where(b => b.Height > tip - 8), tip - 8));
+            Assert.True(await BlockRollbackUtility.RollbackBlocksFast(8));
+            Assert.Equal(tip - 8, Tip);
+            Assert.True(CheckpointAccumulator.BuiltWholeForTests > built);                    // the restore wiped the kept value
+            if (heldForRepair) Assert.Equal(folds, CheckpointAccumulator.FoldsForTests);      // its replay did not fold
+            else Assert.True(CheckpointAccumulator.FoldsForTests > folds);
+            var replayed = Commitments(Tip - 1);
+            Assert.Equal(before.Where(c => c.Key < Tip).ToDictionary(c => c.Key, c => c.Value), replayed);
+
+            foreach (var block in blocks.Where(b => b.Height > Tip))
+                Assert.True(await BlockValidatorService.ValidateBlock(Relayed(block), false), $"block {block.Height} again");
+            Assert.Equal(tip, Tip);
+            Assert.Equal(before, Commitments(tip - 1));
+        }
+    }
+}

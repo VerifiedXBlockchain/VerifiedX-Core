@@ -94,8 +94,13 @@ namespace VerifiedXCore.Services
                 Finality.PruneVotesBelow(Finality.LiveVoteFloor(checkpoint, db), db);
         }
 
-        /// <summary>The heights from which the commitment's format changed: a checkpoint chains only to one of its own format.</summary>
-        private static IEnumerable<long> FormatHeights => new[] { Globals.CommitmentDefaultFieldsHeight, Globals.CommitmentFormatV3Height, Globals.CommitmentAccumulatorHeight };
+        /// <summary>
+        /// The heights from which the commitment's format changed: a checkpoint chains only to one of its own format. From
+        /// Globals.CheckpointFoldHeight keys the collation takes as one are one element, under one spelling, and settlements
+        /// are stamped alike on every route: the commitments before it may differ between nodes that took different routes to
+        /// the same state, so the first one from it chains from nothing.
+        /// </summary>
+        private static IEnumerable<long> FormatHeights => new[] { Globals.CommitmentDefaultFieldsHeight, Globals.CommitmentFormatV3Height, Globals.CommitmentAccumulatorHeight, Globals.CheckpointFoldHeight };
 
         private static bool SameFormat(long a, long b) => FormatHeights.All(h => (a >= h) == (b >= h));
 

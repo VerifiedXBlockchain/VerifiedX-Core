@@ -632,7 +632,8 @@ namespace VerifiedXCore.Tests
         /// Below CheckpointFoldHeight (the block's own height) no block folds: the checkpoint reads all its epoch's keys, as
         /// before. The first checkpoint from it is built whole on every node (the kept value was taken under the rules below
         /// it), so the blocks of that epoch do not fold either; from the next epoch each block folds the keys written since the
-        /// checkpoint. The commitment is the one built whole on every side.
+        /// checkpoint. The first checkpoint from the fold height starts a chain of its own, as each earlier format's first
+        /// did. The commitment is the one built whole on every side.
         /// </summary>
         [Fact]
         public void BlocksFoldFromTheirOwnHeightAtTheFoldHeight_AndNotBelowIt()
@@ -652,12 +653,14 @@ namespace VerifiedXCore.Tests
             }
             Blocks(1, 9, fold: false);
             var built = CheckpointAccumulator.BuiltWholeForTests;
-            Checkpoint(Gate + 10);
+            var first = Checkpoint(Gate + 10);
             Assert.Equal(built + 1, CheckpointAccumulator.BuiltWholeForTests);                 // the first from the fold height
+            Assert.NotEqual("", CheckpointCommitment.At(Gate)!.Commitment);
+            Assert.True(string.IsNullOrEmpty(first.Previous));                                 // and a chain of its own
             Blocks(11, 11, fold: false);                                                         // the checkpoint's own start
             Blocks(12, 19, fold: true);
             var takenIn = CheckpointAccumulator.FoldsTakenInForTests;
-            Checkpoint(Gate + 20);
+            Assert.Equal(first.Commitment, Checkpoint(Gate + 20).Previous);                    // which the next one chains to
             Assert.Equal(takenIn + 1, CheckpointAccumulator.FoldsTakenInForTests);
             Assert.Equal(built + 1, CheckpointAccumulator.BuiltWholeForTests);
 
@@ -803,6 +806,59 @@ namespace VerifiedXCore.Tests
             var other = Run(shiftIds: true);
             Assert.Equal(("98,99", "99,100"), (first.Ids, other.Ids));
             Assert.Equal(first.Commitment, other.Commitment);
+        }
+
+        /// <summary>
+        /// One accepted history on stores that hold it differently: rows inserted in another order, under other ids, and some
+        /// stamped with other write heights (a row put back stamped above the tip, as a fast rollback does, against one put
+        /// back as it was). The rows' content is the same, so the commitment is, and so is the whole build, on every store.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void OneHistory_OnStoresWithOtherInsertionOrdersIdsAndWriteHeights_GivesOneCommitment(bool folded)
+        {
+            (string Commitment, string Whole) Run(int store)
+            {
+                var raw = DbContext.DB_AccountStateTrei.GetCollection(DbContext.RSRV_ASTATE_TREI);
+                for (var i = 0; i < store; i++)                                                  // other ids from here on
+                {
+                    At(Gate - 49, () => StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = $"xOrdJunk{i}", Balance = 1M }));
+                    raw.DeleteMany(BsonExpression.Create("Key = @0", $"xOrdJunk{i}"));
+                }
+                Checkpoint(Gate);
+                var rows = new List<AccountStateTrei>
+                {
+                    new() { Key = "xOrdA", Balance = 3M }, new() { Key = "xOrdTwin", Balance = 5M },
+                    new() { Key = "XORDTWIN", Balance = 7M }, new() { Key = "xOrdB", Balance = 4M, Nonce = 2 },
+                };
+                if (store == 2) rows.Reverse();                                                  // another order
+                At(Gate + 1, () => { foreach (var r in rows) StateData.GetAccountStateTrei().InsertSafe(r); });
+                if (store == 2)
+                {
+                    // The same rows stamped higher, unchanged: a later write height and nothing else.
+                    At(Gate + 3, () =>
+                    {
+                        foreach (var key in new[] { "xOrdTwin", "xOrdB" })
+                        {
+                            var row = StateData.GetAccountStateTrei().FindAll().First(a => a.Key == key);
+                            StateData.GetAccountStateTrei().UpdateSafe(row);
+                        }
+                    });
+                }
+                CheckpointAccumulator.FoldForTests = folded ? null : false;
+                try { for (var b = 2; b <= 10; b++) Start(Gate + b); }
+                finally { CheckpointAccumulator.FoldForTests = null; }
+                var stored = Checkpoint(Gate + 10);
+                return (stored.Commitment, CheckpointAccumulator.FromScratch(Gate + 10).Digest);
+            }
+            var results = new List<(string Commitment, string Whole)>();
+            for (var store = 0; store < 3; store++)
+            {
+                if (store > 0) Fresh();
+                results.Add(Run(store));
+            }
+            Assert.Single(results.Distinct());
         }
 
         /// <summary>
