@@ -1718,9 +1718,9 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A large row the folds passed (Pending), then written again in the checkpoint's own block: the checkpoint takes its key in
-        /// once, from the rows the folds left, not again from the Pending entry; without that write, from the entry. Its element
-        /// is hashed once either way. Written again, its rows are read once more, without hashing, to see whether the entry stays
-        /// (still large); taken in from the entry, the rows just read serve.
+        /// once, from the rows the folds left, not again from the Pending entry; without that write, from the entry. Its rows are
+        /// read once either way: written again, the entry is dropped (the row is read when next met, and passed again if still
+        /// large); taken in from the entry, the rows just read say it is still large, and it is kept.
         /// </summary>
         [Theory]
         [InlineData(true)]
@@ -1741,11 +1741,11 @@ namespace VerifiedXCore.Tests
             Start(Gate + 10);                                                                    // passes it: Pending
             Assert.Equal(passed + 1, CheckpointAccumulator.RowsPassedForTests);
             if (writtenAgain) Pay(Gate + 10);                                                    // the checkpoint's own block
-            var (taken, listed, checkedAgain) = (CheckpointAccumulator.LaterTakenInForTests, CheckpointAccumulator.RowsListedForTests, CheckpointAccumulator.LaterRowsCheckedForTests);
+            var (taken, listed) = (CheckpointAccumulator.LaterTakenInForTests, CheckpointAccumulator.RowsListedForTests);
             Checkpoint(Gate + 10);                                                               // the one built whole
             Assert.Equal(writtenAgain ? 0 : 1, CheckpointAccumulator.LaterTakenInForTests - taken);
             Assert.Equal(writtenAgain ? 1 : 0, CheckpointAccumulator.RowsListedForTests - listed);
-            Assert.Equal(writtenAgain ? 1 : 0, CheckpointAccumulator.LaterRowsCheckedForTests - checkedAgain);
+            Assert.Equal(writtenAgain ? 0 : 1, LaterEntries());
         }
 
         /// <summary>
@@ -1844,6 +1844,31 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(1, LaterEntries());
                 Checkpoint(Gate + 10);                                                           // taken in there
             }
+            Assert.Equal(0, LaterEntries());
+        }
+
+        /// <summary>
+        /// A large account passed, then folded with budget to spare (its entry Folded), then emptied of its tokens in the
+        /// checkpoint's own block: the checkpoint takes it in from the rows the folds left and drops the entry, so an entry
+        /// does not outlive its row's being large. The checkpoint is the one built whole.
+        /// </summary>
+        [Fact]
+        public void AFoldedEntryWhoseRowShrinksInTheCheckpointsOwnBlock_IsDropped()
+        {
+            CheckpointAccumulator.LargeRowWork = 1;
+            At(Gate - 40, () => StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei
+            {
+                Key = "xShrinksLate", Balance = 1M,
+                TokenAccounts = Enumerable.Range(0, 10).Select(t => TokenAccount.CreateTokenAccount($"uid-{t}", $"T{t}", $"T{t}", 1M, 0, Gate - 40)).ToList(),
+            }));
+            Checkpoint(Gate);
+            At(Gate + 1, () => { var a = Account("xShrinksLate"); a.Balance += 1M; StateData.GetAccountStateTrei().UpdateSafe(a); });
+            Start(Gate + 2);                                                                     // passed: Pending
+            Start(Gate + 3);                                                                     // folded with budget to spare: Folded
+            Assert.Equal(2, DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.LaterCollection).FindAll().Single()["State"].AsInt32);
+            for (var b = 4; b <= 10; b++) Start(Gate + b);
+            At(Gate + 10, () => { var a = Account("xShrinksLate"); a.TokenAccounts = new(); StateData.GetAccountStateTrei().UpdateSafe(a); });
+            Checkpoint(Gate + 10);
             Assert.Equal(0, LaterEntries());
         }
 

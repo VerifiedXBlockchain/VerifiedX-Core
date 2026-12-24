@@ -90,8 +90,6 @@ namespace VerifiedXCore.Services
         internal static long KeysFoldedForTests;
         /// <summary>Test seams: the large rows folds passed (LaterCollection), the later keys folds folded with budget left, and those the checkpoint took in.</summary>
         internal static long RowsPassedForTests, LaterFoldedForTests, LaterTakenInForTests;
-        /// <summary>Test seam: the Pending entries whose rows the checkpoint read again only to see whether each stays (its key taken in another way).</summary>
-        internal static long LaterRowsCheckedForTests;
         /// <summary>Test seam: runs as a fold writes a later entry.</summary>
         internal static Action? NoteStepForTests;
         internal static long FoldsTakenInForTests;
@@ -804,26 +802,32 @@ namespace VerifiedXCore.Services
                 Flush();
                 // From the fold height every key's element is taken under one spelling (SpelledAs), these reads' too.
                 var spelling = checkpoint >= Globals.CheckpointFoldHeight;
-                // The large rows the folds passed (LaterCollection): every Pending key taken in, once a key; then each entry is
-                // marked for the next epoch (none Pending or folded), and one whose row is gone is dropped.
+                // The large rows the folds passed (LaterCollection), each entry marked for the next epoch (Idle) or dropped:
+                // - one whose key the checkpoint took in from the rows the folds left (written in its own block, or after the
+                //   folds' last run) is dropped: its rows were read there, and when next met its row is read again and passed
+                //   again if still large;
+                // - a Pending one's key is taken in, once a key, and the entry kept only while its row is still large;
+                // - one Folded this epoch is kept: its row was large when folded, and any write since was met by a fold (which
+                //   makes it Pending) or is among the rows left (above).
                 var laterRows = Later(d);
-                var takenLater = new HashSet<string>(StringComparer.Ordinal);
+                var takenLater = new Dictionary<string, IReadOnlyList<BsonDocument>>(StringComparer.Ordinal);
                 foreach (var e in laterRows.Find(BsonExpression.Create("State > @0", LaterState.Idle)).OrderBy(e => e["_id"].AsString, StringComparer.Ordinal).ToList())
                 {
                     if (!sources.TryGetValue(e["Tag"].AsString, out var ls) || ls.Db() is not { } ldb) continue;
-                    var lcoll = Source(ldb, ls.Coll, ls.Tag);
                     var pending = e["State"].AsInt32 is LaterState.Pending or LaterState.PendingAgain;
-                    IReadOnlyList<BsonDocument>? rowsNow = null;
-                    if (pending && !listedKeys.Contains(e["Tag"].AsString + "\u0001" + CheckpointCommitment.Canonical(e["Key"]))
-                        && takenLater.Add(e["Tag"].AsString + "\u0001" + CheckpointCommitment.Canonical(e["Key"])))
+                    var named = e["Tag"].AsString + "\u0001" + CheckpointCommitment.Canonical(e["Key"]);
+                    bool keep;
+                    if (listedKeys.Contains(named)) keep = false;
+                    else if (!pending) keep = true;
+                    else
                     {
-                        LaterTakenInForTests++;
-                        rowsNow = Refresh(ls.Tag, lcoll, e["Key"], CheckpointCommitment.DefaultFields(ls.Tag, ldb), healing: false, spell: spelling);
+                        if (!takenLater.TryGetValue(named, out var rowsNow))
+                        {
+                            LaterTakenInForTests++;
+                            takenLater[named] = rowsNow = Refresh(ls.Tag, Source(ldb, ls.Coll, ls.Tag), e["Key"], CheckpointCommitment.DefaultFields(ls.Tag, ldb), healing: false, spell: spelling);
+                        }
+                        keep = StillLarge(rowsNow, e);
                     }
-                    // An entry whose row is gone, or is no longer large, is dropped (seen from the rows just read, or for a key
-                    // taken in another way read now); one Folded this epoch was still large then. Another waits, Idle.
-                    if (pending && rowsNow == null) LaterRowsCheckedForTests++;
-                    var keep = !pending || StillLarge(rowsNow ?? RowsUnder(lcoll, ls.Tag, e["Key"]), e);
                     if (!keep) laterRows.Delete(e["_id"]);
                     else { e["State"] = LaterState.Idle; e.Remove("Since"); laterRows.Update(Queued(e)); }
                     Wrote();
