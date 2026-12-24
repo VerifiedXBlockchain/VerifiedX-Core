@@ -668,14 +668,14 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
-        /// At the first set taken from Globals.SeatRollCallHeight: the last address each seat announced before the height, and that of
-        /// every other row whose sign of life still counts, as it may enter P without another heartbeat. Read from the blocks,
+        /// At the first set taken from Globals.SeatRollCallHeight: the last address each row announced before the height, when it is a
+        /// seat or may enter P without another heartbeat: in the queue, or with a sign of life that still counts. Read from the blocks,
         /// newest first, further back than a sign of life counts for: a carried vote is one too, so a row may have none of its own
         /// heartbeats there. Every row has a registration or heartbeat in the blocks the first seats were read from, or later.
         /// </summary>
         private static void ReadAddresses(List<ValidatorSeatRow> rows, long height, LiteDatabase? db)
         {
-            var missing = rows.Where(r => r.LastIPAddress == null && (r.State == SeatState.Seat || HasSignOfLife(r.LastSignOfLifeHeight, height)))
+            var missing = rows.Where(r => r.LastIPAddress == null && (r.State is SeatState.Seat or SeatState.Queued || HasSignOfLife(r.LastSignOfLifeHeight, height)))
                 .ToDictionary(r => r.Address, StringComparer.Ordinal);
             var oldest = Math.Max(0, Globals.SeatPopulationHeight - Globals.SeatSignOfLifeBlocks);
             // A thousand blocks a query: one over all of them keeps every page it read until it ends.
