@@ -39,6 +39,12 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
+        /// The state is being rebuilt or restored, or waits for that after one that failed: what is on chain may not be in it. Marked before
+        /// the first row is removed, so ask after what was read.
+        /// </summary>
+        internal static bool IsBeingReplaced() => GetStatus() is { } status && (status.RebuildInProgress == true || status.RestoreDestroyed == true);
+
+        /// <summary>
         /// Returns true if the state trie is verified as synced.
         /// Returns false if the record is missing, null, or IsSynced=false.
         /// </summary>
