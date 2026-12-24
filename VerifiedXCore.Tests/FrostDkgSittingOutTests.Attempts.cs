@@ -270,38 +270,50 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// The fee is paid. 48 of the 51 validators the floor can spare each give the place away, then say that they have no room, then fail slowly, one
         /// after another; each of the others has no room for a moment in one start of a thousand. Of those that said so as often, the last one comes
-        /// back first: with the one that waits longest first, a creation in six used up its attempts.
+        /// back first: with the one that waits longest first, a creation in six used up its attempts. So it is where one of the 48 only says each time
+        /// that its network has as many ceremonies as it may: with all of them together for as long as it does, a creation in six did too.
         /// </summary>
-        [Fact]
-        public async Task OfThoseThatStayFull_TheLastToSaySoComesBackFirst()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task OfThoseThatStayFull_TheLastToSaySoComesBackFirst(bool oneAtItsMost)
         {
             const int n = 512;
-            for (var seed = 1; seed <= 24; seed++)
+            var prior = FrostMPCService.WaitBetweenAttempts;
+            FrostMPCService.WaitBetweenAttempts = _ => Task.CompletedTask;
+            FrostSessionStorage.TicketFeesForTests = _ => FrostSessionStorage.DkgPriorityFeePerPlace; // it counts throughout
+            try
             {
-                ForgetFailures();
-                var (all, random, paid) = (Validators(n), new Random(seed), false);
-                var acts = all.TakeLast(48).Select(v => v.ValidatorAddress).ToDictionary(a => a, _ => 0, StringComparer.Ordinal);
-                FrostMPCService.AttemptRunnerForTests = (uid, _, participants, _, _) =>
+                for (var seed = 1; seed <= 24; seed++)
                 {
-                    var attempt = new FrostMPCService.DkgAttempt { Error = "failed" };
-                    var here = participants.Select(p => p.ValidatorAddress).ToList();
-                    attempt.KeepPlaces.UnionWith(here);
-                    void Refuses(string address, string reason) { attempt.Failed[address] = reason; attempt.Busy.Add(address); }
-                    if (!paid) here.ForEach(a => Refuses(a, FrostMPCService.PriorityFeeNeededFailure));
-                    else here.Where(a => !acts.ContainsKey(a) && random.Next(1_000) == 0).ToList().ForEach(a => Refuses(a, "refused the DKG start (HTTP 429)"));
-                    var next = paid ? here.Where(acts.ContainsKey).OrderBy(a => acts[a]).FirstOrDefault() : null;
-                    var act = next == null ? -1 : acts[next]++;
-                    if (act == 1) Refuses(next!, "refused the DKG start (HTTP 429)");
-                    if (attempt.Failed.Count > 0) return Task.FromResult(attempt);
-                    attempt.Began = true;
-                    if (act == 0) { Refuses(next!, "did not generate Round 2 shares"); attempt.LostPlace.Add(next!); }
-                    else if (act > 1) attempt.Failed[next!] = "did not finish the key ceremony";
-                    else attempt.Result = new FrostDKGResult { TaprootAddress = "tb1q" + uid, ParticipantAddresses = here };
-                    return Task.FromResult(attempt);
-                };
-                var run = await FrostMPCService.CoordinateDKGCeremony("c", "xOwner", all, 51, participantShortfall: k => k >= Needed(n) ? null : $"Only {k} of the {Needed(n)} needed", payPriorityFee: () => Task.FromResult(paid = true));
-                Assert.True(run.Result != null, $"seed {seed}: {run.Error} after {run.Attempts} attempts");
+                    ForgetFailures();
+                    var (all, random, paid) = (Validators(n), new Random(seed), false);
+                    var acts = all.TakeLast(oneAtItsMost ? 47 : 48).Select(v => v.ValidatorAddress).ToDictionary(a => a, _ => 0, StringComparer.Ordinal);
+                    var atItsMost = oneAtItsMost ? all[0].ValidatorAddress : "";
+                    FrostMPCService.AttemptRunnerForTests = (uid, _, participants, _, _) =>
+                    {
+                        var attempt = new FrostMPCService.DkgAttempt { Error = "failed" };
+                        var here = participants.Select(p => p.ValidatorAddress).ToList();
+                        attempt.KeepPlaces.UnionWith(here);
+                        void Refuses(string address, string reason) { attempt.Failed[address] = reason; attempt.Busy.Add(address); }
+                        if (!paid) here.ForEach(a => Refuses(a, FrostMPCService.PriorityFeeNeededFailure));
+                        else here.Where(a => !acts.ContainsKey(a) && a != atItsMost && random.Next(1_000) == 0).ToList().ForEach(a => Refuses(a, "refused the DKG start (HTTP 429)"));
+                        var next = paid ? here.Where(acts.ContainsKey).OrderBy(a => acts[a]).FirstOrDefault() : null;
+                        var act = next == null ? -1 : acts[next]++;
+                        if (paid && here.Contains(atItsMost)) { Refuses(atItsMost, "refused the DKG start (HTTP 429)"); attempt.AtItsMost.Add(atItsMost); }
+                        if (act == 1) Refuses(next!, "refused the DKG start (HTTP 429)");
+                        if (attempt.Failed.Count > 0) return Task.FromResult(attempt);
+                        attempt.Began = true;
+                        if (act == 0) { Refuses(next!, "did not generate Round 2 shares"); attempt.LostPlace.Add(next!); }
+                        else if (act > 1) attempt.Failed[next!] = "did not finish the key ceremony";
+                        else attempt.Result = new FrostDKGResult { TaprootAddress = "tb1q" + uid, ParticipantAddresses = here };
+                        return Task.FromResult(attempt);
+                    };
+                    var run = await FrostMPCService.CoordinateDKGCeremony("c", "xOwner", all, 51, participantShortfall: k => k >= Needed(n) ? null : $"Only {k} of the {Needed(n)} needed", payPriorityFee: () => Task.FromResult(paid = true));
+                    Assert.True(run.Result != null, $"seed {seed}: {run.Error} after {run.Attempts} attempts");
+                }
             }
+            finally { (FrostMPCService.WaitBetweenAttempts, FrostSessionStorage.TicketFeesForTests) = (prior, null); }
         }
 
         /// <summary>
