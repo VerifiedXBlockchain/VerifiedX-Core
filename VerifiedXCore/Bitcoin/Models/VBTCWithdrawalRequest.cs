@@ -122,7 +122,7 @@ namespace VerifiedXCore.Bitcoin.Models
             if (scUID == null) return new List<VBTCWithdrawalRequest>();
             var collation = DbContext.DB_VBTCWithdrawalRequests.Collation;
             var candidates = scUID.Length <= 200
-                ? col.Find(LiteDB.Query.EQ(ShortUidIndexExpression, scUID)).Concat(col.Find(LiteDB.Query.EQ(ShortUidIndexExpression, LiteDB.BsonValue.Null)))
+                ? col.Find(DbQuery.EQ(ShortUidIndexExpression, scUID)).Concat(col.Find(DbQuery.EQ(ShortUidIndexExpression, LiteDB.BsonValue.Null)))
                 : col.FindAll();
             return candidates
                 .Where(x => x.SmartContractUID != null && collation.Compare(x.SmartContractUID, scUID) == 0)
@@ -148,7 +148,7 @@ namespace VerifiedXCore.Bitcoin.Models
             if (scUID == null) return new List<VBTCWithdrawalRequest>();
             var collation = DbContext.DB_VBTCWithdrawalRequests.Collation;
             var candidates = scUID.Length <= 200
-                ? col.Find(LiteDB.Query.EQ(CompletedShortUidIndexExpression, scUID)).Concat(col.Find(LiteDB.Query.EQ(ShortUidIndexExpression, LiteDB.BsonValue.Null)))
+                ? col.Find(DbQuery.EQ(CompletedShortUidIndexExpression, scUID)).Concat(col.Find(DbQuery.EQ(ShortUidIndexExpression, LiteDB.BsonValue.Null)))
                 : col.FindAll();
             return candidates
                 .Where(x => x.SmartContractUID != null && collation.Compare(x.SmartContractUID, scUID) == 0)
@@ -248,8 +248,8 @@ namespace VerifiedXCore.Bitcoin.Models
                 while (true)
                 {
                     // The rows whose version sorts before the current one (none at all sorts first) and those after it.
-                    var stale = rows.Find(Query.LT("$." + nameof(RequestKeyHashVersion), version), limit: 1000)
-                        .Concat(rows.Find(Query.GT("$." + nameof(RequestKeyHashVersion), version), limit: 1000)).ToList();
+                    var stale = rows.Find(DbQuery.LT("$." + nameof(RequestKeyHashVersion), version), limit: 1000)
+                        .Concat(rows.Find(DbQuery.GT("$." + nameof(RequestKeyHashVersion), version), limit: 1000)).ToList();
                     if (stale.Count == 0) break;
                     foreach (var row in stale)
                     {
@@ -307,7 +307,7 @@ namespace VerifiedXCore.Bitcoin.Models
                 return Unindexed();
             }
             var collation = DbContext.DB_VBTCWithdrawalRequests.Collation;
-            return col.Find(LiteDB.Query.EQ("$." + nameof(RequestKeyHash), hash))
+            return col.Find(DbQuery.EQ("$." + nameof(RequestKeyHash), hash))
                 // A row without one of the three is stored without the field, and never equalled a value asked for.
                 .Where(x => !string.IsNullOrEmpty(x.RequestorAddress) && !string.IsNullOrEmpty(x.OriginalUniqueId) && !string.IsNullOrEmpty(x.SmartContractUID)
                     && collation.Compare(x.RequestorAddress, address) == 0

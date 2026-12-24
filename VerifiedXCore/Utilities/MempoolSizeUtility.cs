@@ -132,7 +132,11 @@ namespace VerifiedXCore.Utilities
 
             public BlockCut(List<Transaction> mempoolTxs)
             {
+                var next = (Globals.LastBlock?.Height ?? 0) + 1;
                 _eligible = mempoolTxs.Where(x => x.TransactionRating != null && x.TransactionRating != TransactionRating.F).ToList();
+                // Of vault withdrawals no more than the block may carry, before they take its space (Globals.CoinsInValueOrderHeight):
+                // the first cut and every refill offer only these.
+                _eligible = VerifiedXCore.Services.BlockWithdrawalCap.WithinPool(_eligible, next);
                 var rest = _eligible.Where(x => x.TransactionType != TransactionType.VALIDATOR_EVIDENCE).ToList();
                 var recovering = new HashSet<string>(rest.Where(x => x.TransactionType == TransactionType.RESERVE && IsRecover(x)).Select(x => x.FromAddress ?? ""), StringComparer.Ordinal);
                 foreach (var tx in rest.Where(x => x.FromAddress != null && recovering.Contains(x.FromAddress) && !(x.TransactionType == TransactionType.RESERVE && IsRecover(x))))
@@ -140,7 +144,6 @@ namespace VerifiedXCore.Utilities
                     _withheld.Add(tx);
                     (_besideRecover.TryGetValue(tx.FromAddress!, out var rows) ? rows : _besideRecover[tx.FromAddress!] = new List<Transaction>()).Add(tx);
                 }
-                var next = (Globals.LastBlock?.Height ?? 0) + 1;
                 // Stalled reports among themselves: most signers with no credit yet first, then by report hash, never by the
                 // timestamp their sender chose.
                 var stalledOrder = rest.Where(x => x.TransactionType == TransactionType.VBTC_V2_BTC_STALLED_REPORT)

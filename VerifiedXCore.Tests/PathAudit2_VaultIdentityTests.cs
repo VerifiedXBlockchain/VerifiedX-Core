@@ -643,15 +643,15 @@ namespace VerifiedXCore.Tests
             var uid = FrostDkgAttestation.NewContractUid();
             var body = Body(uid, VaultFeature(uid));
             var alone = SmartContractMain.GenerateSmartContractInMemory(body);
-            Assert.True(LedgerIntegrityRules.VaultCodeIsPlain(alone, body));
+            Assert.True(LedgerIntegrityRules.VaultCodeIsPlain(alone));
 
             var withAnother = SmartContractMain.GenerateSmartContractInMemory(body);
             withAnother.Features!.Add(new SmartContractFeatures { FeatureName = FeatureName.Evolving });
-            Assert.False(LedgerIntegrityRules.VaultCodeIsPlain(withAnother, body));
+            Assert.False(LedgerIntegrityRules.VaultCodeIsPlain(withAnother));
 
             var notAVault = SmartContractMain.GenerateSmartContractInMemory(VbtcTestContracts.PlainNftContractData);
-            Assert.False(LedgerIntegrityRules.VaultCodeIsPlain(notAVault, VbtcTestContracts.PlainNftContractData));
-            Assert.False(LedgerIntegrityRules.VaultCodeIsPlain(null, body));
+            Assert.False(LedgerIntegrityRules.VaultCodeIsPlain(notAVault));
+            Assert.False(LedgerIntegrityRules.VaultCodeIsPlain(null));
         }
 
         [Fact]

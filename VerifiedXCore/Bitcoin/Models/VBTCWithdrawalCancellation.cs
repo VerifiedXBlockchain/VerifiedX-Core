@@ -87,7 +87,7 @@ namespace VerifiedXCore.Bitcoin.Models
             if (withdrawalRequestHash == null) return new List<VBTCWithdrawalCancellation>();
             var collation = DbContext.DB_vBTC.Collation;
             var candidates = withdrawalRequestHash.Length <= 200
-                ? col.Find(Query.EQ(ShortRequestHashIndexExpression, withdrawalRequestHash)).Concat(col.Find(Query.EQ(ShortRequestHashIndexExpression, BsonValue.Null)))
+                ? col.Find(DbQuery.EQ(ShortRequestHashIndexExpression, withdrawalRequestHash)).Concat(col.Find(DbQuery.EQ(ShortRequestHashIndexExpression, BsonValue.Null)))
                 : col.FindAll();
             return candidates
                 .Where(x => x.WithdrawalRequestHash != null && collation.Compare(x.WithdrawalRequestHash, withdrawalRequestHash) == 0)
