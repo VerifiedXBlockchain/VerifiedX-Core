@@ -392,8 +392,10 @@ function getProperties(p : string) : any
                     System.Threading.Thread.Sleep(300);
                     System.Threading.Interlocked.Decrement(ref atOnce);
                 };
+                Assert.False(VBTCChainView.AnswerKept(uid));
                 var asked = await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => Task.Factory.StartNew(() => VBTCChainView.GetVault(uid)?.Feature.IsS3C, TaskCreationOptions.LongRunning)));
                 Assert.All(asked, s3c => Assert.True(s3c));
+                Assert.True(VBTCChainView.AnswerKept(uid)); // a page that has no time left for code shows it
                 Assert.Equal((1, 1), (reads, most));
             }
             finally { SmartContractMain.DecompileForTests = null; }
@@ -603,6 +605,47 @@ function getProperties(p : string) : any
                 Assert.False(await IsAVaults());
                 now += VBTCService.DecompileFailureHoldMs + 1;
                 Assert.True(await IsAVaults());
+            }
+            finally { SmartContractMain.DecompileForTests = null; LedgerIntegrityRules.ParseFactsForTests = null; VBTCService.DecompileClockMs = clock; }
+        }
+
+        /// <summary>
+        /// A pass over contracts, which runs a vault's code itself, is told a failure from an answer: it tries that vault again, and not
+        /// before the failure is no longer held.
+        /// </summary>
+        [Theory]
+        [InlineData(false, "a race")]
+        [InlineData(true, "a race")]
+        [InlineData(false, "memory")]
+        [InlineData(false, "a limit of its own reads")]
+        public async Task APassIsToldThatAVaultsReadFailed(bool theText, string fault)
+        {
+            using var heights = new ReadHeights();
+            await Start();
+            var vault = await CreateVault(Tip + 1, keyHolders: Signers);
+            Restart();
+            ForgetTexts();
+            var header = SmartContractStateTrei.GetSmartContractHeader(vault.Uid)!;
+            var (now, clock) = (5_000_000L, VBTCService.DecompileClockMs);
+            void Fail(string read)
+            {
+                if (read == header.ContractData) throw fault == "memory" ? new OutOfMemoryException() : fault == "a race" ? new InvalidOperationException("collection was modified")
+                    : new ContractReadLimitException("the read was stopped");
+            }
+            try
+            {
+                VBTCService.DecompileClockMs = () => now;
+                if (theText) LedgerIntegrityRules.ParseFactsForTests = Fail; else SmartContractMain.DecompileForTests = Fail;
+                for (var i = 0; i < 2; i++)
+                {
+                    Assert.Null(VBTCChainView.FromState(header.CodeOnly(), out var failed));
+                    Assert.Equal((fault != "a limit of its own reads", fault == "a race"), (failed, VBTCService.VaultFailureHeld(header)));
+                }
+                SmartContractMain.DecompileForTests = null; LedgerIntegrityRules.ParseFactsForTests = null;
+                now += VBTCService.DecompileFailureHoldMs + 1;
+                Assert.False(VBTCService.VaultFailureHeld(header));
+                Assert.NotNull(VBTCChainView.FromState(header.CodeOnly(), out var stillFailed));
+                Assert.False(stillFailed);
             }
             finally { SmartContractMain.DecompileForTests = null; LedgerIntegrityRules.ParseFactsForTests = null; VBTCService.DecompileClockMs = clock; }
         }
