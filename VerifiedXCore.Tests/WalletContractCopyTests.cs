@@ -332,6 +332,39 @@ namespace VerifiedXCore.Tests
             if (route != "received transfer") Assert.Equal("tb1qfixture", VBTCContractV2.GetContract(vaultUid)?.DepositAddress);
         }
 
+        /// <summary>
+        /// A vault past its size whose property keys are the same in their first 1,024 characters: the cut keeps the first of
+        /// them and the copy is kept, on the routes that read the properties.
+        /// </summary>
+        [Theory]
+        [InlineData("received transfer")]
+        [InlineData("restore")]
+        public async Task AVaultsCopyWhosePropertyKeysCutAlike_IsStillKept(string route)
+        {
+            Globals.PathAuditRulesHeight = 0;
+            LocalOwner();
+            var uid = NewUid();
+            var source = Source(VbtcTestContracts.VaultContractData(uid, Minter, "tb1qfixture"));
+            const string written = "let Name = \"vBTC\"";
+            Assert.Contains(written, source);
+            var shared = new string('k', 1_100);
+            var properties = new Dictionary<string, string> { [shared + "1"] = "one", [shared + "2"] = "two", ["short"] = "three" };
+            var vault = Pack(source.Replace(written, $"let Name = \"{new string('v', 160_000)}\"\r\nlet Properties = \"{properties.ToTrilliumStringFromDict()}\""));
+            State(uid, vault);
+            Assert.NotNull(VerifiedXCore.Bitcoin.Services.VBTCService.ChainVaultForRecord(uid));
+            Assert.Equal(3, SmartContractMain.GenerateSmartContractInMemory(vault).Properties?.Count);
+
+            if (route == "restore") await AccountData.RestoreSmartContractsForAddress(_owner);
+            else await Receive(Transfer(_owner, uid, vault));
+
+            var copy = Assert.Single(Copies());
+            Assert.Equal(uid, copy.SmartContractUID);
+            Assert.Equal(1_024, copy.Name.Length);
+            Assert.Equal(2, copy.Properties!.Count);
+            Assert.Equal("one", copy.Properties[shared[..1_024]]);
+            Assert.Equal("three", copy.Properties["short"]);
+        }
+
         /// <summary>Contracts of every kind the node writes fit a copy of their code with room to spare.</summary>
         [Fact]
         public void TheKindsOfContractTheNodeWrites_FitACopyOfTheirCode()

@@ -227,7 +227,14 @@ namespace VerifiedXCore.Models.SmartContracts
                 copy.MinterName = Cut(copy.MinterName)!;
                 copy.MinterAddress = Cut(copy.MinterAddress)!;
                 if (copy.Properties != null)
-                    copy.Properties = copy.Properties.Take(16).ToDictionary(p => Cut(p.Key)!, p => Cut(p.Value)!);
+                {
+                    // The first 16, each under its cut key; one whose cut key an earlier one has already is left out, so the cut
+                    // never fails the copy.
+                    var kept = new Dictionary<string, string>(StringComparer.Ordinal);
+                    foreach (var property in copy.Properties.Take(16))
+                        kept.TryAdd(Cut(property.Key)!, Cut(property.Value)!);
+                    copy.Properties = kept;
+                }
                 if (copy.SmartContractAsset is { } asset)
                 {
                     asset.Name = Cut(asset.Name)!;
