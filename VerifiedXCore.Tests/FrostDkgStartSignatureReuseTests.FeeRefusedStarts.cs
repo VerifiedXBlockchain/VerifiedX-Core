@@ -353,7 +353,7 @@ namespace VerifiedXCore.Tests
             }
             Assert.Equal(0, paid);
             Assert.All(answers, a => Assert.True(a.Status == (hasAKey ? HttpStatusCode.Conflict : HttpStatusCode.TooManyRequests) && !a.Body.Contains(DkgPriorityFee.Marker), a.Body));
-            if (why.StartsWith("its network")) Assert.True(attempts > 2 && waits.Seconds >= FrostMPCService.WaitForPlacesSeconds - 20, $"{attempts} attempts in {waits.Seconds} s");
+            if (why.StartsWith("its network")) Assert.True(attempts > 2 && waits.Seconds >= FrostMPCService.WaitForPlacesSeconds - 1, $"{attempts} attempts in {waits.Seconds} s");
             else Assert.Equal((hasAKey ? 1 : 2, 0), (attempts, waits.Seconds));
         }
 

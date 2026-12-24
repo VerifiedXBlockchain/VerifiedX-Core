@@ -287,8 +287,8 @@ namespace VerifiedXCore.Bitcoin.Services
             /// <summary>Of <see cref="Failed"/>: the ones that answered the start with a refusal. Dropped, but not counted (<see cref="UnshownDkgFailures"/>).</summary>
             public readonly HashSet<string> RefusedStart = new(StringComparer.Ordinal);
             /// <summary>
-            /// Of <see cref="Busy"/>: the ones where this leader, or its network, has as many ceremonies under way as it may
-            /// (FrostSessionStorage.HasAsManyAsItMay).
+            /// Of <see cref="Busy"/>: the ones where this leader's network has as many ceremonies under way as it may
+            /// (FrostSessionStorage.ItsNetworkHasAsManyAsItMay).
             /// </summary>
             public readonly HashSet<string> AtItsMost = new(StringComparer.Ordinal);
             /// <summary>Of <see cref="Failed"/>: the ones with every place taken, each with the fee it says would win one (<see cref="FeeThatWinsIn"/>).</summary>
@@ -398,17 +398,32 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>How often a creation that waits its turn is looked at (whether it is still wanted, and has time left).</summary>
         internal static TimeSpan TurnLookedAtEvery = TimeSpan.FromSeconds(2);
 
+        /// <summary>The owners with a creation here that holds a turn, or waits for one next: one each.</summary>
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, bool> OwnersCreating = new(StringComparer.Ordinal);
+
         /// <summary>
-        /// The turn of a creation among those this node runs at once (<see cref="PublicCreations"/>), held until it is disposed of; null when it
-        /// is no longer wanted, or did not come within <paramref name="atMost"/>. Taken before the creation's validators are chosen, which may be
-        /// others by then, and told of its waiting every little while (<paramref name="stillWaiting"/>): that is no stalled ceremony.
+        /// The turn of <paramref name="owner"/>'s creation among those this node runs at once (<see cref="PublicCreations"/>), held until it is
+        /// disposed of; null when it is no longer wanted, or did not come within <paramref name="atMost"/>. Taken before the creation's
+        /// validators are chosen, which may be others by then, and told of its waiting every little while (<paramref name="stillWaiting"/>):
+        /// that is no stalled ceremony.
+        ///
+        /// An owner has one turn at a time: a creation cancelled while an attempt runs ends with that attempt, and the owner's next one
+        /// waits for it. An owner that no validator lets lead a ceremony, by what its account holds, takes none: its creation ends at its
+        /// start, and holds no place that others wait for.
         /// </summary>
-        internal static async Task<IDisposable?> TurnToCreate(bool isS3C, TimeSpan atMost, Func<bool> stillWanted, Action stillWaiting)
+        internal static async Task<IDisposable?> TurnToCreate(string owner, bool isS3C, TimeSpan atMost, Func<bool> stillWanted, Action stillWaiting)
         {
+            if (VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.LeaderBalanceRefusal(owner) != null) return new Turn(null, null);
+            var waited = System.Diagnostics.Stopwatch.StartNew();
+            while (!OwnersCreating.TryAdd(owner, true))
+            {
+                if (!stillWanted() || waited.Elapsed >= atMost) return null;
+                stillWaiting();
+                await Task.Delay(TurnLookedAtEvery);
+            }
             var creations = isS3C ? S3CCreations : PublicCreations;
             using var leaves = new CancellationTokenSource();
             var turn = creations.WaitAsync(leaves.Token);
-            var waited = System.Diagnostics.Stopwatch.StartNew();
             while (!turn.IsCompleted && stillWanted() && waited.Elapsed < atMost)
             {
                 stillWaiting();
@@ -416,8 +431,12 @@ namespace VerifiedXCore.Bitcoin.Services
             }
             leaves.Cancel();                                                   // nothing to a turn that has come
             try { await turn; }
-            catch (OperationCanceledException) { return null; }
-            var mine = new Turn(creations);
+            catch (OperationCanceledException)
+            {
+                OwnersCreating.TryRemove(owner, out _);
+                return null;
+            }
+            var mine = new Turn(creations, owner);
             if (stillWanted()) return mine;
             mine.Dispose();
             return null;
@@ -426,27 +445,87 @@ namespace VerifiedXCore.Bitcoin.Services
         private sealed class Turn : IDisposable
         {
             private SemaphoreSlim? _creations;
-            public Turn(SemaphoreSlim creations) => _creations = creations;
-            public void Dispose() => Interlocked.Exchange(ref _creations, null)?.Release();
+            private readonly string? _owner;
+            public Turn(SemaphoreSlim? creations, string? owner) => (_creations, _owner) = (creations, owner);
+            public void Dispose()
+            {
+                if (Interlocked.Exchange(ref _creations, null) is not { } creations) return;
+                OwnersCreating.TryRemove(_owner!, out _);
+                creations.Release();
+            }
         }
 
         /// <summary>
-        /// The longest that a ceremony short only of validators where this leader, or its network, has as many under way as it may waits for
-        /// places there, all its waits together: by then every ceremony that held one has ended or lapsed.
+        /// Until when each place is held that a failed attempt left at the validators because nobody here can give it up: its owner signed its
+        /// start alone (<see cref="AbortDkgAttempt"/>). By this node's own clock, in milliseconds.
+        /// </summary>
+        private static readonly List<long> PlacesLeft = new();
+        /// <summary>How long such a place is held. Settable for tests only.</summary>
+        internal static TimeSpan PlaceLeftFor = TimeSpan.FromSeconds(VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.DKG_UNPROGRESSED_SECONDS);
+
+        /// <summary>The creations that hold a turn and no place, as they wait for the places left (<see cref="AfterThePlacesLeft"/>). Under <see cref="PlacesLeft"/>.</summary>
+        private static int _waitForPlacesLeft;
+
+        /// <summary>
+        /// Before an attempt of a web wallet's creation: waits (<paramref name="wait"/>, while it says there is time) as long as the places that
+        /// this node's failed attempts left (<see cref="PlacesLeft"/>), beside those its other creations take, are all its network may have.
+        /// Validators would refuse the start, and that costs one of the few its owner signed.
+        /// </summary>
+        private static async Task AfterThePlacesLeft(Func<Task<bool>> wait)
+        {
+            var waiting = false;
+            bool HasAPlace()
+            {
+                lock (PlacesLeft)
+                {
+                    PlacesLeft.RemoveAll(until => until <= Environment.TickCount64);
+                    var most = VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.MAX_DKG_SESSIONS_PER_SOURCE;
+                    var others = most - PublicCreations.CurrentCount - 1 - (waiting ? _waitForPlacesLeft - 1 : _waitForPlacesLeft);
+                    var free = PlacesLeft.Count == 0 || others + PlacesLeft.Count < most;
+                    if (free == waiting) (_waitForPlacesLeft, waiting) = (_waitForPlacesLeft + (free ? -1 : 1), !free);
+                    return free;
+                }
+            }
+            try { while (!HasAPlace() && await wait()) { } }
+            finally { if (waiting) lock (PlacesLeft) _waitForPlacesLeft--; }
+        }
+
+        /// <summary>
+        /// The longest that a ceremony short only of validators where its network has as many under way as it may waits for places there, all
+        /// its waits together: by then every ceremony that held one has ended or lapsed.
         /// </summary>
         internal const int WaitForPlacesSeconds = VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.DKG_LEADER_CAP_WINDOW_SECONDS;
         /// <summary>The waits between a ceremony's attempts. Settable for tests only.</summary>
         internal static Func<TimeSpan, Task> WaitBetweenAttempts = Task.Delay;
 
         /// <summary>
-        /// How long to wait before the next attempt for a place to come free, in seconds: what is left of <see cref="WaitForPlacesSeconds"/>
-        /// shared out over the attempts there are for it, ten seconds at the least and at the most as long as a ceremony that no longer goes on
-        /// holds its place; and a quarter more or less, so that the ceremonies of two nodes in one network, each refused for the other's, do
-        /// not ask again together. Null when no attempt or no time is left.
+        /// How long to wait before the next attempt for a place to come free, in seconds: the time that is <paramref name="left"/> shared out
+        /// over the attempts there are for it. Forty seconds at the least, so that two creations of one leader that go on to the end leave no more
+        /// refused starts than a validator remembers (FrostSessionStorage.MaxDkgStartsAskedForFeePerLeader), and at the most as long as a
+        /// ceremony that no longer goes on holds its place; and a quarter more or less, so that the ceremonies of two nodes in one network,
+        /// each refused for the other's, do not ask again together. Null when no attempt or no time is left.
         /// </summary>
-        internal static double? WaitForAPlace(int attemptsLeft, double waited) =>
-            attemptsLeft <= 0 || waited >= WaitForPlacesSeconds ? null
-                : Math.Clamp((WaitForPlacesSeconds - waited) / attemptsLeft, 10, VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.DKG_UNPROGRESSED_SECONDS) * (0.75 + Random.Shared.NextDouble() / 2);
+        internal static double? WaitForAPlace(int attemptsLeft, double left) =>
+            attemptsLeft <= 0 || left <= 0 ? null
+                : Math.Min(left, Math.Clamp(left / attemptsLeft, 40, VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.DKG_UNPROGRESSED_SECONDS) * (0.75 + Random.Shared.NextDouble() / 2));
+
+        /// <summary>
+        /// What must be left of the time a web wallet's starts are good for, in seconds: when its creation's turn comes, and when its fee is
+        /// paid, which takes some blocks to be mined.
+        /// </summary>
+        internal const int StartsLeftToRunSeconds = 300;
+
+        /// <summary>
+        /// Until when validators take the starts that a web wallet's owner signed beforehand. They judge a start's age by the time its owner
+        /// signed for; a delegated one's, from CeremonyLivenessHeight, by the time its coordinator sends it (<see cref="BroadcastDKGStart"/>), and
+        /// that lasts longer than any ceremony here. Null then, and for a leader whose key is here.
+        /// </summary>
+        internal static long? StartsGoodUntil(IEnumerable<PreSignedLeaderAuth>? signed)
+        {
+            var timedHere = (Globals.LastBlock?.Height ?? 0) + 1 >= Globals.CeremonyLivenessHeight;
+            var ends = signed?.Where(a => a.Coordinator == null || !timedHere).Select(a => a.StartTimestamp + VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.DKG_START_MAX_AGE_SECONDS).ToList();
+            return ends is { Count: > 0 } ? ends.Min() : null;
+        }
 
         /// <summary>The attempts a web wallet's owner signs beforehand: more when this node holds a coordinator key to give the failed ones up.</summary>
         public static int PreSignedAttemptsFor(bool delegated) => delegated ? MaxDelegatedDkgAttempts : MaxPreSignedDkgAttempts;
@@ -506,9 +585,9 @@ namespace VerifiedXCore.Bitcoin.Services
         /// are dropped and the ceremony runs again, up to MaxDkgAttempts times, while the remaining participants still meet
         /// <paramref name="participantShortfall"/> (the NEW-26 participation rule). One left out for want of room, or for what an
         /// earlier ceremony showed, is not dropped: it sits out and comes back before the rest fall short (<see cref="DkgSitsOut"/>).
-        /// Where the rest fall short only of validators at which this leader, or its network, has as many ceremonies under way as it may,
-        /// a creation waits for some of those to end, and asks again (<see cref="WaitForAPlace"/>). A re-key does not: it is begun again by
-        /// whoever leads it next.
+        /// Where the rest fall short only of validators at which this leader's network has as many ceremonies under way as it may, a creation
+        /// waits for some of those to end, and asks again (<see cref="WaitForAPlace"/>), for as long as its owner's signatures and the fee it
+        /// paid count. A re-key does not: it is begun again by whoever leads it next.
         ///
         /// Every attempt is a separate ceremony with its own session and its own contract UID: validators that finished an
         /// earlier attempt stored a key package under its UID and refuse a second, different key for it. The first attempt
@@ -576,14 +655,14 @@ namespace VerifiedXCore.Bitcoin.Services
             var feeThatWins = new Dictionary<string, decimal>(StringComparer.Ordinal); // where every place is taken: the fee each named last
             var namesItStill = new HashSet<string>(StringComparer.Ordinal);  // named it in its last answer
             var gavePlaceAway = new HashSet<string>(StringComparer.Ordinal); // gave the ceremony's place away, by its last answer
-            var atItsMost = new HashSet<string>(StringComparer.Ordinal);     // dropped because this leader or its network has as many there as it may
+            var atItsMost = new Dictionary<string, int>(StringComparer.Ordinal); // dropped because its network has as many there as it may: in which attempt
             var (waited, waitedLast) = (0.0, false);                         // for places there, in seconds; and before the attempt to come
             // What the owner paid that validators still count once a fee sent now is mined, and what they count with that fee.
             decimal PaidAlready() => VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.LeaderTicketAhead(ownerAddress, DkgPriorityFee.MinedWithinBlocks);
             decimal PaidWithTheFee() => ownerChoseMore ? Math.Max(PaidAlready(), fee) : PaidAlready() + fee;
             var sendWholeSet = false;
             var feeAsked = payPriorityFee == null;                         // the fee is asked of the owner once, whether it could be paid or not
-            var (feeWanted, feeNotPaid) = (false, false);                  // validators it wins a place at were met; it was asked, and could not be paid
+            var (feeWanted, feeNotPaid, feePaid) = (false, false, false);  // validators it wins a place at were met; it was asked, and could not be paid; it was
             string? ShortfallOf(int count) => count < FrostDkgAttestation.MinParticipants
                 ? $"Only {count} validator(s) remain; a key ceremony needs at least {FrostDkgAttestation.MinParticipants}."
                 : participantShortfall?.Invoke(count);
@@ -594,12 +673,24 @@ namespace VerifiedXCore.Bitcoin.Services
             var spare = SpareForTheFloor(participants.Count, participantShortfall);
             var fewAttempts = attempts - 1 - spare < 4;
             var order = fewAttempts ? new[] { DkgSitsOut.UploadBudget, DkgSitsOut.AskedForFee, DkgSitsOut.NoRoom, DkgSitsOut.FailedLately } : Enum.GetValues<DkgSitsOut>();
+            // Not past the time its owner's signatures are good for, nor once the fee it paid counts no more: neither start would be taken.
+            var startsGoodUntil = StartsGoodUntil(preSignedAuths);
+            double LeftToWait() => feePaid && PaidAlready() <= 0M ? 0 : Math.Min(WaitForPlacesSeconds - waited, (startsGoodUntil - 30 - TimeUtil.GetTime()) ?? double.MaxValue);
+            async Task Wait(double seconds)
+            {
+                waited += seconds;
+                progressCallback?.Invoke(0, 5);
+                for (var left = seconds; left > 0 && stillWanted?.Invoke() != false; left -= 1)
+                    await WaitBetweenAttempts(TimeSpan.FromSeconds(Math.Min(1, left)));
+            }
+            // Few starts signed beforehand: none is spent on asking a validator again at once that said its network has too many, if it can be waited for.
+            var fewSigned = attempts <= MaxPreSignedDkgAttempts;
             bool NoneToSpare() => !fewAttempts && attempts - run.Attempts - 1 - Math.Max(0, spare - run.Excluded.Count) <= (feeAsked ? 0 : 2);
             // The least fee with which those that refused for want of a place, and were won with it, would have met the floor.
             decimal? FeeThatCompletes(decimal paidAlready, bool withPlacesGivenAway = false)
             {
-                var outbid = feeThatWins.Where(v => v.Value > paidAlready && !atItsMost.Contains(v.Key)).ToDictionary(v => v.Key, v => v.Value, StringComparer.Ordinal);
-                var count = everyone.Count(v => !outbid.ContainsKey(v.ValidatorAddress) && !atItsMost.Contains(v.ValidatorAddress) && (gavePlaceAway.Contains(v.ValidatorAddress) ? withPlacesGivenAway
+                var outbid = feeThatWins.Where(v => v.Value > paidAlready && !atItsMost.ContainsKey(v.Key)).ToDictionary(v => v.Key, v => v.Value, StringComparer.Ordinal);
+                var count = everyone.Count(v => !outbid.ContainsKey(v.ValidatorAddress) && !atItsMost.ContainsKey(v.ValidatorAddress) && (gavePlaceAway.Contains(v.ValidatorAddress) ? withPlacesGivenAway
                     : !run.Excluded.ContainsKey(v.ValidatorAddress) || feeThatWins.ContainsKey(v.ValidatorAddress)));
                 if (ShortfallOf(count) == null) return 0M;
                 foreach (var wins in outbid.Values.OrderBy(wins => wins))
@@ -621,6 +712,13 @@ namespace VerifiedXCore.Bitcoin.Services
                     run.Error = "The ceremony was cancelled.";
                     break;
                 }
+                if (preSignedAuths is { Count: > 0 })
+                    await AfterThePlacesLeft(async () =>
+                    {
+                        var left = LeftToWait();
+                        if (left > 0) await Wait(Math.Min(5, left));
+                        return left > 0 && stillWanted?.Invoke() != false;
+                    });
                 participants = participants.Where(v => !run.Excluded.ContainsKey(v.ValidatorAddress)).ToList();
                 var back = new List<KeyValuePair<string, (DkgSitsOut Why, string Reason, int Attempt)>>();
                 var shortfall = ShortfallOf(participants.Count - sittingOut.Count);
@@ -640,20 +738,19 @@ namespace VerifiedXCore.Bitcoin.Services
                     run.Error = run.Excluded.Count == 0 ? shortfall
                         : $"{shortfall} {run.Excluded.Count} validator(s) were dropped after failing the ceremony.";
                     if (atItsMost.Count == 0 || ShortfallOf(participants.Count - sittingOut.Count + back.Count + atItsMost.Count) != null) break;
-                    // Only for want of those where this leader, or its network, has as many ceremonies as it may: a place comes free there as one
-                    // of them ends, and no fee wins one. They come back after a while, as ones that had no room: asked with those that want the
-                    // fee, before it is paid. Attempts are kept back for each validator the floor can lose, and for the fee where one asked for it.
-                    var forTheFee = feeAsked || sittingOut.Values.All(sits => sits.Why != DkgSitsOut.AskedForFee) ? 0 : fewAttempts ? 1 : 2;
-                    var forTheFloor = fewAttempts ? 0 : Math.Max(0, spare - (run.Excluded.Count - atItsMost.Count));
-                    if (WaitForAPlace(attempts - run.Attempts - forTheFloor - forTheFee, waited) is not { } seconds) break;
-                    LogUtility.Log($"[FROST MPC] {atItsMost.Count} validator(s) have as many ceremonies of this leader, or from its network, as they take. Asking them again in {seconds:0} s.",
+                    // Only for want of those where its network has as many ceremonies as it may: a place comes free there as one of them ends,
+                    // and no fee wins one. They come back after a while, as ones that had no room: asked with those that want the fee, before
+                    // it is paid. The waits are spaced so as to leave an attempt for each validator the floor can lose, and two for the fee; but
+                    // these too are used before the ceremony ends for want of a place.
+                    var left = attempts - run.Attempts;
+                    var keptBack = fewAttempts ? 0 : Math.Max(0, spare - (run.Excluded.Count - atItsMost.Count)) + (feeAsked ? 0 : 2);
+                    if (WaitForAPlace(left <= 0 ? 0 : Math.Max(1, left - keptBack), LeftToWait()) is not { } seconds) break;
+                    LogUtility.Log($"[FROST MPC] {atItsMost.Count} validator(s) have as many ceremonies from this leader's network as they take. Asking them again in {seconds:0} s.",
                         "FrostMPCService.CoordinateDKGCeremony");
-                    (waited, waitedLast) = (waited + seconds, true);
-                    progressCallback?.Invoke(0, 5);
-                    for (var left = seconds; left > 0 && stillWanted?.Invoke() != false; left -= 1)
-                        await WaitBetweenAttempts(TimeSpan.FromSeconds(Math.Min(1, left)));
-                    foreach (var address in atItsMost)
-                        if (run.Excluded.Remove(address, out var why)) sittingOut[address] = (DkgSitsOut.NoRoom, why, run.Attempts);
+                    await Wait(seconds);
+                    waitedLast = true;
+                    foreach (var (address, refusedIn) in atItsMost)
+                        if (run.Excluded.Remove(address, out var why)) sittingOut[address] = (DkgSitsOut.NoRoom, why, refusedIn);
                     atItsMost.Clear();
                     participants = everyone;
                     attempt--;                                                 // none was run
@@ -682,8 +779,9 @@ namespace VerifiedXCore.Bitcoin.Services
                         // ceremony cannot do without them (a validator's word that its places are full is not checked) and has an
                         // attempt left to run with them. Not paid, they are asked once more all the same: a place may be free by now.
                         feeAsked = true;
-                        paid = await payPriorityFee!();
-                        feeNotPaid = !paid;
+                        // Nor where its owner's signatures may lapse before it is mined: no validator would take the start it was paid for.
+                        paid = !(startsGoodUntil - TimeUtil.GetTime() < StartsLeftToRunSeconds) && await payPriorityFee!();
+                        (feePaid, feeNotPaid) = (paid, !paid);
                         LogUtility.Log($"[FROST MPC] {asking} validator(s) asked for the priority fee; " +
                             (paid ? "sent and mined, running again with them." : "it could not be paid."), "FrostMPCService.CoordinateDKGCeremony");
                         if (stillWanted?.Invoke() == false)
@@ -736,6 +834,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 }
 
                 run.Error = outcome.Error ?? "The key ceremony failed.";
+                if (auth is { Coordinator: null } && outcome.Failed.Count < running.Count)
+                    lock (PlacesLeft) PlacesLeft.Add(Environment.TickCount64 + (long)PlaceLeftFor.TotalMilliseconds);
                 // No fee wins a place for a start that a web wallet's owner signed alone (FrostSessionStorage.DkgPlaceToTake).
                 var feeWinsAPlace = auth == null || auth.Coordinator != null;
                 bool SaidNoRoom(string address, string reason) => (reason == PriorityFeeNeededFailure || outcome.Busy.Contains(address)) && !outcome.Proven.Contains(address);
@@ -752,9 +852,10 @@ namespace VerifiedXCore.Bitcoin.Services
                 var (paidAlready, paidWithTheFee) = outcome.FeeThatWins.Count > 0 ? (PaidAlready(), PaidWithTheFee()) : (0M, 0M);
                 // Where a fee is named, it must be one that this fee is enough for; and, for one its owner chose, that it did not pay already.
                 bool FeeWins(string address) => !outcome.FeeThatWins.TryGetValue(address, out var wins) || (wins <= paidWithTheFee && (!ownerChoseMore || wins > paidAlready));
+                var waitsFirst = fewSigned && rekeyOf == null && LeftToWait() > 0;
                 foreach (var (address, reason) in outcome.Failed)
                 {
-                    var mayComeBack = attemptsToSpare && !hadNoRoom.Contains(address);
+                    var mayComeBack = attemptsToSpare && !hadNoRoom.Contains(address) && !(waitsFirst && outcome.AtItsMost.Contains(address));
                     DkgSitsOut? why = reason == UploadBudgetLeftOutFailure ? (sendWholeSet ? null : DkgSitsOut.UploadBudget)
                         : !SaidNoRoom(address, reason) ? null
                         : !feeAsked && feeWinsAPlace && !outcome.AtItsMost.Contains(address) && FeeWins(address) && (reason == PriorityFeeNeededFailure || askedForFee.Contains(address) || (outcome.LostPlace.Contains(address) && !mayComeBack)
@@ -768,7 +869,7 @@ namespace VerifiedXCore.Bitcoin.Services
                         continue;
                     }
                     run.Excluded.TryAdd(address, reason);
-                    if (rekeyOf == null && outcome.AtItsMost.Contains(address)) atItsMost.Add(address);
+                    if (rekeyOf == null && outcome.AtItsMost.Contains(address)) atItsMost[address] = attempt;
                     if (outcome.Proven.Contains(address))
                         RecentDkgFailures[address] = (TimeUtil.GetTime() + DkgFailureMemorySeconds, reason);
                     LogUtility.Log($"[FROST MPC] DKG attempt {attempt}: dropping {address} — {reason}", "FrostMPCService.CoordinateDKGCeremony");
@@ -787,7 +888,9 @@ namespace VerifiedXCore.Bitcoin.Services
 
             if (atItsMost.Count > 0 && stillWanted?.Invoke() != false && ShortfallOf(everyone.Count - run.Excluded.Count) != null
                 && ShortfallOf(everyone.Count - run.Excluded.Count + atItsMost.Count) == null)
-                run.Error += $" {atItsMost.Count} validator(s) it needs have as many key ceremonies of this leader, or from its network, under way as they take: begin again once some of those have ended.";
+                run.Error += $" {atItsMost.Count} validator(s) it needs have as many key ceremonies from this leader's network under way as they take: begin again once some of those have ended.";
+            if (startsGoodUntil - TimeUtil.GetTime() < StartsLeftToRunSeconds && stillWanted?.Invoke() != false)
+                run.Error += " Validators take the starts its owner signed for half an hour, which is over or nearly so: prepare and sign it again.";
             if (stillWanted?.Invoke() != false && (feeThatWins.Count > 0 || gavePlaceAway.Count > 0))
             {
                 var paidAlready = PaidAlready();
@@ -1247,7 +1350,7 @@ namespace VerifiedXCore.Bitcoin.Services
                         {
                             noRoom[validator.ValidatorAddress] = false;
                             if (FeeThatWinsIn(errorBody) is { } wins) feeThatWins[validator.ValidatorAddress] = wins;
-                            if (VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.HasAsManyAsItMay(errorBody)) atItsMost[validator.ValidatorAddress] = true;
+                            if (VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.ItsNetworkHasAsManyAsItMay(errorBody)) atItsMost[validator.ValidatorAddress] = true;
                         }
                         else refused[validator.ValidatorAddress] = true;
                     }

@@ -184,7 +184,7 @@ namespace VerifiedXCore.Tests
             try
             {
                 var key = aloneSigned || sessions == 0 ? null : FrostCoordinatorKeys.NewFor(Guid.NewGuid().ToString());
-                var auths = sessions == 0 ? null : Enumerable.Range(0, sessions).Select(_ => new PreSignedLeaderAuth { SessionId = Guid.NewGuid().ToString(), StartSignature = "s", StartTimestamp = 1, Coordinator = key }).ToList();
+                var auths = sessions == 0 ? null : Enumerable.Range(0, sessions).Select(_ => new PreSignedLeaderAuth { SessionId = Guid.NewGuid().ToString(), StartSignature = "s", StartTimestamp = VerifiedXCore.Utilities.TimeUtil.GetTime(), Coordinator = key }).ToList();
                 var run = await FrostMPCService.CoordinateDKGCeremony("c", "xOwner", validators, 51, preSignedAuths: auths,
                     participantShortfall: n => n >= 15 ? null : $"Only {n} validator(s) are reachable",
                     payPriorityFee: () =>
@@ -354,7 +354,7 @@ namespace VerifiedXCore.Tests
             var key = FrostCoordinatorKeys.NewFor(Guid.NewGuid().ToString());
             var alone = how.EndsWith("alone");
             var (none, rekey) = (how.EndsWith("no fee signed"), how.EndsWith("re-key"));
-            var sessions = how.Contains("last session") || alone || none ? Enumerable.Range(0, how.Contains("last session") ? 1 : 3).Select(_ => new PreSignedLeaderAuth { SessionId = Guid.NewGuid().ToString(), StartSignature = "s", StartTimestamp = 1, Coordinator = alone ? null : key }).ToList() : null;
+            var sessions = how.Contains("last session") || alone || none ? Enumerable.Range(0, how.Contains("last session") ? 1 : 3).Select(_ => new PreSignedLeaderAuth { SessionId = Guid.NewGuid().ToString(), StartSignature = "s", StartTimestamp = VerifiedXCore.Utilities.TimeUtil.GetTime(), Coordinator = alone ? null : key }).ToList() : null;
             var attempts = 0;
             var (most, unpaid) = (how.EndsWith("can choose"), how.EndsWith("could not be paid"));
             var (lapsed, sent, paidBefore) = (how.Contains("counts no more"), false, how.EndsWith("paid before"));
@@ -424,7 +424,7 @@ namespace VerifiedXCore.Tests
             FrostSessionStorage.DkgPriorityFeePerPlace = 1M;
             var validators = Enumerable.Range(0, 10).Select(i => new VBTCValidator { ValidatorAddress = $"xV{i:D2}", IPAddress = "127.0.0.1" }).ToList();
             var key = FrostCoordinatorKeys.NewFor(Guid.NewGuid().ToString());
-            var auths = sessions == 0 ? null : Enumerable.Range(0, sessions).Select(_ => new PreSignedLeaderAuth { SessionId = Guid.NewGuid().ToString(), StartSignature = "s", StartTimestamp = 1, Coordinator = key }).ToList();
+            var auths = sessions == 0 ? null : Enumerable.Range(0, sessions).Select(_ => new PreSignedLeaderAuth { SessionId = Guid.NewGuid().ToString(), StartSignature = "s", StartTimestamp = VerifiedXCore.Utilities.TimeUtil.GetTime(), Coordinator = key }).ToList();
             var fee = (decimal?)chosen;
             var (paid, attempts) = (0, 0);
             FrostSessionStorage.TicketFeesForTests = _ => paid > 0 ? fee ?? 1M : 0M;

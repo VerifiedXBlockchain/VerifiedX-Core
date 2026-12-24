@@ -108,20 +108,20 @@ namespace VerifiedXCore.Bitcoin.Controllers
         /// <summary>The longest that a creation waits for its turn: as long as a ceremony without progress is held.</summary>
         private static readonly TimeSpan LongestWaitForATurn = TimeSpan.FromHours(1);
 
-        /// <summary>What is left of the time a start signed by its owner may be used in, at the least, when its creation's turn comes, in seconds.</summary>
-        private const int LeftToRunInSeconds = 300;
-
         /// <summary>
         /// Waits until a creation may run beside the others this node runs (FrostMPCService.TurnToCreate). Each creation takes its turn before it
         /// looks for its validators, and holds it to its end. Null when it was cancelled meanwhile, or, ended here, when its turn did not
-        /// come in time. <paramref name="startsSignedAt"/>: when its owner signed its starts, where validators judge their age by that.
+        /// come in time. <paramref name="signedUntil"/>: until when what its owner signed for it beforehand is good.
         /// </summary>
-        private static async Task<IDisposable?> ItsTurn(MPCCeremonyState ceremony, long? startsSignedAt = null)
+        private static async Task<IDisposable?> ItsTurn(MPCCeremonyState ceremony, long? signedUntil = null)
         {
             bool Wanted() => StillHeld(ceremony.CeremonyId, ceremony) && !IsCeremonyTerminal(ceremony.Status);
-            var usable = startsSignedAt is { } at ? TimeSpan.FromSeconds(at + VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.DKG_START_MAX_AGE_SECONDS - LeftToRunInSeconds - TimeUtil.GetTime()) : TimeSpan.MaxValue;
-            var turn = await Services.FrostMPCService.TurnToCreate(ceremony.IsS3C, usable < LongestWaitForATurn ? usable : LongestWaitForATurn, Wanted,
-                stillWaiting: () => ceremony.LastProgressTimestamp = TimeUtil.GetTime());
+            var usable = signedUntil is { } until ? TimeSpan.FromSeconds(until - Services.FrostMPCService.StartsLeftToRunSeconds - TimeUtil.GetTime()) : TimeSpan.MaxValue;
+            var turn = await Services.FrostMPCService.TurnToCreate(ceremony.OwnerAddress, ceremony.IsS3C, usable < LongestWaitForATurn ? usable : LongestWaitForATurn, Wanted,
+                stillWaiting: () => (ceremony.WaitsItsTurn, ceremony.LastProgressTimestamp) = (true, TimeUtil.GetTime()));
+            ceremony.WaitsItsTurn = false;
+            // By the height it runs at: a rule may have begun while it waited.
+            ceremony.RequiredThreshold = FrostDkgAttestation.CreationThresholdPercent(VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight, ceremony.IsS3C);
             if (turn == null && Wanted())
             {
                 ceremony.Status = CeremonyStatus.Failed;
@@ -720,6 +720,8 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     ErrorMessage = ceremony.ErrorMessage,
                     // It failed for want of places: the priority fee that would have won them, for its owner to decide on. Null otherwise.
                     PriorityFeeThatWins = ceremony.PriorityFeeThatWins,
+                    // It has asked no validator yet: this node runs a few creations at once, and the others wait their turn.
+                    WaitsItsTurn = ceremony.WaitsItsTurn,
                     // Only include results if completed
                     // NEW-26 (follow-up): the deposit address is served by GetMPCDepositAddress once the contract is on chain;
                     // BTC sent to it before then has no contract (and no withdrawal path) if the contract is refused.
@@ -4515,9 +4517,9 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 {
                     try
                     {
-                        // From CeremonyLivenessHeight the coordinator times each delegated start itself (FrostMPCService.BroadcastDKGStart).
-                        var timedByTheCoordinator = startsSigned && VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight >= Globals.CeremonyLivenessHeight;
-                        using var turn = await ItsTurn(ceremony, timedByTheCoordinator ? null : payload.StartTimestamp);
+                        var signedUntil = Services.FrostMPCService.StartsGoodUntil(new[] { preSignedAuth }.Concat(retryAuths));
+                        if (signedFee != null) signedUntil = Math.Min(signedUntil ?? long.MaxValue, signedFee.Min(tx => tx.Timestamp) + Globals.MaxTxAgeSeconds);
+                        using var turn = await ItsTurn(ceremony, signedUntil);
                         if (turn == null) return;
 
                         ceremony.Status = CeremonyStatus.ValidatingValidators;
