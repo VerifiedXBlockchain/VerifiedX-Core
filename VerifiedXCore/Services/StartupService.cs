@@ -1756,6 +1756,7 @@ namespace VerifiedXCore.Services
             });
             foreach (var (id, source) in tooLong) SmartContractMain.SmartContractData.DeleteCopyById(id, source);
             var tooLongV1 = new List<long>();
+            var unboundedV1 = new List<long>();
             List<TokenizedBitcoin>? vBTCList = null;
             if (TokenizedBitcoin.GetDb() is { } v1Records)
             {
@@ -1764,9 +1765,11 @@ namespace VerifiedXCore.Services
                 {
                     if (SmartContractMain.SmartContractData.IdTheChainCanHold(r.SmartContractUID)) vBTCList.Add(new TokenizedBitcoin { SmartContractUID = r.SmartContractUID });
                     else tooLongV1.Add(r.Id);
+                    if (!TokenizedBitcoin.IsBounded(r)) unboundedV1.Add(r.Id);
                 }
             }
             TokenizedBitcoin.DeleteRecordsById(tooLongV1);
+            foreach (var id in unboundedV1.Except(tooLongV1)) TokenizedBitcoin.KeepBounded(id); // an earlier build's texts, cut once
             if (tooLong.Count + tooLongV1.Count > 0)
                 SCLogUtility.Log($"Removed {tooLong.Count} copies and {tooLongV1.Count} V1 records kept under ids no contract on the chain can have.", "StartupService.UpdateSCOwnership()");
             if(scList != null)

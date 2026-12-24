@@ -213,6 +213,23 @@ namespace VerifiedXCore.Controllers
         }
 
         /// <summary>
+        /// Whether a copy that names no vault feature is a vault's all the same, which the NFT list leaves out: a copy an ownership
+        /// transfer left without its features, or one kept without texts. What the wallet already holds answers first (its
+        /// vault record or V1 record, or the chain's watch of the vault); a copy that has its texts runs no code. Only a copy kept
+        /// without texts, which names nothing of itself, is asked of the chain's contract.
+        /// </summary>
+        internal static bool NamesNoFeatureButIsAVault(SmartContractMain copy, SmartContractStateTrei state)
+        {
+            if (!copy.TextsOnChain && copy.Features is { Count: > 0 }) return false; // its features say what it is
+            var uid = state.SmartContractUID;
+            if (VerifiedXCore.Bitcoin.Models.VBTCContractV2.GetContract(uid) != null || VerifiedXCore.Bitcoin.Models.TokenizedBitcoin.GetTokenContract(uid) != null
+                || VerifiedXCore.Bitcoin.Attestation.BtcAttestBalance.IsAttestedVault(uid))
+                return true;
+            return copy.TextsOnChain
+                && (VerifiedXCore.Bitcoin.Services.VBTCService.IsVbtcV2Contract(state) || VerifiedXCore.Bitcoin.Services.VBTCService.IsVbtcV1Contract(state));
+        }
+
+        /// <summary>
         /// Allows you to search or dump out all smart contracts associated to your wallet
         /// </summary>
         /// <param name="pageNumber"></param>
@@ -266,11 +283,6 @@ namespace VerifiedXCore.Controllers
                 foreach (var sc in scs)
                 {
                     var scState = scStateTrei.FindOne(x => x.SmartContractUID == sc.SmartContractUID);
-                    // A copy that names no feature (one kept without texts, or one an ownership transfer left without them): whether
-                    // it is a vault, which this list leaves out, is the chain's contract's to say.
-                    if (scState != null && (sc.TextsOnChain || sc.Features == null || sc.Features.Count == 0)
-                        && (VerifiedXCore.Bitcoin.Services.VBTCService.IsVbtcV2Contract(scState) || VerifiedXCore.Bitcoin.Services.VBTCService.IsVbtcV1Contract(scState)))
-                        continue;
                     if (scState != null)
                     {
                         var exist = accounts.Exists(x => x.Address == scState.OwnerAddress || x.Address == scState.NextOwner);
@@ -282,6 +294,8 @@ namespace VerifiedXCore.Controllers
                         }
                         if (rExist)
                             rExist = scState.NextOwner != null ? ReserveAccount.GetReserveAccountSingle(scState.NextOwner) != null ? true : false : true;
+                        if (!(exist || rExist) || NamesNoFeatureButIsAVault(sc, scState))
+                            continue;
 
                         var isToken = scState.IsToken != null ? scState.IsToken.Value : false;
 

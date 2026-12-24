@@ -2097,10 +2097,12 @@ namespace VerifiedXCore.Tests
             var record = VBTCContractV2.GetContract(uid)!;
             Assert.Equal(Holders, record.ValidatorAddressesSnapshot); // an honest list, as the contract names it
             record.DKGProof = "theproof" + new string(' ', 200_000); // as an earlier build kept it, padded
+            record.OwnerAddress = new string('o', 300_000); // and an owner the code computed
             VBTCContractV2.GetDb().UpdateSafe(record);
 
             Assert.Equal(1, BackfillWrites());
             Assert.True(string.IsNullOrEmpty(VBTCContractV2.GetContract(uid)!.DKGProof));
+            Assert.Null(VBTCContractV2.GetContract(uid)!.OwnerAddress);
             Assert.Equal(Holders, VBTCContractV2.GetContract(uid)!.ValidatorAddressesSnapshot);
             Assert.True(RecordBytes() < 2_048, $"{RecordBytes():N0} bytes");
             Assert.Equal(0, BackfillWrites());
@@ -2176,6 +2178,55 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(TokenizedBitcoin.MaxRecordedNameChars, direct.TokenDescription.Length);
             }
             finally { SetReceivedBudget(prior); }
+        }
+
+        /// <summary>
+        /// The NFT list runs no contract's code to ask whether a plain NFT (a copy with its texts that names no feature) is a vault:
+        /// only the page it shows is read.
+        /// </summary>
+        [Fact]
+        public async Task TheNftList_RunsNoCodeForPlainNfts_BeyondThePageItShows()
+        {
+            LocalOwner();
+            for (var i = 0; i < 20; i++)
+            {
+                var uid = NewUid();
+                State(uid, Plain(uid));
+                await Receive(Transfer(_owner, uid, Plain(uid)));
+            }
+            Assert.All(Copies(), c => Assert.False(KeepsNoTexts(c)));
+            var decompiles = 0;
+            SmartContractMain.DecompileForTests = _ => Interlocked.Increment(ref decompiles);
+            string listed;
+            try { listed = await new VerifiedXCore.Controllers.SCV1Controller().GetAllSmartContracts(1, false, false, ""); }
+            finally { SmartContractMain.DecompileForTests = null; }
+
+            var page = JObject.Parse(listed);
+            Assert.Equal(20, (int)page["Count"]!);
+            Assert.True(decompiles <= ((JArray)page["Results"]!).Count, $"{decompiles} decompiles for a page of {((JArray)page["Results"]!).Count}");
+        }
+
+        /// <summary>A V1 record an earlier build wrote with overlong texts is brought to the bound once, at the start pass.</summary>
+        [Fact]
+        public async Task AV1RecordWrittenLong_IsCutOnce_AtTheStartPass()
+        {
+            LocalOwner();
+            var uid = NewUid();
+            State(uid, VbtcTestContracts.BuildContractData(uid, Minter, new List<SmartContractFeatures> { V1Feature() }));
+            TokenizedBitcoin.GetDb()!.Insert(new TokenizedBitcoin
+            {
+                SmartContractUID = uid, RBXAddress = _owner, DepositAddress = new string('d', 300_000),
+                TokenName = new string('N', 300_000), TokenDescription = new string('D', 300_000),
+            });
+
+            await StartupService.UpdateSCOwnership();
+
+            var record = Assert.Single(TokenizedBitcoin.GetDb()!.FindAll().ToList());
+            Assert.Null(record.DepositAddress);
+            Assert.Equal(_owner, record.RBXAddress);
+            Assert.Equal(TokenizedBitcoin.MaxRecordedNameChars, record.TokenName.Length);
+            Assert.Equal(TokenizedBitcoin.MaxRecordedNameChars, record.TokenDescription.Length);
+            Assert.True(TokenizedBitcoin.IsBounded(record));
         }
 
         /// <summary>The single-contract route shows a copy kept without texts as a whole copy is: its texts and its code, from the chain's contract.</summary>

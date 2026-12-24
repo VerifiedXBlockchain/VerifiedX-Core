@@ -389,6 +389,7 @@ namespace VerifiedXCore.Bitcoin.Models
         internal static bool IsBounded(VBTCContractV2 record) =>
             string.IsNullOrEmpty(record.DKGProof)
             && (record.ValidatorAddressesSnapshot ?? new List<string>()).SequenceEqual(RecordedValidators(record.ValidatorAddressesSnapshot), StringComparer.Ordinal)
+            && RecordedText(record.OwnerAddress) == record.OwnerAddress
             && RecordedText(record.DepositAddress) == record.DepositAddress
             && RecordedText(record.FrostGroupPublicKey) == record.FrostGroupPublicKey
             && RecordedLinkedId(record.LinkedContractUID) == record.LinkedContractUID;
@@ -403,7 +404,7 @@ namespace VerifiedXCore.Bitcoin.Models
             DepositAddress = record.DepositAddress, ValidatorAddressesSnapshot = record.ValidatorAddressesSnapshot,
             FrostGroupPublicKey = record.FrostGroupPublicKey, RequiredThreshold = record.RequiredThreshold, ProofBlockHeight = record.ProofBlockHeight,
             IsS3C = record.IsS3C, LinkedContractUID = record.LinkedContractUID,
-        }, ownRecordToo: true);
+        }, record.OwnerAddress, ownRecordToo: true);
 
         /// <summary>
         /// Writes what a vault says of itself (deposit address, validators, FROST group key, threshold, S3C setting, linked
@@ -414,7 +415,8 @@ namespace VerifiedXCore.Bitcoin.Models
         /// node expects the chain's to be, and is compared with it. The condition and the write are one update of the store.
         /// Whether a record was written.
         /// </summary>
-        public static bool SetVaultFieldsFrom(string smartContractUID, TokenizationV2Feature vault, bool ownRecordToo = false)
+        /// <param name="ownerAddress">The record's owner, written again in the form a record keeps it (<see cref="RecordedText"/>).</param>
+        public static bool SetVaultFieldsFrom(string smartContractUID, TokenizationV2Feature vault, string? ownerAddress, bool ownRecordToo = false)
         {
             try
             {
@@ -424,8 +426,10 @@ namespace VerifiedXCore.Bitcoin.Models
                     : x => x.SmartContractUID == smartContractUID
                         && (x.CreateTxHash == null || x.CreateTxHash == "")
                         && (x.FrostPubkeyPackage == null || x.FrostPubkeyPackage == "");
+                var owner = RecordedText(ownerAddress);
                 return GetDb().UpdateManySafe(x => new VBTCContractV2
                 {
+                    OwnerAddress = owner,
                     DepositAddress = RecordedText(vault.DepositAddress),
                     ValidatorAddressesSnapshot = snapshot,
                     FrostGroupPublicKey = RecordedText(vault.FrostGroupPublicKey),

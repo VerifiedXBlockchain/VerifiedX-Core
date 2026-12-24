@@ -184,6 +184,26 @@ namespace VerifiedXCore.Bitcoin.Models
 
         private static string? Cut(string? text) => text is { Length: > MaxRecordedNameChars } ? text[..MaxRecordedNameChars] : text;
 
+        /// <summary>Whether a record's texts are already in the form <see cref="NewRecord"/> gives them.</summary>
+        internal static bool IsBounded(TokenizedBitcoin record) =>
+            VBTCContractV2.RecordedText(record.DepositAddress) == record.DepositAddress && VBTCContractV2.RecordedText(record.RBXAddress) == record.RBXAddress
+            && Cut(record.TokenName) == record.TokenName && Cut(record.TokenDescription) == record.TokenDescription;
+
+        /// <summary>Brings the record under the store id <paramref name="id"/>, written by an earlier build, to <see cref="NewRecord"/>'s form (the start pass, once).</summary>
+        internal static void KeepBounded(long id)
+        {
+            var scs = GetDb();
+            if (scs.FindById(id) is not { } record || IsBounded(record)) return;
+            record.DepositAddress = VBTCContractV2.RecordedText(record.DepositAddress);
+            record.RBXAddress = VBTCContractV2.RecordedText(record.RBXAddress)!;
+            record.TokenName = Cut(record.TokenName)!;
+            record.TokenDescription = Cut(record.TokenDescription)!;
+            Rewrite(scs, record);
+        }
+
+        /// <summary>Writes a record again whole (its texts cut, or its published flag set).</summary>
+        private static void Rewrite(LiteDB.ILiteCollection<TokenizedBitcoin> scs, TokenizedBitcoin record) => scs.UpdateSafe(record);
+
         public static async Task SaveSmartContract(SmartContractMain scMain, string? scText = null, string? vfxAddress = null)
         {
             var scs = GetDb();
@@ -296,7 +316,7 @@ namespace VerifiedXCore.Bitcoin.Models
             if (scMain != null)
             {
                 scMain.IsPublished = true;
-                scs.UpdateSafe(scMain);
+                Rewrite(scs, scMain);
             }
         }
 
