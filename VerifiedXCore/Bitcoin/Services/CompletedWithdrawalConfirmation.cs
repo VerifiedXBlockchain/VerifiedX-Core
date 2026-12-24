@@ -144,7 +144,10 @@ namespace VerifiedXCore.Bitcoin.Services
         /// Sum of the Completed withdrawals on <paramref name="scUID"/> that may not be added back yet (see the class
         /// summary). Null when a lookup had no answer. 0 when there is nothing to check.
         /// </summary>
-        public static async Task<decimal?> NotYetCountedAmountAsync(string scUID, long currentHeight)
+        /// <param name="depositAddress">The vault's deposit address, for who has it already: finding it can take a run of the vault's code.</param>
+        /// <param name="share">For a pass over vaults: its share, in which the lookups do not count.</param>
+        /// <param name="bridgeExitTxIds">For a pass over vaults: <see cref="BridgeExitTxIds"/>, read once for all of them.</param>
+        public static async Task<decimal?> NotYetCountedAmountAsync(string scUID, long currentHeight, string? depositAddress = null, VBTCChainView.PassShare? share = null, Lazy<HashSet<string>>? bridgeExitTxIds = null)
         {
             List<Candidate> candidates;
             string? deposit;
@@ -154,15 +157,15 @@ namespace VerifiedXCore.Bitcoin.Services
                 candidates = Candidates(scUID, currentHeight);
                 if (candidates.Count == 0)
                     return 0M;
-                deposit = ResolveDepositAddress(scUID);
-                exits = BridgeExitTxIds();
+                deposit = depositAddress ?? ResolveDepositAddress(scUID);
+                exits = bridgeExitTxIds?.Value ?? BridgeExitTxIds();
             }
             catch (Exception ex)
             {
                 ErrorLogUtility.LogError($"Completed-withdrawal candidates for {scUID} could not be read: {ex.Message}", "CompletedWithdrawalConfirmation.NotYetCountedAmountAsync()");
                 return null;
             }
-            return await NotYetCountedAmountAsync(candidates, deposit, exits).ConfigureAwait(false);
+            return await NotYetCountedAmountAsync(candidates, deposit, exits, share).ConfigureAwait(false);
         }
 
         /// <summary>
@@ -170,7 +173,7 @@ namespace VerifiedXCore.Bitcoin.Services
         /// transaction pays one withdrawal: when several completed rows name the same txid, only the earliest completed
         /// one can count; the others never do.
         /// </summary>
-        public static async Task<decimal?> NotYetCountedAmountAsync(IEnumerable<Candidate> candidates, string? depositAddress, ISet<string>? bridgeExitTxIds = null)
+        public static async Task<decimal?> NotYetCountedAmountAsync(IEnumerable<Candidate> candidates, string? depositAddress, ISet<string>? bridgeExitTxIds = null, VBTCChainView.PassShare? share = null)
         {
             var list = candidates.Where(c => c.Amount > 0M).ToList();
             var firstByTxid = list
@@ -196,7 +199,11 @@ namespace VerifiedXCore.Bitcoin.Services
                 {
                     if (!_confirmedFacts.TryGetValue(txid, out var facts))
                     {
-                        try { facts = await LookupTransaction(txid).ConfigureAwait(false); }
+                        try
+                        {
+                            var asked = LookupTransaction(txid);
+                            facts = await (share?.NotCounting(asked) ?? asked).ConfigureAwait(false);
+                        }
                         catch (Exception ex)
                         {
                             ErrorLogUtility.LogError($"Lookup of completed withdrawal tx {txid} failed: {ex.Message}", "CompletedWithdrawalConfirmation.NotYetCountedAmountAsync()");
