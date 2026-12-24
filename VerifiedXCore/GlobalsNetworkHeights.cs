@@ -192,6 +192,7 @@ namespace VerifiedXCore
             Globals.RecoveryTokensNamedHeight = Globals.IsTestNet ? Globals.RecoveryTokensNamedTestnetHeight : Globals.RecoveryTokensNamedHeight;
             Globals.RecoveryOverflowStaysHeight = Globals.IsTestNet ? Globals.RecoveryOverflowStaysTestnetHeight : Globals.RecoveryOverflowStaysHeight;
             Globals.BtcEventProofHeight = Globals.IsTestNet ? Globals.BtcEventProofTestnetHeight : Globals.BtcEventProofHeight;
+            Globals.ContractSendsPerReadHeight = Globals.IsTestNet ? Globals.ContractSendsPerReadTestnetHeight : Globals.ContractSendsPerReadHeight;
             Globals.OutageRowsBoundHeight = Globals.IsTestNet ? Globals.OutageRowsBoundTestnetHeight : Globals.OutageRowsBoundHeight;
             Globals.CommitmentAccumulatorHeight = Globals.IsTestNet ? Globals.CommitmentAccumulatorTestnetHeight : Globals.CommitmentAccumulatorHeight;
             Globals.BaseListReferenceRuleHeight = Globals.IsTestNet ? Globals.BaseListReferenceRuleTestnetHeight : Globals.BaseListReferenceRuleHeight;
@@ -798,6 +799,7 @@ namespace VerifiedXCore
             Globals.RecoveryTokensNamedHeight = CustomTestNetReportV4RulesHeight;
             Globals.RecoveryOverflowStaysHeight = CustomTestNetReportV4RulesHeight;
             Globals.BtcEventProofHeight = CustomTestNetReportV4RulesHeight;
+            Globals.ContractSendsPerReadHeight = CustomTestNetReportV4RulesHeight;
             // END v2 marigold
             Globals.BaseBridgeV6Height = CustomTestNetBaseBridgeV6Height;
             Globals.SeatAgeBlocks = CustomTestNetSeatAgeBlocks;
