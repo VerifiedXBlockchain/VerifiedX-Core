@@ -1114,7 +1114,53 @@ namespace VerifiedXCore.Tests
             }
             steps.OnReach = null;
             Assert.Equal((whileRound1IsMade ? 1 : 0, whileRound1IsMade), (made, FrostSessionStorage.DKGSessions.ContainsKey(start.SessionId)));
+            // Dropped, it may be asked again at any time, unlike one refused for want of a place. Among those neither it nor a kept one is
+            // remembered: past a leader's limit there, its oldest is forgotten.
+            Assert.Equal(whileRound1IsMade, FrostSessionStorage.DkgStartWasSeen(start.SessionId, owner.Address, TimeUtil.GetTime() + 2 * FrostSessionStorage.DKG_FEE_ASKED_SECONDS));
+            Assert.Equal(0, FrostSessionStorage.DkgStartsAskedForFeeCount);
             await Taken(server, start); // its sender, asking again, has it
+            Assert.Equal((0, null), (FrostSessionStorage.DkgStartsAskedForFeeCount, FrostSessionStorage.SignerOfDkgStartAskedForFee(start.SessionId, owner.Address)));
+        }
+
+        /// <summary>
+        /// A copy of the start with other content, without its full signature, came first and holds a session. The start is given up while it is
+        /// worked on: nothing of it stays, whether the copy's session or its own is held by the time the message that gives it up is checked.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AStartGivenUp_WhileItReplacesACopy_IsNotKept(bool replacedMeanwhile)
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: false);
+            using var checks = new CountedChecks();
+            using var steps = new StartSteps();
+            var owner = Signers[3];
+            using var room = new FewPlaces(owner.Address);
+            var copy = UnsignedStart(Guid.NewGuid().ToString(), FrostDkgAttestation.NewContractUid(owner.Address), owner);
+            var start = JsonConvert.DeserializeObject<FrostDKGStartRequest>(JsonConvert.SerializeObject(copy))!;
+            start.BodySignature = SignedBy(owner, FrostDkgLeaderAuth.StartMessage(FrostDkgLeaderAuth.StartBodyHash(start)));
+            copy.RequiredThreshold = 60;
+            Assert.Equal(HttpStatusCode.OK, (await TryStart(server, ForwardedFrom, copy)).Status);
+            steps.Hold("before-note", 2);
+            var started = Task.Run(() => TryStart(server, StartedFrom, start));
+            await steps.Reached("before-note", 2);
+            var once = 0;
+            if (replacedMeanwhile)
+                FrostSignatureChecks.NowMs = () =>
+                {
+                    if (Interlocked.Exchange(ref once, 1) == 0)
+                    {
+                        steps.Release("before-note", 2);
+                        SpinWait.SpinUntil(() => started.IsCompleted, TimeSpan.FromSeconds(5));
+                    }
+                    return checks.Now;
+                };
+            Assert.Equal(HttpStatusCode.OK, (await Abort(server, AbortOf(start, m => SignedBy(owner, m)))).Status);
+            if (!replacedMeanwhile) steps.Release("before-note", 2);
+            Assert.Equal(replacedMeanwhile, (await started).Status == HttpStatusCode.OK);
+            Assert.False(FrostSessionStorage.DKGSessions.ContainsKey(start.SessionId));
+            Assert.NotEqual(HttpStatusCode.OK, (await TryStart(server, ForwardedFrom, start)).Status);
         }
 
         /// <summary>The coordinator's own start, sent to this validator's own route: the answer says that it keeps places, a repeated start's and a refusal's too.</summary>

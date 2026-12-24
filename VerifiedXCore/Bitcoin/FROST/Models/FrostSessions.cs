@@ -673,7 +673,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
 
         /// <summary>
         /// Records a start refused here for want of the priority fee (<see cref="DkgPriorityFee"/>), or of a place its leader or its
-        /// network may still hold; and one about to be kept, which may be given up before it is. A refused one's coordinator gives that attempt
+        /// network may still hold. Its coordinator gives that attempt
         /// up, pays, and comes back with a new start; with nothing kept of the first, a copy of it sent on by a participant
         /// once the fee was mined took the place the fee was paid for, and the new start was asked for a second fee. The start may
         /// be asked again for <see cref="DKG_FEE_ASKED_SECONDS"/>, and is used after that, or once its coordinator gives it up
@@ -715,22 +715,54 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         private static StartAskedForFee? AskedForFee(string sessionId, string leaderAddress) =>
             DkgStartsAskedForFee.TryGetValue(leaderAddress, out var kept) ? kept.Starts.Find(s => s.SessionId == sessionId) : null;
 
-        /// <summary>The key that signed in full a start of <paramref name="leaderAddress"/> this validator refused for want of the fee, or null.</summary>
-        public static string? SignerOfDkgStartAskedForFee(string sessionId, string leaderAddress)
+        /// <summary>A start signed in full that this validator is working on, for as long as the request with it.</summary>
+        private sealed record DkgStartInWork(string SessionId, string Leader, string Signer) : IDisposable
         {
-            lock (SeenDkgStartsGate) return AskedForFee(sessionId, leaderAddress)?.Signer;
+            public void Dispose() { lock (SeenDkgStartsGate) DkgStartsInWork.Remove(this); }
+        }
+
+        /// <summary>Those starts, one entry for each request. Under <see cref="SeenDkgStartsGate"/>.</summary>
+        private static readonly List<DkgStartInWork> DkgStartsInWork = new();
+
+        /// <summary>
+        /// A start of <paramref name="leaderAddress"/>, signed in full by <paramref name="contentSigner"/>, is worked on here until what is
+        /// returned is disposed of: its coordinator may give it up meanwhile, as one refused for want of the fee
+        /// (<see cref="GiveUpDkgStartAskedForFee"/>), and it is not kept then. Unlike such a one it may be asked again at any time.
+        /// </summary>
+        public static IDisposable WorkOnDkgStart(string sessionId, string leaderAddress, string contentSigner)
+        {
+            var start = new DkgStartInWork(sessionId, leaderAddress, contentSigner);
+            lock (SeenDkgStartsGate) DkgStartsInWork.Add(start);
+            return start;
         }
 
         /// <summary>
-        /// A start of <paramref name="leaderAddress"/> refused here for want of the fee is given up by its coordinator: used from now
-        /// on. Gives the session a copy of it opened meanwhile, if any, for the caller to give up.
+        /// The key that signed in full a start of <paramref name="leaderAddress"/> that this validator refused for want of the fee, or is
+        /// working on now; or null.
+        /// </summary>
+        public static string? SignerOfDkgStartAskedForFee(string sessionId, string leaderAddress)
+        {
+            lock (SeenDkgStartsGate)
+                return AskedForFee(sessionId, leaderAddress)?.Signer ?? DkgStartsInWork.Find(s => s.SessionId == sessionId && s.Leader == leaderAddress)?.Signer;
+        }
+
+        /// <summary>
+        /// A start of <paramref name="leaderAddress"/> refused here for want of the fee, or worked on now, is given up by its coordinator: used
+        /// from now on. Gives the session a copy of it opened meanwhile, if any, for the caller to give up.
         /// </summary>
         public static DKGSession? GiveUpDkgStartAskedForFee(string sessionId, string leaderAddress)
         {
+            if (SignerOfDkgStartAskedForFee(sessionId, leaderAddress) is { } signer) NoteDkgStartAskedForFee(sessionId, TimeUtil.GetTime(), leaderAddress, signer);
             lock (SeenDkgStartsGate)
                 if (AskedForFee(sessionId, leaderAddress) is { } asked) asked.GivenUp = true;
             // A copy being settled now is waited for; one settled later finds the start used.
             return HeldDkg(sessionId) is { } held && string.Equals(held.LeaderAddress, leaderAddress, StringComparison.Ordinal) ? held : null;
+        }
+
+        /// <summary>Whether the coordinator of this start of <paramref name="leaderAddress"/> gave it up before it was kept (<see cref="GiveUpDkgStartAskedForFee"/>).</summary>
+        private static bool DkgStartWasGivenUp(string sessionId, string? leaderAddress)
+        {
+            lock (SeenDkgStartsGate) return !string.IsNullOrEmpty(leaderAddress) && AskedForFee(sessionId, leaderAddress) is { GivenUp: true };
         }
 
         /// <summary>Why a new start of <paramref name="leaderAddress"/> cannot be recorded now (<see cref="MaxSeenDkgStartsPerLeader"/>), or null.</summary>
@@ -780,7 +812,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// start has passed, the leader's signatures among them. The held session is swapped out only if it is still the one
         /// that was judged (two replacements at once: one wins), and it is given up only once <paramref name="settle"/> has
         /// settled the start's place; when that fails it is put back as it was. Null when there was nothing to replace (or
-        /// another replacement got there first), true when the start took its place, false when it was refused for room.
+        /// another replacement got there first), or the start was given up meanwhile, true when the start took its place, false when it was refused for room.
         /// </summary>
         public static bool? ReplaceWithSignedStart(DKGSession kept, string signedHash, Func<DKGSession, bool> settle) =>
             ReplaceWithSignedStart(kept, signedHash, settle, TimeUtil.GetTime(), out _);
@@ -805,7 +837,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 if (!SignedStartReplaces(held, signedHash, kept.LeaderAddress)) return null;
                 lock (DkgPlaceGate)
                 {
-                    if (!DKGSessions.TryUpdate(kept.SessionId, kept, held)) return null;
+                    if (DkgStartWasGivenUp(kept.SessionId, kept.LeaderAddress) || !DKGSessions.TryUpdate(kept.SessionId, kept, held)) return null;
                     var outcome = DkgKeep.RoomFull;
                     try { outcome = SettleKept(kept, settle, nowSeconds, out _); }
                     finally
