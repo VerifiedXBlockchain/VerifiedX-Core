@@ -284,6 +284,8 @@ namespace VerifiedXCore.Bitcoin.Services
             public readonly HashSet<string> KeepPlaces = new(StringComparer.Ordinal);
             /// <summary>Of <see cref="KeepPlaces"/>: the ones that took the start, or one of their own beside it (<see cref="HoldPlaces"/>).</summary>
             public readonly HashSet<string> TookPlace = new(StringComparer.Ordinal);
+            /// <summary>Of an attempt that gave the key: done once those whose place was held beside it are told so. <see cref="TookPlace"/> is whole then.</summary>
+            public Task HeldPlacesLetGo = Task.CompletedTask;
             public string? Error;
             /// <summary>The hash of the start every participant opened its session with (reports are signed over it).</summary>
             public string? StartBodyHash;
@@ -615,10 +617,16 @@ namespace VerifiedXCore.Bitcoin.Services
                 keepPlaces.UnionWith(outcome.KeepPlaces);
                 if (outcome.Result != null)
                 {
-                    // One that was dropped, or sat the last attempt out, keeps the place of the last start it took: that is free now too. It is
-                    // not told before the creation has its key: it could pass that on, to a validator whose place the creation still needs.
-                    foreach (var took in tookPlace.Where(t => outcome.Result.ParticipantAddresses?.Contains(t.Key) != true).GroupBy(t => t.Value, t => t.Key))
-                        _ = AbortDkgAttempt(took.Key.SessionId, leaderAddress, validators.Where(v => took.Contains(v.ValidatorAddress)).ToList(), took.Key.Auth, finished: true);
+                    // One that was dropped, or sat the last attempt out, keeps the place of the last start it took: that is free now too. Each is
+                    // told for one start alone, the last: the place of one before that may be another creation's of this leader by now.
+                    // Nobody is told before the creation has its key.
+                    async Task TellOfEarlierStarts()
+                    {
+                        await outcome.HeldPlacesLetGo;
+                        foreach (var took in tookPlace.Where(t => !outcome.TookPlace.Contains(t.Key)).GroupBy(t => t.Value, t => t.Key))
+                            _ = AbortDkgAttempt(took.Key.SessionId, leaderAddress, validators.Where(v => took.Contains(v.ValidatorAddress)).ToList(), took.Key.Auth, finished: true);
+                    }
+                    _ = TellOfEarlierStarts();
                     run.Result = outcome.Result;
                     run.ContractUID = contractUid;
                     run.Error = null;
@@ -944,8 +952,9 @@ namespace VerifiedXCore.Bitcoin.Services
             finally
             {
                 // Given up before the next attempt asks those validators again.
-                var givingUp = letGo?.Invoke(attempt.Result != null);
-                if (givingUp != null && attempt.Result == null) await givingUp;
+                var givingUp = letGo?.Invoke(attempt.Result != null) ?? Task.CompletedTask;
+                if (attempt.Result == null) await givingUp;
+                else attempt.HeldPlacesLetGo = givingUp;
             }
         }
 
@@ -963,14 +972,22 @@ namespace VerifiedXCore.Bitcoin.Services
             try
             {
                 var timestamp = TimeUtil.GetTime();
-                var message = FrostDKGAbortRequest.Message(sessionId, leaderAddress, timestamp, finished);
-                var signature = preSignedAuth?.Coordinator != null ? preSignedAuth.Coordinator.Sign(message)
-                    : VerifiedXCore.Services.SignatureService.AddressSignature(leaderAddress, message);
-                if (string.IsNullOrEmpty(signature) || signature == "F") return;
-                var request = new FrostDKGAbortRequest { SessionId = sessionId, LeaderAddress = leaderAddress, Timestamp = timestamp, LeaderSignature = signature, Finished = finished };
+                FrostDKGAbortRequest? Signed(string? finishedAt)
+                {
+                    var message = FrostDKGAbortRequest.Message(sessionId, leaderAddress, timestamp, finishedAt);
+                    var signature = preSignedAuth?.Coordinator != null ? preSignedAuth.Coordinator.Sign(message)
+                        : VerifiedXCore.Services.SignatureService.AddressSignature(leaderAddress, message);
+                    return string.IsNullOrEmpty(signature) || signature == "F" ? null
+                        : new FrostDKGAbortRequest { SessionId = sessionId, LeaderAddress = leaderAddress, Timestamp = timestamp, LeaderSignature = signature, Finished = finishedAt != null };
+                }
+                var givesUp = finished ? null : Signed(null);
+                if (!finished && givesUp == null) return;
                 using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
                 await Task.WhenAll(validators.Where(v => InputValidationHelper.ValidateValidatorIPAddress(v.IPAddress, out _)).Select(async v =>
                 {
+                    if (finished) await Task.Yield(); // signed for each validator, and the caller goes on meanwhile
+                    var request = givesUp ?? Signed(v.ValidatorAddress);
+                    if (request == null) return;
                     // Asked again on a reset or a "busy" answer, within the same ten seconds.
                     try { (await SendRetryingBusy(_httpClient, () => new HttpRequestMessage(HttpMethod.Post, $"http://{v.IPAddress}:{Globals.FrostValidatorPort}/frost/dkg/abort") { Content = JsonContent.Create(request) }, cancel: cts.Token)).Dispose(); }
                     catch { }

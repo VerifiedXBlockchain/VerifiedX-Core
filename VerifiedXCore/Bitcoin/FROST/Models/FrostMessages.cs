@@ -190,17 +190,13 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// <summary>The start of the session ids under which a key ceremony abort's signature reads as a start's leader signature.</summary>
         public const string AbortSessionIdPrefix = "ABORT.";
 
-        /// <summary>The same for the leader's word that a creation has its key (<see cref="FrostDKGAbortRequest.Finished"/>).</summary>
-        public const string FinishedSessionIdPrefix = "FINISHED.";
-
         /// <summary>
         /// Whether no ceremony runs under this id, neither for a key nor to sign: a start's leader message is "{id}.{leader}.{timestamp}", and
         /// so reads another signature of the leader under it. An earlier build's key recovery request was signed over
-        /// "frost-recovery.{address}.{timestamp}", and what gives a key ceremony up, or says that a creation has its key, is signed over
-        /// "ABORT.{sessionId}.{leader}.{timestamp}" or "FINISHED." in its place.
+        /// "frost-recovery.{address}.{timestamp}", and what gives a key ceremony up is signed over "ABORT.{sessionId}.{leader}.{timestamp}".
         /// </summary>
         public static bool IsReserved(string? sessionId) => string.Equals(sessionId, LegacyRecoverySessionId, StringComparison.Ordinal)
-            || sessionId?.StartsWith(AbortSessionIdPrefix, StringComparison.Ordinal) == true || sessionId?.StartsWith(FinishedSessionIdPrefix, StringComparison.Ordinal) == true;
+            || sessionId?.StartsWith(AbortSessionIdPrefix, StringComparison.Ordinal) == true;
 
         /// <summary>
         /// Why a start's session id is refused: a tagged id names another leader, or comes without the leader's signature
@@ -245,8 +241,15 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// <summary>The creation has its key, and no other attempt follows (<see cref="FrostSessionStorage.GiveBackDkgPlace"/>).</summary>
         public bool Finished { get; set; }
 
-        /// <summary>What the leader signs: distinct from a start's "{sessionId}.{leader}.{timestamp}", so a start's signature does not abort, and for each of the two things it says.</summary>
-        public static string Message(string sessionId, string leaderAddress, long timestamp, bool finished = false) => $"{(finished ? FrostDkgLeaderAuth.FinishedSessionIdPrefix : FrostDkgLeaderAuth.AbortSessionIdPrefix)}{sessionId}.{leaderAddress}.{timestamp}";
+        /// <summary>
+        /// What the leader signs: distinct from a start's "{sessionId}.{leader}.{timestamp}", so a start's signature does not abort, and for
+        /// each of the two things it says. That the creation has its key is said to one validator, <paramref name="finishedAt"/>: passed on to
+        /// another, it could free a place there that a second creation of the same leader still needs. Ending with an address, it is no
+        /// start's message either.
+        /// </summary>
+        public static string Message(string sessionId, string leaderAddress, long timestamp, string? finishedAt = null) => finishedAt == null
+            ? $"{FrostDkgLeaderAuth.AbortSessionIdPrefix}{sessionId}.{leaderAddress}.{timestamp}"
+            : $"FINISHED.{sessionId}.{leaderAddress}.{timestamp}.{finishedAt}";
     }
 
     /// <summary>

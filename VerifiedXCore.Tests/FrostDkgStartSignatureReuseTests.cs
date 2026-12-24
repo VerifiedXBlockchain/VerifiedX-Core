@@ -131,9 +131,9 @@ namespace VerifiedXCore.Tests
         }
 
         [Theory]
-        [InlineData(false, "ABORT.")]
-        [InlineData(true, "FINISHED.")]
-        public async Task ALeadersAbortSignature_IsNoCeremonysStart(bool finished, string prefix)
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ALeadersAbortSignature_IsNoCeremonysStart(bool finished)
         {
             var client = await Participant();
             var uid = "vault-" + Guid.NewGuid().ToString("N");
@@ -141,16 +141,17 @@ namespace VerifiedXCore.Tests
             Assert.Equal(HttpStatusCode.OK, (await Post(client, real)).Status);
 
             // The leader's abort of an earlier attempt S is signed over "ABORT.{S}.{leader}.{t}": the leader message of a
-            // start under the session id "ABORT.{S}". And so is its word that the attempt is finished, under "FINISHED.{S}".
+            // start under the session id "ABORT.{S}". Its word that the creation has its key ends with a validator's address: no start's does.
+            var (prefix, why) = finished ? ("FINISHED.", "leader signature") : ("ABORT.", "reserved");
             var earlier = FrostDkgLeaderAuth.NewSessionId(Leader.Address);
             var t = TimeUtil.GetTime();
-            var abortSignature = SignedBy(Leader, FrostDKGAbortRequest.Message(earlier, Leader.Address, t, finished));
+            var abortSignature = SignedBy(Leader, FrostDKGAbortRequest.Message(earlier, Leader.Address, t, finished ? Globals.ValidatorAddress : null));
             var forged = UnsignedStart(prefix + earlier, uid, Leader, abortSignature, t);
 
             var (status, body) = await Post(client, forged);
 
             Assert.Equal(HttpStatusCode.Forbidden, status);
-            Assert.Contains("reserved", body);
+            Assert.Contains(why, body);
             Assert.True(FrostSessionStorage.DKGSessions.ContainsKey(real.SessionId));
 
             // Nor a signing session's, whose start carries the same leader message.
@@ -158,7 +159,8 @@ namespace VerifiedXCore.Tests
             using var request = new HttpRequestMessage(HttpMethod.Post, "/frost/sign/start") { Content = new StringContent(JsonConvert.SerializeObject(signing), Encoding.UTF8, "application/json") };
             var answer = await client.SendAsync(request);
             Assert.Equal(HttpStatusCode.Forbidden, answer.StatusCode);
-            Assert.Contains("reserved", await answer.Content.ReadAsStringAsync());
+            Assert.Contains(why, await answer.Content.ReadAsStringAsync());
+            if (finished) return;
 
             // Whose headers are refused before a large body is read.
             FrostSigningPreAuth.Add(request, signing);

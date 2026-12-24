@@ -369,6 +369,11 @@ namespace VerifiedXCore.Tests
             }
             finally { held.Gate.Release(); }
 
+            // Nor for a start whose sender has given it up.
+            Assert.Null(FrostSessionStorage.ReplaceWithSignedStart(Signed(), "signed", k => FrostSessionStorage.SettleDkgPlace(null, k, now, out _), now, out _, new CancellationToken(true)));
+            Assert.Same(held, FrostSessionStorage.DKGSessions[held.SessionId]);
+            Assert.False(held.IsAborted);
+
             Assert.True(FrostSessionStorage.ReplaceWithSignedStart(Signed(), "signed", k => FrostSessionStorage.SettleDkgPlace(null, k, now, out _)));
             Assert.True(held.IsAborted);
             Assert.Equal(1, held.Gate.CurrentCount);

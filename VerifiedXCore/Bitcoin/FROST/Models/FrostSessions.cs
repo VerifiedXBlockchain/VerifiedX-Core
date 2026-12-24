@@ -791,9 +791,9 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// its room place. The swap, the settlements and the putting back of the held session on a refusal are one step under the lock
         /// every place settles under: no other start settles against the place the held session gives up meanwhile, and the
         /// held session is never put back beside a start that took its place. <paramref name="overLeaderPlaces"/> is true when
-        /// the start was refused for its leader's or its network's places.
+        /// the start was refused for its leader's or its network's places. Null as well when its sender is gone, as there.
         /// </summary>
-        public static bool? ReplaceWithSignedStart(DKGSession kept, string signedHash, Func<DKGSession, bool> settle, long nowSeconds, out bool overLeaderPlaces)
+        public static bool? ReplaceWithSignedStart(DKGSession kept, string signedHash, Func<DKGSession, bool> settle, long nowSeconds, out bool overLeaderPlaces, CancellationToken senderGone = default)
         {
             overLeaderPlaces = false;
             if (!DKGSessions.TryGetValue(kept.SessionId, out var held)) return null;
@@ -805,7 +805,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 if (!SignedStartReplaces(held, signedHash, kept.LeaderAddress)) return null;
                 lock (DkgPlaceGate)
                 {
-                    if (!DKGSessions.TryUpdate(kept.SessionId, kept, held)) return null;
+                    if (senderGone.IsCancellationRequested || !DKGSessions.TryUpdate(kept.SessionId, kept, held)) return null;
                     var outcome = DkgKeep.RoomFull;
                     try { outcome = SettleKept(kept, settle, nowSeconds, out _); }
                     finally
@@ -838,6 +838,8 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             LeaderPlacesFull,
             /// <summary>No place of its room was left to take.</summary>
             RoomFull,
+            /// <summary>Its sender waits for no answer any more.</summary>
+            SenderGone,
         }
 
         /// <summary>
@@ -847,12 +849,16 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// as used. One refused leaves everything as it was: a copy of the leader's start, sent on by a participant from a
         /// network whose places were taken, had its id recorded and was then refused, and the leader's own start was refused as
         /// used for an hour. Nobody sees a session here before it is settled (<see cref="HeldDkg"/>).
+        /// One whose sender waits for the answer no more (<paramref name="senderGone"/>) has been given up (POST /frost/dkg/abort), which
+        /// found nothing to end here yet: kept now, it would hold its place for two minutes with nobody to go on with it. Looked at once
+        /// it is this start's turn: one refused or kept before it took its time.
         /// </summary>
-        public static DkgKeep KeepDkgStart(DKGSession kept, Func<DKGSession, bool> settle, long nowSeconds, out int superseded)
+        public static DkgKeep KeepDkgStart(DKGSession kept, Func<DKGSession, bool> settle, long nowSeconds, out int superseded, CancellationToken senderGone = default)
         {
             superseded = 0;
             lock (DkgPlaceGate)
             {
+                if (senderGone.IsCancellationRequested) return DkgKeep.SenderGone;
                 if (DKGSessions.ContainsKey(kept.SessionId)) return DkgKeep.HeldAlready;
                 if (DkgStartWasSeen(kept.SessionId, kept.LeaderAddress, nowSeconds)) return DkgKeep.UsedBefore;
                 if (DkgStartRecordRefusal(kept.LeaderAddress, nowSeconds) != null) return DkgKeep.LeaderRecordFull;
@@ -874,7 +880,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             superseded = earlier.Count;
             // The place kept for this leader is this start's: one for one, so its room is not settled again.
             var place = KeptPlaceFor(kept, nowSeconds);
-            var (takenBy, takenAt, starts, network) = (place?.TakenBy, place?.TakenAt ?? 0, place?.Starts ?? 0, place?.SourceIp);
+            var (takenBy, takenAt, starts, network, signer) = (place?.TakenBy, place?.TakenAt ?? 0, place?.Starts ?? 0, place?.SourceIp, place?.ContentSigner);
             if (place != null) TakePlace(place, kept, nowSeconds);
             // Its place counts for all the ceremony will hold here (FullCeremonyBytes), so its room is made now or not at all.
             bool HasMemory(DKGSession s) { lock (DkgMemoryGate) return DropForRoom(s, 0, nowSeconds); }
@@ -895,7 +901,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                     DKGSessions.TryRemove(new KeyValuePair<string, DKGSession>(kept.SessionId, kept));
                     foreach (var session in earlier) DKGSessions.TryAdd(session.SessionId, session);
                     superseded = 0;
-                    if (place != null) (place.TakenBy, place.TakenAt, place.Starts, place.SourceIp) = (takenBy!, takenAt, starts, network);
+                    if (place != null) (place.TakenBy, place.TakenAt, place.Starts, place.SourceIp, place.ContentSigner) = (takenBy!, takenAt, starts, network, signer);
                 }
                 // Kept: the earlier sessions it replaced are gone, and what is still being read for them ends with them.
                 else
@@ -935,9 +941,12 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
 
         private static KeptDkgPlace? KeptPlaceFor(DKGSession kept, long nowSeconds) => KeptPlaceFor(kept.LeaderAddress, kept.LeaderSigned, kept.RekeyOf, nowSeconds);
 
-        /// <summary>The start of <paramref name="by"/> takes the place kept for its leader. It counts with that start's network while it waits for the next one. Called with <see cref="DkgPlaceGate"/> held.</summary>
+        /// <summary>
+        /// The start of <paramref name="by"/> takes the place kept for its leader. It counts with that start's network while it waits for the
+        /// next one, and the key that start's leader signs with may give it back. Called with <see cref="DkgPlaceGate"/> held.
+        /// </summary>
         private static void TakePlace(KeptDkgPlace place, DKGSession by, long nowSeconds) =>
-            (place.TakenBy, place.TakenAt, place.Starts, place.SourceIp) = (by.SessionId, nowSeconds, place.Starts + 1, by.SourceIp);
+            (place.TakenBy, place.TakenAt, place.Starts, place.SourceIp, place.ContentSigner) = (by.SessionId, nowSeconds, place.Starts + 1, by.SourceIp, by.ContentSigner);
 
         /// <summary>
         /// The start just kept has its place, <paramref name="place"/> if one was kept for it. Its leader's fees counting for each place it
@@ -971,14 +980,28 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             KeptDkgPlaces = KeptDkgPlaces.Where(p => !p.IsAborted).ToArray();
         }
 
+        /// <summary>The place a start of this leader under this session id was the last to take, or null. Called with <see cref="DkgPlaceGate"/> held.</summary>
+        private static KeptDkgPlace? KeptPlaceOf(string sessionId, string leaderAddress) =>
+            KeptDkgPlaces.FirstOrDefault(p => string.Equals(p.TakenBy, sessionId, StringComparison.Ordinal) && string.Equals(p.KeptFor, leaderAddress, StringComparison.Ordinal));
+
         /// <summary>
-        /// The creation <paramref name="ended"/> was for has its key (its leader says so): no start follows, and the place kept for one is
-        /// free. A validator finishes before the slowest does, whose failing makes another start necessary, so it does not know it itself;
-        /// nor does one whose place was only held for the creation, whose ceremony here is given up.
+        /// Whose signature gives back the place that a start of <paramref name="leaderAddress"/> under this session id was the last to take:
+        /// the start's coordinator, or its leader. Null when there is no such place. The start's ceremony may be gone: given up, it is not kept.
         /// </summary>
-        public static void GiveBackDkgPlace(DKGSession ended)
+        public static string? SignerOfKeptDkgPlace(string sessionId, string leaderAddress)
         {
-            lock (DkgPlaceGate) KeepNoPlaceOf(ended);
+            lock (DkgPlaceGate) return KeptPlaceOf(sessionId, leaderAddress) is { } place ? place.ContentSigner ?? place.KeptFor : null;
+        }
+
+        /// <summary>
+        /// The creation a start was for has its key (its leader says so): no start follows, and the place kept for one is
+        /// free. A validator finishes before the slowest does, whose failing makes another start necessary, so it does not know it itself;
+        /// nor does one that was dropped, or whose place was only held for the creation: its ceremony here is given up. Not a place that
+        /// another start of the leader has taken since.
+        /// </summary>
+        public static void GiveBackDkgPlace(string sessionId, string leaderAddress)
+        {
+            lock (DkgPlaceGate) if (KeptPlaceOf(sessionId, leaderAddress) is { } place) KeepNoPlaceOf(place);
         }
 
         /// <summary>The settled session held under an id, or null: one still being settled (<see cref="KeepDkgStart"/>) is waited for, and may yet be refused.</summary>
@@ -1583,10 +1606,11 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         {
             if (session.IsCompleted || session.IsAborted) return "This ceremony has ended here.";
             var rekey = !string.IsNullOrEmpty(session.RekeyOf);
-            // The place kept since its own start is not another's.
-            var others = DkgPlaceHolders().Where(s => !ReferenceEquals(s, session) && string.IsNullOrEmpty(s.RekeyOf) != rekey && DkgIsUnderWay(s, nowSeconds)
-                && !(s is KeptDkgPlace place && string.Equals(place.TakenBy, session.SessionId, StringComparison.Ordinal))).ToList();
-            var free = others.Count < DkgPlaces(rekey)
+            var others = DkgPlaceHolders().Where(s => !ReferenceEquals(s, session) && string.IsNullOrEmpty(s.RekeyOf) != rekey && DkgIsUnderWay(s, nowSeconds)).ToList();
+            // The place kept since its own start is not another's, and is among those taken as it is: the ceremony goes on in it also where
+            // the room became smaller since.
+            var hasItsOwn = others.RemoveAll(s => s is KeptDkgPlace place && string.Equals(place.TakenBy, session.SessionId, StringComparison.Ordinal)) > 0;
+            var free = (hasItsOwn || others.Count < DkgPlaces(rekey))
                 && others.Count(s => string.Equals(s.LeaderAddress, session.LeaderAddress, StringComparison.Ordinal) && s.LeaderSigned == session.LeaderSigned)
                     < (rekey ? MAX_REKEY_DKG_SESSIONS_PER_LEADER : MAX_DKG_SESSIONS_PER_LEADER)
                 && (rekey || string.IsNullOrEmpty(session.SourceIp) || others.Count(s => string.Equals(s.SourceIp, session.SourceIp, StringComparison.Ordinal)) < MAX_DKG_SESSIONS_PER_SOURCE);
