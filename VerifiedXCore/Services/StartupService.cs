@@ -1749,7 +1749,8 @@ namespace VerifiedXCore.Services
             var tooLong = new List<(long Id, string? Source)>();
             var scList = SmartContractMain.SmartContractData.GetCopySummaries(sc =>
             {
-                if (SmartContractMain.SmartContractData.IdTheChainCanHold(sc.SmartContractUID)) return true;
+                // A draft made here and not minted yet (not published) is the user's own: never removed for its id.
+                if (SmartContractMain.SmartContractData.IdTheChainCanHold(sc.SmartContractUID) || !sc.IsPublished) return true;
                 tooLong.Add((sc.Id, SmartContractMain.SmartContractData.LocalSourcePath(sc.SmartContractUID)));
                 return false;
             });

@@ -380,7 +380,9 @@ namespace VerifiedXCore.Data
 						if (scMain.Features != null)
 						{
 							var tokenizedBitcoinFeature = scMain.Features.Where(x => x.FeatureName == FeatureName.Tokenization).FirstOrDefault();
-							if (tokenizedBitcoinFeature != null && TokenizedBitcoin.RecordsReceivedContracts)
+							// After the V1 retirement too, for a contract the chain reads as V1 that this account holds a balance in:
+							// its frozen balance is still shown (no V1 action is taken from that height).
+							if (tokenizedBitcoinFeature != null && (TokenizedBitcoin.RecordsReceivedContracts || VerifiedXCore.Bitcoin.Services.VBTCService.IsVbtcV1Contract(sc)))
 							{
 								await TokenizedBitcoin.SaveSmartContractCoinTransfer(scMain, address, null);
 

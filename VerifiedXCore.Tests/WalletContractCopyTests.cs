@@ -1097,45 +1097,122 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// A vault's copy, received or restored, is never counted against the budget of copies sent here, so no amount of other
-        /// copies leaves it without its texts: it keeps its features, and its owner can still transfer it.
+        /// A copy of a vault this wallet did not create, received or restored, counts like any copy sent here, and after a flood it
+        /// keeps no texts. Its honest owner loses nothing: the vault's record stays, the wallet lists it, and a funded ownership
+        /// transfer is signed, judged in full and taken, carrying the vault's stored code (its routes read the vault from the chain).
         /// </summary>
         [Theory]
         [InlineData("received transfer")]
         [InlineData("restore")]
-        public async Task AVaultsCopy_IsNeitherCountedNorLeftWithoutTexts_ByCopiesSentLater(string route)
+        public async Task AVaultsCopy_CountsLikeAnyOther_AndItsOwnersRoutesWorkAfterAFlood(string route)
         {
             var prior = (long)typeof(SmartContractMain.SmartContractData).GetProperty("ReceivedCopiesBudgetBytes")!.GetValue(null)!;
+            var priorDefault = Globals.VBTCDefaultAssetOnly;
             SetReceivedBudget(200_000);
+            Globals.VBTCDefaultAssetOnly = true; // no beacons: the ownership transfer is built at once
             try
             {
                 Globals.PathAuditRulesHeight = 0;
-                LocalOwner();
+                var owner = FundedAddressHere();
                 var vaultUid = NewUid();
                 var vault = VbtcTestContracts.VaultContractData(vaultUid, "xSender", "tb1qfixture");
-                State(vaultUid, vault);
-                if (route == "restore") await AccountData.RestoreSmartContractsForAddress(_owner);
-                else await Receive(Transfer(_owner, vaultUid, vault));
+                State(vaultUid, vault, owner.Address);
+                if (route == "restore") await AccountData.RestoreSmartContractsForAddress(owner.Address);
+                else await Receive(Transfer(owner.Address, vaultUid, vault));
+                Assert.NotNull(ReceivedBytes(Assert.Single(Copies(), c => c.SmartContractUID == vaultUid))); // counted
                 for (var i = 0; i < 4; i++)
                 {
                     var uid = NewUid();
                     var body = Collection(uid, 5_000);
-                    State(uid, body);
-                    await Receive(Transfer(_owner, uid, body));
+                    State(uid, body, owner.Address);
+                    await Receive(Transfer(owner.Address, uid, body));
                 }
 
                 var copy = Assert.Single(Copies(), c => c.SmartContractUID == vaultUid);
-                Assert.False(KeepsNoTexts(copy));
-                Assert.Null(ReceivedBytes(copy));
-                Assert.Contains(Copies(), KeepsNoTexts); // the others were past the budget
-                if (route == "restore")
-                {
-                    Assert.Contains(copy.Features!, f => f.FeatureName == FeatureName.TokenizationV2);
-                    var answer = await VerifiedXCore.Bitcoin.Services.VBTCService.TransferOwnership(vaultUid, "xSomeoneElse");
-                    Assert.DoesNotContain("no features", answer);
-                }
+                Assert.True(KeepsNoTexts(copy)); // the oldest, past the budget
+                Assert.True(Copies().Sum(c => ReceivedBytes(c) ?? 0) <= 200_000);
+                // The vault's record, the wallet's lists and the backfill.
+                Assert.Equal("tb1qfixture", VBTCContractV2.GetContract(vaultUid)?.DepositAddress);
+                await VerifiedXCore.Bitcoin.Services.VBTCService.BackfillLocalVBTCContracts();
+                Assert.Equal("tb1qfixture", VBTCContractV2.GetContract(vaultUid)?.DepositAddress);
+                Assert.Contains(vaultUid, JsonConvert.SerializeObject(VerifiedXCore.BrowserWalletServices.WalletVbtcService.GetVBTCContracts(owner.Address)));
+                Assert.Contains(vaultUid, JsonConvert.SerializeObject(VerifiedXCore.BrowserWalletServices.WalletVfxService.GetNFTs(owner.Address)));
+                // Its ownership transfer.
+                Assert.Contains("\"Success\":true", await VerifiedXCore.Bitcoin.Services.VBTCService.TransferOwnership(vaultUid, AnotherAddress()));
+                Assert.True(await Eventually(() => TransactionData.GetAll().FindAll().Any(t => t.FromAddress == owner.Address)), "no transfer was built");
+                var tx = TransactionData.GetAll().FindAll().Single(t => t.FromAddress == owner.Address);
+                Assert.Equal(TransactionStatus.Pending, tx.TransactionStatus);
+                Assert.Equal(vault, (string)JArray.Parse(tx.Data!)[0]["Data"]!);
             }
-            finally { SetReceivedBudget(prior); }
+            finally
+            {
+                SetReceivedBudget(prior);
+                Globals.VBTCDefaultAssetOnly = priorDefault;
+            }
+        }
+
+        /// <summary>
+        /// A copy without texts has a fixed most size: code that lists the Token feature hundreds of times (past its copy's limit by
+        /// those alone) leaves a copy that keeps one token entry and a few kilobytes at the most.
+        /// </summary>
+        [Fact]
+        public async Task ACopyWithoutTexts_KeepsOneTokenEntry_AndAFixedMostSize()
+        {
+            LocalOwner();
+            var uid = NewUid();
+            var source = Source(VbtcTestContracts.TokenContractData(uid, Minter, 1_000, tokenName: new string('t', 500)));
+            var features = source.Split('\n').First(l => l.StartsWith("let Features = ", StringComparison.Ordinal)).TrimEnd('\r');
+            var body = Pack(source.Replace(features, "let Features = \"" + string.Join(":", Enumerable.Repeat("13", 200)) + "\""));
+            var read = SmartContractMain.GenerateSmartContractInMemory(body);
+            Assert.True(read.Features!.Count(f => f.FeatureName == FeatureName.Token) > 100, $"{read.Features!.Count}");
+            Assert.True(Stored(read) > LimitFor(body), $"{Stored(read)} of {LimitFor(body)}"); // past its copy's limit by its token entries alone
+            State(uid, body);
+
+            await Receive(Transfer(_owner, uid, body));
+
+            var copy = Assert.Single(Copies());
+            AssertKeepsNoTexts(copy, uid);
+            Assert.True((copy.Features?.Count ?? 0) <= 1);
+            Assert.True(Stored(copy) <= 4_096, $"{Stored(copy)}");
+        }
+
+        /// <summary>A draft made here and not minted yet is never removed by the start pass, whatever the length of its id.</summary>
+        [Fact]
+        public async Task TheStartPass_KeepsADraftMadeHere_WhateverItsIdsLength()
+        {
+            LocalOwner();
+            var draft = SmartContractMain.GenerateSmartContractInMemory(Plain(NewUid()));
+            draft.SmartContractUID = new string('d', 2_000); // a draft's id is written by its maker, not read from the chain
+            draft.IsPublished = false;
+            draft.MinterAddress = _owner;
+            SmartContractMain.SmartContractData.GetSCs().Insert(draft);
+
+            await StartupService.UpdateSCOwnership();
+
+            Assert.Equal(draft.SmartContractUID, Assert.Single(Copies()).SmartContractUID);
+        }
+
+        /// <summary>
+        /// An account that holds V1 vBTC, restored after the V1 retirement, keeps the V1 record of the contract it holds a balance
+        /// in (its frozen balance is shown); no record is made for a V1 contract it holds nothing of.
+        /// </summary>
+        [Fact]
+        public async Task ARestoreAfterTheV1Retirement_KeepsTheRecordOfAV1BalanceHeld_AndNoOther()
+        {
+            Globals.VbtcV1RetirementHeight = 50; // past it (the fixture's tip is 100)
+            LocalOwner();
+            var held = NewUid();
+            var state = new SmartContractStateTrei { SmartContractUID = held, ContractData = VbtcTestContracts.BuildContractData(held, Minter, new List<SmartContractFeatures> { V1Feature() }), MinterAddress = Minter, OwnerAddress = "xSomeoneElse", IsLocked = false, Nonce = 0 };
+            VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Append(state, new SmartContractStateTreiTokenizationTX { FromAddress = "+", ToAddress = "xSomeoneElse", Amount = 1M });
+            VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Append(state, new SmartContractStateTreiTokenizationTX { FromAddress = "xSomeoneElse", ToAddress = _owner, Amount = 0.25M });
+            SmartContractStateTrei.SaveSmartContract(state);
+            var owned = NewUid();
+            State(owned, VbtcTestContracts.BuildContractData(owned, Minter, new List<SmartContractFeatures> { V1Feature() })); // owned, no balance
+
+            await AccountData.RestoreSmartContractsForAddress(_owner);
+
+            var records = TokenizedBitcoin.GetDb()!.FindAll().ToList();
+            Assert.Equal(held, Assert.Single(records).SmartContractUID);
         }
 
         /// <summary>

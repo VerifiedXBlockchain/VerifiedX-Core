@@ -32,7 +32,7 @@ namespace VerifiedXCore.Models.SmartContracts
         /// <summary>
         /// What the texts of a copy this wallet keeps of a contract it was sent take as stored (SmartContractData.SaveReadCopy):
         /// counted against SmartContractData.ReceivedCopiesBudgetBytes. Null for the wallet's own contracts, those it asked for or
-        /// bought, vaults and copies that keep no texts.
+        /// bought, and copies that keep no texts.
         /// </summary>
         public long? ReceivedTextBytes { get; set; }
 
@@ -323,7 +323,8 @@ namespace VerifiedXCore.Models.SmartContracts
                 },
                 TextsOnChain = true,
                 // A token's name, ticker and decimals, cut, which the balances route shows for it.
-                Features = read.Features?.Where(f => f?.FeatureName == FeatureName.Token && f.FeatureFeatures is TokenFeature).Select(f => new SmartContractFeatures
+                // At most one: code can list the feature as often as it likes, and a copy without texts has a fixed most size.
+                Features = read.Features?.Where(f => f?.FeatureName == FeatureName.Token && f.FeatureFeatures is TokenFeature).Take(1).Select(f => new SmartContractFeatures
                 {
                     FeatureName = FeatureName.Token,
                     FeatureFeatures = new TokenFeature
@@ -393,9 +394,11 @@ namespace VerifiedXCore.Models.SmartContracts
             /// bought, not minted by an address here, not a vault. Such a copy is counted from the first time it is rewritten.
             /// </summary>
             private static bool OnlySentHere(SmartContractMain copy) =>
-                !copy.KeptOnRequest && !copy.TextsOnChain && !string.IsNullOrEmpty(copy.SmartContractUID)
-                && (string.IsNullOrEmpty(copy.MinterAddress) || (AccountData.GetSingleAccount(copy.MinterAddress) == null && ReserveAccount.GetReserveAccountSingle(copy.MinterAddress) == null))
-                && VerifiedXCore.Bitcoin.Services.VBTCService.ChainVaultForRecord(copy.SmartContractUID) == null;
+                !copy.KeptOnRequest && !copy.TextsOnChain && !string.IsNullOrEmpty(copy.SmartContractUID) && !MintedHere(copy);
+
+            /// <summary>Whether the contract was minted by an address here (its records and copy are the wallet's own).</summary>
+            private static bool MintedHere(SmartContractMain copy) =>
+                !string.IsNullOrEmpty(copy.MinterAddress) && (AccountData.GetSingleAccount(copy.MinterAddress) != null || ReserveAccount.GetReserveAccountSingle(copy.MinterAddress) != null);
 
             /// <summary>
             /// What the texts of a copy take as the store writes them. The copy's own fields that read the state (IsLocked,
@@ -439,8 +442,10 @@ namespace VerifiedXCore.Models.SmartContracts
                     keep = Stub(scMain, chainUid);
                     scText = null;
                 }
-                else if (!solicited && !vault)
+                else if (!solicited && !MintedHere(keep))
                 {
+                    // Any contract it was sent, a vault's too: a vault's routes read the vault from the chain where its copy keeps
+                    // no texts (TransferOwnership, the vBTC routes, the backfill, the asset list).
                     keep.ReceivedTextBytes = stored;
                     scText = null;
                 }
@@ -494,8 +499,9 @@ namespace VerifiedXCore.Models.SmartContracts
 
                 lock (BudgetGate)
                 {
+                    var stored = scMain.Id != 0 ? scs.FindById(scMain.Id) : null;
                     // A copy read before it was left without its texts, written back since: it stays without them, as stored.
-                    if (!scMain.TextsOnChain && scMain.Id != 0 && scs.FindById(scMain.Id) is { TextsOnChain: true }) return false;
+                    if (!scMain.TextsOnChain && stored is { TextsOnChain: true }) return false;
                     // One only sent here and not counted yet (kept before the budget existed) is counted from now on.
                     var counted = scMain.ReceivedTextBytes ?? (!scMain.TextsOnChain && OnlySentHere(scMain) ? 0 : (long?)null);
                     if (counted is long before && !scMain.TextsOnChain)
@@ -512,7 +518,9 @@ namespace VerifiedXCore.Models.SmartContracts
                         }
                     }
                     var written = scs.UpdateSafe(scMain);
-                    ForgetReceivedTotal();
+                    // The running total moves by what this copy's count moved by, rather than being read from the store again.
+                    if (written && stored != null && _receivedTotal != null) _receivedTotal += (scMain.ReceivedTextBytes ?? 0) - (stored.ReceivedTextBytes ?? 0);
+                    else if (written) ForgetReceivedTotal();
                     return written;
                 }
             }
