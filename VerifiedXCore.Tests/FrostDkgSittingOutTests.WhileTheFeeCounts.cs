@@ -49,6 +49,7 @@ namespace VerifiedXCore.Tests
             /// <summary>The validators a place is held at, for each attempt.</summary>
             public readonly List<HashSet<string>> Held = new();
             public int Paid;
+            public bool CanPay = true;
 
             public Timed(int n, int? slow = null)
             {
@@ -127,6 +128,7 @@ namespace VerifiedXCore.Tests
                 return FrostMPCService.CoordinateDKGCeremony("c", "xOwner", All, 51, preSignedAuths: signed is { } count ? Delegated(count) : null, participantShortfall: k => k >= Needed ? null : $"Only {k} of the {Needed} needed",
                     payPriorityFee: () =>
                     {
+                        if (!CanPay) return Task.FromResult(false);
                         Paid++;
                         BlocksPass(2);
                         _paidAt = Globals.LastBlock.Height;
@@ -354,24 +356,46 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// The fee counts no more after those that fail slowly, and one of an older version asks for it again. It names no amount: it asks for what a
-        /// place costs. The owner is told the least that completes the creation, with that one and the one that names more, or with that one alone.
+        /// The fee counts no more after those that fail slowly, and one of an older version asks for it again. It names no amount, and may have refused
+        /// while the fee counted: the owner is told no less than what another names, and no amount where that one alone is needed.
         /// </summary>
         [Theory]
-        [InlineData(20, 2, 1.01)]
-        [InlineData(40, 2, 1.01)]
-        [InlineData(162, 2, 1.01)]
-        [InlineData(40, 3, 1.0)] // one that failed is within the floor's spare still
-        public async Task TheFeeToldInTheEnd_CountsOneOfAnOlderVersionThatAsksForItAgain(int n, int slow, double told)
+        [InlineData(20, true, false)]
+        [InlineData(40, true, false)]
+        [InlineData(162, true, false)]
+        [InlineData(40, false, false)]
+        [InlineData(20, false, true)]
+        [InlineData(40, false, true)]
+        [InlineData(162, false, true)]
+        public async Task TheFeeToldInTheEnd_IsNoneThatOneOfAnOlderVersionMayRefuse(int n, bool anotherNames, bool refusedWhileItCounted)
         {
-            using var network = new Timed(n, slow);
+            using var network = new Timed(n, slow: 2);
             var (full, older) = (network.All[0].ValidatorAddress, network.All[1].ValidatorAddress);
-            (network.NoRoomIn[full], network.Names[full]) = (Enumerable.Range(2, 63).ToArray(), 1.01M);
+            if (anotherNames) (network.NoRoomIn[full], network.Names[full]) = (Enumerable.Range(2, 63).ToArray(), 1.01M);
             network.Older.Add(older);
-            foreach (var v in network.All.Skip(2).Take(n - network.Needed - (slow == 3 ? 4 : slow))) network.Silent.Add(v.ValidatorAddress);
+            if (refusedWhileItCounted) network.NoRoomIn[older] = new[] { 2 };
+            foreach (var v in network.All.Skip(2).Take(n - network.Needed - 2)) network.Silent.Add(v.ValidatorAddress);
             var run = await network.Create();
             Assert.Null(run.Result);
-            Assert.Equal(((decimal?)told, 1), (run.PriorityFeeThatWins, network.Paid));
+            Assert.Equal((anotherNames ? 1.01M : null, 1), (run.PriorityFeeThatWins, network.Paid));
+            Assert.Contains(anotherNames ? "a priority fee of at least 1.01 VFX would have won it places" : "A priority fee may keep them.", run.Error);
+        }
+
+        /// <summary>One that asks for the fee as it was not paid, or as it sees the block with it late, asks for no other one: the owner is told of none.</summary>
+        [Theory]
+        [InlineData(true, false)]
+        [InlineData(true, true)]
+        [InlineData(false, true)]
+        public async Task NoHigherFeeIsSpokenOf_WhereOneAsksForTheFeeThatIsPaid(bool older, bool paid)
+        {
+            using var network = new Timed(5) { CanPay = paid };
+            var late = network.All[0].ValidatorAddress;
+            network.Behind[late] = 1;
+            if (older) network.Older.UnionWith(network.All.Select(v => v.ValidatorAddress));
+            var run = await network.Create(signed: 2);
+            Assert.Null(run.Result);
+            Assert.Equal((2, paid ? 1 : 0, (decimal?)null), (run.Attempts, network.Paid, run.PriorityFeeThatWins));
+            Assert.DoesNotContain("gave its places away", run.Error);
         }
 
         /// <summary>

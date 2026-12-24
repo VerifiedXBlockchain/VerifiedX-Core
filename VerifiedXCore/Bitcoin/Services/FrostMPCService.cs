@@ -526,7 +526,7 @@ namespace VerifiedXCore.Bitcoin.Services
             var noted = new HashSet<string>(StringComparer.Ordinal);       // failed this ceremony unshown: counted once for it
             var feeThatWins = new Dictionary<string, decimal>(StringComparer.Ordinal); // where every place is taken: the fee each named last
             var namesItStill = new HashSet<string>(StringComparer.Ordinal);  // named it in its last answer
-            var gavePlaceAway = new HashSet<string>(StringComparer.Ordinal); // gave the ceremony's place away, by its last answer
+            var gavePlaceAway = new HashSet<string>(StringComparer.Ordinal); // gave the ceremony's place away, by its last answer, or asks for a fee again and does not say which
             // What the owner paid that validators still count once a fee sent now is mined, and what they count with that fee.
             decimal PaidAlready() => VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.LeaderTicketAhead(ownerAddress, DkgPriorityFee.MinedWithinBlocks);
             decimal PaidWithTheFee() => ownerChoseMore ? Math.Max(PaidAlready(), fee) : PaidAlready() + fee;
@@ -706,19 +706,20 @@ namespace VerifiedXCore.Bitcoin.Services
                 // places: the others' are the ceremony's only while the fee counts. Nor one that took the start: that attempt took minutes.
                 // One that names a higher fee than was paid is asked again too: a place comes free there for this one as ceremonies end.
                 var askAgain = feePaid && !outcome.Began && attempt - paidBefore < Math.Min(12, (attempts - 1 - spare) / 2) && ShortfallOf(participants.Count(v => keepPlaces.Contains(v.ValidatorAddress) && !CountsAsLost(v.ValidatorAddress))) == null;
-                var paidNow = feeThatWins.Count > 0 ? PaidAlready() : 0M;
+                var paidNow = feePaid || feeThatWins.Count > 0 ? PaidAlready() : 0M;
                 foreach (var address in running.Select(v => v.ValidatorAddress))
                 {
                     var named = outcome.FeeThatWins.TryGetValue(address, out var wins);
                     if (named) feeThatWins[address] = wins;
-                    // It asks for the priority fee once that was paid, and names no amount, as an earlier version does not: this much.
-                    else if (feePaid && outcome.Failed.TryGetValue(address, out var asks) && asks == PriorityFeeNeededFailure) feeThatWins[address] = VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.DkgPriorityFeePerPlace;
                     // One that refused, or gave the place away, without naming a fee: what it named before stands. Not where that much is paid: it
                     // is full for another reason then, and no fee answers that.
                     else if (!outcome.Failed.TryGetValue(address, out var said) || !SaidNoRoom(address, said) || (feeThatWins.TryGetValue(address, out var before) && before <= paidNow)) feeThatWins.Remove(address);
                     if (named) namesItStill.Add(address); else namesItStill.Remove(address);
                     // Not for a re-key, nor for a start its owner signed alone: no fee keeps their places.
-                    if (outcome.LostPlace.Contains(address) && feeWinsAPlace && rekeyOf == null) gavePlaceAway.Add(address); else gavePlaceAway.Remove(address);
+                    var lostPlace = outcome.LostPlace.Contains(address) && feeWinsAPlace && rekeyOf == null;
+                    // The fee was paid and counts no more, and it asks for one again. An earlier version names no amount: a higher one may be needed.
+                    var asksAgain = feePaid && paidNow == 0M && outcome.Failed.TryGetValue(address, out var asks) && asks == PriorityFeeNeededFailure;
+                    if (lostPlace || asksAgain) gavePlaceAway.Add(address); else gavePlaceAway.Remove(address);
                 }
                 var (paidAlready, paidWithTheFee) = outcome.FeeThatWins.Count > 0 ? (PaidAlready(), PaidWithTheFee()) : (0M, 0M);
                 // Where a fee is named, it must be one that this fee is enough for; and, for one its owner chose, that it did not pay already.
