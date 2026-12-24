@@ -1002,6 +1002,11 @@ namespace VerifiedXCore.Data
                     if (VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.AppliesTo(tx.TransactionType))
                     {
                         var probe = poolBridgeState.Clone();
+                        // A replacement at its sender's nonce (a higher fee, nonces enforced) is judged without the claims of the
+                        // one it would replace: the loop gives those back before it registers the replacement.
+                        if (Globals.LastBlock.Height > Globals.TXHeightRule4)
+                            foreach (var replaced in approvedMemPoolList.Where(a => a.FromAddress == tx.FromAddress && a.Nonce == tx.Nonce && tx.Fee > a.Fee))
+                                VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.Release(replaced, probe);
                         var fits = VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(tx, probe, proposedHeight).Ok;
                         poolBridgeState.CommittedLockedSats ??= probe.CommittedLockedSats; // read once for the block
                         if (!fits)

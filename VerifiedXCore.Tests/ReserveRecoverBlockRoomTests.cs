@@ -739,6 +739,40 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        /// <summary>
+        /// A recount of admission's byte total that comes while a removed row is being taken off it waits for that, so the row
+        /// is taken off once: the total after both is the pool's real size.
+        /// </summary>
+        [Fact]
+        public void ARecountDuringARemoval_DoesNotTakeTheRowOffTwice()
+        {
+            var removed = BadlySigned(Funded(), 0, TimeUtil.GetTime(), 10_000);
+            var kept = BadlySigned(Funded(), 0, TimeUtil.GetTime(), 10_000);
+            Pooled(removed);
+            Pooled(kept);
+            MempoolEvictionUtility.InvalidateAdmissionStats();
+            MempoolEvictionUtility.GetAdmissionStats();
+            TransactionData.GetPool().DeleteManySafe(x => x.Hash == removed.Hash);
+            Task<long>? recount = null;
+            MempoolEvictionUtility.NoteRemovedForTests = () =>
+            {
+                recount = Task.Run(() => { MempoolEvictionUtility.InvalidateAdmissionStats(); return MempoolEvictionUtility.GetAdmissionStats().sizeBytes; });
+                recount.Wait(300); // a recount that could run here would count the pool without the row before it is taken off
+            };
+            try
+            {
+                MempoolEvictionUtility.NoteRemoved(removed);
+            }
+            finally
+            {
+                MempoolEvictionUtility.NoteRemovedForTests = null;
+            }
+            var real = TransactionData.GetPool().FindAll().Sum(MempoolSizeUtility.CandidateBytes);
+            Assert.True(recount!.Wait(5_000));
+            Assert.Equal(real, recount.Result);
+            Assert.Equal(real, MempoolEvictionUtility.GetAdmissionStats().sizeBytes);
+        }
+
         /// <summary>The rest of the pool is taken a sender at a time: one sender's backlog of earlier dates does not all come first.</summary>
         [Fact]
         public void TheRestOfThePool_IsTakenASenderAtATime()

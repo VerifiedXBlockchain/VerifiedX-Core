@@ -30,7 +30,7 @@ namespace VerifiedXCore.Bitcoin.Services
             /// <summary>What each registered transaction claimed, by its hash, so a producer can give a replaced one's claims back.</summary>
             public Dictionary<string, Claims> ByTx { get; } = new(StringComparer.Ordinal);
 
-            /// <summary>A copy to ask whether a transaction would be refused, without claiming anything here (no claims by transaction).</summary>
+            /// <summary>A copy to ask whether a transaction would be refused, without claiming anything here; what each transaction claimed is copied too, so one can be given back in the copy (Release).</summary>
             public State Clone()
             {
                 var copy = new State { LockedSats = LockedSats, CommittedLockedSats = CommittedLockedSats };
@@ -38,6 +38,15 @@ namespace VerifiedXCore.Bitcoin.Services
                 copy.LockIds.UnionWith(LockIds);
                 copy.ClosedExits.UnionWith(ClosedExits);
                 copy.NewLockIds.UnionWith(NewLockIds);
+                foreach (var (hash, claims) in ByTx)
+                {
+                    var c = new Claims { LockedSats = claims.LockedSats };
+                    c.Burns.AddRange(claims.Burns);
+                    c.LockIds.AddRange(claims.LockIds);
+                    c.ClosedExits.AddRange(claims.ClosedExits);
+                    c.NewLockIds.AddRange(claims.NewLockIds);
+                    copy.ByTx[hash] = c;
+                }
                 return copy;
             }
         }

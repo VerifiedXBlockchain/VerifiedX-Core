@@ -564,9 +564,20 @@ namespace VerifiedXCore.Utilities
         {
             if (string.IsNullOrEmpty(tx.Hash)) return;
             ArrivedAtUtc.TryRemove(tx.Hash, out _);
-            if (SizeByHash.TryRemove(tx.Hash, out var size))
-                lock (AdmissionStatsLock) _cachedSizeBytes = Math.Max(0, _cachedSizeBytes - size);
+            // Under the lock a recount holds: a recount between taking the size entry and taking the size off would leave the
+            // row out of the new total, and the subtraction would then take it off a second time.
+            lock (AdmissionStatsLock)
+            {
+                if (SizeByHash.TryRemove(tx.Hash, out var size))
+                {
+                    NoteRemovedForTests?.Invoke();
+                    _cachedSizeBytes = Math.Max(0, _cachedSizeBytes - size);
+                }
+            }
         }
+
+        /// <summary>Test seam: runs in NoteRemoved between taking a row's size entry and taking its size off the total.</summary>
+        internal static Action? NoteRemovedForTests;
 
         /// <summary>Counts a transaction just inserted into the mempool toward the byte total and records when it arrived.</summary>
         public static void NoteInserted(Transaction tx)

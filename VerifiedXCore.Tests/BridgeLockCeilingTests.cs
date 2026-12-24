@@ -444,6 +444,38 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        /// <summary>
+        /// With nonces enforced (Globals.TXHeightRule4), a lock replacing the sender's approved lock at its nonce with a higher fee
+        /// is judged without the claims of the one it replaces: 1.5 + 0.3 is approved, then 0.4 at the same nonce fits once the 0.3
+        /// is given back, and the replacement, not the older lock, is proposed.
+        /// </summary>
+        [Fact]
+        public async Task AHigherFeeLockAtTheSameNonce_ReplacesTheApprovedOne()
+        {
+            var prior = Globals.TXHeightRule4;
+            Globals.TXHeightRule4 = Height - 1;
+            try
+            {
+                var now = TimeUtil.GetTime();
+                var older = LockFrom(_key, _pub, _holder, 30_000_000, nonce: 0, timestamp: now - 20);
+                var replacement = LockFrom(_key, _pub, _holder, 40_000_000, nonce: 0, timestamp: now - 10);
+                replacement.Fee = 0.001M;
+                replacement.Build();
+                replacement.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(replacement.Hash, _key, _pub);
+                TransactionData.GetPool().InsertSafe(older);
+                TransactionData.GetPool().InsertSafe(replacement);
+
+                var proposed = await TransactionData.ProcessTxPool();
+
+                Assert.Contains(proposed, x => x.Hash == replacement.Hash);
+                Assert.DoesNotContain(proposed, x => x.Hash == older.Hash);
+            }
+            finally
+            {
+                Globals.TXHeightRule4 = prior;
+            }
+        }
+
         [Fact]
         public async Task ALockOverTheCeilingOnItsOwn_StaysInThePool()
         {
