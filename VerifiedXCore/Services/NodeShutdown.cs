@@ -46,6 +46,7 @@ namespace VerifiedXCore.Services
         /// </summary>
         internal static IDisposable? BeginStateWork()
         {
+            lock (StoreCheckpoint.TimerStep)                       // not beside a step of the stores' timer
             lock (Gate)
             {
                 var outer = WorkOfThisFlow.Value;
@@ -71,6 +72,8 @@ namespace VerifiedXCore.Services
                 if (ReferenceEquals(WorkOfThisFlow.Value, this)) WorkOfThisFlow.Value = _outer;
             }
         }
+
+        internal static bool StateWorkUnderWay { get { lock (Gate) return _stateWork > 0; } }
 
         /// <summary>The node is on its way out: long work that can be taken up again later stops where it is.</summary>
         internal static bool Stopping { get { lock (Gate) return _stopping; } }
@@ -141,6 +144,28 @@ namespace VerifiedXCore.Services
         }
 
         // ── The way out ─────────────────────────────────────────────────────────────────────────
+
+        /// <summary>The exit code of a node that must not be started again on its own: under the warden it ends the warden too.</summary>
+        internal static int StayDownCode => Globals.IsWardenMonitoring ? 99 : 1;
+
+        private static string? _unsure;
+
+        /// <summary>
+        /// What a store holds can no longer be relied on: the node ends, and whatever the other stores do its shutdown is not
+        /// marked clean, so the next start restores the state. Returns at once, as its caller may hold the block lock the exit
+        /// waits for. <paramref name="restartHelps"/>: whether a warden may start the node again on its own.
+        /// </summary>
+        internal static void EndStateUnsure(string why, bool restartHelps)
+        {
+            lock (Gate)
+            {
+                if (_unsure != null) return;
+                _unsure = why;
+            }
+            ErrorLogUtility.LogError(why, "NodeShutdown.EndStateUnsure()");
+            try { Console.WriteLine(why); } catch { } // the terminal may be gone
+            _ = Task.Run(() => ExitAsync(restartHelps ? 1 : StayDownCode, "a store can no longer be relied on"));
+        }
 
         /// <summary>
         /// Closes the node (<see cref="CloseAsync"/>) and ends the process with <paramref name="code"/>. The first exit asked
@@ -250,13 +275,21 @@ namespace VerifiedXCore.Services
             DbBackgroundWork.BeginClose(wait, out var inside);        // not ended: no unit of background work enters again
             if (inside > 0) return $"{inside} unit(s) of background work did not end";
 
+            string? failed = null;                                     // one that does not close does not keep the others open
             foreach (var store in DbContext.Stores().Where(x => !ReferenceEquals(x.Db, DbContext.DB_Settings)))
-                if (DbContext.CloseWithAllOnDisk(store.Name, store.Db) is { } failed) return failed;
+                if (StoreCheckpoint.Close(store.Name, store.Db) is { } why) failed ??= why;
+            lock (Gate) failed = _unsure ?? failed;
+            if (failed != null)
+            {
+                // Before the start was recorded, the mark may still be the clean one of the run before.
+                if (!Settings.StartRecorded) Settings.TryRecordStart();
+                return failed;
+            }
 
             if (Interlocked.CompareExchange(ref _verdict, 1, 0) != 0) return "the stores did not close in time";
             // A process that ends before its start was recorded leaves the mark of the run before it as it was.
             if (Settings.StartRecorded) Settings.MarkCleanShutdown();
-            return DbContext.CloseWithAllOnDisk(nameof(DbContext.DB_Settings), DbContext.DB_Settings);
+            return StoreCheckpoint.Close(nameof(DbContext.DB_Settings), DbContext.DB_Settings);
         }
 
         private static async Task WaitForOwnProofsAsync()
@@ -295,7 +328,7 @@ namespace VerifiedXCore.Services
         {
             lock (Gate)
             {
-                (_exit, _closing) = (null, null);
+                (_exit, _closing, _unsure) = (null, null, null);
                 (_stopping, _sendsRefused, _sendsOver) = (false, false, false);
                 (_stateWork, _sendSteps) = (0, 0);
                 SendsBegun.Clear();

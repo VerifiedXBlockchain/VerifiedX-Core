@@ -52,8 +52,7 @@ namespace VerifiedXCore.Data
                 if (total == 0)
                     return 0;
 
-                walletDb.Checkpoint();
-                walletDb.Rebuild();
+                StoreCheckpoint.Rebuild(walletDb);
 
                 // LiteDB keeps "<name>-backup<ext>" from the rebuild: it is the pre-scrub file.
                 var backup = Path.Combine(Path.GetDirectoryName(walletDbPath) ?? "",

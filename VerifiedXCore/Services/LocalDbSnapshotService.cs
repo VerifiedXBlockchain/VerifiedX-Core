@@ -59,15 +59,7 @@ namespace VerifiedXCore.Services
 
                 try
                 {
-                    using (var db = new LiteDatabase(new ConnectionString
-                    {
-                        Filename = srcMain,
-                        Connection = ConnectionType.Direct,
-                        ReadOnly = false
-                    }))
-                    {
-                        db.Checkpoint();
-                    }
+                    if (StoreCheckpoint.Close(name, StoreCheckpoint.Open(srcMain)) is { } why) throw new IOException(why);
                 }
                 catch (Exception ex)
                 {
@@ -89,8 +81,10 @@ namespace VerifiedXCore.Services
             {
                 try
                 {
-                    using (var copy = new LiteDatabase(new ConnectionString { Filename = withdrawalStoreCopy, Connection = ConnectionType.Direct, ReadOnly = false }))
-                        Bitcoin.Services.VBTCWithdrawalStoreRebuildService.MarkUnfinishedIn(copy);
+                    var copy = StoreCheckpoint.Open(withdrawalStoreCopy);
+                    try { Bitcoin.Services.VBTCWithdrawalStoreRebuildService.MarkUnfinishedIn(copy); }
+                    catch { copy.Dispose(); throw; }
+                    if (StoreCheckpoint.Close(DbContext.RSRV_DB_VBTC_WITHDRAWAL_REQUESTS, copy) is { } why) throw new IOException(why);
                     ConsoleWriterService.Output($"{DbContext.RSRV_DB_VBTC_WITHDRAWAL_REQUESTS}: withdrawal requests, cancellations and votes are rebuilt from the chain on the first boot from this snapshot.");
                 }
                 catch (Exception ex)

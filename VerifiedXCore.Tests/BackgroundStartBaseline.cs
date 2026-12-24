@@ -53,7 +53,7 @@ namespace VerifiedXCore.Tests
             ["P2P/P2PValidatorServer.cs"] = 2,
             ["Privacy/PrivacyApiHelper.cs"] = 1,
             ["Privacy/ShieldedNoteAutoScanner.cs"] = 2,
-            ["Program.cs"] = 35,
+            ["Program.cs"] = 34,
             ["Services/APICallURLService.cs"] = 1,
             ["Services/AssetSendService.cs"] = 2,
             ["Services/BlockDownloadService.cs"] = 1,
@@ -66,7 +66,7 @@ namespace VerifiedXCore.Tests
             ["Services/MembershipHistorySwitch.cs"] = 1,
             ["Services/MonitorLoop.cs"] = 1,
             ["Services/MonitoringService.cs"] = 1,
-            ["Services/NodeShutdown.cs"] = 4, // the close itself: the exit, the close it waits for, the thread that closes the stores, and a signal that asks for it
+            ["Services/NodeShutdown.cs"] = 5, // the close itself: the exit, the close it waits for, the thread that closes the stores, a signal that asks for it, and a store that can no longer be relied on
             ["Services/PortCheckCacheService.cs"] = 1,
             ["Services/SeatNotices.cs"] = 1,
             ["Services/StartupService.cs"] = 8,

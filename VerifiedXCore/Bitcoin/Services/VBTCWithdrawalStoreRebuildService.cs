@@ -429,6 +429,8 @@ namespace VerifiedXCore.Bitcoin.Services
                     }
                     result.BlocksScanned++;
                     result.EndHeight = block.Height;
+                    StoreCheckpoint.Step(DbContext.DB_VBTCWithdrawalRequests); // the block lock is held for the whole scan
+                    StoreCheckpoint.Step(DbContext.DB_vBTC);
                     BlockScannedForTests?.Invoke(block.Height);
                     if (FailAtBlockForTests?.Invoke(block.Height) == true) throw new InvalidOperationException("test failure");
 

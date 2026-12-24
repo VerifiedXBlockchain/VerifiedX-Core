@@ -74,7 +74,7 @@ namespace VerifiedXCore.Services
                 };
 
                 col.Insert(status);
-                db.Checkpoint();
+                StoreCheckpoint.Require(db);
                 // The marks a rebuild or restore lifts are gone: so is the in-process outvoted mark, and the state is applied
                 // through the height it was marked synced at.
                 Volatile.Write(ref _outvotedInProcess, null);
@@ -105,7 +105,7 @@ namespace VerifiedXCore.Services
             var status = col.FindOne(x => true) ?? new StateTreiStatus { Id = 1, IsSynced = false, LastSyncTime = DateTime.UtcNow };
             status.RestoreDestroyed = destroyed;
             col.Upsert(status);
-            db.Checkpoint();
+            StoreCheckpoint.Require(db);
         }
 
         /// <summary>
@@ -129,7 +129,7 @@ namespace VerifiedXCore.Services
             };
             col.Upsert(status);
             col.DeleteMany(x => x.Id != 1);
-            db.Checkpoint();
+            StoreCheckpoint.Require(db);
             Volatile.Write(ref _outvotedInProcess, null); // a rebuild starts a new record: the outvoted mark goes with the old one
         }
 
@@ -187,7 +187,7 @@ namespace VerifiedXCore.Services
         {
             col.Upsert(status);
             col.DeleteMany(x => x.Id != 1);
-            db.Checkpoint();
+            StoreCheckpoint.Require(db);
         }
 
         /// <summary>
@@ -230,7 +230,7 @@ namespace VerifiedXCore.Services
                 status.IncompleteApply = true;
                 if (burnCutOff) status.BurnCutOff = true;
                 col.Upsert(status);
-                db.Checkpoint();
+                StoreCheckpoint.Require(db);
                 ErrorLogUtility.LogError($"{reason} Blocks that apply cleanly afterwards do not restore the writes it omitted: run rebuildstate, or restore a snapshot, to repair the state.",
                     "StateTreiStatusService.SetIncompleteApply");
                 return !burnCutOff || HeldForBurnRepair();
@@ -317,7 +317,7 @@ namespace VerifiedXCore.Services
             if (status == null) return;
             status.RebuildInProgress = null;
             col.Upsert(status);
-            db.Checkpoint();
+            StoreCheckpoint.Require(db);
         }
     }
 }

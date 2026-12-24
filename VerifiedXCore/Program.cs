@@ -449,7 +449,7 @@ namespace VerifiedXCore
                 }
             });
 
-            await DbContext.CheckPoint(); //checkpoints db log files
+            StoreCheckpoint.All(); //checkpoints db log files
 
             // A fast rollback that stopped after removing evidence rows and before removing its blocks: the rows go back and
             // the node is flagged, before a revert or rebuild below and before any block is taken or made.
@@ -472,7 +472,7 @@ namespace VerifiedXCore
                         // Trim blockchain headers to match the reverted block store.
                         var revertBlockchain = Blockchain.GetBlockchain();
                         var deletedHeaders = revertBlockchain?.DeleteManySafe(x => x.Height > revertToHeight.Value) ?? 0;
-                        DbContext.DB_Blockchain.Checkpoint();
+                        StoreCheckpoint.Require(DbContext.DB_Blockchain);
 
                         Console.WriteLine($"[REVERT] State restored from snapshot at height {revertToHeight.Value} ({deletedHeaders} header(s) trimmed). Continuing normal startup...");
                     }
@@ -483,11 +483,11 @@ namespace VerifiedXCore
 
                         var revertBlocks = Block.GetBlocks();
                         var deletedBlocks = revertBlocks.DeleteManySafe(x => x.Height > revertToHeight.Value);
-                        DbContext.DB.Checkpoint();
+                        StoreCheckpoint.Require(DbContext.DB);
 
                         var revertBlockchain = Blockchain.GetBlockchain();
                         var deletedHeaders = revertBlockchain?.DeleteManySafe(x => x.Height > revertToHeight.Value) ?? 0;
-                        DbContext.DB_Blockchain.Checkpoint();
+                        StoreCheckpoint.Require(DbContext.DB_Blockchain);
 
                         Console.WriteLine($"[REVERT] Deleted {deletedBlocks} block(s) and {deletedHeaders} header(s) above height {revertToHeight.Value}. Rebuilding state from genesis (this may take a long time)...");
                         var resetResult = await BlockRollbackUtility.ResetTreis();
@@ -682,6 +682,7 @@ namespace VerifiedXCore
                 valEncryptCheck = true;
             }
 
+            StoreCheckpoint.StartTimer(); // before the state is restored: a log writer that dies then is seen
             await StartupService.RunSettingChecks(skipStateSync);
 
             //This is for consensus start.
@@ -1255,20 +1256,6 @@ namespace VerifiedXCore
                 else
                     await Task.Delay(10000);
             }
-        }
-
-        #endregion
-
-        #region DB Commits
-        private static void dbCommitCheckTimer_Elapsed(object sender) => VerifiedXCore.Utilities.SafeTask.Forget(dbCommitCheckTimer_ElapsedAsync(sender), "Program.dbCommitCheckTimer_Elapsed");
-
-        private static async Task dbCommitCheckTimer_ElapsedAsync(object sender)
-        {
-            if (Globals.StopAllTimers == false)
-            {
-                await DbContext.CheckPoint();
-            }
-
         }
 
         #endregion

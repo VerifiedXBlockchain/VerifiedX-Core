@@ -35,14 +35,7 @@ namespace VerifiedXCore.Services
                 if (valList.Count > 0)
                 {
                     validators.DeleteAllSafe();
-                    try
-                    {
-                        DbContext.DB_Peers.Checkpoint();
-                    }
-                    catch (Exception ex)
-                    {
-                        //error saving from db cache
-                    }
+                    StoreCheckpoint.Try(DbContext.DB_Peers);
                 }
             }
             else
@@ -62,14 +55,7 @@ namespace VerifiedXCore.Services
                     if (valList.Count > 0)
                     {
                         validators.DeleteAllSafe();
-                        try
-                        {
-                            DbContext.DB_Peers.Checkpoint();
-                        }
-                        catch (Exception ex)
-                        {
-                            //error saving from db cache
-                        }
+                        StoreCheckpoint.Try(DbContext.DB_Peers);
                     }
                 }
             }

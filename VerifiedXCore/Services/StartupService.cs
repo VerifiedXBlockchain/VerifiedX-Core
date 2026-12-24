@@ -565,6 +565,14 @@ namespace VerifiedXCore.Services
             Settings? settings = null;
             try { settings = Settings.GetSettings(); }
             catch (Exception ex) { ErrorLogUtility.LogError($"The settings could not be read: {ex.Message}", "StartupService.RunSettingChecks"); }
+            // A node whose disk is full ends (StoreCheckpoint), and the restore of the next start would fill it again.
+            if (settings is { CorrectShutdown: false } && !skipStateSync && Globals.LastBlock.Height > 0 && StoreCheckpoint.NoRoomForRestore() is { } noRoom)
+            {
+                ErrorLogUtility.LogError(noRoom, "StartupService.RunSettingChecks");
+                Console.WriteLine(noRoom);
+                await NodeShutdown.ExitAsync(NodeShutdown.StayDownCode, "the disk has no room for a restore");
+                return;
+            }
             if (settings != null)
             {
                 if (!settings.CorrectShutdown)
@@ -618,7 +626,7 @@ namespace VerifiedXCore.Services
                 const string message = "The start of this run could not be written to the settings database, so the node does not start. Check that the disk is not full and that the database folder can be written to, then start it again.";
                 ErrorLogUtility.LogError(message, "StartupService.RunSettingChecks");
                 Console.WriteLine(message);
-                await NodeShutdown.ExitAsync(1, "the start could not be recorded");
+                await NodeShutdown.ExitAsync(NodeShutdown.StayDownCode, "the start could not be recorded");
             }
         }
 
@@ -958,7 +966,7 @@ namespace VerifiedXCore.Services
                     }
                 }
 
-                DbContext.DB.Checkpoint();
+                StoreCheckpoint.Try(DbContext.DB);
             }
 
             if(memTxDeleted == true)
@@ -1731,18 +1739,8 @@ namespace VerifiedXCore.Services
                     worldTrei.DeleteAllSafe();  //removes the state trei
                     blockChain.DeleteAllSafe();//remove all blocks
 
-                    try
-                    {
-                        DbContext.DB.Checkpoint();
-                        DbContext.DB_AccountStateTrei.Checkpoint();
-                        DbContext.DB_WorldStateTrei.Checkpoint();
-                        DbContext.DB_Wallet.Checkpoint();
-                        DbContext.DB_Peers.Checkpoint();
-                    }
-                    catch (Exception ex)
-                    {
-                        //error saving from db cache
-                    }
+                    foreach (var store in new[] { DbContext.DB, DbContext.DB_AccountStateTrei, DbContext.DB_WorldStateTrei, DbContext.DB_Wallet, DbContext.DB_Peers })
+                        StoreCheckpoint.Try(store);
                 }
             }
 

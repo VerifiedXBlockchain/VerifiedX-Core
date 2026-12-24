@@ -152,7 +152,7 @@ namespace VerifiedXCore.Utilities
                 //    canonical replacements. Crash case: target == tip, nothing to delete.
                 var blockStore = Block.GetBlocks();
                 blockStore.DeleteManySafe(x => x.Height > targetHeight);
-                DbContext.DB.Checkpoint();
+                StoreCheckpoint.Require(DbContext.DB);
                 // Slots and deletion records above the target came from the removed blocks. Dropped now, while the state is
                 // still marked dirty, so no exit from here on leaves them behind a synced status.
                 StateSnapshotService.InvalidateAbove(targetHeight);
@@ -243,6 +243,7 @@ namespace VerifiedXCore.Utilities
                         replayFails++;
                         ErrorLogUtility.LogError($"[SnapshotRestore] Error replaying block {block.Height}: {ex.Message}", "SnapshotRestoreUtility");
                     }
+                    StoreCheckpoint.StepAll();
                 }
 
                 // Every height from the slot to the target must have been replayed: a block missing from the store left a
@@ -275,7 +276,7 @@ namespace VerifiedXCore.Utilities
 
                 // 7) In-memory tip + queue cleanup, then flush everything.
                 BlockRollbackUtility.RefreshInMemoryTip(targetHeight);
-                await DbContext.CheckPoint();
+                StoreCheckpoint.All();
 
                 // A slot holds the attestation and bond tables as they were when it was taken. One taken from a state
                 // that was started at other heights than this release starts them at brings that state back, and

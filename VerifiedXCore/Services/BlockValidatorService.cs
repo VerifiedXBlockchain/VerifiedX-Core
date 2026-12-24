@@ -925,13 +925,6 @@ namespace VerifiedXCore.Services
                     return false;
                 }
 
-                if (block?.Height % 150 == 0)
-                {
-                    await DbContext.CheckPoint();
-                }
-
-
-
                 //DbContext.BeginTrans();
 
                 bool result = false;
@@ -2399,6 +2392,8 @@ namespace VerifiedXCore.Services
                     try { undoCarriedRecord(); }
                     catch (Exception ex) { ErrorLogUtility.LogError($"[ValidateBlock] Could not undo the record of refused block {block.Height}: {ex.Message}", "BlockValidatorService.ValidateBlock()"); }
                 }
+                // The verdict and the state's record are made: the stores' logs, still under the block lock. It never throws.
+                if (committedHeight != null) StoreCheckpoint.StepAll();
                 try { ValidateBlockSemaphore.Release(); } catch { }
             }
                         

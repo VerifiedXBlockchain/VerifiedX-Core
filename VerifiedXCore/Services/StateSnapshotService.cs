@@ -579,6 +579,12 @@ namespace VerifiedXCore.Services
         /// <summary>The background copy of the slot being retaken, if any (tests wait on it).</summary>
         internal static Task<bool>? RebuildCopy => _rebuild?.Copy;
 
+        /// <summary>
+        /// Held by the background copy for each page it writes: it writes beside the blocks, and the store must not be
+        /// checkpointed (between two blocks) while a page is being written.
+        /// </summary>
+        internal static readonly object SlotWrites = new();
+
         private static bool RebuildIsStale(SlotRebuild rebuild) =>
             rebuild.Generation != Volatile.Read(ref _stateGeneration) || !ReferenceEquals(rebuild.Store, DbContext.DB_Snapshot);
 
@@ -637,7 +643,6 @@ namespace VerifiedXCore.Services
                     if (!CopyInPages(spec, rebuild))
                         return false;
                 }
-                try { rebuild.Store.Checkpoint(); } catch { }
                 BackgroundCopyDoneForTests?.Invoke(rebuild.SlotId);
                 LogUtility.Log($"[Snapshot] Slot {rebuild.SlotId} copied in the background in {sw.ElapsedMilliseconds} ms; the next cycle finishes it.", "StateSnapshotService");
                 return true;
@@ -665,7 +670,7 @@ namespace VerifiedXCore.Services
                 if (RebuildIsStale(rebuild)) return false;
                 var page = Page(after == null ? source.Query() : source.Query().Where(Query.GT("_id", after)));
                 if (page.Count == 0) return true;
-                dest.Insert(page);
+                lock (SlotWrites) dest.Insert(page);
                 after = page[^1]["_id"];
             }
         }
@@ -677,7 +682,7 @@ namespace VerifiedXCore.Services
                 if (RebuildIsStale(rebuild)) return false;
                 var ids = Page(col.Query()).Select(x => x["_id"]).ToArray();
                 if (ids.Length == 0) return true;
-                col.DeleteMany(Query.In("_id", ids));
+                lock (SlotWrites) col.DeleteMany(Query.In("_id", ids));
             }
         }
 
@@ -842,7 +847,7 @@ namespace VerifiedXCore.Services
 
         private static void TryCheckpoint()
         {
-            try { DbContext.DB_Snapshot?.Checkpoint(); } catch { }
+            lock (SlotWrites) StoreCheckpoint.Try(DbContext.DB_Snapshot);
         }
 
         // ── Restore-side access (used by SnapshotRestoreUtility) ─────────────────────────────
@@ -886,10 +891,12 @@ namespace VerifiedXCore.Services
                     {
                         live.Insert(batch);
                         batch.Clear();
+                        StoreCheckpoint.Step(sourceDb);
                     }
                 }
                 if (batch.Count > 0)
                     live.Insert(batch);
+                StoreCheckpoint.Step(sourceDb);
             }
             return true;
         }

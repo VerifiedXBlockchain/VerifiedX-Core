@@ -397,8 +397,8 @@ namespace VerifiedXCore.Utilities
                 // Step 4: Delete the blocks from the block store
                 var blockStore = Block.GetBlocks();
                 blockStore.DeleteManySafe(x => x.Height > targetHeight);
-                DbContext.DB.Checkpoint();
-                DbContext.DB_AccountStateTrei.Checkpoint();
+                StoreCheckpoint.Require(DbContext.DB);
+                StoreCheckpoint.Require(DbContext.DB_AccountStateTrei);
 
                 // Snapshot slots above the target hold state from the removed blocks; keep them out of any restore.
                 try { StateSnapshotService.InvalidateAbove(targetHeight); }
@@ -835,20 +835,20 @@ namespace VerifiedXCore.Utilities
             }
 
             // Checkpoint all touched databases
-            DbContext.DB_AccountStateTrei.Checkpoint();
-            DbContext.DB_WorldStateTrei.Checkpoint();
-            try { DbContext.DB_SmartContractStateTrei.Checkpoint(); } catch { }
-            try { DbContext.DB_DecShopStateTrei.Checkpoint(); } catch { }
-            try { DbContext.DB_TopicTrei.Checkpoint(); } catch { }
-            try { DbContext.DB_Vote.Checkpoint(); } catch { }
-            try { DbContext.DB_DNR.Checkpoint(); } catch { }
-            try { DbContext.DB_Reserve.Checkpoint(); } catch { }
-            try { DbContext.DB_Wallet.Checkpoint(); } catch { }
-            try { DbContext.DB_vBTC?.Checkpoint(); } catch { }
-            try { DbContext.DB_TokenizedWithdrawals?.Checkpoint(); } catch { }
-            try { DbContext.DB_VBTCWithdrawalRequests?.Checkpoint(); } catch { }
-            try { DbContext.DB_BtcAttest?.Checkpoint(); } catch { }
-            try { DbContext.DB_Privacy?.Checkpoint(); } catch { }
+            StoreCheckpoint.Require(DbContext.DB_AccountStateTrei);
+            StoreCheckpoint.Require(DbContext.DB_WorldStateTrei);
+            StoreCheckpoint.Try(DbContext.DB_SmartContractStateTrei);
+            StoreCheckpoint.Try(DbContext.DB_DecShopStateTrei);
+            StoreCheckpoint.Try(DbContext.DB_TopicTrei);
+            StoreCheckpoint.Try(DbContext.DB_Vote);
+            StoreCheckpoint.Try(DbContext.DB_DNR);
+            StoreCheckpoint.Try(DbContext.DB_Reserve);
+            StoreCheckpoint.Try(DbContext.DB_Wallet);
+            StoreCheckpoint.Try(DbContext.DB_vBTC);
+            StoreCheckpoint.Try(DbContext.DB_TokenizedWithdrawals);
+            StoreCheckpoint.Try(DbContext.DB_VBTCWithdrawalRequests);
+            StoreCheckpoint.Try(DbContext.DB_BtcAttest);
+            StoreCheckpoint.Try(DbContext.DB_Privacy);
 
             // Withdrawal rows or cancellations left from before (a fork's, say) would be read with the replayed ones: a
             // cancellation left behind kept the replayed chain's own from being recorded, and the withdrawal open here
@@ -934,8 +934,8 @@ namespace VerifiedXCore.Utilities
                 WipeChainDerivedState();
                 StateWipedForTests?.Invoke();
 
-                DbContext.DB.Checkpoint();
-                try { DbContext.DB_Mempool.Checkpoint(); } catch { }
+                StoreCheckpoint.Require(DbContext.DB);
+                StoreCheckpoint.Try(DbContext.DB_Mempool);
 
                 Console.WriteLine("[ResetTreis] Step 1 complete — all state databases wiped.");
 
@@ -1061,6 +1061,7 @@ namespace VerifiedXCore.Utilities
                             localFaultCount++;
                         ErrorLogUtility.LogError($"[ResetTreis] Error replaying block {block.Height}: {ex.Message}", "BlockRollbackUtility.ResetTreis");
                     }
+                    StoreCheckpoint.StepAll();
                 }
 
                 if (liftsRestoreStop && previousHeight < 0)
@@ -1136,6 +1137,7 @@ namespace VerifiedXCore.Utilities
                             }
                         }
                         scanCount++;
+                        if (scanCount % 1000 == 0) StoreCheckpoint.Step(DbContext.DB_Wallet);
                         if (scanCount % 100000 == 0)
                         {
                             double pct = (double)scanCount / totalBlocks * 100.0;

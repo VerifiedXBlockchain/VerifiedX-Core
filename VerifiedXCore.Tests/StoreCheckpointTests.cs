@@ -1,0 +1,538 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
+using LiteDB;
+using VerifiedXCore.Data;
+using VerifiedXCore.Models;
+using VerifiedXCore.Services;
+using VerifiedXCore.Utilities;
+using Xunit;
+using VfxTx = VerifiedXCore.Models.Transaction;
+
+namespace VerifiedXCore.Tests
+{
+    /// <summary>
+    /// The stores' logs are moved into their data files by StoreCheckpoint alone, between blocks. What it does or cannot do
+    /// never changes a block's verdict or marks its state incomplete, a write that must be on disk is, and a store that can
+    /// no longer be relied on ends the node without a clean mark.
+    /// </summary>
+    [Collection("DbContextSequential")]
+    public class StoreCheckpointTests : MembershipChainTestBase
+    {
+        private const BindingFlags Any = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
+        private readonly V _receiver = NewKey();
+        private readonly bool _priorTimers = Globals.StopAllTimers;
+        private readonly bool _priorWarden = Globals.IsWardenMonitoring;
+        private readonly Action<int> _priorEnd = NodeShutdown.EndProcess;
+        private readonly (long Due, long Long, TimeSpan Step, TimeSpan LongStep, TimeSpan Durable, TimeSpan Steady, TimeSpan Again, TimeSpan Dead) _prior =
+            (StoreCheckpoint.DuePages, StoreCheckpoint.LongPages, StoreCheckpoint.StepWait, StoreCheckpoint.LongStepWait, StoreCheckpoint.DurableWait, StoreCheckpoint.SteadyFor, StoreCheckpoint.AgainAfter, StoreCheckpoint.WriterDeadAfter);
+        private readonly Func<string, long> _priorFree = StoreCheckpoint.FreeDiskBytes;
+        private readonly TaskCompletionSource<int> _ended = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private string _filesAtTheEnd = "";
+
+        public StoreCheckpointTests()
+        {
+            NodeShutdown.ResetForTests();
+            NodeShutdown.EndProcess = code => { _filesAtTheEnd = CopyOfTheFiles(); _ended.TrySetResult(code); };
+            Assert.True(Settings.RecordStartAsync().GetAwaiter().GetResult());
+            StoreCheckpoint.DurableWait = TimeSpan.FromSeconds(1);
+        }
+
+        public override void Dispose()
+        {
+            StoreCheckpoint.BeforeCheckpointForTests = null;
+            (StoreCheckpoint.DuePages, StoreCheckpoint.LongPages, StoreCheckpoint.StepWait, StoreCheckpoint.LongStepWait, StoreCheckpoint.DurableWait, StoreCheckpoint.SteadyFor, StoreCheckpoint.AgainAfter, StoreCheckpoint.WriterDeadAfter) = _prior;
+            StoreCheckpoint.FreeDiskBytes = _priorFree;
+            StateData.ApplyStepForTests = null;
+            NodeShutdown.EndProcess = _priorEnd;
+            NodeShutdown.ResetForTests();
+            Globals.StopAllTimers = _priorTimers;
+            Globals.IsWardenMonitoring = _priorWarden;
+            base.Dispose();
+            try { if (_filesAtTheEnd != "") Directory.Delete(_filesAtTheEnd, true); } catch { }
+        }
+
+        // ── Stores and their files ───────────────────────────────────────────────────────────────
+
+        private static object Get(object o, string name) => o.GetType().GetField(name, Any)?.GetValue(o) ?? o.GetType().GetProperty(name, Any)!.GetValue(o)!;
+        private static object Disk(LiteDatabase db) => Get(Get(db, "_engine"), "_disk");
+
+        /// <summary>The store's log writer is held up: what is committed from here on stays queued until the returned action.</summary>
+        private static Action HoldTheLogWriter(LiteDatabase db)
+        {
+            var queue = Get(Disk(db), "Queue");
+            var running = queue.GetType().GetField("_running", Any)!;
+            queue.GetType().GetMethod("Wait", Any)!.Invoke(queue, null);
+            Assert.True(SpinWait.SpinUntil(() => (int)running.GetValue(queue)! == 0, 10_000));
+            running.SetValue(queue, 1);
+            return () => { running.SetValue(queue, 0); queue.GetType().GetMethod("Run", Any)!.Invoke(queue, null); };
+        }
+
+        /// <summary>The log writer has written its last page and not given it back yet, until the returned action.</summary>
+        private static Action HoldAWrittenPage(LiteDatabase db)
+        {
+            var page = ((IDictionary)Get(Get(Disk(db), "Cache"), "_readable")).Values.Cast<object>().First();
+            var shared = page.GetType().GetField("ShareCounter", Any)!;
+            shared.SetValue(page, (int)shared.GetValue(page)! + 1);
+            return () => shared.SetValue(page, (int)shared.GetValue(page)! - 1);
+        }
+
+        private static string FileOf(string name) => Path.Combine(GetPathUtility.GetDatabasePath(), name);
+        private static string LogOf(string file) => file.Replace(".db", "-log.db");
+        private static long LogPages(string file) => File.Exists(LogOf(file)) ? new FileInfo(LogOf(file)).Length / 8192 : 0;
+
+        private static string CopyOfTheFiles()
+        {
+            var copy = Path.Combine(Path.GetTempPath(), $"checkpoint_copy_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(copy);
+            foreach (var file in Directory.GetFiles(GetPathUtility.GetDatabasePath(), "*.db"))
+            {
+                using var from = new FileStream(file, System.IO.FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                using var to = File.Create(Path.Combine(copy, Path.GetFileName(file)));
+                from.CopyTo(to);
+            }
+            return copy;
+        }
+
+        private bool MarkedCleanAtTheEnd()
+        {
+            using var db = new LiteDatabase(Path.Combine(_filesAtTheEnd, DbContext.RSRV_DB_SETTINGS));
+            return db.GetCollection(DbContext.RSRV_SETTINGS).FindAll().Single()["CorrectShutdown"].AsBoolean;
+        }
+
+        private async Task<int> Ended()
+        {
+            Assert.Same(_ended.Task, await Task.WhenAny(_ended.Task, Task.Delay(TimeSpan.FromSeconds(90))));
+            return await _ended.Task;
+        }
+
+        private VfxTx Transfer()
+        {
+            var sender = Casters[0];
+            var tx = new VfxTx
+            {
+                Timestamp = TimeUtil.GetTime(), FromAddress = sender.Address, ToAddress = _receiver.Address, Amount = 1.0M, Fee = 0, Nonce = 0,
+                TransactionType = TransactionType.TX, Data = "[\"memo\"]",
+            };
+            tx.Fee = FeeCalcService.CalculateTXFee(tx);
+            tx.Build();
+            tx.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(tx.Hash, sender.Key, sender.Pub);
+            return tx;
+        }
+
+        private decimal Received() => StateData.GetSpecificAccountStateTrei(_receiver.Address)?.Balance ?? 0M;
+        private static ILiteCollection<BsonDocument> Rows(LiteDatabase db) => db.GetCollection("checkpoint_rows");
+        private static BsonDocument Row(int id, int v) => new() { ["_id"] = id, ["V"] = v, ["Pad"] = new string('x', 200) };
+        private static void Commits(LiteDatabase db, int count) { for (var i = 0; i < count; i++) Rows(db).Upsert(Row(i % 50, i)); }
+
+        // ── A block's apply, with the log writer late ────────────────────────────────────────────
+
+        /// <summary>
+        /// A commit that finds the log long runs LiteDB's own checkpoint, which throws while the log writer is late: with
+        /// LiteDB's setting the block is stored and its state marked as failed. With the stores as they are opened now the
+        /// same block is applied in full.
+        /// </summary>
+        [Theory]
+        [InlineData("queued", true)]
+        [InlineData("queued", false)]
+        [InlineData("a written page not given back", true)]
+        [InlineData("a written page not given back", false)]
+        public async Task ABlockAppliedWhileTheLogWriterIsLate_IsAppliedInFull(string state, bool litedbsOwnCheckpoints)
+        {
+            await Start();
+            StateTreiStatusService.SetSynced(Tip);
+            StoreCheckpoint.DuePages = 0;                            // the step after the block meets the late writer too
+            var db = DbContext.DB_AccountStateTrei;
+            if (litedbsOwnCheckpoints) db.CheckpointSize = 1;
+            Commits(db, 1);
+            StoreCheckpoint.Try(db);
+            Assert.Equal(1, Rows(db).Count());                       // a page in the cache
+            var block = NextBlock(null, null, Transfer());
+            var release = state == "queued" ? HoldTheLogWriter(db) : HoldAWrittenPage(db);
+            if (state == "queued") try { Commits(db, 1); } catch (Exception) when (litedbsOwnCheckpoints) { }
+
+            var accepted = await BlockValidatorService.ValidateBlock(Relayed(block), false);
+            release();
+            if (litedbsOwnCheckpoints)
+            {
+                // What the setting is for: the block is stored, and its state is not taken as whole.
+                Assert.Equal(block.Height, BlockchainData.GetHeight());
+                Assert.False(accepted && StateTreiStatusService.IsSynced() && Received() == 1M);
+                return;
+            }
+            Assert.True(accepted);
+            Assert.True(StateTreiStatusService.IsSynced());
+            Assert.False(StateTreiStatusService.NeedsRepair());
+            Assert.Equal(1M, Received());
+            Assert.Null(StoreCheckpoint.Try(db));
+            Assert.Equal(1M, Received());
+        }
+
+        // ── The step between blocks ──────────────────────────────────────────────────────────────
+
+        [Theory]
+        [InlineData("skipped")]
+        [InlineData("throws")]
+        public async Task AStepThatIsSkippedOrThrows_ChangesNoVerdict_AndMarksNothing(string how)
+        {
+            await Start();
+            StateTreiStatusService.SetSynced(Tip);
+            StoreCheckpoint.DuePages = 0;
+            var tried = 0;
+            Action? release = null;
+            if (how == "throws") StoreCheckpoint.BeforeCheckpointForTests = _ => { Interlocked.Increment(ref tried); throw new IOException("No space left on device"); };
+            else release = HoldTheLogWriter(DbContext.DB_AccountStateTrei);
+            Assert.True(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null, Transfer())), false));
+            release?.Invoke();
+            Assert.Equal(how == "throws", tried > 0);
+            Assert.True(StateTreiStatusService.IsSynced());
+            Assert.False(StateTreiStatusService.NeedsRepair());
+            Assert.Equal(1M, Received());
+            Assert.False(_ended.Task.IsCompleted);
+        }
+
+        /// <summary>Once the block's state is recorded, with the block lock held, and never for a block that was refused.</summary>
+        [Fact]
+        public async Task TheStep_ComesAfterTheApply_UnderTheBlockLock_AndNotForARefusedBlock()
+        {
+            await Start();
+            StoreCheckpoint.DuePages = 0;
+            var applied = false;
+            var seen = new List<(bool Applied, bool Locked)>();
+            StateData.ApplyStepForTests = _ => { applied = true; Assert.Empty(seen); };
+            StoreCheckpoint.BeforeCheckpointForTests = _ => seen.Add((applied && Received() == 1M, BlockValidatorService.ValidateBlockSemaphore.CurrentCount == 0));
+            var refused = NextBlock(null, null, Transfer());
+            refused.StateRoot = "x";
+            refused.Hash = "x";
+            Assert.False(await BlockValidatorService.ValidateBlock(Relayed(refused), false));
+            Assert.Empty(seen);
+            Assert.True(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null, Transfer())), false));
+            Assert.NotEmpty(seen);
+            Assert.All(seen, x => Assert.Equal((true, true), x));
+        }
+
+        [Fact]
+        public void TheStep_MovesALongLog_AndLeavesAShortOne()
+        {
+            var (db, file) = (DbContext.DB_DNR, FileOf(DbContext.RSRV_DB_DNR));
+            StoreCheckpoint.DuePages = 100;
+            Assert.Null(StoreCheckpoint.Try(db));
+            Commits(db, 20);
+            Assert.True(SpinWait.SpinUntil(() => LogPages(file) >= 20, 10_000));
+            StoreCheckpoint.StepAll();
+            Assert.True(LogPages(file) >= 20);
+            Commits(db, 100);
+            Assert.True(SpinWait.SpinUntil(() => LogPages(file) >= 100, 10_000));
+            StoreCheckpoint.StepAll();
+            Assert.Equal(0, LogPages(file));
+            Assert.Equal(50, Rows(db).Count());
+        }
+
+        /// <summary>When no block comes: the timer's step, which leaves the state alone while a block or a rebuild has it.</summary>
+        [Fact]
+        public async Task WhenNoBlockComes_TheTimerMovesTheLogs_ButNotBesideABlockOrARebuild()
+        {
+            var (db, file) = (DbContext.DB_DNR, FileOf(DbContext.RSRV_DB_DNR));
+            StoreCheckpoint.DuePages = 10;
+            Commits(db, 50);
+            Assert.True(SpinWait.SpinUntil(() => LogPages(file) >= 50, 10_000));
+            await BlockValidatorService.ValidateBlockSemaphore.WaitAsync();
+            StoreCheckpoint.Tick();
+            Assert.True(LogPages(file) >= 50);
+            BlockValidatorService.ValidateBlockSemaphore.Release();
+            using (NodeShutdown.BeginStateWork())
+            {
+                StoreCheckpoint.Tick();
+                Assert.True(LogPages(file) >= 50);
+            }
+            StoreCheckpoint.Tick();
+            Assert.Equal(0, LogPages(file));
+            Assert.Equal(1, BlockValidatorService.ValidateBlockSemaphore.CurrentCount);
+        }
+
+        /// <summary>A read that lasts keeps pages in use: a long log is then moved once the read ends, and nothing is lost meanwhile.</summary>
+        [Fact]
+        public void ALongRead_DelaysTheCheckpointOfALongLog_AndDoesNotPreventIt()
+        {
+            var (db, file) = (DbContext.DB_DNR, FileOf(DbContext.RSRV_DB_DNR));
+            (StoreCheckpoint.DuePages, StoreCheckpoint.LongPages, StoreCheckpoint.SteadyFor) = (10, 40, TimeSpan.FromMilliseconds(200));
+            Commits(db, 60);
+            using var reading = new ManualResetEventSlim();
+            using var end = new ManualResetEventSlim();
+            var reader = new Thread(() =>
+            {
+                using var rows = Rows(db).FindAll().GetEnumerator();
+                rows.MoveNext();
+                reading.Set();
+                end.Wait();
+            }) { IsBackground = true };
+            reader.Start();
+            reading.Wait();
+            Assert.True(SpinWait.SpinUntil(() => LogPages(file) >= 60, 10_000));
+            var step = Task.Run(() => StoreCheckpoint.Step(db));
+            Assert.False(step.Wait(1500));                          // the log is on disk in full: it waits for the read
+            end.Set();
+            Assert.True(step.Wait(30_000));
+            reader.Join();
+            Assert.Equal(0, LogPages(file));
+            Assert.False(_ended.Task.IsCompleted);
+            Assert.Equal(50, Rows(db).Count());
+        }
+
+        /// <summary>A log that cannot be moved is reported once it is long, and again only when it has doubled.</summary>
+        [Fact]
+        public void ALogThatStaysLong_IsReported_AndNotAtEveryStep()
+        {
+            var (db, file) = (DbContext.DB_DNR, FileOf(DbContext.RSRV_DB_DNR));
+            (StoreCheckpoint.DuePages, StoreCheckpoint.LongPages, StoreCheckpoint.AgainAfter) = (10, 400, TimeSpan.Zero);
+            StoreCheckpoint.BeforeCheckpointForTests = _ => throw new IOException("not now");
+            void GrowTo(long pages) => Assert.True(SpinWait.SpinUntil(() => { Commits(db, 50); return LogPages(file) >= pages; }, 30_000));
+            int Reports()
+            {
+                Thread.Sleep(300);                                   // the log is written on another thread
+                var log = FileOf("errorlog.txt");
+                return File.Exists(log) ? Regex.Matches(File.ReadAllText(log), "The log of rsrvdnr.db holds").Count : 0;
+            }
+            GrowTo(20);
+            Assert.True(LogPages(file) < 400);
+            StoreCheckpoint.Step(db);
+            Assert.Equal(0, Reports());
+            GrowTo(400);
+            for (var i = 0; i < 3; i++) StoreCheckpoint.Step(db);
+            Assert.Equal(1, Reports());
+            GrowTo(2 * LogPages(file));
+            StoreCheckpoint.Step(db);
+            Assert.Equal(2, Reports());
+            Assert.Equal(50, Rows(db).Count());
+        }
+
+        /// <summary>The pool and the background copy of a snapshot are written beside the blocks: the step takes their writers' lock.</summary>
+        [Theory]
+        [InlineData("pool")]
+        [InlineData("snapshot")]
+        public void AStoreWrittenBesideTheBlocks_IsNotCheckpointedWhileItsWritersLockIsHeld(string which)
+        {
+            var (db, file, writers) = which == "pool"
+                ? (DbContext.DB_Mempool, FileOf(DbContext.RSRV_DB_MEMPOOL), MempoolEvictionUtility.AdmitLock)
+                : (DbContext.DB_Snapshot, FileOf(DbContext.RSRV_DB_SNAPSHOT), StateSnapshotService.SlotWrites);
+            StoreCheckpoint.DuePages = 10;
+            Commits(db, 30);
+            Assert.True(SpinWait.SpinUntil(() => LogPages(file) >= 30, 10_000));
+            lock (writers) Assert.True(Task.Run(() => StoreCheckpoint.Step(db)).Wait(30_000));
+            Assert.True(LogPages(file) >= 30);
+            StoreCheckpoint.Step(db);
+            Assert.Equal(0, LogPages(file));
+        }
+
+        // ── A write that must be on disk ─────────────────────────────────────────────────────────
+
+        /// <summary>A signature is given only once its record is in the data file; while that cannot be, none is.</summary>
+        [Fact]
+        public void TheSigningRecord_IsInTheDataFile_BeforeItIsReliedOn()
+        {
+            var (db, file) = (DbContext.DB_Config, FileOf(DbContext.RSRV_DB_CONFIG));
+            int V()
+            {
+                var copy = Path.Combine(Path.GetTempPath(), $"config_{Guid.NewGuid():N}.db");   // the data file alone, without its log
+                using (var from = new FileStream(file, System.IO.FileMode.Open, FileAccess.Read, FileShare.ReadWrite)) using (var to = File.Create(copy)) from.CopyTo(to);
+                try { using var read = new LiteDatabase(copy); return Rows(read).FindById(1)?["V"].AsInt32 ?? 0; }
+                finally { File.Delete(copy); }
+            }
+            for (var v = 1; v <= 20; v++)
+            {
+                Rows(db).Upsert(Row(1, v));
+                Assert.True(SigningRecord.Durable());
+                Assert.Equal(v, V());
+            }
+            var release = HoldTheLogWriter(db);
+            Rows(db).Upsert(Row(1, 21));
+            Assert.False(SigningRecord.Durable());
+            Assert.Equal(20, V());
+            release();
+            Assert.True(SigningRecord.Durable());
+            Assert.Equal(21, V());
+        }
+
+        // ── A store that can no longer be relied on ──────────────────────────────────────────────
+
+        /// <summary>The state in which a checkpoint leaves the store reading old rows cannot be reached: the page is seen.</summary>
+        [Fact]
+        public void APageNotGivenBack_KeepsTheCheckpointAway_AndTheRowsStayRight()
+        {
+            var db = DbContext.DB_DNR;
+            StoreCheckpoint.SteadyFor = TimeSpan.FromMilliseconds(100);
+            Commits(db, 50);
+            Assert.Null(StoreCheckpoint.Try(db));
+            Assert.Equal(50, Rows(db).Count());
+            for (var i = 0; i < 50; i++) Rows(db).Upsert(Row(i, 1000));
+            Assert.True(SpinWait.SpinUntil(() => LogPages(FileOf(DbContext.RSRV_DB_DNR)) >= 50, 10_000));
+            var release = HoldAWrittenPage(db);
+            Assert.Contains("still being written or read", StoreCheckpoint.Try(db));
+            Assert.Equal(50, Rows(db).Find(Query.EQ("V", 1000)).Count());
+            release();
+            Assert.Null(StoreCheckpoint.Try(db));
+            Assert.Equal(50, Rows(db).Find(Query.EQ("V", 1000)).Count());
+            Assert.False(_ended.Task.IsCompleted);
+        }
+
+        /// <summary>
+        /// Should a checkpoint meet such a page all the same, between the look and the checkpoint: the store is closed at
+        /// once, the node ends with the mark unset, and the file read again holds every row.
+        /// </summary>
+        [Theory]
+        [InlineData(false, 1)]
+        [InlineData(true, 1)]
+        public async Task AStoreThatLostTheIndexOfItsLog_IsNotReadAgain_AndTheNodeEndsWithTheMarkUnset(bool warden, int code)
+        {
+            Globals.IsWardenMonitoring = warden;                     // the warden starts it again: it restores by itself
+            var db = DbContext.DB_DNR;
+            Commits(db, 50);
+            Assert.Null(StoreCheckpoint.Try(db));
+            Assert.Equal(50, Rows(db).Count());
+            for (var i = 0; i < 50; i++) Rows(db).Upsert(Row(i, 1000));
+            StoreCheckpoint.BeforeCheckpointForTests = x => { if (ReferenceEquals(x, db)) HoldAWrittenPage(db); };
+            Assert.NotNull(StoreCheckpoint.Try(db));
+            Assert.ThrowsAny<Exception>(() => Rows(db).Count());
+            Assert.Contains("closed", StoreCheckpoint.Try(db));
+
+            Assert.Equal(code, await Ended());
+            Assert.False(MarkedCleanAtTheEnd());
+            using var again = new LiteDatabase(Path.Combine(_filesAtTheEnd, DbContext.RSRV_DB_DNR));
+            Assert.Equal(50, Rows(again).Find(Query.EQ("V", 1000)).Count());
+        }
+
+        private sealed class FailingDisk : MemoryStream
+        {
+            public bool OnFlush;
+            public override void Write(byte[] buffer, int offset, int count) { if (!OnFlush) throw new IOException("No space left on device"); }
+            public override void Flush() { if (OnFlush) throw new IOException("Input/output error"); }
+        }
+
+        /// <summary>
+        /// Commits return after the log writer died, and are lost: the node ends and stays down. A page it could not write is
+        /// seen by the timer; a flush that failed leaves no page behind, and is seen by the next checkpoint.
+        /// </summary>
+        [Theory]
+        [InlineData(false, false, 1)]
+        [InlineData(false, true, 99)]
+        [InlineData(true, true, 99)]
+        public async Task ADiskThatTakesNoWrites_EndsTheNode_AndItIsNotStartedAgainOnItsOwn(bool onFlush, bool warden, int code)
+        {
+            Globals.IsWardenMonitoring = warden;
+            var db = DbContext.DB_DNR;
+            Commits(db, 5);
+            Assert.Null(StoreCheckpoint.Try(db));
+            var queue = Get(Disk(db), "Queue");
+            var stream = queue.GetType().GetField("_stream", Any)!;
+            var disk = stream.GetValue(queue);
+            stream.SetValue(queue, new FailingDisk { OnFlush = onFlush });
+            Commits(db, 1);                                          // returns as if all were well
+            Assert.True(SpinWait.SpinUntil(() => ((Task)queue.GetType().GetField("_task", Any)!.GetValue(queue)!).IsFaulted, 10_000));
+            if (onFlush) Assert.Contains("Input/output error", StoreCheckpoint.Try(db));
+            else
+            {
+                StoreCheckpoint.WriterDeadAfter = TimeSpan.FromMilliseconds(300);
+                StoreCheckpoint.Tick();
+                Assert.False(NodeShutdown.Stopping);                 // it may only be late
+                await Task.Delay(500);
+                StoreCheckpoint.Tick();
+            }
+            Assert.Equal(code, await Ended());
+            Assert.False(MarkedCleanAtTheEnd());
+            // The process would be gone. Here the store is closed once more, by a writer that works, and asks for no second exit.
+            stream.SetValue(queue, disk);
+            queue.GetType().GetField("_task", Any)!.SetValue(queue, null);
+            queue.GetType().GetField("_running", Any)!.SetValue(queue, 0);
+        }
+
+        [Fact]
+        public async Task ANodeThatHasToRestore_OnADiskWithoutRoom_DoesNotStart()
+        {
+            await Start();
+            Globals.IsWardenMonitoring = true;
+            var rec = Settings.GetSettings()!;
+            rec.CorrectShutdown = false;
+            rec.LastShutdown = DateTime.Now.AddMinutes(-5);
+            Settings.GetSettingsDb()!.Update(rec);
+            Settings.StartRecorded = false;                          // this run has not begun yet
+            StateTreiStatusService.SetSynced(Tip);
+            StoreCheckpoint.FreeDiskBytes = _ => 1 << 20;
+            await StartupService.RunSettingChecks();
+            Assert.Equal(99, await Ended());
+            Assert.False(MarkedCleanAtTheEnd());
+        }
+
+        // ── Opening and closing ──────────────────────────────────────────────────────────────────
+
+        [Fact]
+        public void EveryStore_IsOpenedWithLiteDbsOwnCheckpointsOff()
+        {
+            Assert.True(DbContext.Stores().Count > 25);
+            Assert.All(DbContext.Stores(), x => Assert.Equal(0, x.Db.CheckpointSize));
+        }
+
+        [Fact]
+        public void AFileWithTheOldSetting_IsChangedByItsFirstOpen_AndABuildThatKnowsNothingOfItStillReadsIt()
+        {
+            var file = Path.Combine(Path.GetTempPath(), $"store_{Guid.NewGuid():N}.db");
+            try
+            {
+                using (var old = new LiteDatabase(file)) { Commits(old, 50); Assert.Equal(1000, old.CheckpointSize); }
+                var db = StoreCheckpoint.Open(file);
+                Assert.Equal(0, db.CheckpointSize);
+                Commits(db, 1500);
+                Assert.True(SpinWait.SpinUntil(() => LogPages(file) >= 1500, 30_000));      // none ran in a commit
+                db.Dispose();                                                              // as a stop without our close
+                Assert.True(LogPages(file) >= 1500);
+
+                using (var old = new LiteDatabase(file))                                   // no setting, no helper
+                {
+                    Assert.Equal(1499, Rows(old).FindById(49)["V"].AsInt32);
+                    Commits(old, 1600);
+                    old.Checkpoint();
+                    Assert.Equal(1599, Rows(old).FindById(49)["V"].AsInt32);
+                }
+                db = StoreCheckpoint.Open(file);
+                Assert.Equal(1599, Rows(db).FindById(49)["V"].AsInt32);
+                Assert.Null(StoreCheckpoint.Close("the store", db));
+            }
+            finally { File.Delete(file); File.Delete(LogOf(file)); }
+        }
+
+        [Fact]
+        public void ACloseWithAFullLog_LeavesNoLog_AndEveryRow()
+        {
+            var file = FileOf(DbContext.RSRV_DB_DNR);
+            Commits(DbContext.DB_DNR, 1500);
+            Assert.True(SpinWait.SpinUntil(() => LogPages(file) >= 1500, 30_000));
+            DbContext.CloseDB();
+            Assert.Equal(0, LogPages(file));
+            DbContext.Initialize();
+            Assert.Equal(50, Rows(DbContext.DB_DNR).Count());
+            Assert.Equal(1499, Rows(DbContext.DB_DNR).FindById(49)["V"].AsInt32);
+        }
+
+        // ── Nothing goes around it ───────────────────────────────────────────────────────────────
+
+        [Fact]
+        public void NoOtherCodeOpensAStore_OrCheckpointsOne()
+        {
+            var root = AppContext.BaseDirectory;
+            while (!Directory.Exists(Path.Combine(root, "VerifiedXCore", "Services"))) root = Path.GetDirectoryName(root)!;
+            root = Path.Combine(root, "VerifiedXCore");
+            var sep = Path.DirectorySeparatorChar;
+            var found = Directory.GetFiles(root, "*.cs", SearchOption.AllDirectories)
+                .Where(f => !f.Contains($"{sep}obj{sep}") && !f.Contains($"{sep}bin{sep}"))
+                .Where(f => Regex.IsMatch(Regex.Replace(File.ReadAllText(f), "//.*", ""),
+                    @"\.\s*Checkpoint\s*\(\s*\)|\bnew\s+(LiteDB\.)?(Engine\.)?Lite(Database|Engine|Repository)\s*\(|\.\s*CheckpointSize\b|\.\s*Rebuild\s*\(\s*\)|\bLiteDatabase\??\s+\w+\s*=\s*new\s*\(|\bPRAGMA\b"))
+                .Select(Path.GetFileName);
+            Assert.Equal(new[] { "StoreCheckpoint.cs" }, found);
+        }
+    }
+}

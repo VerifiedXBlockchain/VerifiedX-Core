@@ -82,7 +82,8 @@ namespace VerifiedXCore.Models
             return false;
         }
 
-        private static string? TryRecordStart()
+        /// <summary>One try. Null when the file holds the mark as unset, or why not.</summary>
+        internal static string? TryRecordStart()
         {
             try
             {
@@ -107,7 +108,7 @@ namespace VerifiedXCore.Models
             using var copy = new MemoryStream();
             using (var file = new FileStream(Path.Combine(GetPathUtility.GetDatabasePath(), DbContext.RSRV_DB_SETTINGS), FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
                 file.CopyTo(copy);
-            using var db = new LiteDB.LiteDatabase(copy);
+            using var db = StoreCheckpoint.OpenCopy(copy);
             return db.GetCollection<Settings>(DbContext.RSRV_SETTINGS).Query().FirstOrDefault()?.CorrectShutdown;
         }
 
