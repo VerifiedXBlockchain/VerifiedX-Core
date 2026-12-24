@@ -551,11 +551,13 @@ namespace VerifiedXCore.Bitcoin.Services
             bool CountsAsLost(string address) => sittingOut.TryGetValue(address, out var sits) && sits.Why == DkgSitsOut.StayedFull;
             int ToSpare() => attempts - run.Attempts - 1 - Math.Max(0, spare - run.Excluded.Count - sittingOut.Keys.Count(CountsAsLost));
             bool NoneToSpare() => !fewAttempts && ToSpare() <= (feeAsked ? 0 : 2);
-            // The least fee with which those that refused for want of a place, and were won with it, would have met the floor.
-            decimal? FeeThatCompletes(decimal paidAlready, bool withThoseThatNameNone = false)
+            // The least fee with which those that refused for want of a place, and were won with it, would have met the floor. Those that name
+            // none are missing, unless they are to count as won.
+            decimal? FeeThatCompletes(decimal paidAlready, bool withThoseThatAsk = false, bool withPlacesGivenAway = false)
             {
                 var outbid = feeThatWins.Where(v => v.Value > paidAlready).ToDictionary(v => v.Key, v => v.Value, StringComparer.Ordinal);
-                var count = everyone.Count(v => !outbid.ContainsKey(v.ValidatorAddress) && (gavePlaceAway.Contains(v.ValidatorAddress) || asksAgain.Contains(v.ValidatorAddress) ? withThoseThatNameNone
+                var count = everyone.Count(v => !outbid.ContainsKey(v.ValidatorAddress) && (gavePlaceAway.Contains(v.ValidatorAddress) ? withPlacesGivenAway
+                    : asksAgain.Contains(v.ValidatorAddress) ? withThoseThatAsk
                     : (!run.Excluded.ContainsKey(v.ValidatorAddress) && !CountsAsLost(v.ValidatorAddress)) || feeThatWins.ContainsKey(v.ValidatorAddress)));
                 if (ShortfallOf(count) == null) return 0M;
                 foreach (var wins in outbid.Values.OrderBy(wins => wins))
@@ -722,9 +724,10 @@ namespace VerifiedXCore.Bitcoin.Services
                     var lostPlace = outcome.LostPlace.Contains(address) && feeWinsAPlace && rekeyOf == null;
                     var says = outcome.Failed.GetValueOrDefault(address);
                     // One that is only busy once the fee counts no more says less than it did: that stands.
-                    if (!feeLapsed || says == null || !SaidNoRoom(address, says)) { gavePlaceAway.Remove(address); asksAgain.Remove(address); }
+                    var asks = feePaid && !named && says == PriorityFeeNeededFailure;
+                    if (asks || !feeLapsed || says == null || !SaidNoRoom(address, says)) { gavePlaceAway.Remove(address); asksAgain.Remove(address); }
                     if (lostPlace) gavePlaceAway.Add(address);
-                    if (feePaid && !named && says == PriorityFeeNeededFailure) asksAgain.Add(address);
+                    if (asks) asksAgain.Add(address);
                 }
                 var (paidAlready, paidWithTheFee) = outcome.FeeThatWins.Count > 0 ? (PaidAlready(), PaidWithTheFee()) : (0M, 0M);
                 // Where a fee is named, it must be one that this fee is enough for; and, for one its owner chose, that it did not pay already.
@@ -768,9 +771,11 @@ namespace VerifiedXCore.Bitcoin.Services
             if (stillWanted?.Invoke() != false && (feeThatWins.Count > 0 || gavePlaceAway.Count > 0 || asksAgain.Count > 0))
             {
                 var paidAlready = PaidAlready();
+                // Some ask for a fee without an amount, or gave the place away for one they did not name. Those that ask may cost less than what
+                // others name. Those that gave it away are counted on only where the creation needs them. Either way what the others name is the least.
                 var named = FeeThatCompletes(paidAlready);
-                // Where some gave the place away for a fee they did not name, or ask for one without an amount, what the others name is the least.
-                var enough = named ?? FeeThatCompletes(paidAlready, withThoseThatNameNone: true);
+                var withThoseThatAsk = FeeThatCompletes(paidAlready, withThoseThatAsk: true);
+                var enough = withThoseThatAsk ?? FeeThatCompletes(paidAlready, withThoseThatAsk: true, withPlacesGivenAway: true);
                 const string places = "Places cost less once fewer ceremonies run.";
                 var noneLeftForIt = !feeAsked && run.Attempts >= attempts && PaidWithTheFee() > paidAlready;     // nothing is sent of a chosen fee that is paid
                 const string noAttemptLeft = "The priority fee was not sent, as no attempt was left to run with it: a web wallet's owner signs more sessions.";
@@ -779,7 +784,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 {
                     run.PriorityFeeThatWins = enough;
                     var withinTheFee = enough <= PaidWithTheFee();
-                    run.Error += $" Validators it needs have every key ceremony place taken. By their answers, a priority fee of {(named == null ? "at least " : "")}{enough} VFX would have won it places there" +
+                    run.Error += $" Validators it needs have every key ceremony place taken. By their answers, a priority fee of {(named != enough ? "at least " : "")}{enough} VFX would have won it places there" +
                         (paidAlready > 0M ? $"; {paidAlready} VFX of it is paid and still counts. " : ". ") +
                         (enough > DkgPriorityFee.Most ? $"That is more than the {DkgPriorityFee.Most} VFX an owner can choose. {places}"
                         : withinTheFee && feeNotPaid ? couldNotBe
@@ -787,11 +792,11 @@ namespace VerifiedXCore.Bitcoin.Services
                         : $"To pay that, begin the creation again with it as the priority fee; nothing is paid above {VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.DkgPriorityFeePerPlace} VFX unless its owner chooses to. {couldNotBe}".TrimEnd());
                 }
                 // Not where the fee counts, and is only not seen yet by those that ask for it.
-                else if (named == null && enough != null && (gavePlaceAway.Count > 0 || paidAlready < VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.DkgPriorityFeePerPlace))
+                else if (enough != null && named != enough && (withThoseThatAsk == null || paidAlready < VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.DkgPriorityFeePerPlace))
                     run.Error += " Validators it needs gave its places away while it ran, to leaders that paid or hold more. " +
                         (feeNotPaid ? couldNotBe
                         : noneLeftForIt ? noAttemptLeft
-                        : paidAlready >= DkgPriorityFee.Most || (feeAsked && fee >= DkgPriorityFee.Most && gavePlaceAway.Count > 0) ? $"As much as an owner can choose was paid. {places}"
+                        : paidAlready >= DkgPriorityFee.Most || (feeAsked && fee >= DkgPriorityFee.Most && withThoseThatAsk == null) ? $"As much as an owner can choose was paid. {places}"
                         : $"A {(paidAlready > 0M ? "higher " : "")}priority fee may keep them.");
             }
             LogUtility.Log($"[FROST MPC] DKG ceremony {ceremonyId} failed after {run.Attempts} attempt(s): {run.Error}", "FrostMPCService.CoordinateDKGCeremony");

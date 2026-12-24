@@ -43,6 +43,8 @@ namespace VerifiedXCore.Tests
             public readonly HashSet<string> Silent = new(StringComparer.Ordinal);
             /// <summary>These take the start, and have no room for the ceremony minutes after it: so many times.</summary>
             public readonly Dictionary<string, int> NoRoomAfterTheStart = new(StringComparer.Ordinal);
+            /// <summary>Those of them that gave the creation's place to another.</summary>
+            public readonly HashSet<string> GivesItsPlaceAway = new(StringComparer.Ordinal);
             public readonly List<HashSet<string>> Asked = new();
             /// <summary>For each attempt: whether nobody is left out for the upload budget.</summary>
             public readonly List<bool> WholeSet = new();
@@ -116,6 +118,7 @@ namespace VerifiedXCore.Tests
                     NoRoomAfterTheStart[a]--;
                     attempt.Failed[a] = "did not provide a Round 1 commitment (it had no room left for the ceremony)";
                     attempt.Busy.Add(a);
+                    if (GivesItsPlaceAway.Contains(a) && _place.Remove(a)) attempt.LostPlace.Add(a);
                 }
                 if (attempt.Failed.Count > 0) BlocksPass(16);
                 else if (here.FirstOrDefault(Slow.Contains) is { } slow)
@@ -465,6 +468,93 @@ namespace VerifiedXCore.Tests
         {
             using var network = new Timed(20, slow: 2) { Chosen = chosen };
             network.Older.Add(network.All[0].ValidatorAddress);
+            var run = await network.Create();
+            Assert.Equal((null, 1, null), (run.Result, network.Paid, run.PriorityFeeThatWins));
+            Assert.Contains("A priority fee may keep them.", run.Error);
+        }
+
+        /// <summary>
+        /// Where one that asks for a fee again would do, the owner is not told the higher one of another that is not needed then: neither as the price,
+        /// nor as more than can be chosen.
+        /// </summary>
+        [Theory]
+        [InlineData(40, 19.01, 3, "A priority fee may keep them.")]
+        [InlineData(162, 25.01, 3, "A priority fee may keep them.")]
+        [InlineData(40, 19.01, 2, "a priority fee of at least 19.01 VFX would")] // both are needed
+        public async Task TheFeeToldInTheEnd_IsNotThatOfOneItDoesNotNeed(int n, double names, int room, string told)
+        {
+            using var network = new Timed(n, slow: 2);
+            var (full, older) = (network.All[0].ValidatorAddress, network.All[1].ValidatorAddress);
+            (network.NoRoomIn[full], network.Names[full]) = (Enumerable.Range(2, 63).ToArray(), (decimal)names);
+            network.Older.Add(older);
+            foreach (var v in network.All.Skip(2).Take(n - network.Needed - room)) network.Silent.Add(v.ValidatorAddress);
+            var run = await network.Create();
+            Assert.Equal((null, 1, room == 3 ? null : (decimal?)names), (run.Result, network.Paid, run.PriorityFeeThatWins));
+            Assert.Contains(told, run.Error);
+        }
+
+        /// <summary>
+        /// One that gave its place away is spoken of only where the creation needs it. Not where the fee counts and those it needs do not see it yet, and
+        /// not for one whose last word is that it asks for a fee, as the most was paid.
+        /// </summary>
+        [Theory]
+        [InlineData(20, false, null)]
+        [InlineData(40, false, null)]
+        [InlineData(40, true, "A priority fee may keep them.")]
+        [InlineData(162, true, "A priority fee may keep them.")]
+        public async Task OneThatGaveItsPlaceAway_IsSpokenOfOnlyWhereItIsNeeded(int n, bool lapsed, string? told)
+        {
+            using var network = new Timed(n, slow: lapsed ? 2 : 0) { Chosen = lapsed ? 20 : null };
+            var (all, spare) = (network.All.Select(v => v.ValidatorAddress).ToList(), n - network.Needed);
+            network.GivesItsPlaceAway.Add(all[0]);
+            network.NoRoomAfterTheStart[all[0]] = lapsed ? 1 : 2;
+            network.Older.UnionWith(all.Skip(1).Take(lapsed ? 5 : spare));
+            if (lapsed) network.Silent.UnionWith(all.Skip(6).Take(spare - 3));
+            else foreach (var late in network.Older) network.Behind[late] = 100;
+            var run = await network.Create(signed: lapsed ? null : 6);
+            Assert.Equal((null, 1, null), (run.Result, network.Paid, run.PriorityFeeThatWins));
+            if (told != null) Assert.Contains(told, run.Error);
+            else Assert.Equal("failed", run.Error);
+        }
+
+        /// <summary>
+        /// Of several that would do, the owner is told the least. One that asks without an amount may cost less than one that names a high fee. One that gave
+        /// the place away wants more than was paid: the fee another names is what is known to do.
+        /// </summary>
+        [Theory]
+        [InlineData(true, "a priority fee of at least 1.51 VFX would")]
+        [InlineData(false, "a priority fee of 1.51 VFX would")]
+        public async Task TheFeeToldInTheEnd_IsTheLeastOfThoseThatWouldDo(bool oneAsks, string told)
+        {
+            using var network = new Timed(20, slow: 0);
+            var all = network.All.Select(v => v.ValidatorAddress).ToList();
+            foreach (var (i, names) in oneAsks ? new[] { (0, 1.51M), (1, 19.01M) } : new[] { (0, 1.51M) }) (network.NoRoomIn[all[i]], network.Names[all[i]]) = (Enumerable.Range(2, 63).ToArray(), names);
+            if (oneAsks)
+            {
+                network.Older.Add(all[2]);  // it, and one of the two, would do
+                network.Behind[all[2]] = 100;
+                network.Silent.Add(all[3]);
+            }
+            else
+            {
+                network.GivesItsPlaceAway.Add(all[2]); // it, or the other, would do
+                network.NoRoomAfterTheStart[all[2]] = 2;
+                network.Silent.UnionWith(all.Skip(3).Take(1));
+            }
+            var run = await network.Create(signed: 8);
+            Assert.Equal((null, 1, 1.51M), (run.Result, network.Paid, run.PriorityFeeThatWins));
+            Assert.Contains(told, run.Error);
+        }
+
+        /// <summary>The last word of one that gave its place away, and asks for a fee once the most that was paid counts no more.</summary>
+        [Fact]
+        public async Task AnotherFeeIsSpokenOf_WhereOneThatGaveItsPlaceAwayAsksForItAgain()
+        {
+            using var network = new Timed(20, slow: 2) { Chosen = 20 };
+            var older = network.All[0].ValidatorAddress;
+            network.Older.Add(older);
+            network.GivesItsPlaceAway.Add(older);
+            network.NoRoomAfterTheStart[older] = 1;
             var run = await network.Create();
             Assert.Equal((null, 1, null), (run.Result, network.Paid, run.PriorityFeeThatWins));
             Assert.Contains("A priority fee may keep them.", run.Error);
