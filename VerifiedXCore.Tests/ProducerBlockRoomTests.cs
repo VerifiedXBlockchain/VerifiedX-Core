@@ -401,6 +401,7 @@ namespace VerifiedXCore.Tests
             (MempoolSizeUtility.MaxCandidatesCheckedPerBlock, MempoolSizeUtility.MaxRowsLookedAtPerBlock,
              Globals.CsReportV3RulesHeight, Globals.TokenEntryBoundHeight, Globals.RecoveryTokensNamedHeight) = _priorLanes;
             TransactionData.FullCheckRefusalForTests = null;
+            TransactionData.FullCheckingForTests = null;
             TransactionData.ProposalMilliseconds = _priorClock;
         }
 
@@ -463,11 +464,11 @@ namespace VerifiedXCore.Tests
             }, r.Vault, timestamp);
         }
 
-        /// <summary>Counts the full checks of <paramref name="of"/> that the check's own rules passed.</summary>
+        /// <summary>Counts the full checks begun of <paramref name="of"/>, whatever their outcome.</summary>
         private static Func<int> CountFullChecks(Func<Transaction, bool> of)
         {
             var count = 0;
-            TransactionData.FullCheckRefusalForTests = tx => { if (of(tx)) Interlocked.Increment(ref count); return null; };
+            TransactionData.FullCheckingForTests = tx => { if (of(tx)) Interlocked.Increment(ref count); };
             return () => count;
         }
 
@@ -667,12 +668,13 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// Pairs of a Transfer() and an Update() of one contract by its holder, which a block cannot carry together
-        /// (DropContractSiblingConflicts leaves one out), half as many as the block's full checks: they cost the rest lane alone.
+        /// Pairs of a Transfer() and an Update() of one contract by its holder, both admitted, which a block cannot carry together
+        /// (the closing passes leave such a pair out: DropContractSiblingConflicts), half as many as the block's full checks:
+        /// they cost the rest lane alone.
         /// A sender's two payments and a payment of 0.05 VFX are proposed.
         /// </summary>
         [Fact]
-        public async Task PairsTheClosingPassesLeaveOneOf_CostOnlyTheirLane()
+        public async Task PairsTheClosingPassesLeaveOut_CostOnlyTheirLane()
         {
             try
             {
@@ -686,7 +688,7 @@ namespace VerifiedXCore.Tests
                     FromAddress = from.Address, ToAddress = to ?? from.Address, Amount = 0M, Nonce = nonce, TransactionType = TransactionType.NFT_TX,
                     Data = JsonConvert.SerializeObject(new[] { call }),
                 }, from, timestamp);
-                var pairs = new List<Transaction>();
+                var pairs = new List<(Transaction Move, Transaction Update)>();
                 for (var i = 0; i < 50; i++)
                 {
                     var k = Funded(0.01M);
@@ -698,10 +700,10 @@ namespace VerifiedXCore.Tests
                     var to = AKey().Address;
                     var move = Call(k, new { Function = "Transfer()", ContractUID = uid, ToAddress = to, Data = "", Locators = "", MD5List = "" }, 0, now - 3000 + i, to);
                     var update = Call(k, new { Function = "Update()", ContractUID = uid, Data = "" }, 1, now - 2990 + i);
-                    foreach (var tx in new[] { move, update })
-                        if (await PeerTakes(tx)) pairs.Add(tx);
+                    Assert.True(await PeerTakes(move));
+                    Assert.True(await PeerTakes(update)); // both of every pair are waiting
+                    pairs.Add((move, update));
                 }
-                Assert.True(pairs.Count >= 50);
                 var payer = Funded();
                 var smallPayer = Funded();
                 var (first, second) = (Pay(payer, 0), Pay(payer, 1));
@@ -710,6 +712,8 @@ namespace VerifiedXCore.Tests
                     FromAddress = smallPayer.Address, ToAddress = AKey().Address, Amount = (0.05M).ToNormalizeDecimal(), Nonce = 0, TransactionType = TransactionType.TX,
                 }, smallPayer);
                 foreach (var p in new[] { first, second, small }) Assert.True(await PeerTakes(p));
+                var checkedInFull = new HashSet<string>();
+                TransactionData.FullCheckingForTests = tx => checkedInFull.Add(tx.Hash);
 
                 var block = await CraftAndRelay();
 
@@ -717,6 +721,10 @@ namespace VerifiedXCore.Tests
                 Assert.Contains(first.Hash, hashes);
                 Assert.Contains(second.Hash, hashes);
                 Assert.Contains(small.Hash, hashes);
+                Assert.All(pairs, p => Assert.False(hashes.Contains(p.Move.Hash) && hashes.Contains(p.Update.Hash))); // never both
+                // Pairs both of which were checked in full and approved, and which the closing passes then left out, waiting.
+                Assert.Contains(pairs, p => checkedInFull.Contains(p.Move.Hash) && checkedInFull.Contains(p.Update.Hash) && !hashes.Contains(p.Move.Hash) && !hashes.Contains(p.Update.Hash)
+                    && TransactionData.GetPool().Exists(x => x.Hash == p.Move.Hash) && TransactionData.GetPool().Exists(x => x.Hash == p.Update.Hash));
             }
             finally { RestoreLanes(); }
         }
@@ -829,6 +837,39 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(sizes.Length + 1, block.Transactions.Count(t => t.TransactionType == TransactionType.RESERVE));
             }
             finally { RestoreLanes(); }
+        }
+
+        /// <summary>
+        /// Recover()s of ten reserves enter through the hub while live, then pass their ten minutes waiting in the pool. The
+        /// producer's block carries the owner's live Recover() and none of them, and removes them; a peer takes and applies the
+        /// block completely. The state it applies: the owner's reserve is swept to its recovery address, less the fee, and each
+        /// of the ten reserves, and its recovery address, holds what it held.
+        /// </summary>
+        [Fact]
+        public async Task RecoversAdmittedLive_ThenExpiredInThePool_AreLeftOutOfTheBlock_AndTheAppliedBalancesAreTheirOwn()
+        {
+            await Start();
+            var now = Now;
+            var expiring = Enumerable.Range(0, 10).Select(_ => AReserve(5M)).ToList();
+            var late = expiring.Select(r => Recover(r, signedAt: now - 597)).ToList(); // three seconds left
+            foreach (var tx in late) Assert.True(await PeerTakes(tx));
+            await Task.Delay(4_000); // their ten minutes pass in the pool
+            var owner = AReserve(7M);
+            var owners = Recover(owner);
+            Assert.True(await PeerTakes(owners));
+            decimal BalanceOf(string address) => StateData.GetSpecificAccountStateTrei(address)?.Balance ?? 0M;
+            var before = expiring.ToDictionary(r => r.Address, r => (Reserve: BalanceOf(r.Address), Recovery: BalanceOf(r.Recovery.Address)));
+
+            var block = await CraftAndRelay();
+
+            var hashes = block.Transactions.Select(t => t.Hash).ToHashSet();
+            Assert.Contains(owners.Hash, hashes);
+            Assert.DoesNotContain(late, t => hashes.Contains(t.Hash));
+            Assert.All(late, t => Assert.False(TransactionData.GetPool().Exists(x => x.Hash == t.Hash)));
+            Assert.NotEqual(true, StateTreiStatusService.GetStatus()?.IncompleteApply); // applied whole
+            Assert.Equal(0M, BalanceOf(owner.Address));
+            Assert.Equal(7M - owners.Fee, BalanceOf(owner.Recovery.Address));
+            Assert.All(expiring, r => Assert.Equal(before[r.Address], (BalanceOf(r.Address), BalanceOf(r.Recovery.Address))));
         }
     }
 }

@@ -215,5 +215,130 @@ namespace VerifiedXCore.Tests
                 MempoolEvictionUtility.InvalidateAdmissionStats();
             }
         }
+
+        // ── The largest text an honest node writes, of each kind ────────────────────────────────────────────────────────
+
+        private static readonly Lazy<List<V>> FiveHundredTwelve = new(() => Enumerable.Range(0, 512).Select(_ => NewKey()).ToList());
+        private static string Signed(V k, string over = "x") => VerifiedXCore.Services.SignatureService.CreateSignature(over, k.Key, k.Pub);
+
+        /// <summary>Other lanes full to the corners, beside <paramref name="rows"/>: what the producer takes if every row is valid.</summary>
+        private static List<VfxTx> WithFullLanes(params VfxTx[] rows)
+        {
+            VfxTx Row(string from, TransactionType type, string? data, int size)
+            {
+                var tx = new VfxTx { FromAddress = from, ToAddress = "R", TransactionType = type, TransactionRating = TransactionRating.A, Timestamp = 2, Hash = Guid.NewGuid().ToString("N"), Signature = "", Data = data };
+                tx.Signature = new string('s', Math.Max(0, size - (int)MempoolSizeUtility.CandidateBytes(tx)));
+                return tx;
+            }
+            var pool = rows.Select(r => { r.TransactionRating = TransactionRating.A; return r; }).ToList();
+            for (var i = 0; i < 1200; i++) pool.Add(Row("P" + i, TransactionType.TX, null, 1_000));
+            for (var i = 0; i < 600; i++) pool.Add(Row("C" + i, TransactionType.NFT_TX, "[{\"Function\":\"Update()\",\"ContractUID\":\"" + i + ":1\"}]", 1_000));
+            return new MempoolSizeUtility.BlockCut(pool, "h").First();
+        }
+
+        /// <summary>
+        /// The largest text of each attestation kind an honest node writes, made by the product's own writer at 512 participants
+        /// with the longest addresses and signatures: within its kind's most size and form (BtcAttestTxValidator.FormRefusal, what
+        /// a mempool and a proposal hold it to), and taken into a block beside full lanes. A re-key of 512 participants with
+        /// possession terms is also taken beside a report of nearly 512 KB. (Their signatures are made over another text, so
+        /// the kinds' own rules, unchanged here, are not run.)
+        /// </summary>
+        [Fact]
+        public void TheLargestHonestTextOfEachKind_IsWithinItsMostSize_AndFitsABlock()
+        {
+            var keys = FiveHundredTwelve.Value;
+            var height = (Globals.LastBlock?.Height ?? 0) + 1;
+            VfxTx Of(TransactionType type, string data) => BtcAttestTxValidator.Create(type, data);
+            void Holds(VfxTx tx, int atLeast)
+            {
+                Assert.True(tx.Data.Length >= atLeast, $"{tx.TransactionType}: {tx.Data.Length}");
+                Assert.Null(BtcAttestTxValidator.FormRefusal(tx, height));
+            }
+
+            // A burn attestation signed by 512 seats, every field at its longest.
+            var burn = Of(TransactionType.VBTC_V2_BURN_ATTESTATION, BurnAttestations.ToData(new BurnAttestations.Claim
+            {
+                BurnHash = "0x" + new string('a', 64), BurnType = BurnAttestations.BtcExit, AmountSats = 2_100_000_000_000_000, Destination = "bc1p" + new string('q', 86),
+                Burner = "0x" + new string('c', 40), MinPayoutSats = 2_100_000_000_000_000, BaseBlockNumber = 99_999_999,
+            }, 9_999_999, keys.Select(k => new BurnAttestations.SeatSignature { Signer = k.Address, Signature = Signed(k) })));
+            Holds(burn, 120_000);
+
+            // A re-key of 512 participants with possession terms (an S3C vault's move).
+            var proof = VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.BuildProof(Guid.NewGuid().ToString("N") + ":1790600001", new string('a', 64), "bc1p" + new string('q', 58), keys[0].Address,
+                512 * 67 / 100 + 1, keys.Select(k => k.Address), keys.Select(k => new VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.Attestation { ValidatorAddress = k.Address, Signature = Signed(k) }),
+                new string('d', 64), keys.ToDictionary(k => k.Address, k => new VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.Round1Proof { ConstantTerm = new string('a', 66), PossessionSignature = new string('b', 128) }));
+            var rekey = Of(TransactionType.VBTC_V2_VAULT_REKEY, new BtcRekey { ContractUID = Guid.NewGuid().ToString("N") + ":1790600001", DKGProof = proof }.ToCanonicalJson());
+            Holds(rekey, 380_000);
+
+            // A booking signed by all 512 holders, of a request near a transaction's 30 KB, drawing on 215 vaults.
+            var requester = keys[0];
+            var request = new VfxTx { FromAddress = requester.Address, ToAddress = requester.Address, Amount = 0M, Nonce = 0, TransactionType = TransactionType.VBTC_V2_WITHDRAWAL_REQUEST, Timestamp = TimeUtil.GetTime(),
+                Data = JsonConvert.SerializeObject(new { Function = "VBTCWithdrawalRequest()", BTCAddress = "bc1p" + new string('q', 58), Inputs = Enumerable.Range(0, 215).Select(_ => new { SCUID = Guid.NewGuid().ToString("N") + ":1790600001", Amount = 0.01234567M, Signature = "" }), FeeRate = 10, UniqueId = Guid.NewGuid().ToString("N") }) };
+            request.Build();
+            request.Signature = Signed(requester, request.Hash);
+            var booking = BtcPaymentBooking.Create(request, Guid.NewGuid().ToString("N") + ":1790600001", new string('e', 64),
+                keys.Select(k => new BtcPaymentBooking.Attestation { ValidatorAddress = k.Address, Signature = Signed(k) }));
+            Holds(booking, 150_000);
+
+            // Finality votes: as many as the votes' reader takes in one transaction.
+            var received = new List<FinalityVotePool.Received>();
+            foreach (var (k, i) in keys.Select((k, i) => (k, i)))
+            {
+                var vote = new FinalityVote { ChainId = "mainnet:" + new string('9', 40), SourceEpoch = 999_999_998, SourceHash = new string('a', 64), TargetEpoch = 999_999_999, TargetHash = new string('b', 64), TargetCommitment = new string('c', 64), Voter = k.Address };
+                var next = received.Append(new FinalityVotePool.Received(vote, Signed(k, vote.Text))).ToList();
+                if (next.Count > Globals.FinalityVotesPerTx || Finality.ToData(next).Length > Globals.FinalityTxMaxChars) break;
+                received = next;
+            }
+            var votes = Of(TransactionType.FINALITY_VOTES, Finality.ToData(received));
+            Assert.NotNull(Finality.Parse(votes.Data, height));
+            Holds(votes, Globals.FinalityTxMaxChars / 2);
+
+            // An exit control at its longest.
+            var control = Of(TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL, BtcWithdrawals.ExitControlData(new ExitControl("0x" + new string('a', 64), "FeeRate", long.MaxValue, "0x" + new string('f', 130))));
+            Holds(control, 200);
+
+            foreach (var tx in new[] { burn, rekey, booking, votes, control })
+                Assert.Contains(WithFullLanes(tx), t => t.Hash == tx.Hash);
+            // A re-key beside a report of nearly 512 KB: both are taken before the lanes' parts.
+            var report = BtcAttestTxValidator.Create(TransactionType.VBTC_V2_BTC_REPORT, "{\"Pad\":\"" + new string('r', 520_000) + "\"}");
+            var beside = WithFullLanes(report, rekey);
+            Assert.Contains(beside, t => t.Hash == report.Hash);
+            Assert.Contains(beside, t => t.Hash == rekey.Hash);
+        }
+
+        /// <summary>
+        /// The largest Recover() an honest wallet writes, naming 100 tokens to take and 100 to leave, each id at its longest, is
+        /// within the most a mempool and a proposal take of one; the same with an extra field is not.
+        /// </summary>
+        [Fact]
+        public void TheLargestHonestRecover_IsWithinItsMostSize()
+        {
+            var reserve = NewKey();
+            string Id(int i) => (i.ToString("x") + new string('a', 128)).Substring(0, 128);
+            object Data(bool padded) => padded
+                ? new { Function = "Recover()", RecoveryAddress = reserve.Address, RecoverySigScript = Signed(reserve), SignatureTime = TimeUtil.GetTime(), Tokens = new { Take = Enumerable.Range(0, 100).Select(Id), Leave = Enumerable.Range(100, 100).Select(Id) }, Pad = new string('p', 8_000) }
+                : new { Function = "Recover()", RecoveryAddress = reserve.Address, RecoverySigScript = Signed(reserve), SignatureTime = TimeUtil.GetTime(), Tokens = new { Take = Enumerable.Range(0, 100).Select(Id), Leave = Enumerable.Range(100, 100).Select(Id) } };
+            VfxTx Recover(bool padded) => new() { FromAddress = "xRBX" + reserve.Address[1..], ToAddress = "Reserve_Base", TransactionType = TransactionType.RESERVE, Data = JsonConvert.SerializeObject(Data(padded)) };
+            Assert.True(Recover(false).Data.Length > 25_000);
+            Assert.Null(SameBlockDebitGuard.RecoverOverItsSize(Recover(false)));
+            Assert.NotNull(SameBlockDebitGuard.RecoverOverItsSize(Recover(true)));
+        }
+
+        /// <summary>
+        /// A burn attestation may carry an entry of a slashed seat, whose signature a block never reads (BurnAttestations.Refusal):
+        /// a mempool and a proposal hold that signature to its one spelling too, so it cannot carry any text.
+        /// </summary>
+        [Fact]
+        public async Task ASlashedSeatsSignature_IsHeldToItsOneSpellingToo()
+        {
+            await Start();
+            SeatTheCommittee();
+            using var seats = new SeatsInForce(Signers, rolesHeight: Tip + 1);
+            var claim = new BurnAttestations.Claim { BurnHash = NewBurn(), BurnType = BurnAttestations.BtcExit, AmountSats = 400_000, Destination = BtcDest, Burner = SeatBurner };
+            var written = BurnAttestations.Parse(Attested(claim, Signers.Take(3)).Data, Tip + 1)!;
+            var withSlashed = written.Signatures.Append(new BurnAttestations.SeatSignature { Signer = Signers[3].Address, Signature = new string('x', 4_000) }).ToList();
+            var tx = BtcAttestTxValidator.Create(TransactionType.VBTC_V2_BURN_ATTESTATION, BurnAttestations.ToData(written.Claim, written.Epoch, withSlashed));
+            Assert.NotNull(BtcAttestTxValidator.FormRefusal(tx, Tip + 1));
+        }
     }
 }

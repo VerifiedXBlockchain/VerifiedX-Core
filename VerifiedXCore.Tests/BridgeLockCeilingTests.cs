@@ -398,13 +398,19 @@ namespace VerifiedXCore.Tests
                 payment.TransactionRating = TransactionRating.A;
                 TransactionData.GetPool().InsertSafe(payment);
 
+                var checkedInFull = new List<string>();
+                TransactionData.FullCheckingForTests = tx => checkedInFull.Add(tx.Hash);
                 var proposed = await TransactionData.ProcessTxPool();
 
                 Assert.Single(proposed, x => x.TransactionType == TransactionType.VBTC_V2_BRIDGE_LOCK);
                 Assert.Contains(proposed, x => x.Hash == payment.Hash);
+                // One lock and the payment checked in full: the other locks of the id and the broke payments used no check.
+                Assert.Equal(1, checkedInFull.Count(h => locks.Any(l => l.Hash == h)));
+                Assert.Equal(2, checkedInFull.Count);
             }
             finally
             {
+                TransactionData.FullCheckingForTests = null;
                 (Globals.BridgeLockIdClaimHeight, MempoolSizeUtility.MaxCandidatesCheckedPerBlock) = prior;
             }
         }

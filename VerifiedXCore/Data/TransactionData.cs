@@ -847,8 +847,11 @@ namespace VerifiedXCore.Data
         /// </summary>
         internal static Func<Transaction, string?>? FullCheckRefusalForTests;
 
-        /// <summary>Test seam: runs as the producer's precheck of each candidate begins (an exception from it is the precheck's).</summary>
+        /// <summary>Test seam: runs as the producer's precheck judges whether a candidate can still be valid (an exception from it is the precheck's).</summary>
         internal static Action<Transaction>? PrecheckingForTests;
+
+        /// <summary>Test seam: runs as the producer's full check of each candidate begins, before anything of it is judged.</summary>
+        internal static Action<Transaction>? FullCheckingForTests;
 
         /// <summary>Transactions a pool pass left for a later block because the block's contract read allowance was spent (tests).</summary>
         internal static long LeftForReadsForTests => Interlocked.Read(ref _leftForReadsForTests);
@@ -991,7 +994,6 @@ namespace VerifiedXCore.Data
             // can still be valid is left to its full check: the lane goes on with full checks, never stops with time left.
             ProposalPrecheck.Verdict Precheck(Transaction tx, bool judgeDeath)
             {
-                PrecheckingForTests?.Invoke(tx);
                 // One already in a block queued above the tip is left alone, as the loop leaves it.
                 if (queuedMempoolTxList.Exists(q => q.Hash == tx.Hash))
                     return ProposalPrecheck.Verdict.Waits;
@@ -1001,6 +1003,8 @@ namespace VerifiedXCore.Data
                     lastDeadReason = known; // found dead at this tip already, by an earlier proposal
                     return ProposalPrecheck.Verdict.Dead;
                 }
+                if (judgeDeath)
+                    PrecheckingForTests?.Invoke(tx);
                 if (judgeDeath && precheck.DeadReason(tx, facts) is { } dead)
                 {
                     facts.Dead(dead);
@@ -1254,6 +1258,7 @@ namespace VerifiedXCore.Data
             {
                 foreach (var tx in Candidates())
                 {
+                    FullCheckingForTests?.Invoke(tx);
                     try
                     {
                         var txExist = approvedMemPoolList.Exists(x => x.Hash == tx.Hash);

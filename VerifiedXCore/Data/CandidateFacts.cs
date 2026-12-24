@@ -43,6 +43,7 @@ namespace VerifiedXCore.Data
 
         private CandidateFacts(Transaction tx, long height)
         {
+            System.Threading.Interlocked.Increment(ref _readsForTests);
             ReadAt = height;
             Clock = Safe(() => ClockRules.ReadClockFacts(tx), new ClockRules.ClockFacts(null, null, null, null, null, null, false));
             Groups = MempoolSizeUtility.GroupsOf(tx, height);
@@ -103,6 +104,9 @@ namespace VerifiedXCore.Data
         }
 
         internal static int CountForTests => ByHash.Count;
+        /// <summary>How many times a row's text was read (tests).</summary>
+        internal static long ReadsForTests => System.Threading.Interlocked.Read(ref _readsForTests);
+        private static long _readsForTests;
         internal static void ForgetAllForTests() => ByHash.Clear();
     }
 }

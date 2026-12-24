@@ -267,25 +267,30 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// A proposal's clock that moves only while dead candidates are removed from the pool and while candidates are checked in
-        /// full, 25 ms each, as on a slow machine: prechecks themselves cost next to nothing.
+        /// A proposal's clock as on a slow machine: a precheck that judges whether a candidate can still be valid costs
+        /// <paramref name="precheckMs"/>, removing a candidate from the pool <paramref name="removalMs"/>, and a full check that
+        /// passes <paramref name="fullCheckMs"/>.
         /// </summary>
-        private static IDisposable SlowRemovalsAndChecks()
+        private static IDisposable SlowRemovalsAndChecks(long precheckMs = 5, long fullCheckMs = 25, long removalMs = 25)
         {
-            var (priorClock, priorRemoved, priorRefusal) = (TransactionData.ProposalMilliseconds, MempoolEvictionUtility.NoteRemovedForTests, TransactionData.FullCheckRefusalForTests);
+            var (priorClock, priorRemoved, priorRefusal, priorPrecheck) = (TransactionData.ProposalMilliseconds, MempoolEvictionUtility.NoteRemovedForTests, TransactionData.FullCheckRefusalForTests, TransactionData.PrecheckingForTests);
             long clock = 0;
             TransactionData.ProposalMilliseconds = () => Interlocked.Read(ref clock);
-            MempoolEvictionUtility.NoteRemovedForTests = () => Interlocked.Add(ref clock, 25);
-            TransactionData.FullCheckRefusalForTests = _ => { Interlocked.Add(ref clock, 25); return null; };
-            return new Restore(() => (TransactionData.ProposalMilliseconds, MempoolEvictionUtility.NoteRemovedForTests, TransactionData.FullCheckRefusalForTests) = (priorClock, priorRemoved, priorRefusal));
+            MempoolEvictionUtility.NoteRemovedForTests = () => Interlocked.Add(ref clock, removalMs);
+            TransactionData.FullCheckRefusalForTests = _ => { Interlocked.Add(ref clock, fullCheckMs); return null; };
+            TransactionData.PrecheckingForTests = _ => Interlocked.Add(ref clock, precheckMs);
+            return new Restore(() => (TransactionData.ProposalMilliseconds, MempoolEvictionUtility.NoteRemovedForTests, TransactionData.FullCheckRefusalForTests, TransactionData.PrecheckingForTests) = (priorClock, priorRemoved, priorRefusal, priorPrecheck));
         }
+
+        private static List<string> LaneOrder(MempoolSizeUtility.Lane lane) =>
+            new MempoolSizeUtility.BlockCut(TransactionData.GetPool().FindAll().ToList(), Globals.LastBlock?.Hash).Order(lane).Select(t => t.Hash).ToList();
 
         private sealed class Restore : IDisposable { private readonly Action _undo; public Restore(Action undo) => _undo = undo; public void Dispose() => _undo(); }
 
         /// <summary>
-        /// Payments past their hour, more than a lane's time can remove, sort before the payments that can be taken. Removing
-        /// the dead takes at most half of the lane's time, after its candidates had their turns, so the live payments are
-        /// checked and proposed; the dead ones the time does not reach stay for a later proposal.
+        /// Payments past their hour sort before the payments that can be taken (the lane's order is asserted), more than half the
+        /// lane's time can precheck at 5 ms each. Once prechecks took that half, the next candidates go to their full checks, so
+        /// the live payments are checked and proposed. Removal has its own allowance at the end; what it does not reach waits.
         /// </summary>
         [Fact]
         public async Task DeadPaymentsAhead_DoNotTakeTheTimeOfTheLivePayments()
@@ -297,16 +302,18 @@ namespace VerifiedXCore.Tests
             MempoolEvictionUtility.InvalidateAdmissionStats();
             var payments = Enumerable.Range(0, 5).Select(i => OtherSend(i)).ToList();
             foreach (var p in payments) Assert.True(await PeerTakes(p));
+            var order = LaneOrder(MempoolSizeUtility.Lane.Payments);
+            Assert.True(dead.Max(d => order.IndexOf(d.Hash)) < payments.Min(p => order.IndexOf(p.Hash)), "the dead come first");
 
             var chosen = await TransactionData.ProcessTxPool();
 
             Assert.Equal(payments.Select(p => p.Hash).OrderBy(h => h, StringComparer.Ordinal), chosen.Select(x => x.Hash).OrderBy(h => h, StringComparer.Ordinal));
-            Assert.InRange(dead.Count(InPool), 1, dead.Count - 1); // some removed, the rest wait
+            Assert.InRange(dead.Count(InPool), 0, dead.Count - 1); // removed, or waiting for a later proposal
         }
 
         /// <summary>
-        /// Recover()s past their time, more than the priority lane's time can remove, sort before the owner's live one: it is
-        /// still checked and proposed.
+        /// Recover()s past their time, more than half the priority lane's time can precheck at 5 ms each, sort before the owner's
+        /// live one (the lane's order is asserted): it is still checked and proposed.
         /// </summary>
         [Fact]
         public async Task ExpiredRecoversAhead_DoNotTakeTheTimeOfALiveOne()
@@ -316,13 +323,23 @@ namespace VerifiedXCore.Tests
             var expired = Enumerable.Range(0, 300).Select(i => Recover(NewReserve(), 0, signedAt: now - 700, timestamp: now - 3000 + i)).ToList();
             foreach (var tx in expired) Pooled(tx);
             MempoolEvictionUtility.InvalidateAdmissionStats();
-            var owners = Recover(_owner, 0);
+            // A live one whose reserve the hash places late too: it comes after most of the expired ones in the lane's order.
+            Transaction owners;
+            do
+            {
+                owners = Recover(NewReserve(), 0);
+                owners.TransactionRating = TransactionRating.A;
+            }
+            while (new MempoolSizeUtility.BlockCut(TransactionData.GetPool().FindAll().Append(owners).ToList(), Globals.LastBlock?.Hash)
+                .Order(MempoolSizeUtility.Lane.Priority).ToList().IndexOf(owners) < expired.Count * 3 / 4);
             Assert.True(await PeerTakes(owners));
+            var order = LaneOrder(MempoolSizeUtility.Lane.Priority);
+            Assert.True(order.IndexOf(owners.Hash) > expired.Count / 2, "the live one comes after most of the expired ones");
 
             var chosen = await TransactionData.ProcessTxPool();
 
             Assert.Equal(new[] { owners.Hash }, chosen.Select(x => x.Hash));
-            Assert.InRange(expired.Count(InPool), 1, expired.Count - 1);
+            Assert.InRange(expired.Count(InPool), 0, expired.Count - 1);
         }
 
         /// <summary>
@@ -372,6 +389,183 @@ namespace VerifiedXCore.Tests
                     if (pool == waiting) secondPlaces.Add(lane[1].Hash);
                 }
             Assert.True(secondPlaces.Count > 1);
+        }
+
+        // ── The producer's rules, each with a test that fails without it ───────────────────────────────────────────────
+
+        /// <summary>
+        /// A row's text is read once, when the mempool takes it (CandidateFacts): three proposals over the same pool read it no
+        /// more, whatever its Data holds.
+        /// </summary>
+        [Fact]
+        public async Task ARowsText_IsReadOnceByTheMempool_NotByEachProposal()
+        {
+            var now = TimeUtil.GetTime();
+            var rows = Enumerable.Range(0, 20).Select(i => Paying(Funded(), now - 100 + i, 20_000)).ToList();
+            var before = CandidateFacts.ReadsForTests;
+            foreach (var tx in rows) Assert.True(await PeerTakes(tx));
+            var admitted = CandidateFacts.ReadsForTests - before;
+            Assert.InRange(admitted, rows.Count, rows.Count); // one read each, at admission
+            for (var i = 0; i < 3; i++) await TransactionData.ProcessTxPool();
+            Assert.Equal(before + admitted, CandidateFacts.ReadsForTests);
+        }
+
+        /// <summary>
+        /// Payments of senders who can no longer pay sort first, more than half the payments lane's time can precheck at 25 ms
+        /// each. The lane does not stop when that half is used: the candidates that follow go to their full checks, and the
+        /// payment behind them is proposed.
+        /// </summary>
+        [Fact]
+        public async Task ALaneWhosePrechecksTookHalfItsTime_GoesOnWithFullChecks()
+        {
+            using var slow = SlowRemovalsAndChecks(precheckMs: 25, fullCheckMs: 1, removalMs: 1);
+            var now = TimeUtil.GetTime();
+            var broke = Enumerable.Range(0, 300).Select(i => Paying(Funded(10M), now - 500 + i)).ToList();
+            foreach (var tx in broke) Pooled(tx);
+            foreach (var tx in broke)
+            {
+                var row = StateData.GetSpecificAccountStateTrei(tx.FromAddress)!;
+                row.Balance = 0.0001M; // spent elsewhere since
+                StateData.GetAccountStateTrei().UpdateSafe(row);
+            }
+            MempoolEvictionUtility.InvalidateAdmissionStats();
+            var payment = OtherSend(0);
+            Assert.True(await PeerTakes(payment));
+
+            var fullChecks = 0;
+            TransactionData.FullCheckingForTests = _ => fullChecks++;
+            var chosen = await TransactionData.ProcessTxPool();
+            TransactionData.FullCheckingForTests = null;
+
+            Assert.Contains(chosen, x => x.Hash == payment.Hash);
+            Assert.True(fullChecks > 1, "the broke ones that followed were checked in full");
+        }
+
+        /// <summary>
+        /// Removing dead candidates has an allowance of its own at the end of the proposal: with every full check taking the whole
+        /// time, at least MinRemovalsPerBlock dead ones still leave the pool. A second proposal at the same tip does not judge
+        /// them again (their verdict is kept with their facts).
+        /// </summary>
+        [Fact]
+        public async Task DeadRowsGoDownInEveryProposal_AndTheirVerdictIsKeptWhileTheTipStands()
+        {
+            using var slow = SlowRemovalsAndChecks(precheckMs: 1, fullCheckMs: MempoolSizeUtility.ProposalTimeMs);
+            var now = TimeUtil.GetTime();
+            var dead = Enumerable.Range(0, 400).Select(i => Paying(Funded(), now - Globals.MaxTxAgeSeconds - 600 + i)).ToList();
+            foreach (var tx in dead) Pooled(tx);
+            MempoolEvictionUtility.InvalidateAdmissionStats();
+            var payments = Enumerable.Range(0, 3).Select(i => OtherSend(i)).ToList();
+            foreach (var p in payments) Assert.True(await PeerTakes(p));
+            var prechecked = new HashSet<string>();
+            var priorSeam = TransactionData.PrecheckingForTests;
+            TransactionData.PrecheckingForTests = tx => { priorSeam?.Invoke(tx); prechecked.Add(tx.Hash); };
+
+            await TransactionData.ProcessTxPool();
+
+            var left = dead.Count(InPool);
+            Assert.InRange(left, 0, dead.Count - MempoolSizeUtility.MinRemovalsPerBlock);
+            prechecked.Clear();
+            await TransactionData.ProcessTxPool(); // the same tip
+            Assert.DoesNotContain(dead.Where(InPool), d => prechecked.Contains(d.Hash));
+            Assert.True(dead.Count(InPool) < left || left == 0);
+        }
+
+        /// <summary>
+        /// A payment whose Data a block reads as Mint() of a contract a waiting call names goes behind the payments lane's others
+        /// from the start, older as it is; so does a row a proposal found waiting.
+        /// </summary>
+        [Fact]
+        public void ARowThatWaits_GoesBehindItsLanesOthers()
+        {
+            var prior = Globals.TypeDefinedFieldsHeight;
+            Globals.TypeDefinedFieldsHeight = long.MaxValue;
+            try
+            {
+                var now = TimeUtil.GetTime();
+                var call = TokenCall(Funded(), "mm:1", "xSomeone", now - 500, TransactionType.NFT_TX, "Transfer()", asArray: true);
+                var naming = Paying(Funded(), now - 400);
+                naming.Data = JsonConvert.SerializeObject(new[] { new { Function = "Mint()", ContractUID = "mm:1" } });
+                var waited = Paying(Funded(), now - 300);
+                var ordinary = Enumerable.Range(0, 3).Select(i => Paying(Funded(), now - 200 + i)).ToList();
+                var rows = new List<Transaction> { call, naming, waited };
+                rows.AddRange(ordinary);
+                foreach (var r in rows) r.TransactionRating = TransactionRating.A;
+                CandidateFacts.Of(waited).WaitedAt = "an earlier tip";
+
+                var order = new MempoolSizeUtility.BlockCut(rows, "h").Order(MempoolSizeUtility.Lane.Payments).Select(t => t.Hash).ToList();
+
+                Assert.Equal(ordinary.Select(o => o.Hash), order.Take(ordinary.Count));
+                Assert.Equal(new[] { naming.Hash, waited.Hash }.OrderBy(h => h), order.Skip(ordinary.Count).OrderBy(h => h));
+            }
+            finally { Globals.TypeDefinedFieldsHeight = prior; }
+        }
+
+        /// <summary>
+        /// Finality votes, burn attestations and exit controls come before the Recover()s in the priority lane, within a part of
+        /// their own: behind 300 Recover()s and full lanes, a block has room for them.
+        /// </summary>
+        [Fact]
+        public void VotesBurnAttestationsAndExitControls_ComeBeforeTheRecovers()
+        {
+            Transaction Row(string from, TransactionType type, string data, int size, long at)
+            {
+                var tx = new Transaction { FromAddress = from, ToAddress = "R", TransactionType = type, TransactionRating = TransactionRating.A, Timestamp = at, Hash = Guid.NewGuid().ToString("N"), Signature = "", Data = data };
+                tx.Signature = new string('s', Math.Max(0, size - (int)MempoolSizeUtility.CandidateBytes(tx)));
+                return tx;
+            }
+            var rows = new List<Transaction>();
+            for (var i = 0; i < 300; i++) rows.Add(Row("xRBX" + i, TransactionType.RESERVE, "{\"Function\":\"Recover()\"}", 1_000, 1));
+            for (var i = 0; i < 1200; i++) rows.Add(Row("P" + i, TransactionType.TX, "", 1_000, 2));
+            for (var i = 0; i < 600; i++) rows.Add(Row("C" + i, TransactionType.NFT_TX, "[{\"Function\":\"Update()\",\"ContractUID\":\"" + i + ":1\"}]", 1_000, 2));
+            var ahead = new[] { TransactionType.FINALITY_VOTES, TransactionType.VBTC_V2_BURN_ATTESTATION, TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL }
+                .Select(t => Row(VerifiedXCore.Bitcoin.Attestation.BtcAttestRules.SystemAddress, t, "{}", 2_100, 5)).ToList();
+            rows.AddRange(ahead);
+
+            var cut = new MempoolSizeUtility.BlockCut(rows, "h");
+            var lane = cut.Order(MempoolSizeUtility.Lane.Priority).ToList();
+
+            Assert.All(ahead, a => Assert.True(lane.IndexOf(a) < lane.FindIndex(t => t.TransactionType == TransactionType.RESERVE)));
+            var first = cut.First();
+            Assert.All(ahead, a => Assert.Contains(a, first));
+        }
+
+        /// <summary>
+        /// A payment whose sender can no longer pay is found dead in the pass and counts for nobody, in both orders: a later
+        /// payment of the same sender it can still afford is not deleted for being counted beside it. Balance 5: the dead one
+        /// costs 6, the live one 3. Dead first: the live one is proposed. Live first: it waits (counted beside the dead one not yet
+        /// found), and the next proposal takes it.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task APaymentStillAffordable_IsNotDeletedForADeadOneOfItsSender(bool deadFirst)
+        {
+            var now = TimeUtil.GetTime();
+            var sender = Funded(10M);
+            Transaction Pay(decimal amount, long at)
+            {
+                var tx = new Transaction { FromAddress = sender.Address, ToAddress = AccountData.GetHumanAddress(NewKey().Pub), Amount = amount.ToNormalizeDecimal(), Nonce = 0, TransactionType = TransactionType.TX, Timestamp = at };
+                tx.Fee = FeeCalcService.CalculateTXFee(tx);
+                tx.Build();
+                tx.Signature = SignatureService.CreateSignature(tx.Hash, sender.Key, sender.Pub);
+                return tx;
+            }
+            var dead = Pay(6M, deadFirst ? now - 200 : now - 100);
+            var live = Pay(3M, deadFirst ? now - 100 : now - 200);
+            Assert.True(await PeerTakes(dead));
+            Assert.True(await PeerTakes(live));
+            var row = StateData.GetSpecificAccountStateTrei(sender.Address)!;
+            row.Balance = 5M; // a confirmed debit elsewhere
+            StateData.GetAccountStateTrei().UpdateSafe(row);
+
+            var first = await TransactionData.ProcessTxPool();
+
+            Assert.DoesNotContain(first, x => x.Hash == dead.Hash);
+            Assert.True(InPool(live)); // never deleted
+            if (deadFirst)
+                Assert.Contains(first, x => x.Hash == live.Hash);
+            else
+                Assert.Contains(await TransactionData.ProcessTxPool(), x => x.Hash == live.Hash);
         }
 
         /// <summary>
