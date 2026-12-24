@@ -554,6 +554,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             OpenPinBudget(vfxHeight, db); // first: every try of this block counts against it
             try
             {
+                NoteHeldVaults(vfxHeight, db); // from Globals.WithdrawalMatchBudgetHeight, before any try of this block
                 NoteCoins(vfxHeight, db); // from Globals.CoinsInValueOrderHeight, before any try of this block chooses from them
                 var exits = new HashSet<string>(StringComparer.Ordinal);
                 // Worked out once for all the waiting rows of a vault: closing one below changes coins' holders and status, never

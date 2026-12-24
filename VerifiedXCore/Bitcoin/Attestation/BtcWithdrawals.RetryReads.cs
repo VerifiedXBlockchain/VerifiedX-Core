@@ -322,7 +322,34 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public LiteDatabase? Db; public long Height; public long Used; public long HeldRows;
             /// <summary>From Globals.WithdrawalMatchBudgetHeight: what matching to kept payments has counted for each vault (<see cref="ChargeMatch"/>).</summary>
             public Dictionary<string, long>? MatchByVault;
+            /// <summary>
+            /// From Globals.WithdrawalMatchBudgetHeight: the vaults with a row the budget held back in an earlier block (<see cref="NoteHeldVaults"/>),
+            /// and what their matching has counted for the block's budget together.
+            /// </summary>
+            public HashSet<string>? HeldVaults;
+            public long HeldVaultsMatch;
         }
+
+        /// <summary>
+        /// At a block's start, from Globals.WithdrawalMatchBudgetHeight: the vaults with a row held back since an earlier block. Their
+        /// matching counts for at most half of the block's budget together (<see cref="MatchSpent"/>), so the other half is left for the
+        /// vaults that have none: with a tenth of the budget for each vault, ten vaults whose kept payments spend their share at every
+        /// try held back every other vault's withdrawal for as long as their own rows were held, block after block. A vault whose
+        /// request comes in a block is tried in it within the half its held rows cannot take.
+        /// </summary>
+        private static void NoteHeldVaults(long vfxHeight, LiteDatabase? db)
+        {
+            if (_pinBudget == null || vfxHeight < Globals.WithdrawalMatchBudgetHeight) return;
+            _pinBudget.HeldVaults = BtcAttestStore.WithdrawalsHeldByPinBudget(db)
+                .Where(w => w.HeldSinceVfxHeight is { } since && since < vfxHeight && !string.IsNullOrEmpty(w.SmartContractUID))
+                .Select(w => w.SmartContractUID).ToHashSet(StringComparer.Ordinal);
+        }
+
+        /// <summary>The most the matching of vaults with rows held from an earlier block counts together: half of the block's budget.</summary>
+        private static long HeldVaultsMatchShareNow => (PinCoinReadBudgetForTests ?? PinCoinReadBudget) / 2;
+
+        /// <summary>Tests only: what the matching of vaults with rows held from an earlier block counted in this block.</summary>
+        internal static long HeldVaultsMatchUsedForTests => _pinBudget?.HeldVaultsMatch ?? 0;
 
         /// <summary>
         /// From Globals.WithdrawalMatchBudgetHeight: the most matching to kept payments on one vault counts for the block's budget, and
@@ -344,7 +371,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var before = byVault.GetValueOrDefault(scUID);
             var after = before + units;
             byVault[scUID] = after;
-            _pinBudget.Used += Math.Min(after, VaultMatchShareNow) - Math.Min(before, VaultMatchShareNow);
+            var counted = Math.Min(after, VaultMatchShareNow) - Math.Min(before, VaultMatchShareNow);
+            _pinBudget.Used += counted;
+            if (_pinBudget.HeldVaults?.Contains(scUID) == true) _pinBudget.HeldVaultsMatch += counted;
         }
 
         /// <summary>Tests only: what matching on the vault counted in this block (<see cref="ChargeMatch"/>).</summary>
@@ -357,7 +386,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>Whether a row of this vault is not matched now: the block's budget, or the vault's share of it, is spent.</summary>
         private static bool MatchSpent(string? scUID, long vfxHeight, LiteDatabase? db) =>
-            PinBudgetSpent(vfxHeight, db) || VaultMatchSpent(scUID, vfxHeight, db);
+            PinBudgetSpent(vfxHeight, db) || VaultMatchSpent(scUID, vfxHeight, db) || HeldVaultsSpent(scUID, vfxHeight, db);
+
+        /// <summary>Whether this vault has rows held from an earlier block and the matching of such vaults has counted its half (<see cref="NoteHeldVaults"/>).</summary>
+        private static bool HeldVaultsSpent(string? scUID, long vfxHeight, LiteDatabase? db) =>
+            _pinBudget is { HeldVaults: { } held } budget && budget.Height == vfxHeight && ReferenceEquals(budget.Db, db)
+            && !string.IsNullOrEmpty(scUID) && held.Contains(scUID) && budget.HeldVaultsMatch >= HeldVaultsMatchShareNow;
         private static PinBudget? _pinBudget;
         /// <summary>The vaults whose free coins the open pass has counted since its last fix.</summary>
         [ThreadStatic] private static HashSet<string>? _chargedVaults;

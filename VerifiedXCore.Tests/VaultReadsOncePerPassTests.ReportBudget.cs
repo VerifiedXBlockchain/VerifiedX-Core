@@ -720,5 +720,45 @@ namespace VerifiedXCore.Tests
             }
             finally { KeptPaymentsCache.OffForTests = false; RestoreBudgetHeights(prior); }
         }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task TenVaultsWhoseKeptPaymentsSpendTheirShares_DoNotHoldBackAWithdrawalOfAnotherVault(bool fromTheHeight)
+        {
+            const int vaults = 10, payments = 6, outputsEach = 1_500, requests = 20, budget = 2_000;
+            var prior = BudgetHeights();
+            try
+            {
+                await Start();
+                var heavy = new List<(string Uid, VfxTx[] Requests)>();
+                for (var v = 0; v < vaults; v++)
+                {
+                    var vault = await CreateVault(Tip + 1, keyHolders: Signers);
+                    await OwnerBalanceHeld(vault.Uid, vault.Script);
+                    await MineAndReport(Pay(null, Enumerable.Range(0, payments).Select(_ => (vault.Script, 2_000_000L)).ToArray()));
+                    await MineAndReport(BtcAttestStore.FreeCoinsOf(vault.Uid).Select(c =>
+                    {
+                        var outputs = Enumerable.Range(0, outputsEach).Select(_ => (Elsewhere(), 546L)).ToList();
+                        outputs.Add((Elsewhere(), c.ValueSats - 2_000 - outputs.Sum(o => o.Item2)));
+                        return Pay(new[] { OutPointOf(c) }, outputs.ToArray());
+                    }).ToArray());
+                    heavy.Add((vault.Uid, Enumerable.Range(0, requests).Select(i => Request(vault.Uid, 10_000, 5 + i % 40)).ToArray()));
+                }
+                var honest = await CreateVault(Tip + 1, keyHolders: Signers);
+                await MineAndReport(Pay(honest.Script, 200_000));
+                BudgetFrom(fromTheHeight, blockBudget: budget);
+                // The ten vaults' requests in one block: each vault's read spends its share, and most of their requests are held back.
+                await ValidThenApply(Next(retry: false), heavy.SelectMany(h => h.Requests).ToArray());
+                var held = heavy.Sum(h => h.Requests.Count(r => Row(r, h.Uid).WaitingReason == BtcWithdrawals.PinBudgetWaitingReason));
+                if (fromTheHeight) Assert.True(held > vaults * requests / 2, $"{held} of their requests held back");
+                // The next block: their held requests are tried again at its start, and another vault's withdrawal comes in it.
+                var mine = Request(honest.Uid, 10_000, 2);
+                await ValidThenApply(Next(retry: false), mine);
+                Assert.Equal(VaultWithdrawalState.Pinned, Row(mine, honest.Uid).State);
+                if (fromTheHeight) Assert.True(BtcWithdrawals.HeldVaultsMatchUsedForTests >= budget / 2, $"{BtcWithdrawals.HeldVaultsMatchUsedForTests} counted for the held vaults");
+            }
+            finally { RestoreBudgetHeights(prior); }
+        }
     }
 }
