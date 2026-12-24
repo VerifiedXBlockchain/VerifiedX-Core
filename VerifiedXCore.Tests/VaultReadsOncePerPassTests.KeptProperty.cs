@@ -185,6 +185,52 @@ namespace VerifiedXCore.Tests
                         while (Tip < end) { await InABlock(() => Apply(Tip + 1), rng.Next(4) == 0); Check($"block {Tip}"); }
                         log.Add($"{Tip}: windows ran out");
                     }
+                    else if (kind < 96 && fromTheHeight)
+                    {
+                        // The two orders that need a held row: a payment of it kept while it is held, then its cancel (or the end of its
+                        // window) in the next block, before the block's start could try it.
+                        var heldOnes = asked.Where(a => a.PaidTxid == null && BtcAttestStore.Withdrawal(BtcWithdrawals.RefOf(a.Hash, a.Vault)) is { State: VaultWithdrawalState.Waiting } r
+                            && BtcWithdrawals.HeldSince(r) != null).ToList();
+                        if (heldOnes.Count == 0)
+                        {
+                            // Hold the waiting ones: a 30th block whose budget is spent from its start.
+                            while (Tip + 1 < lastBlock && (Tip + 1) % BtcAttestRules.TakeRetryBlocks != 0) { await Apply(Tip + 1); Check($"block {Tip}"); }
+                            if (Tip + 1 >= lastBlock) continue;
+                            await InABlock(() => Apply(Tip + 1), true);
+                            Check($"block {Tip}");
+                            log.Add($"{Tip}: a 30th block with its budget spent");
+                            continue;
+                        }
+                        var a = heldOnes[rng.Next(heldOnes.Count)];
+                        var row = BtcAttestStore.Withdrawal(BtcWithdrawals.RefOf(a.Hash, a.Vault))!;
+                        var windowEnds = rng.Next(2) == 0;
+                        var last = row.RequestVfxHeight + VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest.EXPIRY_BLOCKS;
+                        if (windowEnds)
+                        {
+                            if (last + 1 >= lastBlock) continue;
+                            while (Tip + 1 < last) { await InABlock(() => Apply(Tip + 1), true); Check($"block {Tip}"); }
+                        }
+                        var coins = BtcAttestStore.CoinsOf(a.Vault).Where(c => c.Status is VaultCoinStatus.Unspent or VaultCoinStatus.Pinned && c.ValueSats >= a.Sats + 1_000).ToList();
+                        if (coins.Count == 0 || BtcAttestStore.Withdrawal(BtcWithdrawals.RefOf(a.Hash, a.Vault)) is not { State: VaultWithdrawalState.Waiting } stillHeld || BtcWithdrawals.HeldSince(stillHeld) == null) continue;
+                        var coin = coins[rng.Next(coins.Count)];
+                        var vaultScript = vaults.Single(v => v.Uid == a.Vault).Script;
+                        var pay = Spending(coin, (BitcoinAddress.Create(a.Address, Network.Main).ScriptPubKey, a.Sats - 500), (vaultScript, coin.ValueSats - a.Sats));
+                        BtcWithdrawals.ReportBudgetForTests = 0;
+                        try { await InABlock(() => MineAndReport(pay), true); }
+                        finally { BtcWithdrawals.ReportBudgetForTests = null; }
+                        (a.PaidTxid, a.PaidAtVfxHeight) = (pay.GetHash().ToString(), Tip);
+                        paidWaiting++; paidHeld++;
+                        Check($"payment of held {a.Hash[..8]}");
+                        if (windowEnds) { await InABlock(() => Apply(Tip + 1), true); log.Add($"{Tip}: held {a.Hash[..8]} paid at the end of its window, then past it"); }
+                        else
+                        {
+                            var cancel = Cancel(Signers.First(x => x.Address == stillHeld.Requester), a.Vault, a.Hash);
+                            var at = Tip + 1;
+                            var (ok, _) = await Verify(cancel, at);
+                            if (ok) { await InABlock(() => ValidThenApply(at, cancel), true); cancelsHeld++; }
+                            log.Add($"{Tip}: held {a.Hash[..8]} paid, then cancelled ({(ok ? "taken" : "refused")})");
+                        }
+                    }
                     else
                     {
                         await MineAndReport(Pay(vault.Script, 40_000 + 10_000 * rng.Next(0, 6)));
